@@ -31,6 +31,7 @@ import std.internal.rt.{
     keel_str_byte_len,
 }
 import std.path.components.{Component, PathStyle, PathView}
+import std.text.{to_lower}
 
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn fsync(fd: i32) -> i32
@@ -41,6 +42,7 @@ extern "c" fn keel_confined_fs_enter(id: i64) -> i64
 extern "c" fn keel_confined_fs_leave() -> void
 extern "c" fn keel_confined_fs_retire(id: i64) -> void
 extern "c" fn keel_confined_fs_root(root: String) -> i32
+extern "c" fn keel_confined_fs_name_mode(root: i32, parent: String) -> i32
 extern "c" fn keel_confined_fs_get_handle(
     address: i64,
     token: i64,
@@ -325,6 +327,22 @@ impl OsFs {
         return active
     }
 
+    fn name_mode(self, parent: String, inherited: i32) -> Result[i32, FsError] {
+        if self.enter() == 0 {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
+        let mode = unsafe { keel_confined_fs_name_mode(self.root_fd, parent) }
+        if mode >= 0 {
+            return Ok(mode)
+        }
+        let error = path_error(errno_read())
+        if error == FsError.NotFound && parent != "." {
+            return Ok(inherited)
+        }
+        return Err(error)
+    }
+
     fn capabilities_now(active: bool) -> FsCapabilities {
         let read = active && cap_read()
         let write = active && cap_write()
@@ -441,6 +459,34 @@ pub fn open_root(root: String) -> Result[OsFs, FsError] {
 impl Fs for OsFs {
     pub fn capabilities(self) -> FsCapabilities {
         return OsFs.capabilities_now(self.is_active())
+    }
+
+    pub fn path_key(self, path: PathView) -> Result[String, FsError] {
+        if !cap_read() {
+            return Err(FsError.Unsupported)
+        }
+        let relative = try os_normalize_path(path)
+        let size = os_text_len(relative)
+        let mut mode = try self.name_mode(".", 0)
+        let mut key = ""
+        let mut start = 0
+        let mut end = 0
+        while end <= size {
+            if end == size || os_text_byte(relative, end) == 47 {
+                let component = os_text_slice(relative, start, end)
+                key = key ++ (if mode == 2 { to_lower(component) } else { component })
+                if end < size {
+                    mode = try self.name_mode(os_text_slice(relative, 0, end), mode)
+                    key = key ++ "/"
+                }
+                start = end + 1
+            } else if mode != 0 && os_text_byte(relative, end) >= 128 {
+                // ASCII keys cannot account for filesystem Unicode tables.
+                return Err(FsError.Unsupported)
+            }
+            end += 1
+        }
+        return Ok(key)
     }
 
     pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {

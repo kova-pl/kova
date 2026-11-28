@@ -66,8 +66,10 @@ Each central entry is cross-checked against its local file header:
 Entry names are canonical UTF-8 POSIX-relative paths. Absolute paths, `/` or
 `\` prefixes, drive and stream colons, UNC and backslash forms, NUL/control
 bytes, empty or dot components, parent traversal, trailing dot/space
-components, and file/directory prefix conflicts are rejected. Both overwrite
-policies reject duplicate names after removing one trailing slash from
+components, and file/directory prefix conflicts are rejected. The extractor
+uses the destination backend's path keys to detect duplicate names and
+file/directory prefix conflicts, including aliases of absent entries. Both
+overwrite policies apply these checks after removing one trailing slash from
 directory names.
 
 Unix external-attribute modes reject symlinks, FIFOs, character devices,

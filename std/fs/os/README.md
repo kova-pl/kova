@@ -25,6 +25,12 @@ truncation happens on the validated file descriptor. Rename uses an atomic
 no-replace operation and returns `FsError.AlreadyExists` for an occupied
 destination.
 
+Path keys reflect the destination directory's filename rules. On macOS,
+`OsFs` supplies ASCII keys for APFS and HFS volumes using the volume's case
+setting. On Linux, it supplies keys for ext4, F2FS, tmpfs, OverlayFS, and Btrfs.
+Linux casefolded directories also use ASCII keys. Keys for other names or
+unrecognized filesystems return `FsError.Unsupported`.
+
 ## Handles and limits
 
 `File` and `Dir` are opaque tokens issued by one backend. File tokens retain

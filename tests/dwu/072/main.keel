@@ -43,6 +43,7 @@ import std.internal.rt.{
     keel_str_byte_len,
 }
 import std.path.components.{PathView}
+import std.text.{to_lower}
 
 fn d072_text_len(text: String) -> i64 {
     return unsafe { keel_str_byte_len(text) }
@@ -457,6 +458,7 @@ struct TestFs {
     nodes: Vec[TestNode],
     files: Vec[TestFileHandle],
     dirs: Vec[TestDirHandle],
+    ignore_case: bool,
 }
 
 fn test_node(path: String, kind: FileKind, data: String, target: String) -> TestNode {
@@ -477,11 +479,12 @@ fn test_fs() -> TestFs {
         nodes: nodes,
         files: Vec[TestFileHandle].create(),
         dirs: Vec[TestDirHandle].create(),
+        ignore_case: false,
     }
 }
 
 fn test_fs_destroy(backend: TestFs) -> void {
-    let TestFs { nodes: nodes, files: files, dirs: dirs } = backend
+    let TestFs { nodes: nodes, files: files, dirs: dirs,..} = backend
     let mut index = 0
     while index < nodes.len() {
         nodes.iter_get(index).data.destroy()
@@ -492,8 +495,12 @@ fn test_fs_destroy(backend: TestFs) -> void {
     dirs.destroy()
 }
 
+fn test_path_key(fs: TestFs, path: String) -> String {
+    return if fs.ignore_case { to_lower(path) } else { path }
+}
+
 fn test_add(fs: TestFs, path: String, kind: FileKind, data: String, target: String) -> void {
-    fs.nodes.push(test_node(path, kind, data, target))
+    fs.nodes.push(test_node(test_path_key(fs, path), kind, data, test_path_key(fs, target)))
 }
 
 fn test_add_file(fs: TestFs, path: String, data: String) -> void {
@@ -691,12 +698,16 @@ impl Fs for TestFs {
         return FsCapabilities.read_write()
     }
 
+    pub fn path_key(self, path: PathView) -> Result[String, FsError] {
+        return Ok(test_path_key(self, path.as_str()))
+    }
+
     pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
-        return test_open(self, path.as_str(), options)
+        return test_open(self, test_path_key(self, path.as_str()), options)
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
-        let text = path.as_str()
+        let text = test_path_key(self, path.as_str())
         if !valid_test_path(text) {
             return Err(FsError.InvalidPath)
         }
@@ -758,11 +769,11 @@ impl Fs for TestFs {
         path: PathView,
         follow_symlinks: bool,
     ) -> Result[Metadata, FsError] {
-        return test_metadata(self.nodes, path.as_str(), follow_symlinks)
+        return test_metadata(self.nodes, test_path_key(self, path.as_str()), follow_symlinks)
     }
 
     pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
-        let text = path.as_str()
+        let text = test_path_key(self, path.as_str())
         if !valid_test_path(text) || text == "." {
             return Err(FsError.InvalidPath)
         }
@@ -955,7 +966,7 @@ impl AtomicReplaceFs for TestFs {
         path: PathView,
         data: ByteBuffer,
     ) -> Result[void, FsError] {
-        let name = path.as_str()
+        let name = test_path_key(self, path.as_str())
         let metadata = try test_metadata(self.nodes, name, true)
         if metadata.kind != FileKind.File {
             return Err(FsError.NotAFile)
@@ -1574,6 +1585,30 @@ fn os_missing(fs: OsFs, path: String) -> bool {
     }
 }
 
+fn test_destination_aliases() -> void {
+    let mut fs = test_fs()
+    fs.ignore_case = true
+    defer test_fs_destroy(fs)
+
+    let duplicate_specs = vec_specs()
+    defer duplicate_specs.destroy()
+    duplicate_specs.push(spec_stored("Absent.txt", "first"))
+    duplicate_specs.push(spec_stored("absent.TXT", "second"))
+    let duplicate = make_zip(duplicate_specs)
+    defer duplicate.destroy()
+    expect_error(fs, duplicate, default_limits(), ExtractError.DuplicateEntry)
+    assert_eq(fs.nodes.len(), 1)
+
+    let prefix_specs = vec_specs()
+    defer prefix_specs.destroy()
+    prefix_specs.push(spec_stored("Outer/File", "first"))
+    prefix_specs.push(spec_stored("outer/file/child", "second"))
+    let conflict = make_zip(prefix_specs)
+    defer conflict.destroy()
+    expect_error(fs, conflict, default_limits(), ExtractError.EntryConflict)
+    assert_eq(fs.nodes.len(), 1)
+}
+
 fn test_osfs_confinement(root: String, outside: String) -> void {
     let fs = match OsFs.rooted(root) {
         Ok(value) => value,
@@ -1592,6 +1627,23 @@ fn test_osfs_confinement(root: String, outside: String) -> void {
     }
     defer outside_fs.destroy()
     assert_eq(os_read(outside_fs, "secret.txt"), "outside")
+
+    let case_specs = vec_specs()
+    defer case_specs.destroy()
+    case_specs.push(spec_stored("Absent.txt", "first"))
+    case_specs.push(spec_stored("absent.TXT", "second"))
+    let case_archive = make_zip(case_specs)
+    defer case_archive.destroy()
+    // Let host lookup of the existing fixture determine the volume's behavior.
+    if os_missing(fs, "HARDLINK") {
+        assert_eq(expect_extract(fs, case_archive, default_limits()).files, 2)
+        assert_eq(os_read(fs, "Absent.txt"), "first")
+        assert_eq(os_read(fs, "absent.TXT"), "second")
+    } else {
+        expect_error(fs, case_archive, default_limits(), ExtractError.DuplicateEntry)
+        assert(os_missing(fs, "Absent.txt"))
+        assert(os_missing(fs, "absent.TXT"))
+    }
 
     let escape_specs = one_spec(spec_deflated("escape", "pwn"))
     defer escape_specs.destroy()
@@ -1669,6 +1721,7 @@ fn main() -> i64 {
     test_header_and_checksum_tamper()
     test_eocd_comments()
     test_duplicates_and_conflicts()
+    test_destination_aliases()
 
     test_osfs_confinement("root", "outside")
     println("dwu-072 zip extraction PASS")

@@ -13,8 +13,12 @@
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/openat2.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #elif defined(__APPLE__)
 #include <sys/attr.h>
 #include <sys/mount.h>
@@ -326,6 +330,48 @@ int32_t keel_confined_fs_root(const char *root) {
     if (probe < 0) return close_failed(fd, errno == EINVAL ? ENOTSUP : errno);
     close(probe);
     return fd;
+}
+
+// 0: bytewise, 1: ASCII-only sensitive, 2: ASCII-only insensitive.
+static int name_mode(int dir) {
+    struct statfs fs;
+    if (fstatfs(dir, &fs) < 0) return -1;
+#if defined(__linux__)
+    switch ((unsigned long)fs.f_type) {
+    case BTRFS_SUPER_MAGIC:
+        return 0;
+    case EXT4_SUPER_MAGIC:
+    case F2FS_SUPER_MAGIC:
+    case TMPFS_MAGIC:
+    case OVERLAYFS_SUPER_MAGIC: {
+        int flags = 0;
+        if (ioctl(dir, FS_IOC_GETFLAGS, &flags) == 0)
+            return flags & FS_CASEFOLD_FL ? 2 : 0;
+        // Older tmpfs kernels did not support the ioctl or casefolding.
+        if (fs.f_type == TMPFS_MAGIC && errno == ENOTTY) return 0;
+        return -1;
+    }
+    default:
+        return fail(ENOTSUP);
+    }
+#elif defined(__APPLE__)
+    if (strcmp(fs.f_fstypename, "apfs") != 0 && strcmp(fs.f_fstypename, "hfs") != 0)
+        return fail(ENOTSUP);
+    long sensitive = fpathconf(dir, _PC_CASE_SENSITIVE);
+    if (sensitive < 0) return fail(ENOTSUP);
+    // These filesystems also apply Unicode-specific filename rules.
+    return sensitive ? 1 : 2;
+#endif
+}
+
+int32_t keel_confined_fs_name_mode(int32_t root, const char *parent) {
+    if (strcmp(parent, ".") == 0) return name_mode(root);
+    int dir = resolve(root, parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    int mode = name_mode(dir);
+    int error = errno;
+    close(dir);
+    return mode < 0 ? fail(error) : mode;
 }
 
 int64_t keel_confined_fs_open_dir(int64_t address, int32_t root, const char *path) {
