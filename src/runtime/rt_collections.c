@@ -125,6 +125,18 @@ KEEL_WASM_ABI int64_t keel_typed_buf_create_owned(int64_t elem_size, int64_t ele
     return typed_buf_create(elem_size, elem_align, initial_cap, NULL);
 }
 
+KEEL_WASM_ABI int64_t keel_typed_buf_clone_owned(int64_t handle) {
+    const typed_buf_t* source = typed_buf(handle);
+    if (!source) return 0;
+    int64_t copy = typed_buf_create(source->elem_size, source->elem_align, source->len, NULL);
+    if (copy && source->len) {
+        typed_buf_t* target = typed_buf(copy);
+        memcpy(target->ptr, source->ptr, source->len * source->elem_size);
+        target->len = source->len;
+    }
+    return copy;
+}
+
 KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) {
     return handle ? (int64_t)(uintptr_t)typed_buf(handle)->ptr : 0;
 }
