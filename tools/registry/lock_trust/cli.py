@@ -240,7 +240,13 @@ def _run_verify(arguments: argparse.Namespace) -> int:
     report["command"] = "verify"
     if arguments.index:
         snapshot = parse_auto(_read(arguments.index))
-        verify_lock_against_snapshot(lockfile, snapshot)
+        verify_lock_against_snapshot(
+            lockfile,
+            snapshot,
+            dependency_groups=_dependency_groups(
+                arguments.dependency_groups
+            ),
+        )
         report["index_verified"] = True
     if arguments.cache:
         cache = ContentAddressedCache(arguments.cache)
@@ -273,6 +279,9 @@ def _run_replay(arguments: argparse.Namespace) -> int:
         output_dir=arguments.output_dir,
         now=arguments.at,
         snapshot=snapshot,
+        dependency_groups=_dependency_groups(
+            arguments.dependency_groups
+        ),
     )
     report = result.to_mapping()
     report["command"] = "replay"
@@ -423,6 +432,12 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--index", help="optional source index snapshot")
     verify_parser.add_argument("--cache", help="optional content-addressed cache root")
     verify_parser.add_argument(
+        "--dependency-groups",
+        default="normal",
+        metavar="GROUP[,GROUP...]",
+        help="index dependency groups to cross-check (default: normal)",
+    )
+    verify_parser.add_argument(
         "--at",
         help="evaluation time for key status (RFC 3339; default: now)",
     )
@@ -440,6 +455,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="content-addressed cache root",
     )
     replay_parser.add_argument("--index", help="optional source index snapshot")
+    replay_parser.add_argument(
+        "--dependency-groups",
+        default="normal",
+        metavar="GROUP[,GROUP...]",
+        help="index dependency groups to cross-check (default: normal)",
+    )
     replay_parser.add_argument(
         "--output-dir",
         help="materialize verified artifacts under this directory",

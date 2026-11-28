@@ -100,6 +100,11 @@ signature is over:
 }
 ```
 
+`SigningKey.sign()` and `verify_signature()` accept a `LockedPackage`,
+`PackageRecord`, `Snapshot`, or `Lockfile` directly and route it through the
+matching canonical payload function. They also accept raw bytes, text, or
+JSON-compatible mappings.
+
 Signature and public-key values accept lowercase/uppercase hex or unpadded
 URL-safe base64. Serialized lockfiles always normalize them to unpadded
 URL-safe base64.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -35,7 +35,7 @@ from .model import (
     Lockfile,
     SignatureMetadata,
     canonical_index_payload,
-    canonicalize_payload,
+    canonical_signing_payload,
     index_package_payload_bytes,
     locked_package_payload_bytes,
     validate_key_id,
@@ -332,7 +332,8 @@ class TrustStore:
 
     @property
     def digest(self) -> str:
-        return sha256_bytes(canonical_json_bytes(self.body()))
+        canonical = validate_trust_store(self)
+        return sha256_bytes(canonical_json_bytes(canonical.body()))
 
     def body(self) -> dict[str, Any]:
         return {
@@ -341,7 +342,7 @@ class TrustStore:
         }
 
     def to_mapping(self) -> dict[str, Any]:
-        return self.body()
+        return validate_trust_store(self).body()
 
     def key(self, key_id: str) -> TrustedKey:
         for key in self.keys:
@@ -376,7 +377,55 @@ class TrustStore:
         return key
 
     def active_keys(self, *, now: datetime | str | None = None) -> tuple[TrustedKey, ...]:
-        return tuple(key for key in self.keys if key.is_active(now))
+        return tuple(
+            key
+            for key in sorted(self.keys, key=lambda item: item.key_id)
+            if key.is_active(now)
+        )
+
+    def with_key(
+        self,
+        key: TrustedKey,
+        *,
+        replace_existing: bool = False,
+    ) -> "TrustStore":
+        checked = validate_trusted_key(key)
+        keys = list(self.keys)
+        for index, existing in enumerate(keys):
+            if existing.key_id == checked.key_id:
+                if not replace_existing:
+                    raise _fail(
+                        f"trusted key {checked.key_id!r} already exists",
+                        "key_id",
+                        "duplicate_key_id",
+                    )
+                keys[index] = checked
+                break
+        else:
+            keys.append(checked)
+        return validate_trust_store(TrustStore(tuple(keys)))
+
+    def without_key(self, key_id: str) -> "TrustStore":
+        self.key(key_id)
+        return validate_trust_store(
+            TrustStore(
+                tuple(key for key in self.keys if key.key_id != key_id)
+            )
+        )
+
+    def revoke(self, key_id: str) -> "TrustStore":
+        key = self.key(key_id)
+        return self.with_key(
+            replace(key, status="revoked"),
+            replace_existing=True,
+        )
+
+    def expire(self, key_id: str) -> "TrustStore":
+        key = self.key(key_id)
+        return self.with_key(
+            replace(key, status="expired"),
+            replace_existing=True,
+        )
 
     @classmethod
     def from_mapping(
@@ -752,7 +801,7 @@ class SigningKey:
         return self.public_key
 
     def sign(self, payload: str | bytes | bytearray | Any) -> SignatureMetadata:
-        data = canonicalize_payload(payload)
+        data = canonical_signing_payload(payload)
         return SignatureMetadata(
             algorithm=self.algorithm,
             key_id=self.key_id,
@@ -893,7 +942,7 @@ def verify_signature(
             path="signature.algorithm",
             code="signature_algorithm_mismatch",
         )
-    data = canonicalize_payload(payload)
+    data = canonical_signing_payload(payload)
     valid = ed25519_verify(
         key.public_key_bytes,
         data,
@@ -1113,6 +1162,10 @@ def verify_index(
                 now=now,
             )
             key_ids.add(key.key_id)
+            verified_packages.update(
+                f"{package.name}@{package.version}"
+                for package in canonical.packages
+            )
             signed = True
         elif isinstance(signatures, Mapping):
             if not signatures:
@@ -1132,6 +1185,10 @@ def verify_index(
                         signature,
                         store,
                         now=now,
+                    )
+                    verified_packages.update(
+                        f"{package.name}@{package.version}"
+                        for package in canonical.packages
                     )
                 else:
                     assert package_key is not None
@@ -1179,6 +1236,10 @@ def verify_index(
                     now=now,
                 )
                 key_ids.add(key.key_id)
+                verified_packages.update(
+                    f"{package.name}@{package.version}"
+                    for package in canonical.packages
+                )
                 signed = True
 
     if require_all and signed:

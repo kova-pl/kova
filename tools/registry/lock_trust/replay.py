@@ -533,6 +533,7 @@ def replay_lockfile(
     now: Any = None,
     verify_signatures: bool = True,
     snapshot: Snapshot | None = None,
+    dependency_groups: Iterable[str] | str = ("normal",),
 ) -> ReplayResult:
     """Verify and replay a lock from the local cache without network access."""
 
@@ -555,7 +556,11 @@ def replay_lockfile(
             require_signatures=True,
         )
     if snapshot is not None:
-        verify_lock_against_snapshot(canonical, snapshot)
+        verify_lock_against_snapshot(
+            canonical,
+            snapshot,
+            dependency_groups=dependency_groups,
+        )
 
     cache_entries: list[tuple[LockedPackage, CacheEntry]] = []
     for package in canonical.packages:
