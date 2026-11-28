@@ -627,6 +627,53 @@ class SiteModelAcceptance(unittest.TestCase):
             {item.code for item in model.diagnostics},
         )
 
+    def test_cli_accepts_a_top_level_package_list(self) -> None:
+        document = [
+            {
+                "name": "kovar.cli",
+                "modules": [{"name": "main"}],
+            }
+        ]
+        with tempfile.TemporaryDirectory(
+            prefix="kovar-doc-site-list-"
+        ) as temporary:
+            root = Path(temporary)
+            source = root / "site.json"
+            model_path = root / "model.json"
+            search_path = root / "search.json"
+            source.write_text(
+                json.dumps(document, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "tools.doc.site_model",
+                    "--input",
+                    str(source),
+                    "--model",
+                    str(model_path),
+                    "--search-index",
+                    str(search_path),
+                ],
+                cwd=REPO_ROOT,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            model = json.loads(model_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                [package["name"] for package in model["packages"]],
+                ["kovar.cli"],
+            )
+            self.assertTrue(search_path.is_file())
+
     def test_canonical_serialization_and_input_validation(self) -> None:
         text = self.multi.to_json()
         self.assertTrue(text.endswith("\n"))
