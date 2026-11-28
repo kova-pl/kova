@@ -230,6 +230,20 @@ int32_t keel_confined_fs_open_dir(int32_t root, const char *path) {
     return resolve(root, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
+int64_t keel_confined_fs_write_at(int32_t fd, const uint8_t *data, int64_t count, int64_t offset) {
+    int64_t written = 0;
+    while (written < count) {
+        ssize_t result = pwrite(fd, data + written, (size_t)(count - written), offset + written);
+        if (result < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (result == 0) return fail(EIO);
+        written += result;
+    }
+    return written;
+}
+
 int64_t keel_confined_fs_file_size(int32_t fd) {
     struct stat info;
     if (fstat(fd, &info) < 0) return -1;
@@ -336,7 +350,7 @@ int64_t keel_confined_fs_entry_name_len(int64_t address) {
     return (int64_t)strlen(entry->d_name);
 }
 
-int32_t keel_confined_fs_entry_kind(int32_t dir, int64_t address) {
+int32_t keel_confined_fs_entry_kind(int64_t stream, int64_t address) {
     const struct dirent *entry = (const struct dirent *)(intptr_t)address;
     switch (entry->d_type) {
     case DT_REG: return ENTRY_FILE;
@@ -344,7 +358,8 @@ int32_t keel_confined_fs_entry_kind(int32_t dir, int64_t address) {
     case DT_LNK: return ENTRY_SYMLINK;
     case DT_UNKNOWN: {
         struct stat info;
-        if (fstatat(dir, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) return -1;
+        int fd = dirfd((DIR *)(intptr_t)stream);
+        if (fd < 0 || fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) return -1;
         return kind(info.st_mode);
     }
     default: return ENTRY_OTHER;

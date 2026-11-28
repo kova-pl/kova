@@ -34,7 +34,6 @@ import std.path.components.{Component, PathStyle, PathView}
 
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn pread(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> i64
-extern "c" fn pwrite(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> i64
 extern "c" fn fsync(fd: i32) -> i32
 extern "c" fn keel_cap_require(bit: u64) -> bool
 
@@ -54,6 +53,7 @@ extern "c" fn keel_confined_fs_open_file(
     exclusive: bool,
     truncate: bool,
 ) -> i32
+extern "c" fn keel_confined_fs_write_at(fd: i32, data: *mut u8, count: i64, offset: i64) -> i64
 extern "c" fn keel_confined_fs_file_size(fd: i32) -> i64
 extern "c" fn keel_confined_fs_metadata(root: i32, path: String, size: *mut u8) -> i32
 extern "c" fn keel_confined_fs_create_dir(root: i32, path: String) -> i32
@@ -64,7 +64,7 @@ extern "c" fn keel_confined_fs_next(stream: i64) -> i64
 extern "c" fn keel_confined_fs_end(stream: i64) -> void
 extern "c" fn keel_confined_fs_entry_name(entry: i64) -> i64
 extern "c" fn keel_confined_fs_entry_name_len(entry: i64) -> i64
-extern "c" fn keel_confined_fs_entry_kind(dir: i32, entry: i64) -> i32
+extern "c" fn keel_confined_fs_entry_kind(stream: i64, entry: i64) -> i32
 
 @cfg(target_os: "macos")
 extern "c" fn __error() -> i64
@@ -344,6 +344,16 @@ impl OsFs {
         return unsafe { keel_confined_fs_enter(self.id) }
     }
 
+    // Path preparation can invoke the caller's allocator. Check liveness
+    // without holding the lock, then enter again before using backend state.
+    fn is_active(self) -> bool {
+        let active = self.enter()
+        if active {
+            unsafe { keel_confined_fs_leave() }
+        }
+        return active
+    }
+
     fn capabilities_now(active: bool) -> FsCapabilities {
         let read = active && cap_read()
         let write = active && cap_write()
@@ -402,6 +412,29 @@ impl OsFs {
         return Err(FsError.InvalidHandle)
     }
 
+    fn open_dir_stream(self, dir: Dir, max_entries: i64) -> Result[i64, FsError] {
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
+        if !cap_read() {
+            return Err(FsError.Unsupported)
+        }
+        if max_entries < 0 {
+            return Err(FsError.InvalidOptions)
+        }
+        let slot = try self.dir_slot(dir)
+        let handle = match self.dir_handles.get(slot) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
+        let stream = unsafe { keel_confined_fs_dir_stream(handle.fd) }
+        if stream == 0 {
+            return Err(os_error(errno_read()))
+        }
+        return Ok(stream)
+    }
+
     fn file_size(fd: i32) -> Result[i64, FsError] {
         let size = unsafe { keel_confined_fs_file_size(fd) }
         if size < 0 {
@@ -411,14 +444,17 @@ impl OsFs {
     }
 
     fn remove(self, path: PathView, directory: bool) -> Result[void, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
         let relative = try os_normalize_path(path)
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
         if relative == "." {
             return Err(FsError.PermissionDenied)
         }
@@ -478,18 +514,13 @@ pub fn open_root(root: String) -> Result[OsFs, FsError] {
 
 impl Fs for OsFs {
     pub fn capabilities(self) -> FsCapabilities {
-        let active = self.enter()
-        if active {
-            unsafe { keel_confined_fs_leave() }
-        }
-        return OsFs.capabilities_now(active)
+        return OsFs.capabilities_now(self.is_active())
     }
 
     pub fn open(self, path: PathView, options: OpenOptions) -> Result[File, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !options.is_valid() {
             return Err(FsError.InvalidOptions)
         }
@@ -501,6 +532,10 @@ impl Fs for OsFs {
             return Err(FsError.ReadOnly)
         }
         let relative = try os_normalize_path(path)
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
         if relative == "." {
             return Err(FsError.NotAFile)
         }
@@ -536,14 +571,17 @@ impl Fs for OsFs {
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
         let relative = try os_normalize_path(path)
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
         if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
             return Err(FsError.LimitExceeded)
         }
@@ -560,25 +598,7 @@ impl Fs for OsFs {
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
-        if !self.enter() {
-            return Err(FsError.Closed)
-        }
-        defer unsafe { keel_confined_fs_leave() }
-        if !cap_read() {
-            return Err(FsError.Unsupported)
-        }
-        if max_entries < 0 {
-            return Err(FsError.InvalidOptions)
-        }
-        let slot = try self.dir_slot(dir)
-        let handle = match self.dir_handles.get(slot) {
-            Some(value) => value,
-            None => { return Err(FsError.InvalidHandle) },
-        }
-        let stream = unsafe { keel_confined_fs_dir_stream(handle.fd) }
-        if stream == 0 {
-            return Err(os_error(errno_read()))
-        }
+        let stream = try self.open_dir_stream(dir, max_entries)
         defer unsafe { keel_confined_fs_end(stream) }
 
         let entries = Vec[DirEntry].create()
@@ -601,7 +621,7 @@ impl Fs for OsFs {
             if entries.len() >= max_entries || !entries.try_reserve(entries.len() + 1) {
                 return Err(FsError.LimitExceeded)
             }
-            let kind = unsafe { keel_confined_fs_entry_kind(handle.fd, address) }
+            let kind = unsafe { keel_confined_fs_entry_kind(stream, address) }
             if kind < 0 {
                 return Err(os_error(errno_read()))
             }
@@ -632,15 +652,18 @@ impl Fs for OsFs {
         path: PathView,
         follow_symlinks: bool,
     ) -> Result[Metadata, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !cap_read() {
             return Err(FsError.Unsupported)
         }
         let relative = try os_normalize_path(path)
-        let size = Bytes.with_capacity(8) catch |_| { return Err(FsError.LimitExceeded) }
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
+        let size = Bytes.owned_with_capacity(8) catch |_| { return Err(FsError.LimitExceeded) }
         defer size.destroy()
         let address = size.as_mut_ptr()
         let status = unsafe { keel_confined_fs_metadata(self.root_fd, relative, address) }
@@ -656,14 +679,17 @@ impl Fs for OsFs {
     }
 
     pub fn create_dir(self, path: PathView) -> Result[void, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
         let relative = try os_normalize_path(path)
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
         if relative == "." {
             return Err(FsError.AlreadyExists)
         }
@@ -682,15 +708,18 @@ impl Fs for OsFs {
     }
 
     pub fn rename(self, from: PathView, to: PathView) -> Result[void, FsError] {
-        if !self.enter() {
+        if !self.is_active() {
             return Err(FsError.Closed)
         }
-        defer unsafe { keel_confined_fs_leave() }
         if !cap_write() {
             return Err(FsError.ReadOnly)
         }
         let source = try os_normalize_path(from)
         let target = try os_normalize_path(to)
+        if !self.enter() {
+            return Err(FsError.Closed)
+        }
+        defer unsafe { keel_confined_fs_leave() }
         if source == "." || target == "." {
             return Err(FsError.PermissionDenied)
         }
@@ -789,37 +818,14 @@ impl Fs for OsFs {
         if count > 9223372036854775807 - (offset as i64) {
             return Err(FsError.InvalidOffset)
         }
-        let mut written = 0
-        while written < count {
-            let remaining = if written == 0 {
-                data
-            } else {
-                data.slice(written, count) catch |_| {
-                    return Err(FsError.Io)
-                }
-            }
-            let result = unsafe {
-                pwrite(
-                    handle.fd,
-                    remaining.as_mut_ptr(),
-                    remaining.len() as usize,
-                    (offset as i64) + written,
-                )
-            }
-            let status = if result < 0 { errno_read() } else { 0 }
-            if written != 0 {
-                remaining.destroy()
-            }
-            if result < 0 {
-                if status == 4 {
-                    continue
-                }
-                return Err(write_error(status))
-            }
-            if result == 0 {
-                return Err(FsError.Io)
-            }
-            written += result
+        let written = unsafe { keel_confined_fs_write_at(
+            handle.fd,
+            data.as_mut_ptr(),
+            count,
+            offset as i64,
+        ) }
+        if written < 0 {
+            return Err(write_error(errno_read()))
         }
         return Ok(written)
     }

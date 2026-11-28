@@ -13,13 +13,14 @@ import std.fs.capability.{
     OpenOptions,
 }
 import std.fs.os.{OsFs}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
 import std.os.{env_get}
 import std.path.components.{PathView}
 
 extern "c" fn dwu066_fail_next_readdir() -> void
 extern "c" fn dwu066_occupy_next_rename() -> void
 extern "c" fn dwu066_move_next_open_parent() -> void
+extern "c" fn alarm(seconds: u32) -> u32
 
 fn expect_error[T](actual: Result[T, FsError], expected: FsError) -> void {
     match actual {
@@ -456,6 +457,56 @@ fn check_backend_lifetime(root: String) -> Result[void, FsError] {
     return Ok(void)
 }
 
+struct ReentrantAllocator {
+    quota: QuotaArenaMgr,
+    probe: OsFs,
+    destroy_on_alloc: bool,
+}
+
+impl MemManager for ReentrantAllocator {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let quota = self.quota
+        let active = self.probe.capabilities().open_read
+        if self.destroy_on_alloc {
+            if active {
+                self.probe.destroy()
+            }
+        } else {
+            assert_eq(active, true)
+        }
+        return quota.alloc_bytes(size, align)
+    }
+
+    pub fn reset(self) -> void {
+        self.quota.reset()
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return self.quota.used_bytes()
+    }
+}
+
+fn check_allocator_reentry(fs: OsFs, root: String) -> Result[void, FsError] {
+    let quota = QuotaArenaMgr.create(8192)
+    defer quota.destroy()
+    let other = try OsFs.rooted(root)
+    defer other.destroy()
+    let manager = ReentrantAllocator { quota: quota, probe: other, destroy_on_alloc: false }
+    let path = PathView.posix("data/this-name-is-long-enough-to-require-an-allocation")
+    let read = OpenOptions.read_only()
+    let _ = unsafe { alarm(10) }
+    defer { let _ = unsafe { alarm(0) } }
+    let missing = with (mem: manager) { fs.open(path, read) }
+    expect_error(move missing, FsError.NotFound)
+    assert_eq(quota.used_bytes() > 0, true)
+
+    let closing = ReentrantAllocator { quota: quota, probe: other, destroy_on_alloc: true }
+    let closed = with (mem: closing) { other.open(path, read) }
+    expect_error(move closed, FsError.Closed)
+    assert_eq(other.capabilities().open_read, false)
+    return Ok(void)
+}
+
 fn read_in_arena(fs: OsFs, file: File, offset: u64, limit: i64) -> Result[ByteBuffer, FsError] {
     let arena = ArenaMgr.create(4096)
     defer arena.destroy()
@@ -527,6 +578,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_confinement(fs)
     try check_errors(fs)
     try check_backend_lifetime(root)
+    try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
     try check_mutation_boundary(fs)
     return Ok(void)
