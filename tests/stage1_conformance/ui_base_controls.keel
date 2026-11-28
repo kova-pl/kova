@@ -1,8 +1,8 @@
 package conformance.ui_base_controls
 
-import std.mem.{MutIsland}
-import std.ui
-import std.ui.base
+import std.mem.{MutIsland, UnsafeCell}
+import x.ui
+import x.ui.base
 
 fn empty_node() -> UiNode {
     return Container(ContainerProps { children: [] })
@@ -52,7 +52,7 @@ fn require_when(node: UiNode, label: String) -> WhenProps {
     }
 }
 
-fn check_button(graph: ReactiveGraph) {
+fn check_button(mut graph: WriteCtx) {
     let disabled = graph.create_bool(false)
     let button = Button(ButtonProps {
         label: "Save",
@@ -73,18 +73,19 @@ fn check_button(graph: ReactiveGraph) {
     })
     assert(locked.on_click.is_none())
     assert(graph.set_bool(disabled, true))
-    assert(graph.get_bool(disabled) orelse false)
+    assert(graph.peek_bool(disabled) orelse false)
     println("button: disabled signal true")
 }
 
-fn check_dialog(graph: ReactiveGraph) {
+fn check_dialog(mut graph: WriteCtx) {
     let open = graph.create_bool(false)
+    let close_requested = UnsafeCell[bool].create(false)
     let dialog = Dialog(DialogProps {
         open: Rx.from_signal(open, false),
         title: "Settings",
         modal: true,
         on_close: Some(|| {
-            let _ = graph.set_bool(open, false)
+            close_requested.set(true)
             println("dialog: close requested")
         }),
         children: [
@@ -96,7 +97,7 @@ fn check_dialog(graph: ReactiveGraph) {
     assert_eq(closed.children.len(), 0)
 
     assert(graph.set_bool(open, true))
-    let opened = branch.select (graph.get_bool(open) orelse false)
+    let opened = branch.select (graph.peek_bool(open) orelse false)
     assert(opened.kind == PrimitiveKind.Overlay)
     assert(opened.role == Role.Dialog)
     assert_eq(opened.children.len(), 2)
@@ -104,16 +105,19 @@ fn check_dialog(graph: ReactiveGraph) {
     assert(title.role == Role.Heading)
     assert_eq(require_text(title.text, "dialog heading missing"), "Settings")
     require_click(opened.on_click, "dialog close handler missing")()
-    assert(! (graph.get_bool(open) orelse true))
+    assert(close_requested.get())
+    assert(graph.set_bool(open, false))
+    assert(! (graph.peek_bool(open) orelse true))
 }
 
-fn check_popover(graph: ReactiveGraph) {
+fn check_popover(mut graph: WriteCtx) {
     let open = graph.create_bool(true)
+    let close_requested = UnsafeCell[bool].create(false)
     let popover = Popover(PopoverProps {
         open: Rx.from_signal(open, true),
         anchor_id: "account-menu",
         on_close: Some(|| {
-            let _ = graph.set_bool(open, false)
+            close_requested.set(true)
         }),
         children: [
             Text(TextProps { text: Rx.const ("Profile") }),
@@ -130,12 +134,15 @@ fn check_popover(graph: ReactiveGraph) {
     }
     assert_eq(web.test_id, "account-menu")
     require_click(overlay.on_click, "popover close handler missing")()
-    assert(! (graph.get_bool(open) orelse true))
+    assert(close_requested.get())
+    assert(graph.set_bool(open, false))
+    assert(! (graph.peek_bool(open) orelse true))
     println("popover: account-menu opened then closed")
 }
 
-fn check_menu(graph: ReactiveGraph) {
+fn check_menu(mut graph: WriteCtx) {
     let selected = graph.create_i64(0)
+    let next_selection = UnsafeCell[i64].create(-1)
     let menu = Menu(MenuProps {
         items: [
             MenuItem { id: 1, label: "New" },
@@ -149,7 +156,7 @@ fn check_menu(graph: ReactiveGraph) {
         ],
         selected_index: Rx.from_signal(selected, 0),
         on_select: Some(|index: i64| {
-            let _ = graph.set_i64(selected, index)
+            next_selection.set(index)
             println(f"menu: selected {index}")
         }),
     })
@@ -168,7 +175,8 @@ fn check_menu(graph: ReactiveGraph) {
     let export_text = require_node(export.children.get(0), "menu item label missing")
     assert_eq(require_text(export_text.text, "menu item text missing"), "Export  Ctrl+E")
     require_click(export.on_click, "menu item handler missing")()
-    assert_eq(graph.get_i64(selected) orelse - 1, 1)
+    assert(graph.set_i64(selected, next_selection.get()))
+    assert_eq(graph.peek_i64(selected) orelse - 1, 1)
 
     assert_eq(menu_selection_for_key(1, MenuKey.Down, 3), 2)
     assert_eq(menu_selection_for_key(2, MenuKey.Down, 3), 0)
@@ -197,8 +205,9 @@ fn check_menu(graph: ReactiveGraph) {
     println("menu: selected row Export")
 }
 
-fn check_tabs(graph: ReactiveGraph) {
+fn check_tabs(mut graph: WriteCtx) {
     let active = graph.create_i64(0)
+    let next_tab = UnsafeCell[i64].create(-1)
     let tabs = Tabs(TabsProps {
         items: [
             TabItem {
@@ -218,7 +227,7 @@ fn check_tabs(graph: ReactiveGraph) {
         ],
         active_index: Rx.from_signal(active, 0),
         on_change: Some(|index: i64| {
-            let _ = graph.set_i64(active, index)
+            next_tab.set(index)
             println(f"tabs: switched {index}")
         }),
     })
@@ -237,7 +246,8 @@ fn check_tabs(graph: ReactiveGraph) {
     let details_tab = tabs_keyed.row_at(1)
     assert(details_tab.role == Role.Tab)
     require_click(details_tab.on_click, "tab handler missing")()
-    assert_eq(graph.get_i64(active) orelse - 1, 1)
+    assert(graph.set_i64(active, next_tab.get()))
+    assert_eq(graph.peek_i64(active) orelse - 1, 1)
 
     let switched = Tabs(TabsProps {
         items: [
@@ -275,16 +285,18 @@ fn check_tabs(graph: ReactiveGraph) {
     println("tabs: panel Details body")
 }
 
-fn check_tree(graph: ReactiveGraph) {
+fn check_tree(mut graph: WriteCtx) {
     let expanded = graph.create_bool(false)
     let selected = graph.create_i64(-1)
+    let toggle_requested = UnsafeCell[bool].create(false)
+    let next_selection = UnsafeCell[i64].create(-1)
     let nodes = [
         TreeNode {
             id: 1,
             label: "Workspace",
             expanded: Rx.from_signal(expanded, false),
             on_toggle: Some(|| {
-                let _ = graph.set_bool(expanded, true)
+                toggle_requested.set(true)
             }),
             children: [
                 TreeNode {
@@ -302,7 +314,7 @@ fn check_tree(graph: ReactiveGraph) {
         indent: 16,
         row_height: 28,
         on_select: Some(|id: i64| {
-            let _ = graph.set_i64(selected, id)
+            next_selection.set(id)
             println(f"tree: selected {id}")
         }),
     })
@@ -319,8 +331,11 @@ fn check_tree(graph: ReactiveGraph) {
     assert(root.role == Role.TreeItem)
     assert_eq(root.style.padding.left, 0)
     require_click(root.on_click, "tree node handler missing")()
-    assert(graph.get_bool(expanded) orelse false)
-    assert_eq(graph.get_i64(selected) orelse - 1, 1)
+    assert(toggle_requested.get())
+    assert(graph.set_bool(expanded, true))
+    assert(graph.peek_bool(expanded) orelse false)
+    assert(graph.set_i64(selected, next_selection.get()))
+    assert_eq(graph.peek_i64(selected) orelse - 1, 1)
 
     let expanded_tree = Tree(TreeProps {
         nodes: [
@@ -368,9 +383,18 @@ fn check_tree(graph: ReactiveGraph) {
     println("tree: child indented 16")
 }
 
-fn check_data_table(graph: ReactiveGraph) {
+fn apply_sort(mut graph: WriteCtx, sort_column: SignalHandle, sort_ascending: SignalHandle, column: i64) {
+    let active = graph.peek_i64(sort_column) orelse - 1
+    let ascending = if active == column { !(graph.peek_bool(sort_ascending) orelse true) } else { true }
+    let _ = graph.set_i64(sort_column, column)
+    let _ = graph.set_bool(sort_ascending, ascending)
+    println(f"table: sort column={column} ascending={ascending}")
+}
+
+fn check_data_table(mut graph: WriteCtx) {
     let sort_column = graph.create_i64(-1)
     let sort_ascending = graph.create_bool(true)
+    let next_column = UnsafeCell[i64].create(-1)
     let rows = ListItems[TableRow].from_array[2]([
         TableRow { id: 10, cells: ["Alice", "42"] },
         TableRow { id: 11, cells: ["Bao", "37"] },
@@ -386,17 +410,7 @@ fn check_data_table(graph: ReactiveGraph) {
         sort_column: Rx.from_signal(sort_column, -1),
         sort_ascending: Rx.from_signal(sort_ascending, true),
         row_height: 36,
-        on_sort: Some(|column: i64| {
-            let active = graph.get_i64(sort_column) orelse - 1
-            let ascending = if active == column {
-                ! (graph.get_bool(sort_ascending) orelse true)
-            } else {
-                true
-            }
-            let _ = graph.set_i64(sort_column, column)
-            let _ = graph.set_bool(sort_ascending, ascending)
-            println(f"table: sort column={column} ascending={ascending}")
-        }),
+        on_sort: Some(|column: i64| next_column.set(column)),
         on_row_click: Some(|id: i64| println(f"table: row {id}")),
     })
     assert(table.role == Role.Table)
@@ -419,10 +433,12 @@ fn check_data_table(graph: ReactiveGraph) {
     let name_text = require_node(name_header.children.get(0), "table header text missing")
     assert_eq(require_text(name_text.text, "table header label missing"), "Name")
     require_click(name_header.on_click, "table sort handler missing")()
-    assert_eq(graph.get_i64(sort_column) orelse - 1, 0)
-    assert(graph.get_bool(sort_ascending) orelse false)
+    apply_sort(graph, sort_column, sort_ascending, next_column.get())
+    assert_eq(graph.peek_i64(sort_column) orelse - 1, 0)
+    assert(graph.peek_bool(sort_ascending) orelse false)
     require_click(name_header.on_click, "table sort handler missing")()
-    assert(! (graph.get_bool(sort_ascending) orelse true))
+    apply_sort(graph, sort_column, sort_ascending, next_column.get())
+    assert(! (graph.peek_bool(sort_ascending) orelse true))
 
     let sorted_table = DataTable(DataTableProps {
         columns: columns,
@@ -474,7 +490,7 @@ fn check_data_table(graph: ReactiveGraph) {
     println("table: header Name v and row Alice")
 }
 
-fn run(graph: ReactiveGraph) {
+fn run(graph: WriteCtx) {
     check_button(graph)
     check_dialog(graph)
     check_popover(graph)
@@ -485,18 +501,11 @@ fn run(graph: ReactiveGraph) {
 }
 
 fn main() {
-    let island = MutIsland[Option[ReactiveGraph]].create(1048576, None)
-    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
-        *root = Some(ReactiveGraph.create())
-    })
-    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
-        let graph = *root orelse {
-            assert_msg(false, "reactive island was not initialized")
-            return
-        }
-        run(graph)
+    let island = MutIsland[i64].create(1048576, 0)
+    island.with_mut(|_: ref mut i64| -> void {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(run)
         graph.destroy()
-        * root = None
     })
     island.destroy()
 }

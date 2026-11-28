@@ -1,12 +1,12 @@
-//! Single-engine-thread reactive storage. Create the graph in the UI's
-//! long-lived memory scope and keep it in that MutIsland's root. Run graph
-//! mutations in its mutable activation and destroy the graph before the island.
+//! Single-engine-thread reactive storage. Keep the graph owner in the UI's
+//! long-lived memory scope. Run mutations with that scope active so graph
+//! storage can grow there, and destroy the graph before releasing the scope.
 //!
 //! Handles are graph-local. Pass named callbacks and an explicit context that
 //! stays valid until the callback's owner is disposed. Flush once at the end
 //! of a frame, or use a batch to commit at the outermost end_batch.
 
-package std.ui
+package x.ui
 
 import std.collections.{SlotKey, SlotMap, Vec}
 
@@ -21,6 +21,12 @@ const CLEAN: u8 = 0
 const MAYBE_DIRTY: u8 = 1
 const DIRTY: u8 = 2
 const DISPOSED: u8 = 3
+
+enum MemoRead {
+    Cached,
+    Fresh,
+    Tracked,
+}
 
 enum ValueType {
     Int,
@@ -66,8 +72,8 @@ struct Edge {
 }
 
 struct Computation[T] {
-    compute: Option[@no_suspend fn(ReactiveGraph, i64) -> T] = None,
-    apply: Option[fn(ReactiveGraph, T, i64) -> void] = None,
+    compute: Option[@no_suspend fn(TrackCtx, i64) -> T] = None,
+    apply: Option[fn(WriteCtx, T, i64) -> void] = None,
     write: Option[fn(BindingSlot, T, i64) -> void] = None,
     ctx: i64,
 }
@@ -185,7 +191,7 @@ impl NodeHeader {
 
 // Values occupy native typed slots. In particular, the String slab preserves
 // inline String storage and borrows long payloads from the UI's memory scope.
-pub struct ReactiveGraph {
+struct GraphStorage {
     nodes: SlotMap[NodeHeader],
     owners: SlotMap[OwnerScope],
     edges: SlotMap[Edge],
@@ -207,11 +213,11 @@ pub struct ReactiveGraph {
     state: Vec[GraphState],
 }
 
-impl ReactiveGraph {
-    pub fn create() -> ReactiveGraph {
+impl GraphStorage {
+    fn create() -> GraphStorage {
         let state = Vec[GraphState].with_capacity(1)
         state.push(GraphState {})
-        return ReactiveGraph {
+        return GraphStorage {
             nodes: SlotMap[NodeHeader].create(),
             owners: SlotMap[OwnerScope].create(),
             edges: SlotMap[Edge].create(),
@@ -235,10 +241,10 @@ impl ReactiveGraph {
     }
 
     // Destroy once, before releasing the containing memory scope.
-    pub fn destroy(self) -> void {
+    fn destroy(self) -> void {
         let phase = self.state.index_get(0)
         assert_msg(!self.is_in_compute_phase() && !phase.flushing, "cannot destroy an active graph")
-        let ReactiveGraph {
+        let GraphStorage {
             nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
             lost: lost, dirty: dirty, ready: ready, bindings: bindings,
             async_ready: async_ready, completions: completions,
@@ -268,11 +274,11 @@ impl ReactiveGraph {
         state.destroy()
     }
 
-    @no_suspend pub fn active_bindings(self) -> i64 { return self.bindings.len() }
-    @no_suspend pub fn active_edges(self) -> i64 { return self.edges.len() }
-    @no_suspend pub fn active_nodes(self) -> i64 { return self.nodes.len() }
-    @no_suspend pub fn active_owners(self) -> i64 { return self.owners.len() }
-    @no_suspend pub fn is_in_compute_phase(self) -> bool {
+    @no_suspend fn active_bindings(self) -> i64 { return self.bindings.len() }
+    @no_suspend fn active_edges(self) -> i64 { return self.edges.len() }
+    @no_suspend fn active_nodes(self) -> i64 { return self.nodes.len() }
+    @no_suspend fn active_owners(self) -> i64 { return self.owners.len() }
+    @no_suspend fn is_in_compute_phase(self) -> bool {
         return self.state.index_get(0).tracking != NO_LINK
     }
 
@@ -287,7 +293,7 @@ impl ReactiveGraph {
         let _ = self.owners.set(linked_slot(self.owners, index), owner)
     }
 
-    @no_suspend pub fn push_owner(self) -> OwnerHandle {
+    @no_suspend fn push_owner(self) -> OwnerHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
         let mut state = self.state.index_get(0)
         let mut owner = OwnerScope { parent: state.owner }
@@ -313,7 +319,7 @@ impl ReactiveGraph {
         return OwnerHandle { idx: index as u32, generation: owner.generation }
     }
 
-    @no_suspend pub fn pop_owner(self) -> void {
+    @no_suspend fn pop_owner(self) -> void {
         if self.is_in_compute_phase() { return }
         let mut state = self.state.index_get(0)
         if state.owner == NO_LINK { return }
@@ -338,7 +344,7 @@ impl ReactiveGraph {
         }
     }
 
-    @no_suspend pub fn dispose_owner(self, handle: OwnerHandle) -> bool {
+    @no_suspend fn dispose_owner(self, handle: OwnerHandle) -> bool {
         if self.is_in_compute_phase() { return false }
         let key = graph_slot(handle.idx, handle.generation)
         if !self.owners.contains_key(key) { return false }
@@ -457,10 +463,11 @@ impl ReactiveGraph {
         handle: SignalHandle,
         slab: SlotMap[T],
         value_type: ValueType,
+        tracked: bool,
     ) -> Option[T] {
         let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return None }
         if node.kind != NODE_SIGNAL || node.value_type != value_type { return None }
-        self.track_read(handle.idx as i32, node)
+        if tracked { self.track_read(handle.idx as i32, node) }
         return slab.get(node.value_key())
     }
 
@@ -481,57 +488,9 @@ impl ReactiveGraph {
         self.invalidate_subscribers(handle.idx as i32)
         return true
     }
-
-    @no_suspend pub fn create_i64(self, value: i64) -> SignalHandle {
-        return self.create_signal_value(self.i64_slab, ValueType.Int, value)
-    }
-
-    @no_suspend pub fn create_f64(self, value: f64) -> SignalHandle {
-        return self.create_signal_value(self.f64_slab, ValueType.Float, value)
-    }
-
-    @no_suspend pub fn create_bool(self, value: bool) -> SignalHandle {
-        return self.create_signal_value(self.bool_slab, ValueType.Bool, value)
-    }
-
-    @no_suspend pub fn create_str(self, value: String) -> SignalHandle {
-        return self.create_signal_value(self.str_slab, ValueType.Str, value)
-    }
-
-    @no_suspend pub fn get_i64(self, handle: SignalHandle) -> Option[i64] {
-        return self.read_signal(handle, self.i64_slab, ValueType.Int)
-    }
-
-    @no_suspend pub fn get_f64(self, handle: SignalHandle) -> Option[f64] {
-        return self.read_signal(handle, self.f64_slab, ValueType.Float)
-    }
-
-    @no_suspend pub fn get_bool(self, handle: SignalHandle) -> Option[bool] {
-        return self.read_signal(handle, self.bool_slab, ValueType.Bool)
-    }
-
-    @no_suspend pub fn get_str(self, handle: SignalHandle) -> Option[String] {
-        return self.read_signal(handle, self.str_slab, ValueType.Str)
-    }
-
-    @no_suspend pub fn set_i64(self, handle: SignalHandle, value: i64) -> bool {
-        return self.write_signal(handle, self.i64_slab, ValueType.Int, value)
-    }
-
-    @no_suspend pub fn set_f64(self, handle: SignalHandle, value: f64) -> bool {
-        return self.write_signal(handle, self.f64_slab, ValueType.Float, value)
-    }
-
-    @no_suspend pub fn set_bool(self, handle: SignalHandle, value: bool) -> bool {
-        return self.write_signal(handle, self.bool_slab, ValueType.Bool, value)
-    }
-
-    @no_suspend pub fn set_str(self, handle: SignalHandle, value: String) -> bool {
-        return self.write_signal(handle, self.str_slab, ValueType.Str, value)
-    }
 }
 
-impl ReactiveGraph {
+impl GraphStorage {
     @no_suspend fn node_at(self, index: i32) -> NodeHeader {
         return self.nodes.get(linked_slot(self.nodes, index)) orelse {
             assert_msg(false, "missing reactive node")
@@ -781,7 +740,7 @@ impl ReactiveGraph {
         let key = node.value_key()
         let old = slab.get(key) orelse { return false }
         let compute = op.compute orelse { return false }
-        let value = compute(self, op.ctx)
+        let value = compute(TrackCtx { graph: self }, op.ctx)
         if node.version != 0 && old.reactive_equal(value) { return false }
         let _ = slab.set(key, value)
         return true
@@ -812,77 +771,20 @@ impl ReactiveGraph {
         handle: MemoHandle,
         slab: SlotMap[T],
         value_type: ValueType,
+        mode: MemoRead,
     ) -> Option[T] {
         let key = graph_slot(handle.idx, handle.generation)
         let node = self.nodes.get(key) orelse { return None }
         if node.kind != NODE_MEMO || node.value_type != value_type { return None }
-        if !self.is_in_compute_phase() { self.propagate_lost_dependencies() }
+        if mode == MemoRead.Cached && node.version == 0 { return None }
         let index = handle.idx as i32
-        self.refresh_memo(index)
-        self.track_read(index, self.node_at(index))
+        if mode != MemoRead.Cached {
+            if !self.is_in_compute_phase() { self.propagate_lost_dependencies() }
+            self.refresh_memo(index)
+        }
+        if mode == MemoRead.Tracked { self.track_read(index, self.node_at(index)) }
         return slab.get(node.value_key())
     }
-}
-
-// Use named compute functions with explicit context to keep the update path
-// free of closure allocation. Reads of signals and memos track automatically.
-impl ReactiveGraph {
-    @no_suspend pub fn create_memo(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> i64, ctx: i64,
-    ) -> MemoHandle {
-        let key = self.register_value(
-            NODE_MEMO, self.i64_slab, ValueType.Int, 0, self.i64_computations,
-            Computation[i64] { compute: Some(compute), ctx: ctx },
-        )
-        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
-    }
-
-    @no_suspend pub fn create_memo_f64(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> f64, ctx: i64,
-    ) -> MemoHandle {
-        let key = self.register_value(
-            NODE_MEMO, self.f64_slab, ValueType.Float, 0.0, self.f64_computations,
-            Computation[f64] { compute: Some(compute), ctx: ctx },
-        )
-        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
-    }
-
-    @no_suspend pub fn create_memo_bool(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> bool, ctx: i64,
-    ) -> MemoHandle {
-        let key = self.register_value(
-            NODE_MEMO, self.bool_slab, ValueType.Bool, false, self.bool_computations,
-            Computation[bool] { compute: Some(compute), ctx: ctx },
-        )
-        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
-    }
-
-    @no_suspend pub fn create_memo_str(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> String, ctx: i64,
-    ) -> MemoHandle {
-        let key = self.register_value(
-            NODE_MEMO, self.str_slab, ValueType.Str, "", self.str_computations,
-            Computation[String] { compute: Some(compute), ctx: ctx },
-        )
-        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
-    }
-
-    @no_suspend pub fn pull_memo(self, handle: MemoHandle) -> Option[i64] {
-        return self.read_memo(handle, self.i64_slab, ValueType.Int)
-    }
-
-    @no_suspend pub fn pull_memo_f64(self, handle: MemoHandle) -> Option[f64] {
-        return self.read_memo(handle, self.f64_slab, ValueType.Float)
-    }
-
-    @no_suspend pub fn pull_memo_bool(self, handle: MemoHandle) -> Option[bool] {
-        return self.read_memo(handle, self.bool_slab, ValueType.Bool)
-    }
-
-    @no_suspend pub fn pull_memo_str(self, handle: MemoHandle) -> Option[String] {
-        return self.read_memo(handle, self.str_slab, ValueType.Str)
-    }
-
 }
 
 impl NodeQueue {
@@ -949,7 +851,7 @@ impl NodeQueue {
     }
 }
 
-impl ReactiveGraph {
+impl GraphStorage {
     @no_suspend fn enqueue_leaf(self, index: i32) -> void {
         let mut node = self.node_at(index)
         if node.dirty_entry != NO_LINK { return }
@@ -966,7 +868,7 @@ impl ReactiveGraph {
         return EffectHandle { idx: key.index as u32, generation: key.generation as u32 }
     }
 
-    @no_suspend pub fn effect_is_live(self, handle: EffectHandle) -> bool {
+    @no_suspend fn effect_is_live(self, handle: EffectHandle) -> bool {
         let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return false }
         return node.kind == NODE_EFFECT
     }
@@ -1001,7 +903,7 @@ impl ReactiveGraph {
         return Some(BindingHandle { idx: index as u32, generation: node.generation })
     }
 
-    @no_suspend pub fn binding_slot(self, handle: BindingHandle) -> Option[BindingSlot] {
+    @no_suspend fn binding_slot(self, handle: BindingHandle) -> Option[BindingSlot] {
         let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return None }
         if node.kind != NODE_BINDING { return None }
         return self.bindings.get(node.binding)
@@ -1078,7 +980,7 @@ impl ReactiveGraph {
         let value = slab.get(node.value_key()) orelse { return }
         if node.kind == NODE_EFFECT {
             let apply = op.apply orelse { return }
-            apply(self, value, op.ctx)
+            apply(WriteCtx { graph: self }, value, op.ctx)
         } else {
             let binding = self.bindings.get(node.binding) orelse { return }
             let write = op.write orelse { return }
@@ -1086,7 +988,7 @@ impl ReactiveGraph {
         }
     }
 
-    @no_suspend pub fn begin_batch(self) -> void {
+    @no_suspend fn begin_batch(self) -> void {
         if self.is_in_compute_phase() { return }
         let mut state = self.state.index_get(0)
         state.batch_depth += 1
@@ -1094,7 +996,7 @@ impl ReactiveGraph {
     }
 
     // Only the outermost end commits. Unbatched writes coalesce until flush_frame.
-    pub fn end_batch(self) -> bool {
+    fn end_batch(self) -> bool {
         if self.is_in_compute_phase() { return false }
         let mut state = self.state.index_get(0)
         if state.batch_depth == 0 { return false }
@@ -1105,7 +1007,7 @@ impl ReactiveGraph {
 
     // True if this commit processed pending completions or leaves. Apply writes become
     // inputs to the next commit, so every leaf runs at most once per frame.
-    pub fn flush_frame(self) -> bool {
+    fn flush_frame(self) -> bool {
         let mut state = self.state.index_get(0)
         if state.tracking != NO_LINK || state.batch_depth != 0 || state.flushing { return false }
 
@@ -1132,100 +1034,12 @@ impl ReactiveGraph {
         return true
     }
 
-    pub fn flush_dirty_bindings(self) -> bool { return self.flush_frame() }
 }
 
-impl ReactiveGraph {
-    @no_suspend pub fn create_effect(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> i64,
-        apply: fn(ReactiveGraph, i64, i64) -> void, ctx: i64,
-    ) -> EffectHandle {
-        return self.register_effect(
-            self.i64_slab, ValueType.Int, 0, self.i64_computations,
-            Computation[i64] { compute: Some(compute), apply: Some(apply), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn create_effect_f64(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> f64,
-        apply: fn(ReactiveGraph, f64, i64) -> void, ctx: i64,
-    ) -> EffectHandle {
-        return self.register_effect(
-            self.f64_slab, ValueType.Float, 0.0, self.f64_computations,
-            Computation[f64] { compute: Some(compute), apply: Some(apply), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn create_effect_bool(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> bool,
-        apply: fn(ReactiveGraph, bool, i64) -> void, ctx: i64,
-    ) -> EffectHandle {
-        return self.register_effect(
-            self.bool_slab, ValueType.Bool, false, self.bool_computations,
-            Computation[bool] { compute: Some(compute), apply: Some(apply), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn create_effect_str(
-        self, compute: @no_suspend fn(ReactiveGraph, i64) -> String,
-        apply: fn(ReactiveGraph, String, i64) -> void, ctx: i64,
-    ) -> EffectHandle {
-        return self.register_effect(
-            self.str_slab, ValueType.Str, "", self.str_computations,
-            Computation[String] { compute: Some(compute), apply: Some(apply), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn bind_i64(
-        self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
-        write: fn(BindingSlot, i64, i64) -> void, ctx: i64,
-    ) -> Option[BindingHandle] {
-        return self.register_binding(
-            source, target, prop_id, dirty_tier,
-            self.i64_slab, ValueType.Int, 0, self.i64_computations,
-            Computation[i64] { write: Some(write), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn bind_f64(
-        self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
-        write: fn(BindingSlot, f64, i64) -> void, ctx: i64,
-    ) -> Option[BindingHandle] {
-        return self.register_binding(
-            source, target, prop_id, dirty_tier,
-            self.f64_slab, ValueType.Float, 0.0, self.f64_computations,
-            Computation[f64] { write: Some(write), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn bind_bool(
-        self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
-        write: fn(BindingSlot, bool, i64) -> void, ctx: i64,
-    ) -> Option[BindingHandle] {
-        return self.register_binding(
-            source, target, prop_id, dirty_tier,
-            self.bool_slab, ValueType.Bool, false, self.bool_computations,
-            Computation[bool] { write: Some(write), ctx: ctx },
-        )
-    }
-
-    @no_suspend pub fn bind_str(
-        self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
-        write: fn(BindingSlot, String, i64) -> void, ctx: i64,
-    ) -> Option[BindingHandle] {
-        return self.register_binding(
-            source, target, prop_id, dirty_tier,
-            self.str_slab, ValueType.Str, "", self.str_computations,
-            Computation[String] { write: Some(write), ctx: ctx },
-        )
-    }
-
-}
-
-impl ReactiveGraph {
+impl GraphStorage {
     // Start or supersede a request for an owned signal. The previous value
     // remains visible until a valid completion commits in flush_frame.
-    @no_suspend pub fn begin_async(self, signal: SignalHandle) -> Option[AsyncSignal] {
+    @no_suspend fn begin_async(self, signal: SignalHandle) -> Option[AsyncSignal] {
         if self.is_in_compute_phase() { return None }
         let key = graph_slot(signal.idx, signal.generation)
         let mut node = self.nodes.get(key) orelse { return None }
@@ -1311,10 +1125,10 @@ impl ReactiveGraph {
                     node.pending_completion = SlotKey { index: -1, generation: 0 }
                     self.save_node(request.signal.idx as i32, node)
                     match completion.value {
-                        .Int(value) => { let _ = self.set_i64(request.signal, value) },
-                        .Float(value) => { let _ = self.set_f64(request.signal, value) },
-                        .Bool(value) => { let _ = self.set_bool(request.signal, value) },
-                        .Str(value) => { let _ = self.set_str(request.signal, value) },
+                        .Int(value) => { let _ = self.write_signal(request.signal, self.i64_slab, ValueType.Int, value) },
+                        .Float(value) => { let _ = self.write_signal(request.signal, self.f64_slab, ValueType.Float, value) },
+                        .Bool(value) => { let _ = self.write_signal(request.signal, self.bool_slab, ValueType.Bool, value) },
+                        .Str(value) => { let _ = self.write_signal(request.signal, self.str_slab, ValueType.Str, value) },
                     }
                 },
                 None => {},
@@ -1324,19 +1138,396 @@ impl ReactiveGraph {
         return pending
     }
 
-    @no_suspend pub fn complete_i64(self, request: AsyncSignal, value: i64) -> bool {
-        return self.queue_completion(request, ValueType.Int, CompletionValue.Int(value))
+}
+
+// Keel borrows plain parameters for reads and uses mut receivers for writes.
+// The capabilities are stack-only views over the graph's interior-mutable
+// storage. The unique owner prevents a stored callback from capturing a copy
+// of the graph as another route to a writer.
+@unique
+pub struct ReactiveGraph {
+    graph: GraphStorage,
+}
+
+@view
+pub struct TrackCtx {
+    graph: GraphStorage,
+}
+
+@view
+pub struct ReadCtx {
+    graph: GraphStorage,
+}
+
+@view
+pub struct WriteCtx {
+    graph: GraphStorage,
+}
+
+impl ReactiveGraph {
+    pub fn create() -> ReactiveGraph {
+        return ReactiveGraph { graph: GraphStorage.create() }
     }
 
-    @no_suspend pub fn complete_f64(self, request: AsyncSignal, value: f64) -> bool {
-        return self.queue_completion(request, ValueType.Float, CompletionValue.Float(value))
+    pub fn destroy(move self) -> void {
+        let ReactiveGraph { graph: graph } = move self
+        graph.destroy()
     }
 
-    @no_suspend pub fn complete_bool(self, request: AsyncSignal, value: bool) -> bool {
-        return self.queue_completion(request, ValueType.Bool, CompletionValue.Bool(value))
+    @effects_of(action)
+    pub fn with_write(mut self, action: fn(WriteCtx) -> void) -> void {
+        action(WriteCtx { graph: self.graph })
     }
 
-    @no_suspend pub fn complete_str(self, request: AsyncSignal, value: String) -> bool {
-        return self.queue_completion(request, ValueType.Str, CompletionValue.Str(value))
+    @effects_of(action)
+    pub fn with_read(self, action: fn(ReadCtx) -> void) -> void {
+        action(ReadCtx { graph: self.graph })
+    }
+}
+
+impl TrackCtx {
+    @no_suspend pub fn get_i64(self, handle: SignalHandle) -> Option[i64] {
+        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, true)
+    }
+
+    @no_suspend pub fn pull_memo(self, handle: MemoHandle) -> Option[i64] {
+        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Tracked)
+    }
+
+    @no_suspend pub fn get_f64(self, handle: SignalHandle) -> Option[f64] {
+        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, true)
+    }
+
+    @no_suspend pub fn pull_memo_f64(self, handle: MemoHandle) -> Option[f64] {
+        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Tracked)
+    }
+
+    @no_suspend pub fn get_bool(self, handle: SignalHandle) -> Option[bool] {
+        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, true)
+    }
+
+    @no_suspend pub fn pull_memo_bool(self, handle: MemoHandle) -> Option[bool] {
+        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Tracked)
+    }
+
+    @no_suspend pub fn get_str(self, handle: SignalHandle) -> Option[String] {
+        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, true)
+    }
+
+    @no_suspend pub fn pull_memo_str(self, handle: MemoHandle) -> Option[String] {
+        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Tracked)
+    }
+
+    @no_suspend pub fn is_in_compute_phase(self) -> bool { return self.graph.is_in_compute_phase() }
+
+    @no_suspend @effects_of(action)
+    pub fn with_read(self, action: @no_suspend fn(ReadCtx) -> void) -> void {
+        action(ReadCtx { graph: self.graph })
+    }
+}
+
+// Memo peeks return the last computed value, even when it is dirty.
+impl ReadCtx {
+    @no_suspend pub fn peek_i64(self, handle: SignalHandle) -> Option[i64] {
+        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, false)
+    }
+
+    @no_suspend pub fn peek_memo(self, handle: MemoHandle) -> Option[i64] {
+        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Cached)
+    }
+
+    @no_suspend pub fn peek_f64(self, handle: SignalHandle) -> Option[f64] {
+        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, false)
+    }
+
+    @no_suspend pub fn peek_memo_f64(self, handle: MemoHandle) -> Option[f64] {
+        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Cached)
+    }
+
+    @no_suspend pub fn peek_bool(self, handle: SignalHandle) -> Option[bool] {
+        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, false)
+    }
+
+    @no_suspend pub fn peek_memo_bool(self, handle: MemoHandle) -> Option[bool] {
+        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Cached)
+    }
+
+    @no_suspend pub fn peek_str(self, handle: SignalHandle) -> Option[String] {
+        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, false)
+    }
+
+    @no_suspend pub fn peek_memo_str(self, handle: MemoHandle) -> Option[String] {
+        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Cached)
+    }
+
+    @no_suspend pub fn active_bindings(self) -> i64 { return self.graph.active_bindings() }
+
+    @no_suspend pub fn active_edges(self) -> i64 { return self.graph.active_edges() }
+
+    @no_suspend pub fn active_nodes(self) -> i64 { return self.graph.active_nodes() }
+
+    @no_suspend pub fn active_owners(self) -> i64 { return self.graph.active_owners() }
+
+    @no_suspend pub fn is_in_compute_phase(self) -> bool { return self.graph.is_in_compute_phase() }
+
+    @no_suspend pub fn effect_is_live(self, handle: EffectHandle) -> bool { return self.graph.effect_is_live(handle) }
+
+    @no_suspend pub fn binding_slot(self, handle: BindingHandle) -> Option[BindingSlot] { return self.graph.binding_slot(handle) }
+}
+
+// Use named compute functions with explicit context to keep the update path
+// free of closure allocation. Refreshing a memo here adds no dependency.
+impl WriteCtx {
+    @no_suspend pub fn push_owner(mut self) -> OwnerHandle {
+        return self.graph.push_owner()
+    }
+
+    @no_suspend pub fn pop_owner(mut self) -> void {
+        return self.graph.pop_owner()
+    }
+
+    @no_suspend pub fn dispose_owner(mut self, handle: OwnerHandle) -> bool {
+        return self.graph.dispose_owner(handle)
+    }
+
+    @no_suspend pub fn begin_batch(mut self) -> void {
+        return self.graph.begin_batch()
+    }
+
+    pub fn end_batch(mut self) -> bool {
+        return self.graph.end_batch()
+    }
+
+    pub fn flush_frame(mut self) -> bool {
+        return self.graph.flush_frame()
+    }
+
+    pub fn flush_dirty_bindings(mut self) -> bool { return self.graph.flush_frame() }
+
+    @no_suspend pub fn begin_async(mut self, signal: SignalHandle) -> Option[AsyncSignal] {
+        return self.graph.begin_async(signal)
+    }
+
+    @no_suspend pub fn create_i64(mut self, value: i64) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.i64_slab, ValueType.Int, value)
+    }
+
+    @no_suspend pub fn set_i64(mut self, handle: SignalHandle, value: i64) -> bool {
+        return self.graph.write_signal(handle, self.graph.i64_slab, ValueType.Int, value)
+    }
+
+    @no_suspend pub fn create_memo(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> i64, ctx: i64,
+    ) -> MemoHandle {
+        let key = self.graph.register_value(
+            NODE_MEMO, self.graph.i64_slab, ValueType.Int, 0, self.graph.i64_computations,
+            Computation[i64] { compute: Some(compute), ctx: ctx },
+        )
+        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend pub fn create_effect(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> i64,
+        apply: fn(WriteCtx, i64, i64) -> void, ctx: i64,
+    ) -> EffectHandle {
+        return self.graph.register_effect(
+            self.graph.i64_slab, ValueType.Int, 0, self.graph.i64_computations,
+            Computation[i64] { compute: Some(compute), apply: Some(apply), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn bind_i64(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: fn(BindingSlot, i64, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier,
+            self.graph.i64_slab, ValueType.Int, 0, self.graph.i64_computations,
+            Computation[i64] { write: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn complete_i64(mut self, request: AsyncSignal, value: i64) -> bool {
+        return self.graph.queue_completion(request, ValueType.Int, CompletionValue.Int(value))
+    }
+
+    @no_suspend pub fn create_f64(mut self, value: f64) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.f64_slab, ValueType.Float, value)
+    }
+
+    @no_suspend pub fn set_f64(mut self, handle: SignalHandle, value: f64) -> bool {
+        return self.graph.write_signal(handle, self.graph.f64_slab, ValueType.Float, value)
+    }
+
+    @no_suspend pub fn create_memo_f64(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> f64, ctx: i64,
+    ) -> MemoHandle {
+        let key = self.graph.register_value(
+            NODE_MEMO, self.graph.f64_slab, ValueType.Float, 0.0, self.graph.f64_computations,
+            Computation[f64] { compute: Some(compute), ctx: ctx },
+        )
+        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend pub fn create_effect_f64(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> f64,
+        apply: fn(WriteCtx, f64, i64) -> void, ctx: i64,
+    ) -> EffectHandle {
+        return self.graph.register_effect(
+            self.graph.f64_slab, ValueType.Float, 0.0, self.graph.f64_computations,
+            Computation[f64] { compute: Some(compute), apply: Some(apply), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn bind_f64(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: fn(BindingSlot, f64, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier,
+            self.graph.f64_slab, ValueType.Float, 0.0, self.graph.f64_computations,
+            Computation[f64] { write: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn complete_f64(mut self, request: AsyncSignal, value: f64) -> bool {
+        return self.graph.queue_completion(request, ValueType.Float, CompletionValue.Float(value))
+    }
+
+    @no_suspend pub fn create_bool(mut self, value: bool) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.bool_slab, ValueType.Bool, value)
+    }
+
+    @no_suspend pub fn set_bool(mut self, handle: SignalHandle, value: bool) -> bool {
+        return self.graph.write_signal(handle, self.graph.bool_slab, ValueType.Bool, value)
+    }
+
+    @no_suspend pub fn create_memo_bool(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> bool, ctx: i64,
+    ) -> MemoHandle {
+        let key = self.graph.register_value(
+            NODE_MEMO, self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
+            Computation[bool] { compute: Some(compute), ctx: ctx },
+        )
+        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend pub fn create_effect_bool(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> bool,
+        apply: fn(WriteCtx, bool, i64) -> void, ctx: i64,
+    ) -> EffectHandle {
+        return self.graph.register_effect(
+            self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
+            Computation[bool] { compute: Some(compute), apply: Some(apply), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn bind_bool(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: fn(BindingSlot, bool, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier,
+            self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
+            Computation[bool] { write: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn complete_bool(mut self, request: AsyncSignal, value: bool) -> bool {
+        return self.graph.queue_completion(request, ValueType.Bool, CompletionValue.Bool(value))
+    }
+
+    @no_suspend pub fn create_str(mut self, value: String) -> SignalHandle {
+        return self.graph.create_signal_value(self.graph.str_slab, ValueType.Str, value)
+    }
+
+    @no_suspend pub fn set_str(mut self, handle: SignalHandle, value: String) -> bool {
+        return self.graph.write_signal(handle, self.graph.str_slab, ValueType.Str, value)
+    }
+
+    @no_suspend pub fn create_memo_str(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> String, ctx: i64,
+    ) -> MemoHandle {
+        let key = self.graph.register_value(
+            NODE_MEMO, self.graph.str_slab, ValueType.Str, "", self.graph.str_computations,
+            Computation[String] { compute: Some(compute), ctx: ctx },
+        )
+        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend pub fn create_effect_str(
+        mut self, compute: @no_suspend fn(TrackCtx, i64) -> String,
+        apply: fn(WriteCtx, String, i64) -> void, ctx: i64,
+    ) -> EffectHandle {
+        return self.graph.register_effect(
+            self.graph.str_slab, ValueType.Str, "", self.graph.str_computations,
+            Computation[String] { compute: Some(compute), apply: Some(apply), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn bind_str(
+        mut self, source: BindingSource, target: u32, prop_id: u32, dirty_tier: u8,
+        write: fn(BindingSlot, String, i64) -> void, ctx: i64,
+    ) -> Option[BindingHandle] {
+        return self.graph.register_binding(
+            source, target, prop_id, dirty_tier,
+            self.graph.str_slab, ValueType.Str, "", self.graph.str_computations,
+            Computation[String] { write: Some(write), ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn complete_str(mut self, request: AsyncSignal, value: String) -> bool {
+        return self.graph.queue_completion(request, ValueType.Str, CompletionValue.Str(value))
+    }
+
+    @no_suspend pub fn refresh_memo(mut self, handle: MemoHandle) -> Option[i64] {
+        return self.graph.read_memo(handle, self.graph.i64_slab, ValueType.Int, MemoRead.Fresh)
+    }
+
+    @no_suspend pub fn refresh_memo_f64(mut self, handle: MemoHandle) -> Option[f64] {
+        return self.graph.read_memo(handle, self.graph.f64_slab, ValueType.Float, MemoRead.Fresh)
+    }
+
+    @no_suspend pub fn refresh_memo_bool(mut self, handle: MemoHandle) -> Option[bool] {
+        return self.graph.read_memo(handle, self.graph.bool_slab, ValueType.Bool, MemoRead.Fresh)
+    }
+
+    @no_suspend pub fn refresh_memo_str(mut self, handle: MemoHandle) -> Option[String] {
+        return self.graph.read_memo(handle, self.graph.str_slab, ValueType.Str, MemoRead.Fresh)
+    }
+
+    @no_suspend pub fn peek_i64(self, handle: SignalHandle) -> Option[i64] {
+        return self.graph.read_signal(handle, self.graph.i64_slab, ValueType.Int, false)
+    }
+
+    @no_suspend pub fn peek_f64(self, handle: SignalHandle) -> Option[f64] {
+        return self.graph.read_signal(handle, self.graph.f64_slab, ValueType.Float, false)
+    }
+
+    @no_suspend pub fn peek_bool(self, handle: SignalHandle) -> Option[bool] {
+        return self.graph.read_signal(handle, self.graph.bool_slab, ValueType.Bool, false)
+    }
+
+    @no_suspend pub fn peek_str(self, handle: SignalHandle) -> Option[String] {
+        return self.graph.read_signal(handle, self.graph.str_slab, ValueType.Str, false)
+    }
+
+    @no_suspend pub fn active_bindings(self) -> i64 { return self.graph.active_bindings() }
+
+    @no_suspend pub fn active_edges(self) -> i64 { return self.graph.active_edges() }
+
+    @no_suspend pub fn active_nodes(self) -> i64 { return self.graph.active_nodes() }
+
+    @no_suspend pub fn active_owners(self) -> i64 { return self.graph.active_owners() }
+
+    @no_suspend pub fn is_in_compute_phase(self) -> bool { return self.graph.is_in_compute_phase() }
+
+    @no_suspend pub fn effect_is_live(self, handle: EffectHandle) -> bool { return self.graph.effect_is_live(handle) }
+
+    @no_suspend pub fn binding_slot(self, handle: BindingHandle) -> Option[BindingSlot] { return self.graph.binding_slot(handle) }
+
+    @effects_of(action)
+    pub fn with_read(self, action: fn(ReadCtx) -> void) -> void {
+        action(ReadCtx { graph: self.graph })
     }
 }

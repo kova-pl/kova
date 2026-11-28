@@ -1,7 +1,7 @@
 import std.mem.{MutIsland}
-import std.ui.{
+import x.ui.{
     AsyncSignal, BindingHandle, BindingSlot, BindingSource, DIRTY_LAYOUT, DIRTY_PAINT,
-    EffectHandle, MemoHandle, OwnerHandle, ReactiveGraph, SignalHandle,
+    EffectHandle, MemoHandle, OwnerHandle, ReactiveGraph, ReadCtx, Rx, SignalHandle, TrackCtx, WriteCtx,
 }
 
 @no_alloc @no_suspend
@@ -16,17 +16,17 @@ struct Diamond {
     shown: i64 = 0,
 }
 
-@no_suspend fn twice(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn twice(graph: TrackCtx, ctx: i64) -> i64 {
     let diamond = unsafe { ptr_load[Diamond](ctx, 0) }
     return (graph.get_i64(diamond.input) orelse - 1) * 2
 }
 
-@no_suspend fn thrice(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn thrice(graph: TrackCtx, ctx: i64) -> i64 {
     let diamond = unsafe { ptr_load[Diamond](ctx, 0) }
     return (graph.get_i64(diamond.input) orelse - 1) * 3
 }
 
-@no_suspend fn sum_branches(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn sum_branches(graph: TrackCtx, ctx: i64) -> i64 {
     let mut diamond = unsafe { ptr_load[Diamond](ctx, 0) }
     let left = graph.pull_memo(diamond.left) orelse - 1
     let right = graph.pull_memo(diamond.right) orelse - 1
@@ -47,7 +47,7 @@ fn draw_diamond(slot: BindingSlot, value: i64, ctx: i64) {
     unsafe { ptr_store[Diamond](ctx, 0, diamond) }
 }
 
-fn check_diamond(graph: ReactiveGraph) {
+fn check_diamond(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let ctx = keel_typed_alloc_raw[Diamond](1)
     let input = graph.create_i64(1)
@@ -56,16 +56,27 @@ fn check_diamond(graph: ReactiveGraph) {
     let sum = graph.create_memo(sum_branches, ctx)
     unsafe { ptr_store[Diamond](ctx, 0, Diamond { input: input, left: left, right: right }) }
     let binding = graph.bind_i64(BindingSource.Memo(sum), 31, 2, DIRTY_LAYOUT, draw_diamond, ctx)
-    assert(binding.is_some())
-    assert_eq(graph.active_edges(), 1)
+    let slot = binding orelse {
+        assert_msg(false, "missing diamond binding")
+        return
+    }
+    graph.with_read(|read: ReadCtx| {
+        assert(read.peek_memo(sum).is_none())
+        assert(read.binding_slot(slot).is_some())
+        assert_eq(read.active_edges(), 1)
+    })
     assert(graph.flush_frame())
     assert_eq(graph.active_edges(), 5)
 
     assert(graph.set_i64(input, 7))
     assert_eq(unsafe { ptr_load[Diamond](ctx, 0) }.runs, 1)
     assert_eq(unsafe { ptr_load[Diamond](ctx, 0) }.shown, 5)
+    graph.with_read(|read: ReadCtx| {
+        assert_eq(read.peek_i64(input) orelse - 1, 7)
+        assert_eq(read.peek_memo(sum) orelse - 1, 5)
+    })
     assert(graph.flush_frame())
-    assert_eq(graph.pull_memo(sum) orelse - 1, 35)
+    assert_eq(graph.refresh_memo(sum) orelse - 1, 35)
     let diamond = unsafe { ptr_load[Diamond](ctx, 0) }
     assert_eq(diamond.runs, 2)
     assert_eq(diamond.writes, 2)
@@ -73,7 +84,7 @@ fn check_diamond(graph: ReactiveGraph) {
     assert_eq(graph.active_edges(), 5)
     assert(!graph.flush_frame())
     assert(graph.dispose_owner(owner))
-    assert(graph.pull_memo(sum).is_none())
+    assert(graph.refresh_memo(sum).is_none())
     println("diamond pulled once with consistent branches")
 }
 
@@ -85,12 +96,12 @@ struct Totals {
     shown: i64 = 0,
 }
 
-@no_suspend fn whole_dollars(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn whole_dollars(graph: TrackCtx, ctx: i64) -> i64 {
     let totals = unsafe { ptr_load[Totals](ctx, 0) }
     return (graph.get_i64(totals.cents) orelse - 1) / 100
 }
 
-@no_suspend fn display_total(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn display_total(graph: TrackCtx, ctx: i64) -> i64 {
     let mut totals = unsafe { ptr_load[Totals](ctx, 0) }
     totals.display_runs += 1
     unsafe { ptr_store[Totals](ctx, 0, totals) }
@@ -105,7 +116,7 @@ fn draw_total(slot: BindingSlot, value: i64, ctx: i64) {
     unsafe { ptr_store[Totals](ctx, 0, totals) }
 }
 
-fn check_cutoff_and_batch(graph: ReactiveGraph) {
+fn check_cutoff_and_batch(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let ctx = keel_typed_alloc_raw[Totals](1)
     let cents = graph.create_i64(101)
@@ -160,24 +171,20 @@ struct EffectProbe {
     shown: i64 = -1,
 }
 
-@no_suspend fn compute_effect(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn compute_effect(graph: TrackCtx, ctx: i64) -> i64 {
     let mut p = unsafe { ptr_load[EffectProbe](ctx, 0) }
-    assert(graph.is_in_compute_phase())
+    graph.with_read(|read: ReadCtx| { assert(read.is_in_compute_phase()) })
     let previous = graph.get_i64(p.input) orelse - 1
-    assert(!graph.set_i64(p.input, 999))
-    assert(!graph.set_bool(p.untracked, true))
-    assert(!graph.set_f64(p.decimal, 7.25))
-    assert(!graph.set_str(p.text, "forbidden"))
-    assert_eq(graph.get_i64(p.input) orelse - 1, previous)
     p.computes += 1
     unsafe { ptr_store[EffectProbe](ctx, 0, p) }
     return previous / 100
 }
 
-fn apply_effect(graph: ReactiveGraph, value: i64, ctx: i64) {
+fn apply_effect(graph: WriteCtx, value: i64, ctx: i64) {
+    let mut graph = graph
     let mut p = unsafe { ptr_load[EffectProbe](ctx, 0) }
     assert(!graph.is_in_compute_phase())
-    assert(graph.get_bool(p.untracked).is_some())
+    assert(graph.peek_bool(p.untracked).is_some())
     assert(graph.set_i64(p.output, value))
     assert(!graph.flush_frame())
     p.applies += 1
@@ -192,7 +199,7 @@ fn draw_output(slot: BindingSlot, value: i64, ctx: i64) {
     unsafe { ptr_store[EffectProbe](ctx, 0, p) }
 }
 
-fn check_effect(graph: ReactiveGraph) {
+fn check_effect(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let ctx = keel_typed_alloc_raw[EffectProbe](1)
     let input = graph.create_i64(101)
@@ -222,13 +229,13 @@ fn check_effect(graph: ReactiveGraph) {
     ).is_some())
     assert(graph.flush_frame())
     assert_eq(unsafe { ptr_load[EffectProbe](ctx, 0) }.shown, 0)
-    assert_eq(graph.get_i64(output) orelse - 1, 1)
-    assert(! (graph.get_bool(untracked) orelse true))
-    assert((graph.get_f64(decimal) orelse 0.0) == 1.5)
-    assert((graph.get_str(text) orelse "") == "original")
+    assert_eq(graph.peek_i64(output) orelse - 1, 1)
+    assert(! (graph.peek_bool(untracked) orelse true))
+    assert((graph.peek_f64(decimal) orelse 0.0) == 1.5)
+    assert((graph.peek_str(text) orelse "") == "original")
     assert(graph.set_f64(decimal, 2.5))
     assert(!graph.set_f64(decimal, 2.5))
-    assert((graph.get_f64(decimal) orelse 0.0) == 2.5)
+    assert((graph.peek_f64(decimal) orelse 0.0) == 2.5)
     assert(graph.flush_frame())
     assert_eq(unsafe { ptr_load[EffectProbe](ctx, 0) }.shown, 1)
     assert(graph.set_bool(untracked, true))
@@ -242,16 +249,18 @@ fn check_effect(graph: ReactiveGraph) {
     assert_eq(equal.writes, 2)
 
     assert(graph.set_i64(input, 200))
+    let allocs = unsafe { keel_rt_audit_alloc_total() }
     assert(graph.flush_frame())
     let changed = unsafe { ptr_load[EffectProbe](ctx, 0) }
     assert_eq(changed.computes, 3)
     assert_eq(changed.applies, 2)
     assert_eq(changed.writes, 2)
     assert(graph.flush_frame())
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs)
     assert_eq(unsafe { ptr_load[EffectProbe](ctx, 0) }.shown, 2)
     assert(graph.dispose_owner(owner))
     assert(!graph.effect_is_live(effect))
-    println("effect rejected compute writes and applied changes after tracking")
+    println("effect computed with tracked reads and applied changes with write access")
 }
 
 struct Row {
@@ -259,7 +268,7 @@ struct Row {
     item: SignalHandle,
 }
 
-@no_suspend fn row_value(graph: ReactiveGraph, ctx: i64) -> i64 {
+@no_suspend fn row_value(graph: TrackCtx, ctx: i64) -> i64 {
     let row = unsafe { ptr_load[Row](ctx, 0) }
     return (graph.get_i64(row.shared) orelse 0) + (graph.get_i64(row.item) orelse 0)
 }
@@ -269,12 +278,12 @@ fn draw_row(slot: BindingSlot, value: i64, ctx: i64) {
     assert(value >= 1 && ctx != 0)
 }
 
-fn apply_row(graph: ReactiveGraph, value: i64, ctx: i64) {
+fn apply_row(graph: WriteCtx, value: i64, ctx: i64) {
     assert(!graph.is_in_compute_phase())
     assert(value >= 1 && ctx != 0)
 }
 
-fn check_owner_cycles(graph: ReactiveGraph) {
+fn check_owner_cycles(mut graph: WriteCtx) {
     let root = graph.push_owner()
     let shared = graph.create_i64(1)
     let nodes = graph.active_nodes()
@@ -307,8 +316,8 @@ fn check_owner_cycles(graph: ReactiveGraph) {
         assert(graph.dispose_owner(first_row))
         assert(graph.dispose_owner(when_scope))
         assert(!graph.dispose_owner(first_row))
-        assert(graph.get_i64(item).is_none())
-        assert(graph.pull_memo(memo).is_none())
+        assert(graph.peek_i64(item).is_none())
+        assert(graph.refresh_memo(memo).is_none())
         assert(!graph.effect_is_live(effect))
         match binding {
             Some(handle) => assert(graph.binding_slot(handle).is_none()),
@@ -328,9 +337,9 @@ fn check_owner_cycles(graph: ReactiveGraph) {
     graph.pop_owner()
     unsafe { ptr_store[Row](ctx, 0, Row { shared: shared, item: removed }) }
     let survivor = graph.create_memo(row_value, ctx)
-    assert_eq(graph.pull_memo(survivor) orelse - 1, 42)
+    assert_eq(graph.refresh_memo(survivor) orelse - 1, 42)
     assert(graph.dispose_owner(child))
-    assert_eq(graph.pull_memo(survivor) orelse - 1, 1)
+    assert_eq(graph.refresh_memo(survivor) orelse - 1, 1)
     assert_eq(graph.active_edges(), 1)
     assert(graph.dispose_owner(root))
     assert_eq(graph.active_nodes(), 0)
@@ -351,7 +360,7 @@ fn expect_request(request: Option[AsyncSignal]) -> AsyncSignal {
     }
 }
 
-fn check_async(graph: ReactiveGraph) {
+fn check_async(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let old = graph.create_i64(17)
     let disposed = expect_request(graph.begin_async(old))
@@ -367,7 +376,7 @@ fn check_async(graph: ReactiveGraph) {
     assert(new_owner.generation != owner.generation)
     assert(!graph.complete_i64(disposed, 24))
     assert(!graph.flush_frame())
-    assert_eq(graph.get_i64(signal) orelse - 1, 18)
+    assert_eq(graph.peek_i64(signal) orelse - 1, 18)
 
     let superseded = expect_request(graph.begin_async(signal))
     assert(graph.complete_i64(superseded, 29))
@@ -382,15 +391,17 @@ fn check_async(graph: ReactiveGraph) {
     assert(graph.complete_i64(latest, 42))
     let boolean = graph.create_bool(false)
     let decimal = graph.create_f64(1.0)
-    assert(graph.complete_bool(expect_request(graph.begin_async(boolean)), true))
-    assert(graph.complete_f64(expect_request(graph.begin_async(decimal)), 3.5))
+    let boolean_request = expect_request(graph.begin_async(boolean))
+    let decimal_request = expect_request(graph.begin_async(decimal))
+    assert(graph.complete_bool(boolean_request, true))
+    assert(graph.complete_f64(decimal_request, 3.5))
     assert(!graph.complete_i64(latest, 43))
     assert(!graph.flush_frame())
-    assert_eq(graph.get_i64(signal) orelse - 1, 18)
+    assert_eq(graph.peek_i64(signal) orelse - 1, 18)
     assert(graph.end_batch())
-    assert_eq(graph.get_i64(signal) orelse - 1, 42)
-    assert(graph.get_bool(boolean) orelse false)
-    assert((graph.get_f64(decimal) orelse 0.0) == 3.5)
+    assert_eq(graph.peek_i64(signal) orelse - 1, 42)
+    assert(graph.peek_bool(boolean) orelse false)
+    assert((graph.peek_f64(decimal) orelse 0.0) == 3.5)
     assert(!graph.complete_i64(latest, 44))
     assert(!graph.flush_frame())
     assert(graph.dispose_owner(new_owner))
@@ -400,14 +411,8 @@ fn check_async(graph: ReactiveGraph) {
 fn join(left: String, right: String) -> String { return left ++ right }
 
 struct TextProbe {
-    source: SignalHandle,
     shown: String = "",
     writes: i64 = 0,
-}
-
-@no_suspend fn text_snapshot(graph: ReactiveGraph, ctx: i64) -> String {
-    let probe = unsafe { ptr_load[TextProbe](ctx, 0) }
-    return graph.get_str(probe.source) orelse ""
 }
 
 fn draw_text(slot: BindingSlot, value: String, ctx: i64) {
@@ -418,7 +423,7 @@ fn draw_text(slot: BindingSlot, value: String, ctx: i64) {
     unsafe { ptr_store[TextProbe](ctx, 0, probe) }
 }
 
-fn check_strings(graph: ReactiveGraph) {
+fn check_strings(mut graph: WriteCtx) {
     assert_eq(sizeof[String](), 24)
     let owner = graph.push_owner()
     let short = join("abcdefghijklmnopqrst", "uvw")
@@ -427,14 +432,17 @@ fn check_strings(graph: ReactiveGraph) {
     assert_eq(long.len, 26)
     let text = graph.create_str("")
     let ctx = keel_typed_alloc_raw[TextProbe](1)
-    unsafe { ptr_store[TextProbe](ctx, 0, TextProbe { source: text }) }
-    let memo = graph.create_memo_str(text_snapshot, ctx)
+    unsafe { ptr_store[TextProbe](ctx, 0, TextProbe {}) }
+    let snapshot: @no_suspend fn(TrackCtx) -> String = |cx: TrackCtx| cx.get_str(text) orelse ""
+    let memo = graph.create_memo_str(|cx: TrackCtx, _: i64| {
+        return Rx[String].bind(11, cx, snapshot).peek_once()
+    }, 0)
     assert(graph.bind_str(BindingSource.Memo(memo), 11, 2, DIRTY_LAYOUT, draw_text, ctx).is_some())
-    assert(graph.get_i64(text).is_none())
+    assert(graph.peek_i64(text).is_none())
     assert(!graph.set_i64(text, 10))
 
     assert(graph.set_str(text, short))
-    assert((graph.get_str(text) orelse "") == "abcdefghijklmnopqrstuvw")
+    assert((graph.peek_str(text) orelse "") == "abcdefghijklmnopqrstuvw")
     assert(graph.flush_frame())
     assert(unsafe { ptr_load[TextProbe](ctx, 0) }.shown == short)
     assert(!graph.set_str(text, join("abcdefghijklmnopqrst", "uvw")))
@@ -443,15 +451,17 @@ fn check_strings(graph: ReactiveGraph) {
     let request = expect_request(graph.begin_async(text))
     assert(graph.complete_str(request, long))
     assert(graph.flush_frame())
-    assert((graph.get_str(text) orelse "") == "abcdefghijklmnopqrstuvwxyz")
+    assert((graph.peek_str(text) orelse "") == "abcdefghijklmnopqrstuvwxyz")
     let probe = unsafe { ptr_load[TextProbe](ctx, 0) }
     assert(probe.shown == long)
     assert_eq(probe.writes, 2)
+    let allocs = unsafe { keel_rt_audit_alloc_total() }
     assert(graph.set_str(text, short))
     assert(graph.flush_frame())
-    assert((graph.pull_memo_str(memo) orelse "") == short)
+    assert((graph.refresh_memo_str(memo) orelse "") == short)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs)
     assert(graph.dispose_owner(owner))
-    assert(graph.get_str(text).is_none())
+    assert(graph.peek_str(text).is_none())
     println("24-byte String slab round-tripped short and long values")
 }
 
@@ -462,23 +472,22 @@ fn main() {
     assert_eq(sizeof[EffectHandle](), 8)
     assert_eq(sizeof[BindingHandle](), 8)
 
-    let island = MutIsland[Option[ReactiveGraph]].create(1048576, None)
-    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
-        *root = Some(ReactiveGraph.create())
-    })
-    island.with_mut(|root: ref mut Option[ReactiveGraph]| -> void {
-        let graph = *root orelse {
-            assert_msg(false, "reactive island was not initialized")
-            return
-        }
-        check_diamond(graph)
-        check_cutoff_and_batch(graph)
-        check_effect(graph)
-        check_owner_cycles(graph)
-        check_async(graph)
-        check_strings(graph)
+    let island = MutIsland[i64].create(1048576, 0)
+    island.with_mut(|_: ref mut i64| -> void {
+        let mut graph = ReactiveGraph.create()
+        graph.with_read(|read: ReadCtx| {
+            assert_eq(read.active_nodes(), 0)
+            assert(!read.is_in_compute_phase())
+        })
+        graph.with_write(|write: WriteCtx| {
+            check_diamond(write)
+            check_cutoff_and_batch(write)
+            check_effect(write)
+            check_owner_cycles(write)
+            check_async(write)
+            check_strings(write)
+        })
         graph.destroy()
-        * root = None
     })
     island.destroy()
 }

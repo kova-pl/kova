@@ -78,9 +78,93 @@ def check_basic(temp):
         assert label == text
 
 
+def check_base_controls(temp):
+    fixture = FIXTURES / "ui_base_controls.keel"
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    source = temp / "base.keel"
+    source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
+    diagnostics = json.loads(compile_source(
+        "check", source, "--format=json", expected=1
+    ))["diagnostics"]
+    assert [d["code"] for d in diagnostics] == ["E0906"], diagnostics
+
+
+def check_reactive_capabilities(temp):
+    fixture = FIXTURES / "ui_reactive_graph.keel"
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    def rejects(name, body, code, message):
+        source = temp / f"rx_{name}.keel"
+        source.write_text("import x.ui\n" + body + "\n")
+        diagnostics = json.loads(compile_source(
+            "check", source, "--format=json", expected=1
+        ))["diagnostics"]
+        assert any(
+            d["code"] == code and message in d["message"] and d["file"] == source.name
+            for d in diagnostics
+        ), (name, diagnostics)
+
+    for token in ("TrackCtx", "ReadCtx", "WriteCtx"):
+        rejects(f"forge_{token}", f"fn probe() {{ let _ = {token} {{}} }}",
+                "E0212", f"cannot construct struct `{token}` with private field")
+
+    rejects("untracked", """
+fn probe(read: ReadCtx, signal: SignalHandle) -> Option[i64] {
+    return read.get_i64(signal)
+}
+""", "E0201", "unknown method `get_i64` on ReadCtx")
+
+    rejects("read_write", """
+fn probe(read: ReadCtx, signal: SignalHandle) {
+    let _ = read.set_i64(signal, 2)
+}
+""", "E0201", "unknown method `set_i64` on ReadCtx")
+
+    rejects("immutable_write", """
+fn probe(write: WriteCtx, signal: SignalHandle) {
+    let _ = write.set_i64(signal, 2)
+}
+""", "E0203", "requires a mutable receiver")
+
+    rejects("compute_write", """
+fn probe(mut write: WriteCtx, signal: SignalHandle) {
+    let _ = write.create_memo(|cx: TrackCtx, _: i64| {
+        let _ = cx.set_i64(signal, 2)
+        return 0
+    }, 0)
+}
+""", "E0201", "unknown method `set_i64` on TrackCtx")
+
+    rejects("alias_write", """
+fn probe(mut write: WriteCtx, signal: SignalHandle) {
+    let _ = write.create_effect(|_: TrackCtx, _: i64| {
+        let mut alias = write
+        let _ = alias.set_i64(signal, 2)
+        return 0
+    }, |_: WriteCtx, _: i64, _: i64| {}, 0)
+}
+""", "E0712", "a closure capturing an `@view` cannot escape its local scope")
+
+    rejects("copy_owner", """
+fn probe() {
+    let graph = ReactiveGraph.create()
+    let alias = graph
+    alias.destroy()
+    graph.destroy()
+}
+""", "E0713", "implicit copy of `@unique` value `graph`")
+
+    rejects("bind_without_track", """
+fn probe(read: ReadCtx) {
+    let _ = Rx[i64].bind(3, read, |_: TrackCtx| 2)
+}
+""", "E0202", "expected TrackCtx, found ReadCtx")
+
+
 def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn centered_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
@@ -125,7 +209,7 @@ def check_flex_boundaries(temp):
 
 def check_color_tokens(temp):
     source = temp / "colors.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn colors() -> UiNode {
     return Column(ColumnProps { children: [
@@ -153,7 +237,7 @@ def check_color_tokens(temp):
 
 def check_call_spans(temp):
     source = temp / "spans.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn spans() -> UiNode {
     return Column(ColumnProps { children: [
@@ -179,16 +263,14 @@ def check_call_spans(temp):
 
 def check_diagnostics():
     cases = {
-        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 11, 23, "`create_effect` compute closure cannot write a signal"),
-        "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
         "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
         "kind": ("E0801", 1, 2, "`@view` cannot target enum"),
         "suspend": ("E_UI_SUSPENDING_VIEW", 4, 5, "`@view` function cannot call suspendable function `wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", 2, 12, "`@view` function cannot contain an unsafe block"),
-        "untracked": ("E_UI_UNTRACKED_RX", 10, 19, "untracked reactive read in `@view`; use `memo`, `Rx.bind`, or `.peek_once()`"),
         "while": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a while loop"),
+        "write_ctx_alias": ("E_UI_VIEW_SUBSET", 5, 19, "`@view` function cannot contain a write to external mutable state"),
     }
     for name, expected in cases.items():
         diagnostics = json.loads(compile_source(
@@ -197,7 +279,8 @@ def check_diagnostics():
         actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
         assert actual == [expected], (name, actual)
 
-    compile_source("check", FIXTURES / "ui_view_pure_setter.keel")
+    for name in ("signal_get", "named_effect", "named_effect_alias", "pure_setter"):
+        compile_source("check", FIXTURES / f"ui_view_{name}.keel")
 
     for name in ("core_i5_pos_view_local", "ui_view_tracked"):
         fixture = FIXTURES / f"{name}.keel"
@@ -220,7 +303,7 @@ def check_diagnostics():
 def check_child_contract(temp):
     child = temp / "child.keel"
     child_source = """package child
-import std.ui
+import x.ui
 pub @view fn title() -> UiNode {
     return Text(TextProps { text: Rx.const("first") })
 }
@@ -229,7 +312,7 @@ pub @view fn title() -> UiNode {
     parent = temp / "parent.keel"
     parent.write_text("""package parent
 import child
-import std.ui
+import x.ui
 @view fn page() -> UiNode {
     return Column(ColumnProps { children: [title()] })
 }
@@ -264,7 +347,7 @@ import std.ui
 def check_reactive_fields(temp):
     source = temp / "reactive.keel"
     source.write_text("""package reactive
-import std.ui
+import x.ui
 
 struct State {
     enabled: bool,
@@ -302,7 +385,7 @@ struct State {
 def check_each(temp):
     source = temp / "items.keel"
     source.write_text("""package items
-import std.ui
+import x.ui
 @view fn rows() -> UiNode {
     let items = ListItems[i64].from_array[2]([1, 2])
     return Each(EachProps[i64, i64] {
@@ -322,7 +405,7 @@ import std.ui
 
 def check_unrepresentable(temp):
     source = temp / "image.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 @view fn image() -> UiNode {
     return Image(ImageProps { src: Rx.const("image.png") })
 }
@@ -341,6 +424,8 @@ def check_unrepresentable(temp):
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
+    check_base_controls(temp)
+    check_reactive_capabilities(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
     check_call_spans(temp)
