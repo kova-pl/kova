@@ -257,6 +257,38 @@ fn open[T](item: T) {
     assert source.read_bytes()[loop["offset"]:loop["end_offset"]] == b"while n < 1 { n += 1 }"
 
 
+def check_mutable_call(temp):
+    source = temp / "mutable.keel"
+    source.write_text("""package demo.mutable
+
+fn advance(mut value: i64) -> i64 {
+    value += 1
+    return value
+}
+
+fn main() -> i64 {
+    let mut value = 40
+    let unchanged = advance(value)
+    return unchanged + advance(mut value)
+}
+""")
+    report = export(source, temp / "mutable.json")
+    functions = by_name(report["functions"])
+    caller = functions["demo.mutable.main"]
+    ordinary, lowered = caller["calls"]
+    base_link = functions["demo.mutable.advance"]["link_name"]
+    assert ordinary["link_name"] == base_link
+    assert lowered["link_name"] == base_link + ".$mut"
+    symbol, = [item for item in report["symbols"] if item["link_name"] == lowered["link_name"]]
+    assert symbol["kir_body"][0][:2] == ["FN", lowered["link_name"]]
+    for call, spelling in ((ordinary, b"advance(value)"), (lowered, b"advance(mut value)")):
+        assert (call["callee"], call["resolved_pkg"]) == ("demo.mutable.advance", "demo.mutable")
+        assert call["term"][:2] == ["call", call["link_name"]]
+        assert call["term"] in list(terms(caller["kir_body"]))
+        span = call["span"]
+        assert source.read_bytes()[span["offset"]:span["end_offset"]] == spelling
+
+
 def check_state_layout(temp):
     for name in ("ui_state_snap_gen1", "ui_state_snap_nested"):
         fixture = FIXTURES / f"{name}.keel"
@@ -574,5 +606,6 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_schema(temp)
     check_target(temp)
     check_effects(temp)
+    check_mutable_call(temp)
     check_state_layout(temp)
     check_view_inputs(temp)
