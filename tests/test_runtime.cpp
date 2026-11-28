@@ -20,6 +20,7 @@
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_wasm.h"
+#include "kovar/runtime.h"
 #include <vector>
 
 #include <cstdlib>
@@ -974,6 +975,13 @@ static void test_stage1_path_realpath_and_temp_dir() {
 }
 
 int main() {
+    char program[] = "runtime-test";
+    char* args[] = {program, nullptr};
+    keel_rt_set_args(1, args);
+    check(kovar_argc() == 1 && kovar_argv(0) == program, "Kovar reads the Bridge argument state");
+    kovar_rt_set_args(0, nullptr);
+    check(keel_argc() == 0 && std::strcmp(keel_argv(0), "") == 0, "Keel reads the same argument state");
+
     test_wasm_host_bridge();
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();

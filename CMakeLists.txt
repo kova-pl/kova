@@ -276,10 +276,11 @@ set_target_properties(keel_rt_shared PROPERTIES
     WINDOWS_EXPORT_ALL_SYMBOLS ON
 )
 if(APPLE)
-    target_link_options(keel_rt_shared PRIVATE "LINKER:-exported_symbol,_keel_*")
+    target_link_options(keel_rt_shared PRIVATE
+        "LINKER:-exported_symbol,_keel_*" "LINKER:-exported_symbol,_kovar_*")
 elseif(UNIX)
     set(_keel_rt_exports "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_shared.map")
-    file(GENERATE OUTPUT "${_keel_rt_exports}" CONTENT "{ global: keel_*; local: *; };\n")
+    file(GENERATE OUTPUT "${_keel_rt_exports}" CONTENT "{ global: keel_*; kovar_*; local: *; };\n")
     target_link_options(keel_rt_shared PRIVATE "LINKER:--version-script=${_keel_rt_exports}" "LINKER:-z,defs")
     set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "${_keel_rt_exports}")
 endif()
@@ -726,41 +727,51 @@ else()
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 
-# The Bridge driver uses the host shim from the integration branch. A driver
-# worktree can also build against a checkout of that shim.
-if(NOT TARGET keel_host_shim)
-    set(KEEL_HOST_SHIM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
-        "Source tree containing the Bridge host shim")
-    if(EXISTS "${KEEL_HOST_SHIM_ROOT}/src/shim/host_shim.c")
-        add_library(keel_host_shim STATIC "${KEEL_HOST_SHIM_ROOT}/src/shim/host_shim.c")
-        target_include_directories(keel_host_shim PRIVATE "${KEEL_HOST_SHIM_ROOT}/include")
-        if(NOT WIN32)
-            target_link_libraries(keel_host_shim PRIVATE Threads::Threads)
-        endif()
+set(_kovar_exe "${_keel_stage1_dir}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
+set(_kovar_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${_kovar_exe}"
+    COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}"
+            build stage1/driver_cli.keel -o "${_kovar_exe}" --self-link
+            "--link-lib=$<TARGET_FILE:keel_host_shim>"
+            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS ${_keel_stage1_sources} "${_keel_stage1_exe}" "${_keel_backend_rsp}" keel_host_shim
+    VERBATIM
+    COMMENT "Building the Kovar Bridge driver"
+)
+add_custom_target(kovar ALL
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_kovar_exe}" "${_kovar_public_exe}"
+    DEPENDS "${_kovar_exe}"
+    VERBATIM
+)
+add_dependencies(kovar keelc)
+install(PROGRAMS "${_kovar_exe}" DESTINATION bin)
+
+# Both archive names carry a single runtime implementation during Bridge.
+function(keel_bridge_runtime_archive source name)
+    set(archive "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+    add_custom_command(OUTPUT "${archive}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${source}" "${archive}"
+        DEPENDS "${source}" VERBATIM)
+    set(_kovar_runtime_archives ${_kovar_runtime_archives} "${archive}" PARENT_SCOPE)
+endfunction()
+foreach(runtime IN ITEMS keel_rt keel_crypto_rt keel_rt_compact keel_rt_obs_stub)
+    string(REPLACE "keel_" "kovar_" runtime_name "${runtime}")
+    keel_bridge_runtime_archive("$<TARGET_FILE:${runtime}>" "lib${runtime_name}.a")
+endforeach()
+foreach(archive IN LISTS _keel_wasm_archives)
+    if(archive STREQUAL "")
+        continue()
     endif()
-endif()
-if(TARGET keel_host_shim)
-    set(_kovar_exe "${_keel_stage1_dir}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
-    set(_kovar_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kovar${CMAKE_EXECUTABLE_SUFFIX}")
-    add_custom_command(
-        OUTPUT "${_kovar_exe}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}"
-                build stage1/driver_cli.keel -o "${_kovar_exe}" --self-link
-                "--link-lib=$<TARGET_FILE:keel_host_shim>"
-                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} "${_keel_stage1_exe}" "${_keel_backend_rsp}" keel_host_shim
-        VERBATIM
-        COMMENT "Building the Kovar Bridge driver"
-    )
-    add_custom_target(kovar ALL
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_kovar_exe}" "${_kovar_public_exe}"
-        DEPENDS "${_kovar_exe}"
-        VERBATIM
-    )
-    add_dependencies(kovar keelc)
-    install(PROGRAMS "${_kovar_exe}" DESTINATION bin)
-endif()
+    get_filename_component(name "${archive}" NAME)
+    string(REPLACE "libkeel_" "libkovar_" name "${name}")
+    keel_bridge_runtime_archive("${archive}" "${name}")
+endforeach()
+add_custom_target(kovar_bridge_runtime ALL DEPENDS ${_kovar_runtime_archives})
+add_dependencies(kovar kovar_bridge_runtime)
+install(FILES ${_kovar_runtime_archives} DESTINATION lib)
+install(TARGETS keel-llvm-compile-worker RUNTIME DESTINATION bin)
 
 install(TARGETS keel_rt_shared LIBRARY DESTINATION lib RUNTIME DESTINATION lib ARCHIVE DESTINATION lib)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
@@ -772,6 +783,7 @@ if(_keel_wasm_archives)
 endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
+install(DIRECTORY include/kovar DESTINATION include)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir")
     install(DIRECTORY bootstrap/ DESTINATION bootstrap)
 endif()

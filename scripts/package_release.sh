@@ -33,8 +33,10 @@ package="$work/$name"
 mkdir -p "$package/bin" "$package/lib"
 suffix=
 [[ "$os" != windows ]] || suffix=.exe
-install -m 755 "$build/kovar$suffix" "$package/bin/kovar$suffix"
-for companion in kovar-ui kovar-obsd kovar-seed-boot; do
+for executable in kovar keelc keel-llvm-compile-worker; do
+    install -m 755 "$build/$executable$suffix" "$package/bin/$executable$suffix"
+done
+for companion in kovar-ui kovar-obsd keel-obsd kovar-seed-boot; do
     if [[ -f "$build/$companion$suffix" ]]; then
         install -m 755 "$build/$companion$suffix" "$package/bin/$companion$suffix"
     fi
@@ -46,8 +48,17 @@ for runtime_name in kovar_rt kovar_crypto_rt kovar_rt_compact kovar_rt_obs_stub;
         install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
     fi
 done
+# The compiler companion still looks up the legacy archive and shared names.
+for runtime_name in keel_rt keel_crypto_rt keel_rt_compact keel_rt_obs_stub; do
+    runtime="$build/lib$runtime_name.a"
+    if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
+    install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
+done
+for runtime in "$build"/libkeel_rt_shared.* "$build"/keel_rt_shared.dll "$build"/keel_rt_shared.lib; do
+    if [[ -f "$runtime" ]]; then install -m 755 "$runtime" "$package/lib/${runtime##*/}"; fi
+done
 # Include all WASM packs, including the standalone and PIC math archives.
-for archive in "$build"/libkovar_rt_*_wasm*.a "$build"/libkovar_rt_wasip2.a; do
+for archive in "$build"/lib{kovar,keel}_rt_*_wasm*.a "$build"/lib{kovar,keel}_rt_wasip2.a; do
     if [[ -f "$archive" ]]; then
         install -m 644 "$archive" "$package/lib/${archive##*/}"
     fi
@@ -117,7 +128,7 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
     cd "$work/clean"
     export TMPDIR="$work/clean"
     compiler="$work/unpacked/$name/bin/kovar$suffix"
-    "$compiler" --version | grep -E '^kovar [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    "$compiler" --version | grep -E '^kovar [0-9]+\.[0-9]+\.[0-9]+$'
     "$compiler" init smoke
     "$compiler" fetch smoke --offline
     cat > smoke/src/main.kova <<'KOVAR'
@@ -137,9 +148,9 @@ KOVAR
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.kova",):
-    assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
-               for file in snapshot["files"]), f"expected bundled {path}"
+assert any("/unpacked/" in file["path"] and
+           file["path"].endswith(("/std/sync/sync.keel", "/std/sync/sync.kova"))
+           for file in snapshot["files"]), "expected bundled std.sync"
 '
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )

@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "kovar/runtime.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_test.h"
@@ -923,6 +924,12 @@ const char* keel_argv(int64_t idx) {
     if (idx < 0 || idx >= (int64_t)g_keel_argc || !g_keel_argv) return "";
     return g_keel_argv[idx] ? g_keel_argv[idx] : "";
 }
+
+void kovar_rt_set_args(int argc, char** argv) { keel_rt_set_args(argc, argv); }
+int64_t kovar_argc(void) { return keel_argc(); }
+const char* kovar_argv(int64_t idx) { return keel_argv(idx); }
+void kovar_rt_domain_boot(void) { keel_rt_domain_boot(); }
+void kovar_rt_domain_shutdown(void) { keel_rt_domain_shutdown(); }
 
 void keel_eprintln(const char* s) {
     fprintf(stderr, "%s\n", s ? s : "");
