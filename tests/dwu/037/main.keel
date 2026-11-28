@@ -657,12 +657,23 @@ impl Fs for FakeFs {
         }
         let source = try fake_normalize(from)
         let destination = try fake_normalize(to)
+        if source == "." {
+            return Err(FsError.PermissionDenied)
+        }
         match fake_find(self, destination) {
             Some(_) => { return Err(FsError.AlreadyExists) },
             None => {},
         }
-        let _ = try fake_walk(self, source, false)
+        let source_index = try fake_walk(self, source, false)
+        let source_node = match self.nodes.get(source_index) {
+            Some(value) => value,
+            None => { return Err(FsError.InvalidHandle) },
+        }
         let parent_path = fake_parent_path(destination)
+        if source_node.kind == FileKind.Directory &&
+        PathView.posix(parent_path).starts_with(PathView.posix(source)) {
+            return Err(FsError.InvalidPath)
+        }
         let parent_index = try fake_walk(self, parent_path, false)
         let parent = match self.nodes.get(parent_index) {
             Some(value) => value,
@@ -1192,8 +1203,26 @@ fn check_directory_rename(mut last_issuer: i64) -> void {
     let before = expect_file(
         backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
     )
+    expect_error(
+        backend.rename(PathView.posix("./."), PathView.posix("new-root")),
+        FsError.PermissionDenied,
+    )
+    let root = expect_dir(backend.open_dir(PathView.posix(".")))
+    expect_void(backend.close_dir(root))
+    expect_error(backend.open_dir(PathView.posix("new-root")), FsError.NotFound)
+    expect_error(
+        backend.rename(PathView.posix("data"), PathView.posix("data/./nested/moved")),
+        FsError.InvalidPath,
+    )
+    expect_error(
+        backend.open_dir(PathView.posix("data/nested/moved")),
+        FsError.NotFound,
+    )
+    assert_eq(expect_text(dynamic_entry_names(backend, "data", 4)), "a.txt|b.txt|nested|link-up")
+
+    expect_void(backend.create_dir(PathView.posix("data-sibling")))
     expect_void(
-        backend.rename(PathView.posix("data"), PathView.posix("moved")),
+        backend.rename(PathView.posix("data"), PathView.posix("data-sibling/moved")),
     )
     expect_bytes_text(backend.read_at(before, 0, 2), "aa")
     expect_void(backend.close_file(before))
@@ -1202,11 +1231,11 @@ fn check_directory_rename(mut last_issuer: i64) -> void {
         backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
         FsError.NotFound,
     )
-    let names = expect_text(dynamic_entry_names(backend, "moved", 16))
+    let names = expect_text(dynamic_entry_names(backend, "data-sibling/moved", 16))
     assert_eq(names, "a.txt|b.txt|nested|link-up")
     let child = expect_file(
         backend.open(
-            PathView.posix("moved/nested/c.txt"),
+            PathView.posix("data-sibling/moved/nested/c.txt"),
             OpenOptions.read_only(),
         ),
     )
