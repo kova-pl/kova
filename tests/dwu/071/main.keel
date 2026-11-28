@@ -1,0 +1,469 @@
+//! DWU-071 atomic replacement and confined temporary-directory suite.
+
+package tests.dwu_071
+
+import std.bytes.{Bytes}
+import std.fs.atomic_temp.{AtomicFile, RootDir, TempDir}
+import std.fs.capability.{Fs as CapabilityFs, FsError, OpenOptions}
+import std.fs.os.{OsFs}
+import std.mem.{QuotaArenaMgr}
+import std.os.{env_get}
+import std.path.components.{PathView}
+
+extern "c" fn keel_atomic_temp_live_handles() -> i64
+extern "c" fn keel_atomic_temp_test_fail_next_mkdir() -> void
+extern "c" fn keel_atomic_temp_test_fail_next_stage(error: i32) -> void
+extern "c" fn keel_atomic_temp_test_fail_next_file_sync(error: i32) -> void
+extern "c" fn dwu071_root_entry_count(root: String) -> i64
+extern "c" fn dwu071_mkdir_all(root: String, relative: String) -> i32
+extern "c" fn dwu071_write_file(root: String, relative: String, text: String) -> i32
+extern "c" fn dwu071_mode(root: String, relative: String) -> i32
+extern "c" fn symlink(target: String, link_path: String) -> i32
+extern "c" fn rmdir(path: String) -> i32
+
+fn error_name(error: FsError) -> String {
+    return match error {
+        FsError.NotFound => "not found",
+        FsError.PermissionDenied => "permission denied",
+        FsError.ReadOnly => "read only",
+        FsError.PathEscape => "path escape",
+        FsError.SymlinkEscape => "symlink escape",
+        FsError.CrossMount => "cross mount",
+        FsError.Unsupported => "unsupported",
+        FsError.InvalidPath => "invalid path",
+        FsError.InvalidOptions => "invalid options",
+        FsError.InvalidOffset => "invalid offset",
+        FsError.InvalidHandle => "invalid handle",
+        FsError.NotAFile => "not a file",
+        FsError.NotADirectory => "not a directory",
+        FsError.AlreadyExists => "already exists",
+        FsError.DirectoryNotEmpty => "directory not empty",
+        FsError.LimitExceeded => "limit exceeded",
+        FsError.Closed => "closed",
+        FsError.Io => "io",
+    }
+}
+
+fn fixture_status(status: i32) -> Result[void, FsError] {
+    if status == 0 {
+        return Ok(void)
+    }
+    return Err(FsError.Io)
+}
+
+fn fixture_mkdir(root: String, relative: String) -> Result[void, FsError] {
+    return fixture_status(unsafe { dwu071_mkdir_all(root, relative) })
+}
+
+fn fixture_write(
+    root: String,
+    relative: String,
+    text: String,
+) -> Result[void, FsError] {
+    return fixture_status(unsafe { dwu071_write_file(root, relative, text) })
+}
+
+fn read_text(root: String, path: String, max_bytes: i64) -> Result[String, FsError] {
+    let fs = try OsFs.rooted(root)
+    defer fs.destroy()
+    let file = try fs.open(PathView.posix(path), OpenOptions.read_only())
+    defer fs.close_file(file) catch |_| {}
+    let data = try fs.read_at(file, 0, max_bytes)
+    defer data.destroy()
+    return match data.to_str() {
+        Ok(value) => Ok(value),
+        Err(_) => Err(FsError.Io),
+    }
+}
+
+fn exists(root: String, path: String) -> bool {
+    let fs = OsFs.rooted(root) catch |_| { return false }
+    defer fs.destroy()
+    return match fs.metadata(PathView.posix(path), false) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn directory_entry_count(path: String) -> Result[i64, FsError] {
+    let count = unsafe { dwu071_root_entry_count(path) }
+    if count < 0 {
+        return Err(FsError.Io)
+    }
+    return Ok(count)
+}
+
+fn root_entry_count(root: String) -> Result[i64, FsError] {
+    return directory_entry_count(root)
+}
+
+fn expect_error[T](actual: Result[T, FsError], expected: FsError) -> void {
+    match actual {
+        Ok(_) => { assert_msg(false, "expected atomic temp error") },
+        Err(value) => { assert_eq(value, expected) },
+    }
+}
+
+fn expect_atomic_create_error(
+    root: String,
+    destination: String,
+    expected: FsError,
+) -> Result[void, FsError] {
+    let unexpected = AtomicFile.create(root, destination) catch |error| {
+        assert_eq(error, expected)
+        return Ok(void)
+    }
+    unexpected.destroy()
+    assert_msg(false, "atomic file staging unexpectedly succeeded")
+    return Err(FsError.Io)
+}
+
+fn staged_from_capability(root: String, destination: String) -> Result[AtomicFile, FsError] {
+    let mut capability = try RootDir.open(root)
+    defer capability.destroy()
+    return capability.atomic_file(destination)
+}
+
+fn check_replace_and_visibility(root: String) -> Result[void, FsError] {
+    try fixture_write(root, "replace.txt", "old-bytes")
+    let before = try root_entry_count(root)
+    let mut file = try AtomicFile.create(root, "replace.txt")
+    defer file.destroy()
+    try file.write_str("new-")
+    let suffix = Bytes.from_str("bytes") catch |_| { return Err(FsError.LimitExceeded) }
+    defer suffix.destroy()
+    let written = try file.write(suffix)
+    assert_eq(written, suffix.len())
+    try file.flush()
+    assert_eq(try read_text(root, "replace.txt", 64), "old-bytes")
+    assert_eq(try root_entry_count(root), before + 1)
+    try file.sync()
+    try file.persist()
+    assert_eq(file.is_committed(), true)
+    assert_eq(file.is_open(), false)
+    assert_eq(try read_text(root, "replace.txt", 64), "new-bytes")
+    assert_eq(unsafe { dwu071_mode(root, "replace.txt") }, 384)
+    assert_eq(try root_entry_count(root), before)
+    try file.close()
+    try file.abort()
+    try file.abort_if_uncommitted()
+    return Ok(void)
+}
+
+fn check_new_destination_visibility(root: String) -> Result[void, FsError] {
+    let before = try root_entry_count(root)
+    assert_eq(exists(root, "new.txt"), false)
+    let mut file = try AtomicFile.create(root, "new.txt")
+    defer file.destroy()
+    try file.write_str("visible-only-after-commit")
+    assert_eq(exists(root, "new.txt"), false)
+    assert_eq(try root_entry_count(root), before + 1)
+    try file.commit()
+    assert_eq(exists(root, "new.txt"), true)
+    let content = try read_text(root, "new.txt", 64)
+    assert_eq(content, "visible-only-after-commit")
+    assert_eq(try root_entry_count(root), before + 1)
+    return Ok(void)
+}
+
+fn check_atomic_confinement(root: String, outside: String) -> Result[void, FsError] {
+    try fixture_mkdir(root, "nested")
+    try fixture_write(root, "nested/data.txt", "nested-old")
+    let nested_before = try directory_entry_count(root ++ "/nested")
+    let mut nested = try AtomicFile.create(root, "nested/data.txt")
+    defer nested.destroy()
+    try nested.write_str("nested-new")
+    assert_eq(try read_text(root, "nested/data.txt", 64), "nested-old")
+    assert_eq(try directory_entry_count(root ++ "/nested"), nested_before + 1)
+    try nested.commit()
+    assert_eq(try read_text(root, "nested/data.txt", 64), "nested-new")
+    assert_eq(try directory_entry_count(root ++ "/nested"), nested_before)
+
+    assert_eq(unsafe { symlink(outside, root ++ "/escape-dir") }, 0)
+    let link_before = try root_entry_count(root)
+    try expect_atomic_create_error(root, "escape-dir/owned.txt", FsError.SymlinkEscape)
+    assert_eq(try root_entry_count(root), link_before)
+
+    let linked_status = unsafe {
+        symlink(outside ++ "/secret.txt", root ++ "/linked-destination")
+    }
+    assert_eq(linked_status, 0)
+    let linked_before = try root_entry_count(root)
+    let mut linked = try AtomicFile.create(root, "linked-destination")
+    defer linked.destroy()
+    try linked.write_str("root-replacement")
+    try linked.commit()
+    assert_eq(try read_text(root, "linked-destination", 64), "root-replacement")
+    assert_eq(try root_entry_count(root), linked_before)
+    return Ok(void)
+}
+
+fn interrupted_atomic_write(root: String) -> Result[void, FsError] {
+    let mut file = try AtomicFile.create(root, "interrupted.txt")
+    defer file.destroy()
+    try file.write_str("partial-bytes")
+    return Err(FsError.Io)
+}
+
+fn check_interrupted(root: String) -> Result[void, FsError] {
+    expect_error(interrupted_atomic_write(root), FsError.Io)
+    return Ok(void)
+}
+
+fn check_abort_close_and_drop(root: String) -> Result[void, FsError] {
+    try fixture_write(root, "abort.txt", "preserved")
+    let before = try root_entry_count(root)
+
+    let mut aborted = try AtomicFile.create(root, "abort.txt")
+    defer aborted.destroy()
+    try aborted.write_str("discard-abort")
+    try aborted.abort()
+    assert_eq(aborted.is_open(), false)
+    try aborted.abort()
+    try aborted.close()
+    assert_eq(try read_text(root, "abort.txt", 64), "preserved")
+    assert_eq(try root_entry_count(root), before)
+
+    let mut guarded = try AtomicFile.create(root, "abort.txt")
+    defer guarded.destroy()
+    try guarded.write_str("discard-guard")
+    try guarded.abort_if_uncommitted()
+    assert_eq(guarded.is_open(), false)
+    assert_eq(try read_text(root, "abort.txt", 64), "preserved")
+    assert_eq(try root_entry_count(root), before)
+
+    let mut closed = try AtomicFile.create(root, "abort.txt")
+    defer closed.destroy()
+    try closed.write_str("discard-close")
+    try closed.close()
+    assert_eq(try read_text(root, "abort.txt", 64), "preserved")
+    assert_eq(try root_entry_count(root), before)
+
+    {
+        let mut dropped = try AtomicFile.create(root, "abort.txt")
+        defer dropped.destroy()
+        try dropped.write_str("discard-destroy")
+    }
+    assert_eq(try read_text(root, "abort.txt", 64), "preserved")
+    assert_eq(try root_entry_count(root), before)
+
+    try fixture_write(root, "interrupted.txt", "stable")
+    try check_interrupted(root)
+    assert_eq(try read_text(root, "interrupted.txt", 64), "stable")
+    assert_eq(try root_entry_count(root), before + 1)
+    return Ok(void)
+}
+
+fn check_commit_failure(root: String) -> Result[void, FsError] {
+    try fixture_mkdir(root, "destination-dir")
+    try fixture_write(root, "destination-dir/inside.txt", "inside-stable")
+    let before = try root_entry_count(root)
+    let mut file = try AtomicFile.create(root, "destination-dir")
+    defer file.destroy()
+    try file.write_str("cannot-replace-directory")
+    assert_eq(try root_entry_count(root), before + 1)
+    match file.commit() {
+        Ok(_) => assert_msg(false, "commit replaced a directory"),
+        Err(error) => assert_eq(error, FsError.NotAFile),
+    }
+    assert_eq(file.is_open(), false)
+    assert_eq(exists(root, "destination-dir"), true)
+    let inside = try read_text(root, "destination-dir/inside.txt", 64)
+    assert_eq(inside, "inside-stable")
+    assert_eq(try root_entry_count(root), before)
+    try file.close()
+
+    try fixture_write(root, "sync-failure.txt", "sync-old")
+    let sync_before = try root_entry_count(root)
+    let mut sync_failure = try AtomicFile.create(root, "sync-failure.txt")
+    defer sync_failure.destroy()
+    try sync_failure.write_str("sync-new")
+    unsafe { keel_atomic_temp_test_fail_next_file_sync(5) }
+    match sync_failure.commit() {
+        Ok(_) => assert_msg(false, "commit succeeded after a failed stage sync"),
+        Err(error) => assert_eq(error, FsError.Io),
+    }
+    assert_eq(sync_failure.is_open(), false)
+    assert_eq(try read_text(root, "sync-failure.txt", 64), "sync-old")
+    assert_eq(try root_entry_count(root), sync_before)
+    try sync_failure.close()
+    return Ok(void)
+}
+
+fn check_stage_permission_failure(root: String) -> Result[void, FsError] {
+    try fixture_mkdir(root, "locked")
+    let before = try root_entry_count(root)
+    unsafe { keel_atomic_temp_test_fail_next_stage(13) }
+    try expect_atomic_create_error(root, "locked/new.txt", FsError.PermissionDenied)
+    assert_eq(try root_entry_count(root), before)
+    return Ok(void)
+}
+
+fn check_path_validation(root: String) -> Result[void, FsError] {
+    let before = try root_entry_count(root)
+    let escaped = AtomicFile.create(root, "../escape.txt") catch |error| {
+        assert_eq(error, FsError.PathEscape)
+        return Ok(void)
+    }
+    escaped.destroy()
+    assert_msg(false, "accepted a parent path")
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let long_name = chunk ++ chunk ++ chunk ++ chunk
+    let overlong = AtomicFile.create(root, long_name) catch |error| {
+        assert_eq(error, FsError.InvalidPath)
+        return Ok(void)
+    }
+    overlong.destroy()
+    assert_msg(false, "accepted an overlong component")
+    let bad_prefix = TempDir.create_with_prefix(root, "bad/prefix") catch |error| {
+        assert_eq(error, FsError.InvalidOptions)
+        return Ok(void)
+    }
+    bad_prefix.destroy()
+    assert_msg(false, "accepted a path separator in a temp prefix")
+    assert_eq(try root_entry_count(root), before)
+    return Ok(void)
+}
+
+fn check_root_capability_lifetime(root: String) -> Result[void, FsError] {
+    let mut file = try staged_from_capability(root, "capability.txt")
+    defer file.destroy()
+    try file.write_str("root-closed-first")
+    try file.commit()
+    let content = try read_text(root, "capability.txt", 64)
+    assert_eq(content, "root-closed-first")
+    return Ok(void)
+}
+
+fn check_temp_dir_teardown(root: String, outside: String) -> Result[void, FsError] {
+    let mut directory = try TempDir.create(root)
+    defer directory.destroy()
+    let relative = directory.path()
+    assert_eq(relative != "", true)
+    assert_eq(unsafe { dwu071_mode(root, relative) }, 448)
+    let temp_path = root ++ "/" ++ relative
+
+    try fixture_mkdir(root, relative ++ "/nested/inner")
+    try fixture_write(root, relative ++ "/nested/inner/data.txt", "temporary")
+    try fixture_write(root, relative ++ "/top.txt", "top")
+
+    assert_eq(unsafe { symlink(outside, temp_path ++ "/escape") }, 0)
+    let file_link = unsafe {
+        symlink(outside ++ "/secret.txt", temp_path ++ "/escape-file")
+    }
+    assert_eq(file_link, 0)
+
+    try directory.close()
+    assert_eq(directory.is_open(), false)
+    assert_eq(exists(root, relative), false)
+    return Ok(void)
+}
+
+fn check_temp_dir_keep(root: String) -> Result[void, FsError] {
+    let mut kept = try TempDir.create(root)
+    defer kept.destroy()
+    let kept_name = kept.path()
+    try fixture_write(root, kept_name ++ "/kept.txt", "kept")
+    try kept.keep()
+    assert_eq(kept.is_kept(), true)
+    try kept.close()
+    assert_eq(exists(root, kept_name), true)
+    assert_eq(try read_text(root, kept_name ++ "/kept.txt", 64), "kept")
+
+    let mut persisted = try TempDir.create_with_prefix(root, "persist")
+    defer persisted.destroy()
+    let persisted_name = persisted.path()
+    try fixture_write(root, persisted_name ++ "/persisted.txt", "persisted")
+    try persisted.persist()
+    try persisted.close()
+    assert_eq(exists(root, persisted_name), true)
+    let content = try read_text(root, persisted_name ++ "/persisted.txt", 64)
+    assert_eq(content, "persisted")
+    return Ok(void)
+}
+
+fn check_temp_dir_uniqueness_and_enoent(root: String) -> Result[void, FsError] {
+    let mut first = try TempDir.create(root)
+    defer first.destroy()
+    let mut second = try TempDir.create(root)
+    defer second.destroy()
+    assert_eq(first.path() != second.path(), true)
+    try first.close()
+    try second.close()
+
+    unsafe { keel_atomic_temp_test_fail_next_mkdir() }
+    let mut retried = try TempDir.create(root)
+    defer retried.destroy()
+    assert_eq(retried.path() != first.path(), true)
+    assert_eq(retried.path() != second.path(), true)
+    try retried.close()
+
+    let mut removed = try TempDir.create(root)
+    defer removed.destroy()
+    let removed_name = removed.path()
+    assert_eq(unsafe { rmdir(root ++ "/" ++ removed_name) }, 0)
+    try removed.close()
+    assert_eq(exists(root, removed_name), false)
+    return Ok(void)
+}
+
+fn check_temp_dir_oom_cleanup(root: String) -> Result[void, FsError] {
+    let before = try root_entry_count(root)
+    let quota = QuotaArenaMgr.create(0)
+    defer quota.destroy()
+    let unexpected = with (mem: quota) {
+        TempDir.create(root)
+    } catch |error| {
+        assert_eq(error, FsError.LimitExceeded)
+        assert_eq(try root_entry_count(root), before)
+        return Ok(void)
+    }
+    unexpected.destroy()
+    assert_msg(false, "TempDir creation succeeded with a zero-byte quota")
+    return Err(FsError.Io)
+}
+
+fn run(root: String, outside: String) -> Result[void, FsError] {
+    try check_replace_and_visibility(root)
+    try check_new_destination_visibility(root)
+    try check_atomic_confinement(root, outside)
+    try check_abort_close_and_drop(root)
+    try check_commit_failure(root)
+    try check_stage_permission_failure(root)
+    try check_path_validation(root)
+    try check_root_capability_lifetime(root)
+    try check_temp_dir_teardown(root, outside)
+    try check_temp_dir_keep(root)
+    try check_temp_dir_uniqueness_and_enoent(root)
+    try check_temp_dir_oom_cleanup(root)
+    assert_eq(unsafe { keel_atomic_temp_live_handles() }, 0)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let root = match env_get("DWU071_ROOT") {
+        Some(value) => value,
+        None => {
+            println("DWU071_ROOT is required")
+            return 2
+        },
+    }
+    let outside = match env_get("DWU071_OUTSIDE") {
+        Some(value) => value,
+        None => {
+            println("DWU071_OUTSIDE is required")
+            return 2
+        },
+    }
+    match run(root, outside) {
+        Ok(_) => {},
+        Err(error) => {
+            println("dwu-071 atomic temp failure")
+            println(error_name(error))
+            return 1
+        },
+    }
+    println("dwu-071 atomic temp PASS")
+    println("skipped=0")
+    return 0
+}

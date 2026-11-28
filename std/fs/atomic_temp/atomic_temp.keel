@@ -1,0 +1,529 @@
+//! Crash-safe atomic replacement and confined temporary directories.
+//!
+//! Every operation resolves from a held root directory descriptor. Staging
+//! files are siblings of the destination and are created with `O_EXCL` and
+//! `O_NOFOLLOW`; recursive temporary-directory cleanup unlinks symlinks rather
+//! than traversing them.
+
+package std.fs.atomic_temp
+
+import std.bytes.{Bytes, BytesErr}
+import std.fs.capability.{FsError}
+import std.internal.rt.{keel_str_byte_at}
+
+extern "c" fn keel_atomic_temp_root_open(path: String, length: i64) -> i64
+extern "c" fn keel_atomic_temp_root_close(fd: i64) -> void
+extern "c" fn keel_atomic_temp_file_create(
+    root_fd: i64,
+    destination: String,
+    length: i64,
+) -> i64
+extern "c" fn keel_atomic_temp_file_write(
+    handle: i64,
+    data: *mut u8,
+    count: i64,
+) -> i64
+extern "c" fn keel_atomic_temp_file_flush(handle: i64) -> i32
+extern "c" fn keel_atomic_temp_file_sync(handle: i64) -> i32
+extern "c" fn keel_atomic_temp_file_commit(handle: i64) -> i32
+extern "c" fn keel_atomic_temp_file_abort(handle: i64) -> i32
+extern "c" fn keel_atomic_temp_file_destroy(handle: i64) -> void
+extern "c" fn keel_atomic_temp_dir_create(
+    root_fd: i64,
+    prefix: String,
+    length: i64,
+) -> i64
+extern "c" fn keel_atomic_temp_dir_read_name(
+    handle: i64,
+    out: *mut u8,
+    capacity: i64,
+) -> i64
+extern "c" fn keel_atomic_temp_dir_keep(handle: i64) -> i32
+extern "c" fn keel_atomic_temp_dir_close(handle: i64) -> i32
+extern "c" fn keel_cap_require(bit: u64) -> bool
+
+// Native policy errors that have no stable public errno spelling.
+const NATIVE_ERR_PATH_ESCAPE: i64 = 4096
+const NATIVE_ERR_INVALID_PATH: i64 = 4097
+const TEMP_PREFIX_MAX: i64 = 64
+
+@cfg(target_os: "macos")
+fn atomic_errno_eloop() -> i64 { return 62 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_eloop() -> i64 { return 40 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_not_empty() -> i64 { return 66 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_not_empty() -> i64 { return 39 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_name_too_long() -> i64 { return 63 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_name_too_long() -> i64 { return 36 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_stale() -> i64 { return 70 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_stale() -> i64 { return 116 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_not_capable() -> i64 { return 107 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_not_capable() -> i64 { return -1 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_unsupported_a() -> i64 { return 45 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_unsupported_a() -> i64 { return 95 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_unsupported_b() -> i64 { return 102 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_unsupported_b() -> i64 { return 95 }
+
+@cfg(target_os: "macos")
+fn atomic_errno_disk_quota() -> i64 { return 69 }
+
+@cfg(target_os: "linux")
+fn atomic_errno_disk_quota() -> i64 { return 122 }
+
+fn atomic_absolute_status(status: i64) -> i64 {
+    if status < 0 {
+        return -status
+    }
+    return status
+}
+
+fn atomic_fs_error(status: i64) -> FsError {
+    let code = atomic_absolute_status(status)
+    if code == NATIVE_ERR_PATH_ESCAPE {
+        return FsError.PathEscape
+    }
+    if code == NATIVE_ERR_INVALID_PATH {
+        return FsError.InvalidPath
+    }
+    if code == 1 || code == 13 {
+        return FsError.PermissionDenied
+    }
+    if code == 2 {
+        return FsError.NotFound
+    }
+    if code == 9 {
+        return FsError.Closed
+    }
+    if code == 12 || code == 23 || code == 24 || code == 27 ||
+    code == 28 || code == atomic_errno_disk_quota()
+    {
+        return FsError.LimitExceeded
+    }
+    if code == 17 {
+        return FsError.AlreadyExists
+    }
+    if code == 18 {
+        return FsError.CrossMount
+    }
+    if code == 20 {
+        return FsError.NotADirectory
+    }
+    if code == 21 {
+        return FsError.NotAFile
+    }
+    if code == 22 {
+        return FsError.InvalidPath
+    }
+    if code == 30 {
+        return FsError.ReadOnly
+    }
+    if code == atomic_errno_eloop() || code == atomic_errno_not_capable() {
+        return FsError.SymlinkEscape
+    }
+    if code == atomic_errno_not_empty() {
+        return FsError.DirectoryNotEmpty
+    }
+    if code == atomic_errno_name_too_long() {
+        return FsError.InvalidPath
+    }
+    if code == atomic_errno_unsupported_a() || code == atomic_errno_unsupported_b() {
+        return FsError.Unsupported
+    }
+    if code == atomic_errno_stale() {
+        return FsError.Io
+    }
+    return FsError.Io
+}
+
+fn atomic_status_result(status: i64) -> Result[void, FsError] {
+    if status == 0 {
+        return Ok(void)
+    }
+    return Err(atomic_fs_error(status))
+}
+
+fn atomic_cap_read() -> bool {
+    return unsafe { keel_cap_require(1) }
+}
+
+fn atomic_cap_write() -> bool {
+    return unsafe { keel_cap_require(2) }
+}
+
+fn atomic_valid_component(value: String) -> bool {
+    if value == "" || value == "." || value == ".." || value.len > TEMP_PREFIX_MAX {
+        return false
+    }
+    let mut index = 0
+    while index < value.len {
+        let ch = unsafe { keel_str_byte_at(value, index) }
+        let valid = (ch >= 48 && ch <= 57) ||
+        (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) ||
+        ch == 45 || ch == 46 || ch == 95
+        if !valid {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn atomic_copy_temp_name(handle: i64) -> Result[String, FsError] {
+    let buffer = Bytes.with_capacity(256) catch |_| {
+        return Err(FsError.LimitExceeded)
+    }
+    defer buffer.destroy()
+    let length = unsafe {
+        keel_atomic_temp_dir_read_name(handle, buffer.as_mut_ptr(), buffer.capacity())
+    }
+    if length < 0 {
+        return Err(atomic_fs_error(length))
+    }
+    buffer.set_len(length)
+    return match buffer.to_str() {
+        Ok(value) => Ok(value),
+        Err(BytesErr.InvalidText) => Err(FsError.InvalidPath),
+        Err(_) => Err(FsError.LimitExceeded),
+    }
+}
+
+fn atomic_create_temp_from_handle(root_fd: i64, prefix: String) -> Result[TempDir, FsError] {
+    if root_fd <= 0 {
+        return Err(FsError.Closed)
+    }
+    if !atomic_cap_write() {
+        return Err(FsError.ReadOnly)
+    }
+    if !atomic_valid_component(prefix) {
+        return Err(FsError.InvalidOptions)
+    }
+
+    let handle = unsafe { keel_atomic_temp_dir_create(root_fd, prefix, prefix.len) }
+    if handle <= 0 {
+        return Err(atomic_fs_error(handle))
+    }
+    let name = atomic_copy_temp_name(handle) catch |error| {
+        let _ = unsafe { keel_atomic_temp_dir_close(handle) }
+        return Err(error)
+    }
+    return Ok(TempDir { handle: handle, name: name, kept: false })
+}
+
+// A root capability resolves once to a held directory descriptor. Child
+// operations duplicate this descriptor before use, so closing the RootDir does
+// not invalidate an AtomicFile or TempDir created from it.
+@unique
+pub struct RootDir {
+    handle: i64,
+}
+
+impl RootDir {
+    pub fn open(root: String) -> Result[RootDir, FsError] {
+        if !atomic_cap_read() && !atomic_cap_write() {
+            return Err(FsError.PermissionDenied)
+        }
+        let fd = unsafe { keel_atomic_temp_root_open(root, root.len) }
+        if fd <= 0 {
+            return Err(atomic_fs_error(fd))
+        }
+        return Ok(RootDir { handle: fd })
+    }
+
+    pub fn atomic_file(self, destination: String) -> Result[AtomicFile, FsError] {
+        if self.handle <= 0 {
+            return Err(FsError.Closed)
+        }
+        if !atomic_cap_write() {
+            return Err(FsError.ReadOnly)
+        }
+        let handle = unsafe {
+            keel_atomic_temp_file_create(self.handle, destination, destination.len)
+        }
+        if handle <= 0 {
+            return Err(atomic_fs_error(handle))
+        }
+        return Ok(AtomicFile { handle: handle, committed: false })
+    }
+
+    pub fn temp_dir(self) -> Result[TempDir, FsError] {
+        return self.temp_dir_with_prefix("keel-tmp")
+    }
+
+    pub fn temp_dir_with_prefix(
+        self,
+        prefix: String,
+    ) -> Result[TempDir, FsError] {
+        return atomic_create_temp_from_handle(self.handle, prefix)
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.handle > 0
+    }
+
+    pub fn close(mut self) -> void {
+        if self.handle > 0 {
+            unsafe { keel_atomic_temp_root_close(self.handle) }
+            self.handle = 0
+        }
+    }
+
+    pub fn destroy(move self) -> void {
+        let RootDir { handle,..} = move self
+        if handle > 0 {
+            unsafe { keel_atomic_temp_root_close(handle) }
+        }
+    }
+}
+
+// A staged sibling file. The destination is untouched until commit/persist
+// atomically replaces its directory entry.
+@unique
+pub struct AtomicFile {
+    handle: i64,
+    committed: bool,
+}
+
+impl AtomicFile {
+    pub fn create(root: String, destination: String) -> Result[AtomicFile, FsError] {
+        let mut capability = try RootDir.open(root)
+        let result = capability.atomic_file(destination)
+        capability.destroy()
+        return result
+    }
+
+    pub fn write(self, data: Bytes) -> Result[i64, FsError] {
+        if self.handle <= 0 || self.committed {
+            return Err(FsError.Closed)
+        }
+        if !atomic_cap_write() {
+            return Err(FsError.ReadOnly)
+        }
+        let written = unsafe {
+            keel_atomic_temp_file_write(self.handle, data.as_mut_ptr(), data.len())
+        }
+        if written < 0 {
+            return Err(atomic_fs_error(written))
+        }
+        return Ok(written)
+    }
+
+    pub fn write_all(self, data: Bytes) -> Result[void, FsError] {
+        let written = try self.write(data)
+        if written != data.len() {
+            return Err(FsError.Io)
+        }
+        return Ok(void)
+    }
+
+    pub fn write_bytes(self, data: Bytes) -> Result[void, FsError] {
+        return self.write_all(data)
+    }
+
+    pub fn write_str(self, text: String) -> Result[void, FsError] {
+        let data = Bytes.from_str(text) catch |_| { return Err(FsError.LimitExceeded) }
+        defer data.destroy()
+        return self.write_all(data)
+    }
+
+    pub fn write_all_str(self, text: String) -> Result[void, FsError] {
+        return self.write_str(text)
+    }
+
+    // Writes already target the staging descriptor. Flush mirrors sync so
+    // callers can use either spelling before commit.
+    pub fn flush(self) -> Result[void, FsError] {
+        if self.handle <= 0 || self.committed {
+            return Err(FsError.Closed)
+        }
+        return atomic_status_result(unsafe { keel_atomic_temp_file_flush(self.handle) } as i64)
+    }
+
+    pub fn sync(self) -> Result[void, FsError] {
+        if self.handle <= 0 || self.committed {
+            return Err(FsError.Closed)
+        }
+        if !atomic_cap_read() && !atomic_cap_write() {
+            return Err(FsError.Unsupported)
+        }
+        return atomic_status_result(unsafe { keel_atomic_temp_file_sync(self.handle) } as i64)
+    }
+
+    pub fn commit(mut self) -> Result[void, FsError] {
+        if self.committed {
+            return Ok(void)
+        }
+        if self.handle <= 0 {
+            return Err(FsError.Closed)
+        }
+        if !atomic_cap_write() {
+            return Err(FsError.ReadOnly)
+        }
+        let status = unsafe { keel_atomic_temp_file_commit(self.handle) } as i64
+        self.handle = 0
+        if status != 0 {
+            return Err(atomic_fs_error(status))
+        }
+        self.committed = true
+        return Ok(void)
+    }
+
+    pub fn persist(mut self) -> Result[void, FsError] {
+        return self.commit()
+    }
+
+    pub fn abort(mut self) -> Result[void, FsError] {
+        if self.committed || self.handle <= 0 {
+            return Ok(void)
+        }
+        let status = unsafe { keel_atomic_temp_file_abort(self.handle) } as i64
+        self.handle = 0
+        return atomic_status_result(status)
+    }
+
+    pub fn abort_if_uncommitted(mut self) -> Result[void, FsError] {
+        if self.committed || self.handle <= 0 {
+            return Ok(void)
+        }
+        return self.abort()
+    }
+
+    // Idempotent. Closing without commit has the same cleanup guarantees as
+    // abort.
+    pub fn close(mut self) -> Result[void, FsError] {
+        if self.committed || self.handle <= 0 {
+            self.handle = 0
+            return Ok(void)
+        }
+        let status = unsafe { keel_atomic_temp_file_abort(self.handle) } as i64
+        self.handle = 0
+        return atomic_status_result(status)
+    }
+
+    pub fn is_committed(self) -> bool {
+        return self.committed
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.handle > 0 && !self.committed
+    }
+
+    pub fn destroy(move self) -> void {
+        let AtomicFile { handle, committed,..} = move self
+        if handle > 0 {
+            if committed {
+                unsafe { keel_atomic_temp_file_destroy(handle) }
+            } else {
+                let _ = unsafe { keel_atomic_temp_file_abort(handle) }
+            }
+        }
+    }
+}
+
+// A uniquely named directory immediately below a RootDir. Closing without
+// keep/persist recursively removes it. Removal is descriptor-scoped and never
+// follows child symlinks.
+@unique
+pub struct TempDir {
+    handle: i64,
+    name: String,
+    kept: bool,
+}
+
+impl TempDir {
+    pub fn create(root: String) -> Result[TempDir, FsError] {
+        let mut capability = try RootDir.open(root)
+        let result = capability.temp_dir()
+        capability.destroy()
+        return result
+    }
+
+    pub fn create_with_prefix(
+        root: String,
+        prefix: String,
+    ) -> Result[TempDir, FsError] {
+        let mut capability = try RootDir.open(root)
+        let result = capability.temp_dir_with_prefix(prefix)
+        capability.destroy()
+        return result
+    }
+
+    // The returned path is relative to the RootDir used for creation.
+    pub fn path(self) -> String {
+        return self.name
+    }
+
+    pub fn relative_path(self) -> String {
+        return self.name
+    }
+
+    pub fn is_kept(self) -> bool {
+        return self.kept
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.handle > 0
+    }
+
+    pub fn keep(mut self) -> Result[void, FsError] {
+        if self.handle <= 0 {
+            return Err(FsError.Closed)
+        }
+        if self.kept {
+            return Ok(void)
+        }
+        let status = unsafe { keel_atomic_temp_dir_keep(self.handle) } as i64
+        if status != 0 {
+            return Err(atomic_fs_error(status))
+        }
+        self.kept = true
+        return Ok(void)
+    }
+
+    pub fn persist(mut self) -> Result[void, FsError] {
+        return self.keep()
+    }
+
+    pub fn close(mut self) -> Result[void, FsError] {
+        if self.handle <= 0 {
+            return Ok(void)
+        }
+        let status = unsafe { keel_atomic_temp_dir_close(self.handle) } as i64
+        self.handle = 0
+        return atomic_status_result(status)
+    }
+
+    pub fn destroy(move self) -> void {
+        let TempDir { handle, name, kept,..} = move self
+        let _ = name
+        let _ = kept
+        if handle > 0 {
+            let _ = unsafe { keel_atomic_temp_dir_close(handle) }
+        }
+    }
+}
