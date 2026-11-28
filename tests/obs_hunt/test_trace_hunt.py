@@ -1,5 +1,8 @@
 import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from scripts.obs_hunt.invariant_templates import (
@@ -7,6 +10,8 @@ from scripts.obs_hunt.invariant_templates import (
     FieldSpec,
     SemanticDim,
     establishment_vc,
+    synthesize_channel_close_regression_test,
+    synthesize_keel_regression_test,
 )
 from scripts.obs_hunt.predictive_concurrency_hunter import _check_sat, _model, _query, hunt_concurrency
 from scripts.obs_hunt.trace_ingest import (
@@ -19,6 +24,22 @@ from scripts.obs_hunt.trace_ingest import (
 
 
 FIXTURES = Path(__file__).with_name("fixtures")
+KEELC = Path(os.environ.get("RFC12_KEELC", "/Users/jihuayu/code/keel/build/keelc"))
+
+
+def run_keel_test(source):
+    if not KEELC.is_file():
+        raise AssertionError(f"Keel compiler not found at {KEELC}")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "rfc12_regression_test.keel"
+        path.write_text(source, encoding="utf-8")
+        return subprocess.run(
+            [str(KEELC), "test", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
 
 
 class TraceIngestTests(unittest.TestCase):
@@ -206,6 +227,34 @@ class InvariantCandidateTests(unittest.TestCase):
             establishment_vc(candidate_with_goal_premise, compiler)
         with self.assertRaisesRegex(ValueError, "symbol sorts"):
             establishment_vc(candidate, dict(compiler, symbols={}))
+
+    def test_generated_keel_regressions_are_runnable(self):
+        generated = (
+            "package rfc12.generated_regression\n\n"
+            "struct Pair { total: i64 }\n\n"
+            "fn settle(left: i64, right: i64) -> Pair {\n"
+            "    return Pair { total: left + right }\n"
+            "}\n\n"
+            + synthesize_keel_regression_test(
+                "settle", {"left": 20, "right": 22}, ["res.total == 42"])
+        )
+        run = run_keel_test(generated)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("[PASS] hunt regression", run.stdout)
+
+    def test_synthetic_channel_close_regression_is_runnable(self):
+        channel = "channel:7@1"
+        capture = trace(
+            event("send", "sender", 0, "channel_send", channel),
+            event("close", "closer", 0, "channel_close", channel),
+        )
+        result, = [report["result"] for report in hunt_concurrency(capture)]
+        self.assertEqual(result["status"], "witness")
+        self.assertEqual(result["reason"], "close_before_send")
+        source = synthesize_channel_close_regression_test("send", "close", payload=-7)
+        run = run_keel_test(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("[PASS] channel close preserves", run.stdout)
 
 
 def event(event_id, task, seq, kind, obj=None, peer=None):

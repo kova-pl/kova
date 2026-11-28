@@ -590,10 +590,51 @@ def synthesize_keel_regression_test(
 ) -> str:
     """Generates a self-contained Keel regression unit test from a confirmed Replay counterexample."""
     args_str = ", ".join(f"{k}: {v}" for k, v in witness_inputs.items())
+    call_args = ", ".join(str(value) for value in witness_inputs.values())
     assertions = "\n    ".join(f"assert({expr})" for expr in broken_exprs)
     return (
         f'test "hunt regression: {fn_name} ({args_str})" {{\n'
-        f"    let res = {fn_name}({args_str})\n"
+        f"    let res = {fn_name}({call_args})\n"
         f"    {assertions}\n"
         f"}}\n"
+    )
+
+
+def synthesize_channel_close_regression_test(
+    send_event_id: str,
+    close_event_id: str,
+    *,
+    payload: int = 42,
+) -> str:
+    """Emit a runnable Keel check for the synthetic channel-close protocol."""
+    if (not isinstance(send_event_id, str) or not send_event_id
+            or not isinstance(close_event_id, str) or not close_event_id
+            or send_event_id == close_event_id):
+        raise ValueError("channel regression needs distinct send and close event IDs")
+    if type(payload) is not int or not -(2 ** 63) <= payload < 2 ** 63:
+        raise ValueError("channel regression payload must be a signed 64-bit integer")
+
+    def comment(value):
+        return value.replace("\r", " ").replace("\n", " ")
+
+    return (
+        "package rfc12.channel_close_regression\n\n"
+        f"// witness: {comment(send_event_id)} -> {comment(close_event_id)}\n"
+        "import std.sync.{Channel, SyncErr}\n\n"
+        'test "channel close preserves send-before-close ordering" {\n'
+        "    let channel = Channel.create(1)\n"
+        "    defer channel.destroy()\n"
+        f"    let sent = channel.send({payload})\n"
+        "    assert_eq(match sent { Ok(_) => 1, Err(_) => 0 }, 1)\n"
+        "    channel.close()\n"
+        "    let buffered = channel.recv()\n"
+        "    assert_eq(match buffered {\n"
+        f"        Ok(value) => if value == {payload} {{ 1 }} else {{ 0 }},\n"
+        "        Err(_) => 0,\n"
+        "    }, 1)\n"
+        f"    let resend = channel.send({payload})\n"
+        "    assert_eq(match resend { Err(SyncErr.Closed) => 1, _ => 0 }, 1)\n"
+        "    let closed = channel.recv()\n"
+        "    assert_eq(match closed { Err(SyncErr.Closed) => 1, _ => 0 }, 1)\n"
+        "}\n"
     )
