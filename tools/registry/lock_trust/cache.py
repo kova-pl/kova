@@ -123,10 +123,11 @@ def _publication_lock(target: Path) -> Iterator[None]:
 
     owner_pid = os.getpid()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    with _publication_fds_guard:
-        fd = os.open(lock_path, flags, 0o666)
-        _publication_fds.add(fd)
+    fd = None
     try:
+        with _publication_fds_guard:
+            fd = os.open(lock_path, flags, 0o666)
+            _publication_fds.add(fd)
         os.set_inheritable(fd, False)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -136,10 +137,12 @@ def _publication_lock(target: Path) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         # The fork hook already closed this descriptor in the child.
-        if os.getpid() == owner_pid:
+        if fd is not None and os.getpid() == owner_pid:
             with _publication_fds_guard:
-                _publication_fds.remove(fd)
-                os.close(fd)
+                try:
+                    _publication_fds.discard(fd)
+                finally:
+                    os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
