@@ -330,6 +330,13 @@ int32_t keel_confined_fs_rename(int32_t root, const char *from, const char *to) 
     return status < 0 && errno == EINVAL ? fail(ENOTSUP) : status;
 }
 
+int32_t keel_confined_fs_sync_dir(int32_t fd) {
+    if (fsync(fd) == 0) return 0;
+    if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EROFS)
+        return fail(ENOTSUP);
+    return -1;
+}
+
 int64_t keel_confined_fs_dir_stream(int32_t dir) {
     int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return 0;

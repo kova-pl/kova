@@ -20,6 +20,22 @@ static bool yielded_entry;
 static bool occupy_rename;
 static bool move_parent;
 
+static int dir_sync_error;
+
+void dwu066_reject_next_dir_sync(int test_case) {
+    const int errors[] = {EINVAL, ENOTSUP, EOPNOTSUPP, EROFS, EIO};
+    assert(test_case >= 0 && (size_t)test_case < sizeof(errors) / sizeof(errors[0]));
+    dir_sync_error = errors[test_case];
+}
+
+int dwu066_fsync(int fd) {
+    if (!dir_sync_error) return fsync(fd);
+
+    errno = dir_sync_error;
+    dir_sync_error = 0;
+    return -1;
+}
+
 static bool read_zero_size_fixture;
 
 void dwu066_read_zero_size_fixture(void) {

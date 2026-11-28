@@ -18,6 +18,7 @@ import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
 import std.os.{env_get, pid}
 import std.path.components.{PathView}
 
+extern "c" fn dwu066_reject_next_dir_sync(test_case: i32) -> void
 extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
 extern "c" fn dwu066_occupy_next_rename() -> void
@@ -579,6 +580,36 @@ fn check_proc_read() -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_dir_sync(fs: OsFs) -> Result[void, FsError] {
+    let dir = try fs.open_dir(PathView.posix("data"))
+    defer fs.close_dir(dir) catch |_| {}
+    let mut test_case = 0 as i32
+    while test_case < 4 {
+        unsafe { dwu066_reject_next_dir_sync(test_case) }
+        expect_error(fs.sync_dir(dir), FsError.Unsupported)
+        test_case += 1
+    }
+    unsafe { dwu066_reject_next_dir_sync(4) }
+    expect_error(fs.sync_dir(dir), FsError.Io)
+    try fs.sync_dir(dir)
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn check_proc_sync() -> Result[void, FsError] {
+    let fs = try OsFs.rooted("/proc")
+    defer fs.destroy()
+    let dir = try fs.open_dir(PathView.posix(fmt_i64(pid())))
+    defer fs.close_dir(dir) catch |_| {}
+    expect_error(fs.sync_dir(dir), FsError.Unsupported)
+    return Ok(void)
+}
+
+@cfg(target_os: "macos")
+fn check_proc_sync() -> Result[void, FsError] {
+    return Ok(void)
+}
+
 fn check_mutation_boundary(fs: OsFs) -> Result[void, FsError] {
     expect_error(fs.create_dir(PathView.posix("data/new-dir")), FsError.Unsupported)
     expect_error(
@@ -627,6 +658,8 @@ fn run(root: String) -> Result[void, FsError] {
     try check_owned_reads(fs)
     try check_zero_size_read(fs)
     try check_proc_read()
+    try check_dir_sync(fs)
+    try check_proc_sync()
     try check_mutation_boundary(fs)
     return Ok(void)
 }
