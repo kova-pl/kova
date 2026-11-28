@@ -1,0 +1,185 @@
+import std.collections.btree.{BTreeMap, BTreeSet}
+import std.err.{isolate}
+import std.mem.{ArenaMgr, QuotaArenaMgr}
+
+fn fill(mut map: BTreeMap[i64, i64], start: i64, end: i64) -> void {
+    let mut key = start
+    while key < end {
+        let _ = map.insert(key, key * 2)
+        key += 1
+    }
+}
+
+fn split_keeps_creation_allocator() -> void {
+    let mut map = BTreeMap[i64, i64].create()
+    fill(map, 0, 7)
+    let scratch = ArenaMgr.create(65536)
+    with (mem: scratch) {
+        fill(map, 7, 128)
+    }
+    scratch.destroy()
+    assert_msg(!map.is_arena_backed(), "map stays heap-backed")
+    assert_msg(map.validate(), "map survives destruction of the scratch arena")
+    assert_eq(map.len(), 128)
+    assert_eq(map.get(127) orelse -1, 254)
+    map.dispose()
+}
+
+fn evacuation_copies_structure() -> void {
+    let scratch = ArenaMgr.create(65536)
+    let mut copied = with (mem: scratch) {
+        let mut source = BTreeMap[i64, i64].create()
+        assert_msg(source.is_arena_backed(), "source belongs to the scratch arena")
+        fill(source, 0, 30)
+        let mut key = 29
+        while key >= 7 {
+            let _ = source.remove(key)
+            key -= 1
+        }
+        let copied = scratch.evacuate(source)
+        source.clear()
+        source.dispose()
+        copied
+    }
+    scratch.destroy()
+    assert_eq(copied.len(), 7)
+    assert_eq(copied.get(6) orelse -1, 12)
+    assert_msg(copied.validate(), "evacuated map survives disposal of its source")
+    fill(copied, 7, 128)
+    assert_msg(copied.validate(), "evacuated map can reuse free slots and grow")
+    assert_eq(copied.get(127) orelse -1, 254)
+    copied.dispose()
+}
+
+fn evacuation_copies_live_elements() -> void {
+    let scratch = ArenaMgr.create(65536)
+    let mut copied = with (mem: scratch) {
+        let mut source = BTreeMap[String, String].create()
+        let _ = source.insert("longer " ++ "key", "longer " ++ "value")
+        let _ = source.insert("first", "first")
+        let _ = source.remove("first")
+        scratch.evacuate(source)
+    }
+    scratch.destroy()
+    assert_msg(copied.validate(), "evacuated string entries remain ordered")
+    assert_eq(copied.get("longer key") orelse "", "longer value")
+    copied.dispose()
+}
+
+fn failed_split_preserves_contents(count: i64, height: i64, nodes: i64) -> void {
+    let quota = QuotaArenaMgr.create(65536)
+    with (mem: quota) {
+        let mut map = BTreeMap[i64, i64].create()
+        fill(map, 0, count)
+        let remaining = quota.limit_bytes() - quota.used_bytes()
+        assert_msg(quota.alloc_bytes(remaining - 64, 1) != 0, "leave too little quota for a split")
+        let shared = map
+        let result = isolate(|| -> void {
+            let mut alias = shared
+            let _ = alias.insert(count, count * 2)
+        })
+        assert_eq(match result { Ok(_) => "", Err(info) => info.message },
+            "BTreeMap split allocation failed")
+        assert_eq(quota.quota_exceeded_count(), 1)
+        assert_msg(map.validate(), "the failed split preserves tree invariants")
+        assert_eq(map.height(), height)
+        assert_eq(map.stats().nodes, nodes)
+        assert_eq(map.len(), count)
+        assert_msg(!map.contains(count), "the failed insert leaves the new key absent")
+        let mut index = 0
+        for entry in map {
+            assert_eq(entry.key, index)
+            assert_eq(entry.value, index * 2)
+            index += 1
+        }
+        assert_eq(index, count)
+        assert_eq(map.insert(count - 1, -1) orelse -1, (count - 1) * 2)
+        map.clear()
+        fill(map, 10, 17)
+        assert_msg(map.validate(), "the map remains usable after the failed split")
+        assert_eq(map.len(), 7)
+        map.dispose()
+    }
+    quota.destroy()
+}
+
+fn iteration_allocation_and_aliases() -> void {
+    let mut map = BTreeMap[i64, i64].create()
+    fill(map, 0, 128)
+    let quota = QuotaArenaMgr.create(65536)
+    with (mem: quota) {
+        let before = quota.used_bytes()
+        let mut index = 0
+        for entry in map {
+            assert_eq(entry.key, index)
+            assert_eq(entry.value, index * 2)
+            index += 1
+        }
+        assert_eq(index, 128)
+        assert_eq(quota.used_bytes(), before)
+    }
+    quota.destroy()
+
+    let mut pairs = 0
+    for outer in map {
+        for inner in map {
+            assert_eq(inner.key, pairs % 128)
+            pairs += 1
+        }
+        assert_eq(outer.key, pairs / 128 - 1)
+    }
+    assert_eq(pairs, 128 * 128)
+
+    map.clear()
+    fill(map, 1, 4)
+    let shared = map
+    let result = isolate(|| -> void {
+        let mut alias = shared
+        for entry in shared {
+            assert_eq(entry.key, 1)
+            let _ = alias.remove(1)
+            let _ = alias.insert(4, 8)
+        }
+    })
+    assert_eq(match result { Ok(_) => "", Err(info) => info.message },
+        "BTreeMap changed during iteration")
+    assert_eq(map.len(), 3)
+    assert_eq(map.first_key() orelse -1, 2)
+    assert_msg(map.validate(), "alias mutation preserves the tree")
+
+    let mut index = 2
+    for entry in map {
+        assert_eq(entry.key, index)
+        let _ = map.insert(entry.key, -entry.value)
+        let _ = map.remove(0)
+        index += 1
+    }
+    assert_eq(index, 5)
+    map.dispose()
+
+    let mut set = BTreeSet[i64].create()
+    assert_msg(set.insert(1), "insert the first set member")
+    let shared_set = set
+    let set_result = isolate(|| -> void {
+        let mut alias = shared_set
+        for value in shared_set {
+            assert_eq(value, 1)
+            assert_msg(alias.remove(1), "remove the visited member through an alias")
+            assert_msg(alias.insert(2), "insert a new member through the alias")
+        }
+    })
+    assert_eq(match set_result { Ok(_) => "", Err(info) => info.message },
+        "BTreeMap changed during iteration")
+    set.dispose()
+}
+
+pub fn main() -> i64 {
+    split_keeps_creation_allocator()
+    evacuation_copies_structure()
+    evacuation_copies_live_elements()
+    failed_split_preserves_contents(7, 1, 1)
+    failed_split_preserves_contents(11, 2, 3)
+    iteration_allocation_and_aliases()
+    println("dwu/043 repair regressions PASS")
+    return 0
+}
