@@ -2,6 +2,7 @@
 
 package dwu.w3_042
 
+import std.mem.{__alloc_state, __free_state}
 import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
 import std.sync.{Mutex, Semaphore}
@@ -23,6 +24,14 @@ extern "c" fn fcntl(
     pad5: i64,
     argument: i64,
 ) -> i32
+@cfg(target_os: "windows")
+extern "c" fn ioctlsocket(socket: i64, command: i32, argument: i64) -> i32
+@cfg(target_os: "windows")
+extern "c" fn setsockopt(socket: i64, level: i32, option: i32, value: i64, length: i32) -> i32
+@cfg(target_os: "windows")
+extern "c" fn recv(socket: i64, buffer: i64, length: i32, flags: i32) -> i32
+@cfg(target_os: "windows")
+extern "c" fn WSAGetLastError() -> i32
 
 fn fcntl_get_flags() -> i32 { return 3 }
 fn fcntl_set_flags() -> i32 { return 4 }
@@ -54,7 +63,7 @@ fn set_blocking(fd: i64) -> bool {
     if flags < 0 {
         return false
     }
-    return fcntl_call(fd, fcntl_set_flags(), flags & ~nonblock_flag()) == 0
+    return fcntl_call(fd, fcntl_set_flags(), flags & ~nonblock_flag()) == 0 && !is_nonblocking(fd)
 }
 
 @cfg(target_os: "linux")
@@ -63,11 +72,20 @@ fn set_blocking(fd: i64) -> bool {
     if flags < 0 {
         return false
     }
-    return fcntl_call(fd, fcntl_set_flags(), flags & ~nonblock_flag()) == 0
+    return fcntl_call(fd, fcntl_set_flags(), flags & ~nonblock_flag()) == 0 && !is_nonblocking(fd)
 }
 
 @cfg(target_os: "windows")
-fn set_blocking(fd: i64) -> bool { return true }
+fn set_blocking(fd: i64) -> bool {
+    let mode = __alloc_state(sizeof[u32]())
+    if mode == 0 {
+        return false
+    }
+    defer __free_state(mode)
+    unsafe { ptr_store[u32](mode, 0, 0) }
+    // FIONBIO takes zero to enable blocking mode.
+    return unsafe { ioctlsocket(fd, 0x8004667e as i32, mode) } == 0
+}
 
 @cfg(target_os: "macos")
 fn is_nonblocking(fd: i64) -> bool {
@@ -82,7 +100,20 @@ fn is_nonblocking(fd: i64) -> bool {
 }
 
 @cfg(target_os: "windows")
-fn is_nonblocking(fd: i64) -> bool { return true }
+fn is_nonblocking(fd: i64) -> bool {
+    let buffer = __alloc_state(sizeof[u32]())
+    if buffer == 0 {
+        return false
+    }
+    defer __free_state(buffer)
+    // SOL_SOCKET / SO_RCVTIMEO takes a DWORD timeout in milliseconds.
+    unsafe { ptr_store[u32](buffer, 0, 250) }
+    if unsafe { setsockopt(fd, 0xffff, 0x1006, buffer, 4) } != 0 {
+        return false
+    }
+    // The peer has sent nothing. A nonblocking recv reports WSAEWOULDBLOCK.
+    return unsafe { recv(fd, buffer, 1, 0) == -1 && WSAGetLastError() == 10035 }
+}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -376,7 +407,6 @@ fn test_adoption_sets_nonblocking() -> Result[void, TcpHalfErr] {
     defer client.close()
     let fd = server.fd
     require("test can clear nonblocking", set_blocking(fd))
-    require("test socket starts blocking", !is_nonblocking(fd))
 
     let halves = TcpHalves.from_owned_fd(fd) catch |error| { return Err(error) }
     require("adoption configures nonblocking", is_nonblocking(fd))
@@ -409,6 +439,40 @@ fn test_invalid_constructor() -> Result[void, TcpHalfErr] {
         _ => false,
     },
     )
+    return test_native_descriptor_range()
+}
+
+@cfg(target_os: "windows")
+fn test_native_descriptor_range() -> Result[void, TcpHalfErr] { return Ok(void) }
+
+@cfg(target_os: "macos")
+fn test_native_descriptor_range() -> Result[void, TcpHalfErr] {
+    return test_unix_descriptor_range()
+}
+
+@cfg(target_os: "linux")
+fn test_native_descriptor_range() -> Result[void, TcpHalfErr] {
+    return test_unix_descriptor_range()
+}
+
+fn test_unix_descriptor_range() -> Result[void, TcpHalfErr] {
+    require("descriptor above INT_MAX is rejected", match TcpHalves.from_owned_fd(2147483648) {
+        Err(TcpHalfErr.InvalidFd) => true,
+        _ => false,
+    },
+    )
+    let (mut client, mut server) = try loopback_pair()
+    defer client.close()
+    defer server.close()
+    require("test can clear nonblocking", set_blocking(server.fd))
+    require("descriptor cannot alias a live socket", match TcpHalves.from_owned_fd(4294967296 + server.fd) {
+        Err(TcpHalfErr.InvalidFd) => true,
+        _ => false,
+    },
+    )
+    require("rejected descriptor leaves the socket blocking", !is_nonblocking(server.fd))
+    let _sent = server.send("original") catch |_| { return Err(io_error()) }
+    require("rejected descriptor leaves the socket connected", client.recv_bounded(8) == "original")
     return Ok(void)
 }
 
