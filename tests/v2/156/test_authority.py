@@ -554,6 +554,20 @@ class StandaloneTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (2, ""))
             self.assertEqual(json.loads(result.stderr)["code"], "dependency_version_mismatch")
 
+    def test_cli_rejects_empty_graph_path(self):
+        fixtures = CONTRACT / "fixtures"
+        for command, options in (
+            ("audit", ()),
+            ("check", ("--grant", fixtures / "host_grant.json", "--boundary", "native_ui")),
+        ):
+            with self.subTest(command=command):
+                result = self.run_cli(COMPILER, command, "--graph", "", *options)
+                self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+                self.assertEqual(json.loads(result.stderr), {
+                    "code": "invalid_authority_input",
+                    "message": "--graph path must not be empty",
+                })
+
     def test_cli_normalizes_exactly_integral_json_ports(self):
         with TemporaryDirectory() as temp:
             root, host, operation = [Path(temp) / name for name in ("kovar.mod", "grant.json", "request.json")]

@@ -18,7 +18,9 @@ def _graph_input(parser):
 
 
 def _load_graph(args):
-    if args.graph:
+    if args.graph is not None:
+        if not args.graph:
+            raise AuthorityError("--graph path must not be empty")
         if args.dependency:
             raise AuthorityError("--dependency requires --manifest")
         return graph_from_file(args.graph)
