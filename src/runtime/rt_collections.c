@@ -57,8 +57,9 @@ static void* scoped_arena(void) {
 }
 
 typedef struct {
-    void* ptr;
-    size_t len;
+    /* Vec loads these words inline on both native and Wasm targets. */
+    int64_t data;
+    int64_t len;
     size_t cap;
     size_t elem_size;
     size_t elem_align;
@@ -66,6 +67,9 @@ typedef struct {
     uint32_t version;
     uint32_t iter_pin;
 } typed_buf_t;
+
+_Static_assert(offsetof(typed_buf_t, data) == 0, "Vec data word");
+_Static_assert(offsetof(typed_buf_t, len) == sizeof(int64_t), "Vec length word");
 
 static typed_buf_t* typed_buf(int64_t handle) {
     return (typed_buf_t*)(intptr_t)handle;
@@ -131,18 +135,19 @@ KEEL_WASM_ABI int64_t keel_typed_buf_clone_owned(int64_t handle) {
     int64_t copy = typed_buf_create(source->elem_size, source->elem_align, source->len, NULL);
     if (copy && source->len) {
         typed_buf_t* target = typed_buf(copy);
-        memcpy(target->ptr, source->ptr, source->len * source->elem_size);
+        memcpy((void*)(uintptr_t)target->data, (const void*)(uintptr_t)source->data,
+               (size_t)source->len * source->elem_size);
         target->len = source->len;
     }
     return copy;
 }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) {
-    return handle ? (int64_t)(uintptr_t)typed_buf(handle)->ptr : 0;
+    return handle ? typed_buf(handle)->data : 0;
 }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_len(int64_t handle) {
-    return handle ? (int64_t)typed_buf(handle)->len : 0;
+    return handle ? typed_buf(handle)->len : 0;
 }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_cap(int64_t handle) {
@@ -170,9 +175,10 @@ KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap)
         data = typed_heap_alloc(size, alignment);
         if (!data) return 0;
     }
-    if (buffer->len) memcpy(data, buffer->ptr, buffer->len * buffer->elem_size);
-    if (!arena) typed_heap_free(buffer->ptr, buffer->cap * buffer->elem_size);
-    buffer->ptr = data;
+    void* old_data = (void*)(uintptr_t)buffer->data;
+    if (buffer->len) memcpy(data, old_data, (size_t)buffer->len * buffer->elem_size);
+    if (!arena) typed_heap_free(old_data, buffer->cap * buffer->elem_size);
+    buffer->data = (int64_t)(uintptr_t)data;
     buffer->cap = capacity;
     ++buffer->version;
     return 1;
@@ -181,8 +187,8 @@ KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap)
 KEEL_WASM_ABI void keel_typed_buf_set_len(int64_t handle, int64_t new_len) {
     typed_buf_t* buffer = typed_buf(handle);
     if (!buffer || new_len < 0 || (uint64_t)new_len > buffer->cap ||
-        (size_t)new_len == buffer->len || !keel_collection_check_unpinned(buffer->iter_pin)) return;
-    buffer->len = (size_t)new_len;
+        new_len == buffer->len || !keel_collection_check_unpinned(buffer->iter_pin)) return;
+    buffer->len = new_len;
     ++buffer->version;
 }
 
@@ -192,7 +198,7 @@ KEEL_WASM_ABI void keel_typed_buf_destroy(int64_t handle) {
     typed_buf_t* buffer = typed_buf(handle);
     if (!buffer || !keel_collection_check_unpinned(buffer->iter_pin)) return;
     if (buffer->owner_arena) return;
-    typed_heap_free(buffer->ptr, buffer->cap * buffer->elem_size);
+    typed_heap_free((void*)(uintptr_t)buffer->data, buffer->cap * buffer->elem_size);
     keel_rt_audit_free(buffer, sizeof(*buffer));
     keel_rt_audit_change_handles(-1);
 }
