@@ -479,6 +479,7 @@ keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
 add_library(keel_obs STATIC
+    src/obs/agent_stream.cpp
     src/obs/obs_client.cpp
     src/obs/mtls_transport.cpp
     src/obs/obsd_server.cpp
@@ -609,7 +610,7 @@ if(KEEL_ENABLE_VIEW_BACKEND)
         src/dev/fast_refresh.cpp
         src/dev/dev_daemon.cpp
     )
-    target_link_libraries(keel_dev PUBLIC keel_view_backend PRIVATE keel_rt ${CMAKE_DL_LIBS})
+    target_link_libraries(keel_dev PUBLIC keel_view_backend keel_obs PRIVATE keel_rt ${CMAKE_DL_LIBS})
     keel_enable_warnings(keel_dev)
     target_link_libraries(keel_driver PRIVATE keel_dev)
     target_compile_definitions(keel_driver PRIVATE KEEL_HAS_DEV_TOOLS=1)
