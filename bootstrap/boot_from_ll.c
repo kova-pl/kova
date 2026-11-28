@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
         .portable_seed_override = 1,
     };
     char error[8192];
-    int64_t status = keel_llvm_compile_ll_to_obj(seed, seed_len, &cfg, object, error, sizeof error);
+    int64_t status = keel_llvm_compile_ll_to_obj_in_process(seed, seed_len, &cfg, object, error, sizeof error);
     free(seed);
     if (status != 0) {
         fprintf(stderr, "keelc-ll-seed-boot: LLVM compilation failed\n%s\n", error);

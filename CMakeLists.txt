@@ -531,7 +531,7 @@ add_executable(keel-llvm-compile-worker src/shim/llvm_compile_worker.cpp)
 target_include_directories(keel-llvm-compile-worker PRIVATE include)
 target_include_directories(keel-llvm-compile-worker SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(keel-llvm-compile-worker PRIVATE ${LLVM_DEFINITIONS_LIST})
-target_link_libraries(keel-llvm-compile-worker PRIVATE ${_keel_shim_llvm_libs})
+target_link_libraries(keel-llvm-compile-worker PRIVATE keel_llvm_lld_shim)
 keel_enable_warnings(keel-llvm-compile-worker)
 
 add_library(keel_llvm_lld_shim STATIC src/shim/llvm_lld_shim.cpp)
@@ -539,7 +539,6 @@ target_include_directories(keel_llvm_lld_shim PUBLIC include)
 target_include_directories(keel_llvm_lld_shim SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 target_compile_definitions(keel_llvm_lld_shim PRIVATE ${LLVM_DEFINITIONS_LIST}
     KEEL_LLVM_COMPILE_WORKER="$<TARGET_FILE:keel-llvm-compile-worker>")
-add_dependencies(keel_llvm_lld_shim keel-llvm-compile-worker)
 target_link_libraries(keel_llvm_lld_shim PRIVATE
     lldELF lldMachO lldCOFF lldWasm lldCommon ${_keel_shim_llvm_libs})
 if(UNIX)
@@ -639,6 +638,7 @@ endif()
 
 add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
 target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver keel_host_shim keel_llvm_lld_shim)
+add_dependencies(keelc-seed-boot keel-llvm-compile-worker)
 keel_enable_warnings(keelc-seed-boot)
 keel_apply_rpath(keelc-seed-boot)
 
@@ -794,7 +794,7 @@ enable_testing()
 add_executable(keelc_llvm_lld_shim_tests tests/test_llvm_lld_shim.cpp)
 target_include_directories(keelc_llvm_lld_shim_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(keelc_llvm_lld_shim_tests PRIVATE keel_llvm_lld_shim)
-add_dependencies(keelc_llvm_lld_shim_tests keelc-ll-seed-boot)
+add_dependencies(keelc_llvm_lld_shim_tests keelc-ll-seed-boot keel-llvm-compile-worker)
 keel_enable_warnings(keelc_llvm_lld_shim_tests)
 keel_apply_rpath(keelc_llvm_lld_shim_tests)
 add_test(NAME keelc_llvm_lld_shim_tests
