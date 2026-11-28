@@ -1,0 +1,150 @@
+//! A fixed-capacity vector with inline storage and explicit ownership.
+
+package std.collections.fixed_vec
+
+// Binding a copy of a borrowed slot makes Kovar check copyability at
+// specialization, including when a slot arrives through an array index.
+@no_alloc
+fn copy_slot[T](slot: Option[T]) -> Option[T] {
+    let copy = slot
+    return move copy
+}
+
+@unique
+pub struct FixedVec[T, const N: usize] {
+    slots: [N]Option[T],
+    len: i64,
+    drop_element: fn(T) -> void,
+}
+
+impl[T, const N: usize] FixedVec[T, N] {
+    // Supply [None; <capacity>] (or [] for zero capacity). Kovar currently
+    // requires a literal repeat count. Each empty slot contains no live T.
+    // The callback consumes each element that the vector discards.
+    @no_alloc
+    pub fn new(move slots: [N]Option[T], drop_element: fn(T) -> void) -> FixedVec[T, N] {
+        let mut index = 0
+        while index < (N as i64) {
+            assert_msg(match slots[index] { None => true, Some(_) => false },
+                "FixedVec requires empty slots",
+            )
+            index += 1
+        }
+        return FixedVec[T, N] { slots: move slots, len: 0, drop_element: drop_element }
+    }
+
+    @no_alloc pub fn len(self) -> i64 { return self.len }
+
+    @no_alloc pub fn capacity(self) -> i64 { return N as i64 }
+
+    // An Err returns the rejected element to its caller.
+    @no_alloc
+    pub fn try_push(mut self, move value: T) -> Result[void, T] {
+        if self.len == self.capacity() { return Err(move value) }
+        self.slots[self.len] = Some(move value)
+        self.len += 1
+        return Ok()
+    }
+
+    @no_alloc
+    pub fn push(mut self, move value: T) -> Result[void, T] {
+        return self.try_push(move value)
+    }
+
+    @no_alloc
+    pub fn pop(mut self) -> Option[T] {
+        if self.len == 0 { return None }
+        self.len -= 1
+        let value = move self.slots[self.len]
+        self.slots[self.len] = None
+        return move value
+    }
+
+    // Index len appends. An invalid index or a full vector returns the value.
+    @no_alloc
+    pub fn insert(mut self, index: i64, move value: T) -> Result[void, T] {
+        if index < 0 || index > self.len || self.len == self.capacity() {
+            return Err(move value)
+        }
+        let mut next = self.len
+        while next > index {
+            self.slots[next] = move self.slots[next - 1]
+            next -= 1
+        }
+        self.slots[index] = Some(move value)
+        self.len += 1
+        return Ok()
+    }
+
+    @no_alloc
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len { return None }
+        let value = move self.slots[index]
+        self.len -= 1
+        let mut next = index
+        while next < self.len {
+            self.slots[next] = move self.slots[next + 1]
+            next += 1
+        }
+        self.slots[self.len] = None
+        return move value
+    }
+
+    // Reading by value is available when T is copyable.
+    @no_alloc
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len { return None }
+        return copy_slot[T](self.slots[index])
+    }
+
+    // Installs the replacement before dropping the old element.
+    pub fn set(mut self, index: i64, move value: T) -> Result[void, T] {
+        if index < 0 || index >= self.len { return Err(move value) }
+        let previous = (move self.slots[index]) orelse {
+            assert_msg(false, "empty slot in FixedVec prefix")
+            return Err(move value)
+        }
+        self.slots[index] = Some(move value)
+        self.drop_element(move previous)
+        return Ok()
+    }
+
+    pub fn truncate(mut self, len: i64) {
+        let limit = if len < 0 { 0 } else { len }
+        while self.len > limit {
+            let value = self.pop() orelse { return }
+            self.drop_element(move value)
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.truncate(0)
+    }
+
+    // A scoped read-only slice of the initialized prefix. Every slot is Some.
+    // Kovar slice indexing yields values, so T must be copyable.
+    pub fn with_slice(mut self, visit: fn([]Option[T]) -> void) {
+        let _copyable = copy_slot[T](None)
+        visit(self.slots[0..self.len])
+    }
+
+    // Visits copyable elements in order from the same inline storage.
+    pub fn iter(mut self, visit: fn(T) -> void) {
+        let mut index = 0
+        while index < self.len {
+            let item = copy_slot[T](self.slots[index]) orelse { return }
+            visit(item)
+            index += 1
+        }
+    }
+
+    // Use `using let mut` to register this cleanup for lexical scope exit.
+    pub fn destroy(mut self) {
+        self.clear()
+    }
+
+    pub fn drop(move self) {
+        let mut owner = move self
+        owner.destroy()
+    }
+}
