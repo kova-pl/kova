@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # scripts/extract_bootstrap_seed.sh
 # Extracts bootstrap/stage1_seed.kir from a verified Stage-2 == Stage-3 fixed point,
-# writes bootstrap/SEED_MANIFEST.txt, and runs an isolated clean-room blind test
-# with -DKEEL_BOOTSTRAP_FROM_SEED=ON (zero Stage-0 C++ frontend binary built).
+# and publishes it with its manifest after isolated Stage-0-free validation.
 
 set -euo pipefail
 
@@ -26,27 +25,32 @@ sha256_file() {
     fi
 }
 
-echo "[2/5] Installing deterministic KIR bootstrap seed into bootstrap/stage1_seed.kir..."
-mkdir -p "$ROOT_DIR/bootstrap"
-cp -f "$BUILD_DIR/stage2.kir" "$ROOT_DIR/bootstrap/stage1_seed.kir"
+echo "[2/5] Staging and checking the deterministic KIR bootstrap seed..."
+WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+STAGED_KIR="$WORK_DIR/stage1_seed.kir"
+STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
+cp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 
 # Reclaim large Stage-2 / Stage-3 binaries once stage2.kir is captured.
 rm -f "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3" "$BUILD_DIR/stage3.kir" "$BUILD_DIR/stage3.o"
 
 # Guard against host checkout paths leaking into the committed seed.
-if grep -Fq "$ROOT_DIR" "$ROOT_DIR/bootstrap/stage1_seed.kir"; then
+if grep -Fq "$ROOT_DIR" "$STAGED_KIR"; then
     echo "error: bootstrap/stage1_seed.kir unexpectedly contains host checkout path $ROOT_DIR" >&2
     exit 1
+else
+    test "$?" -eq 1
 fi
 
-KIR_SHA="$(sha256_file "$ROOT_DIR/bootstrap/stage1_seed.kir")"
-KIR_BYTES="$(wc -c < "$ROOT_DIR/bootstrap/stage1_seed.kir" | tr -d '[:space:]')"
+KIR_SHA="$(sha256_file "$STAGED_KIR")"
+KIR_BYTES="$(wc -c < "$STAGED_KIR" | tr -d '[:space:]')"
 VERSION_LINE="$("$BUILD_DIR/keelc" --version)"
 COMPILER_VER="$(printf '%s\n' "$VERSION_LINE" | awk '{print $2}')"
 BASE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
 
-echo "[3/5] Writing bootstrap/SEED_MANIFEST.txt..."
-cat > "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" <<EOF
+echo "[3/5] Staging the seed manifest..."
+cat > "$STAGED_MANIFEST" <<EOF
 seed_file=stage1_seed.kir
 seed_format=kir-v1
 compiler_version=${COMPILER_VER}
@@ -58,36 +62,34 @@ llvm_major=23
 EOF
 
 echo "[4/5] Direct Stage-0-free blind materialization via keelc-seed-boot..."
-BLIND_WORK="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
-trap 'rm -rf -- "$BLIND_WORK"' EXIT
-export TMPDIR="$BLIND_WORK"
+export TMPDIR="$WORK_DIR"
 
 cmake --build "$BUILD_DIR" --target keelc-seed-boot
 
 KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
-    "$BUILD_DIR/keelc-seed-boot" "$ROOT_DIR/bootstrap/stage1_seed.kir" \
-    "$BLIND_WORK/keelc-from-seed" --release
+    "$BUILD_DIR/keelc-seed-boot" "$STAGED_KIR" \
+    "$WORK_DIR/keelc-from-seed" --release
 
 (cd "$ROOT_DIR" && KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
-    "$BLIND_WORK/keelc-from-seed" build "stage1/keelc_s1.keel" \
-    -o "$BLIND_WORK/keelc-rebuilt" \
-    --emit-kir="$BLIND_WORK/rebuilt.kir" \
+    "$WORK_DIR/keelc-from-seed" build "stage1/keelc_s1.keel" \
+    -o "$WORK_DIR/keelc-rebuilt" \
+    --emit-kir="$WORK_DIR/rebuilt.kir" \
     --release \
     --self-link)
-rm -f "$BLIND_WORK/keelc-from-seed"
+rm -f "$WORK_DIR/keelc-from-seed"
 
-cmp -s "$ROOT_DIR/bootstrap/stage1_seed.kir" "$BLIND_WORK/rebuilt.kir" || {
+cmp -s "$STAGED_KIR" "$WORK_DIR/rebuilt.kir" || {
     echo "error: clean-room rebuild from stage1_seed.kir did not reproduce byte-identical KIR!" >&2
     exit 1
 }
-test "$("$BLIND_WORK/keelc-rebuilt" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
-rm -f "$BLIND_WORK/keelc-rebuilt" "$BLIND_WORK/rebuilt.kir"
+test "$("$WORK_DIR/keelc-rebuilt" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
+rm -f "$WORK_DIR/keelc-rebuilt" "$WORK_DIR/rebuilt.kir"
 
 if [[ "$SKIP_BLIND_CMAKE" == "1" ]]; then
     echo "[5/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
 else
     echo "[5/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds without keelc-bootstrap..."
-    BLIND_BUILD="$BLIND_WORK/cmake-seed-build"
+    BLIND_BUILD="$WORK_DIR/cmake-seed-build"
     CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
     CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
     CXX_BIN="${CXX_BIN:-${CXX:-c++}}"
@@ -113,7 +115,9 @@ else
     CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
         "${EXTRA_CMAKE_ARGS[@]}" \
         -DCMAKE_BUILD_TYPE=Release \
-        -DKEEL_BOOTSTRAP_FROM_SEED=ON
+        -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+        -DKEEL_LEGACY_STAGE0=OFF \
+        -DKEEL_BOOTSTRAP_SEED="$STAGED_KIR"
     cmake --build "$BLIND_BUILD" --target keelc
     if [[ -e "$BLIND_BUILD/keelc-bootstrap" || -e "$BLIND_BUILD/keelc-bootstrap.exe" ]]; then
         echo "error: keelc-bootstrap should NOT be built when KEEL_BOOTSTRAP_FROM_SEED=ON!" >&2
@@ -122,5 +126,46 @@ else
     "$BLIND_BUILD/keelc" --version | grep -Fq "(stage1 self-hosted)"
     test "$("$BLIND_BUILD/keelc" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
 fi
+
+# Serialize publishers and keep replacement files and backups on the same
+# filesystem as the active pair. Each rename leaves a complete file visible.
+python3 - "$ROOT_DIR/bootstrap" "$STAGED_KIR" "$STAGED_MANIFEST" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import sys
+
+bootstrap, *staged = map(Path, sys.argv[1:])
+publication = bootstrap / ".seed-publication"
+publication.mkdir(mode=0o700)
+published = []
+keep_backups = False
+try:
+    for candidate in staged:
+        active = bootstrap / candidate.name
+        if os.path.lexists(active):
+            shutil.copy2(active, publication / (candidate.name + ".previous"), follow_symlinks=False)
+        shutil.copy2(candidate, publication / candidate.name)
+    for candidate in staged:
+        active = bootstrap / candidate.name
+        os.replace(publication / candidate.name, active)
+        published.append(active)
+except BaseException:
+    for active in reversed(published):
+        backup = publication / (active.name + ".previous")
+        try:
+            if os.path.lexists(backup):
+                os.replace(backup, active)
+            else:
+                active.unlink()
+        except OSError as error:
+            keep_backups = True
+            print(f"error: could not restore {active}: {error}; recovery files are in {publication}",
+                  file=sys.stderr)
+    raise
+finally:
+    if not keep_backups:
+        shutil.rmtree(publication)
+PY
 
 echo "Bootstrap seed extracted and blind-verified: $ROOT_DIR/bootstrap/stage1_seed.kir (SHA-256: $KIR_SHA)"
