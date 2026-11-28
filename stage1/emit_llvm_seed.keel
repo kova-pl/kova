@@ -211,7 +211,7 @@ fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, ope
     }
     if decl.signature.coroutine == KIR_CORO_STACKLESS && decl.kind == KIR_DECL_FUNCTION {
         if let Some(frame) = function.frame {
-            return llvm_stackless_await(body, frame, llvm_global(llvm_kir_ramp(decl)), args, sig.result, frame.cleanup)
+            return llvm_stackless_await(body, frame, llvm_global(llvm_kir_ramp(decl)), args, sig.result, llvm_cancel_target(body, frame.cleanup))
         }
     }
     return llvm_call(body, llvm_global(name), sig, args)
@@ -222,15 +222,15 @@ fn llvm_kir_runtime(function: LlvmKirFunction, body: LlvmBody, inst: KirInstruct
     if let Some(frame) = function.frame {
         let name = llvm_kir_symbol(decl)
         if name == "kovar_coro_yield" || name == "kovar_fiber_yield" {
-            llvm_stackless_yield(body, frame, frame.cleanup)
+            llvm_stackless_yield(body, frame, llvm_cancel_target(body, frame.cleanup))
             return ""
         }
-        if name == "kovar_io_reactor_sleep_ns" { return llvm_stackless_sleep(body, frame, args.index_get(1), frame.cleanup) }
+        if name == "kovar_io_reactor_sleep_ns" { return llvm_stackless_sleep(body, frame, args.index_get(1), llvm_cancel_target(body, frame.cleanup)) }
         if name == "kovar_sync_chan_recv" || name == "kovar_sync_chan_send" {
-            return llvm_stackless_channel(body, frame, args, name == "kovar_sync_chan_recv", frame.cleanup)
+            return llvm_stackless_channel(body, frame, args, name == "kovar_sync_chan_recv", llvm_cancel_target(body, frame.cleanup))
         }
         if name == "kovar_wasm_require_chunk" {
-            llvm_stackless_chunk(body, frame, args.index_get(0), frame.cleanup)
+            llvm_stackless_chunk(body, frame, args.index_get(0), llvm_cancel_target(body, frame.cleanup))
             return ""
         }
     }
@@ -498,6 +498,36 @@ fn llvm_kir_terminate(function: LlvmKirFunction, body: LlvmBody, term: KirTermin
     }
 }
 
+fn llvm_kir_run_cleanup(function: LlvmKirFunction, body: LlvmBody, cleanup: KirCleanup) {
+    llvm_debug_at(function.module.debug, body, function.debug, cleanup.span.file, cleanup.span.start)
+    let decl = llvm_kir_lookup(function.module, cleanup.callee)
+    let _run = llvm_kir_direct(function, body, decl, llvm_kir_operands(function, cleanup.captures))
+}
+
+fn llvm_kir_faults(function: LlvmKirFunction, body: LlvmBody) {
+    ivec_set(body.pending_cleanup, 0, -1)
+    let mut i = 0
+    while i < body.faults.len() {
+        let fault = body.faults.index_get(i)
+        let reason = if fault.kind < 0 { KIR_EXIT_CANCEL } else { KIR_EXIT_TRAP }
+        llvm_label(body, fault.label)
+        let mut pending = KirCleanupId { slot: fault.pending }
+        while pending.slot >= 0 {
+            let action = function.cfg.cleanups.index_get(pending.slot)
+            if kir_cleanup_applies(action, reason) { llvm_kir_run_cleanup(function, body, action) }
+            pending = action.parent
+        }
+        svec_set(body.location, 0, "")
+        if fault.kind < 0 {
+            if let Some(frame) = function.frame { llvm_br(body, frame.cleanup) }
+            else { llvm_inst(body, "unreachable") }
+        } else {
+            llvm_fault_trap(body, fault.kind, fault.message)
+        }
+        i += 1
+    }
+}
+
 fn llvm_kir_block(function: LlvmKirFunction, body: LlvmBody, slot: i64, ordinal: i64, edges: Vec[LlvmEdge]) -> LlvmBlock {
     let block = function.cfg.blocks.index_get(slot)
     let out = llvm_block_body(body, ordinal)
@@ -512,13 +542,18 @@ fn llvm_kir_block(function: LlvmKirFunction, body: LlvmBody, slot: i64, ordinal:
         i += 1
     }
     if block.run_cleanup {
-        let cleanup = function.cfg.cleanups.index_get(block.entry_stack.slot)
-        llvm_debug_at(dbg, out, function.debug, cleanup.span.file, cleanup.span.start)
-        let decl = llvm_kir_lookup(function.module, cleanup.callee)
-        let _run = llvm_kir_direct(function, out, decl, llvm_kir_operands(function, cleanup.captures))
+        llvm_kir_run_cleanup(function, out, function.cfg.cleanups.index_get(block.entry_stack.slot))
     }
+    let mut pending = block.entry_stack.slot
+    let mut registration = 0
     i = 0
     while i < block.instructions.len() {
+        while registration < block.registrations.len() &&
+            block.registrations.index_get(registration).position == i {
+            pending = block.registrations.index_get(registration).cleanup.slot
+            registration += 1
+        }
+        ivec_set(out.pending_cleanup, 0, pending)
         let inst = block.instructions.index_get(i)
         llvm_debug_at(dbg, out, function.debug, inst.span.file, inst.span.start)
         let result = if kir_op_has_result(inst) { llvm_lower_type(types, inst.ty) } else { llvm_scalar(body.out.target, "void") }
@@ -531,6 +566,7 @@ fn llvm_kir_block(function: LlvmKirFunction, body: LlvmBody, slot: i64, ordinal:
     }
     llvm_debug_at(dbg, out, function.debug, block.term.span.file, block.term.span.start)
     llvm_kir_terminate(function, out, block.term, edges)
+    llvm_kir_faults(function, out)
     return llvm_buffer_block(out, ordinal, params)
 }
 

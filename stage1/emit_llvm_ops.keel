@@ -51,6 +51,13 @@ fn llvm_reserve_symbol(out: LlvmOutput, name: String, descriptor: String) -> boo
     return true
 }
 
+struct LlvmFault {
+    label: String,
+    pending: i64,
+    kind: i64,
+    message: String,
+}
+
 struct LlvmBody {
     out: LlvmOutput,
     entry: i64,
@@ -58,6 +65,8 @@ struct LlvmBody {
     counter: i64,
     label: i64,
     location: i64,
+    faults: Vec[LlvmFault],
+    pending_cleanup: i64,
 }
 
 fn llvm_body(out: LlvmOutput) -> LlvmBody {
@@ -67,8 +76,11 @@ fn llvm_body(out: LlvmOutput) -> LlvmBody {
     let _label = svec_push(label, "entry")
     let location = svec_new()
     let _loc = svec_push(location, "")
+    let cleanup = ivec_new()
+    let _cleanup = ivec_push(cleanup, -1)
     return LlvmBody {
         out: out, entry: buf_new(), code: buf_new(), counter: counter, label: label, location: location,
+        faults: Vec[LlvmFault].new(), pending_cleanup: cleanup,
     }
 }
 
@@ -197,11 +209,20 @@ fn llvm_text_literal(out: LlvmOutput, contents: String) -> String {
         ", [4 x i8] [i8 0, i8 0, i8 0, i8 " ++ i64_text(LLVM_TEXT_TAG_STATIC) ++ "], [0 x i64] zeroinitializer }"
 }
 
-fn llvm_guard(body: LlvmBody, invalid: String, kind: i64, message: String) {
-    let fail = llvm_fresh(body, "trap.")
-    let pass = llvm_fresh(body, "checked.")
-    llvm_cond_br(body, invalid, fail, pass)
-    llvm_label(body, fail)
+fn llvm_fault_target(body: LlvmBody, kind: i64, message: String) -> String {
+    let pending = ivec_get(body.pending_cleanup, 0)
+    if pending < 0 { return "" }
+    let name = llvm_fresh(body, "fault.")
+    body.faults.push(LlvmFault { label: name, pending: pending, kind: kind, message: message })
+    return name
+}
+
+fn llvm_cancel_target(body: LlvmBody, cleanup: String) -> String {
+    let target = llvm_fault_target(body, -1, "")
+    return if target == "" { cleanup } else { target }
+}
+
+fn llvm_fault_trap(body: LlvmBody, kind: i64, message: String) {
     let params = svec_new()
     let args = svec_new()
     let mut symbol = "llvm.trap"
@@ -215,6 +236,17 @@ fn llvm_guard(body: LlvmBody, invalid: String, kind: i64, message: String) {
     llvm_declare(body.out, symbol, "void", params, " cold noreturn")
     let _trap = llvm_call_text(body, "void", llvm_global(symbol), args)
     llvm_inst(body, "unreachable")
+}
+
+fn llvm_guard(body: LlvmBody, invalid: String, kind: i64, message: String) {
+    let routed = llvm_fault_target(body, kind, message)
+    let fail = if routed == "" { llvm_fresh(body, "trap.") } else { routed }
+    let pass = llvm_fresh(body, "checked.")
+    llvm_cond_br(body, invalid, fail, pass)
+    if routed == "" {
+        llvm_label(body, fail)
+        llvm_fault_trap(body, kind, message)
+    }
     llvm_label(body, pass)
 }
 
