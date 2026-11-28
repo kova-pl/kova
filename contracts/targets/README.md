@@ -32,24 +32,30 @@ Every [target descriptor](schema/target-descriptor.schema.json) MUST include:
 - `compiler`: `keelc` 0.5.0 or newer, LLVM 23 or newer, the target backend,
   CPU, required features, and a SHA-256 identity over the exact compiler
   executable bytes. The version and digest probes are part of the action key.
+  Capture group 1 of `version_pattern` extracts the version from the CLI
+  banner, including Stage-1 banners. Compare it with `minimum_version` using
+  semantic-version precedence, which ignores build metadata.
 - `linker`: an explicit LLD identity and driver, selection mode, linkage,
   PIE mode, required and forbidden flags, and whether a system linker may be
   used. System fallback is forbidden for every v1 target so a successful
   qualification cannot silently change link semantics.
-- `runtime`: `keel.runtime.v1`, Keel ABI version 1, KIR version 2, exact
+- `runtime`: `keel.runtime.v1`, Keel ABI version 2, KIR version 2, exact
   archive names, target-scoped search locations, digest requirements, and
   required symbols. A host archive or an archive from another target MUST NOT
   satisfy a cross target.
 - `arch` and `abi`: pointer width and alignment, endianness, LLVM data layout,
   calling convention, C ABI, target ABI, C `char` signedness, `long` and
-  `wchar_t` widths, and the Keel ABI 1 / KIR 2 versions.
+  `wchar_t` widths, and the Keel ABI 2 / KIR 2 versions.
 - `platform.sysroot_id`, `platform.crt_id`, and `platform.libc`: stable
   identities for the target sysroot, startup objects, and C runtime. The
   `sdk.assets` inventory then binds those identities to exact relative roles.
 - `abi.compatibility_fingerprint`: the stable 64-bit target identity produced
   by the same length-prefixed field encoding as
-  `keel::codegen::target_abi_fingerprint`. The verifier recomputes every value
-  against an independent oracle. Filesystem roots and SDK paths MUST NOT
+  `keel::codegen::target_abi_fingerprint`. The verifier recomputes each pinned
+  value from the descriptor and can compare it with the compiler's
+  `keel.abi.fingerprint` module flag for the exact `llvm_triple`.
+  The backend uses an empty LLVM environment string for WASI Preview 2,
+  recorded as `abi.fingerprint_abi`. Filesystem roots and SDK paths MUST NOT
   participate.
 - `gates`: one reference source, one expected-result file, and build, link, and
   execute gates. A descriptor without an executable gate is incomplete.
@@ -77,17 +83,21 @@ The [SDK lock schema](schema/sdk-lock.schema.json) pins:
 - each file or directory's SHA-256 and size;
 - a canonical `sha256-tree-v1` digest over the sorted asset records.
 
-A directory asset's digest covers its sorted recursive file records. A lock
-with a missing role, an extra role, duplicate path, digest drift, absolute
-path, `..` component, or a symlink resolving outside the bundle MUST be
-rejected. Relocating the same bundle to another absolute root MUST preserve the
-tree digest and every asset digest; the lock MUST NOT contain the original
-root.
+A directory asset's digest covers its sorted recursive file records. Each
+lock path MUST match the descriptor's path for that role. The verifier rejects
+duplicate and aliased paths, missing or extra roles, digest drift, absolute
+paths, `..` components, symlinks escaping the bundle, and directory symlinks
+within directory assets. Relocating the same bundle to another absolute root
+MUST preserve the tree digest and every asset digest. The lock MUST NOT contain
+the original root.
 
 The static musl inventory is fixed to the startup objects (`crt1.o`, `crti.o`,
 `crtn.o`, `crtbegin.o`, `crtend.o`), static `libc.a` and `libm.a`, the
 target-specific Clang builtins archive, and the SDK headers. The Keel runtime
 archive is supplied by the compiler package and is also digest-bound.
+Startup objects and members of regular `ar` archives MUST be little-endian
+ELF64 relocatable objects for the descriptor's architecture. The musl
+`libm.a` compatibility archive MAY be empty.
 
 ### Static musl gate
 
@@ -158,16 +168,24 @@ python3 contracts/targets/verify.py --artifacts /path/to/artifacts
 fingerprints, toolchain and runtime identities, static-musl assertions,
 reference expectations, and host-matrix consistency. It also creates two
 independent synthetic copies of each musl SDK and proves relocation invariance,
-then exercises digest drift, missing roles, path traversal, symlink escape, and
-host-SDK fallback rejection. Temporary trees are removed before exit.
+then exercises digest drift, missing roles, path traversal, and host-SDK
+fallback rejection. The tests also cover role remapping, wrong-architecture
+assets, and directory symlinks. Temporary trees are removed before exit.
+
+`--keelc <path>` runs the version probe. `--llvm-ir <dir>` compares compiler
+evidence stored at `<dir>/<target>/reference.ll` with the descriptor. Emit
+textual LLVM IR for the reference fixture using the descriptor's `llvm_triple`.
+The verifier checks the triple and the attached 64-bit module flag, including
+LLVM's signed rendering of the value. Use `--target` to select specific targets.
 
 `--artifacts <dir>` additionally inspects built outputs at
 `<dir>/<target>/reference` (`reference.exe` on Windows, `reference.wasm` on
 WASI). Use `--target <target>` more than once to audit a subset. The inspector
-parses ELF program and dynamic headers, Mach-O load commands, PE32+ headers, and
-WASM import/export sections directly; it applies the descriptor's static,
-interpreter, dependency, CPU, subsystem, import, and export assertions. For
-example, after building through the normal target gate:
+parses ELF program and dynamic headers, Mach-O load commands, PE32+ headers and
+imports, and WASM import/export sections. The Windows gate requires a dynamic
+UCRT import via `ucrtbase.dll`, `ucrtbased.dll` for debug CRT builds, or an
+`api-ms-win-crt-*.dll` API set. The WASI gate requires `keel_fn_main` to be a
+function export.
 
 ```sh
 python3 contracts/targets/verify.py \

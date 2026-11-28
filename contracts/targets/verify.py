@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -15,6 +16,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parent
+KEEL_ABI_VERSION = 2
+COMPILER_PROBE = ["{keelc}", "--version"]
+COMPILER_VERSION_PATTERN = (
+    r"^keelc ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"
+    r"(?: \([^\r\n()]+\))?$"
+)
+SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 REQUIRED_TARGETS = (
     "aarch64-apple-darwin",
@@ -56,7 +68,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         "calling_convention": "sysv-amd64",
         "target_abi": "sysv-musl",
-        "fingerprint": "0x2b1b92d5faa08cec",
+        "fingerprint": "0x8c0b7bee4888350f",
         "char_signed": True,
         "long_width": 64,
         "wchar_width": 32,
@@ -69,7 +81,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "runner": "linux-x86_64",
         "artifact_format": "ELF",
         "sdk_mode": "relocatable",
-        "bundle_id": "keel-musl-1.2.5-x86_64-abi1",
+        "bundle_id": "keel-musl-1.2.5-x86_64-abi2",
         "host_sdk_forbidden": True,
         "digest_required": True,
     },
@@ -92,7 +104,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
         "calling_convention": "aapcs64",
         "target_abi": "aapcs64-musl",
-        "fingerprint": "0xa57efe9a1c9b1e60",
+        "fingerprint": "0x066ee7b26a82c683",
         "char_signed": False,
         "long_width": 64,
         "wchar_width": 32,
@@ -105,7 +117,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "runner": "linux-aarch64",
         "artifact_format": "ELF",
         "sdk_mode": "relocatable",
-        "bundle_id": "keel-musl-1.2.5-aarch64-abi1",
+        "bundle_id": "keel-musl-1.2.5-aarch64-abi2",
         "host_sdk_forbidden": True,
         "digest_required": True,
     },
@@ -128,7 +140,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         "calling_convention": "darwin-amd64",
         "target_abi": "darwin",
-        "fingerprint": "0x789beb80a865c615",
+        "fingerprint": "0x9b964686e06ed9f6",
         "char_signed": True,
         "long_width": 64,
         "wchar_width": 32,
@@ -164,7 +176,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
         "calling_convention": "darwin-aapcs64",
         "target_abi": "darwin-aapcs64",
-        "fingerprint": "0x311803d5dc2a7798",
+        "fingerprint": "0x9207ecee2a121fbb",
         "char_signed": True,
         "long_width": 64,
         "wchar_width": 32,
@@ -200,7 +212,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         "calling_convention": "sysv-amd64",
         "target_abi": "sysv-gnu",
-        "fingerprint": "0x18cbdc79ab5ea8f0",
+        "fingerprint": "0x79bbc591f9465113",
         "char_signed": True,
         "long_width": 64,
         "wchar_width": 32,
@@ -236,7 +248,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         "calling_convention": "microsoft-x64",
         "target_abi": "msvc",
-        "fingerprint": "0x3f7344cef70c02d3",
+        "fingerprint": "0xde835bb6a9245ab0",
         "char_signed": True,
         "long_width": 32,
         "wchar_width": 16,
@@ -272,7 +284,8 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "data_layout": "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
         "calling_convention": "wasm-c",
         "target_abi": "wasip2",
-        "fingerprint": "0xb42a61b43d664783",
+        "fingerprint_abi": "",
+        "fingerprint": "0xee7ecc489bc44dec",
         "char_signed": True,
         "long_width": 32,
         "wchar_width": 32,
@@ -285,7 +298,7 @@ EXPECTED_TARGETS: dict[str, dict[str, Any]] = {
         "runner": "node-v8",
         "artifact_format": "WASM",
         "sdk_mode": "compiler-package",
-        "bundle_id": "keel-wasip2-preview2-abi1",
+        "bundle_id": "keel-wasip2-preview2-abi2",
         "host_sdk_forbidden": True,
         "digest_required": True,
     },
@@ -326,6 +339,7 @@ MUSL_PATH_CHECKS = {
     "object-arch",
     "no-host-sdk-probe",
 }
+MUSL_ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 MUSL_DENY_FALLBACKS = {
     "SYSROOT",
     "CPATH",
@@ -563,33 +577,157 @@ def target_fingerprint(
     return value
 
 
-def _asset_fingerprint(path: Path, root: Path) -> tuple[str, int]:
-    resolved = path.resolve()
-    if not resolved.is_relative_to(root.resolve()):
+def semver_key(version: str) -> tuple[int, int, int, bool, tuple[tuple[bool, int | str], ...]]:
+    match = SEMVER.fullmatch(version)
+    if match is None:
+        raise ValueError(f"invalid semantic version {version!r}")
+    major, minor, patch, prerelease = match.groups()
+    identifiers = []
+    for part in prerelease.split(".") if prerelease else ():
+        if part.isdigit():
+            if len(part) > 1 and part.startswith("0"):
+                raise ValueError(f"invalid semantic version {version!r}")
+            identifiers.append((False, int(part)))
+        else:
+            identifiers.append((True, part))
+    return int(major), int(minor), int(patch), prerelease is None, tuple(identifiers)
+
+
+def check_compiler_version(findings: Findings, descriptor: dict[str, Any], banner: str) -> None:
+    compiler = descriptor["compiler"]
+    prefix = f"{descriptor['id']} compiler version"
+    match = re.fullmatch(compiler["identity"]["version_pattern"], banner.strip())
+    findings.require(match is not None, f"{prefix}: invalid banner {banner.strip()!r}")
+    if match is None:
+        return
+    version = match[1]
+    minimum = compiler["minimum_version"]
+    try:
+        meets_minimum = semver_key(version) >= semver_key(minimum)
+    except ValueError as error:
+        findings.require(False, f"{prefix}: {error}")
+        return
+    findings.require(meets_minimum, f"{prefix}: {version} is below the minimum {minimum}")
+
+
+def check_llvm_ir(findings: Findings, descriptor: dict[str, Any], path: Path) -> None:
+    prefix = f"{descriptor['id']} LLVM IR"
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        findings.require(False, f"{prefix}: cannot read {path}: {error}")
+        return
+    triple = re.findall(r'^target triple = "([^"]+)"$', source, re.MULTILINE)
+    findings.equal(triple, [descriptor["llvm_triple"]], f"{prefix} target triple")
+    module_flags = re.search(r"^!llvm\.module\.flags = !\{([^\n]*)\}$", source, re.MULTILINE)
+    flag_ids = set(re.findall(r"!(\d+)", module_flags[1])) if module_flags else set()
+    fingerprints = [
+        int(value)
+        for node, value in re.findall(
+            r'^!(\d+) = !\{i32 1, !"keel\.abi\.fingerprint", i64 (-?\d+)\}$',
+            source,
+            re.MULTILINE,
+        )
+        if node in flag_ids
+    ]
+    if len(fingerprints) != 1 or not -(1 << 63) <= fingerprints[0] < (1 << 64):
+        findings.require(False, f"{prefix}: expected one i64 keel.abi.fingerprint module flag")
+        return
+    fingerprint = fingerprints[0] % (1 << 64)
+    findings.equal(
+        f"0x{fingerprint:016x}",
+        descriptor["abi"]["compatibility_fingerprint"],
+        f"{prefix} ABI fingerprint",
+    )
+
+
+def _resolve_sdk_path(path: Path, root: Path) -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise SdkError(f"cannot resolve SDK path {path}: {error}") from error
+    if not resolved.is_relative_to(root):
         raise SdkError(f"asset escapes bundle root: {path}")
-    if path.is_dir():
+    if path.is_symlink() and resolved.is_dir():
+        raise SdkError(f"SDK directory symlink is forbidden: {path}")
+    return resolved
+
+
+def _asset_fingerprint(path: Path, root: Path) -> tuple[str, int]:
+    root = root.resolve()
+    resolved = _resolve_sdk_path(path, root)
+    if resolved.is_dir():
         records = []
         total = 0
-        for child in sorted(path.rglob("*")):
-            if not child.is_file():
+        pending = list(resolved.iterdir())
+        while pending:
+            child = pending.pop()
+            child_resolved = _resolve_sdk_path(child, root)
+            if child_resolved.is_dir():
+                pending.extend(child.iterdir())
                 continue
-            child_resolved = child.resolve()
-            if not child_resolved.is_relative_to(root.resolve()):
-                raise SdkError(f"asset directory contains a symlink escape: {child}")
-            size = child.stat().st_size
+            if not child_resolved.is_file():
+                raise SdkError(f"SDK asset entry is not a regular file: {child}")
+            size = child_resolved.stat().st_size
             total += size
             records.append(
                 {
-                    "path": child.relative_to(path).as_posix(),
-                    "sha256": sha256_file(child),
+                    "path": child.relative_to(resolved).as_posix(),
+                    "sha256": sha256_file(child_resolved),
                     "size": size,
                 }
             )
+        records.sort(key=lambda item: PurePosixPath(item["path"]))
         payload = json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return sha256_bytes(payload), total
-    if not path.is_file():
-        raise SdkError(f"missing asset: {path}")
-    return sha256_file(path), path.stat().st_size
+    if not resolved.is_file():
+        raise SdkError(f"SDK asset is not a regular file: {path}")
+    return sha256_file(resolved), resolved.stat().st_size
+
+
+def _check_elf_object(data: bytes, machine: int, label: str) -> None:
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        raise SdkError(f"{label}: expected a little-endian ELF64 object")
+    elf_type, elf_machine, version = struct.unpack_from("<HHI", data, 16)
+    header_size = struct.unpack_from("<H", data, 52)[0]
+    if elf_type != 1 or version != 1 or header_size != 64:
+        raise SdkError(f"{label}: invalid ELF64 relocatable object header")
+    if elf_machine != machine:
+        raise SdkError(f"{label}: ELF object architecture {elf_machine} does not match {machine}")
+
+
+def _check_sdk_archive(data: bytes, machine: int, label: str, *, allow_empty: bool) -> None:
+    if not data.startswith(b"!<arch>\n"):
+        raise SdkError(f"{label}: expected a regular ar archive")
+    offset = 8
+    object_count = 0
+    while offset < len(data):
+        header = data[offset : offset + 60]
+        size_field = header[48:58].strip()
+        if len(header) != 60 or header[58:] != b"`\n" or not size_field.isdigit():
+            raise SdkError(f"{label}: invalid ar member header")
+        size = int(size_field)
+        start = offset + 60
+        end = start + size
+        offset = end + (size & 1)
+        if offset > len(data):
+            raise SdkError(f"{label}: truncated ar member")
+        name = header[:16].rstrip()
+        if name in (b"/", b"//", b"/SYM64/"):
+            continue  # GNU symbol and long-name tables.
+        if name.startswith(b"#1/"):
+            length = name[3:]
+            if not length.isdigit() or not 0 < int(length) <= size:
+                raise SdkError(f"{label}: invalid BSD ar member name length")
+            name_end = start + int(length)
+            name = data[start:name_end].rstrip(b"\0")
+            start = name_end
+        if name.rstrip(b"/") in (b"__.SYMDEF", b"__.SYMDEF SORTED", b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED"):
+            continue  # BSD symbol tables.
+        _check_elf_object(data[start:end], machine, f"{label} member {name!r}")
+        object_count += 1
+    if object_count == 0 and not allow_empty:
+        raise SdkError(f"{label}: archive contains no ELF objects")
 
 
 def tree_digest(assets: list[dict[str, Any]]) -> str:
@@ -606,7 +744,8 @@ def verify_sdk_bundle(descriptor: dict[str, Any], bundle: Path, lock_schema: dic
     sdk = descriptor["sdk"]
     if not bundle.is_dir():
         raise SdkError(f"{target}: SDK bundle is not a directory: {bundle}")
-    lock_path = bundle / sdk["lock_name"]
+    root = bundle.resolve()
+    lock_path = _resolve_sdk_path(bundle / sdk["lock_name"], root)
     if not lock_path.is_file():
         raise SdkError(f"{target}: missing SDK lock {lock_path.name}")
     try:
@@ -627,6 +766,11 @@ def verify_sdk_bundle(descriptor: dict[str, Any], bundle: Path, lock_schema: dic
         if asset["provider"] == "sdk" and asset["required"]
     }
     actual: dict[str, dict[str, Any]] = {}
+    paths = [record["path"] for record in lock["assets"]]
+    if len(set(paths)) != len(paths):
+        raise SdkError(f"{target}: duplicate SDK asset path")
+    resolved_paths: set[Path] = set()
+    machine = MUSL_ELF_MACHINES[descriptor["arch"]["name"]]
     for record in lock["assets"]:
         role = record["role"]
         if role in actual:
@@ -634,10 +778,34 @@ def verify_sdk_bundle(descriptor: dict[str, Any], bundle: Path, lock_schema: dic
         actual[role] = record
         if not safe_relative(record["path"]):
             raise SdkError(f"{target}: unsafe SDK asset path {record['path']!r}")
-        if record["kind"] != digest_kind(expected, role, target):
+        if role not in expected:
+            raise SdkError(f"{target}: unexpected SDK role {role}")
+        if record["path"] != expected[role]["path"]:
+            raise SdkError(f"{target}: role {role} must use SDK path {expected[role]['path']}")
+        kind = record["kind"]
+        if kind != expected[role]["kind"]:
             raise SdkError(f"{target}: role {role} has kind {record['kind']!r}")
         asset_path = bundle / record["path"]
-        digest, size = _asset_fingerprint(asset_path, bundle)
+        resolved = _resolve_sdk_path(asset_path, root)
+        if resolved in resolved_paths:
+            raise SdkError(f"{target}: duplicate resolved SDK asset path {resolved}")
+        resolved_paths.add(resolved)
+        try:
+            if kind == "directory":
+                if not resolved.is_dir():
+                    raise SdkError(f"{role}: expected an SDK directory at {asset_path}")
+            elif not resolved.is_file():
+                raise SdkError(f"{role}: expected a regular SDK file at {asset_path}")
+            digest, size = _asset_fingerprint(asset_path, root)
+            if kind == "object":
+                with resolved.open("rb") as handle:
+                    _check_elf_object(handle.read(64), machine, role)
+            elif kind == "archive":
+                _check_sdk_archive(resolved.read_bytes(), machine, role, allow_empty=role == "libm-static")
+            elif kind != "directory":
+                raise SdkError(f"{role}: unsupported relocatable SDK asset kind {kind!r}")
+        except OSError as error:
+            raise SdkError(f"{role}: cannot read {asset_path}: {error}") from error
         if digest != record["sha256"]:
             raise SdkError(f"{target}: digest mismatch for {record['path']}")
         if size != record["size"]:
@@ -655,12 +823,6 @@ def verify_sdk_bundle(descriptor: dict[str, Any], bundle: Path, lock_schema: dic
         "assets": {role: bundle / record["path"] for role, record in actual.items()},
         "tree_digest": digest,
     }
-
-
-def digest_kind(expected: dict[str, dict[str, Any]], role: str, target: str) -> str:
-    if role not in expected:
-        raise SdkError(f"{target}: unexpected SDK role {role}")
-    return expected[role]["kind"]
 
 
 def discover_sdk(
@@ -718,6 +880,13 @@ def _write_fixture_assets(
     bundle: Path,
     descriptor: dict[str, Any],
 ) -> list[dict[str, Any]]:
+    machine = MUSL_ELF_MACHINES[descriptor["arch"]["name"]]
+    elf = struct.pack(
+        "<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 1, machine, 1,
+        0, 0, 0, 0, 64, 0, 0, 0, 0, 0,
+    )
+    member_header = f"{'probe.o/':<16}{0:<12}{0:<6}{0:<6}{644:<8}{len(elf):<10}`\n"
+    archive = b"!<arch>\n" + member_header.encode("ascii") + elf
     records: list[dict[str, Any]] = []
     for asset in descriptor["sdk"]["assets"]:
         if asset["provider"] != "sdk":
@@ -732,14 +901,7 @@ def _write_fixture_assets(
             )
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(
-                (
-                    "keel relocatable target SDK fixture\n"
-                    f"target={descriptor['id']}\n"
-                    f"role={asset['role']}\n"
-                    f"path={asset['path']}\n"
-                ).encode("utf-8")
-            )
+            path.write_bytes(elf if asset["kind"] == "object" else archive)
         digest, size = _asset_fingerprint(path, bundle)
         records.append(
             {
@@ -832,13 +994,15 @@ def check_descriptor(
     findings.equal(abi.get("char_signed"), expected["char_signed"], f"{prefix} char signedness")
     findings.equal(abi.get("long_width_bits"), expected["long_width"], f"{prefix} long width")
     findings.equal(abi.get("wchar_width_bits"), expected["wchar_width"], f"{prefix} wchar width")
-    findings.equal(abi.get("keel_abi_version"), 1, f"{prefix} Keel ABI version")
+    fingerprint_abi = abi.get("fingerprint_abi", abi.get("target_abi", ""))
+    findings.equal(fingerprint_abi, expected.get("fingerprint_abi", expected["target_abi"]), f"{prefix} fingerprint ABI")
+    findings.equal(abi.get("keel_abi_version"), KEEL_ABI_VERSION, f"{prefix} Keel ABI version")
     findings.equal(abi.get("kir_version"), 2, f"{prefix} KIR version")
     recomputed = target_fingerprint(
         descriptor.get("llvm_triple", ""),
         platform.get("os", ""),
         arch.get("name", ""),
-        abi.get("target_abi", ""),
+        fingerprint_abi,
         arch.get("pointer_width_bits", 0),
         arch.get("endianness", ""),
         abi.get("keel_abi_version", 0),
@@ -861,11 +1025,8 @@ def check_descriptor(
     findings.equal(identity.get("kind"), "content", f"{prefix} compiler identity kind")
     findings.equal(identity.get("digest"), "sha256", f"{prefix} compiler digest")
     findings.equal(identity.get("scope"), "keelc-executable-bytes", f"{prefix} compiler digest scope")
-    findings.require("{keelc}" in identity.get("probe", []), f"{prefix}: compiler identity probe must use {{keelc}}")
-    findings.require(
-        bool(identity.get("version_pattern")),
-        f"{prefix}: compiler identity requires a version pattern",
-    )
+    findings.equal(identity.get("probe"), COMPILER_PROBE, f"{prefix} compiler version probe")
+    findings.equal(identity.get("version_pattern"), COMPILER_VERSION_PATTERN, f"{prefix} compiler version pattern")
 
     linker = descriptor.get("linker", {})
     findings.equal(linker.get("identity"), "lld", f"{prefix} linker identity")
@@ -896,7 +1057,7 @@ def check_descriptor(
 
     runtime = descriptor.get("runtime", {})
     findings.equal(runtime.get("abi"), "keel.runtime.v1", f"{prefix} runtime ABI")
-    findings.equal(runtime.get("keel_abi_version"), 1, f"{prefix} runtime ABI version")
+    findings.equal(runtime.get("keel_abi_version"), KEEL_ABI_VERSION, f"{prefix} runtime ABI version")
     findings.equal(runtime.get("kir_version"), 2, f"{prefix} runtime KIR version")
     archives = runtime.get("archives", [])
     names = [archive.get("name") for archive in archives]
@@ -1037,6 +1198,7 @@ def check_descriptor(
     elif target == "x86_64-pc-windows-msvc":
         findings.equal(assertions.get("pe_machine"), "IMAGE_FILE_MACHINE_AMD64", f"{prefix} PE machine")
         findings.equal(assertions.get("pe_subsystem"), "IMAGE_SUBSYSTEM_WINDOWS_CUI", f"{prefix} PE subsystem")
+        findings.equal(assertions.get("crt_linkage"), "dynamic", f"{prefix} CRT linkage")
     elif target == "wasm32-wasip2":
         findings.equal(assertions.get("wasm_version"), 1, f"{prefix} WASM version")
         findings.equal(assertions.get("wasm_imports"), "none", f"{prefix} WASM imports")
@@ -1363,7 +1525,7 @@ def parse_wasm_artifact(data: bytes) -> dict[str, Any]:
     version = struct.unpack_from("<I", data, 4)[0]
     offset = 8
     imports = 0
-    exports: list[str] = []
+    exports: dict[str, int] = {}
     while offset < len(data):
         section_id = data[offset]
         offset += 1
@@ -1379,15 +1541,21 @@ def parse_wasm_artifact(data: bytes) -> dict[str, Any]:
                 name, cursor = _read_wasm_name(data, cursor, end)
                 if cursor >= end:
                     raise ValueError("truncated WASM export descriptor")
+                kind = data[cursor]
                 cursor += 1
                 _, cursor = _read_uleb(data, cursor)
-                exports.append(name)
+                if name in exports:
+                    raise ValueError(f"duplicate WASM export {name!r}")
+                exports[name] = kind
+            if cursor != end:
+                raise ValueError("invalid WASM export section size")
         offset = end
     return {
         "artifact_kind": "wasm",
         "version": version,
         "imports": imports,
-        "exports": exports,
+        "exports": list(exports),
+        "export_kinds": exports,
     }
 
 
@@ -1528,13 +1696,66 @@ def parse_macho_artifact(data: bytes) -> dict[str, Any]:
     }
 
 
+def _pe_imports(data: bytes, optional: int, optional_size: int, section_count: int) -> list[str]:
+    # PE32+ stores the directory count at offset 108 and the import entry at 120.
+    if optional_size < 112:
+        raise ValueError("truncated PE32+ data directory count")
+    directory_count = struct.unpack_from("<I", data, optional + 108)[0]
+    if directory_count > (optional_size - 112) // 8:
+        raise ValueError("truncated PE32+ data directories")
+    if directory_count < 2:
+        return []
+    import_rva, import_size = struct.unpack_from("<II", data, optional + 120)
+    if import_rva == import_size == 0:
+        return []
+    if not import_rva or import_size < 20:
+        raise ValueError("invalid PE import directory")
+
+    section_table = optional + optional_size
+    if section_table + 40 * section_count > len(data):
+        raise ValueError("truncated PE section table")
+    sections = [
+        struct.unpack_from("<III", data, section_table + 40 * i + 12)
+        for i in range(section_count)
+    ]
+
+    def file_span(rva: int, size: int) -> tuple[int, int]:
+        for section_rva, raw_size, raw_start in sections:
+            delta = rva - section_rva
+            if 0 <= delta and delta + size <= raw_size:
+                raw_end = raw_start + raw_size
+                if raw_end > len(data):
+                    raise ValueError("truncated PE section data")
+                return raw_start + delta, raw_end
+        raise ValueError(f"PE import RVA 0x{rva:x} has no file-backed section")
+
+    offset, _ = file_span(import_rva, import_size)
+    imports = []
+    for cursor in range(offset, offset + import_size - 19, 20):
+        entry = struct.unpack_from("<IIIII", data, cursor)
+        if not any(entry):
+            return imports
+        name_rva = entry[3]
+        if not name_rva:
+            raise ValueError("missing PE import DLL name RVA")
+        start, limit = file_span(name_rva, 1)
+        end = data.find(b"\0", start, limit)
+        if end <= start:
+            raise ValueError("missing or unterminated PE import DLL name")
+        try:
+            imports.append(data[start:end].decode("ascii").lower())
+        except UnicodeDecodeError as error:
+            raise ValueError("PE import DLL name is not ASCII") from error
+    raise ValueError("unterminated PE import directory")
+
+
 def parse_pe_artifact(data: bytes) -> dict[str, Any]:
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError("missing DOS MZ header")
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
     if pe_offset + 24 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
         raise ValueError("missing PE signature")
-    machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+    machine, section_count = struct.unpack_from("<HH", data, pe_offset + 4)
     optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
     optional = pe_offset + 24
     if optional_size < 70 or optional + optional_size > len(data):
@@ -1550,6 +1771,7 @@ def parse_pe_artifact(data: bytes) -> dict[str, Any]:
         "pe_subsystem": {
             3: "IMAGE_SUBSYSTEM_WINDOWS_CUI",
         }.get(subsystem, f"IMAGE_SUBSYSTEM_{subsystem}"),
+        "imports": _pe_imports(data, optional, optional_size, section_count),
     }
 
 
@@ -1628,14 +1850,23 @@ def check_artifact(
     elif kind == "pe":
         findings.equal(info["pe_machine"], assertions.get("pe_machine"), f"{prefix} PE machine")
         findings.equal(info["pe_subsystem"], assertions.get("pe_subsystem"), f"{prefix} PE subsystem")
+        if assertions.get("crt_linkage") == "dynamic":
+            findings.require(
+                any(
+                    dll in ("ucrtbase.dll", "ucrtbased.dll") or re.fullmatch(r"api-ms-win-crt-[a-z0-9-]+\.dll", dll)
+                    for dll in info["imports"]
+                ),
+                f"{prefix}: missing dynamic UCRT import (found {info['imports']})",
+            )
     elif kind == "wasm":
         findings.equal(info["version"], assertions.get("wasm_version"), f"{prefix} WASM version")
         if assertions.get("wasm_imports") == "none":
             findings.equal(info["imports"], 0, f"{prefix} WASM imports")
         required_exports = set(assertions.get("wasm_exports_required", []))
+        function_exports = {name for name, export_kind in info["export_kinds"].items() if export_kind == 0}
         findings.require(
-            required_exports <= set(info["exports"]),
-            f"{prefix}: missing WASM exports {sorted(required_exports - set(info['exports']))}",
+            required_exports <= function_exports,
+            f"{prefix}: missing WASM function exports {sorted(required_exports - function_exports)}",
         )
 
 
@@ -1784,6 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="contract root (default: this directory)")
     parser.add_argument("--json", action="store_true", help="emit a machine-readable report")
     parser.add_argument("--verbose", action="store_true", help="print each passing gate family")
+    parser.add_argument("--keelc", type=Path, help="compare the compiler's version banner with the declared minimum")
+    parser.add_argument("--llvm-ir", type=Path, help="check compiler-produced module flags in <dir>/<target>/reference.ll")
     parser.add_argument(
         "--artifacts",
         type=Path,
@@ -1793,20 +2026,38 @@ def main(argv: list[str] | None = None) -> int:
         "--target",
         action="append",
         choices=REQUIRED_TARGETS,
-        help="limit --artifacts inspection to this target (repeatable)",
+        help="limit evidence checks to this target (repeatable)",
     )
     args = parser.parse_args(argv)
+    if args.target and not (args.artifacts or args.llvm_ir or args.keelc):
+        parser.error("--target requires --artifacts, --llvm-ir, or --keelc")
     findings, contract = verify_contract(args.root.resolve())
+    targets = args.target or REQUIRED_TARGETS
+    if args.keelc is not None and not findings.errors:
+        try:
+            result = subprocess.run(
+                [str(args.keelc.resolve()), *COMPILER_PROBE[1:]],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+            findings.require(False, f"compiler version probe failed: {error}")
+        else:
+            for target in targets:
+                check_compiler_version(findings, contract.descriptors[target], result.stdout)
+    if args.llvm_ir is not None:
+        for target in targets:
+            if target in contract.descriptors:
+                check_llvm_ir(findings, contract.descriptors[target], args.llvm_ir / target / "reference.ll")
     if args.artifacts is not None:
-        targets = args.target or list(REQUIRED_TARGETS)
         check_artifact_root(
             findings,
             contract,
             args.artifacts.resolve(),
             targets,
         )
-    elif args.target:
-        parser.error("--target requires --artifacts")
     return print_report(findings, contract, args.json, args.verbose)
 
 
