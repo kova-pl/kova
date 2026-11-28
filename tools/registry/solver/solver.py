@@ -36,6 +36,7 @@ _NAMED_SPEC_RE = re.compile(
     r"^(?P<name>[A-Za-z_][A-Za-z0-9_]{0,127})(?P<rest>.*)$",
     re.ASCII,
 )
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$", re.ASCII)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +54,8 @@ class _Source:
     requirement: str | None
     features: tuple[str, ...] = ()
     group: str | None = None
-    history: tuple[str, ...] = ()
+    exact_version: str | None = None
+    causes: tuple[str, ...] = ()
 
     def sort_key(self) -> tuple[object, ...]:
         order = {"root": 0, "dependency": 1, "pin": 2}
@@ -61,11 +63,18 @@ class _Source:
             order.get(self.kind, 9),
             self.package or "",
             self.version or "",
+            self.exact_version or "",
             self.group or "",
             self.requirement or "",
             self.features,
-            self.history,
+            self.causes,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _Request:
+    dependency: Dependency
+    exact_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +88,7 @@ class _Decision:
     name: str
     version: str
     level: int
+    causes: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +132,15 @@ class _State:
         )
 
 
+@dataclass(slots=True)
+class _SearchFrame:
+    state: _State
+    name: str
+    candidates: tuple[str, ...]
+    next_index: int = 0
+    failures: list[tuple[str, _Failure]] = field(default_factory=list)
+
+
 class _Failure(Exception):
     def __init__(
         self,
@@ -162,6 +181,48 @@ def _exact_requirement_version(requirement: object) -> str | None:
         return str(SemVer.parse(text))
     except IndexFormatError:
         return None
+
+
+def _is_requirement_entry(value: object) -> bool:
+    if isinstance(value, (PackageRequest, Dependency, Selection, PackageRecord)):
+        return True
+    if isinstance(value, Mapping):
+        return "name" in value
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    if "@" in text:
+        name, requirement = text.split("@", 1)
+        return (
+            _PACKAGE_NAME_RE.fullmatch(name.strip()) is not None
+            and name.strip() != "_"
+            and bool(requirement.strip())
+        )
+    match = _NAMED_SPEC_RE.fullmatch(text)
+    if match is None:
+        return False
+    name = match.group("name")
+    if name == "_" or _PACKAGE_NAME_RE.fullmatch(name) is None:
+        return False
+    remainder = match.group("rest").strip()
+    return not remainder or remainder.startswith(
+        ("=", ">=", "<=", ">", "<", "^", "~")
+    )
+
+
+def _is_named_pair(value: object) -> bool:
+    if (
+        not isinstance(value, tuple)
+        or len(value) != 2
+        or not isinstance(value[0], str)
+    ):
+        return False
+    name = value[0].strip()
+    if name == "_" or _PACKAGE_NAME_RE.fullmatch(name) is None:
+        return False
+    return not _is_requirement_entry(value[1])
 
 
 class Solver:
@@ -364,11 +425,11 @@ class Solver:
             | str
             | None
         ),
-    ) -> tuple[Dependency, ...]:
+    ) -> tuple[_Request, ...]:
         if requirements is None:
             return ()
 
-        values: list[Dependency] = []
+        values: list[_Request] = []
         if isinstance(requirements, Mapping):
             items = list(requirements.items())
             for name, _ in items:
@@ -388,11 +449,7 @@ class Solver:
         elif isinstance(requirements, str):
             name, value = self._split_named_spec(requirements)
             values.append(self._coerce_request(name, value))
-        elif (
-            isinstance(requirements, tuple)
-            and len(requirements) == 2
-            and isinstance(requirements[0], str)
-        ):
+        elif _is_named_pair(requirements):
             values.append(
                 self._coerce_request(requirements[0], requirements[1])
             )
@@ -420,11 +477,7 @@ class Solver:
                 elif isinstance(item, str):
                     name, value = self._split_named_spec(item)
                     values.append(self._coerce_request(name, value))
-                elif (
-                    isinstance(item, tuple)
-                    and len(item) == 2
-                    and isinstance(item[0], str)
-                ):
+                elif _is_named_pair(item):
                     values.append(self._coerce_request(item[0], item[1]))
                 elif isinstance(item, Mapping) and "name" in item:
                     spec = dict(item)
@@ -444,7 +497,12 @@ class Solver:
                     )
 
         deduplicated = {
-            (item.name, item.requirement, item.features): item
+            (
+                item.dependency.name,
+                item.dependency.requirement,
+                item.dependency.features,
+                item.exact_version or "",
+            ): item
             for item in values
         }
         return tuple(
@@ -479,7 +537,7 @@ class Solver:
                 return name, remainder
         return value, "*"
 
-    def _coerce_request(self, name: str, value: object) -> Dependency:
+    def _coerce_request(self, name: str, value: object) -> _Request:
         if not isinstance(name, str):
             raise InvalidRequestError(
                 "root requirement names must be strings",
@@ -489,6 +547,7 @@ class Solver:
 
         requirement: object
         features: object
+        exact_version: str | None = None
         if isinstance(value, PackageRequest):
             if value.name != name:
                 raise InvalidRequestError(
@@ -516,6 +575,7 @@ class Solver:
                 )
             requirement = "=" + value.version
             features = value.features
+            exact_version = value.version
         elif isinstance(value, PackageRecord):
             if value.name != name:
                 raise InvalidRequestError(
@@ -525,6 +585,7 @@ class Solver:
                 )
             requirement = "=" + value.version
             features = ()
+            exact_version = value.version
         elif isinstance(value, VersionRequirement):
             requirement = str(value)
             features = ()
@@ -573,7 +634,7 @@ class Solver:
         elif isinstance(requirement, SemVer):
             requirement = "=" + str(requirement)
         try:
-            return validate_dependency(
+            dependency = validate_dependency(
                 Dependency(
                     name=name,
                     requirement=requirement,  # type: ignore[arg-type]
@@ -587,6 +648,7 @@ class Solver:
                 error_class=InvalidRequestError,
                 path=error.path,
             ) from error
+        return _Request(dependency=dependency, exact_version=exact_version)
 
     def _normalize_version_map(
         self,
@@ -901,11 +963,7 @@ class Solver:
                         for version in choices:
                             add_exact(name, version)
                 return
-            if (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and isinstance(item[0], str)
-            ):
+            if _is_named_pair(item):
                 add_exact(item[0], item[1])
                 return
             if isinstance(item, (bytes, bytearray)):
@@ -1070,24 +1128,33 @@ class Solver:
             sources=sources,
         )
 
-    def _add_root_request(self, state: _State, request: Dependency) -> None:
+    def _add_root_request(self, state: _State, request: _Request) -> None:
+        dependency = request.dependency
+        if request.exact_version is None:
+            allowed = self._matching_versions(
+                dependency.name,
+                dependency.requirement,
+            )
+        else:
+            allowed = frozenset((request.exact_version,))
         source = _Source(
             kind="root",
             package=None,
             version=None,
-            requirement=request.requirement,
-            features=request.features,
+            requirement=dependency.requirement,
+            features=dependency.features,
+            exact_version=request.exact_version,
         )
         self._add_allowed(
             state,
-            request.name,
-            self._matching_versions(request.name, request.requirement),
+            dependency.name,
+            allowed,
             source,
         )
-        state.required.add(request.name)
-        if request.features:
-            state.features.setdefault(request.name, set()).update(
-                request.features
+        state.required.add(dependency.name)
+        if dependency.features:
+            state.features.setdefault(dependency.name, set()).update(
+                dependency.features
             )
 
     def _add_dependency(
@@ -1104,7 +1171,7 @@ class Solver:
             requirement=dependency.requirement,
             features=dependency.features,
             group=group,
-            history=tuple(sorted(state.selected)),
+            causes=tuple(sorted(parent.causes)),
         )
         self._add_allowed(
             state,
@@ -1207,56 +1274,124 @@ class Solver:
         )
         return prefix + non_yanked + yanked
 
-    def _search(self, state: _State) -> _State:
-        self._steps += 1
-        if self._steps > self._max_steps:
-            raise SolverLimitError(
-                f"resolution exceeded {self._max_steps} search steps",
-                code="solver_limit",
-            )
+    def _constraint_causes(
+        self,
+        state: _State,
+        name: str,
+    ) -> frozenset[str]:
+        constraint = state.constraints.get(name)
+        if constraint is None:
+            return frozenset()
+        causes: set[str] = set()
+        for source in constraint.sources:
+            if source.package is not None:
+                causes.add(source.package)
+            causes.update(source.causes)
+        causes.discard(name)
+        return frozenset(causes)
 
-        self._validate_selected(state)
-        pending = sorted(
-            name for name in state.required
-            if name not in state.selected
+    def _try_candidate(
+        self,
+        frame: _SearchFrame,
+    ) -> tuple[str, _State | None, _Failure | None]:
+        version = frame.candidates[frame.next_index]
+        frame.next_index += 1
+        branch = frame.state.copy()
+        decision = _Decision(
+            name=frame.name,
+            version=version,
+            level=len(branch.selected) + 1,
+            causes=self._constraint_causes(frame.state, frame.name),
         )
-        if not pending:
-            return state
+        branch.selected[frame.name] = decision
+        try:
+            self._expand_decision(branch, decision)
+            if not self.allow_cycles:
+                cycle = self._find_cycle(branch)
+                if cycle is not None:
+                    raise self._cycle_failure(branch, cycle)
+        except _Failure as failure:
+            return version, None, failure
+        return version, branch, None
 
-        domains: dict[str, frozenset[str]] = {}
-        for name in pending:
-            domain = self._domain(state, name)
-            if not domain:
-                raise self._package_failure(name, state)
-            domains[name] = domain
+    def _search(self, state: _State) -> _State:
+        frames: list[_SearchFrame] = []
+        current = state
+        failure: _Failure | None = None
 
-        name = min(pending, key=lambda item: (len(domains[item]), item))
-        candidates = self._candidates(name, domains[name])
-        if not candidates:
-            raise self._package_failure(name, state)
+        while True:
+            if failure is None:
+                self._steps += 1
+                if self._steps > self._max_steps:
+                    raise SolverLimitError(
+                        f"resolution exceeded {self._max_steps} search steps",
+                        code="solver_limit",
+                    )
 
-        failures: list[tuple[str, _Failure]] = []
-        for version in candidates:
-            branch = state.copy()
-            decision = _Decision(
-                name=name,
-                version=version,
-                level=len(branch.selected) + 1,
-            )
-            branch.selected[name] = decision
-            try:
-                self._expand_decision(branch, decision)
-                if not self.allow_cycles:
-                    cycle = self._find_cycle(branch)
-                    if cycle is not None:
-                        raise self._cycle_failure(branch, cycle)
-                return self._search(branch)
-            except _Failure as failure:
-                if name not in failure.involved:
-                    raise
-                failures.append((version, failure))
+                try:
+                    self._validate_selected(current)
+                except _Failure as selected_failure:
+                    failure = selected_failure
+                else:
+                    pending = sorted(
+                        name for name in current.required
+                        if name not in current.selected
+                    )
+                    if not pending:
+                        return current
 
-        raise self._exhausted_failure(name, candidates, failures)
+                    domains: dict[str, frozenset[str]] = {}
+                    for name in pending:
+                        domain = self._domain(current, name)
+                        if not domain:
+                            failure = self._package_failure(name, current)
+                            break
+                        domains[name] = domain
+
+                    if failure is None:
+                        name = min(
+                            pending,
+                            key=lambda item: (len(domains[item]), item),
+                        )
+                        candidates = self._candidates(name, domains[name])
+                        if not candidates:
+                            failure = self._package_failure(name, current)
+                        else:
+                            frame = _SearchFrame(
+                                state=current,
+                                name=name,
+                                candidates=candidates,
+                            )
+                            frames.append(frame)
+                            _, branch, failure = self._try_candidate(frame)
+                            if branch is not None:
+                                current = branch
+                                continue
+
+            while frames:
+                frame = frames[-1]
+                if frame.name not in failure.involved:
+                    frames.pop()
+                    continue
+                version = frame.candidates[frame.next_index - 1]
+                frame.failures.append((version, failure))
+                if frame.next_index < len(frame.candidates):
+                    _, branch, next_failure = self._try_candidate(frame)
+                    if branch is not None:
+                        current = branch
+                        failure = None
+                        break
+                    failure = next_failure
+                    continue
+                failure = self._exhausted_failure(
+                    frame.name,
+                    frame.candidates,
+                    frame.failures,
+                )
+                frames.pop()
+
+            if failure is not None:
+                raise failure
 
     def _validate_selected(self, state: _State) -> None:
         for name in sorted(state.selected):
@@ -1293,6 +1428,8 @@ class Solver:
         return message
 
     def _source_versions(self, source: _Source, target: str) -> tuple[str, ...]:
+        if source.exact_version is not None:
+            return (source.exact_version,)
         if source.kind in {"root", "dependency"} and source.requirement:
             matching = self._matching_versions(target, source.requirement)
             return self._ordered(matching)
@@ -1451,7 +1588,7 @@ class Solver:
         for source in sources:
             if source.package is not None:
                 involved.add(source.package)
-            involved.update(source.history)
+            involved.update(source.causes)
         if selected_version is not None:
             involved.add(name)
         return _Failure(node, code=code, involved=involved)
@@ -1524,34 +1661,38 @@ class Solver:
         active_index: dict[str, int] = {}
         edge_stack: list[_Edge] = []
 
-        def visit(node: str) -> tuple[_Edge, ...] | None:
-            active_index[node] = len(active_nodes)
-            active_nodes.append(node)
-            for edge in adjacency.get(node, ()):
-                child = edge.child
-                if child not in selected:
-                    continue
-                if child in active_index:
-                    start = active_index[child]
-                    return tuple(edge_stack[start:]) + (edge,)
-                if child in done:
-                    continue
-                edge_stack.append(edge)
-                found = visit(child)
-                if found is not None:
-                    return found
-                edge_stack.pop()
-            active_nodes.pop()
-            del active_index[node]
-            done.add(node)
-            return None
-
         for start in sorted(selected):
             if start in done:
                 continue
-            found = visit(start)
-            if found is not None:
-                return found
+            active_index[start] = len(active_nodes)
+            active_nodes.append(start)
+            frames: list[tuple[str, tuple[_Edge, ...], int]] = [
+                (start, tuple(adjacency.get(start, ())), 0)
+            ]
+            while frames:
+                node, edges, index = frames[-1]
+                if index >= len(edges):
+                    frames.pop()
+                    if frames:
+                        edge_stack.pop()
+                    active_nodes.pop()
+                    del active_index[node]
+                    done.add(node)
+                    continue
+                edge = edges[index]
+                frames[-1] = (node, edges, index + 1)
+                child = edge.child
+                if child not in selected or child in done:
+                    continue
+                if child in active_index:
+                    start_index = active_index[child]
+                    return tuple(edge_stack[start_index:]) + (edge,)
+                edge_stack.append(edge)
+                active_index[child] = len(active_nodes)
+                active_nodes.append(child)
+                frames.append(
+                    (child, tuple(adjacency.get(child, ())), 0)
+                )
         return None
 
     def _cycle_failure(
@@ -1590,10 +1731,15 @@ class Solver:
             terms=terms,
             details=tuple(details),
         )
+        involved = set(names)
+        for name in set(names):
+            involved.update(
+                self._constraint_causes(state, name)
+            )
         return _Failure(
             node,
             code="dependency_cycle",
-            involved=state.selected,
+            involved=involved,
         )
 
     def _raise_failure(self, failure: _Failure) -> None:

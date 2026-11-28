@@ -74,14 +74,12 @@ class Comparator:
     def matches(self, candidate: SemVer) -> bool:
         if self.star:
             return True
+        if self.explicit_build and candidate.build != self.version.build:
+            return False
 
         if self.operator in ("", "="):
             if self.precision == 3 and not self.wildcard:
-                if _compare(candidate, self.version) != 0:
-                    return False
-                if self.explicit_build:
-                    return candidate.build == self.version.build
-                return True
+                return _compare(candidate, self.version) == 0
             return (
                 _compare(candidate, self.version) >= 0
                 and _compare(candidate, _bump(self.version, self.precision)) < 0

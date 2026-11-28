@@ -163,6 +163,26 @@ class ConflictExplanationTests(unittest.TestCase):
             tuple(explanation.render().splitlines()),
         )
 
+    def test_deep_conflict_tree_renders_without_recursion_limit(self) -> None:
+        length = 550
+        packages = []
+        for index in range(length):
+            name = f"deep{index:04d}"
+            dependencies = (
+                support.dependency(f"deep{index + 1:04d}", "*"),
+            )
+            if index + 1 == length:
+                dependencies = (support.dependency("missing", "*"),)
+            packages.append(support.package(name, "1.0.0", normal=dependencies))
+
+        with self.assertRaises(UnsatisfiableError) as raised:
+            solve(support.snapshot(*packages), {"deep0000": "*"})
+        explanation = raised.exception.explanation
+        text = explanation.render()
+        self.assertIn("package missing has no published versions", text)
+        self.assertGreater(len(explanation.incompatibilities), length)
+        self.assertEqual(explanation.to_mapping()["code"], "missing_package")
+
 
 if __name__ == "__main__":
     unittest.main()
