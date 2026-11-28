@@ -15,6 +15,12 @@ extern "c" fn keel_host_frontend_record_imports(path: String, display: String, i
 extern "c" fn keel_host_frontend_patch_file() -> String
 extern "c" fn keel_host_frontend_changed_package() -> String
 
+struct SourceProject {
+    handle: i64 = 0,
+    root: String = "",
+    x_dependency: bool = false,
+}
+
 // Token streams are appended as files are discovered. The loader returns
 // their declaration offsets in DFS post-order, with one EOF per module.
 
@@ -105,7 +111,8 @@ fn resolve_x_dependency(st: CompilerState, project: i64, root: String, relative:
     return source_candidate(st, project, path_join(base, leaf ++ extension))
 }
 
-fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+fn resolve_relative_import(st: CompilerState, root_project: SourceProject, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+    let project = root_project.handle
     let flat = relative ++ extension
     let nested = relative ++ "/" ++ leaf ++ extension
     let mut candidate = source_candidate(st, project, path_join(dir, flat))
@@ -113,8 +120,8 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, leaf ++ extension)) }
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(dir, nested)) }
     if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, nested)) }
-    if project != 0 && str_eq(candidate, "") {
-        let project_root = unsafe { keel_host_project_root(project) }
+    if str_eq(candidate, "") {
+        let project_root = root_project.root
         if !str_eq(project_root, "") {
             let package_source = path_join(project_root, "src")
             candidate = source_candidate(st, project, path_join(package_source, flat))
@@ -179,12 +186,12 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
-fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
+fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, file: String, logical_name: String) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
-    let project = ivec_get(loader, 3)
-    let path_index = ivec_get(loader, 4)
+    let project = root_project.handle
+    let path_index = ivec_get(loader, 3)
     unsafe { keel_host_record_loaded_source(project, file) }
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
@@ -357,8 +364,8 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         if str_eq(first, "std") || x_package {
             let mut project_root = ""
             if x_package && project != 0 {
-                project_root = unsafe { keel_host_project_root(project) }
-                if unsafe { keel_host_project_x_dependency(project) } != 0 {
+                project_root = root_project.root
+                if root_project.x_dependency {
                     resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".keel")
                     if str_eq(resolved, "") {
                         resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".kova")
@@ -378,15 +385,15 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
                 }
             }
         } else {
-            resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
+            resolved = resolve_relative_import(st, root_project, dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") {
-                resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".kova")
+                resolved = resolve_relative_import(st, root_project, dir, root, relative, leaf, ".kova")
             }
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
                 resolved = resolve_bundled_import(st, project, dir, "std/mem", "mem", ".keel", "")
             }
             if str_eq(resolved, "") {
-                resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".bmeta")
+                resolved = resolve_relative_import(st, root_project, dir, root, relative, leaf, ".bmeta")
             }
         }
         if str_eq(resolved, "") {
@@ -397,7 +404,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         } else {
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !load_module(st, loader, root, resolved, name) {
+                if !load_module(st, loader, root_project, root, resolved, name) {
                     return false
                 }
                 set_pos(st, next)
@@ -425,18 +432,18 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 // modules are pulled in lazily by `load_module` and served from KBM2 metadata,
 // which keeps the work proportional to the changed package's import closure
 // instead of the whole repository.
-fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String,
+fn cache_patch_entry(st: CompilerState, loader: i64, root_project: SourceProject, root: String, entry: String,
                      logical_name: String) -> bool {
     let changed = unsafe { keel_host_frontend_patch_file() }
     let changed_package = unsafe { keel_host_frontend_changed_package() }
     if str_eq(changed, "") || str_eq(changed_package, "") {
-        return load_module(st, loader, root, entry, logical_name)
+        return load_module(st, loader, root_project, root, entry, logical_name)
     }
-    return load_module(st, loader, root, changed, changed_package)
+    return load_module(st, loader, root_project, root, changed, changed_package)
 }
 
-fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
-    let file = source_candidate(st, project, entry)
+fn load_program(st: CompilerState, entry: String, starts: i64, root_project: SourceProject) -> bool {
+    let file = source_candidate(st, root_project.handle, entry)
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
         return false
@@ -446,7 +453,6 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     let _paths = ivec_push(loader, svec_new())
     let _loaded = ivec_push(loader, ivec_new())
     let _starts = ivec_push(loader, starts)
-    let _project = ivec_push(loader, project)
     let _path_index = ivec_push(loader, sym_index_new())
     let root = path_dirname(file)
     let leaf = path_relative(root, file)
@@ -459,22 +465,22 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     // actually imports. Every imported module is loaded from its cached KBM2
     // metadata, so the untouched remainder of the program is never lexed.
     if unsafe { keel_host_frontend_mode() } == 2 &&
-        !cache_patch_entry(st, loader, root, file, logical_name) {
+        !cache_patch_entry(st, loader, root_project, root, file, logical_name) {
         return false
     }
     if unsafe { keel_host_frontend_mode() } != 2 &&
-        !load_module(st, loader, root, file, logical_name) {
+        !load_module(st, loader, root_project, root, file, logical_name) {
         return false
     }
     let json_derive: i64 = derive_recipe_token(st, "Json")
     if json_derive >= 0 &&
-        !load_derive_module(st, loader, root, json_derive, "Json", "std/json", "json", "std.json") {
+        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json") {
         return false
     }
     return true
 }
 
-fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,
+fn load_derive_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, token: i64, recipe: String,
                       relative: String, leaf: String, logical: String) -> bool {
     let mut path: String = resolve_bundled_import(st, 0, root, relative, leaf, ".keel", "")
     if str_eq(path, "") { path = resolve_bundled_import(st, 0, root, relative, leaf, ".kova", "") }
@@ -482,8 +488,8 @@ fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, 
         report_error_at(st, token, "E0151", recipe ++ " derive requires the bundled " ++ logical ++ " module")
         return false
     }
-    if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
-    return load_module(st, loader, root, path, logical)
+    if find_indexed_loaded_path(ivec_get(loader, 3), ivec_get(loader, 0), path) >= 0 { return true }
+    return load_module(st, loader, root_project, root, path, logical)
 }
 
 fn derive_recipe_token(st: CompilerState, recipe: String) -> i64 {

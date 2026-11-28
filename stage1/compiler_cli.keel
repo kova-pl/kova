@@ -30,7 +30,8 @@ import fmt_layout
 import bridge_link
 import compiler_timings
 
-extern "c" fn keel_backend_set_global_cache_dir(path: String)
+extern "c" fn keel_host_resolve_project_snapshot(path: String, command: String, target: String,
+    system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_cache_io_json() -> String
 extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
@@ -754,8 +755,34 @@ fn wasm_target(target: String) -> bool {
         str_eq(target, "wasm32-wasip2") || str_eq(target, "wasm32-unknown-wasip2")
 }
 
-fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
-    let root: String = unsafe { keel_host_project_root(project) }
+struct CompilerProject {
+    source: SourceProject,
+    inputs: i64,
+    output: String,
+    cwd: String,
+    library_output: i64,
+    native_dependencies: bool,
+    error: String,
+}
+
+fn resolve_compiler_project(command: String, opts: CliOptions) -> CompilerProject {
+    let fields = svec_new()
+    let inputs = svec_new()
+    let handle = unsafe {
+        keel_host_resolve_project_snapshot(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject),
+            flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs)
+    }
+    let message = svec_get(fields, 0)
+    let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
+    return CompilerProject {
+        source: SourceProject { handle: handle, root: svec_get(fields, 1), x_dependency: svec_get(fields, 2) == "1" },
+        inputs: inputs, output: svec_get(fields, 3), cwd: svec_get(fields, 4),
+        library_output: build_uint(svec_get(fields, 5), 2), native_dependencies: svec_get(fields, 6) == "1",
+        error: error,
+    }
+}
+
+fn frontend_cache_options_key(command: String, opts: CliOptions, root: String, input: String) -> String {
     let entry: String = canonical_file(input)
     let mut relative_entry: String = entry
     if !str_eq(root, "") && !str_eq(entry, "") {
@@ -790,7 +817,7 @@ fn wasm_package_contracts(st: CompilerState) -> String {
     return buf_as_str(out)
 }
 
-fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
+fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64) -> String {
     let st: CompilerState = st_new(testing)
     let patching = cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2
@@ -922,10 +949,11 @@ fn prefer_verified_native_release(command: String, opts: CliOptions, project_roo
         !opts.dump_ir && opts.graph == "" && opts.header_path == ""
 }
 
-fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
-    let input: String = unsafe { keel_host_project_input(project, index) }
-    let testing: bool = str_eq(command, "test")
-    let library_output: i64 = unsafe { keel_host_project_library_output(project) }
+fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64) -> i64 {
+    let project = resolved.source.handle
+    let input = svec_get(resolved.inputs, index)
+    let testing = str_eq(command, "test")
+    let library_output = resolved.library_output
     if str_eq(opts.linker, "stage1") && library_output != 0 {
         cli_error("--linker=stage1 requires an executable target")
         return 2
@@ -936,7 +964,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     }
     unsafe { keel_host_reset_loaded_sources(project) }
     let native_deps = !str_eq(opts.linker, "stage1") && !wasm_target(opts.target) && !opts.release && opts.opt_level == 0 &&
-        !str_eq(opts.linkage, "static") && unsafe { keel_host_has_native_dependencies(project) } != 0
+        !str_eq(opts.linkage, "static") && resolved.native_dependencies
     if native_deps || (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
         str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
@@ -947,14 +975,14 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let mut cache_open: i64 = 0
     if frontend_cache_eligible(command, opts) {
         cache_open = unsafe {
-            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts, project, input))
+            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts, resolved.source.root, input))
         }
     }
     let mut kir: String = ""
     if cache_open != 0 && unsafe { keel_host_frontend_mode() } == 1 {
         kir = unsafe { keel_host_frontend_kir() }
     } else {
-        kir = compile_input(input, project, testing, opts, timings, cache_open, 0)
+        kir = compile_input(input, resolved.source, testing, opts, timings, cache_open, 0)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
@@ -970,7 +998,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         cli_error("failed to write KIR file " ++ opts.kir_path)
         return 2
     }
-    let project_root = unsafe { keel_host_project_root(project) }
+    let project_root = resolved.source.root
     let mut stage1_link = opts.linker == "stage1"
     let mut bridge_ir: Option[LlvmEmitResult] = if stage1_link || prefer_verified_native_release(command, opts, project_root) {
         bridge_native_ir(kir, str_eq(opts.release_symbols, "line-tables"))
@@ -1020,7 +1048,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         let mut output: String = opts.output
         if str_eq(output, "") {
             output = ""
-            if !opts.shared { output = unsafe { keel_host_project_output(project) } }
+            if !opts.shared { output = resolved.output }
             if str_eq(output, "") {
                 output = shared_library_filename(input)
                 if !shared {
@@ -1081,7 +1109,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, false, project, index)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
-        let cwd: String = unsafe { keel_host_project_cwd(project) }
+        let cwd = resolved.cwd
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if testing {
             rc = run_native_test(executable, cwd, opts.test_sim,
@@ -1103,7 +1131,7 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, include_lints)
     let starts: i64 = ivec_new()
-    if load_program(st, entry_path, starts, 0) {
+    if load_program(st, entry_path, starts, SourceProject {}) {
         if error_count(st) == 0 {
             let _kir: String = compile_program_to_kir(st, starts, 0)
         }
@@ -1115,8 +1143,10 @@ fn stage1_analyzer_available() -> i64 {
     return 1
 }
 
-@export(symbol: "keel_stage1_analysis_document")
-fn stage1_analysis_document(input: String, project: i64, target: String, filter: String, path: String) -> String {
+@export(symbol: "keel_stage1_analysis_document_ex")
+fn stage1_analysis_document(input: String, handle: i64, target: String, filter: String, path: String,
+                            root: String, x_dependency: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
     let mut triple = target
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
@@ -1142,15 +1172,19 @@ fn stage1_analysis_document(input: String, project: i64, target: String, filter:
     return diagnostic_json(st, input)
 }
 
-@export(symbol: "keel_stage1_compile_build_artifact")
-fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
+@export(symbol: "keel_stage1_compile_build_artifact_ex")
+fn stage1_compile_build_artifact(input: String, handle: i64, target: String, testing: i64,
+                                 root: String, x_dependency: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
     let mut opts = default_cli_options(0)
     opts.target = target
     return compile_input(input, project, testing != 0, opts, 0, 0, 0)
 }
 
-@export(symbol: "keel_stage1_verify_split_sources")
-fn stage1_verify_split_sources(entry_path: String, project: i64, target: String) -> String {
+@export(symbol: "keel_stage1_verify_split_sources_ex")
+fn stage1_verify_split_sources(entry_path: String, handle: i64, target: String,
+                               root: String, x_dependency: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
     let st: CompilerState = st_new(false)
     configure_annotation_target_triple(st, target)
     write_state_cell(st.structured_output, 1)
@@ -1258,19 +1292,15 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
         cli_error("invalid --io-profile " ++ opts.io_profile)
         return 2
     }
-    if !str_eq(opts.global_cache_dir, "") {
-        unsafe { keel_backend_set_global_cache_dir(opts.global_cache_dir) }
-    }
     let mut timings: i64 = 0
     if opts.timings {
         timings = timings_new(command == "build" && (opts.timings_json || opts.timings_chrome != ""))
     }
-    let project: i64 = unsafe {
-        keel_host_resolve_project(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions))
-    }
+    let resolved = resolve_compiler_project(command, opts)
+    let project = resolved.source.handle
     if project == 0 {
         if opts.help { return 0 }
-        let error: String = unsafe { keel_host_project_error() }
+        let error = resolved.error
         if opts.emit_sema_json || opts.json_diagnostics {
             let st: CompilerState = st_new(false)
             write_state_cell(st.structured_output, 1)
@@ -1295,7 +1325,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
             return status
         }
     }
-    let count: i64 = unsafe { keel_host_project_input_count(project) }
+    let count = svec_len(resolved.inputs)
     if !str_eq(opts.analysis_path, "") && count != 1 {
         unsafe { keel_host_close_project(project) }
         cli_error("--emit-analysis requires one checked input")
@@ -1304,7 +1334,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     let mut result: i64 = 0
     let mut i: i64 = 0
     while i < count {
-        let status: i64 = compile_target(command, opts, project, i, timings)
+        let status: i64 = compile_target(command, opts, resolved, i, timings)
         if status != 0 { result = status }
         i += 1
     }

@@ -120,6 +120,13 @@ const char* keel_host_arch(void);
 int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
                                  int64_t system_libs, int64_t eject, int64_t help,
                                  const char* definitions);
+/* Copies error, root, x alias, output, cwd, library kind and native
+ * dependency status to fields, and copies source paths to inputs.
+ * Both vectors belong to the caller. On failure only error is meaningful. */
+int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
+                                          int64_t system_libs, int64_t eject, int64_t help,
+                                          const char* definitions, const char* cache,
+                                          int64_t fields, int64_t inputs);
 void keel_host_close_project(int64_t project);
 const char* keel_host_project_error(void);
 int64_t keel_host_project_input_count(int64_t project);
