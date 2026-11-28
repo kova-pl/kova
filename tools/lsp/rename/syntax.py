@@ -452,6 +452,8 @@ class Syntax:
             tokens = []
             for component, (a, b) in enumerate(self.split(opening + 1, close)):
                 field_token = None
+                if self.word(opening) == "[" and self.word(a) == "..":
+                    a += 1
                 if self.word(opening) == "{" and a < b and identifier(self.word(a)):
                     field_token = a
                     self.labels[a] = opening
