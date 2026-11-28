@@ -7,8 +7,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -575,6 +577,33 @@ void test_failed_backup_preserves_destination(const fs::path& directory) {
     CHECK(keel_sqlite_close(preserved) == KEEL_SQLITE_OK);
 
     exec(source, "ROLLBACK");
+    const auto read_file = [](const std::string& path) {
+        std::ifstream file(path, std::ios::binary);
+        CHECK(file.is_open());
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto check_no_backup_temps = [&directory] {
+        for (const auto& file : fs::directory_iterator(directory)) {
+            CHECK(file.path().filename().string().find(".keel-tmp-") == std::string::npos);
+        }
+    };
+    const auto previous_bytes = read_file(dest_path);
+    for (const char* suffix : {"-journal", "-wal", "-shm"}) {
+        const auto sidecar_path = dest_path + suffix;
+        {
+            std::ofstream sidecar(sidecar_path, std::ios::binary);
+            sidecar << "existing recovery data";
+            sidecar.close();
+            CHECK(sidecar.good());
+        }
+        CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_BUSY);
+        CHECK(std::string_view(keel_sqlite_errmsg(source)).find("recovery sidecar") != std::string_view::npos);
+        CHECK(read_file(dest_path) == previous_bytes);
+        CHECK(read_file(sidecar_path) == "existing recovery data");
+        check_no_backup_temps();
+        CHECK(fs::remove(sidecar_path));
+    }
+
     CHECK(keel_sqlite_backup_to(source, dest_path.c_str()) == KEEL_SQLITE_OK);
     CHECK(keel_sqlite_close(source) == KEEL_SQLITE_OK);
     const auto replacement = open(dest_path.c_str(), KEEL_SQLITE_OPEN_READONLY);
@@ -586,9 +615,7 @@ void test_failed_backup_preserves_destination(const fs::path& directory) {
     CHECK(scalar_int(original, "SELECT x FROM data") == 1);
     CHECK(keel_sqlite_close(original) == KEEL_SQLITE_OK);
 #endif
-    for (const auto& file : fs::directory_iterator(directory)) {
-        CHECK(file.path().filename().string().find(".keel-tmp-") == std::string::npos);
-    }
+    check_no_backup_temps();
     initial.unchanged();
 }
 
