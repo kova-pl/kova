@@ -32,12 +32,12 @@ struct LruNode[K, V] {
     older: i64,
 }
 
-// Copies alias the same index holder, recency metadata, and node arena. Use one
+// Copies alias the same index, recency metadata, and node arena. Use one
 // cache serially, destroy it once, and keep every admitted key/value alive for
 // the cache's lifetime. lookup, promotion, insertion, removal, and eviction are
 // O(1) expected time.
 pub struct LruCache[K, V] {
-    index: Vec[HashMap[K, i64]],
+    index: HashMap[K, i64],
     nodes: Vec[LruNode[K, V]],
     free: Vec[i64],
     metadata: Vec[i64],
@@ -55,10 +55,8 @@ impl[K: HashKey, V] LruCache[K, V] {
 
     pub fn with_capacity(capacity: i64) -> LruCache[K, V] {
         assert_msg(capacity >= 0, "LruCache capacity must be nonnegative")
-        let index = Vec[HashMap[K, i64]].with_capacity(1)
-        index.push(HashMap[K, i64].with_capacity(capacity))
         return LruCache[K, V] {
-            index: index,
+            index: HashMap[K, i64].with_capacity(capacity),
             nodes: Vec[LruNode[K, V]].with_capacity(capacity),
             free: Vec[i64].with_capacity(capacity),
             metadata: lru_create_metadata(),
@@ -67,7 +65,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn len(self) -> i64 {
-        return self.index_map().len()
+        return self.index.len()
     }
 
     pub fn capacity(self) -> i64 {
@@ -79,13 +77,12 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn is_arena_backed(self) -> bool {
-        return self.index.is_arena_backed() || self.index_map().is_arena_backed() ||
-        self.nodes.is_arena_backed() || self.free.is_arena_backed() ||
-        self.metadata.is_arena_backed()
+        return self.index.is_arena_backed() || self.nodes.is_arena_backed() ||
+        self.free.is_arena_backed() || self.metadata.is_arena_backed()
     }
 
     pub fn contains(self, key: K) -> bool {
-        return self.index_map().contains(key)
+        return self.index.contains(key)
     }
 
     fn newest_index(self) -> i64 {
@@ -102,18 +99,6 @@ impl[K: HashKey, V] LruCache[K, V] {
 
     fn set_oldest(mut self, index: i64) -> void {
         self.metadata.index_set(lru_meta_oldest(), index)
-    }
-
-    // The holder keeps index replacement visible through every copied handle.
-    fn index_map(self) -> HashMap[K, i64] {
-        return self.index.index_get(0)
-    }
-
-    fn reset_index(mut self) -> void {
-        let replacement = HashMap[K, i64].create()
-        let retired = self.index_map()
-        self.index.index_set(0, replacement)
-        retired.destroy()
     }
 
     fn unlink(mut self, index: i64) -> void {
@@ -185,10 +170,10 @@ impl[K: HashKey, V] LruCache[K, V] {
         self.unlink(index)
         if self.len() == 1 {
             // HashMap.remove clears its bucket table when the last key leaves.
-            // Retire the whole index in O(1) instead of sweeping to capacity.
-            self.reset_index()
+            // Reset to the minimum bucket count for constant-time removal.
+            self.index.reset()
         } else {
-            let _ = self.index_map().remove(node.key)
+            let _ = self.index.remove(node.key)
         }
         self.free.push(index)
         return LruEntry[K, V] { key: node.key, value: node.value }
@@ -206,7 +191,7 @@ impl[K: HashKey, V] LruCache[K, V] {
         if self.capacity == 0 {
             return Some(LruEntry[K, V] { key: key, value: value })
         }
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => {
                 let mut node = self.nodes.index_get(index)
                 let replaced = LruEntry[K, V] { key: node.key, value: node.value }
@@ -214,11 +199,11 @@ impl[K: HashKey, V] LruCache[K, V] {
                 node.value = value
                 self.nodes.index_set(index, node)
                 if self.len() == 1 {
-                    self.reset_index()
+                    self.index.reset()
                 } else {
-                    let _ = self.index_map().remove(replaced.key)
+                    let _ = self.index.remove(replaced.key)
                 }
-                let _ = self.index_map().insert(key, index)
+                let _ = self.index.insert(key, index)
                 self.promote(index)
                 return Some(replaced)
             },
@@ -229,7 +214,7 @@ impl[K: HashKey, V] LruCache[K, V] {
                 }
                 let index = self.acquire(key, value)
                 let stored_key = self.nodes.index_get(index).key
-                let _ = self.index_map().insert(stored_key, index)
+                let _ = self.index.insert(stored_key, index)
                 self.link_newest(index)
                 return displaced
             },
@@ -241,7 +226,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn get(mut self, key: K) -> Option[V] {
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => {
                 self.promote(index)
                 return Some(self.nodes.index_get(index).value)
@@ -251,7 +236,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn get_entry(mut self, key: K) -> Option[LruEntry[K, V]] {
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => {
                 self.promote(index)
                 let node = self.nodes.index_get(index)
@@ -262,14 +247,14 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn peek(self, key: K) -> Option[V] {
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => { return Some(self.nodes.index_get(index).value) },
             None => { return None },
         }
     }
 
     pub fn peek_entry(self, key: K) -> Option[LruEntry[K, V]] {
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => {
                 let node = self.nodes.index_get(index)
                 return Some(LruEntry[K, V] { key: node.key, value: node.value })
@@ -295,7 +280,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn remove(mut self, key: K) -> Option[LruEntry[K, V]] {
-        match self.index_map().get(key) {
+        match self.index.get(key) {
             Some(index) => { return Some(self.detach(index)) },
             None => { return None },
         }
@@ -322,7 +307,7 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn clear(mut self) -> void {
-        self.reset_index()
+        self.index.reset()
         self.nodes.clear()
         self.free.clear()
         self.set_newest(-1)
@@ -354,11 +339,9 @@ impl[K: HashKey, V] LruCache[K, V] {
 
     pub fn destroy(self) -> void {
         let index = self.index
-        let map = index.index_get(0)
         let nodes = self.nodes
         let free = self.free
         let metadata = self.metadata
-        map.destroy()
         index.destroy()
         nodes.destroy()
         free.destroy()
