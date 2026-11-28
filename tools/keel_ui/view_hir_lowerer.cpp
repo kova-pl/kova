@@ -7,7 +7,6 @@
 #include <bit>
 #include <cstdlib>
 #include <fstream>
-#include <iterator>
 #include <set>
 
 namespace keel::ui_tool {
@@ -914,10 +913,14 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
 }
 
 LowerResult lower_analysis_file(const std::filesystem::path& analysis_path, const LowerOptions& opts) {
-    std::ifstream input(analysis_path, std::ios::binary);
+    std::ifstream input(analysis_path, std::ios::binary | std::ios::ate);
     if (!input) return invalid_analysis("could not open analysis file", analysis_path.string());
-    std::string bytes((std::istreambuf_iterator<char>(input)), {});
-    if (input.bad()) return invalid_analysis("could not read analysis file", analysis_path.string());
+    const auto size = input.tellg();
+    if (size < 0) return invalid_analysis("could not size analysis file", analysis_path.string());
+    std::string bytes(static_cast<size_t>(size), '\0');
+    input.seekg(0);
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+        return invalid_analysis("could not read analysis file", analysis_path.string());
     return lower_analysis_json(bytes, opts);
 }
 
