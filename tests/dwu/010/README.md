@@ -32,6 +32,7 @@ dwu-010 tzdb transitions PASS
 - New York spring gaps and fall folds in 2024
 - POSIX-footer gaps and folds in 2040, beyond the stored 64-bit table
 - Permanent DST across coincident end/start boundaries
+- A gap lookup following an `i64::MIN` table transition
 - Berlin DST and Lord Howe's thirty-minute adjustment
 - Leap-day civil resolution, POSIX-scale conversion for synthetic v1/v4
   leap records, truncation and expiration validation, and local
