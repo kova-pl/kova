@@ -1272,15 +1272,15 @@ class BatchVerdictTests(unittest.TestCase):
             "countermodel": 1,
             "witness": 1,
             "infeasible": 2,
-            "unknown": 2,
             "unsupported": 2,
+            "unknown": 3,
             "error": 3,
         }
         for status, expected in matrix.items():
             with self.subTest(status=status):
                 self.assertEqual(artifacts.VERDICT_EXIT_CODES[status], expected)
 
-    def test_batch_precedence_is_one_then_three_then_two_then_zero(self):
+    def test_batch_precedence_is_one_then_two_then_three_then_zero(self):
         program = program_vc()
         trace = trace_vc()
         cases = [
@@ -1288,7 +1288,8 @@ class BatchVerdictTests(unittest.TestCase):
             (["proved", "infeasible"], 2),
             (["proved", "witness"], 1),
             (["witness", "infeasible"], 1),
-            (["proved", "unknown"], 2),
+            (["proved", "unknown"], 3),
+            (["infeasible", "unknown"], 2),
             (["witness", "error"], 1),
         ]
         for statuses, expected in cases:
@@ -1316,23 +1317,49 @@ class BatchVerdictTests(unittest.TestCase):
 
     def test_empty_batch_fails_closed(self):
         batch = artifacts.aggregate_verdicts([])
-        self.assertEqual(batch.exit_code, 3)
+        self.assertEqual(batch.exit_code, 2)
         self.assertFalse(batch.ok)
         self.assertIn("empty", batch.failures[0])
 
     def test_unknown_and_unsupported_are_non_conclusive(self):
         vc = program_vc()
         batch = artifacts.aggregate_verdicts([result_for(vc, "unknown")])
-        self.assertEqual(batch.exit_code, 2)
+        self.assertEqual(batch.exit_code, 3)
         self.assertFalse(batch.ok)
         self.assertFalse(batch.expected_ok)
+
+        unsupported = artifacts.aggregate_verdicts(
+            [result_for(vc, "unsupported")]
+        )
+        self.assertEqual(unsupported.exit_code, 2)
+        self.assertFalse(unsupported.ok)
 
         mismatch = artifacts.aggregate_verdicts(
             [result_for(vc, "unknown")],
             expected={vc["id"]: "proved"},
         )
-        self.assertEqual(mismatch.exit_code, 3)
+        self.assertEqual(mismatch.exit_code, 2)
         self.assertFalse(mismatch.ok)
+
+    def test_input_errors_are_invalid_schema_class(self):
+        vc = program_vc()
+        input_error = result_for(
+            vc,
+            "error",
+            evidence={"kind": "validation", "errors": ["bad scope"]},
+        )
+        batch = artifacts.aggregate_verdicts([input_error])
+        self.assertEqual(batch.exit_code, 2)
+        self.assertFalse(batch.ok)
+
+        solver_error = result_for(
+            vc,
+            "error",
+            evidence={"kind": "solver", "error": "solver crashed"},
+        )
+        batch = artifacts.aggregate_verdicts([solver_error])
+        self.assertEqual(batch.exit_code, 3)
+        self.assertFalse(batch.ok)
 
     def test_expected_error_is_never_successful(self):
         vc = program_vc()
@@ -1372,7 +1399,7 @@ class BatchVerdictTests(unittest.TestCase):
             expected={vc["id"]: "proved", "vc:missing": "proved"},
             expected_vc_ids={vc["id"], "vc:extra"},
         )
-        self.assertEqual(batch.exit_code, 3)
+        self.assertEqual(batch.exit_code, 2)
         self.assertFalse(batch.ok)
         self.assertTrue(batch.failures)
 
@@ -1380,13 +1407,13 @@ class BatchVerdictTests(unittest.TestCase):
         vc = program_vc()
         result = result_for(vc)
         duplicate = artifacts.aggregate_verdicts([result, copy.deepcopy(result)])
-        self.assertEqual(duplicate.exit_code, 3)
+        self.assertEqual(duplicate.exit_code, 2)
         self.assertFalse(duplicate.ok)
 
         invalid = copy.deepcopy(result)
         invalid["status"] = "not-a-status"
         malformed = artifacts.aggregate_verdicts([invalid])
-        self.assertEqual(malformed.exit_code, 3)
+        self.assertEqual(malformed.exit_code, 2)
         self.assertFalse(malformed.ok)
 
     def test_expected_sequence_support(self):

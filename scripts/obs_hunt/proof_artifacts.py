@@ -33,6 +33,7 @@ PROGRAM_STATUSES = frozenset({"proved", "countermodel"})
 INDETERMINATE_STATUSES = frozenset({"infeasible", "unknown", "unsupported"})
 ERROR_STATUSES = frozenset({"error"})
 NON_CACHEABLE_STATUSES = frozenset({"unknown", "unsupported", "error"})
+INPUT_ERROR_KINDS = frozenset({"validation", "configuration"})
 STATUS_SCOPE_MATRIX = {
     "proved": frozenset({"program"}),
     "countermodel": frozenset({"program"}),
@@ -63,15 +64,15 @@ VERDICT_EXIT_CODES = {
     "countermodel": 1,
     "witness": 1,
     "infeasible": 2,
-    "unknown": 2,
     "unsupported": 2,
+    "unknown": 3,
     "error": 3,
 }
 
 VERDICT_PRECEDENCE = {
     1: 3,
-    3: 2,
-    2: 1,
+    2: 2,
+    3: 1,
     0: 0,
 }
 
@@ -111,7 +112,7 @@ class BatchVerdict:
 
 
 def merge_exit_codes(current: int, candidate: int) -> int:
-    """Merge batch exit codes using the frozen ``1 > 3 > 2 > 0`` order."""
+    """Merge batch exit codes using the frozen ``1 > 2 > 3 > 0`` order."""
 
     if current not in VERDICT_PRECEDENCE or candidate not in VERDICT_PRECEDENCE:
         raise VerdictAggregationError(
@@ -1395,6 +1396,8 @@ def _has_smt_error_evidence(result: Mapping[str, Any]) -> bool:
     evidence = result.get("evidence")
     if not isinstance(evidence, Mapping):
         return False
+    if evidence.get("kind") in INPUT_ERROR_KINDS:
+        return False
     if evidence.get("smt_error") is True:
         return True
     if evidence.get("timeout") is True:
@@ -1406,6 +1409,18 @@ def _has_smt_error_evidence(result: Mapping[str, Any]) -> bool:
         if isinstance(text, str) and re.search(r"\(error\s", text):
             return True
     return False
+
+
+def _result_exit_code(result: Mapping[str, Any]) -> int:
+    status = result["status"]
+    if status == "error":
+        evidence = result.get("evidence")
+        if (
+            isinstance(evidence, Mapping)
+            and evidence.get("kind") in INPUT_ERROR_KINDS
+        ):
+            return 2
+    return VERDICT_EXIT_CODES[status]
 
 
 def _require_evidence_status(
@@ -2073,7 +2088,7 @@ def aggregate_verdicts(
     expected: Mapping[str, Any] | Sequence[str] | None = None,
     expected_vc_ids: Iterable[str] | None = None,
 ) -> BatchVerdict:
-    """Aggregate results with precedence ``1 > 3 > 2 > 0``.
+    """Aggregate results with precedence ``1 > 2 > 3 > 0``.
 
     Empty batches, duplicate VC ids, invalid results, SMT/tool errors, and
     expected-verdict mismatches are fail-closed.  A response containing an SMT
@@ -2084,7 +2099,7 @@ def aggregate_verdicts(
     raw_results = _normalize_results(results)
     if not raw_results:
         return BatchVerdict(
-            exit_code=3,
+            exit_code=2,
             ok=False,
             statuses={},
             results=(),
@@ -2102,17 +2117,17 @@ def aggregate_verdicts(
             validate_result_v1(raw)
         except ContractValidationError as exc:
             failures.append(f"result[{index}] is invalid: {exc}")
-            exit_code = merge_exit_codes(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 2)
             continue
         vc_id = raw["vc_id"]
         if vc_id in statuses:
             failures.append(f"duplicate result for VC {vc_id!r}")
-            exit_code = merge_exit_codes(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 2)
             continue
         status = raw["status"]
         normalized_results.append(raw)
         statuses[vc_id] = status
-        exit_code = merge_exit_codes(exit_code, VERDICT_EXIT_CODES[status])
+        exit_code = merge_exit_codes(exit_code, _result_exit_code(raw))
         if status == "error":
             failures.append(f"VC {vc_id!r} has error status")
         if _has_smt_error_evidence(raw):
@@ -2145,7 +2160,7 @@ def aggregate_verdicts(
             for vc_id, allowed in normalized_expected.items()
         )
         if not expected_ok:
-            exit_code = merge_exit_codes(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 2)
 
     if expected_vc_ids is not None:
         wanted = set(expected_vc_ids)
@@ -2158,7 +2173,7 @@ def aggregate_verdicts(
             failures.append(f"unexpected VC id(s): {', '.join(unexpected)}")
         if missing or unexpected:
             expected_ok = False
-            exit_code = merge_exit_codes(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 2)
 
     if expectation_asserted:
         ok = not failures and expected_ok
@@ -2218,6 +2233,7 @@ __all__ = [
     "ContractValidationError",
     "ERROR_STATUSES",
     "INDETERMINATE_STATUSES",
+    "INPUT_ERROR_KINDS",
     "NON_CACHEABLE_STATUSES",
     "PROGRAM_STATUSES",
     "ProofCache",

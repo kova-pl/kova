@@ -967,7 +967,7 @@ def run_fail_closed_controls(solver: Z3CLI) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
 
     empty = aggregate_verdicts([], expected={})
-    if empty.ok or empty.exit_code != 3:
+    if empty.ok or empty.exit_code != 2:
         raise DemoFailure("empty VC set was not rejected")
     checks.append(
         {
@@ -997,7 +997,7 @@ def run_fail_closed_controls(solver: Z3CLI) -> list[dict[str, Any]]:
         [unknown_result],
         expected={"control:fail_closed": "proved"},
     )
-    if unknown_batch.ok or unknown_batch.exit_code != 3:
+    if unknown_batch.ok or unknown_batch.exit_code != 2:
         raise DemoFailure("unknown result did not fail an expected-proof assertion")
     checks.append(
         {
@@ -1030,7 +1030,7 @@ def run_fail_closed_controls(solver: Z3CLI) -> list[dict[str, Any]]:
         [error_result],
         expected={"control:fail_closed": "proved"},
     )
-    if error_batch.ok or error_batch.exit_code != 3:
+    if error_batch.ok or error_batch.exit_code != 2:
         raise DemoFailure("SMT error did not fail the expected-proof assertion")
     checks.append(
         {

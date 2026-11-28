@@ -360,19 +360,19 @@ end
 | :--- | :--- |
 | `proved` / `no_witness_within_bound` | `0` |
 | `countermodel` / `witness` | `1` |
-| `infeasible` / `unknown` / `unsupported` | `2` |
-| invalid input / SMT error / tool failure / backend disagreement | `3` |
+| `infeasible` / `unsupported` / invalid input / schema error | `2` |
+| `unknown` / SMT error / tool failure / backend disagreement | `3` |
 
 批处理优先级不是普通数值最大值，而是：
 
 ```text
-1 (countermodel/witness) > 3 (invalid/error) > 2 (infeasible/unknown/unsupported) > 0
+1 (countermodel/witness) > 2 (invalid/schema_error) > 3 (unknown) > 0 (proved)
 ```
 
 因此 `witness + infeasible` 的 batch exit 是 `1`，不是 `2`；包含一个有效
 countermodel 与一个 invalid record 的 batch 同样返回 `1`，同时保留 invalid
-record 的失败详情。只有在没有任何 countermodel/witness 时，invalid/error 才是
-最高优先级。
+record 的失败详情。只有在没有任何 countermodel/witness 时，invalid/schema
+error 才高于 `unknown`；普通数值大小不代表优先级。
 
 批处理必须：
 
@@ -454,7 +454,7 @@ Track D 的冻结门禁覆盖：
 - `unknown` / `unsupported` / timeout / error 不入缓存；
 - proved premise 的 program-scope/exact typed goal/applicable assumptions 校验；
 - Track C 兼容 unsat-core 对象、deletion-check vs sufficient-subset、replay shrink budget；
-- batch 顺序 `1 > 3 > 2 > 0`；
+- batch 顺序 `1 > 2 > 3 > 0`；
 - 空 VC、SMT error、`unknown`、缺失/多余 expected VC；
 - 真实 `/opt/homebrew/bin/z3` 正负控制、live compiler-derived VC pair 与 demo PASS。
 
