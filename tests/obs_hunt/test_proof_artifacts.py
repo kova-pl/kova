@@ -1146,7 +1146,7 @@ class BatchVerdictTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertEqual(artifacts.VERDICT_EXIT_CODES[status], expected)
 
-    def test_batch_precedence_is_three_then_one_then_two_then_zero(self):
+    def test_batch_precedence_is_one_then_three_then_two_then_zero(self):
         program = program_vc()
         trace = trace_vc()
         cases = [
@@ -1155,7 +1155,7 @@ class BatchVerdictTests(unittest.TestCase):
             (["proved", "witness"], 1),
             (["witness", "infeasible"], 1),
             (["proved", "unknown"], 2),
-            (["witness", "error"], 3),
+            (["witness", "error"], 1),
         ]
         for statuses, expected in cases:
             results = []
@@ -1167,6 +1167,18 @@ class BatchVerdictTests(unittest.TestCase):
             with self.subTest(statuses=statuses):
                 batch = artifacts.aggregate_verdicts(results)
                 self.assertEqual(batch.exit_code, expected)
+
+    def test_counterexample_outranks_an_invalid_record(self):
+        vc = program_vc()
+        countermodel = result_for(vc, "countermodel")
+        invalid = result_for(vc, "proved")
+        invalid["vc_id"] = "vc:invalid"
+        invalid["status"] = "not-a-status"
+        batch = artifacts.aggregate_verdicts([countermodel, invalid])
+        self.assertEqual(batch.exit_code, 1)
+        self.assertFalse(batch.ok)
+        self.assertEqual(batch.statuses, {vc["id"]: "countermodel"})
+        self.assertTrue(any("invalid" in failure for failure in batch.failures))
 
     def test_empty_batch_fails_closed(self):
         batch = artifacts.aggregate_verdicts([])

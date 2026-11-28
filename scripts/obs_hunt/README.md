@@ -17,7 +17,7 @@
 - **`predictive_concurrency_hunter.py`**：基于 task-local order、spawn 与已证实 synchronization 做 bounded 并发重排，区分 lock-order candidate、deadlock witness 与 inconclusive。
 - **`kir_vc.py`**：读取真实 `emit-analysis`/KIR，降低 `Slice`、`Overflow`、`Variant/ErrorUnion`、`Owned`/contracts 为 `program` scope `VCV1`；缺失语义事实时报告 `unsupported`。
 - **`vc_backends.py`**：严格校验 `VCV1`，发射 QF_LIA SMT-LIB2 与 Why3 goal，执行两阶段 Z3 检查、核心最小化与 model/core 解析。
-- **`solver_runner.py`**：单 VC / 批 VC CLI；退出码 `0/1/2/3`，批优先级 `3 > 1 > 2 > 0`。
+- **`solver_runner.py`**：单 VC / 批 VC CLI；退出码 `0/1/2/3`，批优先级 `1 > 3 > 2 > 0`（反例优先于 invalid/error，且保留每条失败记录）。
 - **`proof_artifacts.py`**：`TraceV1` / `VCV1` / `ResultV1` / `ProofArtifactV1` 校验，内容寻址 proof cache，原子发布，源跨度重映射，minimization/replay provenance 与 batch 聚合。
 - **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error，并在 Track A/B/C 模块存在时自动执行集成检查。
 - **`../../std/verify/keel_prelude.mlw`**：Why3 预置库，含半开区间 `Rfc12Bounds.in_bounds` / `in_slice` 定义。

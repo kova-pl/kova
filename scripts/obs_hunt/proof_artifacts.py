@@ -69,8 +69,8 @@ VERDICT_EXIT_CODES = {
 }
 
 VERDICT_PRECEDENCE = {
-    3: 3,
-    1: 2,
+    1: 3,
+    3: 2,
     2: 1,
     0: 0,
 }
@@ -111,7 +111,7 @@ class BatchVerdict:
 
 
 def merge_exit_codes(current: int, candidate: int) -> int:
-    """Merge batch exit codes using the frozen ``3 > 1 > 2 > 0`` order."""
+    """Merge batch exit codes using the frozen ``1 > 3 > 2 > 0`` order."""
 
     if current not in VERDICT_PRECEDENCE or candidate not in VERDICT_PRECEDENCE:
         raise VerdictAggregationError(
@@ -2025,7 +2025,7 @@ def aggregate_verdicts(
     expected: Mapping[str, Any] | Sequence[str] | None = None,
     expected_vc_ids: Iterable[str] | None = None,
 ) -> BatchVerdict:
-    """Aggregate results with precedence ``3 > 1 > 2 > 0``.
+    """Aggregate results with precedence ``1 > 3 > 2 > 0``.
 
     Empty batches, duplicate VC ids, invalid results, SMT/tool errors, and
     expected-verdict mismatches are fail-closed.  A response containing an SMT

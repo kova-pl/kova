@@ -338,10 +338,13 @@ end
 批处理优先级不是普通数值最大值，而是：
 
 ```text
-3 (error) > 1 (countermodel/witness) > 2 (infeasible/unknown/unsupported) > 0
+1 (countermodel/witness) > 3 (invalid/error) > 2 (infeasible/unknown/unsupported) > 0
 ```
 
-因此 `witness + infeasible` 的 batch exit 是 `1`，不是 `2`。
+因此 `witness + infeasible` 的 batch exit 是 `1`，不是 `2`；包含一个有效
+countermodel 与一个 invalid record 的 batch 同样返回 `1`，同时保留 invalid
+record 的失败详情。只有在没有任何 countermodel/witness 时，invalid/error 才是
+最高优先级。
 
 批处理必须：
 
@@ -421,7 +424,7 @@ Track D 的冻结门禁覆盖：
 - 中断写、损坏 artifact、stray temp file；
 - `unknown` / `unsupported` / timeout / error 不入缓存；
 - deletion-check vs sufficient-subset、replay shrink budget；
-- batch 顺序 `3 > 1 > 2 > 0`；
+- batch 顺序 `1 > 3 > 2 > 0`；
 - 空 VC、SMT error、`unknown`、缺失/多余 expected VC；
 - 真实 `/opt/homebrew/bin/z3` 正负控制与 demo PASS。
 
