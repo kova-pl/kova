@@ -47,7 +47,11 @@ struct FakeDirHandle {
     closed: bool,
 }
 
+// The upper bits identify the issuer and the lower 32 bits hold a one-based slot.
+const FAKE_HANDLE_STRIDE: i64 = 1 << 32
+
 struct FakeFs {
+    issuer: i64,
     caps: FsCapabilities,
     nodes: Vec[FakeNode],
     file_handles: Vec[FakeFileHandle],
@@ -132,8 +136,11 @@ fn fake_nodes() -> Vec[FakeNode] {
     return nodes
 }
 
-fn fake_fs(caps: FsCapabilities) -> FakeFs {
+fn fake_fs(mut last_issuer: i64, caps: FsCapabilities) -> FakeFs {
+    assert_msg(last_issuer < (1 << 31) - 1, "fake issuer IDs exhausted")
+    last_issuer += 1
     return FakeFs {
+        issuer: last_issuer,
         caps: caps,
         nodes: fake_nodes(),
         file_handles: Vec[FakeFileHandle].create(),
@@ -302,12 +309,19 @@ fn fake_walk(
     return Err(FsError.NotFound)
 }
 
-fn fake_file_handle_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
-    let token = file.token()
-    if token <= 0 {
+fn fake_handle_index(fs: FakeFs, token: i64) -> Result[i64, FsError] {
+    if token <= 0 || token / FAKE_HANDLE_STRIDE != fs.issuer {
         return Err(FsError.InvalidHandle)
     }
-    let index = token - 1
+    let slot = token % FAKE_HANDLE_STRIDE
+    if slot == 0 {
+        return Err(FsError.InvalidHandle)
+    }
+    return Ok(slot - 1)
+}
+
+fn fake_file_handle_index(fs: FakeFs, file: File) -> Result[i64, FsError] {
+    let index = try fake_handle_index(fs, file.token())
     let handle = match fs.file_handles.get(index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
@@ -346,11 +360,7 @@ fn fake_file_node_index(
 }
 
 fn fake_dir_handle_index(fs: FakeFs, dir: Dir) -> Result[i64, FsError] {
-    let token = dir.token()
-    if token <= 0 {
-        return Err(FsError.InvalidHandle)
-    }
-    let index = token - 1
+    let index = try fake_handle_index(fs, dir.token())
     let handle = match fs.dir_handles.get(index) {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
@@ -423,6 +433,9 @@ impl Fs for FakeFs {
                 return Err(FsError.Unsupported)
             }
         }
+        if self.file_handles.len() == FAKE_HANDLE_STRIDE - 1 {
+            return Err(FsError.LimitExceeded)
+        }
         let relative = try fake_normalize(path)
         let mut index = -1
         match fake_find(self, relative) {
@@ -466,12 +479,15 @@ impl Fs for FakeFs {
             writable: options.write,
             closed: false,
         })
-        return Ok(File.from_token(self.file_handles.len()))
+        return Ok(File.from_token(self.issuer * FAKE_HANDLE_STRIDE + self.file_handles.len()))
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
         if !self.caps.open_dir {
             return Err(FsError.Unsupported)
+        }
+        if self.dir_handles.len() == FAKE_HANDLE_STRIDE - 1 {
+            return Err(FsError.LimitExceeded)
         }
         let relative = try fake_normalize(path)
         let index = try fake_walk(self, relative, false)
@@ -486,7 +502,7 @@ impl Fs for FakeFs {
             node_index: index,
             closed: false,
         })
-        return Ok(Dir.from_token(self.dir_handles.len()))
+        return Ok(Dir.from_token(self.issuer * FAKE_HANDLE_STRIDE + self.dir_handles.len()))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
@@ -775,11 +791,7 @@ impl Fs for FakeFs {
     }
 
     pub fn close_file(self, file: File) -> Result[void, FsError] {
-        let token = file.token()
-        if token <= 0 {
-            return Err(FsError.InvalidHandle)
-        }
-        let index = token - 1
+        let index = try fake_handle_index(self, file.token())
         let mut handle = match self.file_handles.get(index) {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
@@ -793,11 +805,7 @@ impl Fs for FakeFs {
     }
 
     pub fn close_dir(self, dir: Dir) -> Result[void, FsError] {
-        let token = dir.token()
-        if token <= 0 {
-            return Err(FsError.InvalidHandle)
-        }
-        let index = token - 1
+        let index = try fake_handle_index(self, dir.token())
         let mut handle = match self.dir_handles.get(index) {
             Some(value) => value,
             None => { return Err(FsError.InvalidHandle) },
@@ -977,8 +985,8 @@ fn check_capability_discovery() -> void {
     assert_eq(OpenOptions.write_only().is_valid(), true)
 }
 
-fn check_object_safe_dispatch() -> void {
-    let backend = fake_fs(FsCapabilities.read_only())
+fn check_object_safe_dispatch(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_only())
     let text = expect_text(dynamic_entry_names(backend, "data", 16))
     assert_eq(text, "a.txt|b.txt|nested|link-up")
     expect_bytes_text(dynamic_read(backend, "alpha.txt", 4), "0123")
@@ -986,8 +994,8 @@ fn check_object_safe_dispatch() -> void {
     backend.destroy()
 }
 
-fn check_read_dir() -> Result[void, FsError] {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_read_dir(mut last_issuer: i64) -> Result[void, FsError] {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     defer backend.destroy()
     let dir = expect_dir(backend.open_dir(PathView.posix("data")))
     expect_error(backend.read_dir(dir, 2), FsError.LimitExceeded)
@@ -1032,8 +1040,8 @@ fn check_read_dir() -> Result[void, FsError] {
     return Ok(void)
 }
 
-fn check_positional_io() -> void {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_positional_io(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     let file = expect_file(backend.open(PathView.posix("alpha.txt"), OpenOptions.read_write()))
     expect_bytes_text(backend.read_at(file, 0, 4), "0123")
     expect_bytes_text(backend.read_at(file, 4, 3), "456")
@@ -1073,7 +1081,7 @@ fn check_positional_io() -> void {
     expect_error(backend.read_at(File.from_token(0), 0, 8), FsError.InvalidHandle)
     backend.destroy()
 
-    let read_only = fake_fs(FsCapabilities.read_only())
+    let read_only = fake_fs(mut last_issuer, FsCapabilities.read_only())
     let read_only_file = expect_file(
         read_only.open(PathView.posix("alpha.txt"), OpenOptions.read_only()),
     )
@@ -1091,7 +1099,7 @@ fn check_positional_io() -> void {
     let mut no_positional_caps = FsCapabilities.read_write()
     no_positional_caps.write_at = false
     no_positional_caps.read_at = false
-    let no_positional = fake_fs(no_positional_caps)
+    let no_positional = fake_fs(mut last_issuer, no_positional_caps)
     let no_pos_file = expect_file(
         no_positional.open(PathView.posix("alpha.txt"), OpenOptions.read_write()),
     )
@@ -1101,8 +1109,8 @@ fn check_positional_io() -> void {
     no_positional.destroy()
 }
 
-fn check_handle_semantics() -> void {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_handle_semantics(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     let stable = expect_file(
         backend.open(PathView.posix("data/a.txt"), OpenOptions.read_write()),
     )
@@ -1137,7 +1145,7 @@ fn check_handle_semantics() -> void {
     expect_void(backend.close_file(write_only_handle))
     backend.destroy()
 
-    let dir_backend = fake_fs(FsCapabilities.read_write())
+    let dir_backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     let dir = expect_dir(dir_backend.open_dir(PathView.posix("data")))
     expect_void(dir_backend.close_dir(dir))
     expect_error(dir_backend.read_dir(dir, 16), FsError.Closed)
@@ -1145,8 +1153,42 @@ fn check_handle_semantics() -> void {
     dir_backend.destroy()
 }
 
-fn check_directory_rename() -> void {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_handle_issuers(mut last_issuer: i64) -> void {
+    let issuer = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    let other = fake_fs(mut last_issuer, FsCapabilities.read_write())
+    defer issuer.destroy()
+    defer other.destroy()
+
+    let file = expect_file(issuer.open(PathView.posix("data/a.txt"), OpenOptions.read_write()))
+    let other_file = expect_file(other.open(PathView.posix("alpha.txt"), OpenOptions.read_write()))
+    let dir = expect_dir(issuer.open_dir(PathView.posix("data")))
+    let other_dir = expect_dir(other.open_dir(PathView.posix("empty")))
+    let patch = fake_bytes("zz")
+    defer patch.destroy()
+
+    expect_error(other.read_at(file, 0, 2), FsError.InvalidHandle)
+    expect_error(other.write_at(file, 0, patch), FsError.InvalidHandle)
+    expect_error(other.sync_file(file), FsError.InvalidHandle)
+    expect_error(other.close_file(file), FsError.InvalidHandle)
+    expect_error(other.read_dir(dir, 4), FsError.InvalidHandle)
+    expect_error(other.sync_dir(dir), FsError.InvalidHandle)
+    expect_error(other.close_dir(dir), FsError.InvalidHandle)
+
+    expect_bytes_text(other.read_at(other_file, 0, 10), "0123456789")
+    expect_void(other.sync_dir(other_dir))
+    expect_void(other.close_file(other_file))
+    expect_void(other.close_dir(other_dir))
+    expect_error(other.close_file(file), FsError.InvalidHandle)
+    expect_error(other.close_dir(dir), FsError.InvalidHandle)
+
+    expect_bytes_text(issuer.read_at(file, 0, 2), "aa")
+    expect_void(issuer.sync_dir(dir))
+    expect_void(issuer.close_file(file))
+    expect_void(issuer.close_dir(dir))
+}
+
+fn check_directory_rename(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     let before = expect_file(
         backend.open(PathView.posix("data/a.txt"), OpenOptions.read_only()),
     )
@@ -1173,8 +1215,8 @@ fn check_directory_rename() -> void {
     backend.destroy()
 }
 
-fn check_confinement() -> void {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_confinement(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     let read = OpenOptions.read_only()
     expect_error(backend.open(PathView.posix("../outside"), read), FsError.PathEscape)
     expect_error(backend.open(PathView.posix("/etc/passwd"), read), FsError.PathEscape)
@@ -1230,8 +1272,8 @@ fn check_confinement() -> void {
     backend.destroy()
 }
 
-fn check_open_options() -> void {
-    let backend = fake_fs(FsCapabilities.read_write())
+fn check_open_options(mut last_issuer: i64) -> void {
+    let backend = fake_fs(mut last_issuer, FsCapabilities.read_write())
     expect_error(
         backend.open(PathView.posix("alpha.txt"), OpenOptions.create_new()),
         FsError.AlreadyExists,
@@ -1267,14 +1309,17 @@ fn check_open_options() -> void {
 }
 
 fn main() -> i64 {
+    // Keep issuer IDs reserved for the entire suite, even after destroying a backend.
+    let mut last_issuer = 0
     check_capability_discovery()
-    check_object_safe_dispatch()
-    expect_void(check_read_dir())
-    check_positional_io()
-    check_handle_semantics()
-    check_directory_rename()
-    check_confinement()
-    check_open_options()
+    check_object_safe_dispatch(mut last_issuer)
+    expect_void(check_read_dir(mut last_issuer))
+    check_positional_io(mut last_issuer)
+    check_handle_semantics(mut last_issuer)
+    check_handle_issuers(mut last_issuer)
+    check_directory_rename(mut last_issuer)
+    check_confinement(mut last_issuer)
+    check_open_options(mut last_issuer)
     println("dwu-037 fs capability PASS")
     return 0
 }
