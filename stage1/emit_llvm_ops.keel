@@ -1,0 +1,446 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import emit_llvm_types
+
+struct LlvmOutput {
+    target: LlvmTarget,
+    types: i64,
+    globals: i64,
+    declarations: i64,
+    definitions: i64,
+    metadata: i64,
+    symbols: i64,
+    signatures: i64,
+    literals: i64,
+    literal_count: i64,
+    errors: i64,
+}
+
+fn llvm_output(target: LlvmTarget) -> LlvmOutput {
+    let count = ivec_new()
+    let _start = ivec_push(count, 0)
+    return LlvmOutput {
+        target: target, types: buf_new(), globals: buf_new(), declarations: buf_new(),
+        definitions: buf_new(), metadata: buf_new(), symbols: sym_index_new(),
+        signatures: svec_new(), literals: sym_index_new(), literal_count: count, errors: svec_new(),
+    }
+}
+
+fn llvm_error(out: LlvmOutput, message: String) {
+    let _issue = svec_push(out.errors, message)
+}
+
+fn llvm_line(buffer: i64, line: String) {
+    buf_push_str(buffer, line)
+    buf_push_byte(buffer, 10)
+}
+
+fn llvm_reserve_symbol(out: LlvmOutput, name: String, descriptor: String) -> bool {
+    let old = sym_index_find(out.symbols, name)
+    if old >= 0 {
+        if svec_get(out.signatures, old) != descriptor {
+            llvm_error(out, "incompatible LLVM declarations for " ++ name)
+        }
+        return false
+    }
+    sym_index_insert(out.symbols, name, svec_push(out.signatures, descriptor))
+    return true
+}
+
+struct LlvmBody {
+    out: LlvmOutput,
+    entry: i64,
+    code: i64,
+    counter: i64,
+    label: i64,
+    location: i64,
+}
+
+fn llvm_body(out: LlvmOutput) -> LlvmBody {
+    let counter = ivec_new()
+    let _count = ivec_push(counter, 0)
+    let label = svec_new()
+    let _label = svec_push(label, "entry")
+    let location = svec_new()
+    let _loc = svec_push(location, "")
+    return LlvmBody {
+        out: out, entry: buf_new(), code: buf_new(), counter: counter, label: label, location: location,
+    }
+}
+
+fn llvm_fresh(body: LlvmBody, prefix: String) -> String {
+    let id = ivec_get(body.counter, 0)
+    ivec_set(body.counter, 0, id + 1)
+    return prefix ++ i64_text(id)
+}
+
+fn llvm_inst(body: LlvmBody, text: String) {
+    llvm_line(body.code, "  " ++ text ++ svec_get(body.location, 0))
+}
+
+fn llvm_assign(body: LlvmBody, text: String) -> String {
+    let name = "%" ++ llvm_fresh(body, "tmp.")
+    llvm_inst(body, name ++ " = " ++ text)
+    return name
+}
+
+fn llvm_label(body: LlvmBody, name: String) {
+    llvm_line(body.code, name ++ ":")
+    svec_set(body.label, 0, name)
+}
+
+fn llvm_br(body: LlvmBody, target: String) { llvm_inst(body, "br label %" ++ target) }
+
+fn llvm_cond_br(body: LlvmBody, test: String, yes: String, no: String) {
+    llvm_inst(body, "br i1 " ++ test ++ ", label %" ++ yes ++ ", label %" ++ no)
+}
+
+fn llvm_alloca(body: LlvmBody, ty: LlvmType) -> String {
+    let name = "%" ++ llvm_fresh(body, "slot.")
+    llvm_line(body.entry, "  " ++ name ++ " = alloca " ++ ty.ir ++ ", align " ++ i64_text(ty.align))
+    return name
+}
+
+fn llvm_load(body: LlvmBody, ty: LlvmType, address: String, align: i64) -> String {
+    return llvm_assign(body, "load " ++ ty.ir ++ ", ptr " ++ address ++ ", align " ++ i64_text(align))
+}
+
+fn llvm_store(body: LlvmBody, ty: LlvmType, value: String, address: String, align: i64) {
+    llvm_inst(body, "store " ++ ty.ir ++ " " ++ value ++ ", ptr " ++ address ++ ", align " ++ i64_text(align))
+}
+
+struct LlvmValue {
+    ty: LlvmType,
+    value: String,
+}
+
+fn llvm_typed(value: LlvmValue) -> String { return value.ty.ir ++ " " ++ value.value }
+
+fn llvm_call_text(body: LlvmBody, result: String, callee: String, arguments: i64) -> String {
+    let text = "call " ++ result ++ " " ++ callee ++ "(" ++ llvm_join(arguments, ", ") ++ ")"
+    if result == "void" {
+        llvm_inst(body, text)
+        return ""
+    }
+    return llvm_assign(body, text)
+}
+
+fn llvm_declare(out: LlvmOutput, name: String, result: String, parameters: i64, attributes: String) {
+    let signature = result ++ "(" ++ llvm_join(parameters, ", ") ++ ")"
+    if llvm_reserve_symbol(out, name, signature) {
+        llvm_line(out.declarations, "declare " ++ result ++ " " ++ llvm_global(name) ++
+            "(" ++ llvm_join(parameters, ", ") ++ ")" ++ attributes)
+    }
+}
+
+fn llvm_runtime_symbol(symbol: String) -> String {
+    if str_starts_with(symbol, "keel_") {
+        return "kovar_" ++ str_slice(symbol, 5, str_len(symbol))
+    }
+    if str_starts_with(symbol, "kovar_") { return symbol }
+    return "kovar_" ++ symbol
+}
+
+fn llvm_seed_boundary_type(ty: String) -> bool {
+    return ty == "void" || ty == "i64" || ty == "ptr"
+}
+
+fn llvm_external_call(body: LlvmBody, name: String, result: String, arguments: Vec[LlvmValue],
+    runtime: bool) -> String {
+    let parameters = svec_new()
+    let operands = svec_new()
+    let mut permitted = llvm_seed_boundary_type(result)
+    let mut i = 0
+    while i < arguments.len() {
+        let arg = arguments.index_get(i)
+        permitted = permitted && arg.ty.ir != "void" && llvm_seed_boundary_type(arg.ty.ir)
+        let _parameter = svec_push(parameters, arg.ty.ir)
+        let _operand = svec_push(operands, llvm_typed(arg))
+        i += 1
+    }
+    if body.out.target.abi == LLVM_ABI_SEED && !permitted {
+        llvm_error(body.out, "portable seed cannot call " ++ name ++ " with this C signature")
+        return ""
+    }
+    let symbol = if runtime { llvm_runtime_symbol(name) } else { name }
+    llvm_declare(body.out, symbol, result, parameters, "")
+    return llvm_call_text(body, result, llvm_global(symbol), operands)
+}
+
+fn llvm_cstr_global(out: LlvmOutput, contents: String) -> String {
+    let old = sym_index_find(out.literals, contents)
+    if old >= 0 { return llvm_global(".text." ++ i64_text(old)) }
+    let id = ivec_get(out.literal_count, 0)
+    ivec_set(out.literal_count, 0, id + 1)
+    sym_index_insert(out.literals, contents, id)
+    let name = llvm_global(".text." ++ i64_text(id))
+    let quoted = llvm_quote(contents)
+    llvm_line(out.globals, name ++ " = private unnamed_addr constant " ++
+        llvm_array(str_len(contents) + 1, "i8") ++ " c" ++
+        str_slice(quoted, 0, str_len(quoted) - 1) ++ "\\00\", align 1")
+    return name
+}
+
+fn llvm_text_literal(out: LlvmOutput, contents: String) -> String {
+    if contents == "" { return "zeroinitializer" }
+    if str_len(contents) > 4294967295 {
+        llvm_error(out, "text literal exceeds the runtime length field")
+        return ""
+    }
+    let pointer = llvm_cstr_global(out, contents)
+    let fields = if out.target.pointer_bytes == 4 { ", i32 0, ptr null, i32 0" } else { ", ptr null" }
+    return "{ ptr " ++ pointer ++ fields ++ ", i32 " ++ i64_text(str_len(contents)) ++
+        ", [4 x i8] [i8 0, i8 0, i8 0, i8 " ++ i64_text(LLVM_TEXT_TAG_STATIC) ++ "], [0 x i64] zeroinitializer }"
+}
+
+fn llvm_guard(body: LlvmBody, invalid: String, kind: i64, message: String) {
+    let fail = llvm_fresh(body, "trap.")
+    let pass = llvm_fresh(body, "checked.")
+    llvm_cond_br(body, invalid, fail, pass)
+    llvm_label(body, fail)
+    let params = svec_new()
+    let args = svec_new()
+    let mut symbol = "llvm.trap"
+    if body.out.target.abi != LLVM_ABI_SEED {
+        symbol = "kovar_trap_with_kind"
+        let _kind_type = svec_push(params, "i32")
+        let _message_type = svec_push(params, "ptr")
+        let _kind = svec_push(args, "i32 " ++ i64_text(kind))
+        let _message = svec_push(args, "ptr " ++ llvm_cstr_global(body.out, message))
+    }
+    llvm_declare(body.out, symbol, "void", params, " cold noreturn")
+    let _trap = llvm_call_text(body, "void", llvm_global(symbol), args)
+    llvm_inst(body, "unreachable")
+    llvm_label(body, pass)
+}
+
+fn llvm_binary_instruction(body: LlvmBody, op: String, ty: String, left: String, right: String) -> String {
+    return llvm_assign(body, op ++ " " ++ ty ++ " " ++ left ++ ", " ++ right)
+}
+
+fn llvm_select_value(body: LlvmBody, condition: String, ty: String, yes: String, no: String) -> String {
+    return llvm_assign(body, "select i1 " ++ condition ++ ", " ++ ty ++ " " ++ yes ++ ", " ++ ty ++ " " ++ no)
+}
+
+fn llvm_extract(body: LlvmBody, ty: String, value: String, path: String) -> String {
+    return llvm_assign(body, "extractvalue " ++ ty ++ " " ++ value ++ ", " ++ path)
+}
+
+fn llvm_insert(body: LlvmBody, ty: String, value: String, field: LlvmValue, path: String) -> String {
+    return llvm_assign(body, "insertvalue " ++ ty ++ " " ++ value ++ ", " ++ llvm_typed(field) ++ ", " ++ path)
+}
+
+fn llvm_overflow_pair(body: LlvmBody, op: String, ty: LlvmType, left: String, right: String) -> String {
+    let prefix = if ty.signed_int { "s" } else { "u" }
+    let symbol = "llvm." ++ prefix ++ op ++ ".with.overflow." ++ ty.ir
+    let pair = "{ " ++ ty.ir ++ ", i1 }"
+    let params = svec_new()
+    let _left_ty = svec_push(params, ty.ir)
+    let _right_ty = svec_push(params, ty.ir)
+    llvm_declare(body.out, symbol, pair, params, "")
+    return llvm_assign(body, "call " ++ pair ++ " " ++ llvm_global(symbol) ++
+        "(" ++ ty.ir ++ " " ++ left ++ ", " ++ ty.ir ++ " " ++ right ++ ")")
+}
+
+fn llvm_signed_min(body: LlvmBody, ty: LlvmType) -> String {
+    return llvm_binary_instruction(body, "shl", ty.ir, "1", i64_text(ty.bits - 1))
+}
+
+fn llvm_integer_math(body: LlvmBody, op: String, mode: String, ty: LlvmType, left: String, right: String) -> String {
+    if mode == "wrapping" || mode == "overflowing" {
+        return llvm_binary_instruction(body, op, ty.ir, left, right)
+    }
+    let pair = "{ " ++ ty.ir ++ ", i1 }"
+    let overflowed = llvm_overflow_pair(body, op, ty, left, right)
+    let overflow = llvm_extract(body, pair, overflowed, "1")
+    let value = llvm_extract(body, pair, overflowed, "0")
+    if mode == "checked" {
+        let present = llvm_binary_instruction(body, "xor", "i1", overflow, "true")
+        let option = "{ i1, " ++ ty.ir ++ " }"
+        let tagged = llvm_insert(body, option, "zeroinitializer",
+            LlvmValue { ty: llvm_scalar(body.out.target, "bool"), value: present }, "0")
+        let payload = llvm_select_value(body, overflow, ty.ir, "0", value)
+        return llvm_insert(body, option, tagged, LlvmValue { ty: ty, value: payload }, "1")
+    }
+    if mode == "saturating" {
+        let mut limit = if op == "sub" { "0" } else { "-1" }
+        if ty.signed_int {
+            let sign = if op == "mul" { llvm_binary_instruction(body, "xor", ty.ir, left, right) } else { left }
+            let negative = llvm_binary_instruction(body, "icmp slt", ty.ir, sign, "0")
+            let min_value = llvm_signed_min(body, ty)
+            let max_value = llvm_binary_instruction(body, "xor", ty.ir, min_value, "-1")
+            limit = llvm_select_value(body, negative, ty.ir, min_value, max_value)
+        }
+        return llvm_select_value(body, overflow, ty.ir, limit, value)
+    }
+    llvm_guard(body, overflow, 3, "integer overflow")
+    return value
+}
+
+fn llvm_divrem(body: LlvmBody, remainder: bool, ty: LlvmType, left: String, right: String) -> String {
+    let zero = llvm_binary_instruction(body, "icmp eq", ty.ir, right, "0")
+    llvm_guard(body, zero, 4, if remainder { "modulo by zero" } else { "division by zero" })
+    if !ty.signed_int {
+        return llvm_binary_instruction(body, if remainder { "urem" } else { "udiv" }, ty.ir, left, right)
+    }
+    let neg_one = llvm_binary_instruction(body, "icmp eq", ty.ir, right, "-1")
+    if remainder {
+        let divisor = llvm_select_value(body, neg_one, ty.ir, "1", right)
+        return llvm_binary_instruction(body, "srem", ty.ir, left, divisor)
+    }
+    let min_value = llvm_signed_min(body, ty)
+    let min_left = llvm_binary_instruction(body, "icmp eq", ty.ir, left, min_value)
+    let overflow = llvm_binary_instruction(body, "and", "i1", neg_one, min_left)
+    llvm_guard(body, overflow, 3, "signed division overflow (MIN / -1)")
+    return llvm_binary_instruction(body, "sdiv", ty.ir, left, right)
+}
+
+fn llvm_compare(body: LlvmBody, operator: String, ty: LlvmType, left: String, right: String) -> String {
+    if ty.kind == LLVM_TY_FLOAT {
+        return llvm_binary_instruction(body, "fcmp " ++ (if operator == "ne" { "une" } else { "o" ++ operator }),
+            ty.ir, left, right)
+    }
+    let prefix = if operator == "eq" || operator == "ne" { "" } else if ty.signed_int { "s" } else { "u" }
+    return llvm_binary_instruction(body, "icmp " ++ prefix ++ operator, ty.ir, left, right)
+}
+
+fn llvm_binary(body: LlvmBody, op: String, ty: LlvmType, left: String, right: String) -> String {
+    if op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge" {
+        return llvm_compare(body, op, ty, left, right)
+    }
+    if ty.kind == LLVM_TY_FLOAT && (op == "add" || op == "sub" || op == "mul" || op == "div" || op == "rem") {
+        return llvm_binary_instruction(body, "f" ++ op, ty.ir, left, right)
+    }
+    if op == "add" || op == "sub" || op == "mul" {
+        return llvm_integer_math(body, op, "trap", ty, left, right)
+    }
+    if op == "div" || op == "rem" { return llvm_divrem(body, op == "rem", ty, left, right) }
+    if op == "shl" || op == "shr" {
+        let invalid = llvm_binary_instruction(body, "icmp uge", ty.ir, right, i64_text(ty.bits))
+        llvm_guard(body, invalid, 0, "shift count out of bounds")
+        let code = if op == "shl" { "shl" } else if ty.signed_int { "ashr" } else { "lshr" }
+        return llvm_binary_instruction(body, code, ty.ir, left, right)
+    }
+    if op == "and" || op == "or" || op == "xor" {
+        return llvm_binary_instruction(body, op, ty.ir, left, right)
+    }
+    llvm_error(body.out, "unknown LLVM binary operation " ++ op)
+    return ""
+}
+
+fn llvm_unary(body: LlvmBody, op: String, ty: LlvmType, value: String) -> String {
+    if op == "neg" && ty.kind == LLVM_TY_FLOAT { return llvm_assign(body, "fneg " ++ ty.ir ++ " " ++ value) }
+    if op == "neg" { return llvm_integer_math(body, "sub", "trap", ty, "0", value) }
+    if op == "not" { return llvm_binary_instruction(body, "xor", ty.ir, value, "-1") }
+    llvm_error(body.out, "unknown LLVM unary operation " ++ op)
+    return ""
+}
+
+fn llvm_cast_instruction(body: LlvmBody, op: String, from: String, value: String, dest: String) -> String {
+    return llvm_assign(body, op ++ " " ++ from ++ " " ++ value ++ " to " ++ dest)
+}
+
+fn llvm_float_power(exponent: i64, negative: bool, extra_unit: bool) -> String {
+    let out = buf_new()
+    buf_push_str(out, "0x")
+    let mut bits = (1023 + exponent) << 52
+    if extra_unit { bits = bits | (1 << (52 - exponent)) }
+    buf_push_byte(out, llvm_hex_digit((bits >> 60) + (if negative { 8 } else { 0 })))
+    let mut shift = 56
+    while shift >= 0 {
+        buf_push_byte(out, llvm_hex_digit((bits >> shift) & 15))
+        shift -= 4
+    }
+    return buf_as_str(out)
+}
+
+fn llvm_float_to_int(body: LlvmBody, from: LlvmType, dest: LlvmType, value: String) -> String {
+    let exponent = if dest.signed_int { dest.bits - 1 } else { dest.bits }
+    let precision = if from.bits == 32 { 24 } else { 53 }
+    let upper = if from.bits == 32 && exponent == 128 { "0x7FF0000000000000" }
+        else { llvm_float_power(exponent, false, false) }
+    let extra_unit = dest.signed_int && dest.bits <= precision
+    let lower = if dest.signed_int { llvm_float_power(exponent, true, extra_unit) } else { "0xBFF0000000000000" }
+    let below = llvm_binary_instruction(body, "fcmp olt", from.ir, value, upper)
+    let above = llvm_binary_instruction(body, if !dest.signed_int || extra_unit { "fcmp ogt" } else { "fcmp oge" },
+        from.ir, value, lower)
+    let valid = llvm_binary_instruction(body, "and", "i1", below, above)
+    let invalid = llvm_binary_instruction(body, "xor", "i1", valid, "true")
+    llvm_guard(body, invalid, 0, "float to integer cast out of range or NaN")
+    return llvm_cast_instruction(body, if dest.signed_int { "fptosi" } else { "fptoui" }, from.ir, value, dest.ir)
+}
+
+fn llvm_cast(body: LlvmBody, source: LlvmValue, dest: LlvmType) -> String {
+    let from = source.ty
+    if from.ir == dest.ir { return source.value }
+    let mut op = ""
+    if from.kind == LLVM_TY_INT && dest.kind == LLVM_TY_INT {
+        op = if from.bits > dest.bits { "trunc" } else if from.signed_int { "sext" } else { "zext" }
+    } else if from.kind == LLVM_TY_INT && dest.kind == LLVM_TY_FLOAT {
+        op = if from.signed_int { "sitofp" } else { "uitofp" }
+    } else if from.kind == LLVM_TY_FLOAT && dest.kind == LLVM_TY_FLOAT {
+        op = if from.bits > dest.bits { "fptrunc" } else { "fpext" }
+    } else if from.kind == LLVM_TY_FLOAT && dest.kind == LLVM_TY_INT {
+        return llvm_float_to_int(body, from, dest, source.value)
+    } else if from.kind == LLVM_TY_PTR && dest.kind == LLVM_TY_INT {
+        op = "ptrtoint"
+    } else if from.kind == LLVM_TY_INT && dest.kind == LLVM_TY_PTR {
+        op = "inttoptr"
+    }
+    if op == "" {
+        llvm_error(body.out, "unsupported LLVM cast from " ++ from.ir ++ " to " ++ dest.ir)
+        return ""
+    }
+    return llvm_cast_instruction(body, op, from.ir, source.value, dest.ir)
+}
+
+fn llvm_char_cast(body: LlvmBody, source: LlvmValue) -> String {
+    let char_ty = llvm_scalar(body.out.target, "char")
+    let wide = if source.ty.bits < 32 { char_ty } else { source.ty }
+    let value = llvm_cast(body, source, wide)
+    let high = llvm_binary_instruction(body, "icmp ugt", wide.ir, value, "1114111")
+    let surrogate_lo = llvm_binary_instruction(body, "icmp uge", wide.ir, value, "55296")
+    let surrogate_hi = llvm_binary_instruction(body, "icmp ule", wide.ir, value, "57343")
+    let surrogate = llvm_binary_instruction(body, "and", "i1", surrogate_lo, surrogate_hi)
+    let invalid = llvm_binary_instruction(body, "or", "i1", high, surrogate)
+    llvm_guard(body, invalid, 0, "invalid unicode scalar value in char cast")
+    return llvm_cast(body, LlvmValue { ty: wide, value: value }, char_ty)
+}
+
+fn llvm_gep(body: LlvmBody, element: LlvmType, address: String, index: LlvmValue, inbounds: bool) -> String {
+    let qualifier = if inbounds { " inbounds " } else { " " }
+    return llvm_assign(body, "getelementptr" ++ qualifier ++ element.ir ++ ", ptr " ++ address ++ ", " ++ llvm_typed(index))
+}
+
+fn llvm_closure(body: LlvmBody, callee: String, environment: String) -> String {
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    let pair = llvm_pair_type(body.out.target).ir
+    let first = llvm_insert(body, pair, "zeroinitializer", LlvmValue { ty: ptr_ty, value: callee }, "0")
+    return llvm_insert(body, pair, first, LlvmValue { ty: ptr_ty, value: environment }, "1")
+}
+
+fn llvm_closure_call(body: LlvmBody, closure: String, result: String, arguments: Vec[LlvmValue]) -> String {
+    let pair = llvm_pair_type(body.out.target).ir
+    let callee = llvm_extract(body, pair, closure, "0")
+    let environment = llvm_extract(body, pair, closure, "1")
+    let operands = svec_new()
+    let _env = svec_push(operands, "ptr " ++ environment)
+    let mut i = 0
+    while i < arguments.len() {
+        let _arg = svec_push(operands, llvm_typed(arguments.index_get(i)))
+        i += 1
+    }
+    return llvm_call_text(body, result, callee, operands)
+}
+
+fn llvm_tag_switch(body: LlvmBody, tag: LlvmValue, cases: i64, targets: i64, fallback: String) {
+    let rows = svec_new()
+    let mut i = 0
+    while i < ivec_len(cases) {
+        let _case = svec_push(rows, tag.ty.ir ++ " " ++ i64_text(ivec_get(cases, i)) ++ ", label %" ++ svec_get(targets, i))
+        i += 1
+    }
+    llvm_inst(body, "switch " ++ llvm_typed(tag) ++ ", label %" ++ fallback ++ " [ " ++ llvm_join(rows, " ") ++ " ]")
+}
