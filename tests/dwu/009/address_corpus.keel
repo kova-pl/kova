@@ -2,7 +2,7 @@
 
 package dwu.w1_009
 
-import std.net.address.{AddrErr, Ipv4Addr}
+import std.net.address.{AddrErr, Ipv4Addr, Ipv6Addr}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -14,6 +14,15 @@ fn require(label: String, passed: bool) -> void {
 fn invalid_v4(text: String) -> bool {
     return match Ipv4Addr.parse(text) {
         Err(AddrErr.InvalidIpv4) => true,
+        Err(AddrErr.Empty) => true,
+        _ => false,
+    }
+}
+
+fn invalid_v6(text: String) -> bool {
+    return match Ipv6Addr.parse(text) {
+        Err(AddrErr.InvalidIpv6) => true,
+        Err(AddrErr.InvalidZone) => true,
         Err(AddrErr.Empty) => true,
         _ => false,
     }
@@ -86,8 +95,118 @@ fn test_ipv4() -> void {
     }
 }
 
+fn test_ipv6() -> void {
+    let inputs: [20]String = [
+        "::",
+        "::1",
+        "0:0:0:0:0:0:0:0",
+        "2001:0db8:0000:0000:0000:0000:0000:0001",
+        "2001:0DB8:0000:0000:0000:FF00:0042:8329",
+        "2001:db8:0:1:0:0:0:1",
+        "2001:db8:0:1:1:1:1:1",
+        "fe80::1",
+        "fe80::1%eth0",
+        "fe80::1%2",
+        "::ffff:192.0.2.1",
+        "::FFFF:C000:0201",
+        "64:ff9b::192.0.2.33",
+        "1:2:3:4:5:6:7::",
+        "1:2:3:4:5:6::8",
+        "1:2:0:0:3:0:0:4",
+        "0:0:1:0:0:0:0:1",
+        "1:0:0:2:0:0:3:4",
+        "2001:db8::192.0.2.1",
+        "::ffff:0:192.0.2.1",
+    ]
+    let expected: [20]String = [
+        "::",
+        "::1",
+        "::",
+        "2001:db8::1",
+        "2001:db8::ff00:42:8329",
+        "2001:db8:0:1::1",
+        "2001:db8:0:1:1:1:1:1",
+        "fe80::1",
+        "fe80::1%eth0",
+        "fe80::1%2",
+        "::ffff:192.0.2.1",
+        "::ffff:192.0.2.1",
+        "64:ff9b::c000:221",
+        "1:2:3:4:5:6:7:0",
+        "1:2:3:4:5:6:0:8",
+        "1:2::3:0:0:4",
+        "0:0:1::1",
+        "1::2:0:0:3:4",
+        "2001:db8::c000:201",
+        "::ffff:0:c000:201",
+    ]
+    let mut index = 0
+    while index < 20 {
+        let parsed = Ipv6Addr.parse(inputs[index]) catch |_| {
+            return require("IPv6 parse " ++ inputs[index], false)
+        }
+        require("RFC 5952 " ++ inputs[index], parsed.to_string() == expected[index])
+        index += 1
+    }
+
+    let zoned = Ipv6Addr.parse("fe80::1%eth0") catch |_| Ipv6Addr.new([0 as u16; 8])
+    require("zone id retained", zoned.zone_id == Some("eth0") && zoned.has_zone())
+    require("zone removal", zoned.without_zone().to_string() == "fe80::1")
+    require("zone replacement", zoned.with_zone("en0").to_string() == "fe80::1%en0")
+    require("zone affects equality", !zoned.eq(zoned.without_zone()) &&
+        zoned.eq_address(zoned.without_zone()))
+    let loopback = Ipv6Addr.parse("::1") catch |_| Ipv6Addr.new([1 as u16; 8])
+    let multicast = Ipv6Addr.parse("ff02::1") catch |_| Ipv6Addr.new([0 as u16; 8])
+    require("loopback and multicast", loopback.is_loopback() && multicast.is_multicast())
+
+    let mapped = Ipv6Addr.parse("::ffff:192.0.2.1") catch |_| Ipv6Addr.new([0 as u16; 8])
+    require("mapped predicate", mapped.is_ipv4_mapped())
+    require("mapped extraction", match mapped.to_ipv4_mapped() {
+        Some(address) => address.eq(Ipv4Addr.new(192, 0, 2, 1)),
+        None => false,
+    })
+    let bytes_back = Ipv6Addr.from_bytes(mapped.to_bytes())
+    require("IPv6 byte round trip", bytes_back.eq(mapped))
+
+    let invalid: [27]String = [
+        "",
+        ":",
+        ":::",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7:8::",
+        "::1:2:3:4:5:6:7:8",
+        "1::2::3",
+        "1:2:3:4:5:6:7:",
+        ":1:2:3:4:5:6:7",
+        "2001:db8:::1",
+        "2001:db8::g",
+        "2001:db8::12345",
+        "::ffff:192.0.2.1:5",
+        "::ffff:192.0.2.256",
+        "::ffff:192.0.02.1",
+        "::ffff:192.0.2",
+        "::ffff:192.0.2.1.5",
+        "::ffff:192.0.2.1%eth 0",
+        "%",
+        "fe80::1%",
+        "%eth0",
+        "::1 ",
+        " ::1",
+        "::ffff:192.0.2.1%",
+        "fe80::1%eth0%",
+        "1:2:3:4:5:6:7:8 ",
+    ]
+    index = 0
+    while index < 27 {
+        require("reject IPv6 " ++ invalid[index], invalid_v6(invalid[index]))
+        index += 1
+    }
+}
+
 fn main() -> i64 {
     test_ipv4()
-    println("DWU 009 IPv4 corpus PASS")
+    test_ipv6()
+    println("DWU 009 IPv4/IPv6 corpus PASS")
     return 0
 }
