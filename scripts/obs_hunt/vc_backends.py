@@ -1855,6 +1855,15 @@ def parse_unsat_core(stdout: str) -> tuple[str, ...]:
     return tuple(str(label) for label in core)
 
 
+def _parse_solver_int(value: str, *, context: str) -> int:
+    try:
+        return int(value, 10)
+    except ValueError as exc:
+        raise SolverOutputError(
+            f"{context} is malformed or exceeds the supported integer range"
+        ) from exc
+
+
 def _parse_model_value(value: Any, sort: str) -> Any:
     if sort == "Bool":
         if value == "true":
@@ -1864,7 +1873,7 @@ def _parse_model_value(value: Any, sort: str) -> Any:
         raise SolverOutputError(f"non-Boolean Bool model value {value!r}")
 
     if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value):
-        return int(value, 10)
+        return _parse_solver_int(value, context="Int model value")
     if (
         isinstance(value, list)
         and len(value) == 2
@@ -1872,7 +1881,9 @@ def _parse_model_value(value: Any, sort: str) -> Any:
         and isinstance(value[1], str)
         and re.fullmatch(r"[0-9]+", value[1])
     ):
-        return -int(value[1], 10)
+        return -_parse_solver_int(
+            value[1], context="negated Int model value"
+        )
     raise SolverOutputError(f"unsupported Int model value {value!r}")
 
 
@@ -2110,7 +2121,9 @@ def _labels_to_selection(
         match = re.fullmatch(r"rfc12_premise_([0-9]+)", label)
         if match is None:
             raise SolverOutputError(f"unknown assertion label in unsat core: {label!r}")
-        index = int(match.group(1))
+        index = _parse_solver_int(
+            match.group(1), context="unsat-core premise index"
+        )
         if index >= len(vc.premises):
             raise SolverOutputError(f"out-of-range premise label in unsat core: {label!r}")
         if index not in selected:
@@ -2589,7 +2602,7 @@ def check_vc(
             )
         try:
             model = parse_model(model_run.stdout, checked)
-        except SolverOutputError as exc:
+        except (SolverOutputError, ValueError) as exc:
             return _finalize_result(
                 checked,
                 store,

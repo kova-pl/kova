@@ -10,12 +10,14 @@ import unittest
 from pathlib import Path
 
 from scripts.obs_hunt.vc_backends import (
+    SolverOutputError,
     VCValidationError,
     aggregate_exit_code,
     check_vc,
     emit_smtlib2,
     emit_why3,
     loads_json_strict,
+    parse_model,
     result_exit_code,
     run_z3,
     validate_vc,
@@ -370,6 +372,17 @@ class VCSchemaTests(unittest.TestCase):
         self.assertEqual(text.count("*)"), 1)
 
 
+class SolverOutputParserTests(unittest.TestCase):
+    def test_parse_model_rejects_oversized_integer_literals(self):
+        digits = "9" * 5001
+        for literal in (digits, f"(- {digits})"):
+            with self.subTest(literal=literal[:8]):
+                stdout = f"sat\n((define-fun i () Int {literal}))\n"
+                with self.assertRaises(SolverOutputError) as raised:
+                    parse_model(stdout, {"i": "i"})
+                self.assertIn("Int model value", str(raised.exception))
+
+
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class Z3BackendTests(unittest.TestCase):
     def check(self, vc, **kwargs):
@@ -679,6 +692,59 @@ else:
         self.assertEqual(result["status"], "unknown")
         self.assertNotEqual(result["status"], "proved")
         self.assertIn("unknown assertion label", result["reason"])
+
+    def test_oversized_model_integer_fails_closed(self):
+        digits = "9" * 5001
+        result, _ = self.run_with_fake_z3(
+            f"""
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-model)" in data:
+    print("sat")
+    print("((define-fun i () Int {digits}))")
+elif "(assert (! (not " in data:
+    print("sat")
+else:
+    print("sat")
+"""
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertNotEqual(result["status"], "countermodel")
+        self.assertEqual(result_exit_code(result), 3)
+        self.assertIn("malformed Z3 countermodel response", result["reason"])
+        self.assertIn("Int model value", result["reason"])
+        self.assertNotIn(digits, result["reason"])
+
+    def test_oversized_unsat_core_index_fails_closed(self):
+        index = "9" * 5001
+        result, _ = self.run_with_fake_z3(
+            f"""
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-unsat-core)" in data:
+    print("unsat")
+    print("(rfc12_premise_{index})")
+else:
+    print("unsat")
+"""
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertEqual(result_exit_code(result), 3)
+        self.assertIn("malformed Z3 unsat core", result["reason"])
+        self.assertIn("unsat-core premise index", result["reason"])
+        self.assertNotIn(index, result["reason"])
 
     def test_solver_crash_is_structured_error(self):
         result, _ = self.run_with_fake_z3(
