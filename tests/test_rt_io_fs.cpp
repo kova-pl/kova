@@ -7,6 +7,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -857,6 +858,45 @@ void async_watch_cb(void* ctx, keel_io_err_t status) {
     watch->done.release();
 }
 
+struct OrderedClose {
+    std::binary_semaphore* older_done;
+    std::atomic<bool> saw_older{false};
+    std::atomic<int> calls{0};
+    keel_io_err_t result = KEEL_IO_OTHER;
+};
+
+void ordered_close_cb(void* ctx, keel_io_err_t status) {
+    auto* close = static_cast<OrderedClose*>(ctx);
+    close->saw_older.store(close->older_done->try_acquire_for(2s),
+                           std::memory_order_release);
+    close->result = status;
+    close->calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_reactor_close_wake_order() {
+    auto* reactor = keel_reactor_create();
+    require(reactor, "create ordered close reactor");
+    auto pair = make_io_pair();
+    ReadWait older{reactor, pair.reader};
+    std::thread waiter(wait_for_read, &older);
+    require(older.parking.try_acquire_for(2s), "older close waiter did not park");
+
+    OrderedClose ordered{&older.done};
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                       ordered_close_cb, &ordered) == KEEL_IO_OK,
+            "ordered close watch registration failed");
+    require(keel_reactor_close_fd(reactor, pair.reader) == KEEL_IO_OK,
+            "ordered close did not retire its descriptor");
+    waiter.join();
+    require(ordered.saw_older.load(std::memory_order_acquire) &&
+                ordered.calls.load(std::memory_order_relaxed) == 1 &&
+                ordered.result == KEEL_IO_CLOSED && older.result == KEEL_IO_CLOSED,
+            "close published a newer callback before the older waiter");
+    require(keel_reactor_close_fd(reactor, pair.writer) == KEEL_IO_OK,
+            "ordered close writer cleanup failed");
+    keel_reactor_destroy(reactor);
+}
+
 void test_reactor_async_watch() {
     auto* reactor = keel_reactor_create();
     require(reactor, "create async watch reactor");
@@ -870,7 +910,21 @@ void test_reactor_async_watch() {
     require(readable.done.try_acquire_for(2s) && readable.result == KEEL_IO_OK &&
                 readable.calls.load() == 1,
             "async watch did not report readiness exactly once");
+    AsyncWatch still_readable;
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &still_readable) == KEEL_IO_OK &&
+                still_readable.done.try_acquire_for(2s) && still_readable.result == KEEL_IO_OK &&
+                still_readable.calls.load() == 1,
+            "rearming a watch failed to observe unread data");
     read_payload(pair.reader);
+#if defined(__APPLE__)
+    AsyncWatch invalid;
+    require(keel_reactor_watch_fd_async(reactor, INT_MAX, KEEL_REACTOR_READ | KEEL_REACTOR_WRITE, 0,
+                                       async_watch_cb, &invalid) == KEEL_IO_OK &&
+                invalid.done.try_acquire_for(2s) && invalid.result == KEEL_IO_CLOSED &&
+                invalid.calls.load() == 1,
+            "kqueue did not deliver the failed registration to its waiter");
+#endif
 
     AsyncWatch timeout;
     require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ,
@@ -1872,6 +1926,7 @@ int main() {
     test_reactor_deadlines_and_cancel();
     test_reactor_watch_rehash_stress();
     test_reactor_async_watch();
+    test_reactor_close_wake_order();
     auto* standalone = keel_reactor_create();
     for (auto* reactor : {standalone, keel_default_reactor()}) {
 #if defined(_WIN32)

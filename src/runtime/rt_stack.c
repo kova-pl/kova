@@ -493,6 +493,8 @@ void keel_stack_pool_note_reclaim(keel_stack_pool_t* pool, size_t pages) {
 
 bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark) {
     memset(pool, 0, sizeof(*pool));
+    atomic_init(&pool->carrier_cached, 0);
+    atomic_init(&pool->carrier_reused, 0);
     pool->capacity = capacity;
     pool->reclaim_watermark = reclaim_watermark;
     if (!keel_os_mutex_init(&pool->gate)) return false;
@@ -539,6 +541,11 @@ keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
 #endif
     keel_os_mutex_lock(&pool->gate);
     keel_stack_stats_t stats = pool->stats;
+    size_t cached = atomic_load_explicit(&pool->carrier_cached, memory_order_relaxed);
+    if (cached > stats.live_stacks) cached = stats.live_stacks;
+    stats.live_stacks -= cached;
+    stats.cached_stacks += cached;
+    stats.pool_reused += atomic_load_explicit(&pool->carrier_reused, memory_order_relaxed);
     keel_os_mutex_unlock(&pool->gate);
     return stats;
 }
@@ -579,6 +586,24 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
         keel_os_mutex_unlock(&pool->gate);
     }
     return stack;
+}
+
+bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool) {
+#if KEEL_CORO_FREEZE_SUPPORTED
+    return !pool || (!pool->slab && pool->reclaim_watermark == KEEL_STACK_RECLAIM_DISABLED);
+#else
+    (void)pool;
+    return false;
+#endif
+}
+
+void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack) {
+    if (pool) {
+        keel_os_mutex_lock(&pool->gate);
+        --pool->stats.live_stacks;
+        keel_os_mutex_unlock(&pool->gate);
+    }
+    stack_destroy(stack);
 }
 
 void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {

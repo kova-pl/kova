@@ -221,8 +221,6 @@ struct keel_wake_target {
 struct keel_exec_rec {
     keel_machine_ctx_t machine;
     _Atomic size_t refs;
-    keel_os_mutex_t gate;
-    keel_os_cond_t thread_cond; /* Initialized only for thread-backed records. */
     keel_carrier_phase_t phase;
     bool coroutine;
     bool pending_wake;
@@ -264,6 +262,11 @@ struct keel_exec_rec {
     keel_wait_op_t inline_wait_op;
     keel_carrier_wait_node_t inline_wait_node;
     bool inline_wait_op_used;
+    keel_exec_rec_t* cache_next;
+    unsigned cache_depth;
+    /* A cached record keeps its initialized gate across leases. */
+    keel_os_mutex_t gate;
+    keel_os_cond_t thread_cond; /* Initialized only for thread-backed records. */
 };
 
 _Static_assert(sizeof(keel_carrier_waker_t) == 2 * sizeof(void*), "two-word waker");
@@ -305,17 +308,21 @@ keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec) {
     return &rec->cleanup_top;
 }
 
-static keel_exec_rec_t* exec_alloc(bool coroutine) {
-    keel_exec_rec_t* rec = calloc(1, sizeof(*rec));
-    if (!rec) return NULL;
-    if (!keel_os_mutex_init(&rec->gate)) {
-        free(rec);
-        return NULL;
-    }
-    if (!coroutine && !keel_os_cond_init(&rec->thread_cond)) {
-        keel_os_mutex_destroy(&rec->gate);
-        free(rec);
-        return NULL;
+static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
+    if (rec) {
+        memset(rec, 0, offsetof(keel_exec_rec_t, gate));
+    } else {
+        rec = calloc(1, sizeof(*rec));
+        if (!rec) return NULL;
+        if (!keel_os_mutex_init(&rec->gate)) {
+            free(rec);
+            return NULL;
+        }
+        if (!coroutine && !keel_os_cond_init(&rec->thread_cond)) {
+            keel_os_mutex_destroy(&rec->gate);
+            free(rec);
+            return NULL;
+        }
     }
     atomic_init(&rec->refs, 1);
     atomic_init(&rec->canceled, 0);
@@ -666,7 +673,7 @@ static keel_exec_rec_t* thread_root(void) {
     if (!InitOnceExecuteOnce(&root_once, root_init, NULL, NULL)) abort();
     keel_exec_rec_t* rec = FlsGetValue(root_key);
     if (!rec) {
-        rec = exec_alloc(false);
+        rec = exec_alloc(false, NULL);
         if (!rec || !FlsSetValue(root_key, rec)) abort();
     }
     return rec;
@@ -683,7 +690,7 @@ static keel_exec_rec_t* thread_root(void) {
     if (pthread_once(&root_once, root_init)) abort();
     keel_exec_rec_t* rec = pthread_getspecific(root_key);
     if (!rec) {
-        rec = exec_alloc(false);
+        rec = exec_alloc(false, NULL);
         if (!rec || pthread_setspecific(root_key, rec)) abort();
     }
     return rec;
@@ -826,8 +833,9 @@ bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carri
     return true;
 }
 
-static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg) {
-    keel_exec_rec_t* rec = exec_alloc(coroutine);
+static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,
+                                   keel_exec_rec_t* recycled) {
+    keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
     if (!rec) return NULL;
     rec->machine.coro.fn = fn;
     rec->machine.coro.arg = arg;
@@ -839,10 +847,34 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     return rec;
 }
 
-keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool) {
-    keel_stack_t* stack = keel_stack_acquire(pool);
+bool keel_exec_cache_init(keel_exec_cache_t* cache) {
+    cache->head = NULL;
+    return keel_os_mutex_init(&cache->gate);
+}
+
+void keel_exec_cache_destroy(keel_exec_cache_t* cache) {
+    keel_os_mutex_destroy(&cache->gate);
+}
+
+keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool,
+                                        keel_exec_cache_t* cache) {
+    keel_exec_rec_t* recycled = NULL;
+    if (cache && keel_stack_can_cache_locally(pool)) {
+        keel_os_mutex_lock(&cache->gate);
+        recycled = cache->head;
+        if (recycled) {
+            cache->head = recycled->cache_next;
+            if (pool) {
+                atomic_fetch_sub_explicit(&pool->carrier_cached, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&pool->carrier_reused, 1, memory_order_relaxed);
+            }
+        }
+        keel_os_mutex_unlock(&cache->gate);
+        if (recycled) recycled->cache_next = NULL;
+    }
+    keel_stack_t* stack = recycled ? recycled->stack : keel_stack_acquire(pool);
     if (!stack) return NULL;
-    keel_exec_rec_t* rec = exec_create(true, fn, arg);
+    keel_exec_rec_t* rec = exec_create(true, fn, arg, recycled);
     if (!rec) {
         keel_stack_release(pool, stack);
         return NULL;
@@ -854,7 +886,7 @@ keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_
 }
 
 keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool) {
-    keel_exec_rec_t* rec = exec_create(true, fn, arg);
+    keel_exec_rec_t* rec = exec_create(true, fn, arg, NULL);
     if (!rec) return NULL;
     rec->pool = pool;
     rec->freeze_eligible = true;
@@ -909,7 +941,7 @@ keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec) { return &rec->machine.
 keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro) { return (keel_exec_rec_t*)coro; }
 
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg) {
-    return exec_create(false, fn, arg);
+    return exec_create(false, fn, arg, NULL);
 }
 
 void keel_exec_run_thread(keel_exec_rec_t* rec) {
@@ -933,6 +965,45 @@ void keel_exec_dispose(keel_exec_rec_t* rec) {
         rec->stack = NULL;
     }
     keel_exec_release(rec);
+}
+
+void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
+    if (!cache || !rec->stack || rec->freeze_eligible || !keel_stack_can_cache_locally(rec->pool) ||
+        atomic_load_explicit(&rec->refs, memory_order_acquire) != 1) {
+        /* A stale waker may still retain the record after its stack is idle. */
+        keel_exec_dispose(rec);
+        return;
+    }
+    bool full;
+    keel_os_mutex_lock(&cache->gate);
+    keel_exec_rec_t* head = cache->head;
+    full = head && head->cache_depth == KEEL_EXEC_CACHE_CAPACITY;
+    if (!full) {
+        rec->cache_next = head;
+        rec->cache_depth = head ? head->cache_depth + 1 : 1;
+        if (rec->pool) atomic_fetch_add_explicit(&rec->pool->carrier_cached, 1, memory_order_relaxed);
+        cache->head = rec;
+    }
+    keel_os_mutex_unlock(&cache->gate);
+    if (full) keel_exec_dispose(rec);
+}
+
+size_t keel_exec_cache_clear(keel_exec_cache_t* cache) {
+    keel_os_mutex_lock(&cache->gate);
+    keel_exec_rec_t* rec = cache->head;
+    cache->head = NULL;
+    keel_os_mutex_unlock(&cache->gate);
+    size_t count = 0;
+    while (rec) {
+        keel_exec_rec_t* next = rec->cache_next;
+        rec->cache_next = NULL;
+        if (rec->pool) atomic_fetch_sub_explicit(&rec->pool->carrier_cached, 1, memory_order_relaxed);
+        keel_stack_release_uncached(rec->pool, rec->stack);
+        keel_exec_release(rec);
+        rec = next;
+        ++count;
+    }
+    return count;
 }
 
 void keel_exec_entry(void) {

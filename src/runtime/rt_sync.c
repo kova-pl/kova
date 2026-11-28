@@ -291,6 +291,7 @@ typedef struct {
     bool send;
     int64_t value;
     int64_t* out;
+    uint64_t wait_order;
     /* On a fixed-VA stack a foreign waker must not write through a pointer
      * that lives in the frozen slice. The value lands here and the resumed
      * task copies it out. */
@@ -451,41 +452,36 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     return notification;
 }
 
-/* Drop the source lock before delivering retained notifications. If a bounded
- * channel transfer changes the opposite predicate, scan again to a fixed
- * point. Each repeat retires at least one intrusive node. */
-static void sync_pump_unlock(sync_source_t* source, const void* owner, bool repeat) {
+/* Called under the source gate. done publishes the last access to the node and
+ * its owner, which may be released by the blocked caller as soon as it sees it. */
+static void sync_retire(sync_waiter_t* waiter) {
+    keel_carrier_wait_node_t* node = waiter->node;
+    if (node->queue) keel_carrier_wait_queue_remove(node->queue, node);
+    if (waiter->parked_counter) {
+        atomic_fetch_sub_explicit(waiter->parked_counter, 1, memory_order_release);
+        waiter->parked_counter = NULL;
+    }
+    if (waiter->retire) waiter->retire(waiter);
+    atomic_store_explicit(&node->done, 1, memory_order_release);
+}
+
+/* Drop the source lock before delivering retained notifications. */
+static void sync_pump_unlock(sync_source_t* source, const void* owner) {
     for (;;) {
         keel_carrier_waker_t notifications[16];
         size_t count = 0;
-        bool again;
-        do {
-            again = false;
-            for (keel_carrier_wait_node_t* node = source->queue.head;
-                 node && count < sizeof(notifications) / sizeof(notifications[0]);) {
-                keel_carrier_wait_node_t* next = node->next;
-                sync_waiter_t* waiter = node->owner_ctx;
-                if (waiter->owner == owner) {
-                    bool retired;
-                    keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
-                    if (retired) {
-                        keel_carrier_wait_queue_remove(&source->queue, node);
-                        if (waiter->parked_counter) {
-                            atomic_fetch_sub_explicit(waiter->parked_counter, 1,
-                                                      memory_order_release);
-                            waiter->parked_counter = NULL;
-                        }
-                        if (waiter->retire) waiter->retire(waiter);
-                        atomic_store_explicit(&node->done, 1, memory_order_release);
-                    }
-                    if (notification.target) {
-                        notifications[count++] = notification;
-                        again = repeat;
-                    }
-                }
-                node = next;
+        for (keel_carrier_wait_node_t* node = source->queue.head;
+             node && count < sizeof(notifications) / sizeof(notifications[0]);) {
+            keel_carrier_wait_node_t* next = node->next;
+            sync_waiter_t* waiter = node->owner_ctx;
+            if (waiter->owner == owner) {
+                bool retired;
+                keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+                if (retired) sync_retire(waiter);
+                if (notification.target) notifications[count++] = notification;
             }
-        } while (again && count < sizeof(notifications) / sizeof(notifications[0]));
+            node = next;
+        }
         keel_os_mutex_unlock(&source->gate);
         for (size_t i = 0; i < count; ++i) sync_notify(notifications[i]);
         if (count < sizeof(notifications) / sizeof(notifications[0])) return;
@@ -497,44 +493,25 @@ static void sync_register(sync_waiter_t* waiter) {
     sync_source_t* source = waiter->source;
     keel_os_mutex_lock(&source->gate);
     keel_carrier_wait_queue_push(&source->queue, waiter->node);
-    sync_pump_unlock(source, waiter->owner, false);
+    sync_pump_unlock(source, waiter->owner);
 }
 
 /* The predicate is rechecked under the same lock that publishes the node. */
-static void sync_register_ready_locked(sync_waiter_t* waiter, bool repeat) {
-    sync_source_t* source = waiter->source;
-    keel_carrier_wait_node_t* node = waiter->node;
+static keel_carrier_waker_t sync_register_ready_locked(sync_waiter_t* waiter,
+                                                        keel_carrier_wait_queue_t* queue) {
     bool retired;
     keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
-    if (!retired) {
-        keel_carrier_wait_queue_push(&source->queue, node);
-    } else {
-        if (waiter->parked_counter) {
-            atomic_fetch_sub_explicit(waiter->parked_counter, 1, memory_order_release);
-            waiter->parked_counter = NULL;
-        }
-        if (waiter->retire) waiter->retire(waiter);
-    }
-    if (retired) atomic_store_explicit(&node->done, 1, memory_order_release);
-    if (repeat && notification.target && source->queue.count) {
-        sync_pump_unlock(source, waiter->owner, true);
-    } else {
-        keel_os_mutex_unlock(&source->gate);
-    }
-    if (notification.target) sync_notify(notification);
+    if (retired) sync_retire(waiter);
+    else keel_carrier_wait_queue_push(queue, waiter->node);
+    return notification;
 }
 
 static void sync_unregister(sync_waiter_t* waiter) {
     if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return;
     sync_source_t* source = waiter->source;
     keel_os_mutex_lock(&source->gate);
-    keel_carrier_wait_queue_remove(&source->queue, waiter->node);
-    if (waiter->parked_counter) {
-        atomic_fetch_sub_explicit(waiter->parked_counter, 1, memory_order_release);
-        waiter->parked_counter = NULL;
-    }
+    if (!atomic_load_explicit(&waiter->node->done, memory_order_relaxed)) sync_retire(waiter);
     keel_os_mutex_unlock(&source->gate);
-    atomic_store_explicit(&waiter->node->done, 1, memory_order_release);
 }
 
 typedef struct {
@@ -680,6 +657,9 @@ typedef struct {
 
 struct keel_mpmc_chan {
     sync_source_t source;
+    keel_carrier_wait_queue_t recv_queue;
+    keel_carrier_wait_queue_t send_queue;
+    uint64_t wait_order;
     size_t capacity;
     size_t ring_size;
     size_t mask;
@@ -773,11 +753,39 @@ static bool chan_is_closed(const keel_mpmc_chan_t* ch) {
     return (atomic_load_explicit(&ch->enqueue_pos, memory_order_acquire) & 1u) != 0;
 }
 
-static void chan_pump_waiters(keel_mpmc_chan_t* ch) {
-    sync_source_t* source = &ch->source;
-    keel_os_mutex_lock(&source->gate);
-    if (source->queue.count) sync_pump_unlock(source, ch, true);
-    else keel_os_mutex_unlock(&source->gate);
+/* Merge the two FIFO heads in registration order so a select with arms in
+ * both queues sees the same order on close. An unsuccessful head probe blocks
+ * that direction until an opposite transfer changes the ring predicate. A
+ * concurrent ring transfer that changes it will notify through the same gate. */
+static void chan_pump_unlock(keel_mpmc_chan_t* ch) {
+    for (;;) {
+        keel_carrier_waker_t notifications[16];
+        size_t count = 0;
+        unsigned blocked = 0;
+        while (count < sizeof(notifications) / sizeof(notifications[0])) {
+            sync_waiter_t* recv = !(blocked & 1) && ch->recv_queue.head
+                ? ch->recv_queue.head->owner_ctx : NULL;
+            sync_waiter_t* send = !(blocked & 2) && ch->send_queue.head
+                ? ch->send_queue.head->owner_ctx : NULL;
+            if (!recv && !send) break;
+            bool receive = !send || (recv &&
+                ((channel_transfer_t*)send->data)->wait_order -
+                ((channel_transfer_t*)recv->data)->wait_order <= UINT64_MAX / 2);
+            sync_waiter_t* waiter = receive ? recv : send;
+            bool retired;
+            keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+            if (retired) sync_retire(waiter);
+            else blocked |= receive ? 1u : 2u;
+            if (notification.target) {
+                notifications[count++] = notification;
+                blocked &= receive ? 1u : 2u;
+            }
+        }
+        keel_os_mutex_unlock(&ch->source.gate);
+        for (size_t i = 0; i < count; ++i) sync_notify(notifications[i]);
+        if (count < sizeof(notifications) / sizeof(notifications[0])) return;
+        keel_os_mutex_lock(&ch->source.gate);
+    }
 }
 
 /* C11 seq_cst on the slot publication and this waiter-hint load forms a
@@ -787,7 +795,8 @@ static void chan_pump_waiters(keel_mpmc_chan_t* ch) {
 static void chan_notify_opposite(keel_mpmc_chan_t* ch, bool sent) {
     atomic_size_t* counter = sent ? &ch->recv_waiters : &ch->send_waiters;
     if (!atomic_load_explicit(counter, memory_order_seq_cst)) return;
-    chan_pump_waiters(ch);
+    keel_os_mutex_lock(&ch->source.gate);
+    chan_pump_unlock(ch);
 }
 
 static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
@@ -849,7 +858,8 @@ void keel_mpmc_chan_close(keel_mpmc_chan_t* ch) {
                                                       memory_order_acq_rel, memory_order_acquire)) {
         }
     }
-    chan_pump_waiters(ch);
+    keel_os_mutex_lock(&ch->source.gate);
+    chan_pump_unlock(ch);
 }
 
 void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
@@ -889,8 +899,9 @@ static bool channel_pair_locked(sync_waiter_t* waiter, sync_waiter_t* peer,
     keel_wait_gate_lock(&first->gate);
     if (second) keel_wait_gate_lock(&second->gate);
 
-    bool matched = false;
-    if (other->outcome == KEEL_WAIT_PENDING && (!actor || actor->outcome == KEEL_WAIT_PENDING)) {
+    bool stale = other->outcome != KEEL_WAIT_PENDING;
+    bool matched = !stale && (!actor || actor->outcome == KEEL_WAIT_PENDING);
+    if (matched) {
         channel_transfer_t* send = waiter->data;
         channel_transfer_t* recv = peer->data;
         if (!send->send) {
@@ -903,32 +914,23 @@ static bool channel_pair_locked(sync_waiter_t* waiter, sync_waiter_t* peer,
                                                   waiter->arm, 0);
         }
         wakes[1] = keel_wait_op_claim_locked(other, KEEL_WAIT_COMPLETED, peer->arm, 0);
-        keel_carrier_wait_node_t* peer_node = peer->node;
-        keel_carrier_wait_queue_remove(&waiter->source->queue, peer->node);
-        atomic_store_explicit(&peer_node->done, 1, memory_order_release);
-        /* The queued peer owns a heap arm for stackless wait-op registration.
-         * Publish `done` first, then let it release the arm; the node itself
-         * is caller-owned and remains valid. */
-        if (peer->retire) peer->retire(peer);
-        matched = true;
     }
     if (second) keel_wait_gate_unlock(&second->gate);
     keel_wait_gate_unlock(&first->gate);
+    if (stale || matched) sync_retire(peer);
     return matched;
 }
 
 static bool channel_rendezvous_locked(sync_waiter_t* waiter, const sync_limits_t* limits,
                                        keel_carrier_waker_t wakes[2]) {
     const keel_mpmc_chan_t* ch = waiter->owner;
-    if (ch->capacity || atomic_load_explicit(&ch->closed, memory_order_acquire) ||
-        !waiter->source->queue.count) return false;
+    if (atomic_load_explicit(&ch->closed, memory_order_acquire)) return false;
     const channel_transfer_t* transfer = waiter->data;
-    for (keel_carrier_wait_node_t* node = waiter->source->queue.head; node; node = node->next) {
+    const keel_carrier_wait_queue_t* opposite = transfer->send ? &ch->recv_queue : &ch->send_queue;
+    for (keel_carrier_wait_node_t* node = opposite->head; node;) {
         sync_waiter_t* peer = node->owner_ctx;
-        const channel_transfer_t* candidate = peer->data;
-        if (candidate->send != transfer->send && channel_pair_locked(waiter, peer, limits, wakes)) {
-            return true;
-        }
+        node = node->next;
+        if (channel_pair_locked(waiter, peer, limits, wakes)) return true;
     }
     return false;
 }
@@ -946,13 +948,11 @@ static bool chan_try_direct_send(keel_mpmc_chan_t* ch, int64_t value) {
     sync_source_t* source = &ch->source;
     keel_carrier_waker_t notification = {0};
     keel_os_mutex_lock(&source->gate);
-    for (keel_carrier_wait_node_t* node = source->queue.head; node; node = node->next) {
+    for (keel_carrier_wait_node_t* node = ch->recv_queue.head; node;) {
         sync_waiter_t* waiter = node->owner_ctx;
-        if (!waiter || waiter->owner != ch) continue;
+        node = node->next;
         channel_transfer_t* transfer = waiter->data;
-        if (!transfer || transfer->send) continue;
         keel_wait_op_t* op = waiter->node->op;
-        if (!op) continue;
 
         static const sync_limits_t no_limits;
         sync_request_t* request = op->user;
@@ -963,6 +963,7 @@ static bool chan_try_direct_send(keel_mpmc_chan_t* ch, int64_t value) {
         keel_wait_gate_lock(&op->gate);
         if (op->outcome != KEEL_WAIT_PENDING) {
             keel_wait_gate_unlock(&op->gate);
+            sync_retire(waiter);
             continue;
         }
 
@@ -1002,13 +1003,7 @@ static bool chan_try_direct_send(keel_mpmc_chan_t* ch, int64_t value) {
         keel_wait_gate_unlock(&op->gate);
         if (!notification.target) break;
 
-        keel_carrier_wait_queue_remove(&source->queue, node);
-        if (waiter->parked_counter) {
-            atomic_fetch_sub_explicit(waiter->parked_counter, 1, memory_order_release);
-            waiter->parked_counter = NULL;
-        }
-        if (waiter->retire) waiter->retire(waiter);
-        atomic_store_explicit(&node->done, 1, memory_order_release);
+        sync_retire(waiter);
         keel_os_mutex_unlock(&source->gate);
         sync_notify(notification);
         return true;
@@ -1049,44 +1044,45 @@ static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
         return KEEL_WAIT_COMPLETED;
     }
     keel_wait_outcome_t outcome = sync_try_commit(waiter, limits, arm);
-    if (outcome == KEEL_WAIT_COMPLETED && source->queue.count) {
-        sync_pump_unlock(source, waiter->owner, true);
-    } else {
-        keel_os_mutex_unlock(&source->gate);
-    }
+    keel_os_mutex_unlock(&source->gate);
     return outcome;
 }
 
 static void channel_register(sync_waiter_t* waiter) {
     keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
+    channel_transfer_t* transfer = waiter->data;
+    keel_carrier_wait_queue_t* queue = transfer->send ? &ch->send_queue : &ch->recv_queue;
+    sync_source_t* source = &ch->source;
+    keel_os_mutex_lock(&source->gate);
+    transfer->wait_order = ch->wait_order++;
     if (ch->capacity) {
         /* Publish waiter presence under the gate, then re-check the ring from
-         * the same critical section that a waker uses to scan the queue. */
-        channel_transfer_t* transfer = waiter->data;
+         * the same critical section that a waker uses to drain the queue. */
         atomic_size_t* counter = transfer->send ? &ch->send_waiters : &ch->recv_waiters;
         waiter->parked_counter = counter;
-        keel_os_mutex_lock(&waiter->source->gate);
         atomic_fetch_add_explicit(counter, 1, memory_order_seq_cst);
-        sync_register_ready_locked(waiter, true);
+        keel_carrier_waker_t notification = sync_register_ready_locked(waiter, queue);
+        if (notification.target) {
+            chan_pump_unlock(ch);
+            sync_notify(notification);
+        } else {
+            keel_os_mutex_unlock(&source->gate);
+        }
         return;
     }
     static const sync_limits_t no_limits;
     sync_request_t* request = waiter->node->op->user;
     const sync_limits_t* limits = request ? &request->limits : &no_limits;
     keel_carrier_waker_t wakes[2];
-    sync_source_t* source = waiter->source;
-    keel_os_mutex_lock(&source->gate);
     if (channel_rendezvous_locked(waiter, limits, wakes)) {
-        /* This waiter was never linked into the queue. Complete its arm now;
-         * otherwise an mpmc wait-op arm allocated by mpmc_arm() leaks. */
-        keel_carrier_wait_node_t* node = waiter->node;
-        atomic_store_explicit(&node->done, 1, memory_order_release);
-        if (waiter->retire) waiter->retire(waiter);
+        sync_retire(waiter);
         keel_os_mutex_unlock(&source->gate);
         sync_notify(wakes[0]);
         sync_notify(wakes[1]);
     } else {
-        sync_register_ready_locked(waiter, true);
+        keel_carrier_waker_t notification = sync_register_ready_locked(waiter, queue);
+        keel_os_mutex_unlock(&source->gate);
+        if (notification.target) sync_notify(notification);
     }
 }
 
@@ -1220,17 +1216,8 @@ void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op
                                        keel_carrier_wait_node_t* node) {
     if (!ch || !node) return;
     keel_os_mutex_lock(&ch->source.gate);
-    bool queued = keel_carrier_wait_queue_remove(&ch->source.queue, node);
-    if (queued) {
-        sync_waiter_t* waiter = node->owner_ctx;
-        node->owner_ctx = NULL;
-        if (waiter && waiter->parked_counter) {
-            atomic_fetch_sub_explicit(waiter->parked_counter, 1, memory_order_release);
-            waiter->parked_counter = NULL;
-        }
-        free((mpmc_arm_t*)waiter);
-        atomic_store_explicit(&node->done, 1, memory_order_release);
-    }
+    bool queued = node->queue == &ch->recv_queue || node->queue == &ch->send_queue;
+    if (queued) sync_retire(node->owner_ctx);
     keel_os_mutex_unlock(&ch->source.gate);
     if (queued && op) keel_wait_op_try_complete(op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0);
 }
@@ -1256,7 +1243,7 @@ static keel_wait_queue_t legacy_take_waiters(keel_wait_queue_t* waiters) {
 static void sync_publish_unlock(sync_source_t* source, const void* owner,
                                  keel_wait_queue_t* legacy_waiters) {
     keel_wait_queue_t legacy = legacy_take_waiters(legacy_waiters);
-    sync_pump_unlock(source, owner, false);
+    sync_pump_unlock(source, owner);
     keel_wait_queue_wake_all(&legacy);
 }
 
@@ -1715,8 +1702,12 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
             case KEEL_SELECT_COMPLETION:
                 sync_waiter_init(&reg->waiter, &request, i, source_for(arm->as.completion),
                                  arm->as.completion, completion_apply, NULL);
-                keel_os_mutex_lock(&reg->waiter.source->gate);
-                sync_register_ready_locked(&reg->waiter, false);
+                sync_source_t* source = reg->waiter.source;
+                keel_os_mutex_lock(&source->gate);
+                keel_carrier_waker_t notification = sync_register_ready_locked(&reg->waiter,
+                                                                                 &source->queue);
+                keel_os_mutex_unlock(&source->gate);
+                if (notification.target) sync_notify(notification);
                 break;
             default:
                 break;
@@ -1773,7 +1764,7 @@ void keel_comutex_unlock(keel_comutex_t* mutex) {
     sync_source_t* source = source_for(mutex);
     keel_os_mutex_lock(&source->gate);
     mutex->locked = false;
-    sync_pump_unlock(source, mutex, false);
+    sync_pump_unlock(source, mutex);
 }
 
 void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
@@ -1816,7 +1807,7 @@ void keel_semaphore_release(keel_semaphore_t* s) {
         keel_wait_queue_remove(&s->waiters, first);
         keel_wait_queue_push(&legacy, first);
     }
-    sync_pump_unlock(source, s, false);
+    sync_pump_unlock(source, s);
     keel_wait_queue_wake_one(&legacy);
 }
 
@@ -1899,7 +1890,7 @@ static keel_wait_status_t rw_wait(keel_upgradable_rwlock_t* rw, rw_acquire_t mod
     if (status != KEEL_WAIT_OK && (mode == RW_WRITE || mode == RW_UPGRADE)) {
         /* A canceled exclusive waiter may have been holding back readers. */
         keel_os_mutex_lock(&source->gate);
-        sync_pump_unlock(source, rw, false);
+        sync_pump_unlock(source, rw);
     }
     return status;
 }
@@ -1928,21 +1919,21 @@ void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
     sync_source_t* source = source_for(rw);
     keel_os_mutex_lock(&source->gate);
     if (rw->readers > 0) --rw->readers;
-    sync_pump_unlock(source, rw, false);
+    sync_pump_unlock(source, rw);
 }
 
 void keel_upgradable_rwlock_upgradable_unlock(keel_upgradable_rwlock_t* rw) {
     sync_source_t* source = source_for(rw);
     keel_os_mutex_lock(&source->gate);
     rw->has_upgrader = false;
-    sync_pump_unlock(source, rw, false);
+    sync_pump_unlock(source, rw);
 }
 
 void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
     sync_source_t* source = source_for(rw);
     keel_os_mutex_lock(&source->gate);
     rw->writing = false;
-    sync_pump_unlock(source, rw, false);
+    sync_pump_unlock(source, rw);
 }
 
 enum { ONCE_IDLE, ONCE_RUNNING, ONCE_DONE };
@@ -1969,7 +1960,7 @@ keel_wait_status_t keel_once_call(keel_once_t* once, keel_once_init_fn init, voi
     bool initialized = init && init(arg);
     keel_os_mutex_lock(&source->gate);
     once->state = initialized ? ONCE_DONE : ONCE_IDLE;
-    sync_pump_unlock(source, once, false);
+    sync_pump_unlock(source, once);
     return initialized ? KEEL_WAIT_OK : KEEL_SYNC_WAIT_INIT_FAILED;
 }
 
@@ -2035,7 +2026,7 @@ static keel_wait_status_t flight_execute(keel_singleflight_t* sf, int64_t key, k
         call.entry.value = value;
         call.entry.ready = true;
         if (cache) flight_cache(sf, key, value);
-        sync_pump_unlock(source, sf, false);
+        sync_pump_unlock(source, sf);
 
         keel_os_mutex_lock(&source->gate);
         flight_entry_t** link = &source->flights;
@@ -2261,7 +2252,7 @@ static void task_group_release(task_group_t* group) {
     sync_source_t* source = &group->drain;
     keel_os_mutex_lock(&source->gate);
     --group->active;
-    if (!group->active && group->closing) sync_pump_unlock(source, group, false);
+    if (!group->active && group->closing) sync_pump_unlock(source, group);
     else keel_os_mutex_unlock(&source->gate);
 }
 
