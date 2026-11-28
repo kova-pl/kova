@@ -5,7 +5,10 @@ Acceptance coverage for `std/collections/lru/**`:
 - recency order, `get` promotion, and non-promoting `peek`;
 - capacity zero, capacity one, and capacity-N eviction;
 - overwrite returning the replaced pair and retaining recency;
+- equal owning-key overwrite replacing the stored key and releasing it once;
 - `remove`, `clear`, `drain`, and post-clear reuse;
+- shared recency state across copied cache handles;
+- last-entry removal without a capacity-sized bucket sweep;
 - exact release counts for overwrite, eviction, removal, drain, clear, and
   destroy, with no double release;
 - `put_evacuated` deep-copy admission for scratch-island `String` and

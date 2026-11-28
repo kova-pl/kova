@@ -1,0 +1,69 @@
+//! Owning-key overwrite releases the displaced key exactly once.
+
+package dwu.w3_044
+
+import std.collections.{HashKey, Vec}
+import std.collections.lru.{LruCache, LruEntry}
+
+pub struct OwnedKey {
+    id: i64,
+    generation: i64,
+    payload: Vec[i64],
+    releases: Vec[i64],
+}
+
+impl OwnedKey {
+    fn create(id: i64, generation: i64, payload: i64, releases: Vec[i64]) -> OwnedKey {
+        let values = Vec[i64].with_capacity(1)
+        values.push(payload)
+        return OwnedKey {
+            id: id,
+            generation: generation,
+            payload: values,
+            releases: releases,
+        }
+    }
+}
+
+impl HashKey for OwnedKey {
+    pub fn hash(self) -> i64 { return self.id }
+    pub fn equal(self, other: OwnedKey) -> bool { return self.id == other.id }
+}
+
+fn release_owned_key(mut key: OwnedKey, value: i64) -> void {
+    let _ = value
+    key.releases.push(key.generation)
+    key.payload.destroy()
+}
+
+fn main() -> i64 {
+    let releases = Vec[i64].with_capacity(4)
+    let mut cache = LruCache[OwnedKey, i64].with_capacity(1)
+    let _ = cache.put(OwnedKey.create(7, 1, 42, releases), 10)
+
+    let replacement = OwnedKey.create(7, 2, 99, releases)
+    assert(cache.put_with(replacement, 20, release_owned_key))
+    assert_eq(releases.len(), 1)
+    assert_eq(releases.index_get(0), 1)
+
+    let query = OwnedKey.create(7, 3, 99, releases)
+    match cache.peek_entry(query) {
+        Some(entry) => {
+            assert_eq(entry.key.generation, 2)
+            assert_eq(entry.key.payload.index_get(0), 99)
+            assert_eq(entry.value, 20)
+        },
+        None => { assert_msg(false, "replacement key missing after overwrite") },
+    }
+    assert_eq(cache.get(query) orelse 0, 20)
+
+    cache.clear_with(release_owned_key)
+    assert_eq(releases.len(), 2)
+    assert_eq(releases.index_get(1), 2)
+    assert(cache.is_empty())
+    cache.destroy()
+    releases.destroy()
+
+    println("dwu/044 overwrite key PASS")
+    return 0
+}
