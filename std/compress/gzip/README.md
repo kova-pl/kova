@@ -27,4 +27,5 @@ This package owns the gzip member container. Its bundled encoder and decoder
 currently use RFC 1951 stored (`BTYPE=00`) blocks so the framing and checksum
 tests are independent of Huffman table construction. Fixed and dynamic Huffman
 blocks report `GzipError.UnsupportedDeflate`; the separate
-`std.compress.deflate` package owns those RFC 1951 codecs.
+`std.compress.deflate` package owns those RFC 1951 codecs. The reserved
+`BTYPE=11` encoding reports `GzipError.MalformedDeflate`.
