@@ -240,6 +240,8 @@ struct Slot[T] { value: T }
 fn same[T](value: T) -> T { return value }
 fn number(value: Slot[(i64, i64, i32)]) -> (i64, i64, i32) { return same(value.value) }
 fn text(value: Slot[(i64, i64, String)]) -> (i64, i64, String) { return same(value.value) }
+fn select_closure() -> fn(i64) -> i64 { return same[i64] }
+fn select_callback() -> extern "c" fn(i64) -> i64 { return same[i64] }
 """)
     report = export(source, temp / "specializations.json")
     functions = {record["link_name"]: record for record in report["functions"]}
@@ -259,6 +261,16 @@ fn text(value: Slot[(i64, i64, String)]) -> (i64, i64, String) { return same(val
         target_ids.add(target["decl_id"])
         field_ids.add(field["field_id"])
     assert len(target_ids) == len(field_ids) == 2
+    for name, opcode in (("select_closure", "CLOSURE"), ("select_callback", "FN_ADDR")):
+        function = functions[name]
+        reference, = function["references"]
+        target, = [record for record in report["functions"]
+                   if record["decl_id"] == reference["target_decl_id"]]
+        assert reference["kind"] == "function"
+        assert reference["term"][0] == opcode
+        assert reference["term"][-1] == target["link_name"]
+        assert target["qualified_name"] == "samples.specializations.same[i64]"
+        assert any(term == reference["term"] for term in terms(function["kir_body"]))
 
 
 def check_schema(temp):
