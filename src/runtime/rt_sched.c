@@ -199,6 +199,16 @@ static KEEL_THREAD_LOCAL ready_task_t* chaos_task;
 static KEEL_THREAD_LOCAL ready_task_t* obs_task;
 static KEEL_THREAD_LOCAL keel_sched_obs_worker_t* obs_running;
 
+/* The reactor owns these tasks until the batch reaches the injection queue.
+ * Each queued task holds one in-flight publication reference to its scheduler. */
+static KEEL_THREAD_LOCAL struct {
+    ready_sched_t* sched;
+    ready_task_t* head;
+    ready_task_t* tail;
+    size_t count;
+    unsigned depth;
+} wake_batch;
+
 static bool obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
     worker->worker_id = id;
@@ -637,15 +647,60 @@ static void publish_work_locked(ready_sched_t* sched) {
  * epoch bump is the Dekker side of the sleep handshake; the sleeper rechecks
  * it after publishing sleeping_workers. Only the rare sleeping case needs the
  * gate, and the recheck there closes the signal window. */
-static void publish_work_fast(ready_sched_t* sched, bool broadcast) {
+static void publish_work_count(ready_sched_t* sched, size_t count) {
     atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) == 0) return;
     keel_os_mutex_lock(&sched->admission.gate);
-    if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) > 0) {
-        if (broadcast) keel_os_cond_broadcast(&sched->work_changed);
-        else keel_os_cond_signal(&sched->work_changed);
+    size_t sleeping = (size_t)atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst);
+    if (sleeping && count >= sleeping && count > 1) {
+        keel_os_cond_broadcast(&sched->work_changed);
+    } else {
+        for (size_t i = 0; i < count && i < sleeping; ++i) keel_os_cond_signal(&sched->work_changed);
     }
     keel_os_mutex_unlock(&sched->admission.gate);
+}
+
+static void publish_work_fast(ready_sched_t* sched, bool broadcast) {
+    publish_work_count(sched, broadcast ? SIZE_MAX : 1);
+}
+
+static void flush_wake_batch(void) {
+    ready_sched_t* sched = wake_batch.sched;
+    if (!sched) return;
+    ready_queue_t* queue = &sched->injection;
+    keel_os_mutex_lock(&queue->gate);
+    wake_batch.head->prev = queue->tail;
+    if (queue->tail) queue->tail->next = wake_batch.head;
+    else queue->head = wake_batch.head;
+    queue->tail = wake_batch.tail;
+    atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
+    keel_os_mutex_unlock(&queue->gate);
+    size_t count = wake_batch.count;
+    wake_batch.sched = NULL;
+    wake_batch.head = wake_batch.tail = NULL;
+    wake_batch.count = 0;
+    publish_work_count(sched, count);
+    atomic_fetch_sub_explicit(&sched->in_flight_wakes, count, memory_order_release);
+}
+
+void keel_sched_wake_batch_begin(void) {
+    ++wake_batch.depth;
+}
+
+void keel_sched_wake_batch_end(void) {
+    --wake_batch.depth;
+    flush_wake_batch();
+}
+
+static void append_wake_batch(ready_sched_t* sched, ready_task_t* task) {
+    if (wake_batch.sched != sched) flush_wake_batch();
+    task->prev = wake_batch.tail;
+    task->next = NULL;
+    if (wake_batch.tail) wake_batch.tail->next = task;
+    else wake_batch.head = task;
+    wake_batch.sched = sched;
+    wake_batch.tail = task;
+    ++wake_batch.count;
 }
 
 static bool obs_query(ready_sched_t* sched, uint32_t epoch, uint64_t request_tag) {
@@ -809,6 +864,9 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
             ready_task_t* prev = atomic_exchange_explicit(&worker->run_next, task,
                                                           memory_order_acq_rel);
             if (prev) ready_push(&worker->deque, prev, true);
+        } else if (wake_batch.depth && !worker && sched->num_workers) {
+            append_wake_batch(sched, task);
+            return;
         } else {
             queue_task(sched, task, true);
         }

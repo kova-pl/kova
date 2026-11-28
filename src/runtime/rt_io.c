@@ -1126,6 +1126,18 @@ static bool reactor_valid_fd(intptr_t fd) {
 }
 
 static void reactor_wake_waiters(reactor_wait_t* list) {
+    if (!list) return;
+    /* Completion prepends to the list. Publish older expirations and earlier
+     * kernel events first, then splice each scheduler's run of ready tasks. */
+    reactor_wait_t* fifo = NULL;
+    while (list) {
+        reactor_wait_t* next = list->wake_next;
+        list->wake_next = fifo;
+        fifo = list;
+        list = next;
+    }
+    list = fifo;
+    keel_sched_wake_batch_begin();
     while (list) {
         reactor_wait_t* wait = list;
         list = list->wake_next;
@@ -1134,7 +1146,9 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
             void* ctx = wait->async_ctx;
             keel_io_err_t result = wait->result;
             free(wait);
+            keel_sched_wake_batch_end();
             cb(ctx, result);
+            keel_sched_wake_batch_begin();
         } else {
             keel_carrier_waker_t waker = wait->waker;
             keel_waker_retain(waker);
@@ -1142,6 +1156,7 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
             keel_waker_release(waker);
         }
     }
+    keel_sched_wake_batch_end();
 }
 
 static void reactor_add_timer(reactor_shard_t* shard, reactor_wait_t* wait) {

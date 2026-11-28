@@ -504,6 +504,12 @@ typedef struct {
     void (*deadline_remove)(void* owner, keel_wake_target_t* target);
 } keel_exec_scheduler_ops_t;
 
+/* Coalesce ready work from a batch of native reactor notifications. End the
+ * batch before invoking any callback that can wait on the published work. */
+void keel_sched_wake_batch_begin(void);
+void keel_sched_wake_batch_end(void);
+
+
 keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool,
                                         keel_exec_cache_t* cache);
 /* Called after terminal dispatch has returned to the scheduler. Cache access is
