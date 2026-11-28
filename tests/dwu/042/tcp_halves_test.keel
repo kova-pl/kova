@@ -2,10 +2,11 @@
 
 package dwu.w3_042
 
+import std.bytes.{Bytes}
 import std.mem.{__alloc_state, __free_state}
 import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
-import std.sync.{Channel, ChannelSendFailure, Completion, Mutex}
+import std.sync.{Channel, Completion, Mutex}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 
 @cfg(target_os: "macos", target_arch: "x86_64")
@@ -365,6 +366,14 @@ fn test_pending_read_cancellation() -> Result[void, TcpHalfErr] {
     return Ok(void)
 }
 
+fn take_read_half(slot: *mut Option[TcpReadHalf]) -> Option[TcpReadHalf] {
+    unsafe {
+        let read = move * slot
+        * slot = None
+        return move read
+    }
+}
+
 fn test_pending_read_outlives_write_close() -> Result[void, TcpHalfErr] {
     let outcome = Mutex[i64].create(0)
     defer outcome.destroy()
@@ -372,15 +381,22 @@ fn test_pending_read_outlives_write_close() -> Result[void, TcpHalfErr] {
     defer entered.destroy()
     let checkpoint = Completion.create()
     defer checkpoint.destroy()
-    let read_slot = Channel[TcpReadHalf].create(1)
-    defer read_slot.destroy()
+    let storage = Bytes.owned_with_capacity(sizeof[Option[TcpReadHalf]]()) catch |_| {
+        return Err(TcpHalfErr.OutOfMemory)
+    }
+    defer storage.destroy()
+    let read_slot = unsafe { storage.as_mut_ptr() as *mut Option[TcpReadHalf] }
+    unsafe { *read_slot = None }
+    // Scope teardown waits for the worker before this cleanup takes the slot.
     defer {
-        let remaining = read_slot.try_recv()
+        let remaining = take_read_half(read_slot)
         match move remaining {
             Some(move read) => read.close(),
             None => {},
         }
     }
+    let handoff = Channel[*mut Option[TcpReadHalf]].create(1)
+    defer handoff.destroy()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
@@ -392,13 +408,12 @@ fn test_pending_read_outlives_write_close() -> Result[void, TcpHalfErr] {
     let halves = try TcpHalves.split(move server)
     let TcpHalves { read: move read, write: move write_role } = move halves
     using let write = move write_role
-    read_slot.send_or_return(move read) catch |failure| {
-        let ChannelSendFailure { error: _status, unsent: move unsent_read } = move failure
-        unsent_read.close()
-        return Err(io_error())
-    }
+    // The slot retains the read half if the channel rejects the handoff.
+    unsafe { *read_slot = Some(move read) }
+    handoff.send(read_slot) catch |_| { return Err(io_error()) }
     scope.spawn(move || {
-        let read_half = read_slot.recv() catch |_| { return }
+        let slot = handoff.recv() catch |_| { return }
+        let read_half = take_read_half(slot) orelse { return }
         pending_read_after_close_probe(move read_half, entered, outcome)
     }) catch |_| { return Err(io_error()) }
 
