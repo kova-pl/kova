@@ -2454,7 +2454,8 @@ private:
     }
 
     static std::string capabilities_json() {
-        return R"({"capabilities":{"positionEncoding":"utf-16","textDocumentSync":1,)"
+        return R"({"capabilities":{"positionEncoding":"utf-16","textDocumentSync":)"
+               R"({"openClose":true,"change":1,"save":{"includeText":false}},)"
                R"("hoverProvider":true,"definitionProvider":true,"referencesProvider":true,)"
                R"("completionProvider":{"triggerCharacters":[".",":"],"resolveProvider":false},)"
                R"("signatureHelpProvider":{"triggerCharacters":["(",","]},)"

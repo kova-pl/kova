@@ -387,6 +387,10 @@ async function start(context) {
     const sync = capabilities.textDocumentSync;
     const changeKind = typeof sync === 'number' ? sync : sync?.change;
     const openClose = typeof sync === 'number' ? sync !== 0 : sync?.openClose;
+    const save = typeof sync === 'number' ? false : sync?.save;
+    const saveOptions = save !== null && typeof save === 'object' ? save : undefined;
+    const saveEnabled = save === true || saveOptions !== undefined;
+    const includeSaveText = saveOptions?.includeText === true;
     const open = (document) => {
         if (!openClose || !vscode.languages.match(selector, document)) return;
         connection.notify('textDocument/didOpen', {
@@ -415,8 +419,10 @@ async function start(context) {
             });
         }),
         vscode.workspace.onDidSaveTextDocument((document) => {
-            if (!openClose || !vscode.languages.match(selector, document)) return;
-            connection.notify('textDocument/didSave', { textDocument: documentId(document) });
+            if (!saveEnabled || !vscode.languages.match(selector, document)) return;
+            const params = { textDocument: documentId(document) };
+            if (includeSaveText) params.text = document.getText();
+            connection.notify('textDocument/didSave', params);
         }),
         vscode.workspace.onDidCloseTextDocument((document) => {
             if (!vscode.languages.match(selector, document)) return;

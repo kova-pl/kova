@@ -237,6 +237,11 @@ try {
     assert.equal(initialized.serverInfo.version, '0.2.0');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;
+    assert.deepEqual(capabilities.textDocumentSync, {
+        openClose: true,
+        change: 1,
+        save: { includeText: false }
+    });
     for (const name of ['hoverProvider', 'definitionProvider', 'referencesProvider', 'documentSymbolProvider',
         'workspaceSymbolProvider', 'inlayHintProvider', 'documentFormattingProvider']) {
         assert.equal(capabilities[name], true, `${name} must be advertised`);
