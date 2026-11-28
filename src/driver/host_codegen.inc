@@ -299,25 +299,69 @@ void build_wasm_trace(const ir::IrModule& program, build::WasmTraceSymbols& symb
         throw std::runtime_error("cannot write WASM trace symbols");
 }
 
-void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& program,
-                        const WasmChunkSymbols& symbols, const fs::path& destination, const fs::path& root,
-                        const WasmBaseInputs& base, const Options& opts, codegen::KirModuleContracts effects = {}) {
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
-    const auto& owners = symbols.owners;
+std::unordered_map<std::string, std::string> prepare_wasm_chunk_abi(
+    build::WasmChunkPlan& plan, const ir::IrModule& program,
+    const WasmChunkSymbols& symbols, codegen::KirModuleContracts& effects) {
     std::unordered_map<std::string, std::string> lazy_modules;
     std::unordered_set<std::string> routes;
     for (const auto& [_, chunk] : plan.chunks)
         routes.insert(chunk.package.lazy_imports.begin(), chunk.package.lazy_imports.end());
-    for (const auto& [name, owner] : owners) {
+    for (const auto& [name, owner] : symbols.owners) {
         if (routes.contains(owner)) lazy_modules.emplace(name, plan.chunks.at(owner).logical_id);
     }
-    const codegen::WasmChunkLinkage whole{
-        .package = plan.entry, .lazy_modules = &lazy_modules, .stage1_abi = symbols.stage1_abi,
-    };
-    effects.wasm_chunk = &whole;
-    std::string error;
-    if (!routes.empty() && !codegen::infer_wasm_chunk_effects(program, wasm32_target_triple, effects, error))
-        throw std::runtime_error(error);
+    if (!routes.empty()) {
+        const codegen::WasmChunkLinkage whole{
+            .package = plan.entry, .lazy_modules = &lazy_modules, .stage1_abi = symbols.stage1_abi,
+        };
+        effects.wasm_chunk = &whole;
+        std::string error;
+        if (!codegen::infer_wasm_chunk_effects(program, wasm32_target_triple, effects, error))
+            throw std::runtime_error(error);
+        effects.wasm_chunk = nullptr;
+    }
+
+    std::map<std::string, std::vector<std::string>> poll_exports;
+    for (const auto& [name, owner] : symbols.owners) {
+        const auto effect = effects.may_suspend.find(name);
+        if (effect != effects.may_suspend.end() && effect->second && symbols.published.contains(name))
+            poll_exports[owner].push_back(name);
+    }
+    // A private edit can change a reachable export's ABI. Key the generated
+    // artifact on the poll symbols while keeping logical IDs tied to declarations.
+    for (auto& [name, chunk] : plan.chunks) {
+        if (chunk.is_base() || poll_exports.empty()) continue;
+        std::map<std::string, std::string> abi;
+        std::set<std::string> seen;
+        std::vector<std::string> pending{name};
+        if (const auto relocated = symbols.relocated_definitions.find(name);
+            relocated != symbols.relocated_definitions.end())
+            pending.insert(pending.end(), relocated->second.begin(), relocated->second.end());
+        while (!pending.empty()) {
+            const auto provider = std::move(pending.back());
+            pending.pop_back();
+            if (!seen.insert(provider).second) continue;
+            const auto& dependency = plan.chunks.at(provider);
+            if (const auto exports = poll_exports.find(provider); exports != poll_exports.end()) {
+                for (const auto& symbol : exports->second)
+                    abi.emplace("poll:" + symbol, dependency.logical_id);
+            }
+            pending.insert(pending.end(), dependency.dependencies.begin(), dependency.dependencies.end());
+            pending.insert(pending.end(), dependency.package.lazy_imports.begin(), dependency.package.lazy_imports.end());
+        }
+        if (abi.empty()) continue;
+        abi.emplace("chunk", chunk.key);
+        chunk.key = build::WasmChunkPlanner::chunk_key(plan.target_abi_fingerprint,
+            chunk.optimization(plan.opt_level), abi, {});
+        chunk.url.replace(chunk.url.find('.') + 1, 16, chunk.key.substr(0, 16));
+    }
+    return lazy_modules;
+}
+
+void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
+                        const WasmChunkSymbols& symbols, const fs::path& destination, const fs::path& root,
+                        const WasmBaseInputs& base, const Options& opts, codegen::KirModuleContracts effects = {}) {
+    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
+    const auto lazy_modules = prepare_wasm_chunk_abi(plan, program, symbols, effects);
     emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
                                                   std::string& bytes, std::string& error) {
         if (chunk.is_base()) return link_wasm_base_chunk(base, plan, chunk, scratch, bytes, error);
@@ -338,7 +382,7 @@ void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& pr
         const auto object = (scratch.path / "chunk.o").string();
         const auto output = (scratch.path / "chunk.wasm").string();
         const auto relocated = symbols.relocated_definitions.find(chunk.package.name);
-        for (const auto& [name, owner] : owners) {
+        for (const auto& [name, owner] : symbols.owners) {
             const bool published = symbols.published.contains(name);
             if (owner == chunk.package.name) {
                 if (name == "main" || published) linkage.exports.insert(name);
@@ -348,7 +392,7 @@ void build_wasm_program(const build::WasmChunkPlan& plan, const ir::IrModule& pr
                     (relocated != symbols.relocated_definitions.end() && relocated->second.contains(owner))))
                     continue;
                 const auto& id = it->second.logical_id;
-                linkage.imports.emplace(name, routes.contains(owner) ? "keel:lazy/" + id : id);
+                linkage.imports.emplace(name, lazy_modules.contains(name) ? "keel:lazy/" + id : id);
             }
         }
         codegen::LlvmBackend backend;
@@ -517,6 +561,7 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
     }
     if (split) apply_wasm_split_layout(plan, *split);
     if (opts.command == Options::Command::Check) {
+        prepare_wasm_chunk_abi(plan, program, symbols, effects);
         std::cout << plan.importmap_json();
         return 0;
     }

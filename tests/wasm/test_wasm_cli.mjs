@@ -486,17 +486,33 @@ async function nestedSuspension(compiler, work) {
     "    return first.mount() + 1",
     "}",
   ].join("\n"))
-  await writeFile(join(work, "first.keel"), [
+  const first = join(work, "first.keel")
+  const routeSource = [
     "package first",
     "lazy import second",
-    "pub fn mount() -> i64 { return second.resolve() + 1 }",
-  ].join("\n"))
+    "fn value() -> i64 { return 41 }",
+    "pub fn mount() -> i64 { return value() }",
+  ].join("\n")
+  await writeFile(first, routeSource)
   await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
 
   const output = join(work, "nested-output")
-  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"])
+  const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"]
+  const env = {KEEL_DEBUG_WASM_CACHE: "1"}
+  build(compiler, input, output, work, flags, env)
+  const before = await readBundle(output)
+  const routeId = logicalId(before, "first")
+  assert.ok(WebAssembly.Module.imports(before.modules[before.map.entry].module)
+    .some(({module, name}) => module === `keel:lazy/${routeId}` && name === "keel_fn_mount"))
+
+  await writeFile(first, routeSource.replace("return 41", "return second.resolve() + 1"))
+  const log = build(compiler, input, output, work, flags, env)
+  assert.match(log, /\[wasm-cache\] miss nested_app\n/)
   const bundle = await readBundle(output)
   const provider = logicalId(bundle, "first")
+  assert.equal(provider, routeId)
+  assert.equal(bundle.map.entry, before.map.entry)
+  assert.notEqual(bundle.map.imports[bundle.map.entry], before.map.imports[before.map.entry])
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
     .some(({module, name}) => module === `keel:lazy/${provider}` && name === "keel_sl_fn_mount"))
   assert.ok(WebAssembly.Module.exports(bundle.modules[provider].module)

@@ -2006,10 +2006,10 @@ std::string build_opt_name(int level) {
 namespace {
 
 #if !KEEL_HOST_ONLY
-void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& program,
+void build_wasm_chunks(WasmProgramPlan& program_plan, const ir::IrModule& program,
                        const sema::SemaResult& sema, const fs::path& destination, const fs::path& root,
                        const WasmBaseInputs& base, const Options& opts) {
-    const auto& plan = program_plan.chunks;
+    auto& plan = program_plan.chunks;
     WasmChunkSymbols symbols;
     auto& owners = symbols.owners;
     for (const auto& fn : program.functions) {
@@ -2333,7 +2333,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
             build::WasmTraceSymbols trace;
             const auto root = wasm_project_root(opts.input_path, project);
             WasmBaseInputs base(eff.target_triple);
-            const auto plan = plan_wasm_chunks(prog, sema_res, base, opts, &trace, root);
+            auto plan = plan_wasm_chunks(prog, sema_res, base, opts, &trace, root);
             populate_trace_layout(trace, plan.chunks);
             if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
                 const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
