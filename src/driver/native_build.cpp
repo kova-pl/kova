@@ -491,3 +491,43 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
 }
 
 }  // namespace keel::driver
+
+extern "C" int64_t keel_host_copy_build_inputs(const char* from, const char* to, const char* scratch) {
+    namespace fs = std::filesystem;
+    try {
+        const auto utf8_path = [](std::string_view text) {
+            return fs::path(std::u8string(text.begin(), text.end()));
+        };
+        const auto root = utf8_path(from);
+        const auto destination = utf8_path(to);
+        const auto scratch_root = fs::canonical(utf8_path(scratch));
+        const fs::recursive_directory_iterator end;
+        for (auto entry = fs::recursive_directory_iterator(root); entry != end; ++entry) {
+            const auto& path = entry->path();
+            const auto name = path.filename();
+            if (path == scratch_root || name == ".git" || name == ".kovar-cache" ||
+                name == ".keel-cache" || name == ".kovar-bridge.lock") {
+                entry.disable_recursion_pending();
+                continue;
+            }
+            const auto output = destination / path.lexically_relative(root);
+            const auto status = entry->symlink_status();
+            const auto existing = fs::symlink_status(output);
+            if (fs::exists(existing)) {
+                if (!fs::is_directory(existing)) entry.disable_recursion_pending();
+            } else if (fs::is_directory(status)) {
+                fs::create_directory(output);
+            } else if (fs::is_regular_file(status)) {
+                fs::copy_file(path, output);
+#ifdef _WIN32
+                fs::permissions(output, fs::perms::owner_write, fs::perm_options::add);
+#endif
+            } else if (fs::is_symlink(status)) {
+                fs::copy_symlink(path, output);
+            }
+        }
+        return 0;
+    } catch (const std::exception&) {
+        return -1;
+    }
+}

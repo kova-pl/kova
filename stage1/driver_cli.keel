@@ -6,6 +6,7 @@ import std.json.{JsonCursor}
 
 extern "c" fn keel_host_unlink(path: String) -> i64
 extern "c" fn keel_host_rmdir(path: String) -> i64
+extern "c" fn keel_host_copy_build_inputs(from: String, to: String, scratch: String) -> i64
 
 const KOVAR_VERSION: String = "0.3.0"
 
@@ -364,7 +365,8 @@ fn cli_manifest_directory(path: String) -> String {
 
 fn cli_remove_tree(path: String) {
     if driver_file_kind(path) != 2 {
-        let _removed = unsafe { keel_host_unlink(path) }
+        // Windows removes directory symlinks with rmdir.
+        if unsafe { keel_host_unlink(path) } != 0 { let _removed = unsafe { keel_host_rmdir(path) } }
         return
     }
     let names = svec_new()
@@ -833,29 +835,51 @@ fn cli_overlay_package(overlay: CliBuildOverlay, root: String, scratch: String, 
     return true
 }
 
-fn cli_custom_build(command: String, args: i64, root: String, base: String, roots: i64, position: i64,
-                    name: String, trace: DriverTrace, program: String) -> i64 {
-    let overlay = CliBuildOverlay { paths: svec_new(), contents: svec_new() }
-    defer cli_close_build_overlay(overlay)
-    let build = path_join(root, "build.kova")
-    // The legacy evaluator opens build.keel and resolves resources from the
-    // project directory. Give it only the compatibility files it needs there.
+fn cli_open_build_overlay(overlay: CliBuildOverlay, root: String, base: String, roots: i64, build: String) -> String {
     let mut i = 0
     while i < svec_len(roots) {
         let project = svec_get(roots, i)
         i += 1
         if !cli_overlay_package(overlay, project, cli_projection(base, project), build) {
-            return driver_cli_error("cannot create the Bridge build overlay in " ++ project, 1)
+            return "cannot create the Bridge build overlay in " ++ project
         }
     }
     if !str_eq(base, "") {
         let shadow = path_join(cli_projection(base, root), "keel.lock")
         if driver_file_kind(shadow) == 1 &&
             !cli_overlay_file(overlay, path_join(root, "keel.lock"), unsafe { keel_read_file(shadow) }) {
-            return driver_cli_error("cannot stage the Bridge lockfile in " ++ root, 1)
+            return "cannot stage the Bridge lockfile in " ++ root
         }
     }
-    let forwarded = cli_replace_input(args, position, root)
+    return ""
+}
+
+fn cli_custom_build(command: String, args: i64, root: String, base: String, roots: i64, position: i64,
+                    name: String, trace: DriverTrace, program: String) -> i64 {
+    let overlay = CliBuildOverlay { paths: svec_new(), contents: svec_new() }
+    let build = path_join(root, "build.kova")
+    let failure = cli_open_build_overlay(overlay, root, base, roots, build)
+    defer { if str_eq(failure, "") { cli_close_build_overlay(overlay) } }
+    let mut build_root = root
+    if !str_eq(failure, "") {
+        cli_close_build_overlay(overlay)
+        if str_eq(base, "") { return driver_cli_error(failure, 1) }
+        build_root = cli_projection(base, root)
+        if driver_file_kind(build) == 1 && !cli_copy_source(build, path_join(build_root, "build.keel")) {
+            return driver_cli_error("cannot stage " ++ build, 1)
+        }
+        // The projection already has translated manifests and sources. Supply
+        // the other inputs that the build graph resolves relative to its root.
+        let mut i = 0
+        while i < svec_len(roots) {
+            let project = svec_get(roots, i)
+            i += 1
+            if unsafe { keel_host_copy_build_inputs(project, cli_projection(base, project), base) } != 0 {
+                return driver_cli_error("cannot stage Bridge build inputs from " ++ project, 1)
+            }
+        }
+    }
+    let forwarded = cli_replace_input(args, position, build_root)
     if str_eq(command, "build") && str_eq(cli_value(args, "-o"), "") {
         let output = cli_native_output(root, name, args)
         if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return driver_cli_error("cannot create output directory", 1) }
