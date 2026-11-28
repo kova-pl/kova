@@ -350,9 +350,14 @@ int64_t keel_llvm_compile_ll_to_obj(const char* ll_ptr, size_t ll_len,
 
 int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
                                      char* error, size_t capacity) {
+    return keel_llvm_compile_native_ll(ll, triple, object, 0, error, capacity);
+}
+
+int64_t keel_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,
+                                    int32_t opt_level, char* error, size_t capacity) {
     const KeelLlvmCompileConfig config{
         .version = KEEL_LLVM_COMPILE_CONFIG_VERSION, .target_triple = triple,
-        .cpu = nullptr, .features = nullptr, .opt_level = 0, .pic = 1, .portable_seed_override = 0,
+        .cpu = nullptr, .features = nullptr, .opt_level = opt_level, .pic = 1, .portable_seed_override = 0,
     };
     return keel_llvm_compile_ll_to_obj(ll, ll ? std::strlen(ll) : 0, &config, object, error, capacity);
 }

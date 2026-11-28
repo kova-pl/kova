@@ -50,7 +50,8 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         encoding="utf-8",
     )
     output = work / ("scalar" + suffix)
-    ir = run(compiler, "build", scalar, "--linker=stage1", "--opt=0", "--emit-llvm", "-o", output, cwd=work)
-    assert 'source_filename = "module.kova"' in ir
-    assert 'define i32 @"main"(' in ir and '@"keel_fn_double"' in ir
-    assert run(output, cwd=work, status=7) == "typed\n42\n"
+    for opt in ("--opt=0", "--release"):
+        ir = run(compiler, "build", scalar, "--linker=stage1", opt, "--emit-llvm", "-o", output, cwd=work)
+        assert 'source_filename = "module.kova"' in ir
+        assert 'define i32 @"main"(' in ir and '@"keel_fn_double"' in ir
+        assert run(output, cwd=work, status=7) == "typed\n42\n"
