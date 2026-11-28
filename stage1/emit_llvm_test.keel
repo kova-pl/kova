@@ -1,0 +1,100 @@
+package keelc_stage1
+
+import std.text
+
+import emit_llvm_seed
+import runtime_abi
+
+fn emit_llvm_callback_test_decl(name: String, kind: i64, result: TypeId) -> KirDecl {
+    let symbol = SymbolId { package_name: "callback_test", path: name, namespace: KIR_SYMBOL_VALUE }
+    let mut decl = kir_decl(symbol, name, kind)
+    decl.signature.result = result
+    decl.signature.abi.convention = KIR_ABI_C
+    decl.linkage = if kind == KIR_DECL_EXTERN { KIR_LINK_EXTERNAL } else { KIR_LINK_PUBLIC }
+    return decl
+}
+
+fn emit_llvm_callback_test_ir(bits: i64, through_c: bool) -> String {
+    let mod = kir_module("callback_test", KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "test",
+    })
+    let mut scalar = kir_type(KIR_T_FLOAT)
+    scalar.bits = bits
+    let element = kir_intern_type(mod.types, scalar)
+    let mut record = kir_type(KIR_T_RECORD)
+    record.symbol = SymbolId { package_name: "callback_test", path: "Pair", namespace: KIR_SYMBOL_TYPE }
+    if bits == 32 {
+        record.fields.push(KirField { name: "first", ty: element })
+        record.fields.push(KirField { name: "second", ty: element })
+    } else {
+        let mut array = kir_type(KIR_T_ARRAY)
+        array.count = 2
+        array.args.push(element)
+        record.fields.push(KirField { name: "values", ty: kir_intern_type(mod.types, array) })
+    }
+    let pair = kir_intern_type(mod.types, record)
+    let mut pair_decl = kir_decl(record.symbol, "Pair", KIR_DECL_TYPE)
+    pair_decl.ty = pair
+    assert_eq(kir_add_decl(mod, pair_decl), true)
+    let mut signature = kir_type(KIR_T_FN_PTR)
+    signature.args.push(pair)
+    signature.args.push(pair)
+    let pointer = kir_intern_type(mod.types, signature)
+
+    let input = emit_llvm_callback_test_decl("make_pair", KIR_DECL_EXTERN, pair)
+    let target = emit_llvm_callback_test_decl("transform_pair", KIR_DECL_EXTERN, pair)
+    target.signature.params.push(pair)
+    let callback = emit_llvm_callback_test_decl("invoke_callback", KIR_DECL_EXTERN, pair)
+    callback.signature.params.push(pointer)
+    callback.signature.params.push(pair)
+    let probe = emit_llvm_callback_test_decl("probe", KIR_DECL_FUNCTION, pair)
+    assert_eq(kir_add_decl(mod, input), true)
+    assert_eq(kir_add_decl(mod, target), true)
+    assert_eq(kir_add_decl(mod, callback), true)
+    assert_eq(kir_add_decl(mod, probe), true)
+
+    let cfg = kir_cfg()
+    let mut address = kir_instruction(KIR_OP_FN_ADDR)
+    address.symbol = target.symbol
+    let entry_pointer = kir_emit_value(cfg, cfg.entry, address, KirValue { ty: pointer })
+    let call_block = kir_add_block(cfg, KirScopeId { slot: 0 }, KirCleanupId {}, KirSpan {})
+    let parameter = kir_add_parameter(cfg, call_block, KirValue { ty: pointer })
+    let edge = kir_edge(call_block)
+    edge.arguments.push(entry_pointer)
+    assert_eq(kir_terminate(cfg, cfg.entry, kir_jump_term(edge, KirSpan {})), true)
+
+    let mut make = kir_instruction(KIR_OP_CALL)
+    make.symbol = input.symbol
+    let argument = kir_emit_value(cfg, call_block, make, KirValue { ty: pair })
+    let mut call = kir_instruction(if through_c { KIR_OP_CALL } else { KIR_OP_INVOKE })
+    if through_c { call.symbol = callback.symbol }
+    call.operands.push(kir_operand(parameter, pointer))
+    call.operands.push(argument)
+    let result = kir_emit_value(cfg, call_block, call, KirValue { ty: pair })
+    let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, result, KirSpan {})
+    assert_eq(kir_terminate(cfg, call_block, exit), true)
+    let program = kir_program(mod)
+    assert_eq(kir_add_body(program, KirBody { symbol: probe.symbol, cfg: cfg }), true)
+    let verification = kir_verify_program(program)
+    assert_eq(verification.diagnostics.len(), 0)
+    let verified = verification.verified orelse { return "" }
+    let emitted = emit_llvm_module(verified, llvm_emit_options())
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    return emitted.ir
+}
+
+test "SysV indirect C calls classify aggregate arguments and returns" {
+    let singles = emit_llvm_callback_test_ir(32, false)
+    assert_eq(contains(singles, "call <2 x float> %value."), true)
+    assert_eq(contains(singles, "(<2 x float> %"), true)
+    let doubles = emit_llvm_callback_test_ir(64, false)
+    assert_eq(contains(doubles, "call { double, double } %value."), true)
+    assert_eq(contains(doubles, "(double %"), true)
+}
+
+test "a C callback receives the original C extern address" {
+    let ir = emit_llvm_callback_test_ir(32, true)
+    assert_eq(contains(ir, "select i1 true, ptr @\"transform_pair\", ptr poison"), true)
+    assert_eq(contains(ir, "call <2 x float> @\"invoke_callback\"(ptr %value."), true)
+    assert_eq(contains(ir, ".kovar.cabi."), false)
+}
