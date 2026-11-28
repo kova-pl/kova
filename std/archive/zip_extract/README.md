@@ -61,9 +61,9 @@ components, duplicate names, and file/directory prefix conflicts are rejected.
 Directory entries are normalized by removing one trailing slash.
 
 Unix external-attribute modes reject symlinks, FIFOs, character devices,
-block devices, and sockets. MS-DOS device, reparse-point, and encrypted
-attributes are rejected too. ASi Unix extra fields carrying hard-link targets
-are rejected; ordinary timestamp and ownership extras are ignored.
+block devices, and sockets. MS-DOS volume-label, device, reparse-point, and
+encrypted attributes are rejected too. ASi Unix extra fields carrying hard-link
+targets are rejected; ordinary timestamp and ownership extras are ignored.
 
 Deflate payloads are decoded through
 `std.compress.bounded_stream.deflate_stream.DeflateReader`. The declared
