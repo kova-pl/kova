@@ -416,10 +416,10 @@ RFC12_Z3=/opt/homebrew/bin/z3 python3 -m scripts.obs_hunt.run_all_demos
 最终合入 Track A/B/C 后，同一命令还会：
 
 - 通过 `trace_ingest` 归一化并校验三类真实 producer fixture；
-- 通过 `kir_vc.invoke_compiler` 获取 live compiler analysis，并降低真实 KIR VC；
+- 通过 `kir_vc.invoke_compiler` 获取 live compiler analysis，保留并校验 lowering 产生的完整 VC 集合（不得只筛选 guarded/weak pair）；
 - 直接 Z3 求解 compiler-derived guarded/weakened slice pair，要求分别为 `proved` / `countermodel`，且反例模型满足 premises、违反 goal、落在缺失上界的 boundary；
-- 通过 `vc_backends` 将同一组 compiler-derived VC 再跑一遍，并为每个 VC 发射 Why3 goal；
-- 通过 `solver_runner` CLI 对同一组 compiler-derived VC 验证正例 exit `0`、反例 exit `1`。
+- 通过 `vc_backends` 对完整 lowered VC 集合连跑两遍，要求每个 VC 的 verdict 确定性一致、排除 `unknown`/`unsupported`/`error`，并为每个 VC 发射 Why3 goal；
+- 通过 `solver_runner` CLI 按 Track C backend 的完整 verdict map 复算同一集合，逐 VC 校验状态与退出码。
 
 ### 9.3 本地与 CI 分工
 
@@ -456,7 +456,7 @@ Track D 的冻结门禁覆盖：
 - Track C 兼容 unsat-core 对象、deletion-check vs sufficient-subset、replay shrink budget；
 - batch 顺序 `1 > 2 > 3 > 0`；
 - 空 VC、SMT error、`unknown`、缺失/多余 expected VC；
-- 真实 `/opt/homebrew/bin/z3` 正负控制、live compiler-derived VC pair 与 demo PASS。
+- 真实 `/opt/homebrew/bin/z3` 正负控制、完整 live compiler-derived VC 集合的确定性复算、guarded/weak boundary pair 与 demo PASS。
 
 验收命令：
 

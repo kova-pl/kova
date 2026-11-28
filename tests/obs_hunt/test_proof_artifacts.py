@@ -181,6 +181,26 @@ def compiler_slice_vcs() -> tuple[dict, dict]:
     )
 
 
+def compiler_lowered_vcs(count: int = 64) -> tuple[dict, ...]:
+    guarded, weakened = compiler_slice_vcs()
+    vcs = [guarded, weakened]
+    for index in range(max(0, count - len(vcs))):
+        vc = copy.deepcopy(guarded)
+        operation = f"rfc12.contracts.lowered_{index}:1.1"
+        vc["id"] = f"{operation}:ownership.exit_cleanup:{index:016x}"
+        vc["origin"]["operation_ids"] = [operation]
+        vcs.append(vc)
+    return tuple(vcs)
+
+
+def compiler_status(vc: dict) -> str:
+    if ".slice_guarded:" in vc["id"]:
+        return "proved"
+    if ".slice_weak:" in vc["id"]:
+        return "countermodel"
+    return "proved"
+
+
 def result_for(
     vc: dict,
     status: str | None = None,
@@ -1497,7 +1517,7 @@ class DemoRunnerTests(unittest.TestCase):
         f"real Z3 executable not found at {Z3_BINARY}",
     )
     def test_kir_check_uses_live_compiler_and_direct_z3(self):
-        guarded_vc, weakened_vc = compiler_slice_vcs()
+        lowered_vcs = compiler_lowered_vcs()
         calls: list[str] = []
 
         def invoke_compiler(source):
@@ -1507,7 +1527,7 @@ class DemoRunnerTests(unittest.TestCase):
         fake_module = SimpleNamespace(
             invoke_compiler=invoke_compiler,
             lower_analysis=lambda report, source: SimpleNamespace(
-                vcs=[guarded_vc, weakened_vc],
+                vcs=list(lowered_vcs),
                 diagnostics=[],
             ),
         )
@@ -1531,11 +1551,14 @@ class DemoRunnerTests(unittest.TestCase):
                 )
         self.assertTrue(check.ok, check.detail)
         self.assertEqual(calls, [str(fixture / "rfc12_contracts.keel")])
-        self.assertEqual(compiler_vcs, (guarded_vc, weakened_vc))
+        self.assertEqual(compiler_vcs, lowered_vcs)
+        self.assertEqual(len(compiler_vcs), 64)
 
     def test_integration_passes_compiler_vcs_to_backend_and_cli(self):
-        guarded_vc, weakened_vc = compiler_slice_vcs()
-        pair = (guarded_vc, weakened_vc)
+        lowered_vcs = compiler_lowered_vcs()
+        expected = {
+            vc["id"]: compiler_status(vc) for vc in lowered_vcs
+        }
         check = demo.IntegrationCheck("kir_vc", True, True, True, "ok")
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
             demo,
@@ -1544,11 +1567,20 @@ class DemoRunnerTests(unittest.TestCase):
         ), mock.patch.object(
             demo,
             "_check_kir_vc",
-            return_value=(check, pair),
+            return_value=(check, lowered_vcs),
         ), mock.patch.object(
             demo,
             "_check_vc_backends",
-            return_value=demo.IntegrationCheck("vc_backends", True, True, True, "ok"),
+            return_value=(
+                demo.IntegrationCheck(
+                    "vc_backends",
+                    True,
+                    True,
+                    True,
+                    "ok",
+                ),
+                expected,
+            ),
         ) as backends, mock.patch.object(
             demo,
             "_check_solver_runner",
@@ -1561,19 +1593,16 @@ class DemoRunnerTests(unittest.TestCase):
                 Path(directory),
             )
         self.assertEqual(len(checks), 4)
-        self.assertIs(backends.call_args.args[3], pair)
-        self.assertIs(runner.call_args.args[3], pair)
+        self.assertIs(backends.call_args.args[3], lowered_vcs)
+        self.assertIs(runner.call_args.args[3], lowered_vcs)
+        self.assertIs(runner.call_args.args[4], expected)
 
     def test_backend_check_solves_compiler_vcs_and_emits_why3_goals(self):
-        guarded_vc, weakened_vc = compiler_slice_vcs()
+        lowered_vcs = compiler_lowered_vcs()
         seen: list[tuple[str, str]] = []
 
         def check_vc(vc, out_dir, *, z3_path, timeout):
-            status = (
-                "proved"
-                if ".slice_guarded:" in vc["id"]
-                else "countermodel"
-            )
+            status = compiler_status(vc)
             seen.append((vc["id"], status))
             return result_for(vc, status)
 
@@ -1589,22 +1618,95 @@ class DemoRunnerTests(unittest.TestCase):
             "_optional_module",
             return_value=(fake_module, True, ""),
         ):
-            check = demo._check_vc_backends(
+            check, statuses = demo._check_vc_backends(
                 [],
                 mock.Mock(binary=Z3_BINARY, timeout=10),
                 Path(directory),
-                (guarded_vc, weakened_vc),
+                lowered_vcs,
             )
-            goals = sorted(Path(directory).glob("compiler_slice_*.mlw"))
+            goals = sorted(Path(directory).glob("compiler_vc_*.mlw"))
         self.assertTrue(check.ok, check.detail)
+        self.assertEqual(len(seen), 128)
         self.assertEqual(
-            seen,
-            [
-                (guarded_vc["id"], "proved"),
-                (weakened_vc["id"], "countermodel"),
-            ],
+            {vc_id for vc_id, _ in seen},
+            {vc["id"] for vc in lowered_vcs},
         )
-        self.assertEqual(len(goals), 2)
+        self.assertTrue(
+            all(
+                sum(seen_id == vc["id"] for seen_id, _ in seen) == 2
+                for vc in lowered_vcs
+            )
+        )
+        self.assertEqual(
+            statuses,
+            {vc["id"]: compiler_status(vc) for vc in lowered_vcs},
+        )
+        self.assertEqual(len(goals), 64)
+
+    def test_backend_check_rejects_nondeterministic_compiler_verdicts(self):
+        lowered_vcs = compiler_lowered_vcs(count=3)
+        calls: dict[str, int] = {}
+
+        def check_vc(vc, out_dir, *, z3_path, timeout):
+            calls[vc["id"]] = calls.get(vc["id"], 0) + 1
+            status = compiler_status(vc)
+            if ".slice_weak:" in vc["id"] and calls[vc["id"]] > 1:
+                status = "proved"
+            return result_for(vc, status)
+
+        fake_module = SimpleNamespace(
+            check_vc=check_vc,
+            emit_why3=lambda vc: f"module VC\n  goal {vc['id']}: true\nend\n",
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            demo,
+            "_optional_module",
+            return_value=(fake_module, True, ""),
+        ):
+            check, statuses = demo._check_vc_backends(
+                [],
+                mock.Mock(binary=Z3_BINARY, timeout=10),
+                Path(directory),
+                lowered_vcs,
+            )
+        self.assertFalse(check.ok)
+        self.assertEqual(statuses, {})
+        self.assertIn("nondeterministic", check.detail)
+
+    def test_solver_runner_checks_every_lowered_compiler_vc(self):
+        lowered_vcs = compiler_lowered_vcs()
+        expected = {
+            vc["id"]: compiler_status(vc) for vc in lowered_vcs
+        }
+        seen: list[str] = []
+
+        def run_case(solver, vc, case_dir, env):
+            seen.append(vc["id"])
+            status = expected[vc["id"]]
+            process = SimpleNamespace(
+                returncode=demo.VERDICT_EXIT_CODES[status],
+                stderr="",
+            )
+            return process, [result_for(vc, status)]
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            demo,
+            "_optional_module",
+            return_value=(SimpleNamespace(), True, ""),
+        ), mock.patch.object(
+            demo,
+            "_run_solver_runner_case",
+            side_effect=run_case,
+        ):
+            check = demo._check_solver_runner(
+                [],
+                mock.Mock(binary=Z3_BINARY, timeout=10),
+                Path(directory),
+                lowered_vcs,
+                expected,
+            )
+        self.assertTrue(check.ok, check.detail)
+        self.assertEqual(seen, [vc["id"] for vc in lowered_vcs])
 
     @unittest.skipUnless(
         Path(Z3_BINARY).is_file(),

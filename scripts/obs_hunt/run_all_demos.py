@@ -35,6 +35,8 @@ if __package__:
     from .proof_artifacts import (
         BatchVerdict,
         ContractValidationError,
+        INPUT_ERROR_KINDS,
+        VERDICT_EXIT_CODES,
         aggregate_verdicts,
         assert_expected_verdicts,
         canonical_expression,
@@ -50,6 +52,8 @@ else:  # pragma: no cover - exercised when run as a path, not with -m
     from proof_artifacts import (
         BatchVerdict,
         ContractValidationError,
+        INPUT_ERROR_KINDS,
+        VERDICT_EXIT_CODES,
         aggregate_verdicts,
         assert_expected_verdicts,
         canonical_expression,
@@ -66,6 +70,9 @@ else:  # pragma: no cover - exercised when run as a path, not with -m
 DEFAULT_Z3 = "/opt/homebrew/bin/z3"
 DEFAULT_PROFILE = "QF_LIA"
 GOAL_ASSERTION_NAME = "rfc12_goal_negated"
+_CONCLUSIVE_COMPILER_STATUSES = frozenset(
+    {"proved", "countermodel", "infeasible"}
+)
 _SMT_ERROR_RE = re.compile(r"\(error(?:\s|\)|\")")
 _SAT_TOKEN_RE = re.compile(r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$")
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -1113,7 +1120,7 @@ def _check_trace_ingest() -> IntegrationCheck:
 def _check_kir_vc(
     solver: Z3CLI,
     out_dir: Path,
-) -> tuple[IntegrationCheck, tuple[dict[str, Any], dict[str, Any]] | None]:
+) -> tuple[IntegrationCheck, tuple[dict[str, Any], ...] | None]:
     module, present, error = _optional_module("kir_vc")
     if not present:
         return IntegrationCheck("kir_vc", False, False, True, error), None
@@ -1146,6 +1153,11 @@ def _check_kir_vc(
         vcs = list(lowering.vcs)
         for vc in vcs:
             validate_vc_v1(vc)
+        if not vcs:
+            raise IntegrationFailure("analysis produced an empty VC set")
+        vc_ids = [vc["id"] for vc in vcs]
+        if len(set(vc_ids)) != len(vc_ids):
+            raise IntegrationFailure("analysis produced duplicate VC ids")
         guarded_vc, weakened_vc = _compiler_slice_pair(vcs)
         direct_dir = out_dir / "direct-z3"
         guarded_result = _solve_vc(solver, guarded_vc, direct_dir)
@@ -1164,68 +1176,61 @@ def _check_kir_vc(
             False,
             f"{type(exc).__name__}: {exc}",
         ), None
-    if not vcs:
-        return IntegrationCheck(
-            "kir_vc",
-            True,
-            True,
-            False,
-            "analysis produced an empty VC set",
-        ), None
     return IntegrationCheck(
         "kir_vc",
         True,
         True,
         True,
         f"live compiler lowered {len(vcs)} VC(s); direct Z3 proved the guarded "
-        "slice and refuted the weakened upper bound",
-    ), (guarded_vc, weakened_vc)
+        "slice and refuted the weakened upper bound; the complete lowered set "
+        "is available for Track C",
+    ), tuple(vcs)
 
 
 def _check_vc_backends(
     cases: Sequence[DemoCase],
     solver: Z3CLI,
     out_dir: Path,
-    compiler_vcs: tuple[dict[str, Any], dict[str, Any]] | None = None,
-) -> IntegrationCheck:
+    compiler_vcs: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[IntegrationCheck, Mapping[str, str]]:
     module, present, error = _optional_module("vc_backends")
     if not present:
-        return IntegrationCheck("vc_backends", False, False, True, error)
+        return IntegrationCheck("vc_backends", False, False, True, error), {}
     if module is None:
-        return IntegrationCheck("vc_backends", True, False, False, error)
+        return IntegrationCheck("vc_backends", True, False, False, error), {}
     check_vc = getattr(module, "check_vc", None)
     if not callable(check_vc):
-        return IntegrationCheck(
-            "vc_backends",
-            True,
-            False,
-            False,
-            "public check_vc/v1 entry point is missing",
+        return (
+            IntegrationCheck(
+                "vc_backends",
+                True,
+                False,
+                False,
+                "public check_vc/v1 entry point is missing",
+            ),
+            {},
         )
 
     work = [
         (case.name, case.vc, case.expected_status)
         for case in cases
     ]
-    if compiler_vcs is not None:
-        guarded_vc, weakened_vc = compiler_vcs
-        work.extend(
-            [
-                ("compiler_slice_guarded", guarded_vc, "proved"),
-                ("compiler_slice_weak", weakened_vc, "countermodel"),
-            ]
-        )
 
     emit_why3 = getattr(module, "emit_why3", None)
     if not callable(emit_why3):
-        return IntegrationCheck(
-            "vc_backends",
-            True,
-            False,
-            False,
-            "public emit_why3/v1 entry point is missing",
+        return (
+            IntegrationCheck(
+                "vc_backends",
+                True,
+                False,
+                False,
+                "public emit_why3/v1 entry point is missing",
+            ),
+            {},
         )
 
+    lowered = tuple(compiler_vcs or ())
+    statuses: dict[str, str] = {}
     try:
         for index, (name, vc, expected_status) in enumerate(work):
             result = check_vc(
@@ -1250,21 +1255,90 @@ def _check_vc_backends(
                 )
             why3_text_path = out_dir / f"{name}.mlw"
             why3_text_path.write_text(why3_text, encoding="utf-8")
+
+        if compiler_vcs is not None and not lowered:
+            raise IntegrationFailure("compiler lowering produced no VCs")
+        lowered_ids = [vc["id"] for vc in lowered]
+        if len(set(lowered_ids)) != len(lowered_ids):
+            raise IntegrationFailure("compiler lowering produced duplicate VC ids")
+        for vc in lowered:
+            validate_vc_v1(vc)
+
+        for pass_index in range(2):
+            for index, vc in enumerate(lowered):
+                name = f"compiler_vc_{index}"
+                directory = out_dir / f"{name}-pass-{pass_index + 1}"
+                result = check_vc(
+                    vc,
+                    directory,
+                    z3_path=solver.binary,
+                    timeout=solver.timeout,
+                )
+                validate_result_evidence(result, vc)
+                status = result["status"]
+                if status not in _CONCLUSIVE_COMPILER_STATUSES:
+                    raise IntegrationFailure(
+                        f"{name}: inconclusive compiler verdict {status!r}"
+                    )
+                if pass_index == 0:
+                    statuses[vc["id"]] = status
+                    why3_text = emit_why3(vc)
+                    if not isinstance(why3_text, str) or not re.search(
+                        r"(?m)^\s*goal\b",
+                        why3_text,
+                    ):
+                        raise IntegrationFailure(
+                            f"{name}: emit_why3 did not emit a Why3 goal"
+                        )
+                    (out_dir / f"{name}.mlw").write_text(
+                        why3_text,
+                        encoding="utf-8",
+                    )
+                elif status != statuses[vc["id"]]:
+                    raise IntegrationFailure(
+                        f"{name}: nondeterministic verdict "
+                        f"{statuses[vc['id']]!r} then {status!r}"
+                    )
+
+        if lowered:
+            guarded_vc, weakened_vc = _compiler_slice_pair(lowered)
+            if statuses[guarded_vc["id"]] != "proved":
+                raise IntegrationFailure(
+                    "compiler guarded slice expected proved, got "
+                    f"{statuses[guarded_vc['id']]!r}"
+                )
+            if statuses[weakened_vc["id"]] != "countermodel":
+                raise IntegrationFailure(
+                    "compiler weakened slice expected countermodel, got "
+                    f"{statuses[weakened_vc['id']]!r}"
+                )
     except Exception as exc:
-        return IntegrationCheck(
+        return (
+            IntegrationCheck(
+                "vc_backends",
+                True,
+                True,
+                False,
+                f"{type(exc).__name__}: {exc}",
+            ),
+            {},
+        )
+    compiler_detail = (
+        f"; solved {len(lowered)} lowered compiler VC(s) deterministically "
+        f"across two passes and emitted {len(lowered)} Why3 goal(s)"
+        if lowered
+        else ""
+    )
+    return (
+        IntegrationCheck(
             "vc_backends",
             True,
             True,
-            False,
-            f"{type(exc).__name__}: {exc}",
-        )
-    return IntegrationCheck(
-        "vc_backends",
-        True,
-        True,
-        True,
-        f"Z3/Why3 backend reproduced {len(work)} expected verdict(s) "
-        f"and emitted {len(work)} Why3 goal(s)",
+            True,
+            f"Z3/Why3 backend reproduced {len(work)} expected verdict(s)"
+            f"{compiler_detail}",
+        ),
+        statuses,
     )
 
 
@@ -1288,11 +1362,59 @@ def _find_result_records(directory: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _solver_result_exit_code(result: Mapping[str, Any]) -> int:
+    evidence = result.get("evidence")
+    if (
+        result["status"] == "error"
+        and isinstance(evidence, Mapping)
+        and evidence.get("kind") in INPUT_ERROR_KINDS
+    ):
+        return 2
+    return VERDICT_EXIT_CODES[result["status"]]
+
+
+def _run_solver_runner_case(
+    solver: Z3CLI,
+    vc: Mapping[str, Any],
+    case_dir: Path,
+    env: Mapping[str, str],
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    case_dir.mkdir(parents=True, exist_ok=True)
+    vc_path = case_dir / "vc.json"
+    vc_path.write_text(
+        json.dumps(vc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.obs_hunt.solver_runner",
+            "--vc",
+            str(vc_path),
+            "--out",
+            str(case_dir / "out"),
+        ],
+        cwd=str(REPO_ROOT),
+        env=dict(env),
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=solver.timeout + 15.0,
+    )
+    records = _find_result_records(case_dir / "out")
+    matching = [
+        record for record in records if record.get("vc_id") == vc["id"]
+    ]
+    return process, matching
+
+
 def _check_solver_runner(
     cases: Sequence[DemoCase],
     solver: Z3CLI,
     out_dir: Path,
-    compiler_vcs: tuple[dict[str, Any], dict[str, Any]] | None = None,
+    compiler_vcs: Sequence[Mapping[str, Any]] | None = None,
+    expected_statuses: Mapping[str, str] | None = None,
 ) -> IntegrationCheck:
     module, present, error = _optional_module("solver_runner")
     if not present:
@@ -1300,12 +1422,34 @@ def _check_solver_runner(
     if module is None:
         return IntegrationCheck("solver_runner", True, False, False, error)
 
+    compiler_mode = compiler_vcs is not None
+    lowered = tuple(compiler_vcs or ())
+    expected_by_id = dict(expected_statuses or {})
+    statuses: dict[str, str] = {}
+
     if compiler_vcs is not None:
-        guarded_vc, weakened_vc = compiler_vcs
+        if not lowered:
+            return IntegrationCheck(
+                "solver_runner",
+                True,
+                True,
+                False,
+                "compiler lowering produced no VCs",
+            )
         selected = [
-            ("compiler_slice_guarded", guarded_vc, "proved", 0),
-            ("compiler_slice_weak", weakened_vc, "countermodel", 1),
+            (f"compiler_vc_{index}", vc, None, None)
+            for index, vc in enumerate(lowered)
         ]
+        lowered_ids = {vc["id"] for vc in lowered}
+        if expected_by_id and set(expected_by_id) != lowered_ids:
+            return IntegrationCheck(
+                "solver_runner",
+                True,
+                True,
+                False,
+                "backend verdict map does not cover the complete lowered VC set",
+            )
+        pass_count = 1 if expected_by_id else 2
     else:
         selected = [
             (
@@ -1325,71 +1469,115 @@ def _check_solver_runner(
                 1,
             ),
         ]
+        pass_count = 1
+
     env = os.environ.copy()
     env["RFC12_Z3"] = solver.binary
-    for index, (name, vc, expected_status, expected_exit) in enumerate(selected):
-        case_dir = out_dir / f"case-{index}"
-        case_dir.mkdir(parents=True, exist_ok=True)
-        vc_path = case_dir / "vc.json"
-        vc_path.write_text(
-            json.dumps(vc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        process = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "scripts.obs_hunt.solver_runner",
-                "--vc",
-                str(vc_path),
-                "--out",
-                str(case_dir / "out"),
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=solver.timeout + 15.0,
-        )
-        if process.returncode != expected_exit:
-            return IntegrationCheck(
-                "solver_runner",
-                True,
-                True,
-                False,
-                f"{name}: expected exit {expected_exit}, "
-                f"got {process.returncode}: {process.stderr.strip()}",
-            )
-        records = _find_result_records(case_dir / "out")
-        matching = [record for record in records if record.get("vc_id") == vc["id"]]
+
+    def execute_case(
+        name: str,
+        vc: Mapping[str, Any],
+        pass_index: int,
+        expected_status: str | None,
+        expected_exit: int | None,
+    ) -> str:
+        case_dir = out_dir / f"pass-{pass_index + 1}" / name
+        process, matching = _run_solver_runner_case(solver, vc, case_dir, env)
         if not matching:
-            return IntegrationCheck(
-                "solver_runner",
-                True,
-                True,
-                False,
-                f"{name}: CLI did not publish a ResultV1 record",
+            raise IntegrationFailure(
+                f"{name}: CLI did not publish a ResultV1 record"
             )
+
+        result_statuses: set[str] = set()
         for result in matching:
             validate_result_evidence(result, vc)
-            if result["status"] != expected_status:
-                return IntegrationCheck(
-                    "solver_runner",
-                    True,
-                    True,
-                    False,
-                    f"{name}: expected {expected_status}, "
-                    f"got {result['status']}",
+            result_statuses.add(result["status"])
+            actual_exit = _solver_result_exit_code(result)
+            if process.returncode != actual_exit:
+                raise IntegrationFailure(
+                    f"{name}: CLI exit {process.returncode} does not match "
+                    f"result status {result['status']!r} (expected {actual_exit})"
                 )
+        if len(result_statuses) != 1:
+            raise IntegrationFailure(
+                f"{name}: CLI published inconsistent result statuses "
+                f"{sorted(result_statuses)}"
+            )
+
+        status = next(iter(result_statuses))
+        if status not in _CONCLUSIVE_COMPILER_STATUSES:
+            raise IntegrationFailure(
+                f"{name}: inconclusive CLI verdict {status!r}"
+            )
+        if expected_status is not None and status != expected_status:
+            raise IntegrationFailure(
+                f"{name}: expected {expected_status}, got {status}"
+            )
+        if expected_exit is not None and process.returncode != expected_exit:
+            raise IntegrationFailure(
+                f"{name}: expected exit {expected_exit}, "
+                f"got {process.returncode}: {process.stderr.strip()}"
+            )
+        return status
+
+    try:
+        for pass_index in range(pass_count):
+            for name, vc, expected_status, expected_exit in selected:
+                if compiler_mode:
+                    if expected_by_id:
+                        expected_status = expected_by_id[vc["id"]]
+                        expected_exit = VERDICT_EXIT_CODES[expected_status]
+                    elif pass_index > 0:
+                        expected_status = statuses[vc["id"]]
+                        expected_exit = VERDICT_EXIT_CODES[expected_status]
+                status = execute_case(
+                    name,
+                    vc,
+                    pass_index,
+                    expected_status,
+                    expected_exit,
+                )
+                if compiler_mode:
+                    previous = statuses.get(vc["id"])
+                    if previous is not None and previous != status:
+                        raise IntegrationFailure(
+                            f"{name}: nondeterministic CLI verdict "
+                            f"{previous!r} then {status!r}"
+                        )
+                    statuses[vc["id"]] = status
+
+        if compiler_mode:
+            guarded_vc, weakened_vc = _compiler_slice_pair(lowered)
+            if statuses[guarded_vc["id"]] != "proved":
+                raise IntegrationFailure(
+                    "compiler guarded slice expected proved, got "
+                    f"{statuses[guarded_vc['id']]!r}"
+                )
+            if statuses[weakened_vc["id"]] != "countermodel":
+                raise IntegrationFailure(
+                    "compiler weakened slice expected countermodel, got "
+                    f"{statuses[weakened_vc['id']]!r}"
+                )
+    except Exception as exc:
+        return IntegrationCheck(
+            "solver_runner",
+            True,
+            True,
+            False,
+            f"{type(exc).__name__}: {exc}",
+        )
+
     return IntegrationCheck(
         "solver_runner",
         True,
         True,
         True,
-        "CLI reproduced compiler-derived positive and negative verdicts"
-        if compiler_vcs is not None
-        else "CLI reproduced expected positive and negative exit codes",
+        (
+            f"CLI reproduced all {len(lowered)} compiler-derived verdict(s) "
+            "deterministically"
+            if compiler_mode
+            else "CLI reproduced expected positive and negative exit codes"
+        ),
     )
 
 
@@ -1400,20 +1588,22 @@ def run_integration_checks(
 ) -> list[IntegrationCheck]:
     out_dir.mkdir(parents=True, exist_ok=True)
     kir_check, compiler_vcs = _check_kir_vc(solver, out_dir / "kir_vc")
+    backend_check, compiler_statuses = _check_vc_backends(
+        cases,
+        solver,
+        out_dir / "vc_backends",
+        compiler_vcs,
+    )
     return [
         _check_trace_ingest(),
         kir_check,
-        _check_vc_backends(
-            cases,
-            solver,
-            out_dir / "vc_backends",
-            compiler_vcs,
-        ),
+        backend_check,
         _check_solver_runner(
             cases,
             solver,
             out_dir / "solver_runner",
             compiler_vcs,
+            compiler_statuses,
         ),
     ]
 

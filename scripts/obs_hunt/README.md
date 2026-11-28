@@ -19,7 +19,7 @@
 - **`vc_backends.py`**：严格校验 `VCV1`，发射 QF_LIA SMT-LIB2 与 Why3 goal，执行两阶段 Z3 检查、核心最小化与 model/core 解析。
 - **`solver_runner.py`**：单 VC / 批 VC CLI；退出码 `0/1/2/3`，批优先级 `1 > 2 > 3 > 0`（反例 > invalid/schema error > unknown，且保留每条失败记录）。
 - **`proof_artifacts.py`**：`TraceV1` / `VCV1` / `ResultV1` / `ProofArtifactV1` 校验，Track C 兼容 unsat-core 对象，内嵌 proof dependency 解析，内容寻址 proof cache，payload digest，原子发布，源跨度重映射，minimization/replay provenance 与 batch 聚合。
-- **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error。Track B/C 存在时，使用 live compiler analysis 求解真实 guarded/weak slice VC，并要求 Track C 与 CLI 复算同一组 verdict、boundary model 和 Why3 goal。
+- **`run_all_demos.py`**：独立执行 guarded slice、`i=len` 反例、bounded no-witness 与 witness；同时自检空集合/unknown/SMT error。Track B/C 存在时，使用 live compiler analysis 降低完整 VC 集合；直接 Z3 校验 guarded/weak pair 的 boundary model，Track C backend 对每个 lowered VC 连跑两遍验证确定性并发射 Why3 goal，CLI 再按同一 verdict map 复算完整集合。
 - **`../../std/verify/keel_prelude.mlw`**：Why3 预置库，含半开区间 `Rfc12Bounds.in_bounds` / `in_slice` 定义。
 
 ## 本地运行
