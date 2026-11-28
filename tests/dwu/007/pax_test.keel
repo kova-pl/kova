@@ -1,0 +1,120 @@
+package dwu.w1_007.pax_test
+
+import std.archive.tar.{PaxValues, TarErr, pax_overlay, pax_parse, pax_record, pax_values}
+import std.bytes.{Bytes}
+import std.text.{repeat}
+
+fn require(condition: bool, message: String) -> void {
+    if !condition {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn parse_text(value: String) -> Result[PaxValues, TarErr] {
+    let payload = Bytes.from_str(value) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer payload.destroy()
+    return pax_parse(payload)
+}
+
+fn test_known_records() -> Result[void, TarErr] {
+    let first = try pax_record("path", repeat("nested/", 40) ++ "payload.bin")
+    let second = try pax_record("linkpath", repeat("../target/", 20) ++ "final")
+    let third = try pax_record("size", "8589934592")
+    let fourth = try pax_record("mtime", "1700000000.123456789")
+    let values = try parse_text(first ++ second ++ third ++ fourth)
+    require(values.has_path && values.path == repeat("nested/", 40) ++ "payload.bin", "PAX path")
+    require(values.has_link_path && values.link_path == repeat("../target/", 20) ++ "final",
+        "PAX linkpath",
+    )
+    require(values.has_size && values.size == 8589934592, "PAX size above 8 GiB")
+    require(values.has_mtime && values.mtime == 1700000000 && values.mtime_nsec == 123456789,
+        "PAX high-resolution mtime",
+    )
+    return Ok(void)
+}
+
+fn test_negative_mtime() -> Result[void, TarErr] {
+    let record = try pax_record("mtime", "-1.25")
+    let values = try parse_text(record)
+    require(values.mtime == -2 && values.mtime_nsec == 750000000,
+        "negative fractional mtime normalizes",
+    )
+    return Ok(void)
+}
+
+fn test_overlay() -> Result[void, TarErr] {
+    let base = PaxValues {
+        has_path: true,
+        path: "global.txt",
+        has_link_path: false,
+        link_path: "",
+        has_size: true,
+        size: 10,
+        has_mtime: false,
+        mtime: 0,
+        mtime_nsec: 0,
+    }
+    let local = PaxValues {
+        has_path: true,
+        path: "local.txt",
+        has_link_path: true,
+        link_path: "target",
+        has_size: false,
+        size: 0,
+        has_mtime: true,
+        mtime: 12,
+        mtime_nsec: 345000000,
+    }
+    let merged = pax_overlay(base, local)
+    require(merged.path == "local.txt" && merged.link_path == "target", "local PAX overrides")
+    require(merged.size == 10 && merged.mtime == 12 && merged.mtime_nsec == 345000000,
+        "PAX fields merge independently",
+    )
+    return Ok(void)
+}
+
+fn expect_invalid(value: String) -> bool {
+    return match parse_text(value) {
+        Err(TarErr.InvalidPax) => true,
+        _ => false,
+    }
+}
+
+fn test_rejections() -> Result[void, TarErr] {
+    let valid = try pax_record("path", "safe.txt")
+    let mut wrong_length = valid
+    wrong_length = "0" ++ wrong_length
+    require(expect_invalid(wrong_length), "PAX declared length overflow")
+    require(expect_invalid("9 abc\n"), "PAX record length past payload")
+    require(expect_invalid("6 abc\n"), "PAX record without '='")
+    require(expect_invalid("6 abc?"), "PAX record without newline")
+    require(expect_invalid("x abc\n"), "PAX non-decimal length")
+    require(expect_invalid(try pax_record("mtime", "1.1234567890")),
+        "PAX mtime beyond nanoseconds",
+    )
+    require(expect_invalid(try pax_record("size", "-1")), "PAX negative size")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let known = match test_known_records() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let negative = match test_negative_mtime() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let overlay = match test_overlay() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let rejected = match test_rejections() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(known && negative && overlay && rejected, "PAX test failed")
+    println("dwu w1-007 PAX PASS")
+    return 0
+}
