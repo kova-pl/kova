@@ -1096,12 +1096,12 @@ def _why3(expr, names):
             return f"(not {_why3(operand, names)})"
         case ["ite", test, yes, no]:
             return f"(if {_why3(test, names)} then {_why3(yes, names)} else {_why3(no, names)})"
-        case ["mul_const", (str() | int() | ["int", _]) as a, list() as b]:
-            coefficient = a[1] if isinstance(a, list) else str(a)
-            return f"({_why3(integer(int(coefficient)), names)} * {_why3(b, names)})"
-        case ["mul_const", list() as a, b]:
-            return _why3(["mul_const", b, a], names)
-        case ["in_bounds" | "in_slice" as predicate, *args]:
+        case (["mul_const", (str() | int() | ["int", str()]) as coefficient, list() as operand] |
+              ["mul_const", list() as operand, (str() | int() | ["int", str()]) as coefficient]):
+            number = coefficient[1] if isinstance(coefficient, list) else coefficient
+            return f"({_why3(integer(int(number)), names)} * {_why3(operand, names)})"
+        case (["in_bounds" as predicate, _, _] | ["in_slice" as predicate, _, _, _]):
+            args = expr[1:]
             return f"(Rfc12Bounds.{predicate} {' '.join(_why3(arg, names) for arg in args)})"
         case [op, left, right] if op in _WHY3_OPS:
             return f"({_why3(left, names)} {_WHY3_OPS[op]} {_why3(right, names)})"

@@ -167,6 +167,15 @@ class KirVCTest(unittest.TestCase):
         self.assertIn("(v1 < v0)", mlw)
         self.assertIn("(v1 <= v0)", mlw)
 
+    def test_why3_requires_a_literal_multiplication_coefficient(self):
+        vc = self.vc(self.live_output, "index_guarded", "index.bounds")
+        for lhs, rhs in [(integer(-2), var("i")), (var("i"), "-2")]:
+            goal = ["eq", ["mul_const", lhs, rhs], integer(0)]
+            self.assertIn("((0 - 2) * v1)", render_mlw([{**vc, "goal": goal}]))
+        nonlinear = ["eq", ["mul_const", var("i"), var("data_len")], integer(0)]
+        with self.assertRaisesRegex(ValueError, "mul_const"):
+            render_mlw([{**vc, "goal": nonlinear}])
+
     def test_checked_and_wrapping_arithmetic(self):
         for output in (self.live_output, self.captured_output):
             for op, limit in [("add", 255), ("sub", -128)]:
