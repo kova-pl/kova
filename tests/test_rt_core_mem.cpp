@@ -2505,6 +2505,32 @@ static void test_chunk_quarantine() {
 }
 #endif
 
+static void test_json_string_runs() {
+    std::array<char, 24> text;
+    const auto address = static_cast<int64_t>(reinterpret_cast<uintptr_t>(text.data()));
+    for (size_t pos = 0; pos < text.size() - 1; ++pos) {
+        for (int byte = 0; byte < 128; ++byte) {
+            text.fill('a');
+            text.back() = '"';
+            text[pos] = static_cast<char>(byte);
+            const auto expected = byte < 0x20 ? -2 :
+                static_cast<int64_t>(byte == '"' || byte == '\\' ? pos : text.size() - 1);
+            check(keel_json_scan_string_run(address, text.size(), 0) == expected,
+                  "JSON scanner skipped a delimiter or control byte");
+        }
+    }
+    text.fill('a');
+    text[7] = static_cast<char>(0xc3);
+    text[8] = static_cast<char>(0xa9);
+    text[9] = '"';
+    check(keel_json_scan_string_run(address, text.size(), 0) == 9,
+          "JSON scanner accepts UTF-8 across a word boundary");
+    text[8] = 'x';
+    check(keel_json_scan_string_run(address, text.size(), 0) == -2, "JSON scanner rejects malformed UTF-8");
+    text.fill('a');
+    check(keel_json_scan_string_run(address, text.size(), 0) == -1, "JSON scanner reports unterminated strings");
+}
+
 int main() {
 #if !defined(_WIN32)
     test_chunk_quarantine();
@@ -2525,6 +2551,7 @@ int main() {
     test_chunk_watermark_and_freeze();
     test_chunk_pool_idle_reclaim();
     test_scoped_strings();
+    test_json_string_runs();
     test_coroutine_scoped_arena_churn();
     test_scoped_string_scalar_helpers();
     test_scoped_byte_alignment();

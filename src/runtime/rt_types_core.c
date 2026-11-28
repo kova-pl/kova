@@ -459,13 +459,53 @@ static char json_escape(uint8_t byte) {
     }
 }
 
+static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only) {
+    const uint64_t ones = UINT64_C(0x0101010101010101);
+    const uint64_t high = UINT64_C(0x8080808080808080);
+    size_t pos = 0;
+    while (len - pos >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, text + pos, sizeof(word));
+        const uint64_t quotes = word ^ ('"' * ones);
+        const uint64_t escapes = word ^ ('\\' * ones);
+        /* Stop if any byte is below 0x20, a quote, or a backslash. */
+        const uint64_t stop = ((word - 0x20 * ones) & ~word)
+                            | ((quotes - ones) & ~quotes)
+                            | ((escapes - ones) & ~escapes);
+        if ((stop | (ascii_only ? word : 0)) & high) break;
+        pos += sizeof(word);
+    }
+    while (pos < len) {
+        const uint8_t byte = text[pos];
+        if (byte < 0x20 || byte == '"' || byte == '\\' || (ascii_only && byte >= 0x80)) break;
+        ++pos;
+    }
+    return pos;
+}
+
+KEEL_WASM_ABI int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos) {
+    if (pos < 0 || size < 0 || (uint64_t)size > SIZE_MAX || (!address && size)) return -2;
+    if (pos >= size) return -1;
+    const uint8_t* text = (const uint8_t*)(intptr_t)address;
+    const size_t count = (size_t)(size - pos);
+    const uint8_t* start = text + (size_t)pos;
+    size_t len = json_plain_prefix(start, count, true);
+    if (len < count && start[len] >= 0x80) {
+        size_t remaining = json_plain_prefix(start + len, count - len, false);
+        if (!keel_utf8_validate(start + len, remaining)) return -2;
+        len += remaining;
+    }
+    if (len == count) return -1;
+    if (start[len] < 0x20) return -2;
+    return pos + (int64_t)len;
+}
+
 KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
     const uint8_t* text = keel_str_data(value);
     size_t len = text_length(value);
-    size_t plain = 0;
-    while (plain < len && text[plain] >= 0x20 && text[plain] != '"' && text[plain] != '\\') ++plain;
+    size_t plain = json_plain_prefix(text, len, false);
 
     uint64_t needed = (uint64_t)len + 2 + key;
     for (size_t i = plain; i < len; ++i) {
