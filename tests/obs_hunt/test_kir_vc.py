@@ -160,6 +160,41 @@ class KirVCTest(unittest.TestCase):
         self.assertIn("(v1 < v0)", mlw)
         self.assertIn("(v1 <= v0)", mlw)
 
+    def test_checked_and_wrapping_arithmetic(self):
+        for output in (self.live_output, self.captured_output):
+            for op, limit in [("add", 255), ("sub", -128)]:
+                with self.subTest(op=op, evidence="live" if output is self.live_output else "capture"):
+                    kind = f"arithmetic.checked_{op}"
+                    self.verdict(self.vc(output, f"{op}_guarded", kind), "proved")
+                    model = self.verdict(self.vc(output, f"{op}_weak", kind), "countermodel")
+                    self.assertEqual((model["a"], model["b"]), (limit, 1))
+
+            for function, lhs, expected in [("wrap_add", 127, -128), ("wrap_sub", 0, 255)]:
+                op = function.removeprefix("wrap_")
+                vc = self.vc(output, function, f"arithmetic.wrapping_{op}")
+                self.verdict(vc, "proved")
+                result, = [name for name in vc["symbols"] if name.startswith("wrap_")]
+                self.verdict(vc, "proved", equal("a", lhs), equal("b", 1), equal(result, expected))
+                self.verdict(vc, "infeasible", equal("a", lhs), equal("b", 1),
+                             ["not", equal(result, expected)])
+
+    def test_missing_arithmetic_width_and_mode(self):
+        for field in ("type_ref", "mode"):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(self.captured)
+                function = next(f for f in changed["functions"] if f["name"] == "wrap_add")
+                if field == "type_ref":
+                    function["params"][0].pop("type_ref")
+                else:
+                    function["kir_body"][1][1][1] = ""
+                output = lower_analysis(changed, SOURCE)
+                issue, = [d for d in output.diagnostics if ".wrap_add:" in d["vc_id"]]
+                self.assertEqual(issue["status"], "unsupported")
+                self.assertTrue(issue["reason"]["obligation"].startswith("arithmetic."))
+                self.assertIn({"type_ref": "width_and_signedness", "mode": "overflow_mode"}[field],
+                              issue["reason"]["missing_field"])
+                self.assertFalse(any(".wrap_add:" in vc["id"] for vc in output.vcs))
+
     def test_version_digest_and_missing_endpoint(self):
         changed = copy.deepcopy(self.captured)
         changed["schema"] = "keel.analysis.v2"

@@ -124,6 +124,10 @@ _COMPARE = {
 # Layout and trap conventions of the KIR 2 slice opcodes in llvm_backend.cpp
 # and llvm_templates.inc. Only the recognized slice opcodes select this profile.
 _BOUNDS = {"SLICE_BYTE": "index.bounds", "SLICE_RANGE": "slice.bounds"}
+_INTOPS = {
+    "checked_add": ("checked", "add"), "checked_sub": ("checked", "sub"),
+    "wrapping_add": ("wrapping", "add"), "wrapping_sub": ("wrapping", "sub"),
+}
 _SOURCE_TRIVIA = re.compile(rb'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'', re.S)
 
 
@@ -206,13 +210,13 @@ class _Function:
             raise MissingFact("kir.operation.span")
         return _span(self.source, self.file, first + hits[0].start(), first + hits[0].end())
 
-    def emit(self, kind, path, branches, goal, span):
+    def emit(self, kind, path, branches, goal, span, *, semantics=()):
         origin = self.origin(path, span)
         vc_id = f"{origin['operation_id']}:{kind}"
         if branches:
             path_id = _digest(json.dumps(branches, sort_keys=True).encode())[:16]
             vc_id += f":{path_id}"
-        premises = [*self.semantics, *branches]
+        premises = [*self.semantics, *semantics, *branches]
         self.output.vcs.append({
             "version": 1, "id": vc_id, "scope": "program", "profile": "QF_LIA",
             "origin": origin, "symbols": dict(self.symbols),
@@ -256,6 +260,48 @@ class _Function:
             self.unsupported(failure, path, kind)
             return Value(None)
 
+    def intop(self, term, env, branches, path):
+        kind = "arithmetic.operation"
+        try:
+            if len(term) != 4 or term[1] not in _INTOPS:
+                raise MissingFact("kir.intop.overflow_mode_and_operator")
+            _, spelling, lhs, rhs = term
+            mode, op = _INTOPS[spelling]
+            kind = f"arithmetic.{spelling}"
+            left = self.value(lhs, env, branches, (*path, 2))
+            right = self.value(rhs, env, branches, (*path, 3))
+            lo, hi = _int_limits(left.type_ref, self.report.get("pointer_bytes"))
+            if right.type_ref != left.type_ref or left.expr is None or right.expr is None:
+                raise MissingFact("kir.intop.operand_type_ref")
+            span = self.find_span(_atom_pattern(lhs) + rb"\s*\.\s*" + spelling.encode() +
+                                  rb"\s*\(\s*" + _atom_pattern(rhs) + rb"\s*\)")
+            raw = [op, left.expr, right.expr]
+            if mode == "checked":
+                self.emit(kind, path, branches, _range(raw, lo, hi), span)
+                return Value(f"opt:{left.type_ref}")
+
+            # With two width-bounded operands, add/sub needs at most one
+            # correction by 2**width. Model the machine result by congruence
+            # and representability, then check its exact normalization.
+            modulus = integer(hi - lo + 1)
+            below = ["add", raw, modulus]
+            above = ["sub", raw, modulus]
+            exact = ["ite", ["lt", raw, integer(lo)], below,
+                     ["ite", ["lt", integer(hi), raw], above, raw]]
+            suffix = "_".join(map(str, path))
+            if branches:
+                suffix += "_" + _digest(json.dumps(branches, sort_keys=True).encode())[:16]
+            machine = self.symbol(f"wrap_{suffix}", "Int")
+            relation = ["and", _range(machine, lo, hi),
+                        ["or", ["eq", machine, raw],
+                         ["or", ["eq", machine, below], ["eq", machine, above]]]]
+            premise = _premise("semantics", f"kir:intop:{spelling}:{suffix}", relation)
+            self.emit(kind, path, branches, ["eq", machine, exact], span, semantics=[premise])
+            return Value(left.type_ref, exact)
+        except MissingFact as failure:
+            self.unsupported(failure, path, kind)
+            return Value(None)
+
     def value(self, term, env, branches, path):
         match term:
             case ["var", name] if name in env:
@@ -274,6 +320,10 @@ class _Function:
                 return Value("i64", base.expr)
             case [op, _, *_] if op in _BOUNDS:
                 return self.bounds(term, env, branches, path)
+            case ["intop", *_]:
+                return self.intop(term, env, branches, path)
+            case ["wrap", "none", str(type_ref)] if type_ref.startswith("opt:"):
+                return Value(type_ref)
             case ["bin", op, lhs, rhs] if op in _COMPARE:
                 left = self.value(lhs, env, branches, (*path, 2))
                 # KIR short-circuits these operators.
