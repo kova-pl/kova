@@ -54,6 +54,9 @@ requested `max_entries` bound with `FsError.LimitExceeded`. `ReadDir` is the
 capability's `@unique` snapshot type and cannot be copied. `File` and `Dir`
 remain the opaque token types defined by `std.fs.capability`; their tokens are
 never paths and the backend enforces issuer ownership and close invalidation.
+Removing a directory detaches an already-open handle; later snapshot or sync
+operations through that handle fail with `FsError.InvalidHandle` instead of
+resolving the replacement at the same path.
 
 Append is accepted as an open option for capability compatibility. As required
 by the `Fs` contract, `write_at` is always positional and never inherits an
@@ -61,8 +64,9 @@ append cursor.
 
 ## Durable and Live State
 
-Every node has a live namespace/data view and a durable image. Normal reads and
-writes observe the live view immediately. Durability changes only through:
+Every node has a live namespace/data view and a step-versioned durable image.
+Normal reads and writes observe the live view immediately. Durability changes
+only through:
 
 - `sync_file`: commits pending data and length changes for that inode
 - `sync_dir`: commits namespace metadata in the directory subtree
@@ -74,7 +78,19 @@ crash then loses the name even though the inode data was written.
 
 Data updates are journaled at 4096-byte sector granularity. Each pending
 transaction stores the full post-image of every touched sector and the logical
-length after the write. Multiple writes remain ordered in the journal.
+length after the write. The complete journal is retained so a replay at an
+older step can still see transactions that a later `sync_file` or `flush`
+committed. The per-node durable data step determines which transactions are
+already represented in the selected image.
+
+Metadata commits are applied in operation order. A recovered node is restored
+only when its durable parent chain exists, so an entry whose ancestor was never
+made durable cannot attach itself to a newly recreated directory.
+
+Cross-directory renames are atomic namespace updates. A source-directory sync
+records readiness but keeps the old binding; the rename is published only
+after both source and destination directory scopes have been synced, or after
+`flush`. A rename within one directory commits with that directory's sync.
 
 ## Crash Replay
 
@@ -86,17 +102,20 @@ let recovered = try fs.crash_and_replay(
 )
 ```
 
-`crash_step` is inclusive. The recovered backend starts from the durable image
-and replays pending writes whose step is at most `crash_step`:
+`crash_step` is inclusive. The recovered backend selects the newest durable
+image at or before `crash_step` and replays writes that were not committed for
+their inode in that image:
 
 - pending transactions older than the newest eligible transaction replay fully,
   in journal order
 - the newest pending transaction at or before `crash_step` follows
   `partial_4k_mask`, even when later non-writing operations also precede the
   crash
-- later transactions and all non-durable metadata are dropped
+- later transactions, later durable images, and all non-durable metadata are
+  dropped
 - data committed by `sync_file` or `flush`, and metadata committed by
   `sync_dir` or `flush`, is already durable
+- replay never exposes a commit whose step is later than `crash_step`
 
 Bit `N` of `partial_4k_mask` controls the `N`th 4 KB sector of that newest
 transaction. Mask `0` drops it, and `ALL_4K_SECTORS` replays all of it. With at
@@ -139,9 +158,10 @@ Fault records contain the requested error outcome.
 - The simulator is single-threaded and not a concurrency model.
 - Crash replay models power loss and torn sector visibility, not media
   corruption or arbitrary bit flips.
-- `sync_dir` makes the live namespace in its subtree durable; callers that
-  need a rename to survive should sync the destination directory before
-  relying on the new name.
+- A directory sync commits entries whose parent binding is already durable.
+  Callers must sync both parents of a cross-directory rename before relying on
+  the new name.
 
 See `tests/dwu/069/` for CRUD, confinement, issuer isolation, sector-boundary,
-fault, durability, replay, and atomic-rename coverage.
+fault, historical replay, orphan reachability, stale-handle, durability, and
+atomic-rename coverage.

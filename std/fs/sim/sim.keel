@@ -102,6 +102,7 @@ struct SimNode {
     durable_exists: bool,
     durable_path: String,
     durable_kind: FileKind,
+    durable_data_step: i64,
 }
 
 struct SimFileHandle {
@@ -133,8 +134,25 @@ struct SimPendingWrite {
 struct SimPendingMeta {
     step: i64,
     operation: SimOp,
+    node_id: i64,
     path: String,
     destination: String,
+    source_ready: bool,
+    destination_ready: bool,
+}
+
+struct SimDurableNode {
+    id: i64,
+    path: String,
+    kind: FileKind,
+    data: ByteBuffer,
+    exists: bool,
+    data_step: i64,
+}
+
+struct SimDurableImage {
+    step: i64,
+    nodes: Vec[SimDurableNode],
 }
 
 pub struct SimFs {
@@ -143,6 +161,7 @@ pub struct SimFs {
     caps: FsCapabilities,
     clock: Vec[SimClock],
     nodes: Vec[SimNode],
+    durable_history: Vec[SimDurableImage],
     file_handles: Vec[SimFileHandle],
     dir_handles: Vec[SimDirHandle],
     pending_writes: Vec[SimPendingWrite],
@@ -370,6 +389,7 @@ fn sim_node_new(id: i64, path: String, kind: FileKind) -> Result[SimNode, FsErro
         durable_exists: true,
         durable_path: path,
         durable_kind: kind,
+        durable_data_step: 0,
     })
 }
 
@@ -379,9 +399,127 @@ fn sim_node_destroy(node: SimNode) -> void {
     durable_data.destroy()
 }
 
-fn sim_restore_node(saved: SimNode) -> Result[SimNode, FsError] {
-    let data = try sim_copy_bytes(saved.durable_data)
-    let durable_data = match sim_copy_bytes(saved.durable_data) {
+fn sim_durable_node_destroy(node: SimDurableNode) -> void {
+    node.data.destroy()
+}
+
+fn sim_durable_image_destroy(image: SimDurableImage) -> void {
+    let nodes = image.nodes
+    let mut index = 0
+    while index < nodes.len() {
+        match nodes.get(index) {
+            Some(node) => sim_durable_node_destroy(node),
+            None => {},
+        }
+        index += 1
+    }
+    nodes.destroy()
+}
+
+fn sim_copy_durable_node(source: SimNode) -> Result[SimDurableNode, FsError] {
+    let data = try sim_copy_bytes(source.durable_data)
+    return Ok(SimDurableNode {
+        id: source.id,
+        path: source.durable_path,
+        kind: source.durable_kind,
+        data: data,
+        exists: source.durable_exists,
+        data_step: source.durable_data_step,
+    })
+}
+
+fn sim_capture_durable_image(fs: SimFs, step: i64) -> Result[void, FsError] {
+    let nodes = Vec[SimDurableNode].create()
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let source = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        let saved = sim_copy_durable_node(source) catch |error| {
+            let mut cleanup = 0
+            while cleanup < nodes.len() {
+                match nodes.get(cleanup) {
+                    Some(node) => sim_durable_node_destroy(node),
+                    None => {},
+                }
+                cleanup += 1
+            }
+            nodes.destroy()
+            return Err(error)
+        }
+        nodes.push(saved)
+        index += 1
+    }
+    fs.durable_history.push(SimDurableImage { step: step, nodes: nodes })
+    return Ok(void)
+}
+
+fn sim_durable_image_at(fs: SimFs, step: i64) -> Option[i64] {
+    let mut selected = -1
+    let mut selected_step = -1
+    let mut index = 0
+    while index < fs.durable_history.len() {
+        let image = match fs.durable_history.get(index) {
+            Some(value) => value,
+            None => { break },
+        }
+        if image.step <= step && image.step >= selected_step {
+            selected = index
+            selected_step = image.step
+        }
+        index += 1
+    }
+    if selected < 0 {
+        return None
+    }
+    return Some(selected)
+}
+
+fn sim_snapshot_find_path(image: SimDurableImage, path: String) -> Option[i64] {
+    let mut index = 0
+    while index < image.nodes.len() {
+        let node = match image.nodes.get(index) {
+            Some(value) => value,
+            None => { return None },
+        }
+        if node.exists && node.path == path {
+            return Some(index)
+        }
+        index += 1
+    }
+    return None
+}
+
+fn sim_snapshot_reachable(image: SimDurableImage, node: SimDurableNode) -> bool {
+    if !node.exists {
+        return false
+    }
+    let mut current = node.path
+    while current != "." {
+        let parent = sim_parent_path(current)
+        if parent == "." {
+            return true
+        }
+        let parent_index = match sim_snapshot_find_path(image, parent) {
+            Some(value) => value,
+            None => { return false },
+        }
+        let parent_node = match image.nodes.get(parent_index) {
+            Some(value) => value,
+            None => { return false },
+        }
+        if parent_node.kind != FileKind.Directory {
+            return false
+        }
+        current = parent
+    }
+    return true
+}
+
+fn sim_restore_snapshot_node(saved: SimDurableNode) -> Result[SimNode, FsError] {
+    let data = try sim_copy_bytes(saved.data)
+    let durable_data = match sim_copy_bytes(saved.data) {
         Ok(value) => value,
         Err(error) => {
             data.destroy()
@@ -390,14 +528,15 @@ fn sim_restore_node(saved: SimNode) -> Result[SimNode, FsError] {
     }
     return Ok(SimNode {
         id: saved.id,
-        path: saved.durable_path,
-        kind: saved.durable_kind,
+        path: saved.path,
+        kind: saved.kind,
         data: data,
         durable_data: durable_data,
         removed: false,
         durable_exists: true,
-        durable_path: saved.durable_path,
-        durable_kind: saved.durable_kind,
+        durable_path: saved.path,
+        durable_kind: saved.kind,
+        durable_data_step: saved.data_step,
     })
 }
 
@@ -537,7 +676,19 @@ impl SimFs {
     }
 
     pub fn pending_write_count(self) -> i64 {
-        return self.pending_writes.len()
+        let mut total = 0
+        let mut index = 0
+        while index < self.pending_writes.len() {
+            let record = match self.pending_writes.get(index) {
+                Some(value) => value,
+                None => { break },
+            }
+            if record.step > sim_node_durable_step(self, record.node_id) {
+                total += 1
+            }
+            index += 1
+        }
+        return total
     }
 
     pub fn pending_metadata_count(self) -> i64 {
@@ -552,7 +703,9 @@ impl SimFs {
                 Some(value) => value,
                 None => { break },
             }
-            total += record.sectors.len()
+            if record.step > sim_node_durable_step(self, record.node_id) {
+                total += record.sectors.len()
+            }
             index += 1
         }
         return total
@@ -574,14 +727,28 @@ impl SimFs {
             return Err(FsError.InvalidOptions)
         }
         let mut recovered = try SimFs.create_unique(seed, self.caps)
+        let image_index = match sim_durable_image_at(self, crash_step) {
+            Some(value) => value,
+            None => {
+                recovered.destroy()
+                return Err(FsError.InvalidOptions)
+            },
+        }
+        let image = match self.durable_history.get(image_index) {
+            Some(value) => value,
+            None => {
+                recovered.destroy()
+                return Err(FsError.InvalidOptions)
+            },
+        }
         let mut index = 0
-        while index < self.nodes.len() {
-            let node = match self.nodes.get(index) {
+        while index < image.nodes.len() {
+            let saved = match image.nodes.get(index) {
                 Some(value) => value,
                 None => { break },
             }
-            if node.durable_exists && node.id != 1 {
-                let restored = sim_restore_node(node) catch |error| {
+            if saved.id != 1 && sim_snapshot_reachable(image, saved) {
+                let restored = sim_restore_snapshot_node(saved) catch |error| {
                     recovered.destroy()
                     return Err(error)
                 }
@@ -598,7 +765,18 @@ impl SimFs {
                 None => { break },
             }
             if record.step <= crash_step && record.step > last_pending_step {
-                last_pending_step = record.step
+                match sim_find_id(recovered, record.node_id) {
+                    Some(node_index) => {
+                        let node = match recovered.nodes.get(node_index) {
+                            Some(value) => value,
+                            None => { break },
+                        }
+                        if record.step > node.durable_data_step {
+                            last_pending_step = record.step
+                        }
+                    },
+                    None => {},
+                }
             }
             cutoff_index += 1
         }
@@ -610,16 +788,20 @@ impl SimFs {
                 None => { break },
             }
             if record.step <= crash_step {
-                let mask = if record.step < last_pending_step {
-                    ALL_4K_SECTORS
-                } else {
-                    partial_4k_mask
-                }
                 match sim_find_id(recovered, record.node_id) {
                     Some(node_index) => {
                         let mut node = match recovered.nodes.get(node_index) {
                             Some(value) => value,
                             None => { break },
+                        }
+                        if record.step <= node.durable_data_step {
+                            replay_index += 1
+                            continue
+                        }
+                        let mask = if record.step < last_pending_step {
+                            ALL_4K_SECTORS
+                        } else {
+                            partial_4k_mask
                         }
                         sim_apply_record(node.data, record, mask) catch |error| {
                             recovered.destroy()
@@ -649,6 +831,7 @@ impl SimFs {
             node.durable_exists = true
             node.durable_path = node.path
             node.durable_kind = node.kind
+            node.durable_data_step = crash_step
             let _ = recovered.nodes.set(index, node)
             index += 1
         }
@@ -670,6 +853,10 @@ impl SimFs {
         recovered_clock.next_tx = source_clock.next_tx
         recovered_clock.crashed = false
         sim_store_clock(recovered, recovered_clock)
+        sim_capture_durable_image(recovered, crash_step) catch |error| {
+            recovered.destroy()
+            return Err(error)
+        }
         let replay_step = sim_begin(recovered, SimOp.CrashReplay, "") catch |error| {
             recovered.destroy()
             return Err(error)
@@ -688,6 +875,7 @@ impl SimFs {
             identity: identity,
             clock: clock,
             nodes: nodes,
+            durable_history: durable_history,
             file_handles: file_handles,
             dir_handles: dir_handles,
             pending_writes: pending_writes,
@@ -712,6 +900,14 @@ impl SimFs {
             }
             index += 1
         }
+        index = 0
+        while index < durable_history.len() {
+            match durable_history.get(index) {
+                Some(image) => sim_durable_image_destroy(image),
+                None => {},
+            }
+            index += 1
+        }
         file_handles.destroy()
         dir_handles.destroy()
         pending_writes.destroy()
@@ -720,6 +916,7 @@ impl SimFs {
         log.destroy()
         clock.destroy()
         nodes.destroy()
+        durable_history.destroy()
         if identity != 0 {
             __free_state(identity)
         }
@@ -750,19 +947,25 @@ fn sim_create(
         next_tx: 1,
         crashed: false,
     })
-    return Ok(SimFs {
+    let mut created = SimFs {
         issuer: issuer,
         identity: identity,
         caps: caps,
         clock: clock,
         nodes: nodes,
+        durable_history: Vec[SimDurableImage].create(),
         file_handles: Vec[SimFileHandle].create(),
         dir_handles: Vec[SimDirHandle].create(),
         pending_writes: Vec[SimPendingWrite].create(),
         pending_meta: Vec[SimPendingMeta].create(),
         faults: Vec[SimFaultRule].create(),
         log: Vec[SimOpRecord].create(),
-    })
+    }
+    sim_capture_durable_image(created, 0) catch |error| {
+        created.destroy()
+        return Err(error)
+    }
+    return Ok(created)
 }
 
 fn sim_hash_i64(hash: u64, value: i64) -> u64 {
@@ -875,6 +1078,18 @@ fn sim_find_id(fs: SimFs, id: i64) -> Option[i64] {
         index += 1
     }
     return None
+}
+
+fn sim_node_durable_step(fs: SimFs, id: i64) -> i64 {
+    let index = match sim_find_id(fs, id) {
+        Some(value) => value,
+        None => { return 0 },
+    }
+    let node = match fs.nodes.get(index) {
+        Some(value) => value,
+        None => { return 0 },
+    }
+    return node.durable_data_step
 }
 
 fn sim_walk(fs: SimFs, path: String) -> Result[i64, FsError] {
@@ -1037,6 +1252,9 @@ fn sim_dir_node_index(fs: SimFs, dir: Dir) -> Result[i64, FsError] {
     if node.kind != FileKind.Directory {
         return Err(FsError.NotADirectory)
     }
+    if node.removed {
+        return Err(FsError.InvalidHandle)
+    }
     return Ok(node_index)
 }
 
@@ -1060,14 +1278,18 @@ fn sim_push_meta(
     fs: SimFs,
     step: i64,
     operation: SimOp,
+    node_id: i64,
     path: String,
     destination: String,
 ) -> void {
     fs.pending_meta.push(SimPendingMeta {
         step: step,
         operation: operation,
+        node_id: node_id,
         path: path,
         destination: destination,
+        source_ready: false,
+        destination_ready: false,
     })
 }
 
@@ -1250,65 +1472,182 @@ fn sim_commit_writes_for_node(fs: SimFs, node_index: i64) -> Result[void, FsErro
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
+    let commit_step = sim_clock(fs).step
+    let mut durable = try sim_copy_bytes(node.durable_data)
     let mut index = 0
     while index < fs.pending_writes.len() {
         let record = match fs.pending_writes.get(index) {
             Some(value) => value,
             None => { break },
         }
-        if record.node_id == node.id {
-            try sim_apply_record(node.durable_data, record, ALL_4K_SECTORS)
-            let removed = match fs.pending_writes.remove(index) {
-                Some(value) => value,
-                None => { return Err(FsError.InvalidHandle) },
+        if record.node_id == node.id && record.step > node.durable_data_step {
+            sim_apply_record(durable, record, ALL_4K_SECTORS) catch |error| {
+                durable.destroy()
+                return Err(error)
             }
-            sim_pending_write_destroy(removed)
-        } else {
-            index += 1
         }
+        index += 1
     }
+    let previous_durable = node.durable_data
+    node.durable_data = durable
+    node.durable_data_step = commit_step
     let _ = fs.nodes.set(node_index, node)
+    previous_durable.destroy()
     return Ok(void)
 }
 
-fn sim_sync_metadata(fs: SimFs, scope: String) -> void {
+fn sim_durable_directory_exists(fs: SimFs, path: String) -> bool {
+    if path == "." {
+        return true
+    }
+    let mut index = 0
+    while index < fs.nodes.len() {
+        let node = match fs.nodes.get(index) {
+            Some(value) => value,
+            None => { return false },
+        }
+        if node.durable_exists && node.durable_path == path &&
+        node.kind == FileKind.Directory {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn sim_commit_durable_node(fs: SimFs, node_id: i64, path: String) -> bool {
+    let node_index = match sim_find_id(fs, node_id) {
+        Some(value) => value,
+        None => { return false },
+    }
+    let mut node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return false },
+    }
+    if node.removed {
+        return false
+    }
+    node.durable_exists = true
+    node.durable_path = path
+    node.durable_kind = node.kind
+    let _ = fs.nodes.set(node_index, node)
+    return true
+}
+
+fn sim_remove_durable_node(fs: SimFs, node_id: i64) -> bool {
+    let node_index = match sim_find_id(fs, node_id) {
+        Some(value) => value,
+        None => { return false },
+    }
+    let mut node = match fs.nodes.get(node_index) {
+        Some(value) => value,
+        None => { return false },
+    }
+    node.durable_exists = false
+    let _ = fs.nodes.set(node_index, node)
+    return true
+}
+
+fn sim_rewrite_durable_paths(
+    fs: SimFs,
+    source: String,
+    destination: String,
+) -> void {
     let mut index = 0
     while index < fs.nodes.len() {
         let mut node = match fs.nodes.get(index) {
             Some(value) => value,
             None => { break },
         }
-        if !node.removed && sim_path_under(node.path, scope) {
-            node.durable_exists = true
-            node.durable_path = node.path
-            node.durable_kind = node.kind
-            let _ = fs.nodes.set(index, node)
-        } else if node.durable_exists &&
-        sim_path_under(node.durable_path, scope) {
-            node.durable_exists = false
-            let _ = fs.nodes.set(index, node)
+        if node.durable_exists {
+            match sim_rewrite_path(node.durable_path, source, destination) {
+                Some(value) => {
+                    node.durable_path = value
+                    let _ = fs.nodes.set(index, node)
+                },
+                None => {},
+            }
         }
         index += 1
     }
+}
 
-    let mut meta_index = 0
-    while meta_index < fs.pending_meta.len() {
-        let record = match fs.pending_meta.get(meta_index) {
+fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsError] {
+    let mut index = 0
+    while index < fs.pending_meta.len() {
+        let record = match fs.pending_meta.get(index) {
             Some(value) => value,
             None => { break },
         }
-        let covered = sim_path_under(record.path, scope) ||
-        (record.operation == SimOp.Rename && sim_path_under(record.destination, scope))
-        if covered {
-            let _ = fs.pending_meta.remove(meta_index)
+        let mut updated = record
+        let mut commit = false
+        if record.operation == SimOp.Rename {
+            let source_parent = sim_parent_path(record.path)
+            let destination_parent = sim_parent_path(record.destination)
+            if sim_path_under(source_parent, scope) {
+                updated.source_ready = true
+            }
+            if sim_path_under(destination_parent, scope) {
+                updated.destination_ready = true
+            }
+            if updated.source_ready && updated.destination_ready &&
+            sim_durable_directory_exists(fs, destination_parent) {
+                let source_index = match sim_find_id(fs, record.node_id) {
+                    Some(value) => value,
+                    None => {
+                        index += 1
+                        continue
+                    },
+                }
+                let source_node = match fs.nodes.get(source_index) {
+                    Some(value) => value,
+                    None => {
+                        index += 1
+                        continue
+                    },
+                }
+                if source_node.durable_exists &&
+                source_node.durable_path == record.path {
+                    sim_rewrite_durable_paths(fs, record.path, record.destination)
+                    commit = true
+                }
+            }
         } else {
-            meta_index += 1
+            let own_entry = record.path == scope
+            let covered = !own_entry && sim_path_under(record.path, scope)
+            if covered {
+                let parent = sim_parent_path(record.path)
+                if sim_durable_directory_exists(fs, parent) {
+                    commit = match record.operation {
+                        SimOp.Open => {
+                            sim_commit_durable_node(fs, record.node_id, record.path)
+                        },
+                        SimOp.CreateDir => {
+                            sim_commit_durable_node(fs, record.node_id, record.path)
+                        },
+                        SimOp.RemoveFile => {
+                            sim_remove_durable_node(fs, record.node_id)
+                        },
+                        SimOp.RemoveDir => {
+                            sim_remove_durable_node(fs, record.node_id)
+                        },
+                        _ => false,
+                    }
+                }
+            }
+        }
+        if commit {
+            let _ = fs.pending_meta.remove(index)
+        } else {
+            let _ = fs.pending_meta.set(index, updated)
+            index += 1
         }
     }
+    return sim_capture_durable_image(fs, step)
 }
 
 fn sim_flush_impl(fs: SimFs) -> Result[void, FsError] {
-    sim_sync_metadata(fs, ".")
+    let commit_step = sim_clock(fs).step
     let mut index = 0
     while index < fs.nodes.len() {
         let mut node = match fs.nodes.get(index) {
@@ -1323,21 +1662,13 @@ fn sim_flush_impl(fs: SimFs) -> Result[void, FsError] {
             let previous_durable = node.durable_data
             node.durable_data = durable
             previous_durable.destroy()
+            node.durable_data_step = commit_step
         }
         let _ = fs.nodes.set(index, node)
         index += 1
     }
-    index = 0
-    while index < fs.pending_writes.len() {
-        match fs.pending_writes.get(index) {
-            Some(record) => sim_pending_write_destroy(record),
-            None => {},
-        }
-        index += 1
-    }
-    fs.pending_writes.clear()
     fs.pending_meta.clear()
-    return Ok(void)
+    return sim_capture_durable_image(fs, commit_step)
 }
 
 fn sim_open_impl(
@@ -1402,7 +1733,7 @@ fn sim_open_impl(
             created.durable_exists = false
             fs.nodes.push(created)
             node_index = fs.nodes.len() - 1
-            sim_push_meta(fs, step, SimOp.Open, relative, "")
+            sim_push_meta(fs, step, SimOp.Open, id, relative, "")
         },
     }
     let node = match fs.nodes.get(node_index) {
@@ -1555,7 +1886,7 @@ fn sim_create_dir_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, FsE
     let mut created = try sim_node_new(id, relative, FileKind.Directory)
     created.durable_exists = false
     fs.nodes.push(created)
-    sim_push_meta(fs, step, SimOp.CreateDir, relative, "")
+    sim_push_meta(fs, step, SimOp.CreateDir, id, relative, "")
     return Ok(void)
 }
 
@@ -1577,7 +1908,7 @@ fn sim_remove_file_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, Fs
     }
     node.removed = true
     let _ = fs.nodes.set(index, node)
-    sim_push_meta(fs, step, SimOp.RemoveFile, relative, "")
+    sim_push_meta(fs, step, SimOp.RemoveFile, node.id, relative, "")
     return Ok(void)
 }
 
@@ -1618,7 +1949,7 @@ fn sim_remove_dir_impl(fs: SimFs, step: i64, path: PathView) -> Result[void, FsE
     }
     node.removed = true
     let _ = fs.nodes.set(index, node)
-    sim_push_meta(fs, step, SimOp.RemoveDir, relative, "")
+    sim_push_meta(fs, step, SimOp.RemoveDir, node.id, relative, "")
     return Ok(void)
 }
 
@@ -1678,7 +2009,7 @@ fn sim_rename_impl(
         }
         cursor += 1
     }
-    sim_push_meta(fs, step, SimOp.Rename, source, destination)
+    sim_push_meta(fs, step, SimOp.Rename, source_node.id, source, destination)
     return Ok(void)
 }
 
@@ -1797,7 +2128,8 @@ fn sim_sync_file_impl(fs: SimFs, file: File) -> Result[void, FsError] {
         return Err(FsError.Unsupported)
     }
     let index = try sim_file_node_index(fs, file, false, false)
-    return sim_commit_writes_for_node(fs, index)
+    try sim_commit_writes_for_node(fs, index)
+    return sim_capture_durable_image(fs, sim_clock(fs).step)
 }
 
 fn sim_sync_dir_impl(fs: SimFs, dir: Dir) -> Result[void, FsError] {
@@ -1809,8 +2141,7 @@ fn sim_sync_dir_impl(fs: SimFs, dir: Dir) -> Result[void, FsError] {
         Some(value) => value,
         None => { return Err(FsError.InvalidHandle) },
     }
-    sim_sync_metadata(fs, node.path)
-    return Ok(void)
+    return sim_sync_metadata(fs, node.path, sim_clock(fs).step)
 }
 
 fn sim_close_file_impl(fs: SimFs, file: File) -> Result[void, FsError] {

@@ -749,6 +749,29 @@ fn check_crash_after_sync() -> void {
     flushed.destroy()
 }
 
+fn check_historical_replay() -> void {
+    let fs = crash_baseline(8021)
+    defer fs.destroy()
+    let baseline_step = fs.current_step()
+    let file = expect_file(
+        fs.open(PathView.posix("crash.bin"), OpenOptions.read_write()),
+    )
+    let patch = filled_bytes(70, 12)
+    assert_eq(expect_i64(fs.write_at(file, 0, patch)), 12)
+    patch.destroy()
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+    assert_eq(fs.current_step() > baseline_step, true)
+
+    let historical = expect_sim(
+        fs.crash_and_replay(8021, baseline_step, ALL_4K_SECTORS),
+    )
+    let bytes = read_whole(historical, "crash.bin", SECTOR_BYTES * 2)
+    verify_fill(bytes, 0, SECTOR_BYTES * 2, 65)
+    bytes.destroy()
+    historical.destroy()
+}
+
 fn check_namespace_durability() -> void {
     let fs = expect_sim(SimFs.create(8051))
     defer fs.destroy()
@@ -808,6 +831,40 @@ fn check_namespace_durability() -> void {
         FsError.NotFound,
     )
     removed.destroy()
+}
+
+fn check_orphan_reachability() -> void {
+    let fs = expect_sim(SimFs.create(8061))
+    defer fs.destroy()
+    expect_void(fs.create_dir(PathView.posix("outer")))
+    expect_void(fs.create_dir(PathView.posix("outer/inner")))
+    let file = expect_file(
+        fs.open(PathView.posix("outer/inner/file.txt"), OpenOptions.create_new()),
+    )
+    let content = text_bytes("orphan")
+    assert_eq(expect_i64(fs.write_at(file, 0, content)), 6)
+    content.destroy()
+    expect_void(fs.sync_file(file))
+    expect_void(fs.close_file(file))
+    let inner = expect_dir(fs.open_dir(PathView.posix("outer/inner")))
+    expect_void(fs.sync_dir(inner))
+    expect_void(fs.close_dir(inner))
+    let crash_step = fs.current_step()
+
+    let recovered = expect_sim(
+        fs.crash_and_replay(8061, crash_step, ALL_4K_SECTORS),
+    )
+    expect_error(recovered.open_dir(PathView.posix("outer")), FsError.NotFound)
+    expect_error(
+        recovered.open(PathView.posix("outer/inner/file.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    expect_void(recovered.create_dir(PathView.posix("outer")))
+    expect_error(
+        recovered.open_dir(PathView.posix("outer/inner")),
+        FsError.NotFound,
+    )
+    recovered.destroy()
 }
 
 fn check_truncate_replay() -> void {
@@ -950,6 +1007,96 @@ fn check_atomic_rename() -> void {
     dir_after.destroy()
 }
 
+fn check_cross_directory_rename() -> void {
+    let fs = expect_sim(SimFs.create(8121))
+    defer fs.destroy()
+    expect_void(fs.create_dir(PathView.posix("src")))
+    expect_void(fs.create_dir(PathView.posix("dst")))
+    create_text_file(fs, "src/item.txt", "payload")
+    expect_void(fs.flush())
+    expect_void(
+        fs.rename(PathView.posix("src/item.txt"), PathView.posix("dst/item.txt")),
+    )
+    assert_eq(fs.pending_metadata_count(), 1)
+
+    let source = expect_dir(fs.open_dir(PathView.posix("src")))
+    expect_void(fs.sync_dir(source))
+    expect_void(fs.close_dir(source))
+    assert_eq(fs.pending_metadata_count(), 1)
+    let source_step = fs.current_step()
+    let source_replay = expect_sim(
+        fs.crash_and_replay(8121, source_step, ALL_4K_SECTORS),
+    )
+    assert_eq(file_text(source_replay, "src/item.txt", 16), "payload")
+    expect_error(
+        source_replay.open(PathView.posix("dst/item.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    source_replay.destroy()
+
+    let destination = expect_dir(fs.open_dir(PathView.posix("dst")))
+    expect_void(fs.sync_dir(destination))
+    expect_void(fs.close_dir(destination))
+    assert_eq(fs.pending_metadata_count(), 0)
+    let destination_step = fs.current_step()
+    let destination_replay = expect_sim(
+        fs.crash_and_replay(8121, destination_step, ALL_4K_SECTORS),
+    )
+    expect_error(
+        destination_replay.open(PathView.posix("src/item.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    assert_eq(file_text(destination_replay, "dst/item.txt", 16), "payload")
+    destination_replay.destroy()
+}
+
+fn check_rename_before_parent_sync() -> void {
+    let fs = expect_sim(SimFs.create(8126))
+    defer fs.destroy()
+    expect_void(fs.create_dir(PathView.posix("pending")))
+    create_text_file(fs, "pending/a.txt", "moved")
+    expect_void(
+        fs.rename(
+            PathView.posix("pending/a.txt"),
+            PathView.posix("pending/b.txt"),
+        ),
+    )
+    let root = expect_dir(fs.open_dir(PathView.posix(".")))
+    expect_void(fs.sync_dir(root))
+    expect_void(fs.close_dir(root))
+    assert_eq(fs.pending_metadata_count(), 0)
+    let sync_step = fs.current_step()
+
+    let recovered = expect_sim(
+        fs.crash_and_replay(8126, sync_step, ALL_4K_SECTORS),
+    )
+    expect_error(
+        recovered.open(PathView.posix("pending/a.txt"), OpenOptions.read_only()),
+        FsError.NotFound,
+    )
+    assert_eq(file_text(recovered, "pending/b.txt", 16), "moved")
+    recovered.destroy()
+}
+
+fn check_directory_handle_identity() -> void {
+    let fs = expect_sim(SimFs.create(8131))
+    defer fs.destroy()
+    expect_void(fs.create_dir(PathView.posix("slot")))
+    let stale = expect_dir(fs.open_dir(PathView.posix("slot")))
+    expect_void(fs.remove_dir(PathView.posix("slot")))
+    expect_void(fs.create_dir(PathView.posix("slot")))
+    create_text_file(fs, "slot/child.txt", "replacement")
+
+    expect_error(fs.read_dir(stale, 2), FsError.InvalidHandle)
+    expect_error(fs.sync_dir(stale), FsError.InvalidHandle)
+    let current = expect_dir(fs.open_dir(PathView.posix("slot")))
+    let mut entries = expect_entries(fs.read_dir(current, 1))
+    expect_entry(entries.next(), "child.txt")
+    entries.destroy()
+    expect_void(fs.close_dir(current))
+    expect_void(fs.close_dir(stale))
+}
+
 fn main() -> i64 {
     check_capabilities_and_prng()
     check_crud()
@@ -961,10 +1108,15 @@ fn main() -> i64 {
     check_4k_alignment()
     check_crash_before_sync()
     check_crash_after_sync()
+    check_historical_replay()
     check_namespace_durability()
+    check_orphan_reachability()
     check_truncate_replay()
     check_truncate_then_extend_replay()
     check_atomic_rename()
+    check_cross_directory_rename()
+    check_rename_before_parent_sync()
+    check_directory_handle_identity()
     println("dwu-069 fs sim crash replay PASS")
     return 0
 }
