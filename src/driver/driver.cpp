@@ -3046,6 +3046,8 @@ thread_local std::string host_project_error;
 struct FrontendCachePackage {
     std::string name;
     std::vector<std::string> files;
+    std::string imports;
+    std::string surface_digest;
     std::string bmeta_digest;
     std::string semantic_fingerprint;
     std::vector<std::string> functions;
@@ -3057,19 +3059,28 @@ struct FrontendCacheEntry {
     std::vector<std::pair<std::string, std::string>> files;
     std::vector<std::string> loaded;
     std::vector<FrontendCachePackage> packages;
+    std::vector<std::string> shadowed_builtins;
     std::string kir_digest;
     std::string kir;
+    bool patchable = true;
 };
 
 struct FrontendKirSegment {
     bool function = false;
     std::string name;
-    std::vector<std::string> lines;
+    std::vector<std::string_view> lines;
 };
 
 struct ParsedFrontendKir {
     std::vector<FrontendKirSegment> segments;
     std::unordered_map<std::string, size_t> blocks;
+};
+
+struct FrontendPatch {
+    std::string file;
+    std::string absolute;
+    std::string digest;
+    const FrontendCachePackage* package;
 };
 
 struct FrontendCacheSession {
@@ -3088,10 +3099,13 @@ struct FrontendCacheSession {
     bool base_valid = false;
     bool cacheable = true;
     std::vector<FrontendCachePackage> pending_packages;
-    int mode = 0;  // 0 = miss, 1 = whole-KIR hit, 2 = one-package patch
-    std::string changed_file;
-    std::string changed_absolute;
-    std::string changed_package;
+    std::unordered_map<std::string, std::string> imports_by_source;
+    std::unordered_map<std::string, std::string> surfaces_by_source;
+    std::unordered_map<std::string, std::string> source_by_display;
+    int mode = 0;  // 0 = miss, 1 = whole KIR available, 2 = package patch
+    std::vector<FrontendPatch> patches;
+    size_t next_patch = 0;
+    bool patch_used_shadowed_builtin = false;
     uint64_t whole_hits = 0;
     uint64_t patch_hits = 0;
     uint64_t package_hits = 0;
@@ -3782,6 +3796,15 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
         render_json_string(out, digest);
         out.push_back('}');
     }
+    out += "],\"patchable\":";
+    out += entry.patchable ? "1" : "0";
+    out += ",\"shadowed_builtins\":[";
+    first = true;
+    for (const auto& name : entry.shadowed_builtins) {
+        if (!first) out.push_back(',');
+        first = false;
+        render_json_string(out, name);
+    }
     out += "],\"packages\":[";
     first = true;
     for (const auto& package : entry.packages) {
@@ -3796,7 +3819,11 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
             first_file = false;
             render_json_string(out, file);
         }
-        out += "],\"bmeta\":";
+        out += "],\"imports\":";
+        render_json_string(out, package.imports);
+        out += ",\"surface\":";
+        render_json_string(out, package.surface_digest);
+        out += ",\"bmeta\":";
         render_json_string(out, package.bmeta_digest);
         out += ",\"semantic\":";
         render_json_string(out, package.semantic_fingerprint);
@@ -3830,6 +3857,10 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
         }
         entry.key = root.at("key").text();
         entry.kir_digest = root.at("kir").text();
+        const auto& shadowed_builtins = root.at("shadowed_builtins");
+        entry.patchable = std::holds_alternative<sema::Json::Array>(shadowed_builtins.value) &&
+            root.at("patchable").number<int64_t>().value_or(0) == 1;
+        entry.shadowed_builtins = json_strings(shadowed_builtins);
         entry.loaded = json_strings(root.at("loaded"));
         if (entry.loaded.empty()) return false;
         for (const auto& item : root.at("files").items())
@@ -3838,6 +3869,8 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
             FrontendCachePackage package;
             package.name = item.at("name").text();
             package.files = json_strings(item.at("files"));
+            package.imports = item.at("imports").text();
+            package.surface_digest = item.at("surface").text();
             package.bmeta_digest = item.at("bmeta").text();
             package.semantic_fingerprint = item.at("semantic").text();
             package.functions = json_strings(item.at("functions"));
@@ -4148,8 +4181,8 @@ std::string compose_frontend_key(std::string_view compiler, std::string_view opt
     return build::blake3_hex(material);
 }
 
-std::vector<std::string> split_lines(std::string_view text) {
-    std::vector<std::string> lines;
+std::vector<std::string_view> split_lines(std::string_view text) {
+    std::vector<std::string_view> lines;
     size_t start = 0;
     while (start < text.size()) {
         const auto end = text.find('\n', start);
@@ -4176,7 +4209,7 @@ bool parse_frontend_kir(std::string_view text, ParsedFrontendKir& parsed, std::s
         FrontendKirSegment segment;
         segment.function = true;
         const auto name_end = lines[i].find_first_of(" \t", 3);
-        segment.name = lines[i].substr(3, name_end == std::string::npos ? std::string::npos : name_end - 3);
+        segment.name = lines[i].substr(3, name_end == std::string_view::npos ? name_end : name_end - 3);
         if (segment.name.empty()) {
             error = "KIR function has an empty name";
             return false;
@@ -4200,22 +4233,6 @@ bool parse_frontend_kir(std::string_view text, ParsedFrontendKir& parsed, std::s
     return true;
 }
 
-std::string render_frontend_kir(const ParsedFrontendKir& parsed) {
-    std::string out;
-    size_t size = 0;
-    for (const auto& segment : parsed.segments) {
-        for (const auto& line : segment.lines) size += line.size() + 1;
-    }
-    out.reserve(size);
-    for (const auto& segment : parsed.segments) {
-        for (const auto& line : segment.lines) {
-            out += line;
-            out.push_back('\n');
-        }
-    }
-    return out;
-}
-
 // KIR renames compiler-generated locals (`$closure.N`, `$tmp.N`). The ids come
 // from program-global counters, so a single-package compile numbers them
 // differently from a whole-program compile. Any injective renaming is
@@ -4224,6 +4241,7 @@ std::string render_frontend_kir(const ParsedFrontendKir& parsed) {
 template <typename Callback>
 void for_each_generated_token(std::string_view text, std::string_view prefix,
                               Callback&& callback) {
+    if (!text.contains(prefix)) return;
     size_t position = 0;
     bool quoted = false;
     while (position < text.size()) {
@@ -4258,14 +4276,14 @@ bool text_has_generated_token(std::string_view text, std::string_view prefix) {
     return found;
 }
 
-std::vector<std::string> collected_generated_tokens(const std::vector<std::string>& lines,
+std::vector<std::string> collected_generated_tokens(const std::vector<std::string_view>& lines,
                                                     std::string_view prefix) {
     std::vector<std::string> tokens;
     std::unordered_set<std::string> seen;
     for (const auto& line : lines) {
         for_each_generated_token(line, prefix, [&](size_t begin, size_t end) {
-            if (seen.insert(line.substr(begin, end - begin)).second)
-                tokens.push_back(line.substr(begin, end - begin));
+            if (seen.emplace(line.substr(begin, end - begin)).second)
+                tokens.emplace_back(line.substr(begin, end - begin));
         });
     }
     return tokens;
@@ -4296,7 +4314,7 @@ std::string replace_closure_tokens(
 // rename is injective. A body edit that changes the temporary count keeps the
 // single-package ids, which are still unique inside the function.
 std::unordered_map<std::string, std::string> temporary_mapping(
-    const std::vector<std::string>& base_lines, const std::vector<std::string>& new_lines) {
+    const std::vector<std::string_view>& base_lines, const std::vector<std::string_view>& new_lines) {
     std::unordered_map<std::string, std::string> mapping;
     const auto base = collected_generated_tokens(base_lines, "$tmp.");
     const auto fresh = collected_generated_tokens(new_lines, "$tmp.");
@@ -4315,6 +4333,30 @@ bool frontend_debug_enabled() {
 
 void frontend_debug(std::string_view message) {
     if (frontend_debug_enabled()) std::cerr << "[frontend-cache] " << message << '\n';
+}
+
+// Metadata emits EXT with the same types as FN, but without parameter names.
+bool frontend_extern_matches(std::string_view ext, std::string_view definition) {
+    size_t depth = 0;
+    size_t start = 3;
+    int operand = 0;
+    std::string signature = "EXT";
+    for (size_t i = start; i <= definition.size(); ++i) {
+        const char ch = i == definition.size() ? ' ' : definition[i];
+        if (ch == '(' || ch == '[') ++depth;
+        if (ch == ')' || ch == ']') --depth;
+        if (ch != ' ' || depth != 0) continue;
+        auto token = definition.substr(start, i - start);
+        if (operand++ >= 2) {
+            const auto colon = token.find(':');
+            if (colon == token.npos) return false;
+            token.remove_prefix(colon + 1);
+        }
+        signature.push_back(' ');
+        signature += token;
+        start = i + 1;
+    }
+    return signature == ext;
 }
 
 bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
@@ -4376,16 +4418,14 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     // Every non-function directive emitted by the single-package compile must
     // already exist verbatim in the cached whole-program KIR. Otherwise a
     // private aggregate/layout change would leave stale declarations behind.
-    std::unordered_map<std::string, int64_t> base_directives;
-    std::unordered_set<std::string> base_function_names;
+    std::unordered_map<std::string_view, int64_t> base_directives;
     for (const auto& segment : base.segments) {
         if (segment.function) {
-            base_function_names.insert(segment.name);
             continue;
         }
         for (const auto& line : segment.lines) ++base_directives[line];
     }
-    std::unordered_map<std::string, int64_t> new_directives;
+    std::unordered_map<std::string_view, int64_t> new_directives;
     for (const auto& segment : changed.segments) {
         if (segment.function) continue;
         for (const auto& line : segment.lines) {
@@ -4396,14 +4436,16 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
             // Metadata turns every imported function definition into an extern
             // declaration (`EXT name ret params`), which omits parameter names
             // and so never matches the cached `FN` header textually. Accept it
-            // when the cached KIR defines a function with that name.
+            // only if it agrees with the cached definition's signature.
             if (line.starts_with("EXT ")) {
                 const auto space = line.find(' ', 4);
                 const auto name = line.substr(
                     4, space == std::string::npos ? std::string::npos : space - 4);
-                if (base_function_names.contains(name)) continue;
+                const auto def = base.blocks.find(std::string(name));
+                if (def != base.blocks.end() &&
+                    frontend_extern_matches(line, base.segments[def->second].lines.front())) continue;
             }
-            error = "patched KIR introduced new directive `" + line + "`";
+            error = "patched KIR introduced new directive `" + std::string(line) + "`";
             return false;
         }
     }
@@ -4465,7 +4507,7 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     // through their own bodies.
     std::vector<std::string> new_closures;
     std::unordered_set<std::string> seen_closures;
-    const auto collect_closures = [&](const std::vector<std::string>& lines) {
+    const auto collect_closures = [&](const std::vector<std::string_view>& lines) {
         for (const auto& line : lines) {
             for_each_generated_token(line, "$closure.", [&](size_t begin, size_t end) {
                 const std::string token(line.substr(begin, end - begin));
@@ -4497,67 +4539,34 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     for (size_t i = 0; i < new_closures.size(); ++i)
         closure_mapping.emplace(new_closures[i], old_changed_closures[i]);
 
-    ParsedFrontendKir result;
-    result.segments.reserve(base.segments.size() + new_closures.size());
-    std::unordered_set<std::string> old_closure_set(
-        old_changed_closures.begin(), old_changed_closures.end());
-    const auto remap_segment = [&](const FrontendKirSegment& cached,
-                                   const FrontendKirSegment& fresh) {
+    std::unordered_map<std::string, std::string> new_closure_for;
+    for (const auto& [fresh, cached] : closure_mapping)
+        new_closure_for.emplace(cached, fresh);
+    output.reserve(base_kir.size());
+    const auto append_segment = [&](const FrontendKirSegment& cached,
+                                    const FrontendKirSegment& fresh) {
         const auto temps = temporary_mapping(cached.lines, fresh.lines);
-        FrontendKirSegment replacement;
-        replacement.function = true;
-        replacement.name = cached.name;
-        replacement.lines.reserve(fresh.lines.size());
         for (const auto& line : fresh.lines) {
             auto text = replace_closure_tokens(line, closure_mapping);
             if (!temps.empty()) text = replace_generated_tokens(text, "$tmp.", temps);
-            replacement.lines.push_back(std::move(text));
+            output += text;
+            output.push_back('\n');
         }
-        return replacement;
     };
-    bool inserted_closures = false;
     for (const auto& segment : base.segments) {
-        if (!segment.function) {
-            result.segments.push_back(segment);
+        if (segment.function && old_changed_functions.contains(segment.name)) {
+            append_segment(segment, changed.segments[changed.blocks.at(segment.name)]);
             continue;
         }
-        if (old_changed_functions.contains(segment.name)) {
-            const auto found = changed.blocks.find(segment.name);
-            if (found == changed.blocks.end()) {
-                error = "new KIR is missing function `" + segment.name + "`";
-                return false;
-            }
-            result.segments.push_back(remap_segment(segment, changed.segments[found->second]));
+        if (const auto closure = new_closure_for.find(segment.name); closure != new_closure_for.end()) {
+            append_segment(segment, changed.segments[changed.blocks.at(closure->second)]);
             continue;
         }
-        if (old_closure_set.contains(segment.name)) {
-            if (!inserted_closures) {
-                for (const auto& closure : new_closures) {
-                    const auto found = changed.blocks.find(closure);
-                    if (found == changed.blocks.end()) {
-                        error = "new KIR is missing closure `" + closure + "`";
-                        return false;
-                    }
-                    const auto cached = base.blocks.find(closure_mapping.at(closure));
-                    if (cached == base.blocks.end()) {
-                        error = "cached closure `" + closure_mapping.at(closure) + "` is missing";
-                        return false;
-                    }
-                    result.segments.push_back(
-                        remap_segment(base.segments[cached->second],
-                                      changed.segments[found->second]));
-                }
-                inserted_closures = true;
-            }
-            continue;
+        for (const auto line : segment.lines) {
+            output += line;
+            output.push_back('\n');
         }
-        result.segments.push_back(segment);
     }
-    if (!new_closures.empty() && !inserted_closures) {
-        error = "cached changed-package closures were not found in base KIR";
-        return false;
-    }
-    output = render_frontend_kir(result);
     return true;
 }
 
@@ -4576,6 +4585,8 @@ std::string normalize_frontend_path(std::string_view path) {
 // safe, while patching the wrong package is not.
 std::string canonical_package_file(const FrontendCacheSession& session,
                                    std::string_view file) {
+    if (const auto found = session.source_by_display.find(std::string(file));
+        found != session.source_by_display.end()) return found->second;
     auto normalized = normalize_frontend_path(file);
     if (normalized.empty()) return {};
     std::error_code error;
@@ -4600,16 +4611,10 @@ std::string canonical_package_file(const FrontendCacheSession& session,
     return normalized;
 }
 
-bool frontend_path_matches(std::string_view lhs, std::string_view rhs) {
-    return normalize_frontend_path(lhs) == normalize_frontend_path(rhs);
-}
-
 const FrontendCachePackage* package_for_file(const FrontendCacheEntry& entry,
                                              std::string_view relative) {
     for (const auto& package : entry.packages) {
-        for (const auto& file : package.files) {
-            if (frontend_path_matches(file, relative)) return &package;
-        }
+        if (std::ranges::find(package.files, relative) != package.files.end()) return &package;
     }
     return nullptr;
 }
@@ -4667,15 +4672,36 @@ bool read_frontend_state(const FrontendCacheSession& session, std::string& key) 
     return stored == frontend_state_key(session) && key.size() == 64;
 }
 
-std::string source_path_relative(const FrontendCacheSession& session, std::string_view path) {
-    if (path.empty()) return {};
-    std::error_code error;
-    const std::filesystem::path input(path);
-    const auto absolute = input.is_absolute() ? input : session.project->root / input;
-    auto relative = std::filesystem::relative(
-        std::filesystem::weakly_canonical(absolute, error), session.project->root, error);
-    if (error) relative = input.lexically_normal();
-    return relative.generic_string();
+const FrontendCachePackage* frontend_package_at(const FrontendCacheSession& session, const char* path) {
+    const auto source = session.source_ids.find(path);
+    if (source == session.source_ids.end()) return nullptr;
+    return package_for_file(session.base, source->second);
+}
+
+void prepare_frontend_patches(FrontendCacheSession& session) {
+    if (session.base.files.size() != session.files.size()) return;
+    std::vector<FrontendPatch> patches;
+    for (size_t i = 0; i < session.files.size(); ++i) {
+        const auto& [file, digest] = session.files[i];
+        const auto& [old_file, old_digest] = session.base.files[i];
+        if (file != old_file) return;
+        if (digest == old_digest) continue;
+        const auto* package = package_for_file(session.base, file);
+        if (!package || !session.base.patchable || package->surface_digest.empty() ||
+            package->files.size() != 1) {
+            frontend_debug("previous entry cannot patch " + file);
+            ++session.invalidations;
+            return;
+        }
+        patches.push_back({file, session.absolute_files[i].generic_string(), digest, package});
+    }
+    if (patches.empty()) return;
+    session.package_misses = patches.size();
+    for (const auto& patch : patches)
+        frontend_debug("package patch candidate: " + patch.package->name);
+    session.patches = std::move(patches);
+    session.mode = 2;
+    session.base_valid = true;
 }
 
 bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
@@ -4726,6 +4752,9 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
             project->loaded_paths.push_back(found->second);
         }
         frontend_debug("whole-program frontend cache hit");
+        std::string previous_key;
+        if (!read_frontend_state(*session, previous_key) || previous_key != session->all_key)
+            write_frontend_state(*session);
         frontend_session = std::move(session);
         return true;
     }
@@ -4738,60 +4767,7 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     } else if (!load_frontend_entry(session->root, previous_key, session->base)) {
         frontend_debug("previous frontend entry is missing or corrupt");
     } else {
-        std::unordered_map<std::string, std::string> previous;
-        std::unordered_map<std::string, std::string> current;
-        for (const auto& [path, digest] : session->base.files) previous.emplace(path, digest);
-        for (const auto& [path, digest] : session->files) current.emplace(path, digest);
-        if (previous.size() == current.size()) {
-            std::string changed;
-            bool compatible = true;
-            for (const auto& [path, digest] : current) {
-                const auto found = previous.find(path);
-                if (found == previous.end()) {
-                    compatible = false;
-                    break;
-                }
-                if (found->second != digest) {
-                    if (!changed.empty()) {
-                        compatible = false;
-                        break;
-                    }
-                    changed = path;
-                }
-            }
-            if (compatible && !changed.empty()) {
-                if (const auto* package = package_for_file(session->base, changed)) {
-                    session->base_valid = true;
-                    session->mode = 2;
-                    session->changed_file = changed;
-                    session->changed_package = package->name;
-                    for (size_t i = 0; i < session->files.size(); ++i) {
-                        if (session->files[i].first == changed) {
-                            session->changed_absolute =
-                                session->absolute_files[i].generic_string();
-                            break;
-                        }
-                    }
-                    session->package_hits =
-                        session->base.packages.size() - 1;
-                    session->package_misses = 1;
-                    if (session->changed_absolute.empty()) {
-                        frontend_debug("changed file has no absolute path");
-                        session->mode = 0;
-                        session->base_valid = false;
-                    } else {
-                        frontend_debug("one-package patch candidate: " + package->name);
-                    }
-                } else {
-                    frontend_debug("changed file is not part of a cached package");
-                }
-            }
-            if (!compatible || changed.empty()) {
-                frontend_debug("previous entry does not describe a single-file edit");
-            }
-        } else {
-            frontend_debug("previous entry has a different file set");
-        }
+        prepare_frontend_patches(*session);
     }
     frontend_session = std::move(session);
     return true;
@@ -4812,8 +4788,12 @@ bool store_frontend_package(const char* name, const char* files_json,
         std::unordered_set<std::string> seen_files;
         for (const auto& item : sema::JsonReader(files_json).read().items()) {
             auto file = canonical_package_file(*frontend_session, item.text());
-            if (!file.empty() && seen_files.insert(file).second)
+            if (!file.empty() && seen_files.insert(file).second) {
+                const auto surface = frontend_session->surfaces_by_source.find(file);
+                if (surface != frontend_session->surfaces_by_source.end())
+                    package.surface_digest = surface->second;
                 package.files.push_back(std::move(file));
+            }
         }
         for (const auto& item : sema::JsonReader(functions_json).read().items())
             package.functions.push_back(item.text());
@@ -4821,6 +4801,10 @@ bool store_frontend_package(const char* name, const char* files_json,
         return false;
     }
     package.has_main = has_main != 0;
+    if (package.files.size() == 1) {
+        const auto imports = frontend_session->imports_by_source.find(package.files.front());
+        if (imports != frontend_session->imports_by_source.end()) package.imports = imports->second;
+    }
     const auto fingerprint = build::blake3_hex(body);
     std::string envelope = "{\"version\":1,\"fingerprint\":";
     render_json_string(envelope, fingerprint);
@@ -4838,7 +4822,7 @@ bool store_frontend_package(const char* name, const char* files_json,
     return true;
 }
 
-bool store_frontend_session(std::string_view kir) {
+bool store_frontend_session(std::string_view kir, bool patchable, const char* shadowed_builtins) {
     if (!frontend_session || !frontend_session->cacheable || frontend_session->mode == 1) return false;
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed_ms = [&](const char* label) {
@@ -4849,6 +4833,12 @@ bool store_frontend_session(std::string_view kir) {
             " ms");
     };
     FrontendCacheEntry entry;
+    entry.patchable = patchable && !kir.contains("\n; @file ");
+    try {
+        entry.shadowed_builtins = json_strings(sema::JsonReader(shadowed_builtins).read());
+    } catch (const std::exception&) {
+        return false;
+    }
     for (const auto& path : frontend_session->project->loaded_paths) {
         const auto found = frontend_session->source_ids.find(path);
         if (found == frontend_session->source_ids.end()) return false;
@@ -4878,24 +4868,30 @@ bool store_frontend_session(std::string_view kir) {
     return true;
 }
 
-bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
+// A batch becomes visible only after every edited package validates against
+// its original interface. Later packages can still use the original metadata.
+int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
     if (!frontend_session || frontend_session->mode != 2 || !frontend_session->base_valid)
-        return false;
+        return 0;
     auto& session = *frontend_session;
-    // A one-package patch can omit imports represented by cached metadata.
+    if (session.patch_used_shadowed_builtin) return 0;
+    // A partial frontend can omit imports represented by cached metadata.
     // Resolve the full import graph again whenever it can affect native linkage.
     const auto native_path = [&](const std::string& path) {
         return native_dependency_path(session.project->native, path);
     };
-    if (std::ranges::any_of(session.project->loaded_paths, native_path) ||
+    const auto unexpected_path = [&](const std::string& path) {
+        const auto id = session.source_ids.find(path);
+        return id == session.source_ids.end() ||
+            std::ranges::find(session.base.loaded, id->second) == session.base.loaded.end() ||
+            native_path(path);
+    };
+    if (std::ranges::any_of(session.project->loaded_paths, unexpected_path) ||
         std::ranges::any_of(session.base.loaded, [&](const auto& id) {
             const auto path = session.source_paths.find(id);
             return path == session.source_paths.end() || native_path(path->second);
-        })) return false;
-    if (!session.cacheable) {
-        ++session.invalidations;
-        return false;
-    }
+        })) return 0;
+    if (!session.cacheable) return 0;
     const auto started = std::chrono::steady_clock::now();
     size_t slice_mark = 0;
     const auto slice_ms = [&](const char* label) {
@@ -4908,59 +4904,53 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
         slice_mark = static_cast<size_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count());
     };
-    const auto* package = package_for_file(session.base, session.changed_file);
-    if (!package) {
-        frontend_debug("patch: changed file does not map to a cached package");
-        ++session.invalidations;
-        return false;
+    const auto& patch = session.patches[session.next_patch];
+    const auto* package = patch.package;
+    const auto imports = session.imports_by_source.find(patch.file);
+    if (imports == session.imports_by_source.end() ||
+        imports->second != package->imports) {
+        frontend_debug("patch: changed package imports changed, rebuilding");
+        return 0;
     }
-    const std::string changed_package_name = package->name;
+    const auto surface = session.surfaces_by_source.find(patch.file);
+    if (surface == session.surfaces_by_source.end() || surface->second != package->surface_digest) {
+        frontend_debug("patch: declarations changed, rebuilding");
+        return 0;
+    }
 
     build::HostBmeta updated;
     std::string error;
     if (!build::parse_bmeta_json(bmeta_json, updated, error) ||
         updated.semantic_fingerprint != package->semantic_fingerprint) {
         frontend_debug("patch: changed package exports changed, rebuilding");
-        ++session.invalidations;
-        return false;
+        return 0;
     }
 
     std::string patched;
     if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
         frontend_debug("patch: " + error);
-        ++session.invalidations;
-        return false;
+        return 0;
     }
     slice_ms("splice");
 
-    // The base entry is replaced unconditionally once the splice succeeds, so
-    // move the (large) cached KIR instead of copying it.
-    FrontendCacheEntry entry = std::move(session.base);
-    session.base_valid = false;
-    entry.key = session.all_key;
-    entry.files = session.files;
-    entry.kir = std::move(patched);
-    for (auto& candidate : entry.packages) {
-        if (candidate.name != changed_package_name) continue;
-        if (!store_frontend_bmeta(session.root, bmeta_json, candidate, error)) {
-            frontend_debug("patch: failed to store package metadata");
-            ++session.invalidations;
-            return false;
-        }
-    }
-    slice_ms("bmeta");
-    if (!store_frontend_entry(session.root, entry)) {
+    session.base.kir = std::move(patched);
+    session.project->loaded_paths.clear();
+    if (++session.next_patch < session.patches.size()) return 2;
+
+    session.base.key = session.all_key;
+    session.base.files = session.files;
+    if (!store_frontend_entry(session.root, session.base)) {
         frontend_debug("patch: failed to store patched entry");
-        ++session.invalidations;
-        return false;
+        return 0;
     }
     slice_ms("store");
-    session.base = std::move(entry);
-    session.base_valid = true;
     session.mode = 1;
-    ++session.patch_hits;
+    session.package_hits = session.base.packages.size() - session.patches.size();
+    session.patch_hits = session.patches.size();
+    for (const auto& id : session.base.loaded)
+        session.project->loaded_paths.push_back(session.source_paths.at(id));
     write_frontend_state(session);
-    return true;
+    return 1;
 }
 
 }  // namespace
@@ -5156,41 +5146,75 @@ extern "C" const char* keel_host_frontend_kir() {
 }
 
 extern "C" const char* keel_host_frontend_changed_package() {
-    thread_local std::string result;
-    result = frontend_session ? frontend_session->changed_package : std::string{};
-    return result.c_str();
+    if (!frontend_session || frontend_session->mode != 2) return "";
+    return frontend_session->patches[frontend_session->next_patch].package->name.c_str();
 }
 
 extern "C" const char* keel_host_frontend_patch_file() {
-    thread_local std::string result;
-    result = frontend_session ? frontend_session->changed_absolute : std::string{};
-    return result.c_str();
-}
-
-extern "C" const char* keel_host_frontend_patch_package() {
-    thread_local std::string result;
-    result = frontend_session ? frontend_session->changed_package : std::string{};
-    return result.c_str();
+    if (!frontend_session || frontend_session->mode != 2) return "";
+    return frontend_session->patches[frontend_session->next_patch].absolute.c_str();
 }
 
 extern "C" const char* keel_host_frontend_bmeta(const char* path) {
     thread_local std::string result;
     result.clear();
     if (!frontend_session || frontend_session->mode != 2 || !path) return result.c_str();
-    const auto relative = source_path_relative(*frontend_session, path);
-    if (relative.empty() || relative == frontend_session->changed_file) return result.c_str();
-    const auto* package = package_for_file(frontend_session->base, relative);
-    if (!package) return result.c_str();
+    const auto* package = frontend_package_at(*frontend_session, path);
+    if (!package || package == frontend_session->patches[frontend_session->next_patch].package)
+        return result.c_str();
     // `main` must stay a definition, so its package is recompiled from source.
-    if (package->has_main) return result.c_str();
+    if (package->has_main || package->files.size() != 1) return result.c_str();
     if (!read_frontend_bmeta(frontend_session->root, package->bmeta_digest, result))
         result.clear();
     return result.c_str();
 }
 
-extern "C" int64_t keel_host_frontend_store(const char* kir) {
-    if (!kir) return 0;
-    return store_frontend_session(kir) ? 1 : 0;
+extern "C" const char* keel_host_frontend_imports(const char* path) {
+    if (!frontend_session || frontend_session->mode != 2) return "";
+    const auto* package = frontend_package_at(*frontend_session, path);
+    return package ? package->imports.c_str() : "";
+}
+
+extern "C" void keel_host_frontend_record_imports(const char* path, const char* display, const char* imports) {
+    if (!frontend_session || !frontend_session->cacheable) return;
+    auto& session = *frontend_session;
+    if (const auto source = session.source_ids.find(path); source != session.source_ids.end()) {
+        session.imports_by_source.insert_or_assign(source->second, imports);
+        session.source_by_display.insert_or_assign(display, source->second);
+    }
+}
+
+extern "C" void keel_host_frontend_record_surface(const char* file, const char* source_text,
+                                                   const char* surface) {
+    if (!frontend_session || !frontend_session->cacheable) return;
+    auto& session = *frontend_session;
+    if (const auto source = session.source_ids.find(file); source != session.source_ids.end()) {
+        if (session.mode == 2) {
+            const auto& patch = session.patches[session.next_patch];
+            if (patch.file == source->second && build::blake3_hex(source_text) != patch.digest) {
+                frontend_debug("patch: source changed after fingerprinting");
+                session.cacheable = false;
+                return;
+            }
+        }
+        session.surfaces_by_source.insert_or_assign(source->second, build::blake3_hex(surface));
+    }
+}
+
+extern "C" int64_t keel_host_frontend_store(const char* kir, int64_t patchable,
+                                            const char* shadowed_builtins) {
+    if (!kir || !shadowed_builtins) return 0;
+    return store_frontend_session(kir, patchable != 0, shadowed_builtins) ? 1 : 0;
+}
+
+extern "C" void keel_host_frontend_builtin_fallback(const char* name) {
+    if (!frontend_session || frontend_session->mode != 2) return;
+    auto& session = *frontend_session;
+    if (std::ranges::find(session.base.shadowed_builtins, std::string_view(name)) !=
+        session.base.shadowed_builtins.end()) {
+        frontend_debug(std::string("patch: program-wide declaration shadows builtin ") + name);
+        session.patch_used_shadowed_builtin = true;
+    }
 }
 
 extern "C" int64_t keel_host_frontend_store_package(const char* name, const char* files_json,
@@ -5202,7 +5226,7 @@ extern "C" int64_t keel_host_frontend_store_package(const char* name, const char
 
 extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_json) {
     if (!kir || !bmeta_json) return 0;
-    return patch_frontend_session(kir, bmeta_json) ? 1 : 0;
+    return patch_frontend_session(kir, bmeta_json);
 }
 
 extern "C" const char* keel_host_package_fingerprint(const char* package) {
@@ -5240,7 +5264,11 @@ extern "C" uint64_t keel_host_float_bits(double value, int64_t width) {
 
 extern "C" void keel_host_frontend_disable_patch() {
     if (!frontend_session) return;
+    ++frontend_session->invalidations;
     frontend_session->project->loaded_paths.clear();
+    frontend_session->imports_by_source.clear();
+    frontend_session->surfaces_by_source.clear();
+    frontend_session->source_by_display.clear();
     frontend_session->mode = 0;
     frontend_session->base_valid = false;
 }

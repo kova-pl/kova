@@ -289,6 +289,36 @@ LinkResult build_shared_kir(const std::string& kir, const std::filesystem::path&
     return result;
 }
 
+void test_cgu_context_slot_types(const std::filesystem::path& work) {
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "2");
+#else
+    setenv("KEEL_CGU_COUNT", "2", 1);
+#endif
+    // main is in shard 0 and context_leaf hashes to shard 1.
+    const auto kir = [](std::string_view main_type, std::string_view leaf_type) {
+        return "KIR 2\nFN main i64\nEXPR (ctx_get 917 " + std::string(main_type) +
+            ")\nRET (call context_leaf)\nENDFN\nFN context_leaf i64\nEXPR (ctx_get 917 " +
+            std::string(leaf_type) + ")\nRET (int 0)\nENDFN\n";
+    };
+    const auto conflicting = kir("bool", "i64");
+    check(build_kir(conflicting, work / "cold-context-conflict", nullptr).code == 2,
+          "cold KIR rejects conflicting inferred context slot types");
+    const auto warmup = build_kir(kir("i64", "i64"), work / "context-warmup", nullptr);
+    check(warmup.code == 0 && warmup.misses == 2, "valid inferred types populate both CGUs");
+    check(build_kir(conflicting, work / "partial-context-conflict", nullptr).code == 2,
+          "partial CGU hits still reject conflicting inferred context slot types");
+    const auto alternate = build_kir(kir("bool", "bool"), work / "context-alternate", nullptr);
+    check(alternate.code == 0 && alternate.misses == 2, "a different consistent slot type populates both CGUs");
+    check(build_kir(conflicting, work / "all-hit-context-conflict", nullptr).code == 2,
+          "CGU hits from different builds still reject conflicting inferred context slot types");
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "");
+#else
+    unsetenv("KEEL_CGU_COUNT");
+#endif
+}
+
 #if defined(__APPLE__)
 std::vector<std::string> debug_map_objects(const std::filesystem::path& executable) {
     const auto capture = executable.string() + ".nm";
@@ -612,6 +642,7 @@ int main() {
     test_kir_source_locations(work);
     test_host_entry_symbols(work);
     test_cgu_locations_key(work);
+    test_cgu_context_slot_types(work);
     test_wasm_cgu_cache(work);
     test_semantic_ids_and_open_world();
 
