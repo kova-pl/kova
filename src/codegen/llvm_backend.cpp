@@ -37,6 +37,9 @@
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
+#if defined(_WIN32)
+#include <llvm/Object/COFF.h>
+#endif
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -5471,6 +5474,57 @@ std::vector<std::string> dynamic_runtime_libraries(const std::string& shared_run
 }
 
 #if defined(_WIN32)
+bool stage_native_dlls(const std::string& executable, const std::vector<std::string>& paths,
+                       std::string& error) {
+    namespace fs = std::filesystem;
+    const auto output = fs::path(executable).parent_path();
+    std::vector<fs::path> images{executable};
+    std::unordered_set<std::string> seen;
+    while (!images.empty()) {
+        const auto image = std::move(images.back());
+        images.pop_back();
+        const auto buffer = llvm::MemoryBuffer::getFile(image.string());
+        if (!buffer) {
+            error = image.string() + ": " + buffer.getError().message();
+            return false;
+        }
+        auto binary = llvm::object::COFFObjectFile::create((*buffer)->getMemBufferRef());
+        if (!binary) {
+            error = image.string() + ": " + llvm::toString(binary.takeError());
+            return false;
+        }
+        for (const auto& import : (*binary)->import_directories()) {
+            llvm::StringRef name;
+            if (auto failure = import.getName(name)) {
+                error = image.string() + ": " + llvm::toString(std::move(failure));
+                return false;
+            }
+            if (!seen.insert(name.lower()).second) continue;
+            const auto filename = fs::path(name.str()).filename();
+            const auto destination = output / filename;
+            std::error_code ec;
+            fs::path source;
+            for (const auto& directory : paths) {
+                const auto candidate = fs::path(directory) / filename;
+                if (fs::is_regular_file(candidate, ec)) {
+                    source = candidate;
+                    break;
+                }
+            }
+            if (source.empty() && fs::is_regular_file(destination, ec)) source = destination;
+            // DLLs outside the link's search directories are resolved by Windows.
+            if (source.empty()) continue;
+            if (!fs::equivalent(source, destination, ec) &&
+                !fs::copy_file(source, destination, fs::copy_options::overwrite_existing, ec)) {
+                error = "cannot stage " + source.string() + " beside " + executable + ": " + ec.message();
+                return false;
+            }
+            images.push_back(std::move(source));
+        }
+    }
+    return true;
+}
+
 bool write_native_dll_paths(const std::string& executable, const std::vector<std::string>& paths,
                             std::string& error) {
     const auto sidecar = executable + ".keel-dll-paths";
@@ -5849,7 +5903,8 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "embedded lld (COFF) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
-    return write_native_dll_paths(exe_path, rpaths, error_out);
+    return (shared_runtime.empty() || stage_native_dlls(exe_path, rpaths, error_out)) &&
+           write_native_dll_paths(exe_path, rpaths, error_out);
 #else
     const std::string scrt1 = find_first_existing({
         "/usr/lib/x86_64-linux-gnu/Scrt1.o",

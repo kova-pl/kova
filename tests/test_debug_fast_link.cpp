@@ -125,25 +125,6 @@ fs::path link_input(fs::path library) {
     return library;
 }
 
-std::string run_program(const fs::path& work, const fs::path& executable,
-                        const fs::path& merged = {}) {
-#if defined(_WIN32)
-    // Direct Windows launches need the equivalent of keelc run's PATH setup.
-    const auto path = std::getenv("PATH");
-    const std::string original = path ? path : "";
-    const auto runtime = fs::path(LlvmBackend::shared_runtime_library()).parent_path();
-    const std::string search = runtime.string() + ";" + merged.parent_path().string() + ";" + original;
-    set_environment("PATH", search.c_str());
-    struct RestorePath {
-        const std::string& value;
-        ~RestorePath() { set_environment("PATH", value.c_str()); }
-    } restore{original};
-#else
-    (void)merged;
-#endif
-    return run(work, {executable.string()});
-}
-
 void compile_c(const fs::path& work, const std::string& compiler, bool msvc, const fs::path& include,
                const fs::path& source, const fs::path& object) {
     if (msvc) {
@@ -271,7 +252,7 @@ int main(void) {
 #if defined(_WIN32)
     require(LlvmBackend::run_executable(executable.string(), error) == 0, "Windows DLL search paths: " + error);
 #endif
-    const auto boundary_output = run_program(work, executable, library);
+    const auto boundary_output = run(work, {executable.string()});
     require(boundary_output == "shared runtime state\n", "cross-image TLS and ownership: " + boundary_output);
 
     const auto rejected = work / "renamed.a";
@@ -375,7 +356,9 @@ fn main() -> i64 {
     write(main, source);
     run(work, {keelc, "fetch", app.string()});
 
-    const auto debug = executable_path(work / "debug");
+    const auto output = work / "output";
+    fs::create_directory(output);
+    const auto debug = executable_path(output / "debug");
     const auto build = [&](const fs::path& binary, std::initializer_list<std::string> flags) {
         std::vector<std::string> command{keelc, "build", app.string(), "--timings", "--json", "-o", binary.string()};
         command.insert(command.end(), flags);
@@ -385,6 +368,11 @@ fn main() -> i64 {
     const auto merged = merged_libraries(cache);
     require(merged.size() == 1, "one merged dependency dylib for the lockfile slice");
     const auto& image = merged.front();
+#if defined(_WIN32)
+    const auto runtime = fs::path(LlvmBackend::shared_runtime_library()).filename();
+    require(fs::is_regular_file(output / runtime) && fs::is_regular_file(output / image.filename()),
+            "Debug runtime and merged DLL are staged beside the executable");
+#endif
     const auto dependencies_debug = dependencies(work, debug, tools);
     require(dependencies_debug.contains("keel_rt_shared") && dependencies_debug.contains(image.filename().string()),
             "Debug imports L0 and L1:\n" + dependencies_debug);
@@ -427,7 +415,7 @@ fn main() -> i64 {
     require(fs::last_write_time(image) == stamp && merged_libraries(cache) == merged,
             "workspace-only edit reuses the lockfile dylib");
     require(incremental.contains("\"cgu_hits\":3"), "only the edited workspace CGU is rebuilt:\n" + incremental);
-    const auto expected = run_program(work, debug, image);
+    const auto expected = run(work, {debug.string()});
     require(expected == "deferred\ndeferred\ntask\nok\n", "direct Debug execution with loader overrides unset: " + expected);
 
     for (const auto& flags : {std::vector<std::string>{"--release"}, {"--linkage=static"}, {"--release", "-O0"}}) {
@@ -435,7 +423,7 @@ fn main() -> i64 {
         std::vector<std::string> command{keelc, "build", app.string(), "-o", binary.string()};
         command.insert(command.end(), flags.begin(), flags.end());
         run(work, command);
-        require(run_program(work, binary) == expected, "static and dynamic output agree");
+        require(run(work, {binary.string()}) == expected, "static and dynamic output agree");
         const auto listing = dependencies(work, binary, tools);
         require(!listing.contains("keel_rt_shared") && !listing.contains("libkeel_deps_"),
                 "static executable embeds Keel code and runtime:\n" + listing);
@@ -453,7 +441,7 @@ fn main() -> i64 {
     const auto fresh = std::ranges::find_if(after_change, [&](const auto& candidate) { return candidate != image; });
     require(fresh != after_change.end() && dependencies(work, debug, tools).contains(fresh->filename().string()),
             "updated executable imports the new lockfile image");
-    require(run_program(work, debug, *fresh) == "updated\nupdated\ntask\nok\n",
+    require(run(work, {debug.string()}) == "updated\nupdated\ntask\nok\n",
             "updated dependency code is used by the executable");
 }
 
