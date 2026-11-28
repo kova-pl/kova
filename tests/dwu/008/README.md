@@ -26,5 +26,7 @@ tests/dwu/008/run.sh
 ```
 
 The runner builds both test binaries in a fresh temporary directory, executes
-them, and removes that directory on exit. Set `KEELC` to override the default
-compiler path.
+them, and removes that directory on exit. It looks for `build/keelc`, then an
+executable `build/*/keelc` in the repository, then `keelc` on `PATH`. Set `KEELC`
+to override compiler discovery with a command name or a compiler path. Relative
+compiler paths are resolved from the repository root.
