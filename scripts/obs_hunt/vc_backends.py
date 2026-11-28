@@ -2438,7 +2438,7 @@ def write_result_artifacts(
     profile: str | None,
     tools: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Publish the validated verdict and manifest for an emitted obligation."""
+    """Publish the manifest before making the validated verdict available."""
     evidence = result["evidence"]
     if "manifest" not in evidence or "result" not in evidence:
         return
@@ -2461,11 +2461,17 @@ def write_result_artifacts(
     for field in ("source", "differential"):
         if field in evidence:
             manifest[field] = evidence[field]
-    for key, record in (("result", result), ("manifest", manifest)):
-        (root / evidence[key]).write_text(
-            json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+    manifest_path = root / evidence["manifest"]
+    result_path = root / evidence["result"]
+    try:
+        for path, record in ((manifest_path, manifest), (result_path, result)):
+            path.write_text(
+                json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+    except OSError:
+        result_path.unlink(missing_ok=True)
+        raise
 
 
 def check_vc(

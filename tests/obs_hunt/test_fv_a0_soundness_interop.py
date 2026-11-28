@@ -723,6 +723,24 @@ class FrozenFormatInteropTests(unittest.TestCase):
             self.assertCountEqual(writes, [("result.json", "error"), ("manifest.json", "error")])
             proof_artifacts.validate_result_evidence(result, vc)
 
+    def test_direct_backend_leaves_no_result_after_manifest_write_failure(self):
+        vc = program_vc("manifest-write-failure", [], goal=["bool", True])
+        write_text = Path.write_text
+
+        def fail_manifest(path, data, **kwargs):
+            if path.name == "manifest.json":
+                self.assertEqual(json.loads(data)["status"], "proved")
+                write_text(path, data[:20], **kwargs)
+                raise OSError("injected manifest write failure")
+            return write_text(path, data, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            with mock.patch.object(Path, "write_text", fail_manifest):
+                with self.assertRaisesRegex(OSError, "injected manifest write failure"):
+                    vc_backends.check_vc(vc, root, z3_path=Z3_PATH)
+            self.assertEqual(list(root.rglob("result.json")), [])
+
     def test_runner_publishes_only_final_verdict_after_contract_rejection(self):
         vc = program_vc("vc:runner:rejected-result", [], goal=["bool", True])
 
