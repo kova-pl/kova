@@ -323,12 +323,15 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
         compiler, {(root / "tests/fixtures/std_ux_backend_demo.keel").string(), "--format=json"});
     require(backend.code == 0, "split stdlib backend demo lint must succeed: " + backend.err);
     const auto backend_document = JsonReader(backend.out).read();
+    size_t unused_imports = 0;
     for (const auto& warning : backend_document.at("warnings").items()) {
         if (warning.at("rule").text() == "unused_imports") {
+            ++unused_imports;
             require(warning.at("message").text() == "unused import `std.sync`",
                     "backend demo must not report used split imports as unused: " + backend.out);
         }
     }
+    require(unused_imports == 1, "backend demo must report one unused import: " + backend.out);
 }
 
 void test_stage1_cross_package_generic_static(const std::string& compiler) {

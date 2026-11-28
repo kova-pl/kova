@@ -23,6 +23,7 @@
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
@@ -313,6 +314,7 @@ public:
         }
         promote_read_only_arrays();
         if (dib_) dib_->finalize();
+        for (auto* fn : compact_result_candidates_) compact_result_return(*fn);
 
         if (verify_llvm_) {
             std::string verify_err;
@@ -403,6 +405,8 @@ private:
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_set<llvm::Function*> wasm_math_intrinsics_;
+    std::vector<llvm::Function*> compact_result_candidates_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
@@ -1459,6 +1463,56 @@ private:
         return target;
     }
 
+    llvm::Value* emit_wasm_math(llvm::Function* callee, llvm::ArrayRef<llvm::Value*> args) {
+        if (!callee->isDeclaration() || !llvm_mod_->getTargetTriple().isWasm() ||
+            !wasm_math_intrinsics_.contains(callee)) return nullptr;
+        auto* type = callee->getReturnType();
+        if (!type->isFloatTy() && !type->isDoubleTy()) return nullptr;
+        if (args.size() != callee->arg_size() ||
+            !std::ranges::all_of(callee->getFunctionType()->params(), [type](auto* param) {
+                return param == type;
+            })) return nullptr;
+
+        auto name = callee->getName();
+        if (type->isFloatTy() && !name.consume_back("f")) return nullptr;
+        if (args.size() == 1) {
+            const auto id = llvm::StringSwitch<llvm::Intrinsic::ID>(name)
+                .Case("sqrt", llvm::Intrinsic::sqrt)
+                .Case("fabs", llvm::Intrinsic::fabs)
+                .Case("floor", llvm::Intrinsic::floor)
+                .Case("ceil", llvm::Intrinsic::ceil)
+                .Case("trunc", llvm::Intrinsic::trunc)
+                .Case("roundeven", llvm::Intrinsic::roundeven)
+                .Case("rint", llvm::Intrinsic::roundeven)
+                .Case("nearbyint", llvm::Intrinsic::roundeven)
+                .Default(llvm::Intrinsic::not_intrinsic);
+            if (id != llvm::Intrinsic::not_intrinsic)
+                return builder_.CreateIntrinsic(id, {type}, args);
+            if (name == "round") {
+                // C round ties away from zero. WASM nearest ties to even.
+                auto* magnitude = builder_.CreateIntrinsic(llvm::Intrinsic::fabs, {type}, args);
+                auto* integer = builder_.CreateIntrinsic(llvm::Intrinsic::floor, {type}, {magnitude});
+                auto* fraction = builder_.CreateFSub(magnitude, integer);
+                auto* increment = builder_.CreateFCmpOGE(fraction, llvm::ConstantFP::get(type, 0.5));
+                auto* rounded = builder_.CreateFAdd(integer, builder_.CreateUIToFP(increment, type));
+                return builder_.CreateIntrinsic(llvm::Intrinsic::copysign, {type}, {rounded, args[0]});
+            }
+        }
+        if (args.size() != 2) return nullptr;
+        if (name == "copysign") return builder_.CreateIntrinsic(llvm::Intrinsic::copysign, {type}, args);
+        if (name == "fmin" || name == "fmax" || name == "fminimum" || name == "fmaximum") {
+            const auto id = name.starts_with("fmin") ? llvm::Intrinsic::minimum : llvm::Intrinsic::maximum;
+            auto* result = builder_.CreateIntrinsic(id, {type}, args);
+            // C fmin/fmax return the numeric argument if exactly one is NaN.
+            if (name == "fmin" || name == "fmax") {
+                result = builder_.CreateSelect(builder_.CreateFCmpUNO(args[0], args[0]), args[1], result);
+                result = builder_.CreateSelect(builder_.CreateFCmpUNO(args[1], args[1]), args[0], result);
+            }
+            return result;
+        }
+        return nullptr;
+    }
+
     llvm::Value* option_present(llvm::Value* value) {
         if (value->getType() == dyn_trait_ty_)
             return builder_.CreateIsNotNull(builder_.CreateExtractValue(value, 1));
@@ -1593,6 +1647,84 @@ private:
         return adapter;
     }
 
+    bool can_compact_result_return(sema::SemTypeId type) const {
+        const auto& triple = llvm_mod_->getTargetTriple();
+        if (!release_opt_ || shard_count_ > 1 ||
+            (triple.getArch() != llvm::Triple::aarch64 &&
+             (triple.getArch() != llvm::Triple::x86_64 || triple.isOSWindows()))) return false;
+        const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind);
+        if (!result || !tp_.is_int_type(result->ok)) return false;
+        const auto* enumeration = std::get_if<sema::EnumTypeSem>(&tp_.get(result->err).kind);
+        return enumeration && enumeration->tag_width <= 32 &&
+            std::ranges::all_of(enumeration->variants, [](const auto& variant) {
+                return variant.payload_types.empty();
+            });
+    }
+
+    // Keep the value layout and callable ABI for address-taken functions.
+    // A direct-only function can return its integer value and the two tags
+    // in two registers, omitting the fieldless enum's reserved payload bytes.
+    void compact_result_return(llvm::Function& fn) {
+        auto* result = llvm::cast<llvm::StructType>(fn.getReturnType());
+        auto* ok_type = result->getElementType(1);
+        if (!ok_type->isIntegerTy() || ok_type->getIntegerBitWidth() > 64 || fn.use_empty()) return;
+
+        llvm::SmallVector<llvm::CallInst*, 8> calls;
+        for (const auto& use : fn.uses()) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(use.getUser());
+            if (!call || !call->isCallee(&use) || call->isMustTailCall() || call->hasOperandBundles()) return;
+            calls.push_back(call);
+        }
+        for (const auto& block : fn) {
+            if (block.getTerminatingMustTailCall()) return;
+        }
+
+        auto* error_type = llvm::cast<llvm::StructType>(result->getElementType(2));
+        auto* packed = llvm::StructType::get(ctx_, {ok_type, i64_ty()});
+        auto* signature = llvm::FunctionType::get(packed, fn.getFunctionType()->params(), false);
+        auto* compact = llvm::Function::Create(signature, fn.getLinkage(), "", *llvm_mod_);
+        compact->copyAttributesFrom(&fn);
+        compact->copyMetadata(&fn, 0);
+        compact->takeName(&fn);
+        for (auto& arg : fn.args()) {
+            auto* replacement = compact->getArg(arg.getArgNo());
+            replacement->takeName(&arg);
+            arg.replaceAllUsesWith(replacement);
+        }
+        compact->splice(compact->end(), &fn);
+
+        for (auto& block : *compact) {
+            auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+            if (!ret) continue;
+            llvm::IRBuilder<> build(ret);
+            auto* value = ret->getReturnValue();
+            auto* ok = build.CreateExtractValue(value, 1);
+            auto* status = build.CreateZExt(build.CreateExtractValue(value, 0), i64_ty());
+            auto* error = build.CreateZExt(build.CreateExtractValue(value, {2, 0}), i64_ty());
+            auto* tags = build.CreateOr(status, build.CreateShl(error, 1));
+            auto* encoded = build.CreateInsertValue(llvm::PoisonValue::get(packed), ok, 0);
+            build.CreateRet(build.CreateInsertValue(encoded, tags, 1));
+            ret->eraseFromParent();
+        }
+        for (auto* call : calls) {
+            llvm::IRBuilder<> build(call);
+            llvm::SmallVector<llvm::Value*, 8> args(call->args());
+            auto* encoded = build.CreateCall(compact, args);
+            encoded->setAttributes(call->getAttributes());
+            encoded->setCallingConv(call->getCallingConv());
+            auto* ok = build.CreateExtractValue(encoded, 0);
+            auto* tags = build.CreateExtractValue(encoded, 1);
+            auto* status = build.CreateTrunc(tags, i1_ty());
+            auto* error = build.CreateTrunc(build.CreateLShr(tags, 1), error_type->getElementType(0));
+            auto* value = build.CreateInsertValue(llvm::Constant::getNullValue(result), status, 0);
+            value = build.CreateInsertValue(value, ok, 1);
+            value = build.CreateInsertValue(value, error, {2, 0});
+            call->replaceAllUsesWith(value);
+            call->eraseFromParent();
+        }
+        fn.eraseFromParent();
+    }
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
@@ -1659,6 +1791,7 @@ private:
             if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
+            if (fn.wasm_math_intrinsic) wasm_math_intrinsics_.insert(lfn);
             if (contracts_) {
                 if (const auto effect = contracts_->may_suspend.find(fn.name); effect != contracts_->may_suspend.end()) {
                     if (effect->second) lfn->addFnAttr(kMaySuspend, fn.name);
@@ -1666,6 +1799,8 @@ private:
                 }
             }
             fn_map_[fn.name] = lfn;
+            if (!external && !host_entry && !shared_runtime_entry && fn.export_symbol.empty() &&
+                can_compact_result_return(fn.ret_type)) compact_result_candidates_.push_back(lfn);
             if (!fn.export_symbol.empty() && !external) emit_c_export(fn, lfn);
             if (host_text && !external) emit_stage1_host_text_entry(fn, lfn, sym_name);
         }
@@ -3611,6 +3746,9 @@ private:
                             builder_.CreateCall(require, {builder_.CreateGlobalString(it->second)});
                         }
                     }
+                    if (!e.must_tail) {
+                        if (auto* math = emit_wasm_math(callee, args)) return math;
+                    }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
                     if (e.must_tail) ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
                     if (arena_ffi_name(target) && ci->getType()->isPointerTy() && expr.type == tp_.i64_type()) {
@@ -3704,7 +3842,8 @@ private:
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "try.is_ok");
                     auto* ok_bb = llvm::BasicBlock::Create(ctx_, "try.ok", cur_llvm_fn_);
                     auto* err_bb = llvm::BasicBlock::Create(ctx_, "try.err", cur_llvm_fn_);
-                    builder_.CreateCondBr(is_ok, ok_bb, err_bb);
+                    builder_.CreateCondBr(is_ok, ok_bb, err_bb,
+                                          llvm::MDBuilder(ctx_).createBranchWeights(64, 1));
 
                     builder_.SetInsertPoint(err_bb);
                     emit_stmts(e.cleanup_on_err);
@@ -5756,7 +5895,7 @@ struct KirError {
 
 struct KirModuleSource {
     std::string global_text;
-    std::vector<std::pair<std::string, std::string>> function_text;
+    std::unordered_map<std::string, std::string> function_text;
     KirSourceLocationTable locations;
     KirModuleContracts contracts;
 };
@@ -5870,7 +6009,7 @@ class KirDeserializer {
         bool in_defer = false;
     };
     struct Line {
-        std::string text;
+        std::string_view text;
         size_t number;
     };
     struct FunctionBody {
@@ -5882,9 +6021,10 @@ public:
     KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module,
                     KirModuleSource* source)
         : tp_(types), mod_(module), source_(source) {
-        std::istringstream input{std::string(text)};
-        std::string line;
-        for (size_t number = 1; std::getline(input, line); ++number) {
+        for (size_t number = 1; !text.empty(); ++number) {
+            const auto end = text.find('\n');
+            const auto line = text.substr(0, end);
+            text.remove_prefix(end == text.npos ? text.size() : end + 1);
             const auto first = line.find_first_not_of(" \t\r");
             if (first == std::string::npos) continue;
             std::string_view content(line);
@@ -5893,11 +6033,16 @@ public:
                 record_comment(content.substr(1), number);
                 continue;
             }
-            lines_.push_back({std::move(line), number});
+            lines_.push_back({line, number});
         }
     }
 
     void parse() {
+        parse_declarations();
+        parse_bodies();
+    }
+
+    void parse_declarations() {
         auto header = line_at(0);
         if (!header.peek() || header.word() != "KIR") header.fail("expected a KIR header");
         const auto version = header.word();
@@ -5935,7 +6080,6 @@ public:
                     line.fail("invalid or duplicate context slot alias " + alias);
             }
         }
-        std::vector<FunctionBody> bodies;
         std::vector<size_t> vtables;
         std::vector<size_t> attributes;
         for (size_t i = 1; i < lines_.size(); ++i) {
@@ -5946,7 +6090,7 @@ public:
                     declare_function(line, true);
                 } else {
                     const auto start = i;
-                    bodies.push_back({mod_.functions.size(), i + 1});
+                    bodies_.push_back({mod_.functions.size(), i + 1});
                     declare_function(line, false);
                     const auto function_name = mod_.functions.back().name;
                     i = skip_function(i + 1);
@@ -5991,7 +6135,12 @@ public:
             line.word();
             parse_vtable(line);
         }
-        for (const auto& body : bodies) {
+        record_source();
+    }
+
+    void parse_bodies(const std::function<bool(size_t)>& include = {}) {
+        for (const auto& body : bodies_) {
+            if (include && !include(body.function)) continue;
             auto& fn = mod_.functions[body.function];
             return_type_ = fn.ret_type;
             parameter_types_.clear();
@@ -6006,8 +6155,9 @@ public:
             expect_directive(i, "ENDFN");
         }
         apply_c_array_types();
-        record_source();
     }
+
+    bool can_defer_bodies() const { return !legacy_ && c_arrays_.empty(); }
 
     void apply_c_array_types() {
         // Only flat declarations become native [N]T values. The legacy tree
@@ -6137,24 +6287,26 @@ private:
             for (const auto& [id, path] : file_paths_) source_->locations.files[id] = path;
         }
 
-        size_t previous_last_line = 0;
+        size_t comment_index = 0;
         for (const auto& range : function_ranges_) {
             std::string text;
             for (size_t i = range.first_line; i <= range.last_line && i < lines_.size(); ++i) {
                 if (!text.empty()) text.push_back('\n');
                 text += lines_[i].text;
             }
-            source_->function_text.emplace_back(range.name, std::move(text));
+            source_->function_text.emplace(range.name, std::move(text));
 
             KirFunctionSourceLocations locations;
             const auto first = lines_[range.first_line].number;
             const auto last = lines_[range.last_line].number;
             const SourceComment* declaration = nullptr;
-            for (const auto& comment : comments_) {
+            while (comment_index < comments_.size() && comments_[comment_index].source_line <= last) {
+                const auto& comment = comments_[comment_index++];
                 if (comment.kind != SourceComment::Kind::Loc) continue;
-                if (comment.source_line > previous_last_line && comment.source_line < first)
-                    declaration = &comment;
-                if (comment.source_line <= first || comment.source_line > last) continue;
+                if (comment.source_line <= first) {
+                    if (comment.source_line < first) declaration = &comment;
+                    continue;
+                }
                 KirSourceLocation location{comment.file_id, comment.line, comment.column};
                 if (locations.instructions.empty()) {
                     locations.first = location;
@@ -6169,7 +6321,6 @@ private:
                 if (const auto* file = source_->locations.file(declaration->file_id)) locations.file = *file;
             }
             source_->locations.functions.insert_or_assign(range.name, std::move(locations));
-            previous_last_line = last;
         }
 
         size_t cursor = 0;
@@ -6190,6 +6341,7 @@ private:
     ir::IrModule& mod_;
     KirModuleSource* source_;
     std::vector<Line> lines_;
+    std::vector<FunctionBody> bodies_;
     std::vector<SourceComment> comments_;
     std::vector<FunctionRange> function_ranges_;
     std::unordered_map<uint32_t, std::string> file_paths_;
@@ -6552,6 +6704,9 @@ private:
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
+            } else if (attribute == "wasm_math_intrinsic") {
+                if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
+                fn.wasm_math_intrinsic = true;
             } else if (attribute == "export") {
                 auto symbol = line.quoted();
                 if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern || fn.borrow_mut_self ||
@@ -8523,6 +8678,7 @@ ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool de
     copy.ret_type = source.ret_type;
     copy.is_extern = declaration;
     copy.from_metadata = source.from_metadata;
+    copy.wasm_math_intrinsic = source.wasm_math_intrinsic;
     copy.export_symbol = declaration ? std::string{} : source.export_symbol;
     copy.inline_mode = source.inline_mode;
     copy.cold = source.cold;
@@ -8577,21 +8733,8 @@ std::string normalize_kir_key_text(std::string_view text) {
     return normalized;
 }
 
-std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirModuleSource& source,
-                                          int shard_count) {
-    std::vector<CguShard> shards;
-    shards.resize(static_cast<size_t>(shard_count));
-    for (int index = 0; index < shard_count; ++index) {
-        auto& shard = shards[static_cast<size_t>(index)];
-        shard.index = index;
-        shard.module.package_name = module.package_name;
-        shard.module.types = module.types;
-        shard.module.struct_types = module.struct_types;
-        shard.module.enum_types = module.enum_types;
-        shard.module.vtables = module.vtables;
-        shard.module.manager_policies = module.manager_policies;
-    }
-
+std::vector<int> assign_cgu_functions(const ir::IrModule& module, const KirModuleSource& source,
+                                     int shard_count) {
     std::unordered_set<std::string> source_files;
     for (const auto& fn : module.functions) {
         if (fn.is_extern || fn.name == "main") continue;
@@ -8601,22 +8744,30 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
         }
     }
     const bool use_file_affinity = source_files.size() >= 2;
-    std::unordered_map<std::string, int> assignment;
+    std::vector<int> assignment;
+    assignment.reserve(module.functions.size());
     for (const auto& fn : module.functions) {
         if (fn.name == "main") {
-            assignment.emplace(fn.name, 0);
+            assignment.push_back(0);
             continue;
         }
-        if (fn.is_extern) continue;
+        if (fn.is_extern) {
+            assignment.push_back(-1);
+            continue;
+        }
         std::string seed = fn.name;
         if (const auto found = source.locations.functions.find(fn.name);
             found != source.locations.functions.end() && !found->second.file.empty()) {
             const auto file = stable_source_file_key(found->second.file);
             seed = use_file_affinity ? "file:" + file : file + "::" + fn.name;
         }
-        assignment.emplace(fn.name, static_cast<int>(stable_shard_hash(seed) % static_cast<uint64_t>(shard_count)));
+        assignment.push_back(static_cast<int>(stable_shard_hash(seed) % static_cast<uint64_t>(shard_count)));
     }
+    return assignment;
+}
 
+void key_cgu_shards(const ir::IrModule& module, const KirModuleSource& source,
+                    std::span<const int> assignment, std::vector<CguShard>& shards) {
     std::vector<std::string> signatures;
     signatures.reserve(module.functions.size());
     for (const auto& fn : module.functions) {
@@ -8625,51 +8776,26 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
     }
     std::ranges::sort(signatures);
 
-    for (const auto& fn : module.functions) {
-        if (fn.name == "main") {
-            ir::IrFunction definition = clone_function_without_body(fn, false);
-            definition.body = clone_stmts(fn.body);
-            shards[0].module.functions.push_back(std::move(definition));
-            continue;
-        }
-        if (fn.is_extern) {
-            for (auto& shard : shards) shard.module.functions.push_back(clone_function_without_body(fn, true));
-            continue;
-        }
-        const auto found = assignment.find(fn.name);
-        if (found == assignment.end()) continue;
-        auto& shard = shards[static_cast<size_t>(found->second)];
-        ir::IrFunction definition = clone_function_without_body(fn, false);
-        definition.body = clone_stmts(fn.body);
-        shard.module.functions.push_back(std::move(definition));
-        for (auto& other : shards) {
-            if (&other == &shard) continue;
-            auto declaration = clone_function_without_body(fn, true);
-            declaration.from_metadata = true;
-            other.module.functions.push_back(std::move(declaration));
-        }
-    }
-
+    const auto aggregates = normalize_kir_key_text(source.global_text);
     for (auto& shard : shards) {
-        std::string text = "shard=" + std::to_string(shard.index) + "/" + std::to_string(shard_count) + "\n";
+        std::string text = "shard=" + std::to_string(shard.index) + "/" + std::to_string(shards.size()) + "\n";
         text += "package=" + module.package_name + "\n";
         text += "aggregates\n";
-        text += normalize_kir_key_text(source.global_text);
+        text += aggregates;
         text += "\nexterns\n";
         for (const auto& signature : signatures) {
             text += signature;
             text.push_back('\n');
         }
-        for (const auto& fn : shard.module.functions) {
-            if (fn.is_extern) continue;
-            for (const auto& [name, body] : source.function_text) {
-                if (name != fn.name) continue;
+        for (size_t i = 0; i < module.functions.size(); ++i) {
+            if (assignment[i] != shard.index) continue;
+            const auto& fn = module.functions[i];
+            if (const auto body = source.function_text.find(fn.name); body != source.function_text.end()) {
                 text += "function ";
-                text += name;
+                text += fn.name;
                 text.push_back('\n');
-                text += normalize_kir_key_text(body);
+                text += normalize_kir_key_text(body->second);
                 text.push_back('\n');
-                break;
             }
             const auto found = source.locations.functions.find(fn.name);
             if (found == source.locations.functions.end()) continue;
@@ -8700,7 +8826,26 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
         }
         shard.key_source = std::move(text);
     }
-    return shards;
+}
+
+void materialize_cgu_shard(const ir::IrModule& module, std::span<const int> assignment,
+                           CguShard& shard) {
+    shard.module.package_name = module.package_name;
+    shard.module.types = module.types;
+    shard.module.struct_types = module.struct_types;
+    shard.module.enum_types = module.enum_types;
+    shard.module.vtables = module.vtables;
+    shard.module.manager_policies = module.manager_policies;
+    shard.module.functions.reserve(module.functions.size());
+    for (size_t i = 0; i < module.functions.size(); ++i) {
+        const auto& fn = module.functions[i];
+        const bool defined_here = assignment[i] == shard.index;
+        if (fn.name == "main" && !defined_here) continue;
+        auto copy = clone_function_without_body(fn, !defined_here);
+        if (defined_here) copy.body = clone_stmts(fn.body);
+        else if (!fn.is_extern) copy.from_metadata = true;
+        shard.module.functions.push_back(std::move(copy));
+    }
 }
 
 std::string kir_cache_digest(std::string_view bytes) {
@@ -8882,15 +9027,21 @@ struct CguBuildResult {
     int total = 0;
     int hits = 0;
     int misses = 0;
+    double body_deserialize_us = 0;
     double lower_us = 0;
     double codegen_us = 0;
     std::string error;
 };
 
-bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& source,
+void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& source,
                            const CodegenOptions& opts, int shard_count, const CguObjectCache& cache,
-                           std::string_view fingerprint, CguBuildResult& result) {
-    auto shards = partition_ir_module(module, source, shard_count);
+                           std::string_view fingerprint, KirDeserializer* pending,
+                           CguBuildResult& result) {
+    const auto assignment = assign_cgu_functions(module, source, shard_count);
+    std::vector<CguShard> shards(static_cast<size_t>(shard_count));
+    for (size_t index = 0; index < shards.size(); ++index)
+        shards[index].index = static_cast<int>(index);
+    if (cache.enabled()) key_cgu_shards(module, source, assignment, shards);
     result.objects.resize(shards.size());
     result.keys.resize(shards.size());
     result.total = shard_count;
@@ -8911,9 +9062,22 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
         }
     }
 
-    if (result.misses == 0) {
-        result.codegen_us = 0;
-        return true;
+    if (pending) {
+        const auto started = monotonic_now_ns();
+        pending->parse_bodies([&](size_t function) {
+            if (misses[static_cast<size_t>(assignment[function])]) return true;
+            // These forms can infer slot types from their operands. Include
+            // them in the module-wide check even when their objects are cached.
+            // Substring matches may conservatively include bodies with literals.
+            const auto& body = source.function_text.at(module.functions[function].name);
+            return body.contains("ctx_get") || body.contains("WITH_CTX") || body.contains("with_expr");
+        });
+        result.body_deserialize_us = elapsed_us(started);
+    }
+    if (result.misses == 0) return;
+
+    for (size_t i = 0; i < shards.size(); ++i) {
+        if (misses[i]) materialize_cgu_shard(module, assignment, shards[i]);
     }
 
     ensure_targets_initialized();
@@ -8981,7 +9145,6 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     for (auto& worker : workers) worker.join();
     result.codegen_us = elapsed_us(codegen_start);
     result.lower_us = lower_sum.load();
-    return result.error.empty();
 }
 
 }  // namespace
@@ -9239,8 +9402,16 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     sema::TypePool tp;
     ir::IrModule mod;
     KirModuleSource source;
-    if (!deserialize_kir_module_impl(kir, tp, mod, err, nullptr, &source)) {
-        fprintf(stderr, "kir deserialize error: %s\n", err.c_str());
+    std::optional<KirDeserializer> pending;
+    try {
+        pending.emplace(kir, tp, mod, &source);
+        pending->parse_declarations();
+        if (!cache.enabled() || require_materialization || !pending->can_defer_bodies()) {
+            pending->parse_bodies();
+            pending.reset();
+        }
+    } catch (const KirError& error) {
+        fprintf(stderr, "kir deserialize error: %s\n", error.message.c_str());
         return 2;
     }
     g_last_kir_link_timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
@@ -9258,7 +9429,15 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
 
     if (shard_count >= 2) {
         CguBuildResult cgu;
-        if (!build_sharded_objects(mod, source, opts, shard_count, cache, fingerprint, cgu)) {
+        try {
+            build_sharded_objects(mod, source, opts, shard_count, cache, fingerprint,
+                                  pending ? &*pending : nullptr, cgu);
+        } catch (const KirError& error) {
+            fprintf(stderr, "kir deserialize error: %s\n", error.message.c_str());
+            return 2;
+        }
+        pending.reset();
+        if (!cgu.error.empty()) {
             for (const auto& path : cgu.scratch) {
                 std::error_code ec;
                 std::filesystem::remove(path, ec);
@@ -9266,6 +9445,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
             fprintf(stderr, "kir CGU codegen error: %s\n", cgu.error.c_str());
             return 3;
         }
+        g_last_kir_link_timings.kir_deserialize_us += round_us(cgu.body_deserialize_us);
         g_last_kir_link_timings.llvm_lower_us = round_us(cgu.lower_us);
         g_last_kir_link_timings.llvm_codegen_us = round_us(cgu.codegen_us);
         g_last_kir_link_timings.cgu_total = cgu.total;
@@ -9290,6 +9470,18 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         }
         if (!manifest.empty()) build::write_cgu_cache_index(manifest, cgu.keys);
         return 0;
+    }
+
+    if (pending) {
+        const auto started = monotonic_now_ns();
+        try {
+            pending->parse_bodies();
+        } catch (const KirError& error) {
+            fprintf(stderr, "kir deserialize error: %s\n", error.message.c_str());
+            return 2;
+        }
+        pending.reset();
+        g_last_kir_link_timings.kir_deserialize_us += round_us(elapsed_us(started));
     }
 
     std::string obj_path;

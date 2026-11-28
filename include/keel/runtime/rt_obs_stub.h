@@ -303,9 +303,12 @@ typedef enum {
     KEEL_OBS_EMIT_THROTTLED
 } keel_obs_emit_result_t;
 
-/* One allocation at init. Each worker index has one owner. Serialize control
- * calls (request, health, listen, serve_once) on one control thread. Destroy
- * only after all control and worker calls have stopped. */
+/* POSIX reserves the full ring budget at init with untouched anonymous pages,
+ * so lease admission performs no malloc/mmap; reclaimed pages are released
+ * with madvise. Other platforms allocate rings lazily at admission. Each
+ * worker index has one owner. Serialize control calls (request, health, listen,
+ * serve_once) on one control thread. Destroy only after all control and worker
+ * calls have stopped. */
 keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config);
 void keel_obs_destroy(keel_obs_stub_t *stub);
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id);

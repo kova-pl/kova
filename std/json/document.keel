@@ -138,6 +138,12 @@ fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
         }
         return JsonChar { code: code, end: pos + 2 }
     }
+    return json_utf8_char(source, pos, first)
+}
+
+fn json_utf8_char(source: JsonInput, pos: i64, first: i64) -> JsonChar {
+    let invalid = JsonChar { code: -1, end: pos }
+    if first < 0 { return invalid }
     if first < 128 { return JsonChar { code: first, end: pos + 1 } }
     if first < 194 || first > 244 { return invalid }
     let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
@@ -168,27 +174,30 @@ fn json_read_quoted(source: String, start: i64, path: []JsonPathStep) -> Result[
     return Err(json_error(path, pos, "unterminated string"))
 }
 
-// Names are compared as decoded scalars so different escape spellings agree.
-fn json_key_equal(left: String, a: JsonSpan, right: String, b: JsonSpan) -> bool {
-    let left_input = JsonInput.open(left)
-    let right_input = JsonInput.open(right)
+// Compare a JSON key with another quoted key or a decoded name.
+fn json_key_matches(left: JsonInput, a: JsonSpan, right: JsonInput, b: JsonSpan, quoted: bool) -> bool {
     let mut i = a.start + 1
-    let mut j = b.start + 1
-    while i < a.end - 1 && j < b.end - 1 {
-        let x = json_string_char(left_input, i)
-        let y = json_string_char(right_input, j)
-        if x.code != y.code { return false }
+    let mut j = b.start + (if quoted { 1 } else { 0 })
+    let end = b.end - (if quoted { 1 } else { 0 })
+    while i < a.end - 1 && j < end {
+        let x = json_string_char(left, i)
+        let y = if quoted { json_string_char(right, j) } else { json_utf8_char(right, j, right.byte(j)) }
+        if x.code < 0 || x.code != y.code { return false }
         i = x.end
         j = y.end
     }
-    return i == a.end - 1 && j == b.end - 1
+    return i == a.end - 1 && j == end
 }
 
 fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSpan) -> []mut JsonMember {
+    return json_find_member(JsonInput.open(source), list, JsonInput.open(name), key, true)
+}
+
+fn json_find_member(source: JsonInput, list: []mut JsonMember, name: JsonInput, key: JsonSpan, quoted: bool) -> []mut JsonMember {
     let mut entry = list
     while entry.len > 0 {
         let member = entry[0]
-        if json_key_equal(source, member.key, name, key) { return entry }
+        if json_key_matches(source, member.key, name, key, quoted) { return entry }
         entry = member.next
     }
     return entry
@@ -241,20 +250,36 @@ fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
     return JsonNumber { end: pos, integer: integer, error: "" }
 }
 
+struct JsonInteger {
+    value: i64,
+    // On overflow, the offset of the failing digit is encoded as -offset - 1.
+    end: i64,
+}
+
 // Accumulate in the negative range so INT64_MIN never needs negating.
-fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+fn json_integer_prefix(source: JsonInput, start: i64, end: i64) -> JsonInteger {
     let mut pos = start
     let negative = source.byte(pos) == 45
     if negative { pos += 1 }
-    let limit = if negative { -9223372036854775808 } else { -9223372036854775807 }
+    let last_digit = if negative { 8 } else { 7 }
     let mut value = 0
     while pos < end {
-        let digit = source.byte(pos) - 48
-        if value < (limit + digit) / 10 { return Err(pos) }
+        let byte = source.byte(pos)
+        if !is_digit(byte) { break }
+        let digit = byte - 48
+        if value < -922337203685477580 || (value == -922337203685477580 && digit > last_digit) {
+            return JsonInteger { value: 0, end: -pos - 1 }
+        }
         value = value * 10 - digit
         pos += 1
     }
-    return Ok(if negative { value } else { -value })
+    return JsonInteger { value: if negative { value } else { -value }, end: pos }
+}
+
+fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+    let integer = json_integer_prefix(source, start, end)
+    if integer.end < 0 { return Err(-integer.end - 1) }
+    return Ok(integer.value)
 }
 
 fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[JsonData, JsonPathError] {
@@ -360,16 +385,10 @@ impl JsonPatch {
 }
 
 fn json_write_span(buffer: i64, source: String, span: JsonSpan) -> void {
-    let base = string_base(source)
-    let size = unsafe { keel_str_byte_len(source) }
-    if span.start < 0 || span.start >= size {
-        return
-    }
+    let size = source.len()
     let end = if span.end < size { span.end } else { size }
-    let mut pos = span.start
-    while pos < end {
-        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](base, pos) as i64) }
-        pos += 1
+    if span.start >= 0 && span.start < end {
+        unsafe { keel_buf_push_text_slice(buffer, source, span.start, end) }
     }
 }
 

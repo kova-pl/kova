@@ -55,7 +55,7 @@ try {
     if (Test-Path -LiteralPath $wasiArchive -PathType Leaf) {
         Copy-Item -LiteralPath $wasiArchive -Destination $lib
     }
-    foreach ($asset in @('std', 'x', 'include', 'README.md')) {
+    foreach ($asset in @('std', 'include', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $package -Recurse
     }
 
@@ -84,12 +84,6 @@ try {
         @'
 package smoke
 import std.sync
-import x.sql
-import x.pg
-import x.redis
-import x.sqlite
-import x.mysql
-import x.kafka
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -106,8 +100,7 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        foreach ($path in @('/std/sync/sync.keel', '/x/pg/pg.keel', '/x/redis/redis.keel',
-                            '/x/sqlite/sqlite.keel', '/x/mysql/mysql.keel', '/x/kafka/kafka.keel', '/x/sql/sql.keel')) {
+        foreach ($path in @('/std/sync/sync.keel')) {
             if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
                 throw "Package smoke expected bundled $path in the semantic snapshot."
             }

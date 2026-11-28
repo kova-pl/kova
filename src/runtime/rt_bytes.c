@@ -44,6 +44,7 @@ static int64_t bytes_create(int64_t capacity, void* arena) {
             if (!arena) keel_rt_audit_free(buffer, sizeof(*buffer));
             return 0;
         }
+        memset(buffer->ptr, 0, (size_t)capacity);
         buffer->cap = (size_t)capacity;
     }
     if (!arena) keel_rt_audit_change_handles(1);
@@ -99,10 +100,16 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     size_t capacity = buffer->cap < 8 ? 8 : buffer->cap;
     if (capacity <= limit / 2) capacity *= 2;
     if (capacity < needed) capacity = needed;
+    const size_t old_capacity = buffer->cap;
     char* data = buffer->arena_backed ? keel_mem_scoped_alloc(buffer->owner_arena, capacity, 16)
-                                     : keel_rt_audit_realloc(buffer->ptr, buffer->cap, capacity);
+                                     : keel_rt_audit_realloc(buffer->ptr, old_capacity, capacity);
     if (!data) return false;
-    if (buffer->arena_backed && buffer->len) memcpy(data, buffer->ptr, buffer->len);
+    if (buffer->arena_backed) {
+        memset(data, 0, capacity);
+        if (old_capacity) memcpy(data, buffer->ptr, old_capacity);
+    } else {
+        memset(data + old_capacity, 0, capacity - old_capacity);
+    }
     buffer->ptr = data;
     buffer->cap = capacity;
     return true;

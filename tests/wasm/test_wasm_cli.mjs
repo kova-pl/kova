@@ -65,20 +65,22 @@ async function standalone(compiler, work) {
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
   exports.keel_wasm_free_bytes(pointer)
 
-  const sqlite = join(work, "sqlite-unavailable.keel")
-  const sqliteOutput = join(work, "sqlite-unavailable.wasm")
-  await writeFile(sqlite, `import x.sqlite
+  const bufferSource = join(work, "single-buffer.keel")
+  const bufferOutput = join(work, "single-buffer.wasm")
+  await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
-    return match SqliteDb.open_memory() {
-        Err(error) => if error.kind == SqliteErrorKind.BackendUnavailable && error.code == -1 { 42 } else { 0 },
-        Ok(db) => { db.close() catch |_| {}; 0 },
-    }
+    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    defer bytes.destroy()
+    let data = bytes.as_mut_ptr()
+    unsafe { *data = 42 as u8 }
+    bytes.set_len(1)
+    return (bytes.at(0) orelse 0 as u8) as i64
 }
 `)
-  build(compiler, sqlite, sqliteOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
-  const sqliteModule = await WebAssembly.compile(await readFile(sqliteOutput))
-  assert.deepEqual(WebAssembly.Module.imports(sqliteModule), [])
-  assert.equal((await WebAssembly.instantiate(sqliteModule)).exports.keel_fn_main(), 42n)
+  build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
+  const bufferModule = await WebAssembly.compile(await readFile(bufferOutput))
+  assert.deepEqual(WebAssembly.Module.imports(bufferModule), [])
+  assert.equal((await WebAssembly.instantiate(bufferModule)).exports.keel_fn_main(), 42n)
 }
 
 async function standaloneBridge(compiler, work) {
@@ -729,32 +731,41 @@ fn main() -> i64 {
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
-async function layeredSqliteStub(compiler, work) {
-  const source = join(work, "sqlite-app.keel")
-  const output = join(work, "sqlite-bundle")
-  await writeFile(source, `package sqlite_app
-lazy import sqlite_route
+async function layeredBuffer(compiler, work) {
+  const source = join(work, "buffer-app.keel")
+  const output = join(work, "buffer-bundle")
+  await writeFile(source, `package buffer_app
+lazy import buffer_route
 
-fn main() -> i64 { return sqlite_route.status() }
+fn main() -> i64 { return buffer_route.read() }
 `)
-  await writeFile(join(work, "sqlite_route.keel"), `package sqlite_route
-import std.internal.rt.{keel_sqlite_backend_status}
+  await writeFile(join(work, "buffer_route.keel"), `package buffer_route
+import std.bytes.{Bytes}
 
-pub fn status() -> i64 { return unsafe { keel_sqlite_backend_status() } as i64 }
+pub fn read() -> i64 {
+    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    defer bytes.destroy()
+    let data = bytes.as_mut_ptr()
+    unsafe { *data = 42 as u8 }
+    bytes.set_len(1)
+    return (bytes.at(0) orelse 0 as u8) as i64
+}
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
   const bundle = await readBundle(output)
   const core = bundle.modules[logicalId(bundle, "keel_rt_core")].module
-  assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_sqlite_")))
-  const route = logicalId(bundle, "sqlite_route")
+  assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_bytes_")))
+  const route = logicalId(bundle, "buffer_route")
+  const bytes = logicalId(bundle, "std.bytes")
   assert.ok(!bundle.map.preload[bundle.map.entry].includes(route))
+  assert.ok(!bundle.map.preload[bundle.map.entry].includes(bytes))
   assert.ok(WebAssembly.Module.imports(bundle.modules[route].module)
-    .every(item => item.name !== "keel_sqlite_backend_status"))
+    .some(item => item.module === bytes))
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
     fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
   })
-  assert.equal(await loader.run(), -1n)
+  assert.equal(await loader.run(), 42n)
 }
 
 for (const compiler of compilers) {
@@ -779,7 +790,7 @@ for (const compiler of compilers) {
         await genericHomes(compiler, work, stage1)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
-        await t.test("SQLite stub stays in its calling chunk", () => layeredSqliteStub(compiler, work))
+        await t.test("byte buffer runtime links through a lazy chunk", () => layeredBuffer(compiler, work))
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)

@@ -121,6 +121,8 @@ IrModule Lowerer::lower(const FileAst& file) {
         external.is_extern = true;
         external.borrow_mut_self = sema_.trait_mut_receivers.contains(name);
         external.from_metadata = fn.from_metadata;
+        const auto* symbol = sema_.symbols.lookup_fn(name);
+        external.wasm_math_intrinsic = symbol && symbol->defining_pkg == "std.math" && symbol->extern_abi == "c";
         for (size_t i = 0; i < fn.params.size(); ++i) external.params.push_back({fn.params[i].name, params.at(i)});
         return external;
     };

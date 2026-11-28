@@ -30,6 +30,7 @@
 #elif !defined(_WIN32)
 #include <aio.h>
 #include <sys/event.h>
+#define KEEL_REACTOR_KQUEUE 1
 #include <unistd.h>
 #endif
 
@@ -1033,7 +1034,7 @@ struct reactor_wait {
     reactor_watch_t* watch;
     reactor_wait_t* watch_next;
     reactor_wait_t* timer_next;
-    reactor_wait_t** timer_link;
+    reactor_wait_t* timer_prev;
     reactor_wait_t* wake_next;
     uint64_t deadline;
     unsigned events;
@@ -1051,6 +1052,11 @@ struct reactor_watch {
     bool armed;
     reactor_watch_t* fd_next;
     reactor_watch_t* generation_next;
+#if defined(KEEL_REACTOR_KQUEUE)
+    unsigned installed;
+    reactor_watch_t* change_next;
+    reactor_watch_t** change_link;
+#endif
 };
 
 #if defined(_WIN32)
@@ -1074,6 +1080,7 @@ struct reactor_shard {
     size_t watch_buckets;
     size_t watch_count;
     reactor_wait_t* timers;
+    reactor_wait_t* timers_tail;
 #if defined(_WIN32)
     keel_os_cond_t close_done;
     reactor_close_wait_t* pending_closes;
@@ -1088,6 +1095,11 @@ struct reactor_shard {
     int poll_fd;
 #if defined(__linux__)
     int control_fd;
+#else
+    reactor_watch_t* changes;
+    reactor_watch_t** change_tail;
+    bool polling;
+    bool control_pending;
 #endif
 #endif
 };
@@ -1116,6 +1128,11 @@ static bool reactor_valid_fd(intptr_t fd) {
 }
 
 static void reactor_wake_waiters(reactor_wait_t* list) {
+    if (!list) return;
+    /* Completion prepends, so the head is the oldest completion. Preserve
+     * that order: an older waiter must be published before a newer callback
+     * can run and wait on it. */
+    keel_sched_wake_batch_begin();
     while (list) {
         reactor_wait_t* wait = list;
         list = list->wake_next;
@@ -1124,7 +1141,9 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
             void* ctx = wait->async_ctx;
             keel_io_err_t result = wait->result;
             free(wait);
+            keel_sched_wake_batch_end();
             cb(ctx, result);
+            keel_sched_wake_batch_begin();
         } else {
             keel_carrier_waker_t waker = wait->waker;
             keel_waker_retain(waker);
@@ -1132,22 +1151,34 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
             keel_waker_release(waker);
         }
     }
+    keel_sched_wake_batch_end();
 }
 
 static void reactor_add_timer(reactor_shard_t* shard, reactor_wait_t* wait) {
-    reactor_wait_t** link = &shard->timers;
-    while (*link && (*link)->deadline <= wait->deadline) link = &(*link)->timer_next;
+    /* Relative sleeps usually arrive in deadline order. Start at the tail
+     * so a burst of equal-duration sleeps does not scan earlier waiters. */
+    reactor_wait_t* prev = shard->timers_tail;
+    while (prev && prev->deadline > wait->deadline) prev = prev->timer_prev;
+    reactor_wait_t** link = prev ? &prev->timer_next : &shard->timers;
+    wait->timer_prev = prev;
     wait->timer_next = *link;
-    if (*link) (*link)->timer_link = &wait->timer_next;
-    wait->timer_link = link;
+    if (*link) (*link)->timer_prev = wait;
+    else shard->timers_tail = wait;
     *link = wait;
 }
 
+static bool reactor_has_timer(const reactor_wait_t* wait) {
+    return wait->timer_prev || wait->shard->timers == wait;
+}
+
 static void reactor_complete(reactor_wait_t* wait, keel_io_err_t result, reactor_wait_t** wakes) {
-    if (wait->timer_link) {
-        *wait->timer_link = wait->timer_next;
-        if (wait->timer_next) wait->timer_next->timer_link = wait->timer_link;
-        wait->timer_link = NULL;
+    if (reactor_has_timer(wait)) {
+        reactor_shard_t* shard = wait->shard;
+        if (wait->timer_prev) wait->timer_prev->timer_next = wait->timer_next;
+        else shard->timers = wait->timer_next;
+        if (wait->timer_next) wait->timer_next->timer_prev = wait->timer_prev;
+        else shard->timers_tail = wait->timer_prev;
+        wait->timer_prev = wait->timer_next = NULL;
     }
     if (wait->watch) {
         reactor_wait_t** link = &wait->watch->waiters;
@@ -1290,10 +1321,12 @@ static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_
 }
 
 #else
-static int reactor_kqueue_change(reactor_shard_t* shard, struct kevent* ev) {
+enum { REACTOR_KQUEUE_BATCH = 256, REACTOR_KQUEUE_CHANGES = 128, REACTOR_KQUEUE_INLINE_WATCHES = 4096 };
+
+static int reactor_kqueue_change(reactor_shard_t* shard, struct kevent* ev, int count) {
     int rc;
     do {
-        rc = kevent(shard->poll_fd, ev, 1, NULL, 0, NULL);
+        rc = kevent(shard->poll_fd, ev, count, NULL, 0, NULL);
     } while (rc < 0 && errno == EINTR);
     return rc;
 }
@@ -1301,10 +1334,11 @@ static int reactor_kqueue_change(reactor_shard_t* shard, struct kevent* ev) {
 static bool reactor_backend_init(reactor_shard_t* shard) {
     shard->poll_fd = kqueue();
     if (shard->poll_fd < 0) return false;
+    shard->change_tail = &shard->changes;
     struct kevent control;
     EV_SET(&control, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (fcntl(shard->poll_fd, F_SETFD, FD_CLOEXEC) == 0 &&
-        reactor_kqueue_change(shard, &control) == 0) return true;
+        reactor_kqueue_change(shard, &control, 1) == 0) return true;
     close(shard->poll_fd);
     return false;
 }
@@ -1313,30 +1347,54 @@ static void reactor_backend_destroy(reactor_shard_t* shard) {
     close(shard->poll_fd);
 }
 
+/* The driver rechecks registrations and timers under gate before sleeping.
+ * At most one trigger is needed while it is outside the gate in kevent. */
 static void reactor_signal(reactor_shard_t* shard) {
+    if (!shard->polling || shard->control_pending) return;
     struct kevent control;
     EV_SET(&control, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    reactor_kqueue_change(shard, &control);
+    shard->control_pending = reactor_kqueue_change(shard, &control, 1) == 0;
 }
 
-static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_t* watch,
-                                          unsigned events) {
-    for (unsigned bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
-        const bool want = (events & bit) != 0;
-        const bool had = (watch->events & bit) != 0;
-        if (!had && !want) continue;
-        const short filter = bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE;
-        struct kevent ev;
-        EV_SET(&ev, (uintptr_t)watch->fd, filter,
-               want ? EV_ADD | EV_CLEAR : EV_DELETE,
-               0, 0, (void*)watch->generation);
-        if (reactor_kqueue_change(shard, &ev) < 0) {
-            if (want) return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
-            if (errno != EBADF && errno != ENOENT) return KEEL_IO_OTHER;
-        }
-    }
-    return KEEL_IO_OK;
+static void reactor_queue_change(reactor_shard_t* shard, reactor_watch_t* watch) {
+    if (watch->change_link) return;
+    watch->change_link = shard->change_tail;
+    *shard->change_tail = watch;
+    shard->change_tail = &watch->change_next;
+    reactor_signal(shard);
 }
+
+static void reactor_remove_change(reactor_shard_t* shard, reactor_watch_t* watch) {
+    if (!watch->change_link) return;
+    *watch->change_link = watch->change_next;
+    if (watch->change_next) watch->change_next->change_link = watch->change_link;
+    else shard->change_tail = watch->change_link;
+    watch->change_next = NULL;
+    watch->change_link = NULL;
+}
+
+static int reactor_kqueue_filters(const reactor_watch_t* watch, unsigned events, uint16_t flags,
+                                  struct kevent* out) {
+    int count = 0;
+    if (events & KEEL_REACTOR_READ) {
+        EV_SET(&out[count], (uintptr_t)watch->fd, EVFILT_READ, flags, 0, 0, (void*)watch->generation);
+        ++count;
+    }
+    if (events & KEEL_REACTOR_WRITE) {
+        EV_SET(&out[count], (uintptr_t)watch->fd, EVFILT_WRITE, flags, 0, 0, (void*)watch->generation);
+        ++count;
+    }
+    return count;
+}
+
+static int reactor_kqueue_arm(const reactor_watch_t* watch, unsigned arm, struct kevent* out) {
+    /* EV_DISPATCH leaves the filter disabled after delivery. Reenable its
+     * existing registration and retain the original generation in udata. */
+    int count = reactor_kqueue_filters(watch, arm & watch->installed, EV_ENABLE, out);
+    return count + reactor_kqueue_filters(watch, arm & ~watch->installed,
+                                          EV_ADD | EV_DISPATCH, out + count);
+}
+
 #endif
 
 static size_t reactor_watch_bucket(uintptr_t key, size_t buckets) {
@@ -1421,10 +1479,23 @@ static void reactor_index_unlink(reactor_shard_t* shard, reactor_watch_t* watch)
 }
 
 static void reactor_drop_watch(reactor_shard_t* shard, reactor_watch_t* watch) {
+#if defined(KEEL_REACTOR_KQUEUE)
+    reactor_remove_change(shard, watch);
+    if (watch->installed && !shard->stopping) {
+        struct kevent changes[2];
+        int count = reactor_kqueue_filters(watch, watch->installed, EV_DELETE | EV_RECEIPT, changes);
+        /* A failed add may have installed only part of a batch. Give each
+         * delete its own receipt so ENOENT cannot skip the next. */
+        struct kevent receipts[2];
+        struct timespec zero = {0};
+        while (kevent(shard->poll_fd, changes, count, receipts, count, &zero) < 0 && errno == EINTR) {}
+    }
+#else
     if (watch->registered) {
         (void)reactor_watch_update(shard, watch, 0);
         watch->registered = false;
     }
+#endif
     reactor_index_unlink(shard, watch);
     --shard->watch_count;
     free(watch);
@@ -1436,11 +1507,37 @@ static void reactor_fail_watch(reactor_shard_t* shard, reactor_watch_t* watch,
     reactor_drop_watch(shard, watch);
 }
 
+static unsigned reactor_watch_events(const reactor_watch_t* watch) {
+    unsigned events = 0;
+    for (const reactor_wait_t* wait = watch->waiters; wait; wait = wait->watch_next)
+        events |= wait->events;
+    return events;
+}
+
 static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch,
                                   reactor_wait_t** wakes) {
-    unsigned events = 0;
-    for (reactor_wait_t* wait = watch->waiters; wait; wait = wait->watch_next)
-        events |= wait->events;
+    unsigned events = reactor_watch_events(watch);
+#if defined(KEEL_REACTOR_KQUEUE)
+    unsigned arm = events & ~watch->events;
+    if (!arm) return;
+    /* A single direct add lets the blocked driver stay asleep until the fd
+     * is ready. Defer to the changelist once a shard has enough watches to
+     * amortize that extra wake or already has pending changes. */
+    if (shard->watch_count <= REACTOR_KQUEUE_INLINE_WATCHES && !shard->changes &&
+        (arm == KEEL_REACTOR_READ || arm == KEEL_REACTOR_WRITE)) {
+        struct kevent change;
+        reactor_kqueue_arm(watch, arm, &change);
+        if (reactor_kqueue_change(shard, &change, 1) == 0) {
+            watch->installed |= arm;
+            watch->events |= arm;
+        } else {
+            reactor_fail_watch(shard, watch, errno == EBADF || errno == ENOENT
+                               ? KEEL_IO_CLOSED : KEEL_IO_OTHER, wakes);
+        }
+    } else {
+        reactor_queue_change(shard, watch);
+    }
+#else
     if (!events) {
 #if defined(_WIN32)
         /* WSAPoll has no persistent registration, so drop the interest mask
@@ -1458,13 +1555,18 @@ static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch
     } else {
         reactor_fail_watch(shard, watch, result, wakes);
     }
+#endif
 }
 
 static void reactor_ready(reactor_shard_t* shard, uintptr_t generation, unsigned events,
                           keel_io_err_t result, reactor_wait_t** wakes) {
     reactor_watch_t* watch = reactor_find_generation(shard, generation);
     if (!watch) return;
+#if defined(KEEL_REACTOR_KQUEUE)
+    watch->events &= ~events;
+#else
     watch->armed = false;
+#endif
     bool matched = false;
     for (reactor_wait_t* wait = watch->waiters; wait;) {
         reactor_wait_t* next = wait->watch_next;
@@ -1571,24 +1673,57 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
         reactor_ready(shard, generation, mask, KEEL_IO_OK, wakes);
     }
 #else
-    struct kevent events[64];
+    struct kevent events[REACTOR_KQUEUE_BATCH];
+    struct kevent changes[REACTOR_KQUEUE_CHANGES];
+    int count = 0;
+    while (shard->changes && count <= REACTOR_KQUEUE_CHANGES - 2) {
+        reactor_watch_t* watch = shard->changes;
+        reactor_remove_change(shard, watch);
+        unsigned arm = reactor_watch_events(watch) & ~watch->events;
+        count += reactor_kqueue_arm(watch, arm, changes + count);
+        watch->installed |= arm;
+        watch->events |= arm;
+    }
     /* Cap a single kernel wait so the conversion also fits narrow time_t. */
     if (ns != UINT64_MAX && ns > UINT64_C(86400000000000)) ns = UINT64_C(86400000000000);
-    const struct timespec timeout = {
-        (time_t)(ns / UINT64_C(1000000000)), (long)(ns % UINT64_C(1000000000))
-    };
-    keel_os_mutex_unlock(&shard->gate);
-    int ready = kevent(shard->poll_fd, NULL, 0, events, 64, ns == UINT64_MAX ? NULL : &timeout);
-    int error = errno;
-    keel_os_mutex_lock(&shard->gate);
-    if (shard->stopping) return false;
-    if (ready < 0) return error == EINTR;
+    struct timespec timeout = {0};
+    int ready;
+    if (count) {
+        /* Keep the fd generation stable until the kernel has applied the
+         * batch. Drain readiness in the same call, with room for every error. */
+        do {
+            ready = kevent(shard->poll_fd, changes, count, events, REACTOR_KQUEUE_BATCH, &timeout);
+        } while (ready < 0 && errno == EINTR);
+    } else {
+        timeout.tv_sec = (time_t)(ns / UINT64_C(1000000000));
+        timeout.tv_nsec = (long)(ns % UINT64_C(1000000000));
+        shard->polling = true;
+        keel_os_mutex_unlock(&shard->gate);
+        ready = kevent(shard->poll_fd, NULL, 0, events, REACTOR_KQUEUE_BATCH,
+                       ns == UINT64_MAX ? NULL : &timeout);
+        int error = errno;
+        keel_os_mutex_lock(&shard->gate);
+        shard->polling = false;
+        shard->control_pending = false;
+        if (shard->stopping) return false;
+        if (ready < 0 && error == EINTR) return true;
+    }
+    if (ready < 0) return false;
     reactor_expire(shard, keel_monotonic_now_ns(), wakes);
     for (int i = 0; i < ready; ++i) {
         if (events[i].filter == EVFILT_USER) continue;
+        uintptr_t generation = (uintptr_t)events[i].udata;
+        if (events[i].flags & EV_ERROR) {
+            reactor_watch_t* watch = reactor_find_generation(shard, generation);
+            if (watch) {
+                intptr_t error = events[i].data;
+                reactor_fail_watch(shard, watch, error == EBADF || error == ENOENT
+                                   ? KEEL_IO_CLOSED : KEEL_IO_OTHER, wakes);
+            }
+            continue;
+        }
         unsigned mask = events[i].filter == EVFILT_READ ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
-        reactor_ready(shard, (uintptr_t)events[i].udata, mask,
-                      events[i].flags & EV_ERROR ? KEEL_IO_OTHER : KEEL_IO_OK, wakes);
+        reactor_ready(shard, generation, mask, KEEL_IO_OK, wakes);
     }
 #endif
     return true;
@@ -1703,7 +1838,7 @@ static void reactor_cancel_wait(void* arg) {
     reactor_shard_t* shard = wait->shard;
     reactor_wait_t* wakes = NULL;
     keel_os_mutex_lock(&shard->gate);
-    if (wait->watch || wait->timer_link) {
+    if (wait->watch || reactor_has_timer(wait)) {
         reactor_watch_t* watch = wait->watch;
         reactor_complete(wait, KEEL_IO_CANCELED, &wakes);
         if (watch) reactor_refresh_watch(shard, watch, &wakes);
@@ -1784,14 +1919,14 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
     } else {
         reactor_add_timer(shard, wait);
     }
-    bool pending = wait->watch || wait->timer_link;
+    bool pending = wait->watch || reactor_has_timer(wait);
 #if defined(_WIN32)
     /* A WSAPoll snapshot must be rebuilt for new interest. */
     if (pending) reactor_signal(shard);
 #else
-    /* epoll and kqueue observe interest changes directly. Only an earlier
-     * timer needs to interrupt their current kernel wait. */
-    if (wait->timer_link == &shard->timers) reactor_signal(shard);
+    /* Registration already handles its own notification. Wake the driver
+     * here only if its next timer moved earlier. */
+    if (wait == shard->timers) reactor_signal(shard);
 #endif
     keel_os_mutex_unlock(&shard->gate);
     reactor_wake_waiters(wakes);
@@ -1871,7 +2006,7 @@ keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, 
 #if defined(_WIN32)
         if (wait->watch) reactor_signal(shard);
 #else
-        if (wait->timer_link == &shard->timers) reactor_signal(shard);
+        if (wait == shard->timers) reactor_signal(shard);
 #endif
     }
     keel_os_mutex_unlock(&shard->gate);
@@ -1896,7 +2031,14 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
 #endif
     /* Retire the generation under the owner gate before the OS can reuse
      * the fd. Late kernel events can only name the retired generation. */
-    if (watch) reactor_fail_watch(shard, watch, KEEL_IO_CLOSED, &wakes);
+    if (watch) {
+#if defined(KEEL_REACTOR_KQUEUE)
+        /* close removes the installed filters. Pending adds are unlinked by
+         * drop_watch before the descriptor can be reused. */
+        watch->installed = 0;
+#endif
+        reactor_fail_watch(shard, watch, KEEL_IO_CLOSED, &wakes);
+    }
 #if defined(_WIN32)
     int rc;
     if (defer_close) {

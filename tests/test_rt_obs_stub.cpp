@@ -12,6 +12,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
 #ifndef _WIN32
 #include <poll.h>
 #include <sys/socket.h>
@@ -34,6 +38,30 @@ constexpr auto open_prefix = offsetof(keel_obs_open_req_t, plan);
 constexpr auto page_prefix = offsetof(keel_obs_page_t, records);
 constexpr std::uint32_t site = KEEL_OBS_TASK_PARK;
 constexpr std::int64_t sentinel = 0x436172644e756d21;
+
+#if defined(__APPLE__) || defined(__linux__)
+std::size_t resident_memory_bytes() {
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return static_cast<std::size_t>(info.phys_footprint);
+#else
+    std::FILE *file = std::fopen("/proc/self/statm", "r");
+    if (!file)
+        return 0;
+    unsigned long total = 0, resident = 0;
+    const int matched = std::fscanf(file, "%lu %lu", &total, &resident);
+    std::fclose(file);
+    if (matched != 2)
+        return 0;
+    return static_cast<std::size_t>(resident) *
+           static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+#endif
+
 constexpr std::array<keel_obs_pred_insn_t, 2> predicate{{
     {KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 0, 0},
     {KEEL_OBS_PRED_RET, 0, 0, 0, 0, 0},
@@ -522,8 +550,12 @@ void concurrent_ring() {
 
 void in_flight_plan_reuse() {
     Clock clock;
-    const auto cfg = config_for(clock);
+    auto cfg = config_for(clock);
+    cfg.ring_capacity = 32768;
     auto stub = init(cfg);
+    CHECK(keel_obs_emit(stub.get(), 0, event(111)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub.get(), 0);
+    CHECK(clock.reads.load() == 0);
     const auto old = open(stub, cfg, 61);
     std::thread producer([&] {
         Clock::pause = true;
@@ -538,12 +570,72 @@ void in_flight_plan_reuse() {
     clock.resume.store(true);
     clock.resume.notify_one();
     producer.join();
+    const auto reads = clock.reads.load();
+    CHECK(keel_obs_emit(stub.get(), 0, event(333)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub.get(), 0);
+    CHECK(clock.reads.load() == reads);
+    CHECK(keel_obs_health(stub.get(), 0) == KEEL_OBS_CLOSED);
 
     const auto fresh = open(stub, cfg, 62);
     CHECK(fresh.lease_id == old.lease_id + 1);
     auto page = poll_request(cfg, fresh.lease_id);
     CHECK(page.call(stub) == KEEL_OBS_OK && page.body.page.count == 0);
+    CHECK(keel_obs_emit(stub.get(), 1, event(444)) == KEEL_OBS_EMIT_RECORDED);
+    page = poll_request(cfg, fresh.lease_id, 1);
+    CHECK(page.call(stub) == KEEL_OBS_OK && page.body.page.count == 1);
+    CHECK(page.body.page.records[0].entity_id == 444);
 }
+
+#if defined(__APPLE__) || defined(__linux__)
+void ring_reservation_and_release() {
+    Clock clock;
+    auto cfg = config_for(clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    constexpr std::size_t slack = 1024 * 1024;
+    const auto ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    const auto before = resident_memory_bytes();
+    auto stub = init(cfg);
+    const auto idle = resident_memory_bytes();
+    CHECK(idle <= before + slack);
+
+    const auto lease = open(stub, cfg, 63);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+    auto close = close_request(cfg, lease.lease_id);
+    CHECK(close.call(stub) == KEEL_OBS_OK);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    clock.advance(cfg.budget_window_ns);
+    const auto reused = open(stub, cfg, 64);
+    CHECK(reused.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+}
+
+void expired_lease_reclaimed_by_health() {
+    Clock clock;
+    auto cfg = config_for(clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    constexpr std::size_t slack = 1024 * 1024;
+    const auto ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    auto stub = init(cfg);
+    const auto idle = resident_memory_bytes();
+    const auto lease = open(stub, cfg, 71, 500);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+
+    // No worker events or client requests may run before the health sample.
+    clock.advance(500);
+    CHECK(keel_obs_health(stub.get(), 0) == KEEL_OBS_CLOSED);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    clock.advance(cfg.budget_window_ns);
+    const auto fresh = open(stub, cfg, 72);
+    CHECK(fresh.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+}
+#endif
 
 #ifndef _WIN32
 struct TestSocket {
@@ -748,6 +840,10 @@ int main() {
         {"bounded idempotency history", finite_idempotency_history},
         {"150,000 concurrent SPSC attempts", concurrent_ring},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
+#if defined(__APPLE__) || defined(__linux__)
+        {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},
+        {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
+#endif
 #ifndef _WIN32
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},

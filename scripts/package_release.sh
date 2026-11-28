@@ -49,7 +49,7 @@ for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wa
         install -m 644 "$archive" "$package/lib/${archive##*/}"
     fi
 done
-cp -R "$root/std" "$root/x" "$root/include" "$root/README.md" "$package/"
+cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
 bundle_macho() {
@@ -114,12 +114,6 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
 import std.sync
-import x.sql
-import x.pg
-import x.redis
-import x.sqlite
-import x.mysql
-import x.kafka
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -134,8 +128,7 @@ KEEL
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel",
-             "/x/sqlite/sqlite.keel", "/x/mysql/mysql.keel", "/x/kafka/kafka.keel", "/x/sql/sql.keel"):
+for path in ("/std/sync/sync.keel",):
     assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
                for file in snapshot["files"]), f"expected bundled {path}"
 '
