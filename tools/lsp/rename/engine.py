@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 
-from source import InvalidParams, Source, identifier
+from source import InvalidParams, Source, identifier, lex
 from syntax import Binding, Scope, Syntax
 
 
@@ -24,6 +24,7 @@ class Workspace:
         self.sources = dict(overlays)
         self.aliases = {}
         self.project_root = lru_cache(maxsize=None)(self.project_root)
+        self.has_x_dependency = lru_cache(maxsize=None)(self.has_x_dependency)
         for root in self.roots:
             for directory, folders, files in os.walk(root, onerror=self.walk_error):
                 folders[:] = sorted(folder for folder in folders if folder != ".git")
@@ -68,16 +69,44 @@ class Workspace:
         return next((parent for parent in (directory, *directory.parents)
                      if (parent / "keel.mod").is_file()), None)
 
+    @staticmethod
+    def has_x_dependency(project):
+        manifest = project / "keel.mod"
+        try:
+            words = [token.word for token in lex(manifest.read_text(encoding="utf-8"))
+                     if token.kind != "newline"]
+        except (OSError, UnicodeError) as error:
+            raise InvalidParams(f"cannot read project manifest: {manifest}") from error
+        # Match direct keys of the dependency maps, ignoring nested data and literals.
+        groups = []
+        for i, word in enumerate(words):
+            if len(groups) == 2 and word == "x" and words[i - 1] in ("{", ",") and words[i + 1:i + 2] == [":"]:
+                group = groups[-1]
+                field = group - (3 if words[group - 1] == "." else 2)
+                if (field >= 0 and words[groups[0]] == words[group] == "{" and words[field + 1] == ":"
+                        and words[field] in ("deps", "dev_deps", "build_deps")):
+                    return True
+            if word in ("{", "[", "("):
+                groups.append(i)
+            elif groups and word == {"{": "}", "[": "]", "(": ")"}[words[groups[-1]]]:
+                groups.pop()
+        return False
+
     def import_candidates(self, path, parts, entry_dir, project, stage1):
         # Mirror ModuleLoader::resolve_import_path and Stage-1's resolve_relative_import.
         # Workspace folders define edit boundaries, not compiler search roots.
         relative, leaf = Path(*parts), parts[-1]
         extension_package = parts[0] == "x" and len(parts) > 1
+        nested = relative / leaf
         if parts[0] == "std" or extension_package:
+            if extension_package and project and self.has_x_dependency(project):
+                for extension in (".keel", ".bmeta"):
+                    for layout in (relative, nested):
+                        yield project / "src" / layout.with_suffix(extension)
             roots = [*path.parents]
             roots.extend((project, *project.parents) if extension_package and project else (Path.cwd(),))
             roots.append(REPO_ROOT)
-            layouts = (relative / leaf, relative) if extension_package else (relative / leaf,)
+            layouts = (nested, relative) if extension_package else (nested,)
             for extension in (".keel", ".bmeta"):
                 for layout in layouts:
                     yield from (root / layout.with_suffix(extension) for root in roots)
@@ -85,7 +114,6 @@ class Workspace:
                 for extension in (".keel", ".bmeta"):
                     yield from (root / relative.with_suffix(extension) for root in roots)
             return
-        nested = relative / leaf
         candidates = [path.parent / relative, entry_dir / relative, entry_dir / leaf]
         if stage1:
             candidates.extend((path.parent / nested, entry_dir / nested))
