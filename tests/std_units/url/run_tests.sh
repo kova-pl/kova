@@ -2,7 +2,13 @@
 set -euo pipefail
 
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-keelc=${KEELC_BIN:-/Users/jihuayu/code/keel/build/keelc}
+keelc=${KEELC_BIN:-${1:-}}
+if [[ -z "$keelc" ]]; then
+    keelc="$suite_dir/../../../build/keelc"
+    if [[ ! -x "$keelc" ]]; then
+        keelc=/Users/jihuayu/code/keel/build/keelc
+    fi
+fi
 if ! command -v "$keelc" >/dev/null; then
     printf 'Keel compiler not found: %s\n' "$keelc" >&2
     exit 1
