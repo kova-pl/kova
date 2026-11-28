@@ -33,7 +33,13 @@ struct BuildLinkConfig {
     bridge_abi: bool,
 }
 
-struct BuildLinkRecipe { flavor: i64, args: i64, error: String }
+struct BuildLinkRecipe {
+    flavor: i64,
+    args: i64,
+    output: String,
+    sidecar: String,
+    error: String,
+}
 
 fn build_link_add(args: i64, values: i64) {
     let mut i = 0
@@ -408,8 +414,8 @@ fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
         error = "link requires an output and at least one input"
     }
     if flavor < 0 { error = "unsupported linker target " ++ config.options.target.triple }
-    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
-    if flavor == 4 { return BuildLinkRecipe { flavor: flavor, args: build_link_wasm(config), error: "" } }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
+    if flavor == 4 { return BuildLinkRecipe { flavor: flavor, args: build_link_wasm(config), output: config.output, sidecar: "", error: "" } }
     let mold = str_eq(config.options.linker, "mold")
     let dynamic = config.shared || build_dynamic_runtime(config.options, config.self_link)
     let shared = if dynamic { build_shared_runtime(config, flavor) } else { "" }
@@ -422,11 +428,11 @@ fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
     } else if flavor == 3 && config.options.release && str_eq(config.options.release_symbols, "line-tables") {
         error = "release line-table sidecars require a Mach-O or ELF executable"
     }
-    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
     let has_shared = !str_eq(shared, "")
     error = build_link_input_error(config.objects, has_shared)
     if str_eq(error, "") { error = build_link_input_error(config.libraries, has_shared) }
-    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, error: error } }
+    if !str_eq(error, "") { return BuildLinkRecipe { flavor: flavor, args: empty, output: "", sidecar: "", error: error } }
     let runtime = build_link_runtime(config, flavor, shared)
     let rpaths = build_link_rpaths(config, shared, flavor)
     let mut compact = ""
@@ -438,7 +444,60 @@ fn build_link_recipe(config: BuildLinkConfig) -> BuildLinkRecipe {
     let args = if flavor == 1 { build_link_elf(config, runtime, rpaths, compact) }
         else if flavor == 2 { build_link_macho(config, runtime, rpaths, compact) }
         else { build_link_coff(config, runtime, compact) }
-    return BuildLinkRecipe { flavor: if mold { 0 } else { flavor }, args: args, error: "" }
+    let release_symbols = config.options.release && str_eq(config.options.release_symbols, "line-tables")
+    let sidecar = if release_symbols && flavor == 1 { "elf" } else if release_symbols && flavor == 2 { "macho" } else { "" }
+    return BuildLinkRecipe { flavor: if mold { 0 } else { flavor }, args: args, output: config.output, sidecar: sidecar, error: "" }
+}
+
+fn build_symbol_tool(name: String, fallback: String, args: i64) -> String {
+    let argv = svec_new()
+    let tools = build_env("KOVAR_LLVM_TOOLS_DIR")
+    let _name = svec_push(argv, if str_eq(tools, "") { name } else { build_path(tools, name) })
+    build_link_add(argv, args)
+    let env = svec_new()
+    let mut process = build_spawn(argv, env, "", -1, -1, -1)
+    if process < 0 && !str_eq(tools, "") {
+        svec_set(argv, 0, name)
+        process = build_spawn(argv, env, "", -1, -1, -1)
+    }
+    if process < 0 && !str_eq(fallback, "") {
+        svec_set(argv, 0, fallback)
+        process = build_spawn(argv, env, "", -1, -1, -1)
+    }
+    if process < 0 { return build_host_error("release symbols require " ++ name) }
+    let status = build_wait(process)
+    if status != 0 {
+        return "release symbol tool " ++ svec_get(argv, 0) ++ " failed (exit " ++ i64_text(status) ++ ")"
+    }
+    return ""
+}
+
+fn build_link_sidecar(recipe: BuildLinkRecipe) -> String {
+    if str_eq(recipe.sidecar, "") { return "" }
+    let output = recipe.output
+    let extract = svec_new()
+    if str_eq(recipe.sidecar, "macho") {
+        let sidecar = output ++ ".dSYM"
+        let _input = svec_push(extract, output)
+        build_link_pair(extract, "-o", sidecar)
+        let error = build_symbol_tool("dsymutil", "", extract)
+        if !str_eq(error, "") { return error }
+        if build_file_stat(sidecar).kind != 2 { return "missing release sidecar " ++ sidecar }
+        let strip = svec_new()
+        build_link_pair(strip, "-S", output)
+        return build_symbol_tool("llvm-strip", "strip", strip)
+    }
+
+    let sidecar = output ++ ".debug"
+    build_link_pair(extract, "--only-keep-debug", output)
+    let _out = svec_push(extract, sidecar)
+    let error = build_symbol_tool("llvm-objcopy", "objcopy", extract)
+    if !str_eq(error, "") { return error }
+    if build_file_stat(sidecar).kind != 1 { return "missing release sidecar " ++ sidecar }
+    let strip = svec_new()
+    build_link_pair(strip, "--strip-debug", "--add-gnu-debuglink=" ++ sidecar)
+    let _input = svec_push(strip, output)
+    return build_symbol_tool("llvm-objcopy", "objcopy", strip)
 }
 
 fn build_link(recipe: BuildLinkRecipe) -> String {
@@ -446,7 +505,7 @@ fn build_link(recipe: BuildLinkRecipe) -> String {
     if recipe.flavor == 0 {
         let status = build_run_tool(recipe.args, "", -1)
         if status != 0 { return "native linker exited with status " ++ i64_text(status) }
-        return ""
+        return build_link_sidecar(recipe)
     }
     let argv = build_argv(recipe.args)
     let diagnostic = unsafe { keel_bytes_create_owned(16384) }
@@ -463,6 +522,6 @@ fn build_link(recipe: BuildLinkRecipe) -> String {
     while end < 16384 && build_byte(diagnostic, end) != 0 { end += 1 }
     let message = build_byte_text(diagnostic, 0, end)
     build_bytes_drop(diagnostic)
-    if status == 0 { return "" }
+    if status == 0 { return build_link_sidecar(recipe) }
     return "embedded lld exited with status " ++ i64_text(status) ++ ": " ++ message
 }
