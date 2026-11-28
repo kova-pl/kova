@@ -17,9 +17,9 @@ import unittest
 
 
 CACHE_SETTINGS = (
-    "BASE_CACHE_DIRS", "CACHE_DIR", "CGU_COUNT", "FRONTEND_CACHE",
-    "GLOBAL_CACHE_DIR", "HOT_CACHE_DIR", "IO_PROFILE", "LOCAL_CACHE_DIR",
-    "OVERLAY_UPPERDIR", "SCRATCH_DIR", "SHARED_ARCHIVE_DIR",
+    "BASE_CACHE_DIRS", "CACHE_DIR", "CACHE_FULL_VERIFY", "CGU_CACHE", "CGU_COUNT",
+    "FRONTEND_CACHE", "GLOBAL_CACHE", "GLOBAL_CACHE_DIR", "HOT_CACHE_DIR", "IO_PROFILE",
+    "LOCAL_CACHE_DIR", "OVERLAY_UPPERDIR", "SCRATCH_DIR", "SHARED_ARCHIVE_DIR",
     "TEST_FORCE_ENOLCK", "TEST_FORCE_TORN_READ",
 )
 CGU_COUNT = 4
@@ -37,6 +37,7 @@ CACHE_FAULTS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int is_pack(int fd) {
@@ -86,6 +87,36 @@ static int same_pid_for_compiler(void *caller) {
     return realpath(info.dli_fname, path) && strcmp(path, binary) == 0;
 }
 
+static void slow_workspace_metadata(const char *path) {
+    const char *workspace = getenv("CACHE_V2_SLOW_WORKSPACE");
+    if (!workspace) return;
+    size_t prefix = strlen(workspace);
+    if (strncmp(path, workspace, prefix) != 0 || (path[prefix] != '\0' && path[prefix] != '/')) return;
+    const char *marker = getenv("CACHE_V2_STAT_MARKER");
+    if (marker && access(marker, F_OK) != 0) {
+        int log = open(marker, O_WRONLY | O_CREAT, 0600);
+        if (log >= 0) close(log);
+    }
+    usleep(3000);
+}
+
+#ifdef __APPLE__
+#define SLOW_STAT(name) \
+    static int slow_##name(const char *path, struct stat *result) { \
+        slow_workspace_metadata(path); \
+        return name(path, result); \
+    }
+#else
+#define SLOW_STAT(name) \
+    int name(const char *path, struct stat *result) { \
+        int (*next)(const char *, struct stat *) = dlsym(RTLD_NEXT, #name); \
+        slow_workspace_metadata(path); \
+        return next(path, result); \
+    }
+#endif
+SLOW_STAT(stat)
+SLOW_STAT(lstat)
+
 #ifdef __APPLE__
 static pid_t same_pid(void) {
     return same_pid_for_compiler(__builtin_return_address(0)) ? 1 : getpid();
@@ -120,6 +151,7 @@ int flock(int fd, int how) {
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { const void *replacement, *original; } interpose[] = {
     {slow_write, write}, {same_pid, getpid}, {no_flock, flock},
+    {slow_stat, stat}, {slow_lstat, lstat},
 };
 #endif
 """
@@ -147,14 +179,15 @@ def cache_json(output):
 
 
 def workspace_files(project):
-    """Capture file contents, modes, and identities to detect rewrites."""
+    """Capture workspace contents and metadata, excluding Git bookkeeping."""
     files = {}
-    for path in sorted(project.rglob("*")):
+    for path in [project, *sorted(project.rglob("*"))]:
         relative = path.relative_to(project)
-        if relative.parts[0] == ".git" or not path.is_file():
+        if relative.parts[:1] == (".git",):
             continue
         info = path.stat()
-        files[relative] = (path.read_bytes(), info.st_mode, info.st_ino, info.st_mtime_ns)
+        content = path.read_bytes() if path.is_file() else None
+        files[relative] = (content, info.st_mode, info.st_ino, info.st_mtime_ns)
     return files
 
 
@@ -305,6 +338,8 @@ class CacheV2Tests(unittest.TestCase):
         self.assert_program(output)
         after = workspace_files(self.project)
         del after[output.relative_to(self.project)]
+        before.pop(Path("."))
+        after.pop(Path("."))  # The final delivery adds a directory entry at the workspace root.
         self.assertEqual(after, before)
         self.assertFalse(list(self.hot.rglob("*.dwo")), "low I/O unexpectedly produced split DWARF")
 
@@ -509,6 +544,53 @@ class CacheV2Tests(unittest.TestCase):
         for client, history in enumerate(generations):
             slot = refs / f"client-{client}.json"
             self.assertEqual(json.loads(slot.read_text(encoding="utf-8")), {"bundle": history[-1]})
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "metadata injection needs dyld or ld.so")
+    def test_slow_workspace_incremental_build_and_test(self):
+        main = self.make_project()
+        main.write_text(
+            'package app\nimport pkg1.{value1}\n'
+            'fn main() -> i64 { if value1() == 0 { println("before") } else { println("after") }; return 0 }\n'
+            'test "leaf value" { assert_eq(value1() / 2, 0) }\n', encoding="utf-8",
+        )
+        for number in range(1, 49):
+            following = number + 1
+            main.with_name(f"pkg{number}.{self.extension}").write_text(
+                f"package pkg{number}\nimport pkg{following}.{{value{following}}}\n"
+                f"pub fn value{number}() -> i64 {{ return value{following}() }}\n", encoding="utf-8",
+            )
+        leaf = main.with_name(f"pkg49.{self.extension}")
+        leaf.write_text(
+            "package pkg49\nfn private_value() -> i64 { return 0 }\n"
+            "pub fn value49() -> i64 { return private_value() }\n", encoding="utf-8",
+        )
+        stat_marker = self.root / "workspace-stat-delayed"
+        env = self.fault_environment(SLOW_WORKSPACE=self.project, STAT_MARKER=stat_marker)
+        baseline = self.root / "baseline-program"
+        settle_until = time.monotonic() + 3.3
+        self.build(baseline, env=env)
+        self.assert_program(baseline, "before")
+        self.compiler("test", self.project, env=env)
+        time.sleep(max(0, settle_until - time.monotonic()))
+
+        leaf.write_text(leaf.read_text(encoding="utf-8").replace("return 0", "return 1"), encoding="utf-8")
+        before = workspace_files(self.project)
+        output = self.project / "program"
+        stat_marker.unlink()
+        timings = self.build(output, env=env)
+        self.assertTrue(stat_marker.exists(), "metadata delay was not applied to incremental build")
+        self.assertEqual(timings["cache_io"]["cross_zone_sequential_bytes"], output.stat().st_size)
+        self.assertLess(timings["cache_io"]["source_files_read"], 50, timings)
+        self.assert_program(output, "after")
+        with_output = workspace_files(self.project)
+        before.pop(Path("."))
+        self.assertEqual({key: value for key, value in with_output.items()
+                          if key not in (Path("."), Path("program"))}, before)
+
+        stat_marker.unlink()
+        self.compiler("test", self.project, env=env)
+        self.assertTrue(stat_marker.exists(), "metadata delay was not applied to incremental test")
+        self.assertEqual(workspace_files(self.project), with_output)
 
     @unittest.skipIf(sys.platform == "win32", "Git index stat matching needs POSIX file identities")
     def test_virtual_workspace_and_shared_cache_across_16_worktrees(self):
