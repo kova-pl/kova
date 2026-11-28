@@ -2438,7 +2438,7 @@ def write_result_artifacts(
     profile: str | None,
     tools: Mapping[str, Mapping[str, Any]],
 ) -> None:
-    """Publish the manifest before making the validated verdict available."""
+    """Stage both records and restore the manifest if verdict publication fails."""
     evidence = result["evidence"]
     if "manifest" not in evidence or "result" not in evidence:
         return
@@ -2463,15 +2463,35 @@ def write_result_artifacts(
             manifest[field] = evidence[field]
     manifest_path = root / evidence["manifest"]
     result_path = root / evidence["result"]
-    try:
-        for path, record in ((manifest_path, manifest), (result_path, result)):
+    with (
+        tempfile.TemporaryDirectory(dir=manifest_path.parent, prefix=".publish-") as manifest_stage,
+        tempfile.TemporaryDirectory(dir=result_path.parent, prefix=".publish-") as result_stage,
+    ):
+        staged_manifest = Path(manifest_stage) / manifest_path.name
+        staged_result = Path(result_stage) / result_path.name
+        for path, record in ((staged_manifest, manifest), (staged_result, result)):
             path.write_text(
                 json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
-    except OSError:
-        result_path.unlink(missing_ok=True)
-        raise
+
+        backup = Path(manifest_stage) / f".{manifest_path.name}.previous"
+        try:
+            shutil.copy2(manifest_path, backup, follow_symlinks=False)
+        except FileNotFoundError:
+            had_manifest = False
+        else:
+            had_manifest = True
+
+        staged_manifest.replace(manifest_path)
+        try:
+            staged_result.replace(result_path)
+        except OSError:
+            if had_manifest:
+                backup.replace(manifest_path)
+            else:
+                manifest_path.unlink(missing_ok=True)
+            raise
 
 
 def check_vc(

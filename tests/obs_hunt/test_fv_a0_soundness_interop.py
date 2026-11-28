@@ -541,6 +541,52 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
         self.assertEqual(artifact["vc"], consumer_vc)
 
 
+class ResultArtifactPublicationTests(unittest.TestCase):
+    def test_result_failure_preserves_previous_publication(self):
+        vc = program_vc("result-publication-failure", [], goal=["bool", True])
+        result = artifact_result(vc)
+        result["evidence"].update(vc="vc.json", manifest="manifest.json", result="result.json")
+        tools = {"z3": SOLVER}
+        write_text = Path.write_text
+        replace_path = Path.replace
+
+        for failure in ("write", "replace"):
+            for existing in (False, True):
+                with self.subTest(failure=failure, existing=existing), tempfile.TemporaryDirectory() as tempdir:
+                    root = Path(tempdir)
+                    manifest_path = root / "manifest.json"
+                    result_path = root / "result.json"
+                    if existing:
+                        vc_backends.write_result_artifacts(
+                            {**result, "reason": "previous verdict"}, root, vc["profile"], tools,
+                        )
+                    previous = {path: path.read_bytes() for path in root.iterdir()}
+
+                    def fail_result_write(path, data, **kwargs):
+                        if path.name == result_path.name:
+                            write_text(path, data[:20], **kwargs)
+                            raise OSError("injected result write failure")
+                        return write_text(path, data, **kwargs)
+
+                    def fail_result_replace(path, destination):
+                        if destination == result_path:
+                            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                            self.assertEqual(manifest["reason"], result["reason"])
+                            raise OSError("injected result replace failure")
+                        return replace_path(path, destination)
+
+                    operation, inject = (
+                        ("write_text", fail_result_write) if failure == "write"
+                        else ("replace", fail_result_replace)
+                    )
+                    with mock.patch.object(Path, operation, inject), self.assertRaisesRegex(
+                        OSError, f"injected result {failure} failure",
+                    ):
+                        vc_backends.write_result_artifacts(result, root, vc["profile"], tools)
+                    self.assertCountEqual(root.iterdir(), previous)
+                    self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+
+
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class FrozenFormatInteropTests(unittest.TestCase):
     def test_infeasible_full_capture_leaves_wait_candidates_inconclusive(self):
@@ -746,6 +792,7 @@ class FrozenFormatInteropTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "injected manifest write failure"):
                     vc_backends.check_vc(vc, root, z3_path=Z3_PATH)
             self.assertEqual(list(root.rglob("result.json")), [])
+            self.assertEqual(list(root.rglob("manifest.json")), [])
 
     def test_runner_publishes_only_final_verdict_after_contract_rejection(self):
         vc = program_vc("vc:runner:rejected-result", [], goal=["bool", True])
