@@ -163,6 +163,7 @@ class Index:
         self.unknown_members = {}
         self.constructing_types = set()
         self.primitives = {name: Binding(None, -1, name, "primitive", Scope()) for name in BUILTIN_TYPES}
+        self.reference_type = lru_cache(maxsize=None)(self.reference_type)
         self.declared_type = lru_cache(maxsize=None)(self.declared_type)
         self.value_at = lru_cache(maxsize=None)(self.value_at)
         self.name_at = lru_cache(maxsize=None)(self.name_at)
@@ -324,8 +325,8 @@ class Index:
 
     def add_methods(self, syntax):
         for method in syntax.methods:
-            owner = self.type_of(self.chain(syntax, method.receiver))
-            if owner and owner.kind in TYPE_KINDS | {"primitive"}:
+            owner = self.value_type(self.chain(syntax, method.receiver))
+            if owner and owner.kind in TYPE_KINDS | {"primitive", "ref_type"}:
                 method.owner = owner
                 if owner.members is None:
                     owner.members = Scope()
@@ -397,23 +398,23 @@ class Index:
                 candidates = [binding for binding in candidates if binding.kind in kinds]
             if not candidates:
                 return self.module_children[receiver.key].get(name)
-        else:
-            if kinds is not None:
-                return None
-            receiver_type = self.value_type(receiver)
-            # The compiler checks built-ins before unwrapping references for impl lookup.
-            if call_opening is not None and receiver_type and receiver_type.kind == "primitive":
-                builtin = self.primitive_method(receiver_type, name, self.files[path], call_opening)
-                if builtin:
-                    return builtin
-            owner = self.type_of(receiver_type)
-            if call_opening is not None and owner and owner.kind == "generic":
+            return candidates[0] if len(candidates) == 1 else None
+        if kinds is not None:
+            return None
+        owner = self.value_type(receiver)
+        # Built-ins only apply to the receiver as written, before auto-dereference.
+        if call_opening is not None and owner and owner.kind == "primitive":
+            builtin = self.primitive_method(owner, name, self.files[path], call_opening)
+            if builtin:
+                return builtin
+        while owner:
+            if call_opening is not None and owner.kind == "generic":
                 syntax = self.files[owner.path]
                 traits = [self.follow(self.chain(syntax, bound)) for bound in owner.bounds]
                 candidates = {method for trait in traits if trait and trait.kind == "trait" and trait.members
                               for method in trait.members.bindings.get(name, ())}
                 return next(iter(candidates)) if len(candidates) == 1 else None
-            candidates = owner.members.bindings.get(name, ()) if owner and owner.members else ()
+            candidates = owner.members.bindings.get(name, ()) if owner.members else ()
             candidates = [binding for binding in candidates
                           if binding.public or binding.kind == "variant" or binding.path == path
                           or owner.kind == "trait"
@@ -422,14 +423,23 @@ class Index:
                 inherent = [binding for binding in candidates if binding.kind == "method" and binding.trait is None]
                 if inherent:
                     candidates = inherent
-        return candidates[0] if len(candidates) == 1 else None
+            if candidates or owner.kind != "ref_type":
+                return candidates[0] if len(candidates) == 1 else None
+            owner = owner.result_type
+        return None
+
+    @staticmethod
+    def reference_type(inner, name):
+        # Declarations and annotations share a member scope for the same reference type.
+        return Binding(None, -1, name, "ref_type", Scope(), result_type=inner)
 
     def chain(self, syntax, start):
         i = syntax.skip_lines(start)
         references = []
         while syntax.word(i) in ("ref", "mut", "own", "move", "dyn", "frozen", "*", "&"):
             if syntax.word(i) == "ref":
-                references.append(i)
+                qualifier = syntax.word(syntax.skip_lines(i + 1))
+                references.append(f"ref {qualifier}" if qualifier in ("mut", "frozen") else "ref")
             i = syntax.skip_lines(i + 1)
         if syntax.word(i) == "[" and i in syntax.groups:
             return None
@@ -445,7 +455,7 @@ class Index:
         if target is None:
             return None
         for reference in reversed(references):
-            target = Binding(syntax.path, reference, "ref", "ref_type", syntax.context[reference], result_type=target)
+            target = self.reference_type(target, reference)
         return target
 
     def type_of(self, binding):
@@ -634,7 +644,7 @@ class Index:
             if target.key in group:
                 conflicts.update(group - {target.key})
 
-        if target.owner and target.owner.kind == "primitive":
+        if target.owner and target.owner.path is None:
             collect(target.owner.members.bindings)
         for syntax in self.files.values():
             for scope in syntax.scopes:
@@ -729,8 +739,8 @@ class Rename:
                 while owner and owner.owner:
                     owner = owner.owner
                 if owner:
-                    # A primitive has no declaring module. Use the implementation's visibility.
-                    owners.add(binding if owner.kind == "primitive" else owner)
+                    # Primitives and reference types use the implementation's visibility.
+                    owners.add(binding if owner.path is None else owner)
             for (path, _, _), word in self.before.unknown_members.items():
                 if word in (self.target.name, name) and any(
                         self.before.modules[owner.path] is self.before.modules[path]
