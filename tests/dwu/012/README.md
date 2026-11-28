@@ -17,13 +17,13 @@ This gate covers the fixed-capacity `RingBuf[T]` package under
 Run the gate from the repository root:
 
 ```sh
-tests/dwu/012/run_tests.sh
+bash tests/dwu/012/run_tests.sh
 ```
 
-The runner checks the evacuation diagnostic and checks and executes every
-`*_test.keel` fixture with
-`/Users/jihuayu/code/keel/build/keelc` (or `KEELC`) and removes its temporary
-build directory on exit.
+The runner checks the evacuation diagnostic, then checks and executes every
+`*_test.keel` fixture. It uses `KEELC` when set, otherwise it looks for
+`build/keelc` in the repository and then `keelc` on `PATH`. The runner
+removes its temporary build directory on exit.
 
 Expected output:
 
