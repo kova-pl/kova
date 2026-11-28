@@ -1144,14 +1144,25 @@ fn sim_walk(fs: SimFs, path: String) -> Result[i64, FsError] {
     return Err(FsError.NotFound)
 }
 
-fn sim_path_under(path: String, scope: String) -> bool {
+// Journal paths are normalized relative POSIX paths. Compare their prefixes
+// directly so parent and descendant checks need no allocated path components.
+fn sim_path_has_prefix(path: String, prefix: String, length: i64) -> bool {
+    let mut index = 0
+    while index < length {
+        if byte_at(path, index) != byte_at(prefix, index) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn sim_path_below(path: String, scope: String) -> bool {
     if scope == "." {
-        return true
+        return path != "."
     }
-    if path == scope {
-        return true
-    }
-    return PathView.posix(path).starts_with(PathView.posix(scope))
+    let length = byte_len(scope)
+    return byte_at(path, length) == 47 && sim_path_has_prefix(path, scope, length)
 }
 
 fn sim_rewrite_path(path: String, source: String, destination: String) -> Option[String] {
@@ -1515,18 +1526,22 @@ fn sim_commit_writes_for_node(fs: SimFs, node_index: i64) -> Result[void, FsErro
     return Ok(void)
 }
 
-fn sim_durable_directory_exists(fs: SimFs, path: String) -> bool {
-    if path == "." {
+fn sim_durable_parent_exists(nodes: Vec[SimDurableNode], path: String) -> bool {
+    let mut parent_len = byte_len(path) - 1
+    while parent_len >= 0 && byte_at(path, parent_len) != 47 {
+        parent_len -= 1
+    }
+    if parent_len < 0 {
         return true
     }
     let mut index = 0
-    while index < fs.nodes.len() {
-        let node = match fs.nodes.get(index) {
+    while index < nodes.len() {
+        let node = match nodes.get(index) {
             Some(value) => value,
             None => { return false },
         }
-        if node.durable_exists && node.durable_path == path &&
-        node.kind == FileKind.Directory {
+        if node.exists && node.kind == FileKind.Directory &&
+        byte_len(node.path) == parent_len && sim_path_has_prefix(path, node.path, parent_len) {
             return true
         }
         index += 1
@@ -1534,85 +1549,119 @@ fn sim_durable_directory_exists(fs: SimFs, path: String) -> bool {
     return false
 }
 
-fn sim_commit_durable_node(fs: SimFs, node_id: i64, path: String) -> bool {
-    let node_index = match sim_find_id(fs, node_id) {
+fn sim_commit_durable_node(fs: SimFs, nodes: Vec[SimDurableNode], record: SimPendingMeta) -> bool {
+    let node_index = match sim_find_id(fs, record.node_id) {
         Some(value) => value,
         None => { return false },
     }
-    let mut node = match fs.nodes.get(node_index) {
+    let node = match fs.nodes.get(node_index) {
         Some(value) => value,
         None => { return false },
     }
     if node.removed {
         return false
     }
-    node.durable_exists = true
-    node.durable_path = path
-    node.durable_kind = node.kind
-    let _ = fs.nodes.set(node_index, node)
+    let mut durable = match nodes.get(node_index) {
+        Some(value) => value,
+        None => { return false },
+    }
+    durable.exists = true
+    durable.path = record.path
+    durable.kind = node.kind
+    let _ = nodes.set(node_index, durable)
     return true
 }
 
-fn sim_remove_durable_node(fs: SimFs, node_id: i64) -> bool {
+fn sim_remove_durable_node(fs: SimFs, nodes: Vec[SimDurableNode], node_id: i64) -> bool {
     let node_index = match sim_find_id(fs, node_id) {
         Some(value) => value,
         None => { return false },
     }
-    let mut node = match fs.nodes.get(node_index) {
+    let mut node = match nodes.get(node_index) {
         Some(value) => value,
         None => { return false },
     }
-    node.durable_exists = false
-    let _ = fs.nodes.set(node_index, node)
+    node.exists = false
+    let _ = nodes.set(node_index, node)
     return true
 }
 
+fn sim_build_durable_path(
+    path: String,
+    suffix_start: i64,
+    destination: String,
+) -> Result[String, FsError] {
+    let length = byte_len(path)
+    let buffer = ByteBuffer.owned_with_capacity(byte_len(destination) + length - suffix_start)
+    catch |_| { return Err(FsError.LimitExceeded) }
+    defer buffer.destroy()
+    buffer.append_str(destination) catch |_| { return Err(FsError.LimitExceeded) }
+    let mut offset = suffix_start
+    while offset < length {
+        buffer.push_byte(byte_at(path, offset) as u8) catch |_| {
+            return Err(FsError.LimitExceeded)
+        }
+        offset += 1
+    }
+    return match buffer.to_str() {
+        Ok(value) => Ok(value),
+        Err(_) => Err(FsError.LimitExceeded),
+    }
+}
+
 fn sim_rewrite_durable_paths(
-    fs: SimFs,
+    nodes: Vec[SimDurableNode],
     source: String,
     destination: String,
-) -> void {
+) -> Result[void, FsError] {
     let mut index = 0
-    while index < fs.nodes.len() {
-        let mut node = match fs.nodes.get(index) {
+    while index < nodes.len() {
+        let mut node = match nodes.get(index) {
             Some(value) => value,
             None => { break },
         }
-        if node.durable_exists {
-            match sim_rewrite_path(node.durable_path, source, destination) {
-                Some(value) => {
-                    node.durable_path = value
-                    let _ = fs.nodes.set(index, node)
-                },
-                None => {},
+        if node.exists {
+            if node.path == source {
+                node.path = destination
+                let _ = nodes.set(index, node)
+            } else if sim_path_below(node.path, source) {
+                node.path = try sim_build_durable_path(
+                    node.path,
+                    byte_len(source),
+                    destination,
+                )
+                let _ = nodes.set(index, node)
             }
         }
         index += 1
     }
+    return Ok(void)
 }
 
-fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsError] {
-    // Prepare the data copies before changing namespace bindings or journal readiness.
-    let image = try sim_prepare_durable_image(fs, fs.nodes, step)
+fn sim_stage_metadata(
+    fs: SimFs,
+    nodes: Vec[SimDurableNode],
+    pending: Vec[SimPendingMeta],
+    scope: String,
+) -> Result[void, FsError] {
     let mut index = 0
-    while index < fs.pending_meta.len() {
-        let record = match fs.pending_meta.get(index) {
+    while index < pending.len() {
+        let record = match pending.get(index) {
             Some(value) => value,
             None => { break },
         }
         let mut updated = record
         let mut commit = false
+        let covered = sim_path_below(record.path, scope)
         if record.operation == SimOp.Rename {
-            let source_parent = sim_parent_path(record.path)
-            let destination_parent = sim_parent_path(record.destination)
-            if sim_path_under(source_parent, scope) {
+            if covered {
                 updated.source_ready = true
             }
-            if sim_path_under(destination_parent, scope) {
+            if sim_path_below(record.destination, scope) {
                 updated.destination_ready = true
             }
             if updated.source_ready && updated.destination_ready &&
-            sim_durable_directory_exists(fs, destination_parent) {
+            sim_durable_parent_exists(nodes, record.destination) {
                 let source_index = match sim_find_id(fs, record.node_id) {
                     Some(value) => value,
                     None => {
@@ -1620,53 +1669,56 @@ fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsErro
                         continue
                     },
                 }
-                let source_node = match fs.nodes.get(source_index) {
+                let source_node = match nodes.get(source_index) {
                     Some(value) => value,
                     None => {
                         index += 1
                         continue
                     },
                 }
-                if source_node.durable_exists &&
-                source_node.durable_path == record.path {
-                    sim_rewrite_durable_paths(fs, record.path, record.destination)
+                if source_node.exists && source_node.path == record.path {
+                    try sim_rewrite_durable_paths(nodes, record.path, record.destination)
                     commit = true
                 }
             }
-        } else {
-            let own_entry = record.path == scope
-            let covered = !own_entry && sim_path_under(record.path, scope)
-            if covered {
-                let parent = sim_parent_path(record.path)
-                if sim_durable_directory_exists(fs, parent) {
-                    commit = match record.operation {
-                        SimOp.Open => {
-                            sim_commit_durable_node(fs, record.node_id, record.path)
-                        },
-                        SimOp.CreateDir => {
-                            sim_commit_durable_node(fs, record.node_id, record.path)
-                        },
-                        SimOp.RemoveFile => {
-                            sim_remove_durable_node(fs, record.node_id)
-                        },
-                        SimOp.RemoveDir => {
-                            sim_remove_durable_node(fs, record.node_id)
-                        },
-                        _ => false,
-                    }
-                }
+        } else if covered && sim_durable_parent_exists(nodes, record.path) {
+            commit = match record.operation {
+                SimOp.Open => sim_commit_durable_node(fs, nodes, record),
+                SimOp.CreateDir => sim_commit_durable_node(fs, nodes, record),
+                SimOp.RemoveFile => sim_remove_durable_node(fs, nodes, record.node_id),
+                SimOp.RemoveDir => sim_remove_durable_node(fs, nodes, record.node_id),
+                _ => false,
             }
         }
         if commit {
-            let _ = fs.pending_meta.remove(index)
+            let _ = pending.remove(index)
         } else {
-            let _ = fs.pending_meta.set(index, updated)
+            let _ = pending.set(index, updated)
             index += 1
         }
     }
-    index = 0
+    return Ok(void)
+}
+
+fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsError] {
+    let image = try sim_prepare_durable_image(fs, fs.nodes, step)
+    let pending = match fs.pending_meta.try_clone_owned() {
+        Some(value) => value,
+        None => {
+            sim_durable_image_destroy(image)
+            return Err(FsError.LimitExceeded)
+        },
+    }
+    defer pending.destroy()
+    sim_stage_metadata(fs, image.nodes, pending, scope) catch |error| {
+        sim_durable_image_destroy(image)
+        return Err(error)
+    }
+
+    // All allocations have succeeded. Publish the namespace and journal together.
+    let mut index = 0
     while index < image.nodes.len() {
-        let source = match fs.nodes.get(index) {
+        let mut node = match fs.nodes.get(index) {
             Some(value) => value,
             None => { break },
         }
@@ -1674,9 +1726,14 @@ fn sim_sync_metadata(fs: SimFs, scope: String, step: i64) -> Result[void, FsErro
             Some(value) => value,
             None => { break },
         }
-        let _ = image.nodes.set(index, sim_durable_node(source, saved.data))
+        node.durable_exists = saved.exists
+        node.durable_path = saved.path
+        node.durable_kind = saved.kind
+        let _ = fs.nodes.set(index, node)
         index += 1
     }
+    fs.pending_meta.clear()
+    fs.pending_meta.extend(pending)
     fs.durable_history.push(image)
     return Ok(void)
 }
@@ -2385,6 +2442,10 @@ impl Fs for SimFs {
     }
 
     pub fn sync_dir(self, dir: Dir) -> Result[void, FsError] {
+        // Reserve the outcome record before either a fault or a commit can log it.
+        if !self.log.try_reserve(self.log.len() + 1) {
+            return Err(FsError.LimitExceeded)
+        }
         let step = try sim_begin(self, SimOp.SyncDir, "")
         with (mem: self.memory_scope) {
             return sim_finish_void(
