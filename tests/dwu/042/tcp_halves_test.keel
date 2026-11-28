@@ -5,7 +5,7 @@ package dwu.w3_042
 import std.mem.{__alloc_state, __free_state}
 import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
-import std.sync.{Channel, Completion, Mutex}
+import std.sync.{Channel, ChannelSendFailure, Completion, Mutex}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 
 @cfg(target_os: "macos", target_arch: "x86_64")
@@ -392,7 +392,11 @@ fn test_pending_read_outlives_write_close() -> Result[void, TcpHalfErr] {
     let halves = try TcpHalves.split(move server)
     let TcpHalves { read: move read, write: move write_role } = move halves
     using let write = move write_role
-    read_slot.send(move read) catch |_| { return Err(io_error()) }
+    read_slot.send_or_return(move read) catch |failure| {
+        let ChannelSendFailure { error: _status, unsent: move unsent_read } = move failure
+        unsent_read.close()
+        return Err(io_error())
+    }
     scope.spawn(move || {
         let read_half = read_slot.recv() catch |_| { return }
         pending_read_after_close_probe(move read_half, entered, outcome)
