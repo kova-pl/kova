@@ -1,0 +1,439 @@
+package keelc_stage1
+
+import runtime_abi
+import build_options
+import build_cache_zones
+import build_cache_file
+import build_cache_storage
+
+extern "c" fn keel_wall_now_ns() -> i64
+
+fn build_relative(root: String, path: String) -> String {
+    if str_eq(root, path) { return "." }
+    let prefix = if build_ends(root, "/") { root } else { root ++ "/" }
+    if !str_starts_with(path, prefix) { return "" }
+    return build_tail(path, str_len(prefix))
+}
+
+fn build_workspace_name(name: String) -> bool {
+    if str_eq(name, "") || build_absolute(name) || !str_eq(name, build_normal_path(name)) ||
+        str_eq(name, "..") || str_starts_with(name, "../") || str_eq(name, ".") { return false }
+    let mut i = 0
+    while i < str_len(name) {
+        let byte = str_at(name, i)
+        if byte < 32 || byte == 58 || byte == 92 || byte == 127 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_read_text_file(path: String, limit: i64) -> String {
+    let data = build_read_file(path, limit)
+    if data == 0 { return "" }
+    let text = build_byte_text(data, 0, build_bytes_len(data))
+    build_bytes_drop(data)
+    return text
+}
+
+struct BuildGitPaths {
+    root: String,
+    directory: String,
+    common: String,
+}
+
+fn build_git_paths(workspace: String) -> BuildGitPaths {
+    let mut root = workspace
+    while !str_eq(root, "") {
+        let mut dir = build_path(root, ".git")
+        let info = build_file_stat(dir)
+        if info.kind == 1 {
+            let file = build_trim(build_read_text_file(dir, 16384))
+            if !str_starts_with(file, "gitdir: ") { break }
+            dir = build_normal_path(build_path(root, build_tail(file, 8)))
+        }
+        if build_file_stat(dir).kind == 2 {
+            let common = build_trim(build_read_text_file(build_path(dir, "commondir"), 16384))
+            return BuildGitPaths { root: root, directory: dir, common: build_normal_path(build_path(dir, common)) }
+        }
+        let parent = build_parent(root)
+        if str_eq(parent, root) { break }
+        root = parent
+    }
+    return BuildGitPaths { root: "", directory: "", common: "" }
+}
+
+fn build_contains(text: String, needle: String) -> bool {
+    let mut i = 0
+    while i + str_len(needle) <= str_len(text) {
+        if str_eq(str_slice(text, i, i + str_len(needle)), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn build_lower(text: String) -> String {
+    let out = buf_new()
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        buf_push_byte(out, if byte >= 65 && byte <= 90 { byte + 32 } else { byte })
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_git_transforms(git: BuildGitPaths, config: String) -> bool {
+    if build_file_stat(build_path(git.common, "info/attributes")).kind != 0 ||
+        !str_eq(build_env("GIT_CONFIG_COUNT") ++ build_env("GIT_CONFIG_PARAMETERS") ++
+            build_env("GIT_ATTR_SOURCE") ++ build_env("GIT_INDEX_FILE"), "") { return true }
+    let home = build_env("HOME")
+    let mut xdg = build_env("XDG_CONFIG_HOME")
+    if str_eq(xdg, "") && !str_eq(home, "") { xdg = build_path(home, ".config") }
+    if !str_eq(xdg, "") && build_file_stat(build_path(xdg, "git/attributes")).kind != 0 { return true }
+    let mut global = build_env("GIT_CONFIG_GLOBAL")
+    let mut system = build_env("GIT_CONFIG_SYSTEM")
+    if str_eq(global, "") && !str_eq(home, "") { global = build_path(home, ".gitconfig") }
+    if str_eq(system, "") { system = "/etc/gitconfig" }
+    let mut combined = config ++ "\n" ++ build_read_text_file(global, 1048576) ++
+        "\n" ++ build_read_text_file(system, 1048576)
+    if !str_eq(xdg, "") { combined = combined ++ "\n" ++ build_read_text_file(build_path(xdg, "git/config"), 1048576) }
+    let lower = build_lower(combined)
+    return build_contains(lower, "autocrlf") || build_contains(lower, "attributesfile") ||
+        build_contains(lower, "[filter") || build_contains(lower, "[include")
+}
+
+fn build_be_uint(data: i64, width: i64, offset: i64) -> i64 {
+    let mut value = 0
+    let mut i = 0
+    while i < width {
+        value = (value << 8) | build_byte(data, offset + i)
+        i += 1
+    }
+    return value
+}
+
+struct BuildGitIndex {
+    files: i64,
+    oids: i64,
+    stamps: i64,
+    valid: bool,
+}
+
+fn build_parse_git_index(data: i64, oid_size: i64) -> BuildGitIndex {
+    let files = svec_new()
+    let oids = svec_new()
+    let stamps = ivec_new()
+    let invalid = BuildGitIndex { files: files, oids: oids, stamps: stamps, valid: false }
+    let end = build_bytes_len(data) - oid_size
+    if end < 12 || !str_eq(build_byte_text(data, 0, 4), "DIRC") { return invalid }
+    let version = build_be_uint(data, 4, 4)
+    let count = build_be_uint(data, 4, 8)
+    if version < 2 || version > 4 || count > (end - 12) / (43 + oid_size) { return invalid }
+    let mut previous = ""
+    let mut cursor = 12
+    let mut i = 0
+    while i < count {
+        let start = cursor
+        cursor += 42 + oid_size
+        if cursor >= end { return invalid }
+        let flags = build_byte(data, start + 40 + oid_size)
+        if (flags & 64) != 0 {
+            if version == 2 || end - cursor < 2 { return invalid }
+            cursor += 2
+        }
+        let mut remove = 0
+        if version == 4 {
+            while true {
+                if cursor >= end || remove > str_len(previous) { return invalid }
+                let byte = build_byte(data, cursor)
+                cursor += 1
+                remove = (remove << 7) + (byte & 127)
+                if (byte & 128) == 0 { break }
+                remove += 1
+            }
+        }
+        if remove > str_len(previous) { return invalid }
+        let mut stop = cursor
+        while stop < end && build_byte(data, stop) != 0 { stop += 1 }
+        if stop == end { return invalid }
+        let mut name = build_byte_text(data, cursor, stop)
+        if version == 4 { name = str_slice(previous, 0, str_len(previous) - remove) ++ name }
+        previous = name
+        cursor = stop + 1
+        if version < 4 { cursor = start + ((cursor - start + 7) & -8) }
+        if cursor > end { return invalid }
+        let mode = build_be_uint(data, 4, start + 24)
+        if (flags & 240) == 0 && (mode & 61440) == 32768 && build_workspace_name(name) {
+            if build_string_index(files, name) >= 0 { return invalid }
+            let _file = svec_push(files, name)
+            let _oid = svec_push(oids, build_hex_bytes(data, start + 40, oid_size))
+            let _size = ivec_push(stamps, build_be_uint(data, 4, start + 36))
+            let _mtime = ivec_push(stamps, build_be_uint(data, 4, start + 8) * 1000000000 +
+                build_be_uint(data, 4, start + 12))
+            let _ctime = ivec_push(stamps, build_be_uint(data, 4, start) * 1000000000 +
+                build_be_uint(data, 4, start + 4))
+        }
+        i += 1
+    }
+    while cursor < end {
+        if end - cursor < 8 || build_byte(data, cursor) < 65 || build_byte(data, cursor) > 90 { return invalid }
+        let length = build_be_uint(data, 4, cursor + 4)
+        if length > end - cursor - 8 { return invalid }
+        cursor += 8 + length
+    }
+    return BuildGitIndex { files: files, oids: oids, stamps: stamps, valid: true }
+}
+
+fn build_git_index(git: BuildGitPaths) -> BuildGitIndex {
+    let invalid = BuildGitIndex { files: 0, oids: 0, stamps: 0, valid: false }
+    if str_eq(git.directory, "") { return invalid }
+    let config = build_read_text_file(build_path(git.common, "config"), 1048576) ++ "\n" ++
+        build_read_text_file(build_path(git.directory, "config.worktree"), 1048576)
+    if build_git_transforms(git, config) { return invalid }
+    let data = build_read_file(build_path(git.directory, "index"), 268435456)
+    if data == 0 { return invalid }
+    let oid_size = if build_contains(build_lower(config), "sha256") { 32 } else { 20 }
+    let index = build_parse_git_index(data, oid_size)
+    build_bytes_drop(data)
+    return index
+}
+
+fn build_git_attributes(root: String, file: String) -> bool {
+    let mut dir = build_parent(file)
+    while !str_eq(build_relative(root, dir), "") {
+        if build_file_stat(build_path(dir, ".gitattributes")).kind != 0 { return true }
+        if str_eq(dir, root) { break }
+        dir = build_parent(dir)
+    }
+    return false
+}
+
+fn build_settled(info: BuildFileStat, now: i64) -> bool {
+    return info.kind == 1 && info.ctime > 0 && info.mtime < now - 3000000000 &&
+        info.ctime < now - 3000000000 && !str_eq(unsafe { keel_host_os() }, "windows")
+}
+
+fn build_git_matches(info: BuildFileStat, index: BuildGitIndex, row: i64, now: i64) -> bool {
+    let start = row * 3
+    return build_settled(info, now) && info.size == ivec_get(index.stamps, start) &&
+        info.mtime == ivec_get(index.stamps, start + 1) && info.ctime == ivec_get(index.stamps, start + 2)
+}
+
+fn build_overlay_tombstone(upper: String, relative: String) -> bool {
+    if str_eq(upper, "") || !build_workspace_name(relative) { return false }
+    let has_upper = build_file_stat(build_path(upper, relative)).kind != 0
+    let mut path = relative
+    while !str_eq(path, "") {
+        let parent = build_parent(path)
+        let name = if str_eq(parent, "") { path } else { build_tail(path, str_len(parent) + 1) }
+        let upper_parent = build_path(upper, parent)
+        if build_file_stat(build_path(upper_parent, ".wh." ++ name)).kind != 0 ||
+            (!has_upper && build_file_stat(build_path(upper_parent, ".wh..wh..opq")).kind != 0) { return true }
+        path = parent
+    }
+    return false
+}
+
+struct BuildWorkspaceIndex {
+    zones: BuildCacheZones,
+    path: String,
+    files: i64,
+    digests: i64,
+    stamps: i64,
+    base_oids: i64,
+    base_digests: i64,
+    git: BuildGitPaths,
+    git_index: BuildGitIndex,
+    counters: i64,
+}
+
+fn build_virtual_workspace(zones: BuildCacheZones) -> BuildWorkspaceIndex {
+    let files = svec_new()
+    let digests = svec_new()
+    let stamps = ivec_new()
+    let path = build_path(zones.local_cache, "stat-index.kovar-v2")
+    let rows = build_strings(build_read_text_file(path, 67108864), 10)
+    let mut i = 1
+    while svec_len(rows) > 0 && str_eq(svec_get(rows, 0), "kovar.stat-index.v2") && i < svec_len(rows) {
+        let parts = build_strings(svec_get(rows, i), 9)
+        if svec_len(parts) == 5 {
+            let size = build_uint(svec_get(parts, 0), 9223372036854775807)
+            let mtime = build_uint(svec_get(parts, 1), 9223372036854775807)
+            let ctime = build_uint(svec_get(parts, 2), 9223372036854775807)
+            let digest = svec_get(parts, 3)
+            let file = svec_get(parts, 4)
+            if size >= 0 && mtime >= 0 && ctime > 0 && build_hex_digest(digest, 64) &&
+                build_workspace_name(file) && build_string_index(files, file) < 0 {
+                let _file = svec_push(files, file)
+                let _digest = svec_push(digests, digest)
+                let _size = ivec_push(stamps, size)
+                let _mtime = ivec_push(stamps, mtime)
+                let _ctime = ivec_push(stamps, ctime)
+            }
+        }
+        i += 1
+    }
+    let base_oids = svec_new()
+    let base_digests = svec_new()
+    let base = build_base_lookup(build_base_packs(zones), "base-tree.manifest")
+    if base != 0 {
+        if build_bytes_len(base) <= 67108864 {
+            let entries = build_strings(build_byte_text(base, 0, build_bytes_len(base)), 10)
+            i = 1
+            while svec_len(entries) > 0 && build_one_of(svec_get(entries, 0), "kovar.base-tree.v1|keel.base-tree.v1") &&
+                i < svec_len(entries) {
+                let entry = svec_get(entries, i)
+                let split = build_find_byte(entry, 32, 0)
+                if split == 40 || split == 64 {
+                    let oid = str_slice(entry, 0, split)
+                    let digest = build_tail(entry, split + 1)
+                    if build_hex_digest(oid, split) && build_hex_digest(digest, 64) {
+                        let _oid = svec_push(base_oids, oid)
+                        let _digest = svec_push(base_digests, digest)
+                    }
+                }
+                i += 1
+            }
+        }
+        build_bytes_drop(base)
+    }
+    let git = build_git_paths(zones.workspace)
+    let git_index = build_git_index(git)
+    return BuildWorkspaceIndex { zones: zones, path: path, files: files, digests: digests, stamps: stamps,
+        base_oids: base_oids, base_digests: base_digests, git: git, git_index: git_index, counters: build_int_buffer(3, 0) }
+}
+
+fn build_save_workspace_index(index: BuildWorkspaceIndex) -> String {
+    let out = buf_new()
+    buf_push_str(out, "kovar.stat-index.v2\n")
+    let mut i = 0
+    while i < svec_len(index.files) {
+        buf_push_str(out, i64_text(ivec_get(index.stamps, 3 * i)) ++ "\t" ++
+            i64_text(ivec_get(index.stamps, 3 * i + 1)) ++ "\t" ++ i64_text(ivec_get(index.stamps, 3 * i + 2)) ++
+            "\t" ++ svec_get(index.digests, i) ++ "\t" ++ svec_get(index.files, i) ++ "\n")
+        i += 1
+    }
+    return build_publish_text(index.path, buf_as_str(out), false)
+}
+
+struct BuildWorkspaceHash {
+    digest: String,
+    error: String,
+}
+
+fn build_same_stat(a: BuildFileStat, b: BuildFileStat) -> bool {
+    return a.kind == b.kind && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime
+}
+
+fn build_workspace_hash(index: BuildWorkspaceIndex, path: String) -> BuildWorkspaceHash {
+    let relative = build_relative(index.zones.workspace, path)
+    if build_overlay_tombstone(index.zones.overlay_upperdir, relative) {
+        return BuildWorkspaceHash { digest: "", error: "workspace entry deleted by overlay: " ++ path }
+    }
+    let now = unsafe { keel_wall_now_ns() }
+    let info = build_file_stat(path)
+    ivec_set(index.counters, 0, ivec_get(index.counters, 0) + 1)
+    let stored = build_string_index(index.files, relative)
+    if build_settled(info, now) {
+        if stored >= 0 && info.size == ivec_get(index.stamps, stored * 3) &&
+            info.mtime == ivec_get(index.stamps, 3 * stored + 1) && info.ctime == ivec_get(index.stamps, 3 * stored + 2) {
+            return BuildWorkspaceHash { digest: svec_get(index.digests, stored), error: "" }
+        }
+        if index.git_index.valid && (str_eq(index.zones.overlay_upperdir, "") ||
+            build_file_stat(build_path(index.zones.overlay_upperdir, relative)).kind == 0) {
+            let git_file = build_string_index(index.git_index.files, build_relative(index.git.root, path))
+            if git_file >= 0 && build_git_matches(info, index.git_index, git_file, now) &&
+                !build_git_attributes(index.git.root, path) {
+                let base = build_string_index(index.base_oids, svec_get(index.git_index.oids, git_file))
+                if base >= 0 {
+                    ivec_set(index.counters, 2, ivec_get(index.counters, 2) + 1)
+                    return BuildWorkspaceHash { digest: svec_get(index.base_digests, base), error: "" }
+                }
+            }
+        }
+    }
+    let mut before = info
+    let mut attempt = 0
+    while attempt < 3 && before.kind == 1 {
+        let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+        if data == 0 { break }
+        let digest = build_blake3(data)
+        let size = build_bytes_len(data)
+        build_bytes_drop(data)
+        let after = build_file_stat(path)
+        ivec_set(index.counters, 0, ivec_get(index.counters, 0) + 1)
+        ivec_set(index.counters, 1, ivec_get(index.counters, 1) + 1)
+        if build_same_stat(before, after) && size == after.size {
+            if build_workspace_name(relative) && after.ctime > 0 {
+                if stored < 0 {
+                    let _file = svec_push(index.files, relative)
+                    let _digest = svec_push(index.digests, digest)
+                    let _size = ivec_push(index.stamps, after.size)
+                    let _mtime = ivec_push(index.stamps, after.mtime)
+                    let _ctime = ivec_push(index.stamps, after.ctime)
+                } else {
+                    svec_set(index.digests, stored, digest)
+                    ivec_set(index.stamps, stored * 3, after.size)
+                    ivec_set(index.stamps, stored * 3 + 1, after.mtime)
+                    ivec_set(index.stamps, stored * 3 + 2, after.ctime)
+                }
+            }
+            return BuildWorkspaceHash { digest: digest, error: "" }
+        }
+        before = after
+        attempt += 1
+    }
+    return BuildWorkspaceHash { digest: "", error: "cannot hash a stable workspace file " ++ path }
+}
+
+fn build_base_tree_manifest(index: BuildWorkspaceIndex) -> String {
+    let out = buf_new()
+    buf_push_str(out, "kovar.base-tree.v1\n")
+    if !index.git_index.valid { return buf_as_str(out) }
+    let ordered = svec_new()
+    let seen = svec_new()
+    let now = unsafe { keel_wall_now_ns() }
+    let mut i = 0
+    while i < svec_len(index.git_index.files) {
+        let file = build_path(index.git.root, svec_get(index.git_index.files, i))
+        let oid = svec_get(index.git_index.oids, i)
+        if !str_eq(build_relative(index.zones.workspace, file), "") && build_string_index(seen, oid) < 0 &&
+            (build_ends(file, ".kova") || build_ends(file, ".keel") || build_ends(file, ".bmeta")) &&
+            build_git_matches(build_file_stat(file), index.git_index, i, now) && !build_git_attributes(index.git.root, file) {
+            let digest = build_workspace_hash(index, file)
+            if str_eq(digest.error, "") && build_git_matches(build_file_stat(file), index.git_index, i, now) {
+                let _seen = svec_push(seen, oid)
+                build_sorted_insert(ordered, oid ++ " " ++ digest.digest ++ "\n")
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(ordered) {
+        buf_push_str(out, svec_get(ordered, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn build_ref_component(value: String) -> bool {
+    if str_eq(value, "") || str_len(value) > 128 || str_starts_with(value, ".") || build_ends(value, ".") { return false }
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            byte == 46 || byte == 95 || byte == 45) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn build_workspace_branch(workspace: String) -> String {
+    let git = build_git_paths(workspace)
+    if str_eq(git.directory, "") { return "main" }
+    let head = build_trim(build_read_text_file(build_path(git.directory, "HEAD"), 4096))
+    if !str_starts_with(head, "ref: refs/heads/") { return "detached" }
+    let branch = build_tail(head, 16)
+    if build_ref_component(branch) { return branch }
+    return build_blake3_text(branch)
+}
