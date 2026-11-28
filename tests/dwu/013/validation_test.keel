@@ -1,0 +1,270 @@
+//! Functional checks for the core JSON Schema 2020-12 evaluator.
+
+package dwu.w1_013
+
+import std.fmt.{fmt_i64}
+import std.schema.json2020.{
+    DIALECT_2020_12,
+    SchemaError,
+    SchemaRegistry,
+    ValidationLimits,
+    ValidationReport,
+    validate,
+}
+
+fn fail(label: String) -> void {
+    println("FAIL: " ++ label)
+    assert_eq(0, 1)
+}
+
+fn expect_true(condition: bool, label: String) -> void {
+    if !condition {
+        fail(label)
+    }
+}
+
+fn has_error(errors: ValidationReport, keyword: String,
+    instance_path: String,
+) -> bool {
+    let mut index = 0
+    while index < errors.error_count() {
+        let error = errors.error_at(index) orelse { break }
+        if error.keyword == keyword && error.instance_path == instance_path {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn expect_valid(schema: String, instance: String, label: String) -> void {
+    let report = validate(schema, instance) catch |_| {
+        fail(label ++ " returned a schema error")
+        return
+    }
+    defer report.destroy()
+    if !report.is_valid() {
+        println(report.summary())
+        fail(label)
+    }
+}
+
+fn expect_invalid(schema: String, instance: String, keyword: String, instance_path: String,
+    label: String,
+) -> void {
+    let report = validate(schema, instance) catch |_| {
+        fail(label ++ " returned a schema error")
+        return
+    }
+    defer report.destroy()
+    if report.is_valid() {
+        fail(label ++ " unexpectedly validated")
+    }
+    if !has_error(report, keyword, instance_path) {
+        println(report.summary())
+        fail(label ++ " missing " ++ keyword ++ " at " ++ instance_path)
+    }
+}
+
+fn child_schema() -> String {
+    return "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"object\",\"required\":[\"name\",\"age\",\"tags\"]," ++
+    "\"properties\":{" ++
+    "\"name\":{\"type\":\"string\",\"minLength\":3,\"pattern\":\"^[A-Z]\"}," ++
+    "\"age\":{\"type\":\"integer\",\"minimum\":0,\"exclusiveMaximum\":150}," ++
+    "\"tags\":{\"type\":\"array\",\"minItems\":1,\"uniqueItems\":true," ++
+    "\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"string\"}}," ++
+    "\"profile\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"object\"," ++
+    "\"properties\":{\"email\":{\"type\":\"string\",\"pattern\":\"@\"}}," ++
+    "\"required\":[\"email\"]}]}" ++
+    "},\"additionalProperties\":false}"
+}
+
+fn test_assertions() -> void {
+    let schema = child_schema()
+    expect_valid(schema,
+        "{\"name\":\"Ada\",\"age\":36,\"tags\":[\"math\",\"code\"],\"profile\":null}",
+        "core schema valid",
+    )
+    expect_valid(schema,
+        "{\"name\":\"Ada\",\"age\":36,\"tags\":[\"math\"],\"profile\":{\"email\":\"a@b\"}}",
+        "anyOf object valid",
+    )
+    expect_invalid(schema, "{\"name\":\"ada\",\"age\":36,\"tags\":[\"math\"]}",
+        "pattern", "/name", "name pattern rejected",
+    )
+    expect_invalid(schema, "{\"name\":\"Ada\",\"age\":36,\"tags\":[]}",
+        "minItems", "/tags", "empty tags rejected",
+    )
+    expect_invalid(schema, "{\"name\":\"Ada\",\"age\":36,\"tags\":[\"x\",\"x\"]}",
+        "uniqueItems", "/tags", "duplicate tags rejected",
+    )
+    expect_invalid(schema, "{\"name\":\"Ada\",\"age\":36,\"tags\":[\"x\"],\"extra\":true}",
+        "false", "/extra", "additionalProperties rejected",
+    )
+    expect_invalid(schema, "{\"name\":\"Ada\",\"age\":36}",
+        "required", "", "missing property rejected",
+    )
+}
+
+fn test_composition_and_refs() -> void {
+    let schema = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"$id\":\"https://example.test/refs\"," ++
+    "\"$defs\":{\"identifier\":{\"type\":\"integer\",\"minimum\":1}}," ++
+    "\"type\":\"object\",\"required\":[\"id\",\"mode\"]," ++
+    "\"properties\":{\"id\":{\"$ref\":\"#/$defs/identifier\"}," ++
+    "\"mode\":{\"if\":{\"properties\":{\"secure\":{\"const\":true}}," ++
+    "\"required\":[\"secure\"]}," ++
+    "\"then\":{\"required\":[\"token\"]},\"else\":{\"required\":[\"legacy\"]}}}," ++
+    "\"allOf\":[{\"not\":{\"required\":[\"forbidden\"]}}]," ++
+    "\"unevaluatedProperties\":false}"
+    expect_valid(schema, "{\"id\":7,\"mode\":{\"secure\":true,\"token\":\"t\"}}",
+        "ref and if/then valid",
+    )
+    expect_valid(schema, "{\"id\":7,\"mode\":{\"legacy\":true}}",
+        "if/else valid",
+    )
+    expect_invalid(schema, "{\"id\":0,\"mode\":{\"legacy\":true}}",
+        "minimum", "/id", "defs ref rejected",
+    )
+    expect_invalid(schema, "{\"id\":7,\"mode\":{\"secure\":true}}",
+        "required", "/mode", "then required rejected",
+    )
+    expect_invalid(schema, "{\"id\":7,\"mode\":{\"legacy\":true},\"forbidden\":true}",
+        "not", "", "not rejected",
+    )
+    expect_invalid(schema, "{\"id\":7,\"mode\":{\"legacy\":true},\"extra\":1}",
+        "false", "/extra", "unevaluated property rejected",
+    )
+}
+
+fn test_contains_and_items() -> void {
+    let schema = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]," ++
+    "\"items\":{\"type\":\"integer\"},\"contains\":{\"const\":9}," ++
+    "\"minContains\":1,\"maxContains\":2,\"unevaluatedItems\":false}"
+    expect_valid(schema, "[\"head\",9,2,9]", "prefix, items, contains valid")
+    expect_invalid(schema, "[\"head\",1,2]", "contains", "",
+        "contains minimum rejected",
+    )
+    expect_invalid(schema, "[\"head\",9,9,9]", "contains", "",
+        "contains maximum rejected",
+    )
+}
+
+fn test_cycles_and_limits() -> void {
+    match validate("{\"$schema\":\"" ++ DIALECT_2020_12 ++
+        "\",\"$id\":\"https://example.test/cycle\",\"$ref\":\"#\"}", "{}",
+    ) {
+        Err(SchemaError.CycleDetected(_)) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("self reference cycle was not detected")
+        },
+        Err(_) => fail("self reference returned the wrong error"),
+    }
+
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let uri = registry.add("{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+        "\"$id\":\"https://example.test/ref-limit\"," ++
+        "\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"type\":\"integer\"}}," ++
+        "\"$ref\":\"#/$defs/a\"}") catch |_| {
+            fail("could not register ref-limit schema")
+            ""
+        }
+    let limits = ValidationLimits {
+        max_steps: 100,
+        max_ref_depth: 1,
+        max_errors: 16,
+    }
+    match registry.validate_limited(uri, "1", limits) {
+        Err(SchemaError.LimitExceeded) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("ref depth limit was not enforced")
+        },
+        Err(_) => fail("ref depth limit returned the wrong error"),
+    }
+}
+
+fn test_dynamic_ref() -> void {
+    let base = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"$id\":\"https://example.test/tree\",\"$dynamicAnchor\":\"node\"," ++
+    "\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"}," ++
+    "\"children\":{\"type\":\"array\",\"items\":{\"$dynamicRef\":\"#node\"}}}}"
+    let strict = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"$id\":\"https://example.test/strict-tree\",\"$dynamicAnchor\":\"node\"," ++
+    "\"$ref\":\"https://example.test/tree\",\"unevaluatedProperties\":false}"
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let _ = registry.add(base) catch |_| {
+        fail("could not register dynamic base")
+        ""
+    }
+    let strict_uri = registry.add(strict) catch |_| {
+        fail("could not register dynamic extension")
+        ""
+    }
+    let valid = registry.validate(strict_uri,
+        "{\"value\":1,\"children\":[{\"value\":2,\"children\":[]}]}",
+    ) catch |_| {
+        fail("dynamic validation returned a schema error")
+        return
+    }
+    if !valid.is_valid() {
+        println(valid.summary())
+        fail("dynamic extension valid instance")
+    }
+    valid.destroy()
+    let invalid = registry.validate(strict_uri,
+        "{\"value\":1,\"children\":[{\"value\":2,\"extra\":true}]}",
+    ) catch |_| {
+        fail("dynamic invalid validation returned a schema error")
+        return
+    }
+    if invalid.is_valid() || !has_error(invalid, "false", "/children/0/extra") {
+        println(invalid.summary())
+        fail("dynamic extension rejected nested extra")
+    }
+    invalid.destroy()
+}
+
+fn test_bad_schema() -> void {
+    match validate("{\"$schema\":\"https://json-schema.org/draft-07/schema#\"}", "null") {
+        Err(SchemaError.UnsupportedDialect(_)) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("unsupported dialect was accepted")
+        },
+        Err(_) => fail("unsupported dialect returned the wrong error"),
+    }
+    match validate("{\"type\":\"integer\"}", "\"not a number\"") {
+        Ok(report) => {
+            if report.error_count() != 1 {
+                fail("unexpected error count " ++ fmt_i64(report.error_count()))
+            }
+            let error = report.first_error() orelse {
+                report.destroy()
+                fail("missing type diagnostic")
+                return
+            }
+            expect_true(error.keyword == "type" && error.instance_path == "" &&
+                error.schema_path == "/type", "diagnostic paths",
+            )
+            report.destroy()
+        },
+        Err(_) => fail("simple schema returned a schema error"),
+    }
+}
+
+fn main() -> i64 {
+    test_assertions()
+    test_composition_and_refs()
+    test_contains_and_items()
+    test_cycles_and_limits()
+    test_dynamic_ref()
+    test_bad_schema()
+    println("dwu-013 validation PASS")
+    return 0
+}
