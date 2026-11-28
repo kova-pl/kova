@@ -425,9 +425,11 @@ class Index:
         return candidates[0] if len(candidates) == 1 else None
 
     def chain(self, syntax, start):
-        start = i = syntax.skip_lines(start)
-        is_ref = syntax.word(start) == "ref"
+        i = syntax.skip_lines(start)
+        references = []
         while syntax.word(i) in ("ref", "mut", "own", "move", "dyn", "frozen", "*", "&"):
+            if syntax.word(i) == "ref":
+                references.append(i)
             i = syntax.skip_lines(i + 1)
         if syntax.word(i) == "[" and i in syntax.groups:
             return None
@@ -437,12 +439,14 @@ class Index:
             while syntax.word(i + 1) in (".", "::") and identifier(syntax.word(syntax.skip_lines(i + 2))):
                 i = syntax.skip_lines(i + 2)
             target = self.name_at(syntax, i) or self.primitives.get(syntax.word(i))
-        if not is_ref:
+        if not references:
             return target
-        inner = self.type_of(target)
-        if inner:
-            return Binding(syntax.path, start, "ref", "ref_type", syntax.context[start], result_type=inner)
-        return None
+        target = self.value_type(target)
+        if target is None:
+            return None
+        for reference in reversed(references):
+            target = Binding(syntax.path, reference, "ref", "ref_type", syntax.context[reference], result_type=target)
+        return target
 
     def type_of(self, binding):
         value = self.value_type(binding)
@@ -522,10 +526,13 @@ class Index:
             if base:
                 return self.value_type(base)
             value = self.value_at(syntax, syntax.previous(i))
-            if syntax.word(syntax.skip_lines(opening + 1)) == "*":
+            prefix = syntax.skip_lines(opening + 1)
+            while syntax.word(prefix) == "*":
                 operand_type = self.value_type(value)
-                if operand_type and operand_type.kind == "ref_type":
-                    return operand_type.result_type
+                if not operand_type or operand_type.kind != "ref_type":
+                    break
+                value = operand_type.result_type
+                prefix = syntax.skip_lines(prefix + 1)
             return value
         return self.name_at(syntax, i)
 
