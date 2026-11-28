@@ -1542,7 +1542,8 @@ def _validate_solver_evidence(evidence: Mapping[str, Any]) -> None:
     if solver.get("available") is False:
         _fail("ResultV1.evidence.solver.available", "solver is not available")
     version = solver.get("version")
-    _require_nonempty_string(version, "ResultV1.evidence.solver.version")
+    if not _require_nonempty_string(version, "ResultV1.evidence.solver.version").strip():
+        _fail("ResultV1.evidence.solver.version", "expected a non-blank version")
     if not any(
         isinstance(solver.get(field), str) and solver[field]
         for field in ("binary", "path")

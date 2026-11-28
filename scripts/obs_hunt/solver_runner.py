@@ -26,6 +26,7 @@ try:
         loads_json_strict,
         make_result,
         validation_error_result,
+        write_result_artifacts,
     )
     from .proof_artifacts import (
         ContractValidationError,
@@ -42,6 +43,7 @@ except ImportError:  # pragma: no cover - direct script execution
         loads_json_strict,
         make_result,
         validation_error_result,
+        write_result_artifacts,
     )
     from proof_artifacts import (  # type: ignore
         ContractValidationError,
@@ -485,43 +487,6 @@ def _apply_cvc5_differential(
     return result
 
 
-def _refresh_final_artifacts(
-    result: Mapping[str, Any],
-    out_root: Path,
-) -> None:
-    evidence = result.get("evidence")
-    if not isinstance(evidence, Mapping):
-        return
-
-    result_rel = evidence.get("result")
-    if isinstance(result_rel, str):
-        result_path = out_root / result_rel
-        result_path.write_text(
-            json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
-        )
-
-    manifest_rel = evidence.get("manifest")
-    if isinstance(manifest_rel, str):
-        manifest_path = out_root / manifest_rel
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        manifest["status"] = result.get("status")
-        manifest["reason"] = result.get("reason")
-        manifest["source"] = evidence.get("source")
-        manifest["why3"] = evidence.get("why3", manifest.get("why3"))
-        if "differential" in evidence:
-            manifest["differential"] = evidence["differential"]
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
-        )
-
-
 def _validated_result_or_error(
     result: Mapping[str, Any],
     item: VCInput,
@@ -588,6 +553,7 @@ def _result_for_input(
             timeout=timeout,
             tools=tools,
             fallback_vc_id=item.fallback_id,
+            publish_result=False,
         )
     evidence = result.setdefault("evidence", {})
     evidence["source"] = item.source
@@ -606,7 +572,8 @@ def _result_for_input(
         requested=requested_differential,
     )
     validated = _validated_result_or_error(final_result, item)
-    _refresh_final_artifacts(validated, out_root)
+    profile = item.raw.get("profile") if isinstance(item.raw, Mapping) else None
+    write_result_artifacts(validated, out_root, profile, tools)
     return validated
 
 

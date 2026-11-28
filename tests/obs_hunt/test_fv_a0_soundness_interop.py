@@ -663,12 +663,35 @@ class FrozenFormatInteropTests(unittest.TestCase):
             )
             self.assertIsNotNone(cache.put(vc, result))
 
-    def test_runner_replaces_persisted_verdict_after_contract_rejection(self):
+    def test_direct_backend_checks_solver_version_before_publication(self):
+        vc = program_vc("empty-version", [], goal=["bool", True])
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            tools = vc_backends.discover_tools(Z3_PATH)
+            tools["z3"]["version"] = " "
+            writes = []
+            write_text = Path.write_text
+
+            def observe(path, data, **kwargs):
+                if path.name in {"result.json", "manifest.json"}:
+                    writes.append((path.name, json.loads(data)["status"]))
+                return write_text(path, data, **kwargs)
+
+            with mock.patch.object(Path, "write_text", observe):
+                result = vc_backends.check_vc(vc, root, tools=tools)
+            self.assertIn("solver.version", result["reason"])
+            self.assertEqual(result["status"], "error")
+            self.assertCountEqual(writes, [("result.json", "error"), ("manifest.json", "error")])
+            proof_artifacts.validate_result_evidence(result, vc)
+
+    def test_runner_publishes_only_final_verdict_after_contract_rejection(self):
         vc = program_vc("vc:runner:rejected-result", [], goal=["bool", True])
 
         def check_with_missing_refutation(*args, **kwargs):
             result = vc_backends.check_vc(*args, **kwargs)
             self.assertEqual(result["status"], "proved")
+            for key in ("manifest", "result"):
+                self.assertFalse((out / result["evidence"][key]).exists())
             result["evidence"].pop("refutation")
             return result
 

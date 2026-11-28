@@ -1616,9 +1616,11 @@ def _probe_tool(name: str, path: str | None, version_flag: str) -> dict[str, Any
         if part.strip()
     )
     info["exit_code"] = completed.returncode
-    if completed.returncode == 0:
+    if completed.returncode == 0 and version_text:
         info["available"] = True
-        info["version"] = version_text.splitlines()[0] if version_text else None
+        info["version"] = version_text.splitlines()[0]
+    elif completed.returncode == 0:
+        info["error"] = "empty version output"
     else:
         info["error"] = version_text or f"exit status {completed.returncode}"
     return info
@@ -1675,7 +1677,8 @@ def _safe_path_component(value: str, fallback: str = "vc") -> str:
 
 
 class _ArtifactStore:
-    def __init__(self, root: Path, vc_id: str) -> None:
+    def __init__(self, root: Path, vc_id: str, *, publish_result: bool) -> None:
+        self.publish_result = publish_result
         root.mkdir(parents=True, exist_ok=True)
         stem = _safe_path_component(vc_id)
         candidate = root / stem
@@ -2408,37 +2411,61 @@ def _finalize_result(
     evidence["transcripts"] = dict(store.transcripts)
     if store.why3 is not None:
         evidence["why3"] = dict(store.why3)
+    paths = {
+        "vc": store.vc_file,
+        "manifest": store.relative(store.vc_dir / "manifest.json"),
+        "result": store.relative(store.vc_dir / "result.json"),
+    }
+    evidence.update(paths)
+    result = make_result(vc.id, vc.scope, status, reason, evidence)
+    raw_vc = _validated_vc_as_dict(vc)
+    try:
+        proof_artifacts.validate_result_evidence(result, raw_vc)
+    except proof_artifacts.ContractValidationError as exc:
+        result = make_result(
+            vc.id, vc.scope, "error", f"result contract validation failed: {exc}",
+            {**paths, "kind": "internal", "errors": [{"path": "ResultV1", "message": str(exc)}]},
+        )
+        proof_artifacts.validate_result_evidence(result, raw_vc)
+    if store.publish_result:
+        write_result_artifacts(result, store.root, vc.profile, tools)
+    return result
+
+
+def write_result_artifacts(
+    result: Mapping[str, Any],
+    root: Path,
+    profile: str | None,
+    tools: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Publish the validated verdict and manifest for an emitted obligation."""
+    evidence = result["evidence"]
+    if "manifest" not in evidence or "result" not in evidence:
+        return
     manifest = {
         "version": 1,
-        "vc_id": vc.id,
-        "scope": vc.scope,
-        "profile": vc.profile,
-        "status": status,
-        "reason": reason,
+        "vc_id": result["vc_id"],
+        "scope": result["scope"],
+        "profile": profile,
+        "status": result["status"],
+        "reason": result["reason"],
         "emitter": "rfc12-smtlib2-qf-lia-v1",
-        "vc": store.vc_file,
-        "queries": dict(store.queries),
-        "transcripts": dict(store.transcripts),
-        "why3": dict(store.why3) if store.why3 is not None else None,
-        "result": store.relative(store.vc_dir / "result.json"),
+        "vc": evidence["vc"],
+        "result": evidence["result"],
+        "queries": evidence.get("queries", {}),
+        "transcripts": evidence.get("transcripts", {}),
+        "why3": evidence.get("why3"),
         "solver": dict(tools["z3"]),
         "tools": {name: dict(info) for name, info in tools.items()},
     }
-    manifest_path = store.vc_dir / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    evidence["manifest"] = store.relative(manifest_path)
-
-    result_path = store.vc_dir / "result.json"
-    evidence["result"] = store.relative(result_path)
-    result = make_result(vc.id, vc.scope, status, reason, evidence)
-    result_path.write_text(
-        json.dumps(result, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    return result
+    for field in ("source", "differential"):
+        if field in evidence:
+            manifest[field] = evidence[field]
+    for key, record in (("result", result), ("manifest", manifest)):
+        (root / evidence[key]).write_text(
+            json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
 
 def check_vc(
@@ -2450,6 +2477,7 @@ def check_vc(
     tools: Mapping[str, Mapping[str, Any]] | None = None,
     fallback_vc_id: str | None = None,
     proof_registry: Mapping[str, Any] | None = None,
+    publish_result: bool = True,
 ) -> dict[str, Any]:
     """Type-check and check one VCV1 using the direct Z3 CLI backend.
 
@@ -2501,7 +2529,7 @@ def check_vc(
         else Path(tempfile.mkdtemp(prefix="rfc12-vc-"))
     )
     root = root.resolve()
-    store = _ArtifactStore(root, checked.id)
+    store = _ArtifactStore(root, checked.id, publish_result=publish_result)
     store.write_vc(checked)
     store.write_why3_goal(checked)
 
