@@ -440,9 +440,11 @@ SsrRenderResult mark_child(void*, const ChildViewImport& child, const SsrRowScop
            out.write("-->") ? SsrRenderResult::Ok : SsrRenderResult::OutputRejected;
 }
 
-std::shared_ptr<const DevCachedView> compile_view(const ViewHirUnit& unit, std::string digest,
+std::shared_ptr<const DevCachedView> compile_view(const DevViewInput& input, std::string digest,
                                                   const DevPatchOptions& options) {
-    auto context = options.ssr_context ? options.ssr_context(unit) : DevSsrContext{};
+    const auto& unit = input.unit;
+    auto context = input.ssr_context ? input.ssr_context()
+        : options.ssr_context ? options.ssr_context(unit) : DevSsrContext{};
     context.options.inline_critical_css = false;
     context.data.render_child = mark_child;
     const auto ssr = compile_view_hir_to_ssr(unit, context.options);
@@ -497,6 +499,7 @@ void add_candidate(Candidates& candidates, DevViewInput input, std::string origi
     if (input.target.package.empty() || input.target.cgu.empty())
         throw std::runtime_error("missing package or CGU for ViewHIR unit " + std::to_string(id) + ": " + origin);
     auto digest = compute_view_hir_digest(input.unit);
+    if (!input.ssr_data_digest.empty()) digest += ':' + input.ssr_data_digest;
     if (const auto old = candidates.find(id); old != candidates.end()) {
         if (old->second.digest != digest || old->second.input.target != input.target)
             throw std::runtime_error("conflicting ViewHIR unit " + std::to_string(id) + " from " +
@@ -563,7 +566,7 @@ ViewCache build_views(Candidates& candidates, const ViewCache& existing, const D
         const bool hit = cached != existing.end() && cached->second.output->unit_digest == candidate.digest;
         if (hit) continue;
         try {
-            auto output = compile_view(candidate.input.unit, std::move(candidate.digest), options);
+            auto output = compile_view(candidate.input, std::move(candidate.digest), options);
             built.emplace(id, ViewEntry{std::move(candidate.input), std::move(output)});
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(candidate.origin + ": " + e.what());

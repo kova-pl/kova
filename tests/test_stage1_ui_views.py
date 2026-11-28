@@ -424,7 +424,9 @@ def check_independent_preview_state(temp):
 
 
 def check_reactive_fields(temp):
-    source = temp / "reactive.keel"
+    project = temp / "reactive-preview"
+    project.mkdir()
+    source = project / "reactive.keel"
     source.write_text("""package reactive
 import x.ui
 
@@ -432,17 +434,19 @@ struct State {
     enabled: bool,
     label: SignalHandle,
     branch: SignalHandle,
+    caption: String = "Field initial value & static storage",
 }
 
 @x.ui.view fn reactive(state: ref State) -> UiNode {
     return Column(ColumnProps { children: [
-        Text(TextProps { text: Rx[String].from_signal(state.label, "") }),
+        Text(TextProps { text: Rx[String].from_signal(state.label, "Signal initial value & text") }),
         When(WhenProps {
             cond: Rx[bool].from_signal(state.branch, true),
             then_view: || Canvas(CanvasProps {}),
             else_view: || Canvas(CanvasProps {}),
         }),
         Text(TextProps { text: Rx.const(Rx[String].from_signal(state.label, "initial").peek_once()) }),
+        Text(TextProps { text: Rx.const(state.caption) }),
     ] })
 }
 """)
@@ -450,8 +454,9 @@ struct State {
     assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in unit["field_imports"]] == [
         (9, 1, 4, 8, 4),
         (9, 2, 12, 8, 4),
+        (8, 3, 24, 24, 8),
     ]
-    root, label, snapshot = unit["templates"][0]["nodes"]
+    root, label, snapshot, caption = unit["templates"][0]["nodes"]
     assert not snapshot["rx_bindings"]
     initial, = [p["value"]["text"] for p in snapshot["props"] if p["property_id"] == 9]
     assert initial == "initial"
@@ -459,6 +464,16 @@ struct State {
     assert read["op"] == 2 and read["import_idx"] == 0
     branch, = [edge for edge in root["children"] if edge["kind"] == 1]
     assert branch["expression"][0]["op"] == 2 and branch["expression"][0]["import_idx"] == 1
+    read, = caption["rx_bindings"][0]["expression"]
+    assert read["op"] == 1 and read["import_idx"] == 2
+
+    web = temp / "reactive-web"
+    compile_source("ui", "build", source, "--target=web", "-o", web)
+    html = (web / "index.html").read_text(encoding="utf-8")
+    assert "Signal initial value &amp; text" in html, html
+    assert "Field initial value &amp; static storage" in html, html
+    ready = json.loads(compile_source("ui", "dev", project, "--once", "--agent-stream"))
+    assert ready["event"] == "dev_ready", ready
 
 
 def check_each(temp):

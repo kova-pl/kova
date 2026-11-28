@@ -180,8 +180,9 @@ Term payload(Term wrap) {
 
 class Lowerer {
 public:
-    Lowerer(const Analysis& analysis, const Json& function, std::vector<Diagnostic>& diagnostics)
-        : analysis_(analysis), function_(function), diagnostics_(diagnostics) {
+    Lowerer(const Analysis& analysis, const Json& function, std::vector<Diagnostic>& diagnostics,
+            InitialViewValues& initial_values)
+        : analysis_(analysis), function_(function), diagnostics_(diagnostics), initial_values_(initial_values) {
         unit_.view_id = fingerprint(view_identity(function));
         unit_.module = function.at("package").text();
         unit_.fn_name = function.at("name").text();
@@ -495,8 +496,12 @@ private:
                 if (codec != *member_codec) return {};
                 const auto key = std::pair{name, id};
                 const auto [entry, inserted] = fields_.try_emplace(key, static_cast<uint32_t>(unit_.field_imports.size()));
-                if (inserted) unit_.field_imports.push_back({fingerprint(name), id, codec,
-                    static_cast<uint16_t>(align), offset, width});
+                if (inserted) {
+                    unit_.field_imports.push_back({fingerprint(name), id, codec,
+                        static_cast<uint16_t>(align), offset, width});
+                    initial_values_.fields.push_back(scalar({&member.at("default_value")}, codec)
+                        .value_or(Literal{codec, 0, {}}));
+                }
                 return entry->second;
             }
             offset += width;
@@ -531,6 +536,15 @@ private:
             if ((codec == CodecId::Bool || codec == CodecId::GermanString24)
                 && is_rx_method(callee, link, "from_signal")) {
                 if (const auto index = field_import(resolve(value.at(2)), CodecId::SignalHandle8)) {
+                    const auto initial = resolve(value.at(3));
+                    auto literal = scalar(initial, codec);
+                    if (!literal && initial.op() == "field") {
+                        if (const auto field = field_import(initial, codec))
+                            literal = initial_values_.fields[*field];
+                    }
+                    const auto [signal, inserted] = initial_values_.signals.try_emplace(
+                        *index, literal.value_or(Literal{codec, 0, {}}));
+                    if (!inserted && signal->second.codec_id != codec) return false;
                     out.push_back({ExprOp::ReadSignal, {}, *index});
                     return true;
                 }
@@ -767,6 +781,7 @@ private:
     const Analysis& analysis_;
     const Json& function_;
     std::vector<Diagnostic>& diagnostics_;
+    InitialViewValues& initial_values_;
     ViewHirUnit unit_;
     SourceSpan fallback_;
     std::vector<Binding> bindings_;
@@ -848,7 +863,9 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;
-            auto unit = Lowerer(analysis, function, result.diagnostics).lower();
+            InitialViewValues values;
+            auto unit = Lowerer(analysis, function, result.diagnostics, values).lower();
+            if (!values.fields.empty()) result.initial_values.emplace(unit.view_id, std::move(values));
             unit.state_layout_fingerprint = result.state_catalog.schemas_json.empty()
                 ? fingerprint(std::to_string(analysis.abi) + ':' + field_json(unit))
                 : result.state_catalog.state_layout_fingerprint;
@@ -856,6 +873,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
         }
         if (!result.ok()) {
             result.views.clear();
+            result.initial_values.clear();
             return result;
         }
         if (opts.emit_view_hir_jsonl) {

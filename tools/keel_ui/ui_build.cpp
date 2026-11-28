@@ -1,4 +1,5 @@
 #include "ui_build.hpp"
+#include "ssr_initial_state.hpp"
 
 #include "keel/obs/agent_stream.hpp"
 #include "keel/view_backend/html_emitter.hpp"
@@ -87,6 +88,7 @@ std::string compiler_target(const std::string& target) {
 struct WebView {
     const ViewHirUnit& unit;
     view_backend::SsrCompiledView ssr;
+    std::unique_ptr<SsrInitialState> initial;
     std::string html;
     bool rendered = false;
 };
@@ -103,11 +105,26 @@ SsrRenderResult render_web_view(WebViews& views, WebView& view, std::set<uint64_
     }
     active.erase(view.unit.view_id);
 
-    view_backend::SsrDataSource data;
-    data.context = &views;
+    using namespace view_backend;
+    struct RenderContext {
+        const WebViews& views;
+        SsrDataSource initial;
+    } context{views, view.initial ? view.initial->context().data : SsrDataSource{}};
+    SsrDataSource data;
+    data.context = &context;
+    if (view.initial) {
+        data.read_field = [](void* ctx, const FieldImport& field, const SsrRowScope* row) noexcept {
+            const auto& initial = static_cast<const RenderContext*>(ctx)->initial;
+            return initial.read_field(initial.context, field, row);
+        };
+        data.read_signal = [](void* ctx, uint64_t handle, const SsrRowScope* row, SsrValue& value) noexcept {
+            const auto& initial = static_cast<const RenderContext*>(ctx)->initial;
+            return initial.read_signal(initial.context, handle, row, value);
+        };
+    }
     data.render_child = [](void* ctx, const view_backend::ChildViewImport& child,
                            const view_backend::SsrRowScope*, SsrBuffer& buffer) noexcept {
-        const auto& units = *static_cast<const WebViews*>(ctx);
+        const auto& units = static_cast<const RenderContext*>(ctx)->views;
         const auto found = units.find(child.child_view_id);
         if (found == units.end()) return SsrRenderResult::InvalidData;
         return buffer.write(found->second.html) ? SsrRenderResult::Ok : SsrRenderResult::OutputRejected;
@@ -139,7 +156,12 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
     WebViews views;
     std::set<uint64_t> children;
     for (const auto& unit : lowered.views) {
-        views.emplace(unit.view_id, WebView{unit, compile_view_hir_to_ssr(unit), {}});
+        std::unique_ptr<SsrInitialState> initial;
+        if (const auto it = lowered.initial_values.find(unit.view_id); it != lowered.initial_values.end())
+            initial = std::make_unique<SsrInitialState>(unit, it->second);
+        auto ssr = compile_view_hir_to_ssr(unit, initial ? initial->context().options
+                                                        : view_backend::SsrCompileOptions{});
+        views.emplace(unit.view_id, WebView{unit, std::move(ssr), std::move(initial), {}});
         for (const auto& child : unit.child_imports) children.insert(child.child_view_id);
     }
     std::string html, css;

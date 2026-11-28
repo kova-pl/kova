@@ -1,5 +1,6 @@
 #include "ui_dev.hpp"
 
+#include "ssr_initial_state.hpp"
 #include "ui_build.hpp"
 #include "keel/common/sha256.hpp"
 #include "keel/dev/dev_daemon.hpp"
@@ -52,7 +53,13 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
         }
         for (auto& unit : lowered.views) {
             const auto id = unit.view_id;
-            views.try_emplace(id, dev::DevViewInput{std::move(unit), target});
+            dev::DevViewInput input{std::move(unit), target};
+            if (auto values = lowered.initial_values.find(id); values != lowered.initial_values.end()) {
+                auto initial = std::make_shared<SsrInitialState>(input.unit, std::move(values->second));
+                input.ssr_data_digest = initial->digest();
+                input.ssr_context = [initial = std::move(initial)] { return initial->context(); };
+            }
+            views.try_emplace(id, std::move(input));
         }
     }
     std::vector<dev::DevViewInput> result;

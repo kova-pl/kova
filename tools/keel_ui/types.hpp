@@ -3,6 +3,8 @@
 #include "keel/sema/json.hpp"
 #include "keel/view_backend/view_hir.hpp"
 
+#include <map>
+
 namespace keel::ui_tool {
 
 struct Diagnostic {
@@ -27,8 +29,14 @@ struct LowerOptions {
     bool emit_view_hir_jsonl = true;
 };
 
+struct InitialViewValues {
+    std::vector<view_backend::Literal> fields;
+    std::map<uint32_t, view_backend::Literal> signals;
+};
+
 struct LowerResult {
     std::vector<view_backend::ViewHirUnit> views;
+    std::map<uint64_t, InitialViewValues> initial_values;
     std::string view_hir_jsonl;
     StateCatalogResult state_catalog;
     std::vector<Diagnostic> diagnostics;

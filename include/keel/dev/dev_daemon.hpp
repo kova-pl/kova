@@ -98,14 +98,18 @@ struct DevRefreshResult {
     DevRefreshStats stats;
 };
 
-struct DevViewInput {
-    view_backend::ViewHirUnit unit;
-    DevCompileTarget target;
-};
-
 struct DevSsrContext {
     view_backend::SsrCompileOptions options;
     view_backend::SsrDataSource data;
+};
+
+struct DevViewInput {
+    view_backend::ViewHirUnit unit;
+    DevCompileTarget target;
+    // Per-view SSR inputs supplied by the lowerer. Changes to their digest
+    // invalidate the cached HTML even when the reactive instructions match.
+    std::string ssr_data_digest = {};
+    std::function<DevSsrContext()> ssr_context = {};
 };
 
 struct DevPatchOptions {
