@@ -136,7 +136,7 @@ class SiteModelAcceptance(unittest.TestCase):
         symbols = {symbol.canonical_name: symbol for symbol in self.multi.symbols}
         self.assertEqual(
             symbols["kovar.http.client.Response"].id,
-            "symbol:struct:kovar.http.client.Response",
+            "symbol:struct:kovar.http/client/Response",
         )
         self.assertEqual(
             symbols["kovar.http.client.Response"].anchor,
@@ -158,8 +158,8 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(
             client_page.symbol_ids,
             (
-                "symbol:fn:kovar.http.client.get",
-                "symbol:struct:kovar.http.client.Response",
+                "symbol:fn:kovar.http/client/get",
+                "symbol:struct:kovar.http/client/Response",
             ),
         )
 
@@ -184,7 +184,7 @@ class SiteModelAcceptance(unittest.TestCase):
         response = next(
             entry
             for entry in entries
-            if entry.symbol_id == "symbol:struct:kovar.http.client.Response"
+            if entry.symbol_id == "symbol:struct:kovar.http/client/Response"
         )
         self.assertEqual(response.aliases, ("HttpResponse",))
         self.assertEqual(response.url, "p/kovar-http/client.html#struct.Response")
@@ -196,7 +196,7 @@ class SiteModelAcceptance(unittest.TestCase):
             for link in self.multi.links
         }
         client_response = (
-            "symbol:struct:kovar.http.client.Response"
+            "symbol:struct:kovar.http/client/Response"
         )
         codec_link = links[(client_response, "codec.Value")]
         self.assertEqual(codec_link.status, "resolved")
@@ -210,7 +210,7 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertTrue(
             any(
                 entry.symbol_id
-                == "symbol:enum:kovar.encoding.json.codec.Value"
+                == "symbol:enum:kovar.encoding.json/codec/Value"
                 and entry.page_id == codec_link.page_id
                 for entry in self.multi.search_index.entries
             )
@@ -223,7 +223,7 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(package_link.href, "client.html#struct.Response")
 
         tools_link = links[
-            ("symbol:fn:kovar.tools.cli.run", "http.Response")
+            ("symbol:fn:kovar.tools/cli/run", "http.Response")
         ]
         self.assertEqual(tools_link.kind, "cross-package")
         self.assertEqual(
@@ -262,8 +262,8 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(
             anchors,
             {
-                "symbol:fn:Kovar.Alpha.Guide.Build": "shared",
-                "symbol:struct:Kovar.Alpha.Guide.Build": "shared-2",
+                "symbol:fn:Kovar.Alpha/Guide/Build": "shared",
+                "symbol:struct:Kovar.Alpha/Guide/Build": "shared-2",
             },
         )
         diagnostics = {
@@ -300,7 +300,7 @@ class SiteModelAcceptance(unittest.TestCase):
             (link.source_id, link.target): link
             for link in self.collisions.links
         }
-        build = "symbol:fn:Kovar.Alpha.Guide.Build"
+        build = "symbol:fn:Kovar.Alpha/Guide/Build"
         self.assertEqual(
             links[(build, "#missing")].diagnostic,
             "broken-anchor",
@@ -321,7 +321,7 @@ class SiteModelAcceptance(unittest.TestCase):
             links[
                 (
                     "package:Kovar.Alpha",
-                    "symbol:fn:Kovar.Alpha.Guide.Build",
+                    "symbol:fn:Kovar.Alpha/Guide/Build",
                 )
             ].status,
             "resolved",
@@ -483,10 +483,67 @@ class SiteModelAcceptance(unittest.TestCase):
         )
         self.assertEqual(
             sum(
-                item.id == "symbol:struct:kovar.duplicate_symbol.api.Value"
+                item.id == "symbol:struct:kovar.duplicate_symbol/api/Value"
                 for item in duplicate_symbol.symbols
             ),
             1,
+        )
+
+    def test_dotted_component_boundaries_keep_symbol_ids_unique(self) -> None:
+        document = {
+            "packages": [
+                {
+                    "name": "a",
+                    "links": ["symbol:fn:a.b/c/Run"],
+                    "modules": [
+                        {
+                            "name": "b.c",
+                            "symbols": [
+                                {"name": "Run", "kind": "fn"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "name": "a.b",
+                    "links": ["symbol:fn:a/b.c/Run"],
+                    "modules": [
+                        {
+                            "name": "c",
+                            "symbols": [
+                                {"name": "Run", "kind": "fn"},
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+        model = build_site_from_mapping(document)
+        reversed_model = build_site_from_mapping(reordered(document, -1))
+        self.assertEqual(model.to_json(), reversed_model.to_json())
+        self.assertEqual(
+            {symbol.id: symbol.page_id for symbol in model.symbols},
+            {
+                "symbol:fn:a/b.c/Run": "package:a/module:b.c",
+                "symbol:fn:a.b/c/Run": "package:a.b/module:c",
+            },
+        )
+        links = {
+            (link.source_id, link.target): link
+            for link in model.links
+        }
+        self.assertEqual(
+            links[("package:a", "symbol:fn:a.b/c/Run")].page_id,
+            "package:a.b/module:c",
+        )
+        self.assertEqual(
+            links[("package:a.b", "symbol:fn:a/b.c/Run")].page_id,
+            "package:a/module:b.c",
+        )
+        self.assertEqual(model.errors, ())
+        self.assertEqual(
+            len({entry.id for entry in model.search_index.entries}),
+            len(model.search_index.entries),
         )
 
     def test_canonical_serialization_and_input_validation(self) -> None:

@@ -42,7 +42,7 @@ def module_page_id(package: str, module: str) -> str:
 
 
 def symbol_page_id(package: str, module: str, kind: str, name: str) -> str:
-    return f"symbol:{kind}:{package}.{module}.{name}"
+    return f"symbol:{kind}:{package}/{module}/{name}"
 
 
 def module_canonical_name(package: str, module: str) -> str:
