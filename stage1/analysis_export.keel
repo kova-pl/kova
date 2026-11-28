@@ -30,6 +30,8 @@ struct AnalysisIndex {
     bodies: i64,
     symbols: i64,
     symbol_index: i64,
+    aliases: i64,
+    alias_index: i64,
 }
 
 fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, callee: i64,
@@ -55,12 +57,17 @@ fn analysis_sites(st: CompilerState, scope: i64) -> i64 {
     return if sites < 0 { 0 } else { sites }
 }
 
+fn record_analysis_alias(index: i64, pos: i64, alias: i64) {
+    sym_index_insert(index, "alias:" ++ i64_text(pos), alias)
+}
+
 fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
     let index = AnalysisIndex {
         files: sym_index_new(), used_files: ivec_new(), used_packages: sym_index_new(),
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
         declarations: sym_index_new(), bodies: sym_index_new(),
         symbols: svec_new(), symbol_index: sym_index_new(),
+        aliases: ivec_new(), alias_index: sym_index_new(),
     }
     let mut i = 0
     while i < svec_len(st.snapshot_files) {
@@ -368,6 +375,12 @@ fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> Stri
     return qualified_name(package_name(st, pos), scope)
 }
 
+fn analysis_fn_decl_id(pkg: String, link: String, identity: String) -> String {
+    // Trait implementations can share a receiver and method name.
+    let name = if str_starts_with(link, "$impl.") { qualified_name(pkg, link) } else { identity }
+    return "fn:" ++ name
+}
+
 fn analysis_may_suspend(st: CompilerState, id: i64) -> bool {
     return id >= 0 && (contains_number(st.suspend_roots, id) || is_suspend_primitive(svec_get(st.fn_names, id)))
 }
@@ -469,9 +482,12 @@ fn analysis_params(st: CompilerState, index: AnalysisIndex, sig: i64) -> String 
         let ty = ivec_get(types, i)
         collect_layout_types(st, index.type_index, index.types, ty)
         let name = token_text(st, ivec_get(positions, i))
-        let display = snapshot_type(st, ty, ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
+        let start = ivec_get(ivec_get(sig, 4), i)
+        let end = ivec_get(ivec_get(sig, 8), i)
+        let display = snapshot_type(st, ty, start, end)
         let _param = svec_push(params, "{\"name\":" ++ bmeta_quote(name) ++ ",\"type\":" ++ bmeta_quote(display) ++
-            ",\"type_ref\":" ++ analysis_type_ref(st, ty) ++ "}")
+            ",\"type_ref\":" ++ analysis_type_ref(st, ty) ++
+            ",\"type_alias_refs\":" ++ analysis_alias_refs(st, index, start, end) ++ "}")
         i += 1
     }
     return "[" ++ bmeta_join(params, ",") ++ "]"
@@ -479,6 +495,109 @@ fn analysis_params(st: CompilerState, index: AnalysisIndex, sig: i64) -> String 
 
 fn analysis_type_ref(st: CompilerState, ty: i64) -> String {
     return if ty < 0 { "null" } else { bmeta_quote(ty_to_kir(st, ty)) }
+}
+
+fn analysis_alias_id(st: CompilerState, alias: i64) -> String {
+    let pos = ivec_get(alias, 0)
+    return "alias:" ++ qualified_name(package_name(st, pos), token_text(st, pos))
+}
+
+fn analysis_use_alias(index: AnalysisIndex, alias: i64) {
+    let key = i64_text(ivec_get(alias, 0))
+    if sym_index_find(index.alias_index, key) >= 0 { return }
+    let id = ivec_push(index.aliases, alias)
+    sym_index_insert(index.alias_index, key, id)
+}
+
+fn analysis_scan_alias_refs(st: CompilerState, index: AnalysisIndex, first: i64, end: i64, out: i64) {
+    if first < 0 || ivec_len(st.type_aliases) == 0 { return }
+    let records = read_state_cell(st.analysis_site_index)
+    let mut pos = first
+    while pos < end {
+        let alias = sym_index_find(records, "alias:" ++ i64_text(pos))
+        if alias >= 0 {
+            analysis_use_alias(index, alias)
+            if out != 0 {
+                let _ref = svec_push(out, "{\"target_decl_id\":" ++ bmeta_quote(analysis_alias_id(st, alias)) ++
+                    ",\"span\":" ++ analysis_span(st, index, pos, pos) ++ "}")
+            }
+        }
+        pos += 1
+    }
+}
+
+fn analysis_alias_refs(st: CompilerState, index: AnalysisIndex, first: i64, end: i64) -> String {
+    let refs = svec_new()
+    analysis_scan_alias_refs(st, index, first, end, refs)
+    return "[" ++ bmeta_join(refs, ",") ++ "]"
+}
+
+fn analysis_aggregate_alias_refs(st: CompilerState, index: AnalysisIndex, entry: i64) {
+    let spans = ivec_get(entry, 9)
+    let is_enum = ivec_get(entry, 1) == AGG_ENUM
+    let mut i = 0
+    while i < ivec_len(spans) {
+        if is_enum {
+            let payload = ivec_get(spans, i)
+            let mut j = 0
+            while j < ivec_len(payload) {
+                analysis_scan_alias_refs(st, index, ivec_get(payload, j), ivec_get(payload, j + 1), 0)
+                j += 2
+            }
+            i += 1
+        } else {
+            analysis_scan_alias_refs(st, index, ivec_get(spans, i), ivec_get(spans, i + 1), 0)
+            i += 2
+        }
+    }
+}
+
+fn analysis_aliases(st: CompilerState, index: AnalysisIndex, filter: String) -> String {
+    let mut i = 0
+    while i < ivec_len(st.type_aliases) {
+        let alias = ivec_get(st.type_aliases, i)
+        let pos = ivec_get(alias, 0)
+        if analysis_selected(st, filter, pos, pos - 1) { analysis_use_alias(index, alias) }
+        i += 1
+    }
+
+    // Types can name aliases, and aliases can bring more types into the export.
+    let out = svec_new()
+    let mut ty_index = 0
+    i = 0
+    while i < ivec_len(index.aliases) || ty_index < ivec_len(index.types) {
+        while ty_index < ivec_len(index.types) {
+            let ty = ivec_get(index.types, ty_index)
+            let kind = aggregate_kind(st, ty)
+            if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+                analysis_aggregate_alias_refs(st, index, aggregate_entry(st, ty))
+            }
+            ty_index += 1
+        }
+        if i < ivec_len(index.aliases) {
+            let alias = ivec_get(index.aliases, i)
+            let pos = ivec_get(alias, 0)
+            let pkg = package_name(st, pos)
+            let ty = ivec_get(alias, 5)
+            let kind = aggregate_kind(st, ty)
+            let origin = if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+                bmeta_quote(analysis_aggregate_id(st, -1, aggregate_entry(st, ty)))
+            } else { "null" }
+            let end = ivec_get(alias, 6)
+            collect_layout_types(st, index.type_index, index.types, ty)
+            sym_index_insert(index.used_packages, pkg, token_package(st, pos))
+            let _alias = svec_push(out, "{\"decl_id\":" ++ bmeta_quote(analysis_alias_id(st, alias)) ++
+                ",\"qualified_name\":" ++ bmeta_quote(qualified_name(pkg, token_text(st, pos))) ++
+                ",\"name\":" ++ bmeta_quote(token_text(st, pos)) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
+                ",\"span\":" ++ analysis_span(st, index, pos - 1, end - 1) ++
+                ",\"pub\":" ++ bmeta_bool(has_decl_flag(ivec_get(alias, 3), 16)) ++
+                ",\"annotations\":" ++ analysis_annotations(st, index, pos - 1) ++
+                ",\"type_ref\":" ++ analysis_type_ref(st, ty) ++ ",\"origin_decl_id\":" ++ origin ++
+                ",\"target_alias_refs\":" ++ analysis_alias_refs(st, index, ivec_get(alias, 2), end) ++ "}")
+            i += 1
+        }
+    }
+    return "[" ++ bmeta_join(out, ",") ++ "]"
 }
 
 fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i64, sig: i64,
@@ -501,6 +620,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
     return "{\"qualified_name\":" ++ bmeta_quote(identity) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
+        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id(pkg, name, identity)) ++
         ",\"name\":" ++ bmeta_quote(token_text(st, pos)) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
         ",\"file\":" ++ bmeta_quote(svec_get(st.tok_files, pos)) ++ ",\"span\":" ++ span ++
         ",\"annotations\":" ++ analysis_annotations(st, index, subject) ++
@@ -508,6 +628,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
         ",\"effects\":" ++ analysis_effects(flags, analysis_may_suspend(st, id), loops, blocks, ffi) ++
         ",\"params\":" ++ analysis_params(st, index, sig) ++
         ",\"return_type\":" ++ bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) ++
+        ",\"return_type_alias_refs\":" ++ analysis_alias_refs(st, index, ivec_get(sig, 5), ivec_get(sig, 9)) ++
         ",\"return_type_ref\":" ++ analysis_type_ref(st, ret) ++ ",\"calls\":" ++ calls ++
         ",\"kir_body\":" ++ (if body { analysis_body(st, index, kir, name) } else { "null" }) ++ "}"
 }
@@ -747,14 +868,30 @@ fn analysis_fingerprint_members(st: CompilerState, layouts: AnalysisLayouts, sha
     }
 }
 
+fn analysis_aggregate_identity(st: CompilerState, ty: i64, entry: i64) -> String {
+    let pos = ivec_get(entry, 0)
+    return if ty < 0 { qualified_name(package_name(st, pos), token_text(st, pos)) } else { bmeta_qualified_type(st, ty) }
+}
+
+fn analysis_aggregate_id(st: CompilerState, ty: i64, entry: i64) -> String {
+    let prefix = if ivec_get(entry, 1) == AGG_ENUM { "enum:" } else { "struct:" }
+    return prefix ++ analysis_aggregate_identity(st, ty, entry)
+}
+
+fn analysis_field_id(decl_id: String, name: String) -> String {
+    return "field:" ++ qualified_name(decl_id, name)
+}
+
 fn analysis_aggregate_header(st: CompilerState, index: AnalysisIndex, ty: i64, entry: i64) -> String {
     let pos = ivec_get(entry, 0)
     let _file = analysis_mark_source(st, index, pos)
     let pkg = package_name(st, pos)
     sym_index_insert(index.used_packages, pkg, token_package(st, pos))
-    let name = if ty < 0 { qualified_name(pkg, token_text(st, pos)) } else { bmeta_qualified_type(st, ty) }
+    let name = analysis_aggregate_identity(st, ty, entry)
     let kind = ivec_get(entry, 1)
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
+        ",\"decl_id\":" ++ bmeta_quote(analysis_aggregate_id(st, ty, entry)) ++
+        ",\"origin_decl_id\":" ++ bmeta_quote(analysis_aggregate_id(st, -1, entry)) ++
         ",\"link_name\":" ++ bmeta_quote(svec_get(ivec_get(entry, 4), 0)) ++
         ",\"type_ref\":" ++ analysis_type_ref(st, ty) ++ ",\"is_generic\":" ++ bmeta_bool(ty < 0) ++
         ",\"pub\":" ++ bmeta_bool(has_decl_flag(ivec_get(entry, 7), 16)) ++
@@ -770,17 +907,26 @@ fn analysis_struct(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLay
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
     let spans = ivec_get(entry, 9)
+    let decl_id = analysis_aggregate_id(st, ty, entry)
+    let origin_decl_id = analysis_aggregate_id(st, -1, entry)
     let mut i = 0
     while i < svec_len(names) {
         let info = ivec_get(ivec_get(entry, 12), i)
         let member = ivec_get(types, i)
-        let field_type = snapshot_type(st, member, ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let first_type = ivec_get(spans, i * 2)
+        let end_type = ivec_get(spans, i * 2 + 1)
+        let field_type = snapshot_type(st, member, first_type, end_type)
         let first = 2 + i * 3
         let layout = ",\"offset_bytes\":" ++ analysis_metric(metrics, first) ++
             ",\"size_bytes\":" ++ analysis_metric(metrics, first + 1) ++
             ",\"align_bytes\":" ++ analysis_metric(metrics, first + 2)
-        let identity = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++ ",\"type\":" ++ bmeta_quote(field_type)
-        let _field = svec_push(fields, identity ++ ",\"type_ref\":" ++ analysis_type_ref(st, member) ++
+        let name = svec_get(names, i)
+        let _field = svec_push(fields, "{\"name\":" ++ bmeta_quote(name) ++ ",\"type\":" ++ bmeta_quote(field_type) ++
+            ",\"decl_id\":" ++ bmeta_quote(decl_id) ++ ",\"field_id\":" ++ bmeta_quote(analysis_field_id(decl_id, name)) ++
+            ",\"origin_decl_id\":" ++ bmeta_quote(origin_decl_id) ++
+            ",\"origin_field_id\":" ++ bmeta_quote(analysis_field_id(origin_decl_id, name)) ++
+            ",\"type_ref\":" ++ analysis_type_ref(st, member) ++
+            ",\"type_alias_refs\":" ++ analysis_alias_refs(st, index, first_type, end_type) ++
             ",\"pub\":" ++ bmeta_bool(has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16)) ++ layout ++
             ",\"annotations\":" ++ analysis_annotations(st, index, ivec_get(info, 0)) ++
             analysis_field_default(st, index, layouts, ty, i, info) ++ "}")
@@ -802,16 +948,21 @@ fn analysis_enum(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayou
         let spans = ivec_get(ivec_get(entry, 9), i)
         let types = svec_new()
         let refs = svec_new()
+        let aliases = svec_new()
         let mut j = 0
         while j < ivec_len(payload) {
             let member = ivec_get(payload, j)
-            let _ty = svec_push(types, bmeta_quote(snapshot_type(st, member, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))))
+            let first = ivec_get(spans, j * 2)
+            let end = ivec_get(spans, j * 2 + 1)
+            let _ty = svec_push(types, bmeta_quote(snapshot_type(st, member, first, end)))
             let _ref = svec_push(refs, analysis_type_ref(st, member))
+            let _aliases = svec_push(aliases, analysis_alias_refs(st, index, first, end))
             j += 1
         }
         let _variant = svec_push(variants, "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++
             ",\"tag\":" ++ i64_text(i) ++ ",\"payload_types\":[" ++ bmeta_join(types, ",") ++
-            "],\"payload_type_refs\":[" ++ bmeta_join(refs, ",") ++ "]}")
+            "],\"payload_type_refs\":[" ++ bmeta_join(refs, ",") ++
+            "],\"payload_type_alias_refs\":[" ++ bmeta_join(aliases, ",") ++ "]}")
         i += 1
     }
     return analysis_aggregate_header(st, index, ty, entry) ++
@@ -851,6 +1002,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
         }
     }
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
+        ",\"decl_id\":" ++ bmeta_quote(analysis_fn_decl_id("", name, name)) ++
         ",\"package\":\"\",\"synthetic\":true,\"kir_body\":" ++ body ++ ",\"calls\":" ++ calls ++
         ",\"effects\":" ++ effects ++ "}"
 }
@@ -946,7 +1098,7 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: String,
 fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, version: String) -> bool {
     let target = unsafe { keel_backend_layout_target(svec_get(st.target_config, 3)) }
     if str_eq(target, "") {
-        report_error(st, "E0917", path, 1, 1, "analysis export requires a supported target")
+        report_error(st, "E0917", path, 1, 1, "analysis export needs a supported target")
         return false
     }
     let mut split = 0
@@ -985,6 +1137,17 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, v
         }
         i += 1
     }
+    i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        let template = ivec_get(st.aggregate_templates, i)
+        let pos = ivec_get(template, 0)
+        let kind = ivec_get(template, 1)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM && analysis_selected(st, filter, pos, pos - 1) {
+            analysis_aggregate_alias_refs(st, index, ivec_get(template, 5))
+        }
+        i += 1
+    }
+    let aliases = analysis_aliases(st, index, filter)
     let layouts = AnalysisLayouts {
         handle: target_layout_open(st, index.types), metrics: sym_index_new(), fingerprints: sym_index_new(),
         hashes: svec_new(), little_endian: little,
@@ -1027,7 +1190,8 @@ fn emit_analysis(st: CompilerState, kir: String, path: String, filter: String, v
         ",\"byte_order\":" ++ bmeta_quote(if little { "little" } else { "big" }) ++
         ",\"sources\":" ++ analysis_sources(st, index, filter) ++ ",\"packages\":" ++ analysis_packages(st, index) ++
         ",\"enums\":[" ++ bmeta_join(enums, ",") ++ "],\"structs\":[" ++ bmeta_join(structs, ",") ++
-        "],\"functions\":[" ++ bmeta_join(functions, ",") ++ "],\"symbols\":[" ++ bmeta_join(symbols, ",") ++
+        "],\"type_aliases\":" ++ aliases ++ ",\"functions\":[" ++ bmeta_join(functions, ",") ++
+        "],\"symbols\":[" ++ bmeta_join(symbols, ",") ++
         "],\"synthetic_types\":[" ++ bmeta_join(shapes, ",") ++ "]}\n"
     if unsafe { keel_host_write_analysis(path, document) } != 0 {
         report_error(st, "E0917", path, 1, 1, "failed to write analysis export")
