@@ -460,9 +460,10 @@ static char json_escape(uint8_t byte) {
 }
 
 static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only) {
+    size_t pos = 0;
+#if !defined(KEEL_WASM_MINIMAL)
     const uint64_t ones = UINT64_C(0x0101010101010101);
     const uint64_t high = UINT64_C(0x8080808080808080);
-    size_t pos = 0;
     while (len - pos >= sizeof(uint64_t)) {
         uint64_t word;
         memcpy(&word, text + pos, sizeof(word));
@@ -475,6 +476,7 @@ static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only
         if ((stop | (ascii_only ? word : 0)) & high) break;
         pos += sizeof(word);
     }
+#endif
     while (pos < len) {
         const uint8_t byte = text[pos];
         if (byte < 0x20 || byte == '"' || byte == '\\' || (ascii_only && byte >= 0x80)) break;
@@ -489,22 +491,49 @@ KEEL_WASM_ABI int64_t keel_json_scan_string_run(int64_t address, int64_t size, i
     const uint8_t* text = (const uint8_t*)(intptr_t)address;
     const size_t count = (size_t)(size - pos);
     const uint8_t* start = text + (size_t)pos;
+#if defined(KEEL_WASM_MINIMAL)
+    size_t len = json_plain_prefix(start, count, false);
+    if (!keel_utf8_validate(start, len)) return -2;
+#else
     size_t len = json_plain_prefix(start, count, true);
     if (len < count && start[len] >= 0x80) {
         size_t remaining = json_plain_prefix(start + len, count - len, false);
         if (!keel_utf8_validate(start + len, remaining)) return -2;
         len += remaining;
     }
+#endif
     if (len == count) return -1;
     if (start[len] < 0x20) return -2;
     return pos + (int64_t)len;
 }
 
 KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    static const char hex[] = "0123456789ABCDEF";
     const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
     const uint8_t* text = keel_str_data(value);
     size_t len = text_length(value);
+#if defined(KEEL_WASM_MINIMAL)
+    /* In the browser runtime, share the existing byte writer to keep the
+     * startup module small. The String value is still read in place. */
+    keel_buf_push_byte(h, '"');
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t byte = text[i];
+        const char escaped = json_escape(byte);
+        if (escaped || byte < 0x20) {
+            keel_buf_push_byte(h, '\\');
+            if (!escaped) {
+                keel_buf_push_str(h, "u00");
+                keel_buf_push_byte(h, hex[byte >> 4]);
+                keel_buf_push_byte(h, hex[byte & 15]);
+                continue;
+            }
+        }
+        keel_buf_push_byte(h, escaped ? escaped : byte);
+    }
+    keel_buf_push_byte(h, '"');
+    if (key) keel_buf_push_byte(h, ':');
+#else
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     size_t plain = json_plain_prefix(text, len, false);
 
     uint64_t needed = (uint64_t)len + 2 + key;
@@ -529,7 +558,6 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
         out += plain;
     }
     for (size_t i = plain; i < len;) {
-        static const char hex[] = "0123456789ABCDEF";
         const uint8_t byte = text[i++];
         const char escaped = json_escape(byte);
         if (escaped) {
@@ -550,6 +578,7 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
     if (key) *out++ = ':';
     *out = '\0';
     b->len += (size_t)needed;
+#endif
 }
 
 KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
