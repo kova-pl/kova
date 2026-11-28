@@ -714,8 +714,10 @@ int64_t keel_host_mkdir_p(const char* path) {
     while (start < length && path_separator(copy[start])) ++start;
     if (start == 0) start = 1;
     if (root_end > 0 && start >= length) {
+        int exists = path_is_directory(copy);
+        if (!exists) set_error_detail("mkdir", "path component is not a directory");
         free(copy);
-        return 0;
+        return exists ? 0 : -1;
     }
 #endif
     for (size_t end = start; end <= length; ++end) {
@@ -1176,7 +1178,7 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
     }
     STARTUPINFOEXW startup;
     memset(&startup, 0, sizeof(startup));
-    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.cb = sizeof(STARTUPINFOW);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = child_io[0];
     startup.StartupInfo.hStdOutput = child_io[1];
@@ -1203,6 +1205,7 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
             goto done;
         }
         startup.lpAttributeList = attribute_list;
+        startup.StartupInfo.cb = sizeof(startup);
         creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
         inherit_handles = TRUE;
     }
