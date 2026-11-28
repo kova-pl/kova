@@ -9,9 +9,8 @@
 package std.net.unix
 
 import std.bytes.{Bytes, ByteBuffer, BytesErr}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new,
-    keel_buf_push_i64, keel_bytes_commit, keel_bytes_data,
-}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{byte_slice_raw, keel_bytes_commit, keel_bytes_data, keel_str_byte_at}
 
 import addr
 
@@ -19,8 +18,28 @@ const AF_UNIX_DOMAIN: i32 = 1
 const SOCK_STREAM_KIND: i32 = 1
 const SOCK_CLOEXEC_FLAG: i32 = 524288
 const SOCK_NONBLOCK_FLAG: i32 = 2048
-const O_CLOEXEC_FLAG: i32 = 524288
-const O_PATH_FLAG: i32 = 2097152
+@cfg(target_os: "macos")
+const AT_FDCWD: i32 = -2
+@cfg(target_os: "linux")
+const AT_FDCWD: i32 = -100
+@cfg(target_os: "macos")
+const AT_SYMLINK_NOFOLLOW: i32 = 32
+@cfg(target_os: "linux")
+const AT_SYMLINK_NOFOLLOW: i32 = 256
+@cfg(target_os: "macos")
+const AT_REMOVEDIR: i32 = 128
+@cfg(target_os: "linux")
+const AT_REMOVEDIR: i32 = 512
+@cfg(target_os: "macos")
+const DIRECTORY_OPEN_FLAGS: i32 = 1074790400 | 16777216 // O_SEARCH | O_CLOEXEC
+@cfg(target_os: "linux")
+const DIRECTORY_OPEN_FLAGS: i32 = 2097152 | 65536 | 524288 // O_PATH | O_DIRECTORY | O_CLOEXEC
+@cfg(target_os: "macos")
+const O_NOFOLLOW_FLAG: i32 = 256
+@cfg(target_os: "linux")
+const O_NOFOLLOW_FLAG: i32 = 131072
+const STAGING_MODE: u32 = 448 // 0700
+const STAGED_SOCKET: String = "s"
 const FD_CLOEXEC: i32 = 1
 const F_GETFD: i32 = 1
 const F_SETFD: i32 = 2
@@ -42,23 +61,29 @@ extern "c" fn recv(fd: i32, data: *mut u8, length: usize, flags: i32) -> i64
 extern "c" fn shutdown(fd: i32, how: i32) -> i32
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn unlink(path: String) -> i32
-extern "c" fn mkdtemp(path: *mut u8) -> usize
-extern "c" fn chmod(path: String, mode: i32) -> i32
-extern "c" fn remove(path: *mut u8) -> i32
-extern "c" fn link(source: String, destination: String) -> i32
+extern "c" fn openat(directory: i32, path: String, flags: i32) -> i32
+extern "c" fn mkdirat(directory: i32, path: String, mode: u32) -> i32
+extern "c" fn fchmodat(directory: i32, path: String, mode: u32, flags: i32) -> i32
+extern "c" fn linkat(
+    source_dir: i32,
+    source: String,
+    dest_dir: i32,
+    dest: String,
+    flags: i32,
+) -> i32
+extern "c" fn unlinkat(directory: i32, path: String, flags: i32) -> i32
+extern "c" fn getentropy(buffer: i64, size: usize) -> i32
 extern "c" fn malloc(size: i64) -> i64
 extern "c" fn free(address: i64) -> void
 extern "c" fn memset(address: i64, byte: i32, length: i64) -> i64
 extern "c" fn keel_tcp_send_bytes(fd: i64, data: *mut u8, length: i64) -> i64
-extern "c" fn lstat(path: String, status: i64) -> i32
+extern "c" fn fstatat(directory: i32, path: String, status: i64, flags: i32) -> i32
 extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
 
 @cfg(target_os: "macos")
 extern "c" fn __error() -> i64
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> i64
-@cfg(target_os: "linux")
-extern "c" fn open(path: *mut u8, flags: i32) -> i32
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -557,39 +582,45 @@ fn unix_status_id(status: i64) -> UnixPathId {
 }
 
 @cfg(target_os: "macos")
-fn unix_os_lstat(path: String, status: i64) -> i32 {
-    return unsafe { lstat(path, status) }
+fn unix_os_path_stat(directory: i32, path: String, status: i64) -> i32 {
+    let dir_fd = if directory < 0 { AT_FDCWD } else { directory }
+    return unsafe { fstatat(dir_fd, path, status, AT_SYMLINK_NOFOLLOW) }
 }
 @cfg(target_os: "linux")
-fn unix_os_lstat(path: String, status: i64) -> i32 {
-    return unsafe { lstat(path, status) }
+fn unix_os_path_stat(directory: i32, path: String, status: i64) -> i32 {
+    let dir_fd = if directory < 0 { AT_FDCWD } else { directory }
+    return unsafe { fstatat(dir_fd, path, status, AT_SYMLINK_NOFOLLOW) }
 }
 @cfg(target_os: "windows")
-fn unix_os_lstat(path: String, status: i64) -> i32 {
+fn unix_os_path_stat(directory: i32, path: String, status: i64) -> i32 {
     let _unused = path
     let _unused_status = status
     return -1
 }
 @cfg(target_os: "wasip2")
-fn unix_os_lstat(path: String, status: i64) -> i32 {
+fn unix_os_path_stat(directory: i32, path: String, status: i64) -> i32 {
     let _unused = path
     let _unused_status = status
     return -1
 }
 @cfg(target_os: "unknown")
-fn unix_os_lstat(path: String, status: i64) -> i32 {
+fn unix_os_path_stat(directory: i32, path: String, status: i64) -> i32 {
     let _unused = path
     let _unused_status = status
     return -1
 }
 
 fn unix_path_state(path: String) -> Result[UnixPathState, UnixError] {
+    return unix_path_state_at(-1, path)
+}
+
+fn unix_path_state_at(directory: i32, path: String) -> Result[UnixPathState, UnixError] {
     let status = unsafe { malloc(512) }
     if status == 0 {
         return Err(UnixError.OutOfMemory)
     }
     let _cleared = unsafe { memset(status, 0, 512) }
-    if unix_os_lstat(path, status) != 0 {
+    if unix_os_path_stat(directory, path, status) != 0 {
         let error = unix_last_error()
         unsafe { free(status) }
         if error == UnixError.NotFound {
@@ -708,85 +739,112 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 }
 
 @cfg(target_os: "linux")
-fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
     if path.len > unix_path_max() {
-        // Resolve a short name through the directory descriptor when the staging
+        // Resolve a short name through the pinned directory when the staging
         // suffix would otherwise push the address past sun_path's limit.
-        let directory_fd = unsafe { open(directory, O_PATH_FLAG | O_CLOEXEC_FLAG) }
-        if directory_fd < 0 {
-            return Err(unix_last_error())
-        }
-        defer { unix_close_fd(directory_fd) }
-        let digits = unsafe { keel_buf_new() }
-        if digits == 0 {
-            return Err(UnixError.OutOfMemory)
-        }
-        defer { unsafe { keel_buf_free(digits) } }
-        unsafe { keel_buf_push_i64(digits, directory_fd as i64) }
-        let short_path = "/proc/thread-self/fd/" ++ unsafe { keel_buf_as_str(digits) } ++ "/s"
+        let short_path = "/proc/thread-self/fd/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
         return unix_bind_address(fd, try unix_sockaddr_text(short_path, 2))
     }
     return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
 }
 
 @cfg(target_os: "macos")
-fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
     // Darwin takes the pathname length from sun_len. The private suffix may
     // extend beyond the public sockaddr_un.sun_path array.
     return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
 }
 
 @cfg(target_os: "windows")
-fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "wasip2")
-fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "unknown")
-fn unix_bind_staged(fd: i32, directory: *mut u8, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 
-fn unix_bind_path_native(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
-    match try unix_path_state(path) {
-        UnixPathState.Missing => {},
-        _ => { return Err(UnixError.AddrInUse) },
+fn unix_create_staging(parent: i32) -> Result[String, UnixError] {
+    let random = unsafe { malloc(8) }
+    if random == 0 {
+        return Err(UnixError.OutOfMemory)
     }
+    defer { unsafe { free(random) } }
+
+    let mut attempt = 0
+    while attempt < 32 {
+        if unsafe { getentropy(random, 8 as usize) } != 0 {
+            return Err(unix_last_error())
+        }
+        let name = ".keel-" ++ fmt_u64(unsafe { ptr_load[u64](random, 0) })
+        if unsafe { mkdirat(parent, name, STAGING_MODE) } == 0 {
+            return Ok(name)
+        }
+        let errno = unix_os_errno()
+        if errno != EEXIST {
+            return Err(unix_os_error(errno))
+        }
+        attempt += 1
+    }
+    return Err(UnixError.IoFailed)
+}
+
+struct UnixDirectoryFlags {
+    cwd: i32,
+    open: i32,
+    nofollow: i32,
+    nofollow_stat: i32,
+    remove: i32,
+}
+
+fn unix_bind_path_native(
+    fd: i32,
+    path: String,
+    flags: UnixDirectoryFlags,
+) -> Result[UnixPathId, UnixError] {
     let mut parent_len = path.len
     while parent_len > 0 && unsafe { keel_str_byte_at(path, parent_len - 1) } != 47 {
         parent_len -= 1
     }
-    let template = byte_slice_raw(path, 0, parent_len) ++ ".keel-XXXXXX"
-    let buffer = Bytes.owned_with_capacity(template.len + 1) catch |_| {
-        return Err(UnixError.OutOfMemory)
-    }
-    defer buffer.destroy()
-    buffer.append_str(template) catch |_| { return Err(UnixError.OutOfMemory) }
-
-    let directory = buffer.as_mut_ptr()
-    if unsafe { mkdtemp(directory) } == 0 {
+    let prefix = byte_slice_raw(path, 0, parent_len)
+    let parent_path = if prefix == "" { "." } else { prefix }
+    let destination = byte_slice_raw(path, parent_len, path.len)
+    let parent = unsafe { openat(flags.cwd, parent_path, flags.open) }
+    if parent < 0 {
         return Err(unix_last_error())
     }
-    defer { let _removed = unsafe { remove(directory) } }
-    let staging_dir = buffer.to_str() catch |_| { return Err(UnixError.OutOfMemory) }
-    // Restore owner access to the private directory without changing the umask
-    // that the kernel applies to the socket itself.
-    if unsafe { chmod(staging_dir, 448) } != 0 {
+    defer { unix_close_fd(parent) }
+    match try unix_path_state_at(parent, destination) {
+        UnixPathState.Missing => {},
+        _ => { return Err(UnixError.AddrInUse) },
+    }
+
+    let staging_name = try unix_create_staging(parent)
+    defer { let _removed = unsafe { unlinkat(parent, staging_name, flags.remove) } }
+    // Restore directory access under restrictive umasks before binding.
+    if unsafe { fchmodat(parent, staging_name, STAGING_MODE, flags.nofollow_stat) } != 0 {
         return Err(unix_last_error())
     }
-    let staged_path = staging_dir ++ "/s"
+    let staging = unsafe { openat(parent, staging_name, flags.open | flags.nofollow) }
+    if staging < 0 {
+        return Err(unix_last_error())
+    }
+    defer { unix_close_fd(staging) }
 
-    try unix_bind_staged(fd, directory, staged_path)
-    defer { let _removed = unix_os_unlink(staged_path) }
-    let identity = match try unix_path_state(staged_path) {
+    try unix_bind_staged(fd, staging, prefix ++ staging_name ++ "/" ++ STAGED_SOCKET)
+    defer { let _removed = unsafe { unlinkat(staging, STAGED_SOCKET, 0) } }
+    let identity = match try unix_path_state_at(staging, STAGED_SOCKET) {
         UnixPathState.SocketEntry(entry) => entry,
         _ => { return Err(UnixError.IoFailed) },
     }
     try unix_start_listening(fd)
     // Linking publishes the same inode atomically and fails if the name exists.
-    if unsafe { link(staged_path, path) } != 0 {
+    if unsafe { linkat(staging, STAGED_SOCKET, parent, destination, 0) } != 0 {
         let errno = unix_os_errno()
         if errno == EEXIST {
             return Err(UnixError.AddrInUse)
@@ -798,11 +856,25 @@ fn unix_bind_path_native(fd: i32, path: String) -> Result[UnixPathId, UnixError]
 
 @cfg(target_os: "macos")
 fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
-    return unix_bind_path_native(fd, path)
+    return unix_bind_path_native(fd, path, UnixDirectoryFlags {
+        cwd: AT_FDCWD,
+        open: DIRECTORY_OPEN_FLAGS,
+        nofollow: O_NOFOLLOW_FLAG,
+        nofollow_stat: AT_SYMLINK_NOFOLLOW,
+        remove: AT_REMOVEDIR,
+    },
+    )
 }
 @cfg(target_os: "linux")
 fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
-    return unix_bind_path_native(fd, path)
+    return unix_bind_path_native(fd, path, UnixDirectoryFlags {
+        cwd: AT_FDCWD,
+        open: DIRECTORY_OPEN_FLAGS,
+        nofollow: O_NOFOLLOW_FLAG,
+        nofollow_stat: AT_SYMLINK_NOFOLLOW,
+        remove: AT_REMOVEDIR,
+    },
+    )
 }
 @cfg(target_os: "windows")
 fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {

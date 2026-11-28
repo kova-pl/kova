@@ -14,6 +14,7 @@ extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
 extern "c" fn unsetenv(name: String) -> i32
 extern "c" fn umask(mode: u32) -> u32
 extern "c" fn access(path: String, mode: i32) -> i32
+extern "c" fn unlink(path: String) -> i32
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
@@ -185,6 +186,27 @@ fn test_restrictive_umask() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_parent_rename() -> Result[void, UnixError] {
+    let parent = test_root() ++ "/original"
+    let moved = test_root() ++ "/renamed"
+    require("create parent directory", unsafe { mkdir(parent, 448) } == 0)
+    let address = try UnixAddr.from_path(parent ++ "/endpoint")
+    let published_path = moved ++ "/endpoint"
+    let moved_address = try UnixAddr.from_path(published_path)
+    require("set original parent pathname", unsafe { setenv("DWU041_RENAME_FROM", parent, 1) } == 0)
+    require("set renamed parent pathname", unsafe { setenv("DWU041_RENAME_TO", moved, 1) } == 0)
+    let bound = UnixListener.bind(address)
+    let _cleared = unsafe { unsetenv("DWU041_RENAME_FROM") }
+    let listener = try bound
+    defer listener.close()
+    require("local address keeps the requested path", listener.local_addr().eq(address))
+    let client = try UnixStream.connect(moved_address)
+    client.close()
+    require("remove published socket from moved directory", unsafe { unlink(published_path) } == 0)
+    require("moved directory has no staging artifacts", unsafe { rmdir(moved) } == 0)
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -228,6 +250,10 @@ fn main() {
     }
     if env_get("DWU041_FAULTS").is_some() {
         test_staging_no_space() catch |_| { assert(false) }
+        test_parent_rename() catch |error| {
+            reject("bind during parent rename", error)
+            assert(false)
+        }
     }
     println("DWU 041 Unix errors PASS")
 }

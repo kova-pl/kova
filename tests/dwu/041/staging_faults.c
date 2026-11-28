@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -18,11 +21,25 @@
     ((__typeof__(&name))dlsym(RTLD_NEXT, #name))(__VA_ARGS__)
 #endif
 
-INTERPOSE(char *, mkdtemp, (char *path))
+INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
 {
     if (getenv("DWU041_STAGE_ENOSPC")) {
         errno = ENOSPC;
-        return NULL;
+        return -1;
     }
-    return CALL_REAL(mkdtemp, path);
+    return CALL_REAL(mkdirat, parent, path, mode);
+}
+
+INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
+{
+    int result = CALL_REAL(bind, fd, address, length);
+    if (result == 0 && address->sa_family == AF_UNIX) {
+        const char *from = getenv("DWU041_RENAME_FROM");
+        const char *to = getenv("DWU041_RENAME_TO");
+        if (from && to && rename(from, to) != 0) {
+            perror("rename Unix socket parent");
+            abort();
+        }
+    }
+    return result;
 }
