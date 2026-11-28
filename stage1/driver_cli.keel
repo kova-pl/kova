@@ -669,6 +669,80 @@ fn cli_stage_project(root: String, base: String, seen: i64) -> bool {
     return cli_stage_dependencies(root, document, base, seen)
 }
 
+struct CliBuildOverlay {
+    paths: i64,
+    contents: i64,
+}
+
+fn cli_overlay_file(overlay: CliBuildOverlay, path: String, contents: String) -> bool {
+    if !cli_write_new(path, contents) { return false }
+    let _path = svec_push(overlay.paths, path)
+    let _text = svec_push(overlay.contents, contents)
+    return true
+}
+
+fn cli_close_build_overlay(overlay: CliBuildOverlay) {
+    let mut i = svec_len(overlay.paths)
+    while i > 0 {
+        i -= 1
+        let path = svec_get(overlay.paths, i)
+        if driver_file_kind(path) == 1 && str_eq(unsafe { keel_read_file(path) }, svec_get(overlay.contents, i)) {
+            let _removed = unsafe { keel_host_unlink(path) }
+        }
+    }
+}
+
+fn cli_overlay_package(overlay: CliBuildOverlay, root: String, scratch: String, build: String) -> bool {
+    if !cli_overlay_file(overlay, path_join(root, ".kovar-bridge.lock"), "Kovar Bridge build\n") { return false }
+    if driver_file_kind(path_join(root, "kovar.mod")) == 1 &&
+        !cli_overlay_file(overlay, path_join(root, "keel.mod"), unsafe { keel_read_file(path_join(scratch, "keel.mod")) }) {
+        return false
+    }
+    let files = svec_new()
+    if !driver_collect_sources(root, files) { return false }
+    let mut i = 0
+    while i < svec_len(files) {
+        let path = svec_get(files, i)
+        i += 1
+        if !driver_suffix(path, ".kova") { continue }
+        let legacy = str_slice(path, 0, str_len(path) - 5) ++ ".keel"
+        if str_eq(path, build) || driver_file_kind(legacy) != 1 {
+            if !cli_overlay_file(overlay, legacy, unsafe { keel_read_file(path) }) { return false }
+        }
+    }
+    return true
+}
+
+fn cli_custom_build(command: String, args: i64, root: String, base: String, roots: i64, position: i64,
+                    name: String, trace: DriverTrace, program: String) -> i64 {
+    let overlay = CliBuildOverlay { paths: svec_new(), contents: svec_new() }
+    defer cli_close_build_overlay(overlay)
+    let build = path_join(root, "build.kova")
+    // The legacy evaluator opens build.keel and resolves resources from the
+    // project directory. Give it only the compatibility files it needs there.
+    let mut i = 0
+    while i < svec_len(roots) {
+        let project = svec_get(roots, i)
+        i += 1
+        if !cli_overlay_package(overlay, project, cli_projection(base, project), build) {
+            return driver_cli_error("cannot create the Bridge build overlay in " ++ project, 1)
+        }
+    }
+    let shadow = path_join(cli_projection(base, root), "keel.lock")
+    if driver_file_kind(shadow) == 1 &&
+        !cli_overlay_file(overlay, path_join(root, "keel.lock"), unsafe { keel_read_file(shadow) }) {
+        return driver_cli_error("cannot stage the Bridge lockfile in " ++ root, 1)
+    }
+    let forwarded = cli_replace_input(args, position, root)
+    if str_eq(command, "build") && str_eq(cli_value(args, "-o"), "") {
+        let output = cli_native_output(root, name, args)
+        if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return driver_cli_error("cannot create output directory", 1) }
+        let _out = svec_push(forwarded, "-o")
+        let _path = svec_push(forwarded, output)
+    }
+    return cli_phase(trace, command, program, forwarded, "")
+}
+
 fn cli_dependency_tool(command: String, args: i64, root: String, scratch: String, position: i64,
                        manifest: String, document: String, trace: DriverTrace, program: String) -> i64 {
     let lock = path_join(root, "kovar.lock")
@@ -713,7 +787,8 @@ fn cli_canonical_project(command: String, args: i64, path: String, root: String,
     defer cli_remove_tree(base)
     let scratch = cli_projection(base, root)
     let name = driver_json_string(document, "name")
-    if !cli_stage_project(root, base, svec_new()) {
+    let roots = svec_new()
+    if !cli_stage_project(root, base, roots) {
         return driver_cli_error("cannot prepare Bridge project or path dependencies for " ++ root, 1)
     }
     let lock = path_join(root, "kovar.lock")
@@ -721,9 +796,6 @@ fn cli_canonical_project(command: String, args: i64, path: String, root: String,
         return driver_cli_error("cannot stage " ++ lock, 1)
     }
     let build = path_join(root, "build.kova")
-    if driver_file_kind(build) == 1 && !cli_copy_source(build, path_join(scratch, "build.keel")) {
-        return driver_cli_error("cannot stage " ++ build, 1)
-    }
     if str_eq(command, "fetch") || str_eq(command, "tidy") {
         return cli_dependency_tool(command, args, root, scratch, position, manifest, document, trace, program)
     }
@@ -734,19 +806,14 @@ fn cli_canonical_project(command: String, args: i64, path: String, root: String,
         let copied = path_join(scratch, path_relative(root, path))
         return cli_phase(trace, command, program, cli_replace_input(args, position, copied), "")
     }
-    let staged_build = path_join(scratch, "build.keel")
-    let has_build = driver_file_kind(staged_build) == 1
-    if has_build || cli_has(args, "--eject-build") {
-        let forwarded = cli_replace_input(args, position, scratch)
-        if str_eq(command, "build") && str_eq(cli_value(args, "-o"), "") && !cli_has(args, "--eject-build") {
-            let output = cli_native_output(root, name, args)
-            if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return driver_cli_error("cannot create output directory", 1) }
-            let _out = svec_push(forwarded, "-o")
-            let _path = svec_push(forwarded, output)
-        }
-        let status = cli_phase(trace, command, program, forwarded, "")
-        if status == 0 && cli_has(args, "--eject-build") && !has_build {
-            let generated = unsafe { keel_read_file(staged_build) }
+    let has_build = driver_file_kind(build) == 1 || driver_file_kind(path_join(root, "build.keel")) == 1
+    if has_build && !cli_has(args, "--eject-build") {
+        return cli_custom_build(command, args, root, base, roots, position, name, trace, program)
+    }
+    if cli_has(args, "--eject-build") {
+        let status = cli_phase(trace, command, program, cli_replace_input(args, position, scratch), "")
+        if status == 0 && !has_build {
+            let generated = unsafe { keel_read_file(path_join(scratch, "build.keel")) }
             if str_eq(generated, "") || !cli_write_new(build, generated) { return driver_cli_error("cannot create " ++ build, 1) }
         }
         return status
