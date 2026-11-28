@@ -111,8 +111,17 @@ fn unicode_text_push_bounded(
     code: i64,
     maximum: i64,
 ) -> Result[void, UnicodeTextError] {
-    if output.len() >= maximum {
+    let length = output.len()
+    if length >= maximum {
         return Err(UnicodeTextError.LimitExceeded)
+    }
+    if length == output.capacity() {
+        // Vec doubles capacity on reserve. Jump to the limit before a doubling
+        // would leave a capacity between half the limit and the limit.
+        let capacity = if length > maximum / 4 { maximum } else { length * 2 }
+        if !output.try_reserve(capacity) {
+            return Err(UnicodeTextError.LimitExceeded)
+        }
     }
     output.push(code)
     return Ok(void)
@@ -232,6 +241,9 @@ fn unicode_text_compose_into(
 
 fn unicode_text_encode_scalars(values: Vec[i64]) -> Result[String, UnicodeTextError] {
     let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
     defer { unsafe { keel_buf_free(buffer) } }
     let mut index = 0
     while index < values.len() {
@@ -241,7 +253,7 @@ fn unicode_text_encode_scalars(values: Vec[i64]) -> Result[String, UnicodeTextEr
         }
         index += 1
     }
-    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+    return Ok(unicode_text_finish_utf8(buffer))
 }
 
 pub fn nfc(text: String, limits: NfcLimits) -> Result[String, UnicodeTextError] {
@@ -253,7 +265,22 @@ pub fn nfc(text: String, limits: NfcLimits) -> Result[String, UnicodeTextError] 
         return Err(UnicodeTextError.LimitExceeded)
     }
 
-    let decomposed = Vec[i64].with_capacity(view.size)
+    if view.size == 0 {
+        return Ok("")
+    }
+    let maximum = limits.max_output_scalars
+    if maximum == 0 {
+        if view.scalar_at(0).code < 0 {
+            return Err(UnicodeTextError.InvalidUtf8)
+        }
+        return Err(UnicodeTextError.LimitExceeded)
+    }
+
+    let seed = if view.size < 256 { view.size } else { 256 }
+    let capacity = if seed <= maximum / 2 { seed } else { maximum }
+    let decomposed = Vec[i64].try_owned_with_capacity(capacity) orelse {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
     defer decomposed.destroy()
     let mut position = 0
     while position < view.size {
@@ -261,14 +288,16 @@ pub fn nfc(text: String, limits: NfcLimits) -> Result[String, UnicodeTextError] 
         if scalar.code < 0 {
             return Err(UnicodeTextError.InvalidUtf8)
         }
-        try unicode_text_append_decomposed(scalar.code, decomposed, limits.max_output_scalars)
+        try unicode_text_append_decomposed(scalar.code, decomposed, maximum)
         position += scalar.width
     }
     try unicode_text_canonical_order(decomposed, limits.max_combining_run)
 
-    let composed = Vec[i64].with_capacity(decomposed.len())
+    let composed = Vec[i64].try_owned_with_capacity(decomposed.len()) orelse {
+        return Err(UnicodeTextError.LimitExceeded)
+    }
     defer composed.destroy()
-    try unicode_text_compose_into(decomposed, composed, limits.max_output_scalars)
+    try unicode_text_compose_into(decomposed, composed, maximum)
     return unicode_text_encode_scalars(composed)
 }
 
