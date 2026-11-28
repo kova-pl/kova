@@ -260,6 +260,61 @@ fn llvm_spill(body: LlvmBody, value: LlvmValue) -> String {
     return slot
 }
 
+struct LlvmTextView {
+    data: String,
+    length: LlvmValue,
+}
+
+fn llvm_text_view(body: LlvmBody, value: String) -> LlvmTextView {
+    let ty = llvm_text_type()
+    let target = body.out.target
+    let slot = llvm_spill(body, LlvmValue { ty: ty, value: value })
+    let tag_index = if target.pointer_bytes == 4 { "5, 3" } else { "3, 3" }
+    let length_index = if target.pointer_bytes == 4 { "4" } else { "2" }
+    let meta = llvm_extract(body, ty.ir, value, tag_index)
+    let representation = llvm_binary_instruction(body, "and", "i8", meta, "-64")
+    let inline_text = llvm_binary_instruction(body, "icmp eq", "i8", representation, "0")
+    let bytes = llvm_extract(body, ty.ir, value, "0")
+    let data = llvm_select_value(body, inline_text, "ptr", slot, bytes)
+    let tail = llvm_binary_instruction(body, "and", "i8", meta, "63")
+    let count = llvm_cast_instruction(body, "zext", "i8", tail, "i32")
+    let stored_len = llvm_extract(body, ty.ir, value, length_index)
+    let length = llvm_select_value(body, inline_text, "i32", count, stored_len)
+    return LlvmTextView { data: data, length: LlvmValue { ty: llvm_scalar(target, "u32"), value: length } }
+}
+
+fn llvm_text_equal_inline(body: LlvmBody, left: LlvmTextView, right: LlvmTextView) -> String {
+    let mismatch = llvm_fresh(body, "text.different.")
+    let scan = llvm_fresh(body, "text.scan.")
+    let compare = llvm_fresh(body, "text.compare.")
+    let advance = llvm_fresh(body, "text.advance.")
+    let done = llvm_fresh(body, "text.done.")
+    let start = svec_get(body.label, 0)
+    let same_size = llvm_binary_instruction(body, "icmp eq", "i32", left.length.value, right.length.value)
+    let word = llvm_scalar(body.out.target, "usize")
+    let size = llvm_cast(body, left.length, word)
+    llvm_cond_br(body, same_size, scan, mismatch)
+    llvm_label(body, scan)
+    let next = "%" ++ llvm_fresh(body, "text.next.")
+    let index = llvm_assign(body, "phi " ++ word.ir ++ " [ 0, %" ++ start ++ " ], [ " ++ next ++ ", %" ++ advance ++ " ]")
+    let end = llvm_binary_instruction(body, "icmp eq", word.ir, index, size)
+    llvm_cond_br(body, end, done, compare)
+    llvm_label(body, compare)
+    let byte = llvm_scalar(body.out.target, "u8")
+    let offset = LlvmValue { ty: word, value: index }
+    let l = llvm_load(body, byte, llvm_gep(body, byte, left.data, offset, false), 1)
+    let r = llvm_load(body, byte, llvm_gep(body, byte, right.data, offset, false), 1)
+    let same_byte = llvm_binary_instruction(body, "icmp eq", "i8", l, r)
+    llvm_cond_br(body, same_byte, advance, mismatch)
+    llvm_label(body, advance)
+    llvm_inst(body, next ++ " = add " ++ word.ir ++ " " ++ index ++ ", 1")
+    llvm_br(body, scan)
+    llvm_label(body, mismatch)
+    llvm_br(body, done)
+    llvm_label(body, done)
+    return llvm_assign(body, "phi i1 [ true, %" ++ scan ++ " ], [ false, %" ++ mismatch ++ " ]")
+}
+
 fn llvm_text_operation(body: LlvmBody, op: String, left: String, right: String) -> String {
     let text = llvm_text_type()
     let ptr_ty = llvm_scalar(body.out.target, "ptr")
@@ -272,9 +327,13 @@ fn llvm_text_operation(body: LlvmBody, op: String, left: String, right: String) 
         let _call = llvm_external_call(body, "str_value_concat", "void", args, true)
         return llvm_load(body, text, result, text.align)
     }
-    args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: left }) })
-    args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: right }) })
-    let equal = llvm_external_call(body, "str_value_eq", "i1", args, true)
+    let equal = if body.out.target.abi == LLVM_ABI_SEED {
+        llvm_text_equal_inline(body, llvm_text_view(body, left), llvm_text_view(body, right))
+    } else {
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: left }) })
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_spill(body, LlvmValue { ty: text, value: right }) })
+        llvm_external_call(body, "str_value_eq", "i1", args, true)
+    }
     return if op == "ne" { llvm_binary_instruction(body, "xor", "i1", equal, "true") } else { equal }
 }
 
