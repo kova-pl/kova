@@ -1,0 +1,213 @@
+package tests.std_units.url.parsing
+
+import std.url.{Url, UrlErr}
+
+fn check_parse_error(raw: String, expected: UrlErr) {
+    match Url.parse(raw) {
+        Ok(_) => { assert_msg(false, "unexpectedly parsed " ++ raw) },
+        Err(error) => { assert_msg(error == expected, "wrong parse error for " ++ raw) },
+    }
+}
+
+fn check_effective_port(raw: String, expected: Option[i64]) {
+    match Url.parse(raw) {
+        Ok(parsed) => { assert_msg(
+            parsed.effective_port() == expected,
+            "wrong effective port for " ++ raw,
+        ) },
+        Err(_) => { assert_msg(false, "could not parse " ++ raw) },
+    }
+}
+
+test "absolute URL exposes its components and formats a request target" {
+    let parsed = Url.parse("HTTPS://al%40ice:p%3Ass:word@Example.test:8443/a%2Fb?x=a+b&y=%26#top?section") catch |_| {
+        assert_msg(false, "could not parse absolute URL")
+        return
+    }
+    assert_eq(parsed.scheme, "https")
+    assert_eq(parsed.username, "al%40ice")
+    assert_eq(parsed.password, Some("p%3Ass:word"))
+    assert_eq(parsed.host, "Example.test")
+    assert_eq(parsed.port, Some(8443))
+    assert_eq(parsed.effective_port(), Some(8443))
+    assert_eq(parsed.path, "/a%2Fb")
+    assert_eq(parsed.raw_query, "x=a+b&y=%26")
+    assert_eq(parsed.fragment, Some("top?section"))
+    assert_eq(parsed.authority(), "al%40ice:p%3Ass:word@Example.test:8443")
+    assert_eq(parsed.request_target(), "/a%2Fb?x=a+b&y=%26")
+
+    let formatted = parsed.to_string()
+    let expected = "https://al%40ice:p%3Ass:word@Example.test:8443/a%2Fb?x=a+b&y=%26#top?section"
+    assert_eq(formatted, expected)
+    let reparsed = Url.parse(formatted) catch |_| {
+        assert_msg(false, "could not reparse formatted URL")
+        return
+    }
+    assert_eq(reparsed.to_string(), formatted)
+}
+
+test "IPv4 authority preserves username-only and empty-password userinfo" {
+    let username_only = Url.parse("http://alice@192.0.2.7:1/") catch |_| {
+        assert_msg(false, "could not parse IPv4 with username")
+        return
+    }
+    assert_eq(username_only.host, "192.0.2.7")
+    assert_eq(username_only.port, Some(1))
+    assert_eq(username_only.username, "alice")
+    assert(username_only.password == None)
+    assert_eq(username_only.authority(), "alice@192.0.2.7:1")
+
+    let empty_password = Url.parse("http://alice:@192.0.2.7:065535") catch |_| {
+        assert_msg(false, "could not parse IPv4 with an empty password")
+        return
+    }
+    assert_eq(empty_password.password, Some(""))
+    assert_eq(empty_password.port, Some(65535))
+    assert_eq(empty_password.to_string(), "http://alice:@192.0.2.7:65535")
+
+    let empty_username = Url.parse("http://:secret@192.0.2.7/") catch |_| {
+        assert_msg(false, "could not parse IPv4 with an empty username")
+        return
+    }
+    assert_eq(empty_username.username, "")
+    assert_eq(empty_username.password, Some("secret"))
+    assert_eq(empty_username.authority(), ":secret@192.0.2.7")
+}
+
+test "IPv6 and IPvFuture literals retain brackets in formatted authorities" {
+    let ipv6 = Url.parse("https://[2001:DB8::1]:9443/") catch |_| {
+        assert_msg(false, "could not parse compressed IPv6")
+        return
+    }
+    assert_eq(ipv6.host, "2001:DB8::1")
+    assert_eq(ipv6.port, Some(9443))
+    assert_eq(ipv6.authority(), "[2001:DB8::1]:9443")
+    assert_eq(ipv6.to_string(), "https://[2001:DB8::1]:9443/")
+
+    let mapped = Url.parse("http://[::ffff:192.0.2.255]/") catch |_| {
+        assert_msg(false, "could not parse IPv6 with an embedded IPv4 address")
+        return
+    }
+    assert_eq(mapped.host, "::ffff:192.0.2.255")
+    assert_eq(mapped.authority(), "[::ffff:192.0.2.255]")
+
+    let full = Url.parse("http://[2001:db8:0:0:0:0:0:1]") catch |_| {
+        assert_msg(false, "could not parse eight IPv6 groups")
+        return
+    }
+    assert_eq(full.to_string(), "http://[2001:db8:0:0:0:0:0:1]")
+
+    let future = Url.parse("http://[vA.fe80]/") catch |_| {
+        assert_msg(false, "could not parse IPvFuture")
+        return
+    }
+    assert_eq(future.host, "vA.fe80")
+    assert_eq(future.authority(), "[vA.fe80]")
+    assert_eq(future.to_string(), "http://[vA.fe80]/")
+}
+
+test "absent and explicitly empty query and fragment format differently" {
+    let absent = Url.parse("http://example.test") catch |_| {
+        assert_msg(false, "could not parse URL without a path")
+        return
+    }
+    assert_eq(absent.path, "")
+    assert_eq(absent.raw_query, "")
+    assert(absent.fragment == None)
+    assert_eq(absent.to_string(), "http://example.test")
+    assert_eq(absent.request_target(), "/")
+
+    let empty = Url.parse("http://example.test?#") catch |_| {
+        assert_msg(false, "could not parse empty query and fragment")
+        return
+    }
+    assert_eq(empty.raw_query, "")
+    assert_eq(empty.fragment, Some(""))
+    assert_eq(empty.to_string(), "http://example.test?#")
+    assert_eq(empty.request_target(), "/?")
+
+    let fragment = Url.parse("http://example.test/#part?x=1") catch |_| {
+        assert_msg(false, "could not parse fragment containing a question mark")
+        return
+    }
+    assert_eq(fragment.raw_query, "")
+    assert_eq(fragment.fragment, Some("part?x=1"))
+    assert_eq(fragment.request_target(), "/")
+}
+
+test "schemes without an authority keep their path and delimiters" {
+    let parsed = Url.parse("MaIl+X-1.2:alice@example.test?subject=hello#inbox") catch |_| {
+        assert_msg(false, "could not parse a URL without an authority")
+        return
+    }
+    assert_eq(parsed.scheme, "mail+x-1.2")
+    assert_eq(parsed.path, "alice@example.test")
+    assert_eq(parsed.host, "")
+    assert_eq(parsed.authority(), "")
+    assert(parsed.port == None)
+    assert(parsed.effective_port() == None)
+    assert_eq(parsed.request_target(), "alice@example.test?subject=hello")
+    assert_eq(parsed.to_string(), "mail+x-1.2:alice@example.test?subject=hello#inbox")
+}
+
+test "effective port uses the explicit port or the scheme default" {
+    check_effective_port("HTTP://example.test", Some(80))
+    check_effective_port("https://example.test", Some(443))
+    check_effective_port("ws://example.test", Some(80))
+    check_effective_port("wss://example.test", Some(443))
+    check_effective_port("postgres://example.test", Some(5432))
+    check_effective_port("postgresql://example.test", Some(5432))
+    check_effective_port("redis://example.test", Some(6379))
+    check_effective_port("custom://example.test", None)
+    check_effective_port("custom://example.test:1234", Some(1234))
+    check_effective_port("https://example.test:80", Some(80))
+}
+
+test "parse rejects empty input, relative references and invalid schemes" {
+    check_parse_error("", UrlErr.EmptyInput)
+    check_parse_error("//example.test/path", UrlErr.InvalidRelativeUrl)
+    check_parse_error("relative/path:part", UrlErr.InvalidRelativeUrl)
+    check_parse_error(":no-scheme", UrlErr.InvalidRelativeUrl)
+    check_parse_error("1http://example.test", UrlErr.InvalidScheme)
+    check_parse_error("ht_tp://example.test", UrlErr.InvalidScheme)
+    check_parse_error("+http://example.test", UrlErr.InvalidScheme)
+}
+
+test "parse rejects invalid ports" {
+    check_parse_error("http://example.test:", UrlErr.InvalidPort)
+    check_parse_error("http://example.test:0/", UrlErr.InvalidPort)
+    check_parse_error("http://example.test:65536/", UrlErr.InvalidPort)
+    check_parse_error("http://example.test:999999999999999999999/", UrlErr.InvalidPort)
+    check_parse_error("http://example.test:-1/", UrlErr.InvalidPort)
+    check_parse_error("http://example.test:8x/", UrlErr.InvalidPort)
+    check_parse_error("http://[::1]:+443/", UrlErr.InvalidPort)
+}
+
+test "parse rejects missing hosts and malformed IP literal authorities" {
+    check_parse_error("http://", UrlErr.InvalidHost)
+    check_parse_error("http:///path", UrlErr.InvalidHost)
+    check_parse_error("http://user:pass@?q=1", UrlErr.InvalidHost)
+    check_parse_error("http://:80/", UrlErr.InvalidHost)
+    check_parse_error("http://[::1", UrlErr.InvalidHost)
+    check_parse_error("http://[::1]junk/", UrlErr.InvalidHost)
+    check_parse_error("http://[]/", UrlErr.InvalidHost)
+    check_parse_error("http://[::g]/", UrlErr.InvalidHost)
+    check_parse_error("http://[2001::db8::1]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4:5:6:7]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4:5:6:7:8:9]/", UrlErr.InvalidHost)
+    check_parse_error("http://[::ffff:192.0.2.256]/", UrlErr.InvalidHost)
+    check_parse_error("http://[::ffff:192.0.02.7]/", UrlErr.InvalidHost)
+    check_parse_error("http://[::ffff:192.0.2]/", UrlErr.InvalidHost)
+    check_parse_error("http://[v1.]/", UrlErr.InvalidHost)
+    check_parse_error("http://[vg.addr]/", UrlErr.InvalidHost)
+}
+
+test "parse rejects raw controls and malformed percent escapes in URL components" {
+    check_parse_error("http://exa mple.test/", UrlErr.ControlCharacter)
+    check_parse_error("http://example.test/a\nb", UrlErr.ControlCharacter)
+    check_parse_error("http://example.test/?q=\t", UrlErr.ControlCharacter)
+    check_parse_error("http://us%G0er@example.test/", UrlErr.InvalidPercentEncoding)
+    check_parse_error("http://example.test/path%", UrlErr.InvalidPercentEncoding)
+    check_parse_error("http://example.test/?q=%1", UrlErr.InvalidPercentEncoding)
+    check_parse_error("http://example.test/#%XZ", UrlErr.InvalidPercentEncoding)
+}

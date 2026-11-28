@@ -1,0 +1,143 @@
+package tests.std_units.url.query
+
+import std.url.{QueryParams, Url, UrlErr}
+
+fn check_query_error(raw: String) {
+    match QueryParams.parse(raw) {
+        Ok(params) => {
+            params.destroy()
+            assert_msg(false, "unexpectedly parsed query [" ++ raw ++ "]")
+        },
+        Err(error) => { assert_msg(
+            error == UrlErr.InvalidPercentEncoding,
+            "wrong query error for [" ++ raw ++ "]",
+        ) },
+    }
+}
+
+test "query parsing preserves duplicate order and handles empty fields and escaped delimiters" {
+    let params = QueryParams.parse("&tag=one&&flag&tag=two&empty=&=value&a+b=x%26y%3Dz&expr=a=b&plus=%2b&") catch |_| {
+        assert_msg(false, "could not parse query parameters")
+        return
+    }
+    defer params.destroy()
+    assert_eq(params.len(), 8)
+    assert_eq(params.get("tag"), Some("one"))
+    assert_eq(params.get("flag"), Some(""))
+    assert_eq(params.has("empty"), true)
+    assert_eq(params.get("empty"), Some(""))
+    assert_eq(params.get(""), Some("value"))
+    assert_eq(params.get("a b"), Some("x&y=z"))
+    assert_eq(params.get("expr"), Some("a=b"))
+    assert_eq(params.get("plus"), Some("+"))
+    assert(params.get("missing") == None)
+    assert_eq(params.has("missing"), false)
+
+    let tags = params.get_all("tag")
+    defer tags.destroy()
+    assert_eq(tags.len(), 2)
+    assert_eq(tags.get(0), Some("one"))
+    assert_eq(tags.get(1), Some("two"))
+
+    let missing = params.get_all("missing")
+    defer missing.destroy()
+    assert_eq(missing.len(), 0)
+    let expected = "tag=one&flag=&tag=two&empty=&=value&a+b=x%26y%3Dz&expr=a%3Db&plus=%2B"
+    assert_eq(params.encode(), expected)
+}
+
+test "query append, set and remove preserve remaining entry order" {
+    let params = QueryParams.create()
+    defer params.destroy()
+    assert_eq(params.len(), 0)
+    assert_eq(params.encode(), "")
+
+    params.append("left", "0")
+    params.append("tag", "one")
+    params.append("key +", "猫 & +")
+    params.append("tag", "two")
+    params.append("tag", "three")
+    params.append("right", "4")
+    assert_eq(params.encode(), "left=0&tag=one&key+%2B=%E7%8C%AB+%26+%2B&tag=two&tag=three&right=4")
+
+    params.set("tag", "updated")
+    params.set("new", "")
+    assert_eq(params.len(), 5)
+    assert_eq(params.encode(), "left=0&tag=updated&key+%2B=%E7%8C%AB+%26+%2B&right=4&new=")
+
+    params.append("tag", "again")
+    params.append("tag", "last")
+    params.remove("tag")
+    params.remove("missing")
+    assert_eq(params.has("tag"), false)
+    assert_eq(params.len(), 4)
+    assert_eq(params.encode(), "left=0&key+%2B=%E7%8C%AB+%26+%2B&right=4&new=")
+
+    let reparsed = QueryParams.parse(params.encode()) catch |_| {
+        assert_msg(false, "could not reparse encoded query")
+        return
+    }
+    defer reparsed.destroy()
+    assert_eq(reparsed.get("key +"), Some("猫 & +"))
+    assert_eq(reparsed.encode(), params.encode())
+}
+
+test "URL query parameters decode the query without changing the URL" {
+    let url = Url.parse("https://example.test/?t%61g=one&tag=two&name=Jane+Doe#tag=fragment") catch |_| {
+        assert_msg(false, "could not parse URL with query")
+        return
+    }
+    let params = url.query_params() catch |_| {
+        assert_msg(false, "could not decode URL query")
+        return
+    }
+    defer params.destroy()
+    assert_eq(params.len(), 3)
+    assert_eq(params.get("tag"), Some("one"))
+    assert_eq(params.get("name"), Some("Jane Doe"))
+    assert_eq(params.encode(), "tag=one&tag=two&name=Jane+Doe")
+    params.set("tag", "three")
+    assert_eq(url.raw_query, "t%61g=one&tag=two&name=Jane+Doe")
+    assert_eq(url.fragment, Some("tag=fragment"))
+}
+
+test "empty URL queries yield empty parameter collections" {
+    let url = Url.parse("https://example.test/?#fragment") catch |_| {
+        assert_msg(false, "could not parse URL with empty query")
+        return
+    }
+    let params = url.query_params() catch |_| {
+        assert_msg(false, "could not decode an empty URL query")
+        return
+    }
+    defer params.destroy()
+    assert_eq(params.len(), 0)
+    assert_eq(params.encode(), "")
+
+    let separators = QueryParams.parse("&&&") catch |_| {
+        assert_msg(false, "could not parse separator-only query")
+        return
+    }
+    defer separators.destroy()
+    assert_eq(separators.len(), 0)
+}
+
+test "query parsing rejects invalid escaped keys and values" {
+    check_query_error("ok=1&bad%G0=value")
+    check_query_error("ok=1&bad=%1")
+    check_query_error("%FF=value")
+    check_query_error("key=%00")
+    check_query_error("key=%E2%82")
+
+    let url = Url.parse("https://example.test/?ok=1&bad=%FF") catch |_| {
+        assert_msg(false, "URL parsing should accept a syntactically valid percent triplet")
+        return
+    }
+    match url.query_params() {
+        Ok(params) => {
+            params.destroy()
+            assert_msg(false, "URL query unexpectedly decoded invalid UTF-8")
+        },
+        Err(error) => { assert_eq(error, UrlErr.InvalidPercentEncoding) },
+    }
+}
