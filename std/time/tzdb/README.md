@@ -32,8 +32,8 @@ The primary APIs are available both as methods and free functions:
 Historical transitions use the 64-bit TZif table. Instants after the last
 stored transition use the parsed POSIX footer, including `M`, `J`, and
 day-of-year rules, explicit transition times, and UTC/standard/wall bases.
-Civil resolution accepts years `-9999..9999`; the POSIX evaluator accepts
-rule-based years through `10000`.
+Civil resolution accepts years `-9999..9999`; the POSIX evaluator uses
+adjacent-year expansion up to year `10000`.
 
 `Tzdb`, `Zone.transitions`, and `Zone.types` are shared handles. Destroy
 only the owning `Tzdb` once, after all lookups are complete.
