@@ -59,42 +59,11 @@ fn json_builder_require(condition: bool, message: String) -> void {
     assert_msg(condition, message)
 }
 
-fn json_hex_digit(digit: i64) -> i64 {
-    return if digit < 10 { digit + 48 } else { digit + 55 }
-}
-
-fn json_push_escaped(buffer: i64, text: String) -> void {
-    let input = JsonInput.open(text)
-    unsafe { keel_buf_push_byte(buffer, 34) }
-    let mut pos = 0
-    while pos < input.size {
-        let ch = input.byte(pos)
-        let escaped = match ch {
-            34 | 92 => ch,
-            8 => 98,
-            12 => 102,
-            10 => 110,
-            13 => 114,
-            9 => 116,
-            _ => 0,
-        }
-        unsafe {
-            if escaped != 0 {
-                keel_buf_push_byte(buffer, 92)
-                keel_buf_push_byte(buffer, escaped)
-            } else if ch < 32 {
-                keel_buf_push_byte(buffer, 92)
-                keel_buf_push_str(buffer, "u00")
-                keel_buf_push_byte(buffer, json_hex_digit(ch >> 4))
-                keel_buf_push_byte(buffer, json_hex_digit(ch & 15))
-            } else {
-                keel_buf_push_byte(buffer, ch)
-            }
-        }
-        pos += 1
-    }
-    unsafe { keel_buf_push_byte(buffer, 34) }
-}
+@pure extern "c" fn keel_buf_data_address(h: i64) -> i64
+@pure extern "c" fn keel_buf_reserve_address(h: i64, bytes: i64) -> i64
+@pure extern "c" fn keel_buf_reset(h: i64) -> void
+@pure extern "c" fn keel_buf_push_json_quoted(h: i64, value_address: i64, key: bool) -> void
+@pure extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
 
 fn json_push_f64(buffer: i64, value: f64) -> void {
     let finite = value - value
@@ -110,7 +79,7 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
         keel_buf_push_str(scratch, decimal)
         keel_buf_push_str(scratch, "                                ")
     }
-    let address = JsonInput.open(unsafe { keel_buf_as_str(scratch) }).address
+    let address = unsafe { keel_buf_data_address(scratch) }
     let input = JsonInput.open(unsafe { keel_json_format_f64(value, address) })
     let mut pos = 0
     while pos < input.size {
@@ -129,13 +98,10 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
 // the builder aliases its storage. Close it once after the last write.
 pub struct JsonBuilder {
     buf: i64,
-    field_count: i64,
     state_buffer: i64,
     state_address: OpaqueHandle[JsonBuilderState],
-    legacy_state: OpaqueHandle[JsonFieldCount],
+    legacy: bool,
 }
-
-struct JsonFieldCount {}
 
 @repr(.c)
 struct JsonBuilderState {
@@ -147,19 +113,33 @@ struct JsonBuilderState {
 
 impl JsonBuilder {
     pub fn create() -> JsonBuilder {
+        return JsonBuilder.create_mode(false)
+    }
+
+    fn create_mode(legacy: bool) -> JsonBuilder {
         let buffer = unsafe { keel_buf_new() }
         let state_buffer = unsafe { keel_buf_new() }
         json_builder_require(buffer != 0 && state_buffer != 0, "out of memory creating JSON builder")
-        // Reserve storage for the three aligned 64-bit fields. After taking
-        // its address the scratch buffer is used only as state until freed.
-        unsafe { keel_buf_push_str(state_buffer, "                        ") }
-        let address = JsonInput.open(unsafe { keel_buf_as_str(state_buffer) }).address
-        let builder = JsonBuilder {
-            buf: buffer, field_count: 0, state_buffer: state_buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(address),
-            legacy_state: OpaqueHandle[JsonFieldCount].from_raw(0),
-        }
+        let address = unsafe { keel_buf_reserve_address(state_buffer, sizeof[JsonBuilderState]() + sizeof[String]()) }
+        json_builder_require(address != 0, "out of memory creating JSON builder state")
+        // This buffer holds the state followed by one String
+        // value. The native writer borrows that slot only during the append.
         unsafe { ptr_store[JsonBuilderState](address, 0, JsonBuilderState { depth: -1, objects: 0, nonempty: 0 }) }
-        return builder
+        if legacy { unsafe { keel_buf_push_byte(buffer, 123) } }
+        return JsonBuilder {
+            buf: buffer, state_buffer: state_buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(address),
+            legacy: legacy,
+        }
+    }
+
+    // Start another root while retaining the output buffer's capacity.
+    // Strings returned by finish() on a create() builder remain independent.
+    pub fn reset(mut self) -> void {
+        json_builder_require(!self.legacy && self.buf != 0, "JSON builder reset needs create()")
+        unsafe {
+            keel_buf_reset(self.buf)
+            ptr_store[JsonBuilderState](self.state_address.raw(), 0, JsonBuilderState { depth: -1, objects: 0, nonempty: 0 })
+        }
     }
 
     pub fn begin(mut self) -> void {
@@ -167,7 +147,7 @@ impl JsonBuilder {
     }
 
     fn start_value(self, field: bool) -> void {
-        json_builder_require(self.state_address.raw() != 0, "JSON builder needs create() for explicit containers")
+        json_builder_require(!self.legacy && self.state_address.raw() != 0, "JSON builder needs create() for explicit containers")
         let mut state = unsafe { ptr_load[JsonBuilderState](self.state_address.raw(), 0) }
         if state.depth <= 0 {
             json_builder_require(!field && state.depth == -1, "JSON builder expects a single root value")
@@ -182,7 +162,6 @@ impl JsonBuilder {
     }
 
     fn open_container(self, object: bool) -> void {
-        self.start_value(false)
         let mut state = unsafe { ptr_load[JsonBuilderState](self.state_address.raw(), 0) }
         json_builder_require(state.depth < 64, "JSON builder maximum nesting depth exceeded")
         let bit = (1 as u64) << (state.depth as u64)
@@ -196,7 +175,7 @@ impl JsonBuilder {
     }
 
     fn close_container(self, object: bool) -> void {
-        json_builder_require(self.state_address.raw() != 0, "JSON builder needs create() for explicit containers")
+        json_builder_require(!self.legacy && self.state_address.raw() != 0, "JSON builder needs create() for explicit containers")
         let mut state = unsafe { ptr_load[JsonBuilderState](self.state_address.raw(), 0) }
         json_builder_require(state.depth > 0, "JSON builder has no open container")
         let bit = (1 as u64) << ((state.depth - 1) as u64)
@@ -208,43 +187,59 @@ impl JsonBuilder {
         }
     }
 
-    pub fn begin_object(mut self) -> void { self.open_container(true) }
+    pub fn begin_object(mut self) -> void {
+        self.start_value(false)
+        self.open_container(true)
+    }
+
+    pub fn begin_field_object(mut self, key: String) -> void {
+        self.start_value(true)
+        self.push_quoted(key, true)
+        self.open_container(true)
+    }
+
     pub fn end_object(mut self) -> void { self.close_container(true) }
-    pub fn begin_array(mut self) -> void { self.open_container(false) }
+
+    pub fn begin_array(mut self) -> void {
+        self.start_value(false)
+        self.open_container(false)
+    }
+
+    pub fn begin_field_array(mut self, key: String) -> void {
+        self.start_value(true)
+        self.push_quoted(key, true)
+        self.open_container(false)
+    }
+
     pub fn end_array(mut self) -> void { self.close_container(false) }
 
-    fn write_key(mut self, key: String) -> void {
-        if self.state_address.raw() == 0 {
-            json_builder_require(self.legacy_state.raw() != 0, "legacy JSON builder state is missing")
-            let count = unsafe { ptr_load[i64](self.legacy_state.raw(), 0) }
-            if count > 0 {
+    fn push_quoted(self, text: String, key: bool) -> void {
+        let value_address = self.state_address.raw() + sizeof[JsonBuilderState]()
+        unsafe {
+            ptr_store[String](value_address, 0, text)
+            keel_buf_push_json_quoted(self.buf, value_address, key)
+        }
+    }
+
+    fn write_key(self, key: String) -> void {
+        if self.legacy {
+            let address = self.state_address.raw()
+            // The legacy builder uses the depth word as a field counter,
+            // with -1 denoting an empty object.
+            let count = unsafe { ptr_load[i64](address, 0) }
+            if count >= 0 {
                 unsafe { keel_buf_push_byte(self.buf, 44) }
             }
-            unsafe { ptr_store[i64](self.legacy_state.raw(), 0, count + 1) }
-            unsafe {
-                keel_buf_push_byte(self.buf, 34)
-                keel_buf_push_str(self.buf, key)
-                keel_buf_push_byte(self.buf, 34)
-            }
+            unsafe { ptr_store[i64](address, 0, count + 1) }
         } else {
             self.start_value(true)
-            json_push_escaped(self.buf, key)
         }
-        unsafe { keel_buf_push_byte(self.buf, 58) }
-        self.field_count += 1
+        self.push_quoted(key, true)
     }
 
     pub fn field_str(mut self, key: String, val: String) -> void {
         self.write_key(key)
-        if self.state_address.raw() == 0 {
-            unsafe {
-                keel_buf_push_byte(self.buf, 34)
-                keel_buf_push_str(self.buf, val)
-                keel_buf_push_byte(self.buf, 34)
-            }
-        } else {
-            json_push_escaped(self.buf, val)
-        }
+        self.push_quoted(val, false)
     }
 
     pub fn field_i64(mut self, key: String, val: i64) -> void {
@@ -268,12 +263,12 @@ impl JsonBuilder {
     // Append a trusted, already encoded single JSON value.
     pub fn field_raw(mut self, key: String, json_fragment: String) -> void {
         self.write_key(key)
-        unsafe { keel_buf_push_str(self.buf, json_fragment) }
+        unsafe { keel_buf_push_text_slice(self.buf, json_fragment, 0, json_fragment.len()) }
     }
 
     pub fn elem_str(mut self, val: String) -> void {
         self.start_value(false)
-        json_push_escaped(self.buf, val)
+        self.push_quoted(val, false)
     }
 
     pub fn elem_i64(mut self, val: i64) -> void {
@@ -297,11 +292,11 @@ impl JsonBuilder {
     // Append a trusted, already encoded single JSON value.
     pub fn elem_raw(mut self, json_fragment: String) -> void {
         self.start_value(false)
-        unsafe { keel_buf_push_str(self.buf, json_fragment) }
+        unsafe { keel_buf_push_text_slice(self.buf, json_fragment, 0, json_fragment.len()) }
     }
 
     pub fn finish(mut self) -> String {
-        if self.state_address.raw() == 0 {
+        if self.legacy {
             unsafe {
                 keel_buf_push_byte(self.buf, 125)
                 return keel_buf_as_str(self.buf)
@@ -327,18 +322,7 @@ impl JsonBuilder {
 // Historical object builder. finish() appends the closing brace and borrows
 // the buffer until the next write or close().
 pub fn json_builder_new() -> JsonBuilder {
-    let h = unsafe { keel_buf_new() }
-    let state_buffer = unsafe { keel_buf_new() }
-    json_builder_require(h != 0 && state_buffer != 0, "out of memory creating JSON builder")
-    unsafe { keel_buf_push_str(h, "{") }
-    unsafe { keel_buf_push_str(state_buffer, "        ") }
-    let address = JsonInput.open(unsafe { keel_buf_as_str(state_buffer) }).address
-    let builder = JsonBuilder {
-        buf: h, field_count: 0, state_buffer: state_buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(0),
-        legacy_state: OpaqueHandle[JsonFieldCount].from_raw(address),
-    }
-    unsafe { ptr_store[i64](address, 0, 0) }
-    return builder
+    return JsonBuilder.create_mode(true)
 }
 
 fn json_push_scalar(buffer: i64, code: i64) -> void {

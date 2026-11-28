@@ -412,6 +412,93 @@ KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) {
     (void)keel_strbuf_push_str(h, s);
 }
 
+KEEL_WASM_ABI void keel_buf_push_text_slice(int64_t h, const char* text, int64_t start, int64_t end) {
+    if (start >= 0 && end > start)
+        keel_buf_push_span(h, (const uint8_t*)text + (size_t)start, (size_t)(end - start));
+}
+
+KEEL_WASM_ABI int64_t keel_buf_data_address(int64_t h) {
+    const keel_c_strbuf_t* b = (const keel_c_strbuf_t*)(intptr_t)h;
+    return b ? (int64_t)(uintptr_t)b->data : 0;
+}
+
+KEEL_WASM_ABI int64_t keel_buf_reserve_address(int64_t h, int64_t bytes) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b || bytes < 0 || (uint64_t)bytes > SIZE_MAX || !keel_buf_ensure(b, (size_t)bytes)) return 0;
+    return (int64_t)(uintptr_t)(b->data + b->len);
+}
+
+KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return;
+    b->len = 0;
+    b->data[0] = '\0';
+}
+
+static char json_escape(uint8_t byte) {
+    switch (byte) {
+        case '"': case '\\': return (char)byte;
+        case '\b': return 'b';
+        case '\f': return 'f';
+        case '\n': return 'n';
+        case '\r': return 'r';
+        case '\t': return 't';
+        default: return 0;
+    }
+}
+
+KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
+    const uint8_t* text = keel_str_data(value);
+    size_t len = text_length(value);
+    size_t plain = 0;
+    while (plain < len && text[plain] >= 0x20 && text[plain] != '"' && text[plain] != '\\') ++plain;
+
+    uint64_t needed = (uint64_t)len + 2 + key;
+    for (size_t i = plain; i < len; ++i) {
+        const uint8_t byte = text[i];
+        if (byte < 0x20) needed += json_escape(byte) ? 1 : 5;
+        else if (byte == '"' || byte == '\\') ++needed;
+    }
+    if (needed > SIZE_MAX) {
+        keel_trap(KEEL_RT_TRAP_TEXT("out of memory escaping JSON string"));
+        return;
+    }
+    if (needed >= b->cap - b->len) {
+        uintptr_t offset = (uintptr_t)text - (uintptr_t)b->data;
+        if (!keel_buf_ensure(b, (size_t)needed)) return;
+        if (offset < b->len) text = (const uint8_t*)b->data + offset;
+    }
+
+    char* out = b->data + b->len;
+    *out++ = '"';
+    if (plain) {
+        memcpy(out, text, plain);
+        out += plain;
+    }
+    for (size_t i = plain; i < len; ++i) {
+        static const char hex[] = "0123456789ABCDEF";
+        const uint8_t byte = text[i];
+        const char escaped = json_escape(byte);
+        if (escaped) {
+            *out++ = '\\';
+            *out++ = escaped;
+        } else if (byte < 0x20) {
+            memcpy(out, "\\u00", 4);
+            out += 4;
+            *out++ = hex[byte >> 4];
+            *out++ = hex[byte & 15];
+        } else {
+            *out++ = (char)byte;
+        }
+    }
+    *out++ = '"';
+    if (key) *out++ = ':';
+    *out = '\0';
+    b->len += (size_t)needed;
+}
+
 KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
     (void)keel_strbuf_push_i64(h, v);
 }

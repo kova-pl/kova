@@ -1,0 +1,56 @@
+import std.json.{JsonBuilder, JsonCursor, json_builder_new, json_minify}
+import std.mem.{ArenaMgr}
+
+fn write_record(mut builder: JsonBuilder, inline: String, long: String, escaped: String) {
+    builder.begin_object()
+    builder.begin_field_array(inline)
+    builder.elem_str("")
+    builder.elem_str(long)
+    builder.begin_object()
+    builder.begin_field_object("nested")
+    builder.field_str("quo\"" ++ "te", escaped)
+    builder.end_object()
+    builder.end_object()
+    builder.end_array()
+    builder.end_object()
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let inline = "abcdefghijklmnopqrstu" ++ "é"
+        let long = inline ++ "!"
+        let escaped = JsonCursor.create("\"猫🐈\\\"\\\\\\b\\f\\n\\r\\t\\u0001\"").read_string() catch |_| { return 1 }
+        assert_eq(inline.len(), 23)
+        assert_eq(long.len(), 24)
+        let mut builder = JsonBuilder.create()
+        defer builder.close()
+        write_record(mut builder, inline, long, escaped)
+        let first = builder.finish()
+        let expected = "{\"abcdefghijklmnopqrstué\":[\"\",\"abcdefghijklmnopqrstué!\",{\"nested\":{\"quo\\\"te\":\"猫🐈\\\"\\\\\\b\\f\\n\\r\\t\\u0001\"}}]}"
+        assert_msg(first == expected, "streamed JSON and escapes")
+
+        let used = arena.used()
+        for _ in 0..10 {
+            builder.reset()
+            write_record(mut builder, inline, long, escaped)
+        }
+        assert_eq(arena.used(), used)
+        assert_msg(builder.finish() == expected, "reused buffer")
+        builder.reset()
+        builder.elem_str("")
+        assert_msg(builder.finish() == "\"\"", "empty root string")
+        assert_msg(first == expected, "earlier finish survives reuse")
+
+        let mut legacy = json_builder_new()
+        defer legacy.close()
+        legacy.field_str("\"", "\n")
+        assert_msg(legacy.finish() == "{\"\\\"\":\"\\n\"}", "legacy builder escapes keys and values")
+
+        let minified = json_minify(" [" ++ " \"猫\" ] ") catch |_| { return 1 }
+        assert_msg(minified == "[\"猫\"]", "minifier writes source spans")
+    }
+    println("JSON SSO streaming ok")
+    return 0
+}
