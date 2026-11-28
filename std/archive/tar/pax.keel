@@ -12,31 +12,41 @@ import std.text
 pub struct PaxValues {
     pub has_path: bool,
     pub path: String,
+    pub path_deleted: bool,
     pub has_link_path: bool,
     pub link_path: String,
+    pub link_path_deleted: bool,
     pub has_size: bool,
     pub size: i64,
+    pub size_deleted: bool,
     pub has_mtime: bool,
     pub mtime: i64,
     pub mtime_nsec: i64,
+    pub mtime_deleted: bool,
 }
 
 pub fn pax_values() -> PaxValues {
     return PaxValues {
         has_path: false,
         path: "",
+        path_deleted: false,
         has_link_path: false,
         link_path: "",
+        link_path_deleted: false,
         has_size: false,
         size: 0,
+        size_deleted: false,
         has_mtime: false,
         mtime: 0,
         mtime_nsec: 0,
+        mtime_deleted: false,
     }
 }
 
 pub fn pax_has_values(values: PaxValues) -> bool {
-    return values.has_path || values.has_link_path || values.has_size || values.has_mtime
+    return values.has_path || values.path_deleted || values.has_link_path ||
+    values.link_path_deleted || values.has_size || values.size_deleted ||
+    values.has_mtime || values.mtime_deleted
 }
 
 fn pax_byte(payload: ByteBuffer, offset: i64) -> i64 {
@@ -164,27 +174,77 @@ fn pax_apply(values: PaxValues, key: String, value: String) -> Result[PaxValues,
     let mut output = values
     if key == "path" {
         if value == "" {
-            return Err(TarErr.InvalidPax)
+            output.has_path = false
+            output.path = ""
+            output.path_deleted = true
+        } else {
+            output.has_path = true
+            output.path = value
+            output.path_deleted = false
         }
-        output.has_path = true
-        output.path = value
     } else if key == "linkpath" {
-        output.has_link_path = true
-        output.link_path = value
+        if value == "" {
+            output.has_link_path = false
+            output.link_path = ""
+            output.link_path_deleted = true
+        } else {
+            output.has_link_path = true
+            output.link_path = value
+            output.link_path_deleted = false
+        }
     } else if key == "size" {
-        output.size = try pax_decimal(value)
-        output.has_size = true
+        if value == "" {
+            output.has_size = false
+            output.size = 0
+            output.size_deleted = true
+        } else {
+            output.size = try pax_decimal(value)
+            output.has_size = true
+            output.size_deleted = false
+        }
     } else if key == "mtime" {
-        let stamped = try pax_mtime(value)
-        output.mtime = stamped.0
-        output.mtime_nsec = stamped.1
-        output.has_mtime = true
+        if value == "" {
+            output.has_mtime = false
+            output.mtime = 0
+            output.mtime_nsec = 0
+            output.mtime_deleted = true
+        } else {
+            let stamped = try pax_mtime(value)
+            output.mtime = stamped.0
+            output.mtime_nsec = stamped.1
+            output.has_mtime = true
+            output.mtime_deleted = false
+        }
     }
     return Ok(output)
 }
 
 fn pax_known_key(key: String) -> bool {
     return key == "path" || key == "linkpath" || key == "size" || key == "mtime"
+}
+
+// Validate a global record's known attributes before the writer appends it.
+// An empty value is the PAX spelling for deleting a previously set attribute.
+pub fn pax_validate_global_value(key: String, value: String) -> Result[void, TarErr] {
+    if value == "" {
+        return Ok(void)
+    }
+    if key == "path" || key == "linkpath" {
+        if !tar_path_safe(value) {
+            return Err(TarErr.InvalidPath)
+        }
+    } else if key == "size" {
+        let size = try pax_decimal(value)
+        if size < 0 {
+            return Err(TarErr.InvalidPax)
+        }
+    } else if key == "mtime" {
+        let stamped = try pax_mtime(value)
+        if stamped.1 < 0 || stamped.1 >= 1000000000 {
+            return Err(TarErr.InvalidPax)
+        }
+    }
+    return Ok(void)
 }
 
 pub fn pax_parse(payload: ByteBuffer) -> Result[PaxValues, TarErr] {
@@ -243,19 +303,40 @@ pub fn pax_overlay(base: PaxValues, overlay: PaxValues) -> PaxValues {
     if overlay.has_path {
         output.has_path = true
         output.path = overlay.path
+        output.path_deleted = false
+    } else if overlay.path_deleted {
+        output.has_path = false
+        output.path = ""
+        output.path_deleted = true
     }
     if overlay.has_link_path {
         output.has_link_path = true
         output.link_path = overlay.link_path
+        output.link_path_deleted = false
+    } else if overlay.link_path_deleted {
+        output.has_link_path = false
+        output.link_path = ""
+        output.link_path_deleted = true
     }
     if overlay.has_size {
         output.has_size = true
         output.size = overlay.size
+        output.size_deleted = false
+    } else if overlay.size_deleted {
+        output.has_size = false
+        output.size = 0
+        output.size_deleted = true
     }
     if overlay.has_mtime {
         output.has_mtime = true
         output.mtime = overlay.mtime
         output.mtime_nsec = overlay.mtime_nsec
+        output.mtime_deleted = false
+    } else if overlay.mtime_deleted {
+        output.has_mtime = false
+        output.mtime = 0
+        output.mtime_nsec = 0
+        output.mtime_deleted = true
     }
     return output
 }

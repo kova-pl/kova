@@ -354,6 +354,55 @@ fn test_global_size_rejected() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_global_pax_validation() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let bad_time = match writer.add_global("mtime", "not-a-time") {
+        Err(TarErr.InvalidPax) => true,
+        _ => false,
+    }
+    require(bad_time, "writer rejects a nonnumeric global mtime")
+    let bad_path = match writer.add_global("path", "../escape") {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    require(bad_path, "writer rejects an unsafe global path")
+    let bad_link = match writer.add_global("linkpath", "/absolute") {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    require(bad_link, "writer rejects an unsafe global linkpath")
+
+    try writer.add_global("path", "global.txt")
+    try writer.add_global("path", "")
+    try writer.add_global("linkpath", "target")
+    try writer.add_global("linkpath", "")
+    try writer.add_global("mtime", "1700000100.250000000")
+    try writer.add_global("mtime", "")
+    let data = try bytes_of("ok")
+    let mut entry = try TarEntry.regular("local.txt", data)
+    entry.mtime = 42
+    try writer.add(entry)
+    entry.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let value = first orelse {
+        require(false, "missing entry after global PAX deletions")
+        return Ok(void)
+    }
+    require(value.path == "local.txt" && value.link_path == "",
+        "global path and linkpath deletions restore entry fields",
+    )
+    require(value.mtime == 42 && value.mtime_nsec == 0,
+        "global mtime deletion restores the header timestamp",
+    )
+    value.destroy()
+    require(match try reader.next() { None => true, _ => false }, "global PAX deletion EOF")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_ustar_roundtrip() {
         Ok(_) => true,
@@ -387,7 +436,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth && sixth && seventh && eighth,
+    let ninth = match test_global_pax_validation() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth && seventh && eighth && ninth,
         "writer test failed",
     )
     println("dwu w1-007 writer PASS")
