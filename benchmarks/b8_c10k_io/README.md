@@ -21,6 +21,12 @@ Each of 10,000 tasks (1,000 in smoke) computes `(i*i*17 + i*31 + 7) % 1000003` f
 
 Keel schedules 10,000 fibers on a four-worker `TaskMgr`; Go schedules 10,000 goroutines with `GOMAXPROCS=4`. The zero-dependency C and Rust baselines enqueue 10,000 task records and let four OS workers claim one task at a time. Keel, Go, C and Rust all send per-task completions back to the caller through channels or shared result queues, and only the caller performs the final reduction. The report labels these scheduling models explicitly so the wall-time and RSS columns are not read as equivalent task representations.
 
+## C. Keel positional file I/O
+
+The driver compiles `c/file_io.c` against the same Keel runtime archive used by the suite. It measures 16,384 buffered reads (1,024 in smoke), each 4 KiB, with up to 16 in flight. It cycles through a 1 MiB fixture and verifies each block's contents and the final checksum. The timed intervals cover submission and await for each batch. Fixture setup, byte verification, and loop startup are outside those intervals.
+
+`--io-backends auto` selects kqueue on macOS and epoll plus io_uring on Linux. An explicit comma-separated list, such as `--io-backends epoll,io_uring`, selects the requested positional I/O profiles. Linux uses `KEEL_IO_URING=0` for epoll and `KEEL_IO_URING=1` for the io_uring opt-in. The helper probes the runtime's actual backend. Keel uses raw syscalls for ring setup and checks the required kernel operations, so liburing is unnecessary. If the kernel or container prevents activation and Keel falls back to epoll, the report records io_uring as skipped. Each measured process also verifies the selected backend. The HTTP socket reactor continues to use its platform backend.
+
 ## Run
 
 ```sh

@@ -40,6 +40,13 @@ HTTP_MEASURES = (
     "p50_us", "p99_us", "p999_us", "max_us", "heartbeats", "missed_heartbeat_ticks",
 )
 SPAWN_MEASURES = ("wall_ms", "peak_rss_bytes")
+FILE_MEASURES = ("wall_ms", "reads_per_second", "mib_per_second")
+FILE_BACKENDS = {"Darwin": ("kqueue",), "Linux": ("epoll", "io_uring")}
+FILE_BLOCK_BYTES = 4096
+FILE_BLOCKS = 256
+FILE_BATCH_DEPTH = 16
+FILE_READS = 16_384
+SMOKE_FILE_READS = 1_024
 ACTIVE_PROCESS_GROUPS = {}
 TERMINATION_REQUESTED = False
 SPAWN_SCHEDULING = {
@@ -57,11 +64,23 @@ def positive_rounds(value):
     return count
 
 
+def io_backend_mode(value):
+    backends = value.split(",")
+    if value != "auto" and (len(set(backends)) != len(backends)
+                            or any(backend not in ("kqueue", "epoll", "io_uring") for backend in backends)):
+        raise argparse.ArgumentTypeError("use auto or a comma-separated list of kqueue, epoll, io_uring")
+    return value
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keelc", type=Path, help="path to a prebuilt native keelc")
     parser.add_argument("--rounds", type=positive_rounds, default=3)
     parser.add_argument("--smoke", action="store_true", help="run one measured round at reduced widths")
+    parser.add_argument(
+        "--io-backends", type=io_backend_mode, default="auto",
+        help="Keel file I/O backends: auto (native defaults) or a comma-separated list",
+    )
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing JSON and Markdown pair")
     parser.add_argument("--out-dir", type=Path, default=SUITE)
     args = parser.parse_args(argv)
@@ -266,6 +285,7 @@ def environment(work, cores, system):
         "GODEBUG": "",
         "KEEL_BENCH_BUILD": "",
         "KEEL_CRASH_OUT": "",
+        "KEEL_IO_URING": "0",
     }
 
 
@@ -471,6 +491,90 @@ def measure_spawn(binary, tasks, work, env, system):
             "peak_rss_bytes": rss_bytes(stderr, system)}
 
 
+def probe_file_backends(system, requested, binary, work, env):
+    results = {}
+    for backend in ("kqueue", "epoll", "io_uring"):
+        if backend not in FILE_BACKENDS[system]:
+            results[backend] = {"status": "skipped", "reason": f"{backend} is not applicable on {system}"}
+            continue
+        if backend not in requested:
+            results[backend] = {"status": "skipped", "reason": "backend was not selected"}
+            continue
+        setting = "1" if backend == "io_uring" else "0"
+        selected = value(binary, "--probe", cwd=work, env={**env, "KEEL_IO_URING": setting})
+        probe = {"selected_backend": selected, "environment": {"KEEL_IO_URING": setting}}
+        # The actual runtime probes the kernel via raw syscalls and falls back
+        # to epoll if ring setup, op probing or registration is unavailable.
+        if backend == "io_uring" and selected == "epoll":
+            results[backend] = {
+                **probe, "status": "skipped",
+                "reason": "Keel selected epoll because the required io_uring kernel operations or setup "
+                          "are unavailable, possibly blocked by the container",
+            }
+        else:
+            require(selected == backend, f"Keel selected {selected!r} while probing {backend}")
+            results[backend] = {**probe, "status": "ok"}
+    return results
+
+
+def measure_file_read(backend, binary, fixture, reads, work, env):
+    output = value(binary, fixture, str(reads), cwd=work, env=env)
+    match = re.fullmatch(r"file (\w+) (\d+) (\d+) (\d+)", output)
+    require(match, f"invalid file I/O output: {output!r}")
+    selected = match[1]
+    count, elapsed, checksum = map(int, match.groups()[1:])
+    require(selected == backend, f"Keel selected {selected!r} during the {backend} file benchmark")
+    cycles, remainder = divmod(reads, FILE_BLOCKS)
+    expected = (cycles * sum(range(FILE_BLOCKS)) + sum(range(remainder))) * FILE_BLOCK_BYTES
+    require(count == reads and elapsed > 0 and checksum == expected,
+            f"file I/O count, duration or checksum mismatch: {output!r}")
+    return {
+        "backend": backend, "reads": count, "checksum": checksum, "wall_ms": elapsed / 1e6,
+        "reads_per_second": reads * 1e9 / elapsed,
+        "mib_per_second": reads * FILE_BLOCK_BYTES * 1e9 / (elapsed * 1024**2),
+    }
+
+
+def file_comparison(args, work, env, runtime, system):
+    native = FILE_BACKENDS[system]
+    requested = native if args.io_backends == "auto" else args.io_backends.split(",")
+    binary = work / "file_io"
+    if any(backend in native for backend in requested):
+        libraries = ["-ldl", "-lm"] if system == "Linux" else []
+        command([
+            "clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "-I", ROOT / "include", SUITE / "c/file_io.c", runtime, *libraries, "-o", binary,
+        ], cwd=work, env=env)
+    backends = probe_file_backends(system, requested, binary, work, env)
+    profiles = [backend for backend in requested if backends[backend]["status"] == "ok"]
+    samples = {backend: [] for backend in profiles}
+    reads = SMOKE_FILE_READS if args.smoke else FILE_READS
+    if profiles:
+        fixture = work / "file-io.bin"
+        fixture.write_bytes(b"".join(bytes([byte]) * FILE_BLOCK_BYTES for byte in range(FILE_BLOCKS)))
+        for index in range(-WARMUP, args.rounds):
+            offset = max(0, index) % len(profiles)
+            for backend in profiles[offset:] + profiles[:offset]:
+                label = "warmup" if index < 0 else f"round {index + 1}/{args.rounds}"
+                print(f"C {reads} {backend} {label}", file=sys.stderr, flush=True)
+                row = measure_file_read(
+                    backend, binary, fixture, reads, work, {**env, **backends[backend]["environment"]},
+                )
+                if index >= 0:
+                    samples[backend].append(row)
+    return {
+        "mode": args.io_backends,
+        "requested_backends": list(requested),
+        "block_bytes": FILE_BLOCK_BYTES,
+        "fixture_blocks": FILE_BLOCKS,
+        "batch_depth": FILE_BATCH_DEPTH,
+        "reads_per_round": reads,
+        "backends": backends,
+    }, {
+        backend: summarize(rows, FILE_MEASURES) for backend, rows in samples.items()
+    }
+
+
 def summarize(rows, names):
     columns = {name: [row[name] for row in rows] for name in names}
     return {
@@ -557,11 +661,39 @@ def render_markdown(report, digest):
             f"| {profile} | {scheduling} | {first['tasks']:,} | {m['wall_ms']:.3f} | "
             f"{m['peak_rss_bytes']:,.0f} | {first['checksum']} |"
         )
+    if "file_io" in config:
+        lines.extend(render_file_comparison(config["file_io"], report["metrics"]["file_io"]))
     lines.extend([
         "", "## Provenance", "", "```json", json.dumps(meta, indent=2), "```", "",
         f"Report JSON SHA-256 `{digest}`", "",
     ])
     return "\n".join(lines)
+
+
+def render_file_comparison(config, metrics):
+    lines = [
+        "", "## Keel positional file I/O", "",
+        f"Buffered reads of {config['block_bytes']:,} bytes with up to {config['batch_depth']} in flight. "
+        "Timings include submission and completion of each batch.",
+        "",
+        "| Backend | Actual backend | Status | Reads | Wall (ms) | Reads/s | MiB/s | Checksum |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for backend, probe in config["backends"].items():
+        selected = probe.get("selected_backend", "—")
+        if probe["status"] == "skipped":
+            lines.append(f"| {backend} | {selected} | Skipped | — | — | — | — | — |")
+        else:
+            data = metrics[backend]
+            m, first = data["median"], data["rounds"][0]
+            lines.append(
+                f"| {backend} | {selected} | Measured | {first['reads']:,} | {m['wall_ms']:.3f} | "
+                f"{m['reads_per_second']:,.1f} | {m['mib_per_second']:,.1f} | {first['checksum']} |"
+            )
+    for backend, probe in config["backends"].items():
+        if probe["status"] == "skipped":
+            lines.extend(["", f"`{backend}` skipped. {probe['reason']}."])
+    return lines
 
 
 @contextmanager
@@ -651,6 +783,7 @@ def run(args):
         )
         binaries, loadgen = build(work, env, compiler, system)
         metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env, system)
+        file_config, metrics["file_io"] = file_comparison(args, work, env, runtime, system)
     report = {
         "schema_version": "1.0", "suite": SUITE.name,
         "provenance": meta,
@@ -668,6 +801,7 @@ def run(args):
             "spawn_tasks": tasks,
             "spawn_workers": SPAWN_WORKERS,
             "nofile": nofile,
+            "file_io": file_config,
         },
         "metrics": metrics,
     }

@@ -21,6 +21,7 @@ class CliTest(unittest.TestCase):
         self.assertIsNone(defaults.keelc)
         self.assertFalse(defaults.smoke)
         self.assertFalse(defaults.verify_sync)
+        self.assertEqual(defaults.io_backends, "auto")
         args = run.parse_args([
             "--keelc", "/tmp/keelc", "--rounds", "9", "--smoke",
             "--verify-sync", "--out-dir", "/tmp/b8",
@@ -30,6 +31,13 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.rounds, 1)
         self.assertTrue(args.smoke)
         self.assertTrue(args.verify_sync)
+
+    def test_io_backend_mode(self):
+        self.assertEqual(run.parse_args(["--io-backends", "epoll,io_uring"]).io_backends, "epoll,io_uring")
+        self.assertEqual(run.parse_args(["--io-backends", "kqueue"]).io_backends, "kqueue")
+        for value in ("", "invalid", "auto,epoll", "epoll,epoll", "io_uring,"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                run.parse_args(["--io-backends", value])
 
     def test_invalid_round_count(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
@@ -86,6 +94,95 @@ class PortabilityTest(unittest.TestCase):
             [(profile, "spawn") for profile in run.PROFILES] + [("keel-o3", "server"), ("go", "server")],
         )
         self.assertFalse(any("-D_DARWIN_C_SOURCE" in call.args[0] for call in command.call_args_list))
+
+
+class FileBackendTest(unittest.TestCase):
+    def compare(self, system, mode="auto", *, io_uring_available=True):
+        args = run.parse_args(["--smoke", "--io-backends", mode])
+        calls = []
+
+        def command(argv, *, cwd, env, **kwargs):
+            if argv[0] == "clang":
+                self.assertIn(run.SUITE / "c/file_io.c", argv)
+                self.assertIn(cwd / "libkeel_rt.a", argv)
+                self.assertNotIn("-luring", argv)
+                return "", ""
+            self.assertEqual(argv[0], cwd / "file_io")
+            self.assertEqual(env["TEST_SENTINEL"], "keep")
+            setting = env["KEEL_IO_URING"]
+            calls.append((argv[1], setting))
+            if system == "Darwin":
+                selected = "kqueue"
+            else:
+                selected = "io_uring" if setting == "1" and io_uring_available else "epoll"
+            if argv[1] == "--probe":
+                return selected + "\n", ""
+            self.assertEqual(argv[1].stat().st_size, run.FILE_BLOCKS * run.FILE_BLOCK_BYTES)
+            self.assertEqual(argv[2], str(run.SMOKE_FILE_READS))
+            return f"file {selected} 1024 1000000 534773760\n", ""
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            contextlib.redirect_stderr(io.StringIO()),
+            patch.object(run, "command", side_effect=command) as send,
+        ):
+            work = Path(temporary)
+            env = {"TEST_SENTINEL": "keep", "KEEL_IO_URING": "inherited"}
+            config, metrics = run.file_comparison(args, work, env, work / "libkeel_rt.a", system)
+            self.assertEqual(env["KEEL_IO_URING"], "inherited")
+        return config, metrics, [(str(arg), setting) for arg, setting in calls], send.call_count
+
+    def test_linux_measures_both_backends_with_environment_and_excludes_warmups(self):
+        for mode in ("auto", "epoll,io_uring"):
+            with self.subTest(mode=mode):
+                config, metrics, calls, total = self.compare("Linux", mode)
+                self.assertEqual(config["requested_backends"], ["epoll", "io_uring"])
+                self.assertEqual(config["backends"]["kqueue"]["status"], "skipped")
+                self.assertEqual(calls[:2], [("--probe", "0"), ("--probe", "1")])
+                self.assertEqual([setting for _, setting in calls[2:]], ["0", "1", "0", "1"])
+                self.assertEqual(total, 7)
+                for backend, setting in (("epoll", "0"), ("io_uring", "1")):
+                    self.assertEqual(config["backends"][backend], {
+                        "status": "ok", "selected_backend": backend, "environment": {"KEEL_IO_URING": setting},
+                    })
+                    samples = metrics[backend]["rounds"]
+                    self.assertEqual(len(samples), 1)
+                    self.assertEqual(samples[0]["backend"], backend)
+                    self.assertEqual(samples[0]["checksum"], 534773760)
+                    self.assertEqual(metrics[backend]["median"]["mib_per_second"], 4000)
+
+    def test_linux_probe_detects_fallback_before_measuring(self):
+        config, metrics, calls, total = self.compare("Linux", io_uring_available=False)
+        self.assertEqual(calls[:2], [("--probe", "0"), ("--probe", "1")])
+        self.assertEqual([setting for _, setting in calls[2:]], ["0", "0"])
+        self.assertEqual(total, 5)
+        self.assertEqual(list(metrics), ["epoll"])
+        fallback = config["backends"]["io_uring"]
+        self.assertEqual(fallback["status"], "skipped")
+        self.assertEqual(fallback["selected_backend"], "epoll")
+        self.assertIn("kernel operations", fallback["reason"])
+
+    def test_darwin_uses_kqueue_and_skips_linux_backends(self):
+        config, metrics, calls, _ = self.compare("Darwin")
+        self.assertEqual(config["requested_backends"], ["kqueue"])
+        self.assertEqual(list(metrics), ["kqueue"])
+        self.assertEqual([setting for _, setting in calls], ["0", "0", "0"])
+        for backend in ("epoll", "io_uring"):
+            self.assertEqual(config["backends"][backend]["status"], "skipped")
+            self.assertIn("not applicable on Darwin", config["backends"][backend]["reason"])
+        _, metrics, calls, total = self.compare("Darwin", "epoll,io_uring")
+        self.assertEqual(metrics, {})
+        self.assertEqual(calls, [])
+        self.assertEqual(total, 0)
+
+    def test_measured_backend_and_checksum_are_validated(self):
+        for output, error in (
+            ("file epoll 1024 1000000 534773760", "selected 'epoll' during the io_uring file benchmark"),
+            ("file io_uring 1024 1000000 0", "checksum mismatch"),
+        ):
+            with self.subTest(output=output), patch.object(run, "value", return_value=output):
+                with self.assertRaisesRegex(ValueError, error):
+                    run.measure_file_read("io_uring", "binary", "fixture", 1024, Path("/tmp"), {})
 
 
 class ProvenanceTest(unittest.TestCase):
@@ -227,6 +324,31 @@ class ReportTest(unittest.TestCase):
         status, error = self.cli_verify()
         self.assertEqual(status, 1)
         self.assertIn("differs from the rendered JSON", error)
+
+    def test_file_backend_rows_and_skips_round_trip(self):
+        self.report["configuration"]["file_io"] = {
+            "block_bytes": 4096, "batch_depth": 16,
+            "backends": {
+                "epoll": {"status": "ok", "selected_backend": "epoll"},
+                "io_uring": {
+                    "status": "skipped", "selected_backend": "epoll", "reason": "ring setup unavailable",
+                },
+            },
+        }
+        row = {"reads": 1024, "checksum": 534773760, "wall_ms": 1, "reads_per_second": 1024000,
+               "mib_per_second": 4000}
+        self.report["metrics"]["file_io"] = {"epoll": run.summarize([row], run.FILE_MEASURES)}
+        run.publish_reports(self.report, self.directory)
+        self.assertEqual(json.loads((self.directory / "results.json").read_bytes()), self.report)
+        markdown = self.directory / "results.md"
+        contents = markdown.read_text()
+        self.assertIn("## Keel positional file I/O", contents)
+        self.assertIn("| epoll | epoll | Measured | 1,024 | 1.000 | 1,024,000.0 | 4,000.0 | 534773760 |", contents)
+        self.assertIn("| io_uring | epoll | Skipped |", contents)
+        self.assertIn("`io_uring` skipped. ring setup unavailable.", contents)
+        self.assertEqual(self.cli_verify(), (0, ""))
+        markdown.write_text(contents.replace("| 4,000.0 |", "| 5,000.0 |"))
+        self.assertEqual(self.cli_verify()[0], 1)
 
     def test_failed_second_replace_restores_previous_report(self):
         run.publish_reports(self.report, self.directory)
