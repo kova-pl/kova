@@ -48,11 +48,11 @@ extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: Stri
 extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
     args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
-extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64) -> i64
+extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64, packages: i64) -> i64
 extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
 extern "c" fn keel_host_frontend_store_package_snapshot(name: String, files: i64, functions: String,
                                                main: i64, body: String) -> i64
-extern "c" fn keel_host_frontend_apply_patch(kir: String, bmeta: String, fields: i64, accepted: i64) -> i64
+extern "c" fn keel_host_frontend_apply_patch(kir: String, bmeta: String, fields: i64, accepted: i64, packages: i64) -> i64
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -815,7 +815,7 @@ fn wasm_package_contracts(st: CompilerState) -> String {
     return buf_as_str(out)
 }
 
-fn frontend_cache_input(mode: i64, fields: i64) -> FrontendCacheInput {
+fn frontend_cache_input(mode: i64, fields: i64, packages: i64) -> FrontendCacheInput {
     if mode == 1 { return FrontendCacheInput { mode: mode, kir: svec_get(fields, 0) } }
     if mode == 2 {
         let shadowed = svec_new()
@@ -826,7 +826,7 @@ fn frontend_cache_input(mode: i64, fields: i64) -> FrontendCacheInput {
         }
         return FrontendCacheInput { mode: mode, patch_file: svec_get(fields, 0), changed_package: svec_get(fields, 1),
             shadowed_builtins: shadowed, imports: svec_get(fields, 2), surface_digest: svec_get(fields, 3),
-            source_digest: svec_get(fields, 4) }
+            source_digest: svec_get(fields, 4), package_inputs: packages }
     }
     return FrontendCacheInput { mode: mode }
 }
@@ -893,7 +893,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " ++ diagnostic_json(st, in_path)) }
         }
-        let _invalidated = unsafe { keel_host_frontend_apply_patch("", "", 0, 0) }
+        let _invalidated = unsafe { keel_host_frontend_apply_patch("", "", 0, 0, 0) }
         return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
     }
     if opts.emit_sema_json {
@@ -906,9 +906,10 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         if patching {
             let changed_meta = canonical_bmeta_for(st, frontend.changed_package)
             let fields = svec_new()
+            let packages = svec_new()
             let accepted = frontend_patch_matches(st, frontend)
-            let patched = unsafe { keel_host_frontend_apply_patch(kir, changed_meta, fields, flag(accepted)) }
-            let next_input = frontend_cache_input(patched, fields)
+            let patched = unsafe { keel_host_frontend_apply_patch(kir, changed_meta, fields, flag(accepted), packages) }
+            let next_input = frontend_cache_input(patched, fields, packages)
             if patched == 0 {
                 return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
             }
@@ -1061,9 +1062,10 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
     let frontend = if frontend_cache_eligible(command, opts) {
         let fields = svec_new()
+        let packages = svec_new()
         let key = frontend_cache_options_key(command, opts, resolved.source.root, input)
-        let mode = unsafe { keel_host_frontend_begin_input(project, key, fields) }
-        frontend_cache_input(mode, fields)
+        let mode = unsafe { keel_host_frontend_begin_input(project, key, fields, packages) }
+        frontend_cache_input(mode, fields, packages)
     } else { FrontendCacheInput {} }
     let kir = if frontend.mode == 1 { frontend.kir }
         else { compile_input(input, resolved.source, testing, opts, timings, frontend, 0) }

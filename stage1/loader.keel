@@ -4,12 +4,12 @@ import runtime_abi
 import state
 import lexer
 import bmeta
+import build_bmeta
 import bridge_paths
 import annotations
 import kinds
 
 extern "c" fn keel_host_read_source(project: i64, path: String, origin: *mut i64) -> String
-extern "c" fn keel_host_frontend_package_source(path: String, fields: i64) -> i64
 
 struct SourceProject {
     handle: i64 = 0,
@@ -29,6 +29,7 @@ struct FrontendCacheInput {
     imports: String = "",
     surface_digest: String = "",
     source_digest: String = "",
+    package_inputs: i64 = 0,
 }
 
 // Token streams are appended as files are discovered. The loader returns
@@ -205,10 +206,69 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
     return record
 }
 
+struct FrontendPackageCache {
+    root: String,
+    fields: i64,
+    index: i64,
+    packs: Vec[BuildCachePack],
+}
+
+struct FrontendPackageSource {
+    text: String = "",
+    imports: String = "",
+}
+
+fn frontend_package_cache(fields: i64) -> FrontendPackageCache {
+    if fields == 0 {
+        return FrontendPackageCache { root: "", fields: 0, index: 0, packs: Vec[BuildCachePack].new() }
+    }
+    let count = svec_len(fields)
+    let base_count = build_uint(svec_get(fields, 1), count)
+    let package_start = 2 + base_count
+    if base_count < 0 || package_start > count || (count - package_start) % 3 != 0 {
+        return FrontendPackageCache { root: "", fields: 0, index: 0, packs: Vec[BuildCachePack].new() }
+    }
+
+    let bases = svec_new()
+    let mut i = 2
+    while i < package_start {
+        let _base = svec_push(bases, svec_get(fields, i))
+        i += 1
+    }
+    let index = sym_index_new()
+    while i < count {
+        sym_index_insert(index, svec_get(fields, i), i)
+        i += 3
+    }
+    return FrontendPackageCache { root: svec_get(fields, 0), fields: fields, index: index,
+        packs: build_open_base_packs(bases) }
+}
+
+fn frontend_package_source(cache: FrontendPackageCache, file: String) -> FrontendPackageSource {
+    if cache.index == 0 { return FrontendPackageSource {} }
+    let entry = sym_index_find(cache.index, file)
+    if entry < 0 { return FrontendPackageSource {} }
+    let digest = svec_get(cache.fields, entry + 1)
+    if !build_bmeta_digest(digest) { return FrontendPackageSource {} }
+    let relative = "frontend-v1/bmeta/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest ++ ".bmeta"
+    let mut bytes = build_read_file(build_path(cache.root, relative), 67108864)
+    if bytes == 0 || build_bytes_len(bytes) == 0 {
+        build_bytes_drop(bytes)
+        bytes = build_base_lookup(cache.packs, relative)
+    }
+    if bytes == 0 { return FrontendPackageSource {} }
+    defer build_bytes_drop(bytes)
+    let length = build_bytes_len(bytes)
+    if length <= 0 || length > 67108864 || build_blake3(bytes) != digest { return FrontendPackageSource {} }
+    let decoded = build_decode_bmeta(bytes)
+    if decoded.error != "" { return FrontendPackageSource {} }
+    return FrontendPackageSource { text: decoded.payload, imports: svec_get(cache.fields, entry + 2) }
+}
+
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, file: String,
-               logical_name: String, patching: bool) -> bool {
+               logical_name: String, package_cache: FrontendPackageCache) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -223,30 +283,24 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
 
     let start = ivec_len(st.tok_kinds)
     let mut display = path_relative(root, file)
-    let mut source = ""
+    let cached = frontend_package_source(package_cache, file)
+    let metadata = cached.text != ""
+    let mut source = cached.text
     let mut origin = 0
     let mut from_overlay = 0
-    let mut metadata = 0
     let overlay_handle = read_state_cell(st.overlay_handle)
-    if patching {
-        let fields = svec_new()
-        if unsafe { keel_host_frontend_package_source(file, fields) } != 0 {
-            metadata = fields
-            source = svec_get(fields, 0)
-        }
-    }
     let overlay_slot = project_overlay_slot(root_project, file)
-    if metadata == 0 && overlay_slot >= 0 {
+    if !metadata && overlay_slot >= 0 {
         source = svec_get(root_project.overlay_text, overlay_slot)
         from_overlay = 1
         origin = 3
     }
-    if metadata == 0 && from_overlay == 0 && overlay_handle != 0 &&
+    if !metadata && from_overlay == 0 && overlay_handle != 0 &&
         unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
         source = unsafe { keel_host_overlay_read(overlay_handle, file) }
         from_overlay = 1
     }
-    if metadata == 0 && from_overlay == 0 {
+    if !metadata && from_overlay == 0 {
         let status = unsafe { keel_bytes_create_owned(8) }
         if status == 0 {
             report_error(st, "E0151", display, 1, 1, "cannot allocate a source read status")
@@ -265,13 +319,12 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     }
     // Deserialized metadata only parses when its token file carries the
     // `.bmeta` suffix; that suffix is what permits `extern "keel"`.
-    if metadata != 0 && !source_has_extension(display, ".bmeta") {
+    if metadata && !source_has_extension(display, ".bmeta") {
         display = display ++ ".bmeta"
     }
-    if metadata != 0 || source_has_extension(file, ".bmeta") {
+    if metadata || source_has_extension(file, ".bmeta") {
         let before = error_count(st)
-        let imports = if metadata != 0 { svec_get(metadata, 1) } else { "" }
-        source = bmeta_module_source(st, source, display, logical_name, imports)
+        source = bmeta_module_source(st, source, display, logical_name, cached.imports)
         if str_eq(source, "") {
             if error_count(st) == before {
                 report_error(st, "E0151", display, 1, 1, "invalid package metadata")
@@ -316,9 +369,9 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
     if read_state_cell(st.frontend_caching) != 0 {
-        let source_index = svec_push(st.frontend_sources, if metadata == 0 { source } else { "" })
+        let source_index = svec_push(st.frontend_sources, if !metadata { source } else { "" })
         // Recursive imports can reuse the host reader's buffer.
-        if metadata == 0 { source = svec_get(st.frontend_sources, source_index) }
+        if !metadata { source = svec_get(st.frontend_sources, source_index) }
         let _path = svec_push(st.frontend_sources, file)
         let _imports = svec_push(st.frontend_sources, "")
         let _surface = svec_push(st.frontend_sources, "")
@@ -438,7 +491,7 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
         } else {
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !load_module(st, loader, root_project, root, resolved, name, patching) {
+                if !load_module(st, loader, root_project, root, resolved, name, package_cache) {
                     return false
                 }
                 set_pos(st, next)
@@ -485,17 +538,18 @@ fn load_program(st: CompilerState, entry: String, starts: i64, root_project: Sou
     }
     // Edit only the changed package in patch mode. Its imports can use
     // cached metadata, so untouched packages need not be lexed.
-    let patching = frontend.mode == 2
-    if patching && frontend.patch_file != "" && frontend.changed_package != "" {
-        if !load_module(st, loader, root_project, root, frontend.patch_file, frontend.changed_package, patching) {
+    let package_cache = frontend_package_cache(frontend.package_inputs)
+    defer build_close_base_packs(package_cache.packs)
+    if frontend.mode == 2 && frontend.patch_file != "" && frontend.changed_package != "" {
+        if !load_module(st, loader, root_project, root, frontend.patch_file, frontend.changed_package, package_cache) {
             return false
         }
-    } else if !load_module(st, loader, root_project, root, file, logical_name, patching) {
+    } else if !load_module(st, loader, root_project, root, file, logical_name, package_cache) {
         return false
     }
     let json_derive: i64 = derive_recipe_token(st, "Json")
     if json_derive >= 0 &&
-        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json", patching) {
+        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json", package_cache) {
         return false
     }
     if root_project.handle != 0 && unsafe { keel_host_set_loaded_sources(root_project.handle, paths) } == 0 {
@@ -506,7 +560,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, root_project: Sou
 }
 
 fn load_derive_module(st: CompilerState, loader: i64, root_project: SourceProject, root: String, token: i64, recipe: String,
-                      relative: String, leaf: String, logical: String, patching: bool) -> bool {
+                      relative: String, leaf: String, logical: String, package_cache: FrontendPackageCache) -> bool {
     let mut path: String = resolve_bundled_import(st, SourceProject {}, root, relative, leaf, ".keel", "")
     if str_eq(path, "") { path = resolve_bundled_import(st, SourceProject {}, root, relative, leaf, ".kova", "") }
     if str_eq(path, "") {
@@ -514,7 +568,7 @@ fn load_derive_module(st: CompilerState, loader: i64, root_project: SourceProjec
         return false
     }
     if find_indexed_loaded_path(ivec_get(loader, 3), ivec_get(loader, 0), path) >= 0 { return true }
-    return load_module(st, loader, root_project, root, path, logical, patching)
+    return load_module(st, loader, root_project, root, path, logical, package_cache)
 }
 
 fn derive_recipe_token(st: CompilerState, recipe: String) -> i64 {

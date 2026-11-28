@@ -3378,7 +3378,26 @@ extern "C" int64_t keel_host_frontend_begin(int64_t handle, const char* options_
 
 namespace {
 
-bool copy_frontend_input(int64_t fields) {
+// Root, base count, base paths, then (source path, digest, imports) triples.
+bool copy_frontend_package_inputs(int64_t fields, const FrontendCacheSession& session) {
+    const auto push = [fields](const std::string& text) { return keel_svec_push(fields, text.c_str()) >= 0; };
+    const auto bases = build::current_cache_zones().read_only_base_dirs;
+    if (!push(session.root.generic_string()) || !push(std::to_string(bases.size()))) return false;
+    for (const auto& base : bases) {
+        if (!push(base.generic_string())) return false;
+    }
+    const auto* changed = session.patches[session.next_patch].package;
+    for (const auto& id : session.base.loaded) {
+        const auto* package = package_for_file(session.base, id);
+        if (!package || package == changed || package->has_main || package->files.size() != 1) continue;
+        const auto path = session.source_paths.find(id);
+        if (path != session.source_paths.end() &&
+            (!push(path->second) || !push(package->bmeta_digest) || !push(package->imports))) return false;
+    }
+    return true;
+}
+
+bool copy_frontend_input(int64_t fields, int64_t packages = 0) {
     const auto& session = *frontend_session;
     if (session.mode == 1) return keel_svec_push(fields, session.base.kir.c_str()) >= 0;
     if (session.mode == 2) {
@@ -3391,6 +3410,7 @@ bool copy_frontend_input(int64_t fields) {
         for (const auto& name : session.base.shadowed_builtins) {
             if (keel_svec_push(fields, name.c_str()) < 0) return false;
         }
+        if (packages && !copy_frontend_package_inputs(packages, session)) return false;
     }
     return true;
 }
@@ -3398,10 +3418,11 @@ bool copy_frontend_input(int64_t fields) {
 }  // namespace
 
 // fields holds the whole KIR on a hit, or the package source contract and shadowed builtins for a patch.
-extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields) {
+extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields,
+                                              int64_t packages) {
     if (handle) host_project(handle).loaded_paths.clear();
     if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
-    if (copy_frontend_input(fields)) return frontend_session->mode;
+    if (copy_frontend_input(fields, packages)) return frontend_session->mode;
     frontend_session->project->loaded_paths.clear();
     frontend_session.reset();
     return -1;
@@ -3453,13 +3474,6 @@ extern "C" const char* keel_host_frontend_imports(const char* path) {
     if (!frontend_session || frontend_session->mode != 2) return "";
     const auto* package = frontend_package_at(*frontend_session, path);
     return package ? package->imports.c_str() : "";
-}
-
-extern "C" int64_t keel_host_frontend_package_source(const char* path, int64_t fields) {
-    std::string metadata;
-    const auto* package = frontend_metadata_package(path, metadata);
-    return package && !metadata.empty() && keel_svec_push(fields, metadata.c_str()) >= 0 &&
-        keel_svec_push(fields, package->imports.c_str()) >= 0;
 }
 
 extern "C" void keel_host_frontend_record_imports(const char* path, const char* display, const char* imports) {
@@ -3596,10 +3610,10 @@ extern "C" void keel_host_frontend_disable_patch() {
 }
 
 extern "C" int64_t keel_host_frontend_apply_patch(const char* kir, const char* bmeta, int64_t fields,
-                                                  int64_t accepted) {
+                                                  int64_t accepted, int64_t packages) {
     if (accepted && kir && bmeta) {
         const auto status = patch_frontend_session(kir, bmeta, true);
-        if (status != 0 && copy_frontend_input(fields)) return status;
+        if (status != 0 && copy_frontend_input(fields, packages)) return status;
     }
     keel_host_frontend_disable_patch();
     return 0;
