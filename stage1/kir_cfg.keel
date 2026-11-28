@@ -1,0 +1,418 @@
+package keelc_stage1
+
+import std.collections
+import kir_ops
+
+struct KirBlockId { slot: i64 = -1, }
+struct KirScopeId { slot: i64 = -1, }
+struct KirCleanupId { slot: i64 = -1, }
+
+const KIR_TERM_JUMP: i64 = 1
+const KIR_TERM_BRANCH: i64 = 2
+const KIR_TERM_SWITCH: i64 = 3
+const KIR_TERM_RETURN: i64 = 4
+const KIR_TERM_TRAP: i64 = 5
+const KIR_TERM_CANCEL: i64 = 6
+const KIR_TERM_UNREACHABLE: i64 = 7
+
+const KIR_EXIT_NORMAL: i64 = 0
+const KIR_EXIT_RETURN: i64 = 1
+const KIR_EXIT_ERROR: i64 = 2
+const KIR_EXIT_TRAP: i64 = 3
+const KIR_EXIT_CANCEL: i64 = 4
+const KIR_EXIT_BREAK: i64 = 5
+const KIR_EXIT_CONTINUE: i64 = 6
+
+const KIR_CLEANUP_DEFER: i64 = 1
+const KIR_CLEANUP_ERRDEFER: i64 = 2
+const KIR_CLEANUP_USING: i64 = 3
+const KIR_CLEANUP_REGION: i64 = 4
+const KIR_CLEANUP_CONTEXT: i64 = 5
+
+struct KirExit {
+    reason: i64 = KIR_EXIT_NORMAL,
+    // The eventual continuation, after leaving the appropriate scopes.
+    // An absent continuation denotes an exit from the function.
+    resume: KirBlockId = KirBlockId {},
+}
+
+struct KirEdge {
+    target: KirBlockId,
+    // Positional phi inputs evaluated together in the predecessor.
+    arguments: Vec[KirOperand],
+    unwind: bool = false,
+    exit: KirExit = KirExit {},
+}
+
+struct KirSwitchCase {
+    key: KirConstant,
+    edge: KirEdge,
+}
+
+struct KirTerminator {
+    kind: i64 = 0,
+    // Conditional/switch scrutinee, return value, or optional fault payload.
+    value: KirOperand = KirOperand {},
+    // Jump/default goes in first. For a conditional, first is true.
+    first: Vec[KirEdge],
+    cases: Vec[KirSwitchCase],
+    // A terminal in a cleanup route keeps the original exit reason.
+    reason: i64 = KIR_EXIT_NORMAL,
+    span: KirSpan = KirSpan {},
+}
+
+struct KirScope {
+    parent: KirScopeId = KirScopeId {},
+    region: KirRegionId = KirRegionId {},
+    span: KirSpan = KirSpan {},
+}
+
+struct KirCleanup {
+    parent: KirCleanupId = KirCleanupId {},
+    scope: KirScopeId,
+    kind: i64,
+    // The typed cleanup entry and its captured SSA operands. A using thunk
+    // can inspect a mutable ownership flag to handle moves before the exit.
+    callee: SymbolId,
+    captures: Vec[KirOperand],
+    span: KirSpan = KirSpan {},
+}
+
+struct KirRegistration {
+    cleanup: KirCleanupId,
+    // Number of ordinary instructions executed before this registration.
+    position: i64,
+}
+
+struct KirBlock {
+    scope: KirScopeId,
+    span: KirSpan = KirSpan {},
+    entry_stack: KirCleanupId = KirCleanupId {},
+    // A dedicated cleanup block consumes the top action on entry. Edges
+    // identify the original exit all the way to its continuation.
+    run_cleanup: bool = false,
+    route: KirExit = KirExit {},
+    parameters: Vec[KirValueId],
+    instructions: Vec[KirInstruction],
+    registrations: Vec[KirRegistration],
+    term: KirTerminator,
+}
+
+struct KirCfg {
+    entry: KirBlockId,
+    blocks: Vec[KirBlock],
+    scopes: Vec[KirScope],
+    cleanups: Vec[KirCleanup],
+    regions: Vec[KirRegion],
+    values: Vec[KirValue],
+}
+
+struct KirBody {
+    symbol: SymbolId,
+    cfg: KirCfg,
+}
+
+struct KirProgram {
+    module: KirModule,
+    bodies: Vec[KirBody],
+    body_slots: HashMap[String, i64],
+}
+
+fn kir_program(mod: KirModule) -> KirProgram {
+    return KirProgram {
+        module: mod, bodies: Vec[KirBody].new(), body_slots: HashMap[String, i64].new(),
+    }
+}
+
+fn kir_body_slot(program: KirProgram, symbol: SymbolId) -> i64 {
+    return program.body_slots.get(kir_symbol_key(symbol)) orelse { -1 }
+}
+
+fn kir_add_body(program: KirProgram, body: KirBody) -> bool {
+    let slot = kir_decl_slot(program.module, body.symbol)
+    if slot < 0 || kir_body_slot(program, body.symbol) >= 0 ||
+        program.module.declarations.index_get(slot).kind != KIR_DECL_FUNCTION { return false }
+    let _previous = program.body_slots.insert(kir_symbol_key(body.symbol), program.bodies.len())
+    program.bodies.push(body)
+    return true
+}
+
+fn kir_term(kind: i64, span: KirSpan) -> KirTerminator {
+    return KirTerminator { kind: kind, span: span, first: Vec[KirEdge].new(), cases: Vec[KirSwitchCase].new() }
+}
+
+fn kir_edge(target: KirBlockId) -> KirEdge {
+    return KirEdge { target: target, arguments: Vec[KirOperand].new() }
+}
+
+fn kir_cfg() -> KirCfg {
+    let cfg = KirCfg {
+        entry: KirBlockId { slot: 0 }, blocks: Vec[KirBlock].new(),
+        scopes: Vec[KirScope].new(), cleanups: Vec[KirCleanup].new(),
+        regions: Vec[KirRegion].new(), values: Vec[KirValue].new(),
+    }
+    cfg.scopes.push(KirScope {})
+    let _entry = kir_add_block(cfg, KirScopeId { slot: 0 }, KirCleanupId {}, KirSpan {})
+    return cfg
+}
+
+fn kir_add_block(cfg: KirCfg, scope: KirScopeId, stack: KirCleanupId, span: KirSpan) -> KirBlockId {
+    let id = KirBlockId { slot: cfg.blocks.len() }
+    cfg.blocks.push(KirBlock {
+        scope: scope, entry_stack: stack, span: span, parameters: Vec[KirValueId].new(),
+        instructions: Vec[KirInstruction].new(), registrations: Vec[KirRegistration].new(),
+        term: kir_term(0, span),
+    })
+    return id
+}
+
+fn kir_add_scope(cfg: KirCfg, scope: KirScope) -> KirScopeId {
+    let id = KirScopeId { slot: cfg.scopes.len() }
+    cfg.scopes.push(scope)
+    return id
+}
+
+fn kir_add_region(cfg: KirCfg, region: KirRegion) -> KirRegionId {
+    let id = KirRegionId { slot: cfg.regions.len() }
+    cfg.regions.push(region)
+    return id
+}
+
+fn kir_new_value(cfg: KirCfg, value: KirValue) -> KirValueId {
+    let id = KirValueId { slot: cfg.values.len() }
+    cfg.values.push(value)
+    return id
+}
+
+fn kir_add_parameter(cfg: KirCfg, block: KirBlockId, value: KirValue) -> KirValueId {
+    let id = kir_new_value(cfg, value)
+    cfg.blocks.index_get(block.slot).parameters.push(id)
+    return id
+}
+
+fn kir_emit(cfg: KirCfg, block: KirBlockId, op: KirInstruction) {
+    cfg.blocks.index_get(block.slot).instructions.push(op)
+}
+
+fn kir_emit_value(cfg: KirCfg, block: KirBlockId, op: KirInstruction, value: KirValue) -> KirOperand {
+    let mut inst = op
+    inst.result = kir_new_value(cfg, value)
+    inst.ty = value.ty
+    kir_emit(cfg, block, inst)
+    return kir_operand(inst.result, inst.ty)
+}
+
+fn kir_terminate(cfg: KirCfg, id: KirBlockId, term: KirTerminator) -> bool {
+    if !kir_block_has(cfg, id) { return false }
+    let mut block = cfg.blocks.index_get(id.slot)
+    if block.term.kind != 0 { return false }
+    block.term = term
+    return cfg.blocks.set(id.slot, block)
+}
+
+fn kir_block_has(cfg: KirCfg, id: KirBlockId) -> bool {
+    return id.slot >= 0 && id.slot < cfg.blocks.len()
+}
+
+fn kir_scope_has(cfg: KirCfg, id: KirScopeId) -> bool {
+    return id.slot >= -1 && id.slot < cfg.scopes.len()
+}
+
+fn kir_scope_contains(cfg: KirCfg, outer: KirScopeId, inner: KirScopeId) -> bool {
+    let mut cursor = inner.slot
+    while cursor >= 0 {
+        if cursor == outer.slot { return true }
+        cursor = cfg.scopes.index_get(cursor).parent.slot
+    }
+    return outer.slot == -1
+}
+
+fn kir_cleanup_has(cfg: KirCfg, id: KirCleanupId) -> bool {
+    return id.slot >= -1 && id.slot < cfg.cleanups.len()
+}
+
+fn kir_register_cleanup(cfg: KirCfg, id: KirBlockId, action: KirCleanup) -> KirCleanupId {
+    let block = cfg.blocks.index_get(id.slot)
+    let mut cleanup = action
+    cleanup.scope = block.scope
+    cleanup.parent = kir_block_stack(cfg, block)
+    let registered = KirCleanupId { slot: cfg.cleanups.len() }
+    cfg.cleanups.push(cleanup)
+    block.registrations.push(KirRegistration { cleanup: registered, position: block.instructions.len() })
+    return registered
+}
+
+fn kir_block_stack(cfg: KirCfg, block: KirBlock) -> KirCleanupId {
+    if block.registrations.len() != 0 {
+        return block.registrations.index_get(block.registrations.len() - 1).cleanup
+    }
+    if block.run_cleanup { return cfg.cleanups.index_get(block.entry_stack.slot).parent }
+    return block.entry_stack
+}
+
+fn kir_exit_scope(cfg: KirCfg, exit: KirExit) -> KirScopeId {
+    if exit.resume.slot < 0 { return KirScopeId {} }
+    return cfg.blocks.index_get(exit.resume.slot).scope
+}
+
+fn kir_exit_eq(a: KirExit, b: KirExit) -> bool {
+    return a.reason == b.reason && a.resume.slot == b.resume.slot
+}
+
+fn kir_cleanup_applies(action: KirCleanup, reason: i64) -> bool {
+    return action.kind != KIR_CLEANUP_ERRDEFER || reason == KIR_EXIT_ERROR ||
+        reason == KIR_EXIT_TRAP || reason == KIR_EXIT_CANCEL
+}
+
+// The verifier and builder consult the same lexical rule. The consumed
+// prefix excludes actions still in scope and skips normal-exit errdefers.
+fn kir_cleanup_in_scope(cfg: KirCfg, id: KirCleanupId, destination: KirScopeId) -> bool {
+    if id.slot < 0 { return true }
+    return destination.slot >= 0 && kir_scope_contains(cfg, cfg.cleanups.index_get(id.slot).scope, destination)
+}
+
+fn kir_next_cleanup(cfg: KirCfg, start: KirCleanupId, destination: KirScopeId, reason: i64) -> KirCleanupId {
+    let mut pending = start
+    while !kir_cleanup_in_scope(cfg, pending, destination) {
+        let action = cfg.cleanups.index_get(pending.slot)
+        if kir_cleanup_applies(action, reason) { break }
+        pending = action.parent
+    }
+    return pending
+}
+
+fn kir_exit_term(exit: KirExit, value: KirOperand, span: KirSpan) -> KirTerminator {
+    let kind = if exit.reason == KIR_EXIT_TRAP { KIR_TERM_TRAP } else if exit.reason == KIR_EXIT_CANCEL {
+        KIR_TERM_CANCEL
+    } else { KIR_TERM_RETURN }
+    let mut term = kir_term(kind, span)
+    term.value = value
+    term.reason = exit.reason
+    return term
+}
+
+fn kir_jump_term(edge: KirEdge, span: KirSpan) -> KirTerminator {
+    let term = kir_term(KIR_TERM_JUMP, span)
+    term.first.push(edge)
+    return term
+}
+
+fn kir_unwind_edge(target: KirBlockId, exit: KirExit) -> KirEdge {
+    let mut edge = kir_edge(target)
+    edge.unwind = true
+    edge.exit = exit
+    return edge
+}
+
+// Construct an explicit suffix for one outgoing edge. Captured values and
+// continuation operands remain SSA uses and must dominate the new blocks.
+fn kir_plan_exit(cfg: KirCfg, from: KirBlockId, exit: KirExit, args: Vec[KirOperand],
+    value: KirOperand, span: KirSpan) -> KirEdge {
+    let source = cfg.blocks.index_get(from.slot)
+    let destination = kir_exit_scope(cfg, exit)
+    let mut pending = kir_block_stack(cfg, source)
+    let mut head = KirBlockId {}
+    let mut tail = KirBlockId {}
+    pending = kir_next_cleanup(cfg, pending, destination, exit.reason)
+    while !kir_cleanup_in_scope(cfg, pending, destination) {
+        let action = cfg.cleanups.index_get(pending.slot)
+        let id = kir_add_block(cfg, action.scope, pending, action.span)
+        let mut block = cfg.blocks.index_get(id.slot)
+        block.run_cleanup = true
+        block.route = exit
+        let _updated = cfg.blocks.set(id.slot, block)
+        if head.slot < 0 { head = id }
+        if tail.slot >= 0 {
+            let _linked = kir_terminate(cfg, tail, kir_jump_term(kir_unwind_edge(id, exit), span))
+        }
+        tail = id
+        pending = kir_next_cleanup(cfg, action.parent, destination, exit.reason)
+    }
+    if exit.resume.slot < 0 {
+        if tail.slot < 0 {
+            tail = kir_add_block(cfg, source.scope, pending, span)
+            head = tail
+        }
+        let _terminated = kir_terminate(cfg, tail, kir_exit_term(exit, value, span))
+        return kir_unwind_edge(head, exit)
+    }
+    let mut final_edge = kir_unwind_edge(exit.resume, exit)
+    final_edge.arguments = args
+    if tail.slot < 0 { return final_edge }
+    let _linked = kir_terminate(cfg, tail, kir_jump_term(final_edge, span))
+    return kir_unwind_edge(head, exit)
+}
+
+fn kir_edge_count(term: KirTerminator) -> i64 {
+    return term.first.len() + term.cases.len()
+}
+
+// Visit switch cases before the default in representation order.
+fn kir_edge_at(term: KirTerminator, index: i64) -> KirEdge {
+    if index < term.cases.len() { return term.cases.index_get(index).edge }
+    return term.first.index_get(index - term.cases.len())
+}
+
+fn kir_fill_i64(length: i64, value: i64) -> Vec[i64] {
+    let result = Vec[i64].with_capacity(length)
+    let mut i = 0
+    while i < length {
+        result.push(value)
+        i += 1
+    }
+    return result
+}
+
+struct KirBlockOrder {
+    order: Vec[KirBlockId],
+    ordinal: Vec[i64],
+}
+
+// Breadth-first order uses successor positions, which are part of the
+// terminator semantics. The entry need not be the first allocated block.
+fn kir_block_order(cfg: KirCfg) -> KirBlockOrder {
+    let order = Vec[KirBlockId].new()
+    let ordinal = kir_fill_i64(cfg.blocks.len(), -1)
+    if kir_block_has(cfg, cfg.entry) {
+        order.push(cfg.entry)
+        let _entry = ordinal.set(cfg.entry.slot, 0)
+    }
+    let mut i = 0
+    while i < order.len() {
+        let block = cfg.blocks.index_get(order.index_get(i).slot)
+        let mut j = 0
+        while j < kir_edge_count(block.term) {
+            let target = kir_edge_at(block.term, j).target
+            if kir_block_has(cfg, target) && ordinal.index_get(target.slot) < 0 {
+                let _discovered = ordinal.set(target.slot, order.len())
+                order.push(target)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return KirBlockOrder { order: order, ordinal: ordinal }
+}
+
+fn kir_cfg_predecessors(cfg: KirCfg) -> Vec[Vec[KirBlockId]] {
+    let result = Vec[Vec[KirBlockId]].with_capacity(cfg.blocks.len())
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        result.push(Vec[KirBlockId].new())
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        let term = cfg.blocks.index_get(i).term
+        let mut j = 0
+        while j < kir_edge_count(term) {
+            let target = kir_edge_at(term, j).target
+            if kir_block_has(cfg, target) {
+                result.index_get(target.slot).push(KirBlockId { slot: i })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return result
+}
