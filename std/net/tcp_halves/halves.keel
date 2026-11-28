@@ -14,6 +14,7 @@ pub fn split(move stream: TcpStream) -> Result[TcpHalves, TcpHalfErr] {
     return TcpHalves.from_owned_fd(stream.fd)
 }
 
+@unique
 pub struct TcpHalves {
     pub read: TcpReadHalf,
     pub write: TcpWriteHalf,
@@ -27,22 +28,32 @@ impl TcpHalves {
     }
 
     // Transfers ownership of an already-open socket descriptor. The caller
-    // must not close or otherwise use the descriptor after this call.
+    // must not close or otherwise use the descriptor after this call. The
+    // socket is configured nonblocking before it can be used by either half.
     pub fn from_owned_fd(fd: i64) -> Result[TcpHalves, TcpHalfErr] {
         if fd < 0 {
             return Err(TcpHalfErr.InvalidFd)
         }
-        let shared = TcpHalfControl.create(fd)
+        if !tcp_half_set_nonblocking(fd) {
+            unsafe { keel_tcp_close(fd) }
+            return Err(TcpHalfErr.IoFailed)
+        }
+        let shared = TcpHalfControl.try_create(fd) orelse {
+            unsafe { keel_tcp_close(fd) }
+            return Err(TcpHalfErr.OutOfMemory)
+        }
         return Ok(TcpHalves {
             read: TcpReadHalf { control: shared },
             write: TcpWriteHalf { control: shared },
         })
     }
 
-    // Closes the read half before the write half. The descriptor remains live
-    // until the second release, then is closed exactly once.
-    pub fn close(self) -> void {
-        self.read.close()
-        self.write.close()
+    // Closes both roles. The final release wakes pending I/O and closes the
+    // descriptor exactly once; after both roles close, the coordination cell
+    // is reclaimed as well.
+    pub fn close(move self) -> void {
+        let TcpHalves { read: move read_half, write: move write_half } = move self
+        read_half.close()
+        write_half.close()
     }
 }

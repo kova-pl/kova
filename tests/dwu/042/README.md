@@ -3,20 +3,22 @@
 This gate covers split TCP stream ownership under `std/net/tcp_halves/`:
 
 - `TcpHalves.split(TcpStream)` consumes the stream and returns coordinated
-  `TcpReadHalf` and `TcpWriteHalf` handles over one descriptor;
-- a shared mutation gate and scoped ownership record release the descriptor
-  exactly once, after both the read and write roles close;
+  linear `TcpReadHalf` and `TcpWriteHalf` handles over one descriptor;
+- a heap-owned coordination record tracks both roles and in-flight operations;
+  final close wakes parked I/O, and the last operation releases the descriptor
+  and the record exactly once;
+- adoption configures an already-open socket as nonblocking before either half
+  can use it, so pending reads remain cancellation- and deadline-aware;
 - `shutdown_write` performs a TCP write half-close, so the peer observes FIN
   while this side continues receiving until the peer closes;
 - `recv_bytes` returns `None` for clean peer EOF, and maps local close,
   cancellation, bounded-limit violations, and I/O failures distinctly;
-- closing either half first leaves the other direction usable, including
-  copied handles that repeat an idempotent close.
+- closing either half first leaves the other direction usable, while connection
+  churn cannot redirect a parked read to a recycled descriptor.
 
-The halves follow `std.net.TcpStream`'s copy-based model: each role is a
-coordination handle rather than a compiler-enforced linear token. The shared
-control cell is owned by the calling memory scope, which keeps repeated close
-and post-close inspection safe without risking a use-after-free.
+The halves are `@unique`: ownership transfers explicitly with `move`, and
+closing a role consumes it. This is what makes reclaiming the shared record
+safe instead of leaving a tombstone alive for possible stale copies.
 
 Run the gate from the repository root:
 
