@@ -16,5 +16,6 @@ struct KirLinkTimings {
 };
 
 KirLinkTimings& last_link_timings();
+bool take_kir_materialization_request();
 
 }  // namespace keel::shim

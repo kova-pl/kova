@@ -10053,17 +10053,11 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
 
 namespace {
 
-thread_local bool g_require_kir_materialization = false;
-
 int64_t round_us(double value) {
     return static_cast<int64_t>(value + 0.5);
 }
 
 }  // namespace
-
-extern "C" void keel_backend_require_kir_materialization(void) {
-    g_require_kir_materialization = true;
-}
 
 extern "C" const char* keel_backend_last_timings_json(void) {
     const auto& timings = keel::shim::last_link_timings();
@@ -10090,7 +10084,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool archive = false, const CodegenOptions* native_options = nullptr) {
     auto& timings = keel::shim::last_link_timings();
     timings = {};
-    const bool require_materialization = std::exchange(g_require_kir_materialization, false);
+    const bool require_materialization = keel::shim::take_kir_materialization_request();
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     const std::string_view kir(kir_text);
     std::string err;

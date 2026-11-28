@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 LLD_HAS_DRIVER(elf)
@@ -41,6 +42,8 @@ LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(wasm)
 
 namespace {
+
+thread_local bool require_kir_materialization = false;
 
 // LLD has a process-global context. Serialize link calls made through this shim.
 std::mutex linker_mutex;
@@ -272,6 +275,14 @@ llvm::Triple describe_triple(const char* triple) {
 keel::shim::KirLinkTimings& keel::shim::last_link_timings() {
     static thread_local KirLinkTimings timings;
     return timings;
+}
+
+void keel_backend_require_kir_materialization() {
+    require_kir_materialization = true;
+}
+
+bool keel::shim::take_kir_materialization_request() {
+    return std::exchange(require_kir_materialization, false);
 }
 
 int64_t keel_backend_last_timing_us(int64_t which) {
