@@ -963,10 +963,24 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         cli_error("failed to write KIR file " ++ opts.kir_path)
         return 2
     }
-    let inspect_ir: bool = opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "") || !str_eq(opts.header_path, "")
+    let bridge_ir: Option[LlvmEmitResult] = if str_eq(opts.linker, "stage1") {
+        bridge_native_ir(kir, opts.opt_level, opts.release, str_eq(opts.release_symbols, "line-tables"))
+    } else { None }
+    let mut emit_legacy_llvm = opts.emit_llvm
+    if opts.emit_llvm {
+        if let Some(emitted) = bridge_ir {
+            if svec_len(emitted.diagnostics) != 0 {
+                cli_error(llvm_join(emitted.diagnostics, "\n"))
+                return 1
+            }
+            print_str(emitted.ir)
+            emit_legacy_llvm = false
+        }
+    }
+    let inspect_ir: bool = emit_legacy_llvm || opts.dump_ir || !str_eq(opts.graph, "") || !str_eq(opts.header_path, "")
     if inspect_ir {
         let rc: i64 = unsafe {
-            keel_backend_inspect_kir_target(kir, opts.opt_level, flag(opts.emit_llvm), opts.graph, opts.header_path,
+            keel_backend_inspect_kir_target(kir, opts.opt_level, flag(emit_legacy_llvm), opts.graph, opts.header_path,
                 flag(opts.dump_ir), opts.target, flag(opts.wasm_debug))
         }
         if rc != 0 || (!opts.shared && !str_eq(opts.header_path, "")) { return rc }
@@ -1016,7 +1030,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let rc: i64 = if str_eq(opts.linker, "stage1") {
             let line_tables = str_eq(opts.release_symbols, "line-tables")
-            let error = bridge_native_link(kir, output, object_path, libraries, opts.opt_level, opts.release,
+            let error = bridge_native_link(kir, bridge_ir, output, object_path, libraries, opts.opt_level, opts.release,
                 line_tables, opts.verify_llvm)
             if !str_eq(error, "") { cli_error(error); 1 } else { 0 }
         } else if archive {

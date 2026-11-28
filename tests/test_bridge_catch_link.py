@@ -42,3 +42,15 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         output = work / (linker + suffix)
         run(compiler, "build", entry, "-o", output, f"--linker={linker}", "--linkage=static", cwd=work)
         assert run(output, "Bridge argument", cwd=work, status=2) == "Bridge argument\n"
+
+    scalar = work / "scalar.kova"
+    scalar.write_text(
+        'fn double(n: i64) -> i64 { return n + n }\n'
+        'fn main() -> i64 { println("typed"); print_i64(double(21)); return 7 }\n',
+        encoding="utf-8",
+    )
+    output = work / ("scalar" + suffix)
+    ir = run(compiler, "build", scalar, "--linker=stage1", "--opt=0", "--emit-llvm", "-o", output, cwd=work)
+    assert 'source_filename = "module.kova"' in ir
+    assert 'define i32 @"main"(' in ir and '@"keel_fn_double"' in ir
+    assert run(output, cwd=work, status=7) == "typed\n42\n"

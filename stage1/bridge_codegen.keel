@@ -73,10 +73,8 @@ fn bridge_install_dispatch(mod: KirModule, cfg: KirCfg, int: TypeId, unit: TypeI
     kir_emit(cfg, cfg.entry, call)
 }
 
-// Only the C entry point is synthesized here. Its Keel body is an extern
-// supplied by the legacy KIR object during Bridge.
-fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) -> KirProgram {
-    let mod = kir_module("bridge_entry", target)
+fn bridge_add_entry(program: KirProgram, entry: KirDecl, dispatch: bool) -> bool {
+    let mod = program.module
     let unit = kir_intern_type(mod.types, kir_type(KIR_T_VOID))
     let i32_ty = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 32 })
     let int = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 })
@@ -84,10 +82,10 @@ fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) ->
     pointer.args.push(unit)
     let argv_ty = kir_intern_type(mod.types, pointer)
 
-    let main = bridge_codegen_decl(mod, "main", KIR_DECL_FUNCTION, i32_ty)
+    let symbol = SymbolId { package_name: mod.package_name, path: "$c.entry", namespace: KIR_SYMBOL_VALUE }
+    let main = KirDecl { ..bridge_codegen_decl(mod, "main", KIR_DECL_FUNCTION, i32_ty), symbol: symbol }
     main.signature.params.push(i32_ty)
     main.signature.params.push(argv_ty)
-    let program = kir_program(mod)
     let cfg = kir_cfg()
     let argc = kir_add_parameter(cfg, cfg.entry, KirValue { ty: i32_ty })
     let argv = kir_add_parameter(cfg, cfg.entry, KirValue { ty: argv_ty })
@@ -97,9 +95,8 @@ fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) ->
     set_args.signature.params.push(argv_ty)
     let boot = bridge_codegen_decl(mod, "kovar_rt_domain_boot", KIR_DECL_EXTERN, unit)
     let shutdown = bridge_codegen_decl(mod, "kovar_rt_domain_shutdown", KIR_DECL_EXTERN, unit)
-    let entry = bridge_codegen_decl(mod, "keel_fn_main", KIR_DECL_EXTERN, if returns_i64 { int } else { unit })
     if !kir_add_decl(mod, main) || !kir_add_decl(mod, set_args) || !kir_add_decl(mod, boot) ||
-        !kir_add_decl(mod, shutdown) || !kir_add_decl(mod, entry) { return program }
+        !kir_add_decl(mod, shutdown) { return false }
 
     let setup = bridge_codegen_call(set_args)
     setup.operands.push(kir_operand(argc, i32_ty))
@@ -108,7 +105,7 @@ fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) ->
     kir_emit(cfg, cfg.entry, bridge_codegen_call(boot))
     if dispatch { bridge_install_dispatch(mod, cfg, int, unit) }
     let mut status = kir_literal(i32_ty, KirConstant { kind: KIR_CONST_INT, lo: 0 })
-    if returns_i64 {
+    if kir_type_eq(entry.signature.result, int) {
         let value = kir_emit_value(cfg, cfg.entry, bridge_codegen_call(entry), KirValue { ty: int })
         let cast = kir_instruction(KIR_OP_CAST)
         cast.operands.push(value)
@@ -116,14 +113,18 @@ fn bridge_entry_program(target: KirTarget, returns_i64: bool, dispatch: bool) ->
     } else { kir_emit(cfg, cfg.entry, bridge_codegen_call(entry)) }
     kir_emit(cfg, cfg.entry, bridge_codegen_call(shutdown))
     let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, status, KirSpan {})
-    if kir_terminate(cfg, cfg.entry, exit) {
-        let _added = kir_add_body(program, KirBody { symbol: main.symbol, cfg: cfg })
-    }
-    return program
+    return kir_terminate(cfg, cfg.entry, exit) && kir_add_body(program, KirBody { symbol: main.symbol, cfg: cfg })
 }
 
 fn bridge_compile_entry(target: KirTarget, entry: i64, object: String) -> String {
-    let program = bridge_entry_program(target, (entry & 1) != 0, (entry & 2) != 0)
+    let mod = kir_module("bridge_entry", target)
+    let program = kir_program(mod)
+    let ret = if (entry & 1) != 0 { KirType { ..kir_type(KIR_T_INT), signed: true, bits: 64 } }
+        else { kir_type(KIR_T_VOID) }
+    let body = bridge_codegen_decl(mod, "keel_fn_main", KIR_DECL_EXTERN, kir_intern_type(mod.types, ret))
+    if !kir_add_decl(mod, body) || !bridge_add_entry(program, body, (entry & 2) != 0) {
+        return "cannot construct the Bridge entry point"
+    }
     let check = kir_verify_program(program)
     let verified = check.verified orelse {
         return "Bridge entry failed KIR verification: " ++ check.diagnostics.index_get(0).code
