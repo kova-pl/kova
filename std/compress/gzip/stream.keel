@@ -1,0 +1,143 @@
+//! Gzip member payload framing over RFC 1951 stored blocks.
+
+package std.compress.gzip
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.encoding.{ByteString}
+
+struct StoredBlocks {
+    next_offset: i64,
+    size: i64,
+    crc: u32,
+}
+
+fn append_stored_blocks(
+    input: ByteString,
+    start: i64,
+    output: ByteBuffer,
+    expanded: i64,
+    limits: GzipLimits,
+) -> Result[StoredBlocks, GzipError] {
+    let mut offset = start
+    let mut member_size = 0
+    let mut crc: u32 = 0xffffffff
+    while true {
+        if available(input, offset) < 1 {
+            return Err(GzipError.TruncatedDeflate)
+        }
+        let header = input_byte(input, offset)
+        let final_block = (header & 1) != 0
+        let block_type = (header >> 1) & 3
+        if block_type != 0 {
+            return Err(GzipError.UnsupportedDeflate)
+        }
+        if available(input, offset + 1) < 4 {
+            return Err(GzipError.TruncatedDeflate)
+        }
+        let count = (try read_u16_le(input, offset + 1)) as i64
+        let complement = (try read_u16_le(input, offset + 3)) as i64
+        if count + complement != 65535 {
+            return Err(GzipError.MalformedDeflate)
+        }
+        offset += 5
+        if available(input, offset) < count {
+            return Err(GzipError.TruncatedDeflate)
+        }
+        if member_size > limits.max_output_bytes - expanded ||
+        count > limits.max_output_bytes - expanded - member_size {
+            return Err(GzipError.QuotaExceeded)
+        }
+        let mut copied = 0
+        while copied < count {
+            let byte = input_byte(input, offset)
+            try push_byte(output, byte)
+            crc = crc32_update(crc, byte)
+            member_size += 1
+            offset += 1
+            copied += 1
+        }
+        if final_block {
+            break
+        }
+    }
+    return Ok(StoredBlocks {
+        next_offset: offset,
+        size: member_size,
+        crc: crc ^ 0xffffffff,
+    })
+}
+
+pub fn encode_stored(
+    data: ByteString,
+    header: GzipHeader,
+    limits: GzipLimits,
+) -> Result[ByteBuffer, GzipError] {
+    if !limits_valid(limits) {
+        return Err(GzipError.InvalidLimit)
+    }
+    let output = Bytes.with_capacity(0) catch |_| { return Err(GzipError.AllocationFailed) }
+    let header_bytes = write_header(header, limits) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    defer header_bytes.destroy()
+    output.append_bytes(header_bytes) catch |_| {
+        output.destroy()
+        return Err(GzipError.AllocationFailed)
+    }
+
+    let size = data.len()
+    let mut offset = 0
+    while true {
+        let remaining = size - offset
+        let count = if remaining < 65535 { remaining } else { 65535 }
+        let final_block = count == remaining
+        try push_byte(output, if final_block { 1 } else { 0 })
+        try push_u16_le(output, count as u16)
+        try push_u16_le(output, (65535 - count) as u16)
+        let mut copied = 0
+        while copied < count {
+            try push_byte(output, input_byte(data, offset))
+            offset += 1
+            copied += 1
+        }
+        if final_block {
+            break
+        }
+    }
+
+    try push_u32_le(output, crc32_bytes(data))
+    try push_u32_le(output, data.len() as u32)
+    return Ok(output)
+}
+
+pub fn decode(input: ByteString, limits: GzipLimits) -> Result[ByteBuffer, GzipError] {
+    if !limits_valid(limits) {
+        return Err(GzipError.InvalidLimit)
+    }
+    let head = try read_header(input, 0, limits)
+    let output = Bytes.with_capacity(0) catch |_| { return Err(GzipError.AllocationFailed) }
+    let member = append_stored_blocks(input, head.next_offset, output, 0, limits) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    if available(input, member.next_offset) < 8 {
+        output.destroy()
+        return Err(GzipError.TruncatedTrailer)
+    }
+    let expected_crc = try read_u32_le(input, member.next_offset)
+    let expected_size = try read_u32_le(input, member.next_offset + 4)
+    if expected_crc != member.crc {
+        output.destroy()
+        return Err(GzipError.Crc32Mismatch)
+    }
+    if expected_size != member.size as u32 {
+        output.destroy()
+        return Err(GzipError.IsizeMismatch)
+    }
+    if member.next_offset + 8 != input.len() {
+        output.destroy()
+        return Err(GzipError.BadMagic)
+    }
+    return Ok(output)
+}
