@@ -23,6 +23,7 @@
 #elif defined(__APPLE__)
 #include <sys/acl.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/mount.h>
 #include <sys/vnode.h>
 #include <sys/param.h>
@@ -559,15 +560,33 @@ static int open_staging_dir(int root, int location) {
     return dir;
 }
 
-static int create_staging_file(int dir, char *name, size_t size) {
+static int detach_staging_file(int dir, const char *name, int file) {
+    struct stat opened, entry;
+    if (fstat(file, &opened) < 0 || fstatat(dir, name, &entry, AT_SYMLINK_NOFOLLOW) < 0)
+        return -1;
+    if (entry.st_dev != opened.st_dev || entry.st_ino != opened.st_ino || opened.st_nlink != 1)
+        return fail(ESTALE);
+
+    // Darwin cannot condition unlinkat on inode identity. Limit that window
+    // to the empty file in the per-user directory, before writing any data.
+    if (unlinkat(dir, name, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) < 0) return -1;
+    if (fstat(file, &opened) < 0) return -1;
+    return opened.st_nlink == 0 ? 0 : fail(ESTALE);
+}
+
+static int create_staging_file(int dir) {
     for (int attempt = 0; attempt < 32; ++attempt) {
         uint64_t nonce;
+        char name[sizeof(".keel-stage-") + 16];
         arc4random_buf(&nonce, sizeof(nonce));
-        snprintf(name, size, ".keel-stage-%016" PRIx64, nonce);
+        snprintf(name, sizeof(name), ".keel-stage-%016" PRIx64, nonce);
         int file;
-        do { file = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); }
+        do { file = openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600); }
         while (file < 0 && errno == EINTR);
-        if (file >= 0) return file;
+        if (file >= 0) {
+            if (detach_staging_file(dir, name, file) < 0) return close_failed(file, errno);
+            return file;
+        }
         if (errno != EEXIST) return -1;
     }
     return fail(EBUSY);
@@ -579,20 +598,16 @@ static int publish_file(int root, const char *path, const uint8_t *data, int64_t
     if (dir < 0 && errno == ENOTSUP)
         dir = open_staging_dir(root, _CS_DARWIN_USER_CACHE_DIR);
     if (dir < 0) return -1;
-    char staging[sizeof(".keel-stage-") + 16];
-    int file = create_staging_file(dir, staging, sizeof(staging));
+    int file = create_staging_file(dir);
     if (file < 0) return close_failed(dir, errno);
-
-    int status = write_and_sync(file, data, count);
-    if (status == 0) status = rename_no_replace(dir, staging, root, path);
-    int error = errno;
-    if (status < 0) {
-        int removed;
-        do { removed = unlinkat(dir, staging, 0); } while (removed < 0 && errno == EINTR);
-    }
-    close(file);
     close(dir);
-    return status < 0 ? fail(error) : 0;
+
+    if (write_and_sync(file, data, count) < 0) return close_failed(file, errno);
+    // Clone directly from the synced descriptor. The destination must be vacant.
+    if (fclonefileat(file, root, path, CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH) < 0)
+        return close_failed(file, errno);
+    close(file);
+    return 0;
 }
 #endif
 

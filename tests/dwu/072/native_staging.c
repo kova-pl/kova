@@ -10,11 +10,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <sys/param.h>
-static char staged_path[MAXPATHLEN];
-#endif
-
 int32_t keel_confined_fs_root(const char *path);
 int32_t keel_confined_fs_create_file_atomic(int32_t root, const char *path,
                                            const uint8_t *data, int64_t count);
@@ -48,11 +43,7 @@ int dwu_072_observe_fsync(int fd) {
     assert(fstat(fd, &staged) == 0);
     assert(S_ISREG(staged.st_mode));
     assert(staged.st_size == sizeof(payload) - 1);
-#if defined(__linux__)
     assert(staged.st_nlink == 0);
-#elif defined(__APPLE__)
-    assert(fcntl(fd, F_GETPATH, staged_path) == 0);
-#endif
     if (scenario == FAIL_SYNC) {
         errno = EIO;
         return -1;
@@ -69,21 +60,22 @@ static int create_file(void) {
     int error = errno;
     assert(sync_calls == 1);
     assert(fcntl(staged_fd, F_GETFD) == -1 && errno == EBADF);
-#if defined(__APPLE__)
-    struct stat entry;
-    assert(lstat(staged_path, &entry) == -1 && errno == ENOENT);
-#endif
     errno = error;
     return status;
 }
 
-static void expect_published_inode(void) {
+static void expect_published_file(void) {
     int fd = openat(root, destination, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     assert(fd >= 0);
     struct stat published;
     assert(fstat(fd, &published) == 0);
     assert(S_ISREG(published.st_mode));
-    assert(published.st_dev == staged.st_dev && published.st_ino == staged.st_ino);
+    assert(published.st_dev == staged.st_dev);
+#if defined(__linux__)
+    assert(published.st_ino == staged.st_ino);
+#elif defined(__APPLE__)
+    assert(published.st_ino != staged.st_ino);
+#endif
     assert(published.st_nlink == 1);
     uint8_t received[sizeof(payload)];
     assert(read(fd, received, sizeof(received)) == sizeof(payload) - 1);
@@ -98,7 +90,7 @@ int main(int argc, char **argv) {
 
     scenario = PUBLISH;
     assert(create_file() == 0);
-    expect_published_inode();
+    expect_published_file();
     assert(unlinkat(root, destination, 0) == 0);
 
     scenario = FAIL_SYNC;
