@@ -154,6 +154,16 @@ fn test_contains_and_items() -> void {
 
 fn test_cycles_and_limits() -> void {
     match validate("{\"$schema\":\"" ++ DIALECT_2020_12 ++
+        "\",\"$ref\":\"#/$defs/missing\"}", "{}",
+    ) {
+        Err(SchemaError.UnresolvedRef(_)) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("unresolved reference was accepted")
+        },
+        Err(_) => fail("unresolved reference returned the wrong error"),
+    }
+    match validate("{\"$schema\":\"" ++ DIALECT_2020_12 ++
         "\",\"$id\":\"https://example.test/cycle\",\"$ref\":\"#\"}", "{}",
     ) {
         Err(SchemaError.CycleDetected(_)) => {},
@@ -258,6 +268,105 @@ fn test_bad_schema() -> void {
     }
 }
 
+fn test_more_keywords() -> void {
+    let dependencies = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"object\",\"dependentRequired\":{" ++
+    "\"credit_card\":[\"billing_address\"]}}"
+    expect_valid(dependencies,
+        "{\"credit_card\":\"4111\",\"billing_address\":\"home\"}",
+        "dependentRequired satisfied",
+    )
+    expect_invalid(dependencies, "{\"credit_card\":\"4111\"}",
+        "dependentRequired", "", "dependentRequired rejected",
+    )
+
+    let names = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"object\",\"propertyNames\":{\"pattern\":\"^[a-z]+$\"}}"
+    expect_valid(names, "{\"good\":1}", "propertyNames valid")
+    expect_invalid(names, "{\"Bad\":1}", "pattern", "/Bad",
+        "propertyNames rejected",
+    )
+
+    expect_invalid("false", "1", "false", "", "boolean false schema")
+
+    let nested_id = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"$id\":\"https://example.test/base/root.json\"," ++
+    "\"$defs\":{\"thing\":{\"$id\":\"child.json\",\"$anchor\":\"leaf\"," ++
+    "\"type\":\"string\",\"minLength\":2}}," ++
+    "\"properties\":{\"x\":{\"$ref\":\"child.json#leaf\"}}}"
+    expect_valid(nested_id, "{\"x\":\"ab\"}", "nested id and anchor valid")
+    expect_invalid(nested_id, "{\"x\":\"a\"}", "minLength", "/x",
+        "nested id and anchor rejected",
+    )
+
+    let ref_sibling = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"$defs\":{\"number\":{\"type\":\"integer\"}}," ++
+    "\"$ref\":\"#/$defs/number\",\"minimum\":2}"
+    expect_valid(ref_sibling, "2", "ref sibling valid")
+    expect_invalid(ref_sibling, "1", "minimum", "", "ref sibling enforced")
+
+    let integer_type = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":[\"integer\",\"null\"]}"
+    expect_valid(integer_type, "1.0", "integral JSON number")
+    expect_invalid(integer_type, "1.5", "type", "", "fractional number rejected")
+
+    let contains_zero = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"array\",\"contains\":{\"const\":9},\"minContains\":0}"
+    expect_valid(contains_zero, "[]", "minContains zero valid")
+
+    let unicode_length = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"string\",\"maxLength\":1}"
+    expect_valid(unicode_length, "\"🚀\"", "maxLength counts scalar values")
+
+    let one_of = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"oneOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]}"
+    expect_valid(one_of, "1.5", "oneOf single branch")
+    expect_invalid(one_of, "1", "oneOf", "", "oneOf multiple branches")
+
+    let enum_object = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"enum\":[{\"a\":1,\"b\":[true]}]}"
+    expect_valid(enum_object, "{\"b\":[true],\"a\":1}", "enum object order")
+
+    let multiple = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"number\",\"multipleOf\":0.25}"
+    expect_valid(multiple, "1.0", "multipleOf valid")
+    expect_invalid(multiple, "1.1", "multipleOf", "", "multipleOf rejected")
+
+    let cardinality = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"object\",\"minProperties\":2}"
+    expect_invalid(cardinality, "{\"a\":1}", "minProperties", "",
+        "minProperties rejected",
+    )
+
+    let max_items = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"array\",\"maxItems\":1}"
+    expect_invalid(max_items, "[1,2]", "maxItems", "", "maxItems rejected")
+
+    let unicode_pattern = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"type\":\"string\",\"pattern\":\"^\\\\p{Letter}+$\"}"
+    expect_valid(unicode_pattern, "\"πλ\"", "Unicode letter property")
+    expect_invalid(unicode_pattern, "\"πλ1\"", "pattern", "",
+        "Unicode letter property rejects digits",
+    )
+}
+
+fn test_pointer_escaping() -> void {
+    let schema = "{\"$schema\":\"" ++ DIALECT_2020_12 ++ "\"," ++
+    "\"properties\":{\"a/b\":{\"type\":\"integer\"}}}"
+    let report = validate(schema, "{\"a/b\":\"wrong\"}") catch |_| {
+        fail("pointer escaping schema error")
+        return
+    }
+    defer report.destroy()
+    let error = report.first_error() orelse {
+        fail("pointer escaping missing diagnostic")
+        return
+    }
+    expect_true(error.keyword == "type" && error.instance_path == "/a~1b" &&
+        error.schema_path == "/properties/a~1b/type", "JSON Pointer escaping",
+    )
+}
+
 fn main() -> i64 {
     test_assertions()
     test_composition_and_refs()
@@ -265,6 +374,8 @@ fn main() -> i64 {
     test_cycles_and_limits()
     test_dynamic_ref()
     test_bad_schema()
+    test_more_keywords()
+    test_pointer_escaping()
     println("dwu-013 validation PASS")
     return 0
 }

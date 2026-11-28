@@ -1,0 +1,214 @@
+//! DWU w1-013 acceptance gate for JSON Schema 2020-12.
+
+package dwu.w1_013
+
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.schema.json2020.{
+    Diagnostic,
+    SchemaError,
+    SchemaRegistry,
+    ValidationLimits,
+    ValidationReport,
+}
+
+fn fail(label: String) -> void {
+    println("FAIL: " ++ label)
+    assert_eq(0, 1)
+}
+
+fn expect_true(condition: bool, label: String) -> void {
+    if !condition {
+        fail(label)
+    }
+}
+
+fn read_fixture(fs: OsFs, name: String) -> String {
+    return fs.read_to_string("tests/dwu/013/fixtures/" ++ name, 1048576) catch |_| {
+        fail("could not read fixture " ++ name)
+        ""
+    }
+}
+
+fn has_error(report: ValidationReport, keyword: String, instance_path: String) -> bool {
+    let mut index = 0
+    while index < report.error_count() {
+        let error = report.error_at(index) orelse { break }
+        if error.keyword == keyword && error.instance_path == instance_path {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn validate_fixture(registry: SchemaRegistry, uri: String, instance: String) -> ValidationReport {
+    return registry.validate(uri, instance) catch |error| {
+        println(error.message())
+        fail("validation returned a schema error")
+        ValidationReport.from_errors(Vec[Diagnostic].create())
+    }
+}
+
+fn test_dialect(fs: OsFs) -> void {
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let dialect = read_fixture(fs, "dialect.json")
+    let uri = registry.add(dialect) catch |_| {
+        fail("pinned dialect fixture rejected")
+        ""
+    }
+    let valid = validate_fixture(registry, uri, "{\"ok\":true}")
+    expect_true(valid.is_valid(), "pinned vocabulary schema accepts instance")
+    valid.destroy()
+    let invalid = validate_fixture(registry, uri, "{\"ok\":false}")
+    expect_true(!invalid.is_valid(), "pinned vocabulary schema rejects instance")
+    invalid.destroy()
+
+    let unsupported = read_fixture(fs, "unsupported_dialect.json")
+    match registry.add(unsupported) {
+        Err(SchemaError.UnsupportedDialect(_)) => {},
+        Ok(_) => fail("unsupported dialect was accepted"),
+        Err(_) => fail("unsupported dialect returned the wrong error"),
+    }
+    let unknown = read_fixture(fs, "unknown_vocabulary.json")
+    match registry.add(unknown) {
+        Err(SchemaError.UnknownRequiredVocabulary(_)) => {},
+        Ok(_) => fail("unknown required vocabulary was accepted"),
+        Err(_) => fail("unknown vocabulary returned the wrong error"),
+    }
+}
+
+fn test_refs(fs: OsFs) -> void {
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let schema = read_fixture(fs, "refs.json")
+    let uri = registry.add(schema) catch |_| {
+        fail("refs fixture rejected")
+        ""
+    }
+    let valid = validate_fixture(registry, uri,
+        "{\"value\":1,\"next\":{\"value\":2,\"next\":{\"value\":3}}}",
+    )
+    expect_true(valid.is_valid(), "anchor and recursive ref valid")
+    valid.destroy()
+    let invalid = validate_fixture(registry, uri,
+        "{\"value\":1,\"next\":{\"value\":0}}",
+    )
+    expect_true(!invalid.is_valid() && has_error(invalid, "minimum", "/next/value"),
+        "nested anchor ref diagnostic",
+    )
+    invalid.destroy()
+    let extra = validate_fixture(registry, uri, "{\"value\":1,\"extra\":true}")
+    expect_true(!extra.is_valid() && has_error(extra, "false", "/extra"),
+        "recursive ref additionalProperties",
+    )
+    extra.destroy()
+}
+
+fn test_dynamic_ref(fs: OsFs) -> void {
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let base = read_fixture(fs, "dynamic_base.json")
+    let strict = read_fixture(fs, "dynamic_strict.json")
+    let _ = registry.add(base) catch |_| {
+        fail("dynamic base fixture rejected")
+        ""
+    }
+    let uri = registry.add(strict) catch |_| {
+        fail("dynamic strict fixture rejected")
+        ""
+    }
+    let valid = validate_fixture(registry, uri,
+        "{\"value\":1,\"children\":[{\"value\":2,\"children\":[]}]}",
+    )
+    expect_true(valid.is_valid(), "dynamic extension accepts nested nodes")
+    valid.destroy()
+    let invalid = validate_fixture(registry, uri,
+        "{\"value\":1,\"children\":[{\"value\":2,\"extra\":true}]}",
+    )
+    expect_true(!invalid.is_valid() &&
+        has_error(invalid, "false", "/children/0/extra"),
+        "dynamic extension rejects nested unevaluated property",
+    )
+    invalid.destroy()
+}
+
+fn test_unevaluated(fs: OsFs) -> void {
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let schema = read_fixture(fs, "unevaluated.json")
+    let uri = registry.add(schema) catch |_| {
+        fail("unevaluated fixture rejected")
+        ""
+    }
+    let valid = validate_fixture(registry, uri,
+        "{\"id\":7,\"name\":\"sample\",\"email\":\"a@b\",\"x-rank\":3}",
+    )
+    expect_true(valid.is_valid(), "unevaluatedProperties valid annotations")
+    valid.destroy()
+    let invalid = validate_fixture(registry, uri,
+        "{\"id\":7,\"name\":\"sample\",\"email\":\"a@b\",\"x-rank\":3,\"oops\":true}",
+    )
+    expect_true(!invalid.is_valid() && has_error(invalid, "false", "/oops"),
+        "unevaluatedProperties rejects unknown member",
+    )
+    invalid.destroy()
+    let dependent = validate_fixture(registry, uri, "{\"id\":7,\"email\":\"a@b\"}")
+    expect_true(!dependent.is_valid() && has_error(dependent, "false", "/email"),
+        "dependentSchemas does not evaluate without trigger",
+    )
+    dependent.destroy()
+}
+
+fn test_cycles_and_limits(fs: OsFs) -> void {
+    let mut registry = SchemaRegistry.create()
+    defer registry.destroy()
+    let cycle = read_fixture(fs, "cycle.json")
+    let cycle_uri = registry.add(cycle) catch |_| {
+        fail("cycle fixture rejected")
+        ""
+    }
+    match registry.validate(cycle_uri, "{}") {
+        Err(SchemaError.CycleDetected(_)) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("cycle fixture did not report a cycle")
+        },
+        Err(_) => fail("cycle fixture returned the wrong error"),
+    }
+
+    let limit_schema = read_fixture(fs, "ref_limit.json")
+    let limit_uri = registry.add(limit_schema) catch |_| {
+        fail("ref limit fixture rejected")
+        ""
+    }
+    let limits = ValidationLimits {
+        max_steps: 1000,
+        max_ref_depth: 2,
+        max_errors: 32,
+    }
+    match registry.validate_limited(limit_uri, "1", limits) {
+        Err(SchemaError.LimitExceeded) => {},
+        Ok(report) => {
+            report.destroy()
+            fail("bounded ref resolution did not stop")
+        },
+        Err(_) => fail("bounded ref resolution returned the wrong error"),
+    }
+}
+
+fn main() -> i64 {
+    let fs = OsFs.open(".") catch |_| {
+        fail("could not open repository root")
+        return 1
+    }
+    defer fs.destroy()
+    test_dialect(fs)
+    test_refs(fs)
+    test_dynamic_ref(fs)
+    test_unevaluated(fs)
+    test_cycles_and_limits(fs)
+    println("dwu-013 acceptance PASS")
+    return 0
+}
