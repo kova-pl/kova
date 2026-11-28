@@ -1,0 +1,221 @@
+package dwu.w1_007.writer_test
+
+import std.archive.tar.{TAR_BLOCK_BYTES, TarEntry, TarErr, TarReader, TarType, TarWriter,
+    tar_decode_header,
+}
+import std.bytes.{ByteBuffer, Bytes}
+import std.text.{repeat}
+
+fn require(condition: bool, message: String) -> void {
+    if !condition {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn bytes_of(value: String) -> Result[ByteBuffer, TarErr] {
+    let data = Bytes.from_str(value) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(data)
+}
+
+fn binary_payload() -> Result[ByteBuffer, TarErr] {
+    let data = Bytes.with_capacity(8) catch |_| { return Err(TarErr.OutOfMemory) }
+    let mut index = 0
+    while index < 8 {
+        data.push_byte((index * 37) as u8) catch |_| {
+            data.destroy()
+            return Err(TarErr.OutOfMemory)
+        }
+        index += 1
+    }
+    return Ok(data)
+}
+
+fn test_ustar_roundtrip() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let payload = try binary_payload()
+    let mut file = try TarEntry.regular("bin/payload.bin", payload)
+    file.mtime = 1700000000
+    try writer.add(file)
+    file.destroy()
+    let empty_data = try bytes_of("")
+    let empty = try TarEntry.regular("empty.txt", empty_data)
+    try writer.add(empty)
+    empty.destroy()
+    let directory = try TarEntry.directory("nested")
+    try writer.add(directory)
+    directory.destroy()
+    let symlink = try TarEntry.symlink("latest", "opt/kova/releases/2026.11.28")
+    try writer.add(symlink)
+    symlink.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    require(archive.len() % TAR_BLOCK_BYTES == 0, "writer output uses 512-byte records")
+    require(archive.len() >= 1024, "writer emits end blocks")
+
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let first_entry = first orelse {
+        require(false, "missing regular round-trip entry")
+        return Ok(void)
+    }
+    require(first_entry.path == "bin/payload.bin" && first_entry.size == 8, "regular path/size")
+    require(first_entry.data.at(0) == Some(0 as u8) && first_entry.data.at(7) == Some(3 as u8),
+        "binary payload round-trip",
+    )
+    first_entry.destroy()
+    let second = try reader.next()
+    let second_entry = second orelse {
+        require(false, "missing empty round-trip entry")
+        return Ok(void)
+    }
+    require(second_entry.path == "empty.txt" && second_entry.size == 0, "empty file round-trip")
+    second_entry.destroy()
+    let third = try reader.next()
+    let third_entry = third orelse {
+        require(false, "missing directory round-trip entry")
+        return Ok(void)
+    }
+    require(third_entry.kind == TarType.Directory, "directory round-trip")
+    third_entry.destroy()
+    let fourth = try reader.next()
+    let fourth_entry = fourth orelse {
+        require(false, "missing symlink round-trip entry")
+        return Ok(void)
+    }
+    require(fourth_entry.kind == TarType.Symlink &&
+        fourth_entry.link_path == "opt/kova/releases/2026.11.28", "symlink round-trip",
+    )
+    fourth_entry.destroy()
+    require(match try reader.next() { None => true, _ => false }, "round-trip EOF")
+    return Ok(void)
+}
+
+fn test_pax_roundtrip() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let long_path = repeat("long-segment/", 30) ++ "payload.bin"
+    let payload = try bytes_of("pax")
+    let mut file = try TarEntry.regular(long_path, payload)
+    file.mtime = 1700000000
+    file.mtime_nsec = 123456789
+    try writer.add(file)
+    file.destroy()
+    let symlink = try TarEntry.symlink("link-to-long", repeat("target/", 20) ++ "end")
+    try writer.add(symlink)
+    symlink.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+
+    let block = archive.slice(0, TAR_BLOCK_BYTES) catch |_| { return Err(TarErr.OutOfMemory) }
+    defer block.destroy()
+    let first_header = try tar_decode_header(block)
+    require(first_header.kind == TarType.PaxExtended, "long path emits a PAX x header")
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let first_entry = first orelse {
+        require(false, "missing PAX round-trip entry")
+        return Ok(void)
+    }
+    require(first_entry.path == long_path, "long path PAX round-trip")
+    require(first_entry.mtime == 1700000000 && first_entry.mtime_nsec == 123456789,
+        "high-resolution mtime PAX round-trip",
+    )
+    first_entry.destroy()
+    let second = try reader.next()
+    let second_entry = second orelse {
+        require(false, "missing long symlink round-trip entry")
+        return Ok(void)
+    }
+    require(second_entry.kind == TarType.Symlink &&
+        second_entry.link_path == repeat("target/", 20) ++ "end", "long linkpath PAX round-trip",
+    )
+    second_entry.destroy()
+    require(match try reader.next() { None => true, _ => false }, "PAX round-trip EOF")
+    return Ok(void)
+}
+
+fn test_global_pax() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    try writer.add_global("mtime", "1700000100.250000000")
+    let data = try bytes_of("ok")
+    let entry = try TarEntry.regular("global-time.txt", data)
+    try writer.add(entry)
+    entry.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let next = try reader.next()
+    let value = next orelse {
+        require(false, "missing global PAX entry")
+        return Ok(void)
+    }
+    require(value.mtime == 1700000100 && value.mtime_nsec == 250000000,
+        "writer global PAX applies to following entries",
+    )
+    value.destroy()
+    require(match try reader.next() { None => true, _ => false }, "global PAX EOF")
+    return Ok(void)
+}
+
+fn test_empty_archive() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    require(archive.len() == 1024, "empty archive is two zero blocks")
+    let mut reader = TarReader.create(archive)
+    require(match try reader.next() { None => true, _ => false }, "empty archive EOF")
+    return Ok(void)
+}
+
+fn test_writer_rejections() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let mut entry = try TarEntry.directory("bad")
+    entry.mtime_nsec = 1000000000
+    let rejected = match writer.add(entry) {
+        Err(TarErr.InvalidSize) => true,
+        _ => false,
+    }
+    entry.destroy()
+    require(rejected, "writer rejects invalid nanosecond metadata")
+    let inconsistent_data = try bytes_of("x")
+    let mut inconsistent = try TarEntry.regular("inconsistent.bin", inconsistent_data)
+    inconsistent.size = 99
+    let second = match writer.add(inconsistent) {
+        Err(TarErr.InvalidSize) => true,
+        _ => false,
+    }
+    inconsistent.destroy()
+    require(second, "writer rejects inconsistent declared size")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let first = match test_ustar_roundtrip() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let second = match test_pax_roundtrip() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let third = match test_global_pax() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fourth = match test_empty_archive() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fifth = match test_writer_rejections() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth, "writer test failed")
+    println("dwu w1-007 writer PASS")
+    return 0
+}
