@@ -1438,11 +1438,12 @@ class Solver:
 
     def _source_leaf(self, source: _Source, target: str) -> Incompatibility:
         versions = self._source_versions(source, target)
+        target_term = Term(target, versions, positive=False)
         terms: tuple[Term, ...]
         if source.kind == "root":
             terms = (
                 Term(_ROOT, (_ROOT,), positive=True),
-                Term(target, versions, positive=True),
+                target_term,
             )
         elif source.kind == "dependency":
             terms = (
@@ -1451,10 +1452,10 @@ class Solver:
                     (source.version or _ROOT,),
                     positive=True,
                 ),
-                Term(target, versions, positive=True),
+                target_term,
             )
         else:
-            terms = (Term(target, versions, positive=True),)
+            terms = (target_term,)
         return Incompatibility(
             kind=source.kind + "_requirement",
             message=self._source_message(source, target),
