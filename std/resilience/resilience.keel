@@ -305,11 +305,10 @@ pub fn retry_when[T, E](policy: RetryPolicy,
     }
 }
 
-// Context-governed selective retry: reads `RESILIENCE_POLICY`, sticky cancel,
-// and `context.deadline` without hiding the retry boundary from callers.
 @no_alloc @no_suspend @effects_of(op)
-pub fn retry_in_context[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+fn run_context_retry[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
     op: fn(i64) -> Result[T, E],
+    fallback: Option[T],
 ) -> Result[T, E] {
     let policy = current_policy()
     if policy.mode == FallbackMode.FailFast {
@@ -327,11 +326,25 @@ pub fn retry_in_context[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
                 let next_delay = policy.retry.delay_for_attempt(attempt)
                 attempt += 1
                 if attempt >= limit || !budget_allows_delay_ms(next_delay) {
+                    if let Some(value) = fallback {
+                        if policy.mode == FallbackMode.AllowFallback && !is_canceled() {
+                            return Ok(value)
+                        }
+                    }
                     return Err(err)
                 }
             },
         }
     }
+}
+
+// Context-governed selective retry: reads `RESILIENCE_POLICY`, sticky cancel,
+// and `context.deadline` without hiding the retry boundary from callers.
+@no_alloc @no_suspend @effects_of(op)
+pub fn retry_in_context[T, E](should_retry: @no_alloc @no_suspend fn(E) -> bool,
+    op: fn(i64) -> Result[T, E],
+) -> Result[T, E] {
+    return run_context_retry[T, E](should_retry, op, None)
 }
 
 // Value-fallback combinator with full `@effects_of(op)` forwarding.
@@ -340,17 +353,7 @@ pub fn execute_with_fallback[T, E](should_retry: @no_alloc @no_suspend fn(E) -> 
     fallback_value: T,
     op: fn(i64) -> Result[T, E],
 ) -> Result[T, E] {
-    let mode = current_policy().mode
-    return match retry_in_context[T, E](should_retry, op) {
-        Ok(value) => Ok(value),
-        Err(err) => {
-            if mode == FallbackMode.AllowFallback && !is_canceled() && should_retry(err) {
-                Ok(fallback_value)
-            } else {
-                Err(err)
-            }
-        },
-    }
+    return run_context_retry[T, E](should_retry, op, Some(fallback_value))
 }
 
 // Explicit mechanism + context policy combinator: runs `op` under the scoped
