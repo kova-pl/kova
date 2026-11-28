@@ -88,10 +88,7 @@ fn build_spawn(args: i64, env: i64, cwd: String, input: i64, output: i64, errors
 
 fn build_wait(process: i64) -> i64 {
     let status = unsafe { keel_bytes_create_owned(8) }
-    if status == 0 {
-        let _wait = unsafe { keel_host_wait(process, keel_bytes_data(status)) }
-        return -1
-    }
+    if status == 0 { return -1 }
     let mut code = -1
     if unsafe { keel_host_wait(process, keel_bytes_data(status)) } == 0 {
         code = unsafe { ptr_load[i64](build_bytes_address(status), 0) }
@@ -148,21 +145,37 @@ fn build_step_depends(step: BuildStep, dependency: i64) {
     let _dependency = ivec_push(step.dependencies, dependency)
 }
 
+fn build_output_conflict(paths: i64, path: String) -> bool {
+    let mut i = 0
+    while i < svec_len(paths) {
+        let previous = svec_get(paths, i)
+        if !str_eq(build_relative(previous, path), "") || !str_eq(build_relative(path, previous), "") { return true }
+        i += 1
+    }
+    return false
+}
+
 fn build_steps_add(graph: BuildDag, step: BuildStep) -> i64 {
     let id = svec_len(graph.names)
     if str_eq(step.name, "") || build_string_index(graph.names, step.name) >= 0 {
         let _error = svec_push(graph.errors, "invalid or duplicate build step " ++ step.name)
         return -1
     }
+    let paths = svec_new()
     let mut i = 0
     while i < svec_len(step.outputs) {
         let path = svec_get(step.outputs, i)
         let logical = build_normal_path(build_path(step.cwd, path))
-        if !build_workspace_name(path) || build_string_index(graph.outputs, logical) >= 0 {
+        if !build_workspace_name(path) || build_output_conflict(graph.outputs, logical) || build_output_conflict(paths, logical) {
             let _error = svec_push(graph.errors, "invalid or conflicting step output " ++ path)
             return -1
         }
-        let _output = svec_push(graph.outputs, logical)
+        let _output = svec_push(paths, logical)
+        i += 1
+    }
+    i = 0
+    while i < svec_len(paths) {
+        let _output = svec_push(graph.outputs, svec_get(paths, i))
         i += 1
     }
     graph.steps.push(step)
@@ -264,7 +277,7 @@ fn build_cas_path(hot: String, digest: String) -> String {
 }
 
 fn build_action_path(hot: String, key: String) -> String {
-    return build_path(hot, "ac/" ++ str_slice(key, 0, 2) ++ "/" ++ key ++ ".kovar")
+    return build_path(hot, "ac/" ++ str_slice(key, 0, 2) ++ "/" ++ key)
 }
 
 fn build_output_mode(step: BuildStep) -> u64 {
@@ -274,7 +287,15 @@ fn build_output_mode(step: BuildStep) -> u64 {
 
 fn build_restore_action(step: BuildStep, zones: BuildCacheZones, key: String) -> String {
     let path = build_action_path(zones.hot_exec, key)
-    let record = build_read_text_file(path, 1048576)
+    let packs = build_base_packs(zones)
+    let mut record = build_read_text_file(path, 1048576)
+    if str_eq(record, "") {
+        let data = build_base_lookup(packs, build_relative(zones.hot_exec, path))
+        if data != 0 {
+            if build_bytes_len(data) <= 1048576 { record = build_byte_text(data, 0, build_bytes_len(data)) }
+            build_bytes_drop(data)
+        }
+    }
     let rows = build_strings(record, 10)
     let count = svec_len(step.outputs)
     if svec_len(rows) != count + 1 || !str_eq(svec_get(rows, 0), "kovar.action.outputs.v1") { return "" }
@@ -283,11 +304,19 @@ fn build_restore_action(step: BuildStep, zones: BuildCacheZones, key: String) ->
         let digest = svec_get(rows, i + 1)
         if !build_hex_digest(digest, 64) { return "" }
         let source = build_cas_path(zones.hot_exec, digest)
-        let data = build_read_file(source, BUILD_CACHE_MAX_FILE)
-        if data == 0 { return "" }
-        let matches = str_eq(build_blake3(data), digest)
-        build_bytes_drop(data)
-        if !matches { return "" }
+        let mut data = build_read_file(source, BUILD_CACHE_MAX_FILE)
+        if data == 0 {
+            data = build_base_lookup(packs, build_relative(zones.hot_exec, source))
+            if data == 0 { return "" }
+            let valid = str_eq(build_blake3(data), digest)
+            let staged = if valid { build_publish_bytes(source, data, true, 292) } else { "digest mismatch" }
+            build_bytes_drop(data)
+            if !str_eq(staged, "") { return "" }
+        } else {
+            let matches = str_eq(build_blake3(data), digest)
+            build_bytes_drop(data)
+            if !matches { return "" }
+        }
         i += 1
     }
     i = 0
@@ -425,4 +454,148 @@ fn build_default_step(graph: BuildDag, compiler: String, root: String, source: S
         let _output = svec_push(step.outputs, output)
     }
     return build_steps_add(graph, step)
+}
+
+struct BuildProjectPlan {
+    graph: BuildDag,
+    target: i64,
+    error: String,
+}
+
+fn build_plan_default(root: String, compiler: String, options: BuildOptions, command: String) -> BuildProjectPlan {
+    let graph = build_dag()
+    let triple = options.target.triple
+    if str_eq(command, "test") {
+        let all = build_step_new("test", "aggregate", root, true)
+        let files = build_read_directory(build_path(root, "tests"))
+        let mut i = 0
+        while i < svec_len(files.names) {
+            let name = svec_get(files.names, i)
+            if (build_ends(name, "_test.kova") || build_ends(name, "_test.keel")) &&
+                build_file_stat(build_path(root, "tests/" ++ name)).kind == 1 {
+                let id = build_default_step(graph, compiler, root, "tests/" ++ name, name, "test", triple)
+                build_step_depends(all, id)
+            }
+            i += 1
+        }
+        let id = build_steps_add(graph, all)
+        return BuildProjectPlan { graph: graph, target: id, error: "" }
+    }
+    let main = build_source_path(root, "src/main")
+    let lib = build_source_path(root, "src/lib")
+    let mut kind = "exe"
+    let mut source = main
+    if build_file_stat(main).kind != 1 {
+        kind = "lib"
+        source = lib
+    }
+    if build_file_stat(source).kind != 1 {
+        return BuildProjectPlan { graph: graph, target: -1, error: "no src/main.kova or src/lib.kova at " ++ root }
+    }
+    let doc = build_read_manifest(root, "mod")
+    if !str_eq(doc.error, "") { return BuildProjectPlan { graph: graph, target: -1, error: doc.error } }
+    let name = build_field_text(doc.data, doc.root, "name")
+    let target = build_default_step(graph, compiler, root, build_relative(root, source), name, kind, triple)
+    return BuildProjectPlan { graph: graph, target: target, error: "" }
+}
+
+struct BuildScriptArguments {
+    strings: i64,
+    words: i64,
+    next: i64,
+    error: String,
+}
+
+fn build_script_arguments(script: BuildScriptTokens, first: i64) -> BuildScriptArguments {
+    let strings = svec_new()
+    let words = svec_new()
+    let kinds = script.kinds
+    let tokens = script.tokens
+    let mut pos = first
+    let mut depth = 1
+    while pos < svec_len(tokens) && depth > 0 {
+        let kind = ivec_get(kinds, pos)
+        let token = svec_get(tokens, pos)
+        if kind == 34 { let _string = svec_push(strings, token) }
+        else if kind == 0 { let _word = svec_push(words, token) }
+        else if kind == 40 { depth += 1 }
+        else if kind == 41 { depth -= 1 }
+        pos += 1
+    }
+    return BuildScriptArguments { strings: strings, words: words, next: pos,
+        error: if depth == 0 { "" } else { "unterminated build call" } }
+}
+
+fn build_script_binding(script: BuildScriptTokens, receiver: i64) -> String {
+    if receiver >= 3 && str_eq(svec_get(script.tokens, receiver - 1), "=") &&
+        str_eq(svec_get(script.tokens, receiver - 3), "let") { return svec_get(script.tokens, receiver - 2) }
+    return ""
+}
+
+fn build_plan_script(root: String, compiler: String, options: BuildOptions, host: String) -> BuildProjectPlan {
+    let path = build_project_file(root, "script")
+    let graph = build_dag()
+    let script = build_validate_script(build_read_text_file(path, 16777216), path)
+    let mut error = script.error
+    let mut target = -1
+    let bindings = svec_new()
+    let binding_steps = ivec_new()
+    let install = build_step_new("install", "aggregate", root, true)
+    let mut i = 0
+    while i < svec_len(script.tokens) && str_eq(error, "") {
+        let token = svec_get(script.tokens, i)
+        if ivec_get(script.kinds, i) == 0 && build_one_of(token, "if|else|match|for|while") {
+            error = "BuildEvalDomain: unsupported computed build expression " ++ token
+        }
+        if i + 3 < svec_len(script.tokens) && ivec_get(script.kinds, i) == 0 &&
+            ivec_get(script.kinds, i + 1) == 46 && ivec_get(script.kinds, i + 2) == 0 && ivec_get(script.kinds, i + 3) == 40 {
+            let method = svec_get(script.tokens, i + 2)
+            let args = build_script_arguments(script, i + 4)
+            error = args.error
+            let mut id = -1
+            let bound = build_string_index(bindings, token)
+            if build_one_of(method, "add_exe|add_lib|add_test|add_benchmark") {
+                if svec_len(args.strings) != 2 || !build_package_name(svec_get(args.strings, 0)) ||
+                    !build_workspace_name(svec_get(args.strings, 1)) {
+                    error = "BuildEvalDomain: build artifacts require a literal name and workspace path"
+                } else {
+                    let kind = if str_eq(method, "add_exe") { "exe" } else if str_eq(method, "add_lib") { "lib" }
+                        else if str_eq(method, "add_test") { "test" } else { "bench" }
+                    let triple = if build_string_index(args.words, "host") >= 0 { host } else { options.target.triple }
+                    id = build_default_step(graph, compiler, root, svec_get(args.strings, 1), svec_get(args.strings, 0), kind, triple)
+                    if target < 0 { target = id }
+                }
+            } else if str_eq(method, "step") && svec_len(args.strings) > 0 {
+                id = build_steps_add(graph, build_step_new(svec_get(args.strings, 0), "aggregate", root, true))
+            } else if str_eq(method, "install_artifact") || (str_eq(method, "depend_on") && bound >= 0) {
+                let dependency = build_string_index(bindings, svec_get(args.words, 0))
+                if dependency < 0 { error = "BuildEvalDomain: unknown artifact dependency" }
+                else {
+                    let consumer = if str_eq(method, "install_artifact") { install }
+                        else { build_dag_step(graph, ivec_get(binding_steps, bound)) }
+                    build_step_depends(consumer, ivec_get(binding_steps, dependency))
+                }
+            } else if str_eq(method, "add_arg") && bound >= 0 && svec_len(args.strings) == 1 {
+                let step = build_dag_step(graph, ivec_get(binding_steps, bound))
+                let _arg = svec_push(step.args, svec_get(args.strings, 0))
+            } else {
+                error = "BuildEvalDomain: unsupported build operation " ++ method
+            }
+            if id >= 0 {
+                let binding = build_script_binding(script, i)
+                if !str_eq(binding, "") {
+                    if build_string_index(bindings, binding) >= 0 { error = "duplicate build binding " ++ binding }
+                    else {
+                        let _binding = svec_push(bindings, binding)
+                        let _id = ivec_push(binding_steps, id)
+                    }
+                }
+            }
+            i = args.next
+        } else { i += 1 }
+    }
+    if str_eq(error, "") && ivec_len(install.dependencies) > 0 { target = build_steps_add(graph, install) }
+    if str_eq(error, "") && svec_len(graph.errors) > 0 { error = svec_get(graph.errors, 0) }
+    if str_eq(error, "") && target < 0 { error = "build script declares no target" }
+    return BuildProjectPlan { graph: graph, target: target, error: error }
 }
