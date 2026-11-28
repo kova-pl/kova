@@ -78,6 +78,18 @@ def check_basic(temp):
         assert label == text
 
 
+def check_base_controls(temp):
+    fixture = FIXTURES / "ui_base_controls.keel"
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    source = temp / "base.keel"
+    source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
+    diagnostics = json.loads(compile_source(
+        "check", source, "--format=json", expected=1
+    ))["diagnostics"]
+    assert [d["code"] for d in diagnostics] == ["E0906"], diagnostics
+
+
 def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.keel"
     source.write_text("""import x.ui
@@ -341,6 +353,7 @@ def check_unrepresentable(temp):
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
+    check_base_controls(temp)
     check_flex_boundaries(temp)
     check_color_tokens(temp)
     check_call_spans(temp)
