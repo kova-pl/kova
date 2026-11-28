@@ -18,11 +18,15 @@ struct DecodedLiteral {
 
 pub struct HpackDecoder {
     table: DynamicTable,
+    required_update_max: i64,
 }
 
 impl HpackDecoder {
     pub fn create(max_table_size: i64) -> HpackDecoder {
-        return HpackDecoder { table: DynamicTable.create(max_table_size) }
+        return HpackDecoder {
+            table: DynamicTable.create(max_table_size),
+            required_update_max: -1,
+        }
     }
 
     pub fn max_table_size(self) -> i64 { return self.table.max_size() }
@@ -35,7 +39,12 @@ impl HpackDecoder {
     ) -> Option[HeaderField] { return self.table.dynamic_entry(index) }
 
     pub fn set_table_limit(mut self, limit: i64) -> Result[void, HpackErr] {
-        return self.table.set_limit(limit)
+        let previous = self.table.max_size()
+        try self.table.set_limit(limit)
+        if self.table.max_size() < previous {
+            self.required_update_max = self.table.max_size()
+        }
+        return Ok(void)
     }
 
     fn decode_string(mut self, block: ByteString, offset: i64) -> Result[DecodedString, HpackErr] {
@@ -111,6 +120,12 @@ impl HpackDecoder {
     // Decode one complete header block. Dynamic table size updates are accepted
     // only before the first header field, as required by RFC 7541 section 4.2.
     pub fn decode(mut self, block: ByteString) -> Result[Vec[DecodedHeader], HpackErr] {
+        if self.required_update_max >= 0 {
+            let first = (block.at(0) orelse 0) as i64
+            if (first & 224) != 32 {
+                return Err(HpackErr.InvalidTableSizeUpdate)
+            }
+        }
         let output = Vec[DecodedHeader].create()
         let mut offset = 0
         let mut saw_header = false
@@ -161,10 +176,15 @@ impl HpackDecoder {
                     output.destroy()
                     return Err(error)
                 }
+                if self.required_update_max >= 0 && update.value > self.required_update_max {
+                    output.destroy()
+                    return Err(HpackErr.InvalidTableSizeUpdate)
+                }
                 self.table.set_max_size(update.value) catch |error| {
                     output.destroy()
                     return Err(error)
                 }
+                self.required_update_max = -1
                 offset = update.next
             } else {
                 let representation = if (first & 16) != 0 {
