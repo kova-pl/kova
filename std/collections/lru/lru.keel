@@ -1,0 +1,382 @@
+//! Bounded least-recently-used cache with explicit ownership handoff.
+//!
+//! Keys must be immutable hash keys. Values are copied shallowly by the
+//! ordinary `put` path, so their memory scope must outlive the cache. The
+//! `Evacuable` path is available for values that intentionally cross from a
+//! short-lived scratch island into the cache's destination scope.
+
+package std.collections.lru
+
+import std.collections.{HashMap, HashKey, Vec}
+
+pub struct LruEntry[K, V] {
+    pub key: K,
+    pub value: V,
+}
+
+struct LruNode[K, V] {
+    key: K,
+    value: V,
+    newer: i64,
+    older: i64,
+}
+
+// Copies alias the same hash index and node arena. Use one cache serially,
+// destroy it once, and keep every admitted key/value alive for the cache's
+// lifetime. lookup, promotion, insertion, removal, and eviction are O(1)
+// expected time.
+pub struct LruCache[K, V] {
+    index: HashMap[K, i64],
+    nodes: Vec[LruNode[K, V]],
+    free: Vec[i64],
+    newest: i64,
+    oldest: i64,
+    capacity: i64,
+}
+
+impl[K: HashKey, V] LruCache[K, V] {
+    pub fn new(capacity: i64) -> LruCache[K, V] {
+        return LruCache[K, V].with_capacity(capacity)
+    }
+
+    pub fn create(capacity: i64) -> LruCache[K, V] {
+        return LruCache[K, V].with_capacity(capacity)
+    }
+
+    pub fn with_capacity(capacity: i64) -> LruCache[K, V] {
+        assert_msg(capacity >= 0, "LruCache capacity must be nonnegative")
+        return LruCache[K, V] {
+            index: HashMap[K, i64].with_capacity(capacity),
+            nodes: Vec[LruNode[K, V]].with_capacity(capacity),
+            free: Vec[i64].with_capacity(capacity),
+            newest: -1,
+            oldest: -1,
+            capacity: capacity,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.index.len()
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.capacity
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.index.is_empty()
+    }
+
+    pub fn is_arena_backed(self) -> bool {
+        return self.index.is_arena_backed() || self.nodes.is_arena_backed() ||
+        self.free.is_arena_backed()
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        return self.index.contains(key)
+    }
+
+    fn unlink(mut self, index: i64) -> void {
+        let mut node = self.nodes.index_get(index)
+        if node.newer >= 0 {
+            let mut newer_node = self.nodes.index_get(node.newer)
+            newer_node.older = node.older
+            self.nodes.index_set(node.newer, newer_node)
+        } else {
+            self.newest = node.older
+        }
+        if node.older >= 0 {
+            let mut older_node = self.nodes.index_get(node.older)
+            older_node.newer = node.newer
+            self.nodes.index_set(node.older, older_node)
+        } else {
+            self.oldest = node.newer
+        }
+        node.newer = -1
+        node.older = -1
+        self.nodes.index_set(index, node)
+    }
+
+    fn link_newest(mut self, index: i64) -> void {
+        let mut node = self.nodes.index_get(index)
+        node.newer = -1
+        node.older = self.newest
+        if self.newest >= 0 {
+            let mut newest_node = self.nodes.index_get(self.newest)
+            newest_node.newer = index
+            self.nodes.index_set(self.newest, newest_node)
+        } else {
+            self.oldest = index
+        }
+        self.nodes.index_set(index, node)
+        self.newest = index
+    }
+
+    fn promote(mut self, index: i64) -> void {
+        if self.newest == index {
+            return
+        }
+        self.unlink(index)
+        self.link_newest(index)
+    }
+
+    fn acquire(mut self, key: K, value: V) -> i64 {
+        let node = LruNode[K, V] {
+            key: key,
+            value: value,
+            newer: -1,
+            older: -1,
+        }
+        match self.free.pop() {
+            Some(index) => {
+                self.nodes.index_set(index, node)
+                return index
+            },
+            None => {
+                let index = self.nodes.len()
+                self.nodes.push(node)
+                return index
+            },
+        }
+    }
+
+    fn detach(mut self, index: i64) -> LruEntry[K, V] {
+        let node = self.nodes.index_get(index)
+        self.unlink(index)
+        let _ = self.index.remove(node.key)
+        self.free.push(index)
+        return LruEntry[K, V] { key: node.key, value: node.value }
+    }
+
+    fn detach_oldest(mut self) -> LruEntry[K, V] {
+        assert_msg(self.oldest >= 0, "LruCache eviction requires a live entry")
+        return self.detach(self.oldest)
+    }
+
+    // Returns the replaced pair when key already exists. Otherwise returns the
+    // LRU pair when admission evicts, the offered pair for a zero-capacity
+    // cache, or None when the pair was admitted without displacing another.
+    pub fn put(mut self, key: K, value: V) -> Option[LruEntry[K, V]] {
+        if self.capacity == 0 {
+            return Some(LruEntry[K, V] { key: key, value: value })
+        }
+        match self.index.get(key) {
+            Some(index) => {
+                let mut node = self.nodes.index_get(index)
+                let replaced = LruEntry[K, V] { key: node.key, value: node.value }
+                node.value = value
+                self.nodes.index_set(index, node)
+                self.promote(index)
+                return Some(replaced)
+            },
+            None => {
+                let mut displaced: Option[LruEntry[K, V]] = None
+                if self.len() >= self.capacity {
+                    displaced = Some(self.detach_oldest())
+                }
+                let index = self.acquire(key, value)
+                let stored_key = self.nodes.index_get(index).key
+                let _ = self.index.insert(stored_key, index)
+                self.link_newest(index)
+                return displaced
+            },
+        }
+    }
+
+    pub fn insert(mut self, key: K, value: V) -> Option[LruEntry[K, V]] {
+        return self.put(key, value)
+    }
+
+    pub fn get(mut self, key: K) -> Option[V] {
+        match self.index.get(key) {
+            Some(index) => {
+                self.promote(index)
+                return Some(self.nodes.index_get(index).value)
+            },
+            None => { return None },
+        }
+    }
+
+    pub fn get_entry(mut self, key: K) -> Option[LruEntry[K, V]] {
+        match self.index.get(key) {
+            Some(index) => {
+                self.promote(index)
+                let node = self.nodes.index_get(index)
+                return Some(LruEntry[K, V] { key: node.key, value: node.value })
+            },
+            None => { return None },
+        }
+    }
+
+    pub fn peek(self, key: K) -> Option[V] {
+        match self.index.get(key) {
+            Some(index) => { return Some(self.nodes.index_get(index).value) },
+            None => { return None },
+        }
+    }
+
+    pub fn peek_entry(self, key: K) -> Option[LruEntry[K, V]] {
+        match self.index.get(key) {
+            Some(index) => {
+                let node = self.nodes.index_get(index)
+                return Some(LruEntry[K, V] { key: node.key, value: node.value })
+            },
+            None => { return None },
+        }
+    }
+
+    pub fn peek_newest(self) -> Option[LruEntry[K, V]] {
+        if self.newest < 0 {
+            return None
+        }
+        let node = self.nodes.index_get(self.newest)
+        return Some(LruEntry[K, V] { key: node.key, value: node.value })
+    }
+
+    pub fn peek_oldest(self) -> Option[LruEntry[K, V]] {
+        if self.oldest < 0 {
+            return None
+        }
+        let node = self.nodes.index_get(self.oldest)
+        return Some(LruEntry[K, V] { key: node.key, value: node.value })
+    }
+
+    pub fn remove(mut self, key: K) -> Option[LruEntry[K, V]] {
+        match self.index.get(key) {
+            Some(index) => { return Some(self.detach(index)) },
+            None => { return None },
+        }
+    }
+
+    pub fn put_with(mut self, key: K, value: V, release: fn(K, V) -> void) -> bool {
+        match self.put(key, value) {
+            Some(entry) => {
+                release(entry.key, entry.value)
+                return true
+            },
+            None => return false,
+        }
+    }
+
+    pub fn remove_with(mut self, key: K, release: fn(K, V) -> void) -> bool {
+        match self.remove(key) {
+            Some(entry) => {
+                release(entry.key, entry.value)
+                return true
+            },
+            None => return false,
+        }
+    }
+
+    pub fn clear(mut self) -> void {
+        self.index.clear()
+        self.nodes.clear()
+        self.free.clear()
+        self.newest = -1
+        self.oldest = -1
+    }
+
+    pub fn clear_with(mut self, release: fn(K, V) -> void) -> void {
+        let mut index = self.newest
+        while index >= 0 {
+            let node = self.nodes.index_get(index)
+            release(node.key, node.value)
+            index = node.older
+        }
+        self.clear()
+    }
+
+    // Returns every live pair in MRU-to-oldest order and resets the cache.
+    pub fn drain(mut self) -> Vec[LruEntry[K, V]] {
+        let output = Vec[LruEntry[K, V]].with_capacity(self.len())
+        let mut index = self.newest
+        while index >= 0 {
+            let node = self.nodes.index_get(index)
+            output.push(LruEntry[K, V] { key: node.key, value: node.value })
+            index = node.older
+        }
+        self.clear()
+        return output
+    }
+
+    pub fn destroy(self) -> void {
+        let index = self.index
+        let nodes = self.nodes
+        let free = self.free
+        index.destroy()
+        nodes.destroy()
+        free.destroy()
+    }
+
+    pub fn destroy_with(self, release: fn(K, V) -> void) -> void {
+        self.clear_with(release)
+        self.destroy()
+    }
+}
+
+// Explicit deep-copy contract for values crossing from a temporary island into
+// a cache destination scope. Implementations must allocate any owned payload
+// in the active destination memory scope; scalar values simply return self.
+pub trait Evacuable {
+    fn evacuate_for_cache(self) -> Self
+}
+
+impl Evacuable for i64 {
+    fn evacuate_for_cache(self) -> i64 { return self }
+}
+
+impl Evacuable for i32 {
+    fn evacuate_for_cache(self) -> i32 { return self }
+}
+
+impl Evacuable for u32 {
+    fn evacuate_for_cache(self) -> u32 { return self }
+}
+
+impl Evacuable for u64 {
+    fn evacuate_for_cache(self) -> u64 { return self }
+}
+
+impl Evacuable for usize {
+    fn evacuate_for_cache(self) -> usize { return self }
+}
+
+impl Evacuable for isize {
+    fn evacuate_for_cache(self) -> isize { return self }
+}
+
+impl Evacuable for bool {
+    fn evacuate_for_cache(self) -> bool { return self }
+}
+
+impl Evacuable for f64 {
+    fn evacuate_for_cache(self) -> f64 { return self }
+}
+
+impl Evacuable for String {
+    fn evacuate_for_cache(self) -> String {
+        // Re-materialize island-backed text in the active destination scope.
+        return self ++ ""
+    }
+}
+
+impl[T: Evacuable] Evacuable for Vec[T] {
+    fn evacuate_for_cache(self) -> Vec[T] {
+        let output = Vec[T].with_capacity(self.len())
+        let mut index = 0
+        while index < self.len() {
+            output.push(self.index_get(index).evacuate_for_cache())
+            index += 1
+        }
+        return output
+    }
+}
+
+impl[K: HashKey, V: Evacuable] LruCache[K, V] {
+    // The key contract already requires a stable value key. The value is
+    // explicitly deep-copied into the cache's active destination scope before
+    // admission, so a destroyed scratch source cannot leave a dangling entry.
+    pub fn put_evacuated(mut self, key: K, value: V) -> Option[LruEntry[K, V]] {
+        return self.put(key, value.evacuate_for_cache())
+    }
+}
