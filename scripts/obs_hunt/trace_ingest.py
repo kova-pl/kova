@@ -51,8 +51,9 @@ def validate_trace(trace):
         if (not isinstance(event, dict) or set(event) != _EVENT_FIELDS
                 or not all(_string(event[key]) for key in ("id", "task", "kind"))
                 or type(event["seq"]) is not int or event["seq"] < 0
-                or not all(event[key] is None or _string(event[key])
-                           for key in ("object", "peer", "source"))):
+                or not all(event[key] is None or _string(event[key]) for key in ("object", "peer"))
+                or not (event["source"] is None or isinstance(event["source"], dict)
+                        or _string(event["source"]))):
             raise ValueError("invalid TraceV1 event")
         pos = (event["task"], event["seq"])
         if event["id"] in ids or pos in positions:

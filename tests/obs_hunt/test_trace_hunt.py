@@ -8,6 +8,7 @@ from scripts.obs_hunt.invariant_templates import (
     SemanticDim,
     establishment_vc,
 )
+from scripts.obs_hunt.predictive_concurrency_hunter import _check_sat, _model, _query, hunt_concurrency
 from scripts.obs_hunt.trace_ingest import (
     load_trace,
     normalize_flight_recorder,
@@ -141,6 +142,19 @@ class InvariantCandidateTests(unittest.TestCase):
         self.assertEqual(vc["origin"], compiler["origin"])
         self.assertEqual(vc["premises"], compiler["premises"])
         self.assertNotIn("sample", vc["symbols"])
+        evidence = {"queries": [], "transcript": []}
+        query, names = _query(vc, negate_goal=True)
+        self.assertEqual(_check_sat(query, 2000, evidence), "sat")
+        countermodel = _model(query, names, 2000, evidence)
+        self.assertEqual(countermodel["in.buf_len"], countermodel["out.cursor_idx"])
+        observed_range = next(vc for vc in self.candidates if "observed_range" in vc["id"])
+        above_observed = ["eq", ["v", "in.buf_len"], ["int", "5"]]
+        vc = establishment_vc(observed_range, dict(compiler, premises=[
+            dict(compiler["premises"][0], expr=above_observed),
+        ]))
+        query, names = _query(vc, negate_goal=True)
+        self.assertEqual(_check_sat(query, 2000, evidence), "sat")
+        self.assertEqual(_model(query, names, 2000, evidence)["in.buf_len"], 5)
         mined, = self.miner.mine_postconditions(self.fields, self.samples)
         self.assertFalse(mined.check_fn({"buf_len": 4}, {"cursor_idx": 4}))
         with self.assertRaisesRegex(ValueError, "assume"):
@@ -148,3 +162,159 @@ class InvariantCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "assume"):
             premise = dict(compiler["premises"][0], expr=candidate["goal"])
             establishment_vc(candidate, dict(compiler, premises=[premise]))
+
+
+def event(event_id, task, seq, kind, obj=None, peer=None):
+    return {"id": event_id, "task": task, "seq": seq, "kind": kind,
+            "object": obj, "peer": peer, "source": None}
+
+
+def trace(*events, complete=True):
+    return {"version": 1, "producer": "synthetic", "producer_version": "1",
+            "build_id": "test-build", "complete": complete, "events": list(events)}
+
+
+class ConcurrencyTests(unittest.TestCase):
+    def test_timestamp_permutation_and_matching_channel_receive(self):
+        path = FIXTURES / "structured_trace.jsonl"
+        original = load_trace(path, "std.obs.Logger")
+        rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+        events = rows[1:-1]
+        for row, time in zip(events, [250, 5, 10, 300]):
+            row["fields"]["mono_ns"] = time
+        permuted = normalize_structured(b"\n".join(json.dumps(row).encode()
+                                                    for row in [rows[0], *reversed(events), rows[-1]]))
+        expected, = hunt_concurrency(original)
+        actual, = hunt_concurrency(permuted)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["result"]["status"], "no_witness_within_bound")
+
+    def test_one_sync_edge_controls_channel_witness(self):
+        channel = "channel:7@1"
+        send = event("send", "sender", 0, "channel_send", channel)
+        sync = event("sync", "closer", 0, "sync", peer="send")
+        close = event("close", "closer", 1, "channel_close", channel)
+        unrelated = event("unrelated", "other", 0, "note")
+        ordered, = hunt_concurrency(trace(send, sync, close, unrelated))
+        self.assertEqual(ordered["result"]["status"], "no_witness_within_bound")
+        self.assertIn("negated_goal", ordered["result"]["evidence"]["unsat_core"])
+        unordered, = hunt_concurrency(trace(send, dict(sync, peer=None), close, unrelated))
+        vc, result = unordered["vc"], unordered["result"]
+        self.assertEqual(result["vc_id"], vc["id"])
+        self.assertEqual(result["status"], "witness")
+        self.assertEqual(result["reason"], "close_before_send")
+        self.assertEqual(vc["scope"], "trace")
+        self.assertEqual(vc["profile"], "QF_LIA")
+        self.assertGreaterEqual(vc["bound"]["max_events"], 4)
+        evidence = result["evidence"]
+        self.assertTrue(all("(set-logic QF_LIA)" in query for query in evidence["queries"]))
+        self.assertTrue(any("(get-value" in query for query in evidence["queries"]))
+        self.assertEqual(set(evidence["model"]), set(vc["symbols"]))
+        self.assertEqual([e["id"] for e in evidence["witness"]["events"]], ["sync", "close", "send"])
+        self.assertEqual(evidence["witness"]["choices"]["send_outcomes"], {"send": "closed"})
+        self.assertTrue(evidence["witness"]["replay"]["validated"])
+
+    def test_conflicting_unordered_accesses_and_handle_reuse(self):
+        first = event("write", "a", 0, "write", "handle:9@1")
+        second = event("read", "b", 0, "read", "handle:9@1")
+        report, = hunt_concurrency(trace(first, second))
+        self.assertEqual(report["result"]["reason"], "unordered_conflict_candidate")
+        self.assertEqual(report["result"]["status"], "witness")
+        report, = hunt_concurrency(trace(first, dict(second, peer="write")))
+        self.assertEqual(report["result"]["status"], "no_witness_within_bound")
+        report, = hunt_concurrency(trace(first, dict(second, object="handle:9@2")))
+        self.assertEqual(report["result"]["status"], "no_witness_within_bound")
+        self.assertNotIn("candidate", report["result"]["evidence"])
+
+    def test_shared_mutex_prevents_race_witness(self):
+        lock, obj = "lock:G@1", "handle:9@1"
+        records = [
+            event("a1", "a", 0, "lock_acquire", lock),
+            event("w", "a", 1, "write", obj),
+            event("a2", "a", 2, "lock_release", lock),
+            event("b1", "b", 0, "lock_acquire", lock),
+            event("r", "b", 1, "read", obj),
+            event("b2", "b", 2, "lock_release", lock),
+        ]
+        report, = hunt_concurrency(trace(*records))
+        self.assertEqual(report["result"]["status"], "no_witness_within_bound")
+
+    def test_lock_order_cycle_alone_is_a_candidate(self):
+        a, b = "lock:A@1", "lock:B@1"
+        records = [
+            event("a1", "a", 0, "lock_acquire", a),
+            event("a2", "a", 1, "lock_acquire", b),
+            event("a3", "a", 2, "lock_release", b),
+            event("a4", "a", 3, "lock_release", a),
+            event("b1", "b", 0, "lock_acquire", b),
+            event("b2", "b", 1, "lock_acquire", a),
+            event("b3", "b", 2, "lock_release", a),
+            event("b4", "b", 3, "lock_release", b),
+        ]
+        report, = hunt_concurrency(trace(*records))
+        result = report["result"]
+        self.assertEqual(result["reason"], "lock_order_cycle_candidate")
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotIn("witness", result["evidence"])
+
+    def test_reachable_blocked_state_and_common_gate_control(self):
+        a, b, gate = "lock:A@1", "lock:B@1", "lock:G@1"
+        records = [
+            event("a1", "a", 1, "lock_acquire", a),
+            event("a2", "a", 2, "lock_request", b),
+            event("a3", "a", 3, "lock_acquire", b),
+            event("a4", "a", 4, "lock_release", b),
+            event("a5", "a", 5, "lock_release", a),
+            event("b1", "b", 1, "lock_acquire", b),
+            event("b2", "b", 2, "lock_request", a),
+            event("b3", "b", 3, "lock_acquire", a),
+            event("b4", "b", 4, "lock_release", a),
+            event("b5", "b", 5, "lock_release", b),
+        ]
+        result, = [report["result"] for report in hunt_concurrency(trace(*records))]
+        self.assertEqual(result["reason"], "reachable_blocked_state")
+        self.assertEqual(result["status"], "witness")
+        witness = result["evidence"]["witness"]
+        self.assertEqual(witness["choices"]["blocked_tasks"], {"a": "b", "b": "a"})
+        self.assertEqual({e["id"] for e in witness["events"]}, {"a1", "a2", "b1", "b2"})
+        self.assertIn(["a1", "b2"], witness["edges"])
+        gates = [event(f"{task}{seq}", task, seq, kind, gate)
+                 for task in ("a", "b") for seq, kind in [(0, "lock_acquire"), (6, "lock_release")]]
+        result, = [report["result"] for report in hunt_concurrency(trace(*records, *gates))]
+        self.assertEqual(result["status"], "no_witness_within_bound")
+
+    def test_three_task_wait_cycle(self):
+        locks = ["lock:A@1", "lock:B@1", "lock:C@1"]
+        records = []
+        for current, wanted in zip(locks, locks[1:] + locks[:1]):
+            records.extend([event(current, current, 0, "lock_acquire", current),
+                            event(f"wait:{current}", current, 1, "lock_wait_begin", wanted)])
+        report, = hunt_concurrency(trace(*records))
+        self.assertEqual(report["result"]["status"], "witness")
+        self.assertEqual(report["result"]["evidence"]["witness"]["choices"]["blocked_tasks"],
+                         dict(zip(locks, locks[1:] + locks[:1])))
+
+    def test_missing_peer_loss_and_bound_are_inconclusive(self):
+        channel = "channel:7@1"
+        send = event("send", "a", 0, "channel_send", channel)
+        close = event("close", "b", 1, "channel_close", channel)
+        recv = event("recv", "b", 0, "channel_recv", channel)
+        for capture, code in [
+            (trace(send, recv, close), "missing_peer"),
+            (trace(send, dict(recv, peer="absent"), close), "unresolved_peer"),
+            (trace(send, close, complete=False), "capture_incomplete"),
+        ]:
+            with self.subTest(code=code):
+                report, = hunt_concurrency(capture)
+                result = report["result"]
+                self.assertEqual(result["status"], "unknown")
+                self.assertIn(code, {gap["code"] for gap in result["evidence"]["gaps"]})
+                self.assertNotIn("model", result["evidence"])
+        report, = hunt_concurrency(trace(send, close), max_events=1)
+        self.assertEqual(report["result"]["reason"], "search_bound_exceeded")
+
+    def test_cyclic_recorded_order_has_infeasible_premises(self):
+        first = event("first", "a", 0, "sync", peer="second")
+        second = event("second", "a", 1, "note")
+        report, = hunt_concurrency(trace(first, second))
+        self.assertEqual(report["result"]["status"], "infeasible")
