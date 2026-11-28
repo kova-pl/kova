@@ -269,6 +269,34 @@ fn bridge_kir_block(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
     return Some(live)
 }
 
+fn bridge_kir_condition(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
+                        start: i64, on_true: KirBlockId, on_false: KirBlockId, depth: i64) -> bool {
+    if depth == 128 || body_token(form, start) != "(" { return false }
+    let op = body_token(form, start + 1)
+    let operator = body_token(form, start + 2)
+    let first = start + 3
+    let end = body_next(form, start) - 1
+    if op == "un" && operator == "!" {
+        return body_next(form, first) == end &&
+            bridge_kir_condition(body, block, form, first, on_false, on_true, depth + 1)
+    }
+    if op == "bin" && (operator == "&&" || operator == "||") {
+        let second = body_next(form, first)
+        if second <= first || second >= end || body_next(form, second) != end { return false }
+        let right = kir_add_block(body.cfg, KirScopeId { slot: 0 }, KirCleanupId {}, KirSpan {})
+        let yes = if operator == "&&" { right } else { on_true }
+        let no = if operator == "||" { right } else { on_false }
+        return bridge_kir_condition(body, block, form, first, yes, no, depth + 1) &&
+            bridge_kir_condition(body, right, form, second, on_true, on_false, depth + 1)
+    }
+    let value = bridge_kir_expr(body, block, form, start, 0) orelse { return false }
+    if kir_type_kind(body.module.types, value.ty) != KIR_T_BOOL { return false }
+    let term = KirTerminator { ..kir_term(KIR_TERM_BRANCH, KirSpan {}), value: value }
+    term.first.push(kir_edge(on_true))
+    term.first.push(kir_edge(on_false))
+    return kir_terminate(body.cfg, block, term)
+}
+
 fn bridge_kir_if(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
                   start: i64, end: i64, depth: i64) -> Option[KirBlockId] {
     if body_token(form, start + 2) != "void" { return None }
@@ -276,16 +304,10 @@ fn bridge_kir_if(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
     let yes = body_next(form, condition)
     let no = body_next(form, yes)
     if yes <= condition || no <= yes || no >= end || body_next(form, no) != end { return None }
-    let value = bridge_kir_expr(body, block, form, condition, 0) orelse { return None }
-    if !kir_type_eq(value.ty, bridge_kir_type(body.module.types, "bool")) { return None }
-
     let scope = KirScopeId { slot: 0 }
     let on_true = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
     let on_false = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
-    let term = KirTerminator { ..kir_term(KIR_TERM_BRANCH, KirSpan {}), value: value }
-    term.first.push(kir_edge(on_true))
-    term.first.push(kir_edge(on_false))
-    if !kir_terminate(body.cfg, block, term) { return None }
+    if !bridge_kir_condition(body, block, form, condition, on_true, on_false, 0) { return None }
     let true_tail = bridge_kir_block(body, on_true, form, yes, depth) orelse { return None }
     let false_tail = bridge_kir_block(body, on_false, form, no, depth) orelse { return None }
     if true_tail.slot < 0 && false_tail.slot < 0 { return Some(KirBlockId {}) }

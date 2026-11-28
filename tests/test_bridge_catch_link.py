@@ -51,10 +51,11 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
     scalar = work / "scalar.kova"
     scalar.write_text(
         'fn double(n: i64) -> i64 { return n + n }\n'
+        'fn unexpected() -> bool { println("unexpected"); return true }\n'
         'fn adjust(n: i64) -> i64 {\n'
         '    if n < 0 { return 0 } else {\n'
         '        let doubled = double(n)\n'
-        '        if doubled == 42 { return doubled }\n'
+        '        if !(doubled != 42) && (doubled == 42 || unexpected()) { return doubled }\n'
         '    }\n'
         '    return n\n'
         '}\n'
