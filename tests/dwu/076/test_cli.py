@@ -14,6 +14,7 @@ import support
 from tools.registry.index_format import serialize_snapshot
 from tools.registry.lock_trust import (
     ContentAddressedCache,
+    Lockfile,
     parse_lockfile,
     serialize_lockfile,
     serialize_trust_store,
@@ -231,6 +232,21 @@ class CommandLineTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 1)
         self.assertIn(b"unknown_key", completed.stderr)
+
+    def test_verify_and_replay_reject_a_digest_valid_empty_lock(self) -> None:
+        lockfile = Lockfile(packages=())
+        self.lock_path.write_text(
+            serialize_lockfile(lockfile, require_signatures=False), encoding="utf-8"
+        )
+        commands = (("verify", ()), ("replay", ("--cache", str(self.cache_root))))
+        for command, options in commands:
+            with self.subTest(command=command):
+                completed = self.run_cli(
+                    command, str(self.lock_path), "--trust", str(self.trust_path), *options
+                )
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stdout, b"")
+                self.assertIn(b"missing_signature", completed.stderr)
 
     def test_replay_materializes_artifacts_offline(self) -> None:
         output_dir = self.root / "vendor"

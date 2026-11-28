@@ -34,6 +34,16 @@ from tools.registry.lock_trust import (
 
 
 class LockConstructionTests(unittest.TestCase):
+    def test_empty_lock_requires_explicit_unsigned_mode(self) -> None:
+        empty = Lockfile(packages=())
+        serialized = serialize_lockfile(empty, require_signatures=False)
+        self.assertEqual(parse_lockfile(serialized, require_signatures=False), empty)
+        with self.assertRaises(LockTrustError) as raised:
+            verify_lockfile(empty, support.trust_store())
+        self.assertEqual(raised.exception.code, "missing_signature")
+        report = verify_lockfile(empty, support.trust_store(), require_signatures=False)
+        self.assertFalse(report.signed)
+
     def test_lock_from_solver_resolution_records_exact_edges(self) -> None:
         snapshot = support.ecosystem_snapshot()
         resolution = solve(snapshot, {"app": "^1"})

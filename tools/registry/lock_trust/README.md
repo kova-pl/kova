@@ -67,7 +67,8 @@ signature.
 
 ## Signed identity
 
-Every locked package has one signature. The signature is over the canonical
+Signed lockfiles contain at least one package, and every locked package has
+one signature. The signature is over the canonical
 JSON payload below, excluding the signature itself:
 
 ```json

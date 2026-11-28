@@ -700,6 +700,12 @@ def validate_lockfile(
             raise _wrap_index_error(error) from error
 
     values = _collection(lockfile.packages, path + ".packages", "locked packages")
+    if require_signatures and not values:
+        raise _fail(
+            "a signed lockfile must contain at least one package",
+            path + ".packages",
+            "missing_signature",
+        )
     packages: list[LockedPackage] = []
     names: set[str] = set()
     for index, package in enumerate(values):
