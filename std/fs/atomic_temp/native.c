@@ -276,38 +276,45 @@ static int verify_private_directory(int fd) {
     return 0;
 }
 
-static int resolve_directory(int root, const char *path, int access) {
-    int fd = -1;
-    do {
 #if defined(__linux__)
-        const struct open_how how = {
-            .flags = (uint64_t)(access | O_DIRECTORY | O_CLOEXEC),
-            .mode = 0,
-            .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
-        };
+static int resolve_linux_entry(int root, const char *path, int flags) {
+    const struct open_how how = {
+        .flags = (uint64_t)(flags | O_CLOEXEC),
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
+    };
+    int fd;
+    do {
         fd = (int)syscall(SYS_openat2, root, path, &how, sizeof(how));
-        if (fd < 0 && (errno == ENOSYS || errno == EINVAL)) return fail_status(ENOTSUP);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && (errno == ENOSYS || errno == EINVAL)) return fail_status(ENOTSUP);
+    return fd;
+}
+#endif
+
+static int resolve_directory(int root, const char *path, int access) {
+#if defined(__linux__)
+    return resolve_linux_entry(root, path, access | O_DIRECTORY);
 #elif defined(__APPLE__)
+    int fd;
+    do {
         fd = openat(root, path,
                     access | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH |
                         O_NOFOLLOW_ANY,
                     0);
-#else
-        (void)root;
-        (void)path;
-        (void)access;
-        return fail_status(ENOTSUP);
-#endif
     } while (fd < 0 && errno == EINTR);
 
-#if defined(__APPLE__)
     if (fd >= 0 && verify_beneath(root, fd, false) < 0) {
         int error = errno;
         close(fd);
         return fail_status(error);
     }
-#endif
     return fd;
+#else
+    (void)root;
+    (void)path;
+    (void)access;
+    return fail_status(ENOTSUP);
+#endif
 }
 
 static bool same_inode(const struct stat *a, const struct stat *b) {
@@ -533,6 +540,18 @@ static int staging_directory_release(int parent, struct staging_directory *stagi
     return error;
 }
 
+static int unlink_non_directory(int parent, const char *name) {
+#if defined(__linux__)
+    // Same-device bind mounts have the same st_dev as ordinary children.
+    // O_PATH | O_NOFOLLOW lets the confined lookup inspect a symlink itself.
+    int entry = resolve_linux_entry(parent, name, O_PATH | O_NOFOLLOW);
+    if (entry < 0) return errno == ENOENT ? 0 : errno;
+    close(entry);
+#endif
+    if (unlinkat(parent, name, 0) < 0 && errno != ENOENT) return errno;
+    return 0;
+}
+
 static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
     if (depth > 256) return ELOOP;
     if (verify_private_directory(fd) < 0) return errno;
@@ -571,6 +590,7 @@ static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
             continue;
         }
 
+        int status;
         if (S_ISDIR(info.st_mode)) {
             int child = resolve_directory(fd, entry->d_name, O_RDONLY);
             if (child < 0) {
@@ -578,7 +598,6 @@ static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
                 continue;
             }
             struct stat child_info;
-            int status;
             if (fstat(child, &child_info) < 0)
                 status = errno;
             else if (child_info.st_dev != info.st_dev || child_info.st_ino != info.st_ino)
@@ -588,11 +607,10 @@ static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
             if (status == 0)
                 status = unlink_same_directory(fd, entry->d_name, info.st_dev, info.st_ino);
             close(child);
-            if (status != 0 && first_error == 0) first_error = status;
-        } else if (unlinkat(fd, entry->d_name, 0) < 0 && errno != ENOENT &&
-                   first_error == 0) {
-            first_error = errno;
+        } else {
+            status = unlink_non_directory(fd, entry->d_name);
         }
+        if (status != 0 && first_error == 0) first_error = status;
     }
     if (closedir(stream) < 0 && first_error == 0) first_error = errno;
     return first_error;

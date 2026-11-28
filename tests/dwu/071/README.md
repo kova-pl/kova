@@ -48,9 +48,9 @@ Coverage includes:
   external target.
 
 On Linux, compile the native fixture with the bridge and fixture helpers to
-exercise a real same-device bind mount. The bind-mount case needs mount
-permission in the test's namespace and an outside directory containing one
-sentinel file on the same filesystem as the test root.
+exercise real same-device bind mounts of a directory and a regular file. These
+cases need mount permission in the test's namespace and an outside directory
+containing only `secret.txt` on the same filesystem as the test root.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -pthread -DKEEL_ATOMIC_TEMP_TEST_HOOKS \

@@ -157,10 +157,11 @@ let rel = temporary.path()
 Recursive cleanup walks only descriptors opened beneath the temporary
 directory. It unlinks child symlinks from their parent directory and opens
 child directories with the same confinement checks used for path resolution.
-On Linux those checks reject bind mounts even on the same device. Cleanup
-leaves mounted children intact and returns `CrossMount`. It also checks child
-directory permissions before scanning, so a directory open to other writers
-can cause cleanup to return `PermissionDenied` and leave part of the tree.
+On Linux it checks every child for mount boundaries, including same-device
+directory and regular-file bind mounts. Cleanup leaves mounted children
+intact and returns `CrossMount`. It also checks child directory permissions
+before scanning, so a directory open to other writers can cause cleanup to
+return `PermissionDenied` and leave part of the tree.
 
 An already missing temporary directory, or a name replaced by an unrelated
 entry, is treated as already cleaned and does not panic. Cleanup continues past

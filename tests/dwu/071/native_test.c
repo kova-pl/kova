@@ -188,7 +188,7 @@ static void test_exit_cleanup(const char *path) {
 }
 
 #if defined(__linux__)
-static void test_bind_mount(const char *path, const char *outside) {
+static void test_bind_mount(const char *path, const char *outside, int regular_file) {
     int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
     assert(root > 0);
     int64_t directory = keel_atomic_temp_dir_create(root, "bind", 4);
@@ -201,20 +201,38 @@ static void test_bind_mount(const char *path, const char *outside) {
     char target[4096];
     int written = snprintf(target, sizeof(target), "%s/%s/mount", path, (char *)name);
     assert(written > 0 && (size_t)written < sizeof(target));
-    assert(mkdir(target, 0700) == 0);
-    assert(mount(outside, target, NULL, MS_BIND, NULL) == 0);
+
+    char sentinel[4096];
+    written = snprintf(sentinel, sizeof(sentinel), "%s/secret.txt", outside);
+    assert(written > 0 && (size_t)written < sizeof(sentinel));
+    const char *source = regular_file ? sentinel : outside;
+    if (regular_file) {
+        int fd = open(target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        assert(fd >= 0);
+        assert(close(fd) == 0);
+    } else {
+        assert(mkdir(target, 0700) == 0);
+    }
+    char link[4096];
+    written = snprintf(link, sizeof(link), "%s/%s/link", path, (char *)name);
+    assert(written > 0 && (size_t)written < sizeof(link));
+    assert(symlink(sentinel, link) == 0);
+    assert(mount(source, target, NULL, MS_BIND, NULL) == 0);
 
     struct stat source_info;
     struct stat target_info;
-    assert(stat(outside, &source_info) == 0);
+    assert(stat(source, &source_info) == 0);
     assert(fstat((int)root, &target_info) == 0);
     assert(source_info.st_dev == target_info.st_dev);
-    assert(dwu071_root_entry_count(outside) == 1);
     int32_t status = keel_atomic_temp_dir_close(directory);
     assert(umount(target) == 0);
     if (status != -EXDEV)
-        fprintf(stderr, "closing a temp dir with a bind mount returned %d\n", status);
+        fprintf(stderr, "closing a temp dir with a %s bind mount returned %d\n",
+                regular_file ? "regular-file" : "directory", status);
     assert(status == -EXDEV);
+    assert(lstat(link, &target_info) < 0 && errno == ENOENT);
+    assert(unlinkat(AT_FDCWD, target, regular_file ? 0 : AT_REMOVEDIR) == 0);
+    assert(unlinkat((int)root, (const char *)name, AT_REMOVEDIR) == 0);
     assert(dwu071_root_entry_count(outside) == 1);
     assert(keel_atomic_temp_live_handles() == 0);
     keel_atomic_temp_root_close(root);
@@ -224,7 +242,8 @@ static void test_bind_mount(const char *path, const char *outside) {
 int main(int argc, char **argv) {
 #if defined(__linux__)
     if (argc == 4 && strcmp(argv[1], "--bind-mount") == 0) {
-        test_bind_mount(argv[2], argv[3]);
+        test_bind_mount(argv[2], argv[3], 0);
+        test_bind_mount(argv[2], argv[3], 1);
         return 0;
     }
 #endif
