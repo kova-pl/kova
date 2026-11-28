@@ -1533,11 +1533,47 @@ fn previous_transition_type(zone: Zone, transition_index: i64) -> Result[OffsetI
     return zone_type_at(zone, previous.type_index)
 }
 
-fn transition_gap(zone: Zone, nominal_secs: i64) -> Result[Option[GapInfo], TzdbErr] {
+fn transition_in_gap_window(offsets: Vec[i64], nominal_secs: i64,
+    transition_secs: i64,
+) -> bool {
+    let mut lower = 0
+    let mut upper = 0
+    let mut found = false
+    let mut index = 0
+    while index < offsets.len() {
+        let offset = offsets.get(index) orelse { return false }
+        let candidate = nominal_secs.checked_sub(offset) orelse {
+            index += 1
+            continue
+        }
+        if !found {
+            lower = candidate
+            upper = candidate
+            found = true
+        } else {
+            if candidate < lower {
+                lower = candidate
+            }
+            if candidate > upper {
+                upper = candidate
+            }
+        }
+        index += 1
+    }
+    return found && transition_secs >= lower && transition_secs <= upper
+}
+
+fn transition_gap(zone: Zone, offsets: Vec[i64],
+    nominal_secs: i64,
+) -> Result[Option[GapInfo], TzdbErr] {
     let mut index = 0
     while index < zone.transitions.len() {
         let transition = zone.transitions.get(index) orelse {
             return Err(TzdbErr.MalformedTzif)
+        }
+        if !transition_in_gap_window(offsets, nominal_secs, transition.at_unix_secs) {
+            index += 1
+            continue
         }
         let before = try previous_transition_type(zone, index)
         let after = try zone_type_at(zone, transition.type_index)
@@ -1631,7 +1667,7 @@ fn resolve_local_zone(zone: Zone, civil: CivilDateTime) -> Result[LocalResolutio
     if count >= 2 {
         return Ok(LocalResolution.Fold(FoldInfo { earlier: earlier, later: later }))
     }
-    match try transition_gap(zone, nominal) {
+    match try transition_gap(zone, offsets, nominal) {
         Some(gap) => { return Ok(LocalResolution.Gap(gap)) },
         None => {},
     }
