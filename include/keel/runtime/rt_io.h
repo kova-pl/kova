@@ -151,6 +151,10 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd);
 /* Borrowed process-wide reactor. Each socket uses a single backend shard. */
 keel_reactor_t* keel_default_reactor(void);
 
+#if defined(__APPLE__)
+int32_t keel_unix_set_cloexec(int32_t fd);
+#endif
+
 int64_t keel_tcp_listen_loopback(int64_t port_hint);
 int64_t keel_tcp_local_port(int64_t fd);
 int64_t keel_tcp_connect_loopback(int64_t port);

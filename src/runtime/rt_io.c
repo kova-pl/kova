@@ -20,6 +20,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/ioctl.h>
+#endif
 #if defined(__linux__)
 #include <linux/io_uring.h>
 #include <sys/epoll.h>
@@ -32,6 +35,12 @@
 #include <sys/event.h>
 #define KEEL_REACTOR_KQUEUE 1
 #include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
+int32_t keel_unix_set_cloexec(int32_t fd) {
+    return ioctl(fd, FIOCLEX, (void*)0);
+}
 #endif
 
 bool keel_io_engine_init(keel_io_engine_t* eng) {
