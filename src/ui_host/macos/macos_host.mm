@@ -84,7 +84,7 @@ std::string utf8(NSString* string) {
 CTFontRef create_font(uint32_t token, CGFloat size) {
     if (!std::isfinite(size) || size <= 0) throw std::invalid_argument("invalid UI font size");
     CTFontUIFontType type = kCTFontUIFontSystem;
-    // FontToken.TitleMd, TitleLg, and Mono in std/ui/style.keel.
+    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.keel.
     if (token == 2 || token == 3) type = kCTFontUIFontEmphasizedSystem;
     if (token == 4) type = kCTFontUIFontUserFixedPitch;
     CTFontRef font = CTFontCreateUIFontForLanguage(type, size, nullptr);
@@ -160,7 +160,7 @@ NSView* make_view(PrimitiveKind kind) {
 }
 
 NSVisualEffectMaterial material(uint32_t backdrop) {
-    // MacBackdrop in std/ui/platform.keel.
+    // MacBackdrop in x/ui/platform.keel.
     switch (backdrop) {
     case 1: return NSVisualEffectMaterialHeaderView;
     case 2: return NSVisualEffectMaterialSidebar;
@@ -231,7 +231,7 @@ struct Node {
         layer.backgroundColor = rgba(paint.bg).CGColor;
         layer.borderColor = rgba(paint.border_color).CGColor;
         layer.cornerRadius = std::max(0.0f, paint.radius);
-        // ShadowToken.None, Sm, Md, and Lg in std/ui/style.keel.
+        // ShadowToken.None, Sm, Md, and Lg in x/ui/style.keel.
         static constexpr float shadow_opacities[] = {0, 0.16f, 0.22f, 0.28f};
         static constexpr CGFloat shadow_radii[] = {0, 2, 5, 10};
         static constexpr CGFloat shadow_offsets[] = {0, 1, 3, 6};

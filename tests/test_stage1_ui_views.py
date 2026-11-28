@@ -80,7 +80,7 @@ def check_basic(temp):
 
 def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn centered_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
@@ -125,7 +125,7 @@ def check_flex_boundaries(temp):
 
 def check_color_tokens(temp):
     source = temp / "colors.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn colors() -> UiNode {
     return Column(ColumnProps { children: [
@@ -153,7 +153,7 @@ def check_color_tokens(temp):
 
 def check_call_spans(temp):
     source = temp / "spans.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 
 @view fn spans() -> UiNode {
     return Column(ColumnProps { children: [
@@ -220,7 +220,7 @@ def check_diagnostics():
 def check_child_contract(temp):
     child = temp / "child.keel"
     child_source = """package child
-import std.ui
+import x.ui
 pub @view fn title() -> UiNode {
     return Text(TextProps { text: Rx.const("first") })
 }
@@ -229,7 +229,7 @@ pub @view fn title() -> UiNode {
     parent = temp / "parent.keel"
     parent.write_text("""package parent
 import child
-import std.ui
+import x.ui
 @view fn page() -> UiNode {
     return Column(ColumnProps { children: [title()] })
 }
@@ -264,7 +264,7 @@ import std.ui
 def check_reactive_fields(temp):
     source = temp / "reactive.keel"
     source.write_text("""package reactive
-import std.ui
+import x.ui
 
 struct State {
     enabled: bool,
@@ -302,7 +302,7 @@ struct State {
 def check_each(temp):
     source = temp / "items.keel"
     source.write_text("""package items
-import std.ui
+import x.ui
 @view fn rows() -> UiNode {
     let items = ListItems[i64].from_array[2]([1, 2])
     return Each(EachProps[i64, i64] {
@@ -322,7 +322,7 @@ import std.ui
 
 def check_unrepresentable(temp):
     source = temp / "image.keel"
-    source.write_text("""import std.ui
+    source.write_text("""import x.ui
 @view fn image() -> UiNode {
     return Image(ImageProps { src: Rx.const("image.png") })
 }
