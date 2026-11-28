@@ -1,0 +1,234 @@
+package dwu_008
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.http.hpack.{
+    DynamicTable,
+    HeaderField,
+    HpackDecoder,
+    HpackEncoder,
+    HpackErr,
+    decode_integer,
+    encode_indexed,
+    encode_integer,
+    encode_table_size_update,
+    huffman_decode,
+}
+
+fn wire_hex(bytes: Bytes) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(bytes)) ++ ""
+}
+
+fn reject_block(max_table_size: i64, wire: String, expected: HpackErr, label: String) -> void {
+    let mut decoder = HpackDecoder.create(max_table_size)
+    let block = hex_decode(wire) catch |_| {
+        decoder.destroy()
+        println("FAIL " ++ label ++ " invalid test hex")
+        assert_eq(0, 1)
+        return
+    }
+    match decoder.decode(block) {
+        Ok(headers) => {
+            headers.destroy()
+            decoder.destroy()
+            println("FAIL " ++ label ++ " unexpectedly decoded")
+            assert_eq(0, 1)
+        },
+        Err(error) => {
+            decoder.destroy()
+            if error != expected {
+                println("FAIL " ++ label ++ " wrong error")
+                assert_eq(0, 1)
+            }
+        },
+    }
+}
+
+fn reject_huffman(wire: String, label: String) -> void {
+    let input = hex_decode(wire) catch |_| {
+        println("FAIL " ++ label ++ " invalid test hex")
+        assert_eq(0, 1)
+        return
+    }
+    match huffman_decode(input) {
+        Ok(bytes) => {
+            bytes.destroy()
+            println("FAIL " ++ label ++ " unexpectedly decoded")
+            assert_eq(0, 1)
+        },
+        Err(error) => {
+            if error != HpackErr.InvalidHuffman {
+                println("FAIL " ++ label ++ " wrong error")
+                assert_eq(0, 1)
+            }
+        },
+    }
+}
+
+fn check_integer_rejections() -> void {
+    let overflow = hex_decode("1fffffffffffffffffffff7f") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    match decode_integer(overflow, 0, 5) {
+        Err(error) => assert_eq(error == HpackErr.IntegerOverflow, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+
+    let truncated = hex_decode("1f") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    match decode_integer(truncated, 0, 5) {
+        Err(error) => assert_eq(error == HpackErr.Truncated, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+
+    match decode_integer(truncated, 0, 0) {
+        Err(error) => assert_eq(error == HpackErr.InvalidPrefix, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+    match decode_integer(truncated, 0, 9) {
+        Err(error) => assert_eq(error == HpackErr.InvalidPrefix, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+    match encode_integer(-1, 5, 0) {
+        Err(error) => assert_eq(error == HpackErr.InvalidPrefix, true),
+        Ok(bytes) => {
+            bytes.destroy()
+            assert_eq(0, 1)
+        },
+    }
+    match encode_indexed(0) {
+        Err(error) => assert_eq(error == HpackErr.InvalidIndex, true),
+        Ok(bytes) => {
+            bytes.destroy()
+            assert_eq(0, 1)
+        },
+    }
+    match encode_table_size_update(-1) {
+        Err(error) => assert_eq(error == HpackErr.InvalidTableSizeUpdate, true),
+        Ok(bytes) => {
+            bytes.destroy()
+            assert_eq(0, 1)
+        },
+    }
+    println("integer rejection PASS")
+}
+
+fn check_huffman_rejections() -> void {
+    // EOS appears as 30 one bits, and padding longer than seven bits is illegal.
+    reject_huffman("ffffffff", "Huffman EOS")
+    reject_huffman("ff", "Huffman padding length")
+    reject_huffman("00", "Huffman padding value")
+    println("Huffman rejection PASS")
+}
+
+fn check_block_rejections() -> void {
+    reject_block(4096, "80", HpackErr.InvalidIndex, "indexed index zero")
+    reject_block(4096, "ff00", HpackErr.InvalidIndex, "static index out of range")
+    reject_block(4096, "be", HpackErr.InvalidIndex, "empty dynamic table index")
+    reject_block(4096, "7f0000", HpackErr.InvalidIndex, "literal name index out of range")
+    reject_block(4096, "ff", HpackErr.Truncated, "truncated indexed integer")
+    reject_block(4096, "400a61", HpackErr.Truncated, "truncated literal name")
+    reject_block(4096, "4001610562", HpackErr.Truncated, "truncated literal value")
+    reject_block(4096, "0082ff", HpackErr.Truncated, "truncated Huffman payload")
+    reject_block(4096, "0084ffffffff", HpackErr.InvalidHuffman, "Huffman EOS in field")
+    reject_block(4096, "008100", HpackErr.InvalidHuffman, "Huffman bad padding")
+
+    reject_block(256, "3fe11f", HpackErr.TableSizeExceedsLimit, "size update above limit")
+    reject_block(4096, "8220", HpackErr.InvalidTableSizeUpdate, "size update after field")
+    println("block rejection PASS")
+}
+
+fn check_resize_and_eviction() -> void {
+    let mut table = DynamicTable.create(110)
+    table.add(HeaderField.new("aaaaaaaaaa", "bbbbbbbbbbbb"))
+    assert_eq(table.size(), 54)
+    table.add(HeaderField.new("cccccccccc", "dddddddddddd"))
+    assert_eq(table.size(), 108)
+    table.add(HeaderField.new("eeeeeeeeee", "ffffffffffff"))
+    assert_eq(table.len(), 2)
+    assert_eq(table.size(), 108)
+    let oldest = table.dynamic_entry(63) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(oldest.name, "cccccccccc")
+    table.set_max_size(30) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(table.len(), 0)
+    assert_eq(table.size(), 0)
+    match table.set_max_size(111) {
+        Err(error) => assert_eq(error == HpackErr.TableSizeExceedsLimit, true),
+        Ok(_) => assert_eq(0, 1),
+    }
+
+    let oversized = HeaderField.new("oversized-name", "0123456789012345678901234567890123456789")
+    table.set_max_size(50) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    table.add(HeaderField.new("keep", "me"))
+    assert_eq(table.len(), 1)
+    table.add(oversized)
+    assert_eq(table.len(), 0)
+    assert_eq(table.size(), 0)
+    table.destroy()
+
+    let mut decoder = HpackDecoder.create(4096)
+    let zero_update = hex_decode("20") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let empty = decoder.decode(zero_update) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(empty.len(), 0)
+    assert_eq(decoder.max_table_size(), 0)
+    empty.destroy()
+    let raise = hex_decode("3fe101") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let still_empty = decoder.decode(raise) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(still_empty.len(), 0)
+    assert_eq(decoder.max_table_size(), 256)
+    still_empty.destroy()
+    decoder.destroy()
+
+    let mut encoder = HpackEncoder.create(4096, false)
+    encoder.set_max_table_size(256) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let fields: []HeaderField = [HeaderField.new(":method", "GET")]
+    let first = encoder.encode(fields) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(wire_hex(first), "3fe10182")
+    first.destroy()
+    let second = encoder.encode(fields) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(wire_hex(second), "82")
+    second.destroy()
+    encoder.destroy()
+    println("resize and eviction PASS")
+}
+
+fn main() {
+    check_integer_rejections()
+    check_huffman_rejections()
+    check_block_rejections()
+    check_resize_and_eviction()
+    println("invalid-encoding corpus PASS")
+}
