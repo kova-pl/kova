@@ -1,0 +1,235 @@
+//! Streaming extended grapheme cluster segmentation (UAX #29).
+
+package std.unicode.text
+
+import errors
+import tables
+import utf8
+
+pub struct GraphemeCluster {
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct GraphemePart {
+    pub cluster: GraphemeCluster,
+    pub rest: GraphemeIter,
+}
+
+pub struct GraphemeIter {
+    input: String,
+    address: i64,
+    size: i64,
+    position: i64,
+}
+
+fn gcb(code: i64) -> i64 {
+    let mut low = 0
+    let mut high = GCB_RANGE_STARTS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if code < GCB_RANGE_STARTS[middle] {
+            high = middle
+        } else if code > GCB_RANGE_ENDS[middle] {
+            low = middle + 1
+        } else {
+            return GCB_RANGE_VALUES[middle]
+        }
+    }
+    return GCB_OTHER
+}
+
+fn incb(code: i64) -> i64 {
+    let mut low = 0
+    let mut high = INCB_RANGE_STARTS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if code < INCB_RANGE_STARTS[middle] {
+            high = middle
+        } else if code > INCB_RANGE_ENDS[middle] {
+            low = middle + 1
+        } else {
+            return INCB_RANGE_VALUES[middle]
+        }
+    }
+    return INCB_NONE
+}
+
+fn extended_pictographic(code: i64) -> bool {
+    let mut low = 0
+    let mut high = EXTENDED_PICTOGRAPHIC_STARTS.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if code < EXTENDED_PICTOGRAPHIC_STARTS[middle] {
+            high = middle
+        } else if code > EXTENDED_PICTOGRAPHIC_ENDS[middle] {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_control(value: i64) -> bool {
+    return value == GCB_CR || value == GCB_LF || value == GCB_CONTROL
+}
+
+fn has_break(
+    left: i64,
+    right: i64,
+    right_code: i64,
+    regional_indicators: i64,
+    zwj_after_pictographic: bool,
+    incb_has_consonant: bool,
+    incb_has_linker: bool,
+    right_incb: i64,
+) -> bool {
+    if left == GCB_CR && right == GCB_LF {
+        return false
+    }
+    if is_control(left) || is_control(right) {
+        return true
+    }
+    if left == GCB_L && (right == GCB_L || right == GCB_V || right == GCB_LV || right == GCB_LVT) {
+        return false
+    }
+    if (left == GCB_LV || left == GCB_V) && (right == GCB_V || right == GCB_T) {
+        return false
+    }
+    if (left == GCB_LVT || left == GCB_T) && right == GCB_T {
+        return false
+    }
+    if right == GCB_EXTEND || right == GCB_ZWJ || right == GCB_SPACING_MARK {
+        return false
+    }
+    if left == GCB_PREPEND {
+        return false
+    }
+    if right_incb == INCB_CONSONANT && incb_has_consonant && incb_has_linker {
+        return false
+    }
+    if left == GCB_ZWJ && zwj_after_pictographic && extended_pictographic(right_code) {
+        return false
+    }
+    if right == GCB_REGIONAL_INDICATOR && regional_indicators % 2 == 1 {
+        return false
+    }
+    return true
+}
+
+fn scan_cluster(view: Utf8View, start: i64) -> GraphemeCluster {
+    let first = view.scalar_at(start)
+    let mut position = start + first.width
+    let mut previous = gcb(first.code)
+    let mut regional_indicators = if previous == GCB_REGIONAL_INDICATOR { 1 } else { 0 }
+    let mut pictographic_extend = extended_pictographic(first.code)
+    let mut zwj_after_pictographic = false
+    let first_incb = incb(first.code)
+    let mut incb_has_consonant = first_incb == INCB_CONSONANT
+    let mut incb_has_linker = false
+
+    while position < view.size {
+        let current = view.scalar_at(position)
+        let current_gcb = gcb(current.code)
+        let current_incb = incb(current.code)
+        if has_break(
+            previous,
+            current_gcb,
+            current.code,
+            regional_indicators,
+            zwj_after_pictographic,
+            incb_has_consonant,
+            incb_has_linker,
+            current_incb,
+        ) {
+            break
+        }
+        position += current.width
+        previous = current_gcb
+
+        if current_gcb == GCB_REGIONAL_INDICATOR {
+            regional_indicators += 1
+        } else {
+            regional_indicators = 0
+        }
+        if extended_pictographic(current.code) {
+            pictographic_extend = true
+            zwj_after_pictographic = false
+        } else if current_gcb == GCB_EXTEND {
+            if !pictographic_extend {
+                zwj_after_pictographic = false
+            }
+        } else if current_gcb == GCB_ZWJ {
+            zwj_after_pictographic = pictographic_extend
+            pictographic_extend = false
+        } else {
+            pictographic_extend = false
+            zwj_after_pictographic = false
+        }
+
+        if current_incb == INCB_CONSONANT {
+            incb_has_consonant = true
+            incb_has_linker = false
+        } else if current_incb == INCB_LINKER {
+            if incb_has_consonant {
+                incb_has_linker = true
+            }
+        } else if current_incb != INCB_EXTEND {
+            incb_has_consonant = false
+            incb_has_linker = false
+        }
+    }
+    return GraphemeCluster { start: start, end: position }
+}
+
+pub fn graphemes(text: String) -> Result[GraphemeIter, UnicodeTextError] {
+    if !is_valid_utf8(text) {
+        return Err(UnicodeTextError.InvalidUtf8)
+    }
+    let view = utf8_view(text)
+    return Ok(GraphemeIter {
+        input: text,
+        address: view.address,
+        size: view.size,
+        position: 0,
+    })
+}
+
+pub fn grapheme_count(text: String) -> Result[i64, UnicodeTextError] {
+    let mut cursor = try graphemes(text)
+    let mut count = 0
+    while true {
+        match cursor.next() {
+            Some(part) => {
+                count += 1
+                cursor = part.rest
+            },
+            None => { break },
+        }
+    }
+    return Ok(count)
+}
+
+impl GraphemeIter {
+    pub fn offset(self) -> i64 {
+        return self.position
+    }
+
+    pub fn next(mut self) -> Option[GraphemePart] {
+        if self.position >= self.size {
+            return None
+        }
+        let view = Utf8View { address: self.address, size: self.size }
+        let cluster = scan_cluster(view, self.position)
+        return Some(GraphemePart {
+            cluster: cluster,
+            rest: GraphemeIter {
+                input: self.input,
+                address: self.address,
+                size: self.size,
+                position: cluster.end,
+            },
+        })
+    }
+}

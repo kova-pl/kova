@@ -1,0 +1,109 @@
+//! Strict UTF-8 scalar decoding and encoding for Unicode text algorithms.
+
+package std.unicode.text
+
+import std.internal.rt
+
+pub struct Utf8Scalar {
+    pub code: i64,
+    pub width: i64,
+}
+
+pub struct Utf8View {
+    pub address: i64,
+    pub size: i64,
+}
+
+pub fn utf8_view(text: String) -> Utf8View {
+    return Utf8View {
+        address: string_base(text),
+        size: unsafe { keel_str_byte_len(text) },
+    }
+}
+
+fn byte_at(address: i64, size: i64, index: i64) -> i64 {
+    if index < 0 || index >= size {
+        return -1
+    }
+    return unsafe { ptr_load[u8](address, index) } as i64
+}
+
+impl Utf8View {
+    pub fn scalar_at(self, position: i64) -> Utf8Scalar {
+        let first = byte_at(self.address, self.size, position)
+        if first >= 0 && first < 128 {
+            return Utf8Scalar { code: first, width: 1 }
+        }
+        let invalid = Utf8Scalar { code: -1, width: 1 }
+        if first < 194 || first > 244 {
+            return invalid
+        }
+        let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if position + width > self.size {
+            return invalid
+        }
+        let mut code = first & (127 >> width)
+        let mut index = 1
+        while index < width {
+            let next = byte_at(self.address, self.size, position + index)
+            if next < 128 || next > 191 {
+                return invalid
+            }
+            code = code * 64 + next - 128
+            index += 1
+        }
+        if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+            (code >= 55296 && code <= 57343) || code > 1114111 {
+            return invalid
+        }
+        return Utf8Scalar { code: code, width: width }
+    }
+}
+
+pub fn is_valid_utf8(text: String) -> bool {
+    let view = utf8_view(text)
+    let mut position = 0
+    while position < view.size {
+        let scalar = view.scalar_at(position)
+        if scalar.code < 0 {
+            return false
+        }
+        position += scalar.width
+    }
+    return true
+}
+
+pub fn push_scalar_utf8(buffer: i64, code: i64) -> bool {
+    if code < 0 || code > 1114111 || (code >= 55296 && code <= 57343) {
+        return false
+    }
+    if code < 128 {
+        unsafe { keel_buf_push_byte(buffer, code) }
+        return true
+    }
+    if code < 2048 {
+        unsafe { keel_buf_push_byte(buffer, 192 + code / 64) }
+        unsafe { keel_buf_push_byte(buffer, 128 + code % 64) }
+        return true
+    }
+    if code < 65536 {
+        unsafe { keel_buf_push_byte(buffer, 224 + code / 4096) }
+        unsafe { keel_buf_push_byte(buffer, 128 + (code / 64) % 64) }
+        unsafe { keel_buf_push_byte(buffer, 128 + code % 64) }
+        return true
+    }
+    unsafe { keel_buf_push_byte(buffer, 240 + code / 262144) }
+    unsafe { keel_buf_push_byte(buffer, 128 + (code / 4096) % 64) }
+    unsafe { keel_buf_push_byte(buffer, 128 + (code / 64) % 64) }
+    unsafe { keel_buf_push_byte(buffer, 128 + code % 64) }
+    return true
+}
+
+pub fn encode_scalar_utf8(code: i64) -> Option[String] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    if !push_scalar_utf8(buffer, code) {
+        return None
+    }
+    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
