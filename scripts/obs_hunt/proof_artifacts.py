@@ -33,6 +33,17 @@ PROGRAM_STATUSES = frozenset({"proved", "countermodel"})
 INDETERMINATE_STATUSES = frozenset({"infeasible", "unknown", "unsupported"})
 ERROR_STATUSES = frozenset({"error"})
 NON_CACHEABLE_STATUSES = frozenset({"unknown", "unsupported", "error"})
+STATUS_SCOPE_MATRIX = {
+    "proved": frozenset({"program"}),
+    "countermodel": frozenset({"program"}),
+    "witness": frozenset({"trace"}),
+    "no_witness_within_bound": frozenset({"trace"}),
+    "infeasible": frozenset({"program", "trace"}),
+    "unknown": frozenset({"program", "trace"}),
+    "unsupported": frozenset({"program", "trace"}),
+    "error": frozenset({"program", "trace"}),
+}
+NEGATED_GOAL_ASSERTION = "rfc12_goal_negated"
 ALL_STATUSES = frozenset(
     {
         "proved",
@@ -571,6 +582,97 @@ def validate_vc_v1(vc: Mapping[str, Any]) -> None:
             )
 
 
+def _validate_unsat_core_evidence(core: Any, path: str) -> None:
+    core = _require_object(core, path)
+    keys = {
+        "assertions",
+        "premise_ids",
+        "includes_negated_goal",
+        "minimal",
+        "deletion_checks",
+    }
+    _require_exact_keys(core, keys, keys, path)
+
+    assertions = _require_array(core["assertions"], f"{path}.assertions")
+    if not assertions:
+        _fail(f"{path}.assertions", "expected at least one assertion label")
+    seen_assertions: set[str] = set()
+    for index, assertion in enumerate(assertions):
+        assertion = _require_nonempty_string(
+            assertion,
+            f"{path}.assertions[{index}]",
+        )
+        if assertion in seen_assertions:
+            _fail(
+                f"{path}.assertions[{index}]",
+                f"duplicate assertion label {assertion!r}",
+            )
+        seen_assertions.add(assertion)
+
+    premise_ids = _require_array(core["premise_ids"], f"{path}.premise_ids")
+    seen_premises: set[str] = set()
+    for index, premise_id in enumerate(premise_ids):
+        premise_id = _require_nonempty_string(
+            premise_id,
+            f"{path}.premise_ids[{index}]",
+        )
+        if premise_id in seen_premises:
+            _fail(
+                f"{path}.premise_ids[{index}]",
+                f"duplicate premise id {premise_id!r}",
+            )
+        seen_premises.add(premise_id)
+
+    includes_goal = _require_bool(
+        core["includes_negated_goal"],
+        f"{path}.includes_negated_goal",
+    )
+    if includes_goal != (NEGATED_GOAL_ASSERTION in seen_assertions):
+        _fail(
+            f"{path}.includes_negated_goal",
+            "does not match the negated-goal assertion label",
+        )
+
+    minimal = _require_bool(core["minimal"], f"{path}.minimal")
+    deletion_checks = _require_array(
+        core["deletion_checks"],
+        f"{path}.deletion_checks",
+    )
+    if minimal and not deletion_checks:
+        _fail(
+            f"{path}.deletion_checks",
+            "minimal cores require deletion-check evidence",
+        )
+    for index, check in enumerate(deletion_checks):
+        check_path = f"{path}.deletion_checks[{index}]"
+        check = _require_object(check, check_path)
+        check_keys = {"removed", "remaining", "status"}
+        _require_exact_keys(check, check_keys, check_keys, check_path)
+        _require_nonempty_string(check["removed"], f"{check_path}.removed")
+        remaining = _require_array(check["remaining"], f"{check_path}.remaining")
+        seen_remaining: set[str] = set()
+        for remaining_index, assertion in enumerate(remaining):
+            assertion = _require_nonempty_string(
+                assertion,
+                f"{check_path}.remaining[{remaining_index}]",
+            )
+            if assertion in seen_remaining:
+                _fail(
+                    f"{check_path}.remaining[{remaining_index}]",
+                    f"duplicate assertion label {assertion!r}",
+                )
+            seen_remaining.add(assertion)
+        if check["status"] not in {
+            "sat",
+            "unsat",
+            "unknown",
+            "unsupported",
+            "error",
+        }:
+            _fail(f"{check_path}.status", "invalid deletion-check status")
+    _ensure_json_value(core, path)
+
+
 def validate_result_v1(result: Mapping[str, Any]) -> None:
     """Validate a ``ResultV1`` record."""
 
@@ -586,11 +688,20 @@ def validate_result_v1(result: Mapping[str, Any]) -> None:
     status = result["status"]
     if status not in ALL_STATUSES:
         _fail(f"{path}.status", f"unknown status {status!r}")
-    if status == "proved" and scope != "program":
-        _fail(f"{path}.scope", "status 'proved' is legal only in program scope")
+    if scope not in STATUS_SCOPE_MATRIX[status]:
+        allowed = "/".join(sorted(STATUS_SCOPE_MATRIX[status]))
+        _fail(
+            f"{path}.scope",
+            f"status {status!r} is legal only in {allowed} scope",
+        )
     if not isinstance(result["reason"], str):
         _fail(f"{path}.reason", "expected a string")
     evidence = _require_object(result["evidence"], f"{path}.evidence")
+    if "unsat_core" in evidence:
+        _validate_unsat_core_evidence(
+            evidence["unsat_core"],
+            f"{path}.evidence.unsat_core",
+        )
     _ensure_json_value(evidence, f"{path}.evidence")
 
 
@@ -1181,17 +1292,10 @@ def _validate_core_presence(
     evidence: Mapping[str, Any],
     *,
     include_goal: bool | None,
+    vc: Mapping[str, Any] | None = None,
 ) -> None:
     core = evidence.get("unsat_core")
-    if isinstance(core, (list, tuple)):
-        if not core:
-            _fail("ResultV1.evidence.unsat_core", "unsat core must not be empty")
-        return
-    if not isinstance(core, Mapping):
-        _fail("ResultV1.evidence.unsat_core", "expected unsat-core evidence")
-    assertions = core.get("assertions")
-    if not isinstance(assertions, (list, tuple)) or not assertions:
-        _fail("ResultV1.evidence.unsat_core.assertions", "expected a non-empty array")
+    _validate_unsat_core_evidence(core, "ResultV1.evidence.unsat_core")
     if include_goal is not None:
         includes_goal = core.get("includes_negated_goal")
         if includes_goal is not include_goal:
@@ -1199,6 +1303,45 @@ def _validate_core_presence(
                 "ResultV1.evidence.unsat_core.includes_negated_goal",
                 f"expected {include_goal!r}",
             )
+    if vc is None:
+        return
+
+    selected_premise_ids: list[str] = []
+    assertions = core["assertions"]
+    for assertion in assertions:
+        if assertion == NEGATED_GOAL_ASSERTION:
+            continue
+        match = re.fullmatch(r"rfc12_premise_([0-9]+)", assertion)
+        if match is None or int(match.group(1)) >= len(vc["premises"]):
+            _fail(
+                "ResultV1.evidence.unsat_core.assertions",
+                f"unknown assertion label {assertion!r}",
+            )
+        selected_premise_ids.append(vc["premises"][int(match.group(1))]["id"])
+    if set(core["premise_ids"]) != set(selected_premise_ids):
+        _fail(
+            "ResultV1.evidence.unsat_core.premise_ids",
+            "does not match the selected premise assertions",
+        )
+
+    def known_assertion(assertion: str) -> bool:
+        if assertion == NEGATED_GOAL_ASSERTION:
+            return True
+        match = re.fullmatch(r"rfc12_premise_([0-9]+)", assertion)
+        return match is not None and int(match.group(1)) < len(vc["premises"])
+
+    for index, check in enumerate(core["deletion_checks"]):
+        if not known_assertion(check["removed"]):
+            _fail(
+                f"ResultV1.evidence.unsat_core.deletion_checks[{index}].removed",
+                "does not name a VC assertion",
+            )
+        for remaining in check["remaining"]:
+            if not known_assertion(remaining):
+                _fail(
+                    f"ResultV1.evidence.unsat_core.deletion_checks[{index}].remaining",
+                    f"unknown assertion label {remaining!r}",
+                )
 
 
 def _validate_solver_evidence(evidence: Mapping[str, Any]) -> None:
@@ -1250,13 +1393,13 @@ def _validate_conclusive_evidence(
     status = result["status"]
     if status == "infeasible":
         _require_evidence_status(evidence, "feasibility", "unsat")
-        _validate_core_presence(evidence, include_goal=False)
+        _validate_core_presence(evidence, include_goal=False, vc=vc)
         return
 
     _require_evidence_status(evidence, "feasibility", "sat")
     if status in {"proved", "no_witness_within_bound"}:
         _require_evidence_status(evidence, "refutation", "unsat")
-        _validate_core_presence(evidence, include_goal=True)
+        _validate_core_presence(evidence, include_goal=True, vc=vc)
         return
 
     if status in {"countermodel", "witness"}:

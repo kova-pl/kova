@@ -197,8 +197,37 @@ class ContractSchemaTests(unittest.TestCase):
             "https://json-schema.org/draft/2020-12/schema",
         )
         self.assertTrue(
-            {"TraceV1", "VCV1", "Expression", "ResultV1", "ProofArtifactV1"}
+            {
+                "TraceV1",
+                "VCV1",
+                "Expression",
+                "ResultV1",
+                "UnsatCoreEvidenceV1",
+                "UnsatCoreDeletionCheckV1",
+                "ProofArtifactV1",
+            }
             <= set(schema["$defs"])
+        )
+        vc_conditions = schema["$defs"]["VCV1"]["allOf"]
+        program_then = next(
+            condition["then"]
+            for condition in vc_conditions
+            if condition["if"]["properties"]["scope"]["const"] == "program"
+        )
+        self.assertNotIn(
+            "observation",
+            program_then["properties"]["premises"]["items"]["properties"]["basis"][
+                "enum"
+            ],
+        )
+        result_conditions = schema["$defs"]["ResultV1"]["allOf"]
+        self.assertTrue(
+            any(
+                "no_witness_within_bound"
+                in condition["if"]["properties"]["status"].get("enum", [])
+                and condition["then"]["properties"]["scope"]["const"] == "trace"
+                for condition in result_conditions
+            )
         )
         operators = set(schema["$defs"]["BinaryExpr"]["prefixItems"][0]["enum"])
         operators.add(schema["$defs"]["VarExpr"]["prefixItems"][0]["const"])
@@ -368,15 +397,49 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(artifacts.ContractValidationError):
             artifacts.validate_vc_v1(program_with_bound)
 
-    def test_result_rejects_proved_outside_program_scope_and_unknown_status(self):
-        invalid = result_for(trace_vc(), "proved")
-        with self.assertRaises(artifacts.ContractValidationError):
-            artifacts.validate_result_v1(invalid)
+    def test_result_enforces_scope_status_matrix_and_unknown_status(self):
+        for vc, status in [
+            (trace_vc(), "proved"),
+            (trace_vc(), "countermodel"),
+            (program_vc(), "witness"),
+            (program_vc(), "no_witness_within_bound"),
+        ]:
+            with self.subTest(scope=vc["scope"], status=status):
+                with self.assertRaises(artifacts.ContractValidationError):
+                    artifacts.validate_result_v1(result_for(vc, status))
+
+        for vc, status in [
+            (program_vc(), "proved"),
+            (program_vc(), "countermodel"),
+            (trace_vc(), "witness"),
+            (trace_vc(), "no_witness_within_bound"),
+            (program_vc(), "infeasible"),
+            (trace_vc(), "infeasible"),
+        ]:
+            with self.subTest(scope=vc["scope"], valid_status=status):
+                artifacts.validate_result_v1(result_for(vc, status))
 
         unknown = result_for(program_vc())
         unknown["status"] = "maybe"
         with self.assertRaises(artifacts.ContractValidationError):
             artifacts.validate_result_v1(unknown)
+
+    def test_unsat_core_evidence_matches_backend_object_format(self):
+        vc = program_vc()
+        result = result_for(vc)
+        artifacts.validate_result_v1(result)
+
+        legacy = result_for(vc)
+        legacy["evidence"]["unsat_core"] = ["p:path", GOAL_ASSERTION_NAME]
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_result_v1(legacy)
+
+        malformed = result_for(vc)
+        malformed["evidence"]["unsat_core"]["deletion_checks"] = [
+            {"removed": "p:path", "status": "unsat"}
+        ]
+        with self.assertRaises(artifacts.ContractValidationError):
+            artifacts.validate_result_v1(malformed)
 
     def test_expression_helpers_cover_literals_and_bounds(self):
         symbols = {"i": "Int", "len": "Int", "flag": "Bool"}
@@ -851,6 +914,44 @@ class ProvenanceTests(unittest.TestCase):
             countermodel_artifact["minimization"]["replay"]["shrink_budget"],
             0,
         )
+
+    def test_backend_deletion_checks_are_preserved_in_artifact(self):
+        vc = program_vc()
+        result = result_for(vc, "proved")
+        result["evidence"]["unsat_core"] = core_evidence(
+            vc,
+            premise_ids=["p:path"],
+            minimal=True,
+            deletion_checks=[
+                {
+                    "removed": "rfc12_premise_1",
+                    "remaining": [
+                        "rfc12_premise_0",
+                        GOAL_ASSERTION_NAME,
+                    ],
+                    "status": "unsat",
+                },
+                {
+                    "removed": "rfc12_premise_0",
+                    "remaining": [
+                        "rfc12_premise_1",
+                        GOAL_ASSERTION_NAME,
+                    ],
+                    "status": "sat",
+                },
+            ],
+        )
+        artifact = artifacts.build_proof_artifact(
+            vc,
+            result,
+            **identity_kwargs(),
+        )
+        core = artifact["minimization"]["unsat_core"]
+        self.assertEqual(core["mode"], "deletion_check")
+        self.assertTrue(core["minimal"])
+        self.assertEqual(core["deletion_checks"], 2)
+        self.assertEqual(core["deleted_assertion_ids"], ["rfc12_premise_1"])
+        self.assertIn("deletion checks", core["note"])
 
     def test_proved_premise_requires_validated_transitive_dependency(self):
         vc = program_vc()

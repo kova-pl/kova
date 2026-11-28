@@ -63,7 +63,7 @@ else:  # pragma: no cover - exercised when run as a path, not with -m
 
 DEFAULT_Z3 = "/opt/homebrew/bin/z3"
 DEFAULT_PROFILE = "QF_LIA"
-GOAL_ASSERTION_NAME = "rfc12_negated_goal"
+GOAL_ASSERTION_NAME = "rfc12_goal_negated"
 _SMT_ERROR_RE = re.compile(r"\(error(?:\s|\)|\")")
 _SAT_TOKEN_RE = re.compile(r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$")
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -402,14 +402,23 @@ def _parse_model(model_text: str, symbols: Mapping[str, str]) -> dict[str, Any]:
 def _parse_core(
     core_text: str,
     vc: Mapping[str, Any],
-) -> list[str]:
-    premises = []
+) -> dict[str, Any]:
+    assertions = re.findall(
+        r"\brfc12_(?:premise_[0-9]+|goal_negated)\b",
+        core_text,
+    )
+    assertions = list(dict.fromkeys(assertions))
+    premise_ids: list[str] = []
     for index, premise in enumerate(vc["premises"]):
-        if re.search(rf"\brfc12_premise_{index}\b", core_text):
-            premises.append(premise["id"])
-    if re.search(rf"\b{GOAL_ASSERTION_NAME}\b", core_text):
-        premises.append(GOAL_ASSERTION_NAME)
-    return premises
+        if f"rfc12_premise_{index}" in assertions:
+            premise_ids.append(premise["id"])
+    return {
+        "assertions": assertions,
+        "premise_ids": premise_ids,
+        "includes_negated_goal": GOAL_ASSERTION_NAME in assertions,
+        "minimal": False,
+        "deletion_checks": [],
+    }
 
 
 def _result(
@@ -498,7 +507,21 @@ def _solve_vc(
                 error=core_run.reason,
             )
             return _result(vc, "error", core_run.reason, evidence)
-        evidence["unsat_core"] = _parse_core(core_run.stdout, vc)
+        core = _parse_core(core_run.stdout, vc)
+        if core["includes_negated_goal"]:
+            evidence.update(
+                query_path=core_query,
+                transcript_path=core_transcript,
+                smt_error=False,
+                error="infeasible premises core unexpectedly includes the goal",
+            )
+            return _result(
+                vc,
+                "error",
+                "invalid infeasibility core",
+                evidence,
+            )
+        evidence["unsat_core"] = core
         evidence.update(
             query_path=core_query,
             transcript_path=core_transcript,
@@ -552,7 +575,21 @@ def _solve_vc(
                 error=core_run.reason,
             )
             return _result(vc, "error", core_run.reason, evidence)
-        evidence["unsat_core"] = _parse_core(core_run.stdout, vc)
+        core = _parse_core(core_run.stdout, vc)
+        if not core["includes_negated_goal"]:
+            evidence.update(
+                query_path=core_query,
+                transcript_path=core_transcript,
+                smt_error=False,
+                error="proved refutation core omits the negated goal",
+            )
+            return _result(
+                vc,
+                "error",
+                "invalid refutation core",
+                evidence,
+            )
+        evidence["unsat_core"] = core
         evidence["core_query_path"] = core_query
         evidence["core_transcript_path"] = core_transcript
         if vc["scope"] == "program":
