@@ -1,9 +1,11 @@
 #include <cstdint>
 
+#if KEEL_TEST_LEGACY_STAGE0
 #include "keel/driver/driver.hpp"
 #include "keel/driver/query_session.hpp"
-#include "keel/sema/json.hpp"
 #include "keel/sema/query_engine.hpp"
+#endif
+#include "keel/common/json.hpp"
 
 #include <llvm/Support/Program.h>
 
@@ -135,6 +137,7 @@ private:
     fs::path previous_;
 };
 
+#if KEEL_TEST_LEGACY_STAGE0
 CommandResult cli(std::vector<std::string> args, const std::string& input = {}) {
     args.insert(args.begin(), "keelc");
     std::vector<char*> argv;
@@ -155,6 +158,7 @@ CommandResult cli(std::vector<std::string> args, const std::string& input = {}) 
     const auto status = keel::driver::run_cli(static_cast<int>(argv.size()), argv.data());
     return {status, out.str(), err.str()};
 }
+#endif
 
 std::string read(const fs::path& path) {
     std::ifstream input(path);
@@ -371,6 +375,7 @@ pub trait Contract { type Item }
         require(fs::is_regular_file(default_library),
                 "build --shared must use the platform default library name");
 
+#if KEEL_TEST_LEGACY_STAGE0
         const auto stage0_library = fixtures.path /
 #if defined(_WIN32)
             "keel_demo_stage0.dll";
@@ -388,6 +393,7 @@ pub trait Contract { type Item }
         const auto stage0_declarations = read(stage0_header);
         require(stage0_declarations.find("int64_t keel_fib_runtime(int64_t n);") != std::string::npos,
                 "the C++ driver shared header is missing keel_fib_runtime");
+#endif
 
         const auto shared_declarations = read(shared_header);
         for (const auto declaration : {
@@ -745,6 +751,7 @@ fn main() -> i64 {
             "public keelc must dispatch an LSP stdio session");
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 void test_project_cli(const FixtureDirectory& fixtures) {
     const auto project = fixtures.path / "my-project";
     const auto initialized = cli({"init", project.string()});
@@ -1238,6 +1245,7 @@ void test_semantic_query_session(const FixtureDirectory& fixtures) {
     require(!cancelled.snapshot && !cancelled.value && session.latest()->snapshot == reconfigured.snapshot,
             "cancelled loads must not publish a snapshot");
 }
+#endif
 
 }  // namespace
 
@@ -1246,14 +1254,16 @@ int main(int argc, char** argv) {
         const FixtureDirectory fixtures;
         require(argc == 2, "expected the public keelc path from CTest");
         test_public_cli(fixtures, argv[1]);
+#if KEEL_TEST_LEGACY_STAGE0
+        test_query_engine();
         test_project_cli(fixtures);
         test_lsp(fixtures);
         test_cli_optimization(fixtures);
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);
         test_semantic_tooling(fixtures);
-        test_query_engine();
         test_semantic_query_session(fixtures);
+#endif
         std::cout << "tooling and FFI tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

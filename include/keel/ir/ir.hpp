@@ -279,6 +279,7 @@ struct IrFunction {
     bool is_extern = false;
     std::vector<IrStmtPtr> body;
     bool from_metadata = false;
+    bool wasm_math_intrinsic = false;
     std::string export_symbol{};
     enum class Inline { Default, Hint, Always, Never } inline_mode = Inline::Default;
     bool cold = false;

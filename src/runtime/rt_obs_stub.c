@@ -17,6 +17,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -26,6 +27,23 @@
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "KeelObsWire requires a little-endian target"
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define OBS_LIKELY(condition) __builtin_expect(!!(condition), 1)
+#else
+#define OBS_LIKELY(condition) (condition)
+#endif
+
+#if !defined(_WIN32)
+#if defined(__APPLE__)
+#define OBS_MAP_ANON MAP_ANON
+#define OBS_RING_RELEASE MADV_FREE_REUSABLE
+#define OBS_RING_REUSE MADV_FREE_REUSE
+#else
+#define OBS_MAP_ANON MAP_ANONYMOUS
+#define OBS_RING_RELEASE MADV_DONTNEED
+#endif
 #endif
 
 _Static_assert(sizeof(keel_obs_wire_hdr_t) == 32, "wire header layout");
@@ -168,6 +186,8 @@ struct keel_obs_stub {
     uint32_t projection;
     keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
     obs_key_t keys[KEEL_OBS_MAX_LEASE_KEYS];
+    size_t ring_bytes;
+    bool rings_live;
     keel_obs_event_rec_t *rings;
     obs_worker_t *workers;
 #if !defined(_WIN32)
@@ -220,15 +240,25 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
     const size_t slice = sizeof(obs_worker_t) + cap * sizeof(keel_obs_event_rec_t);
     if (workers > (pool - overhead) / slice)
         return NULL;
-    const size_t bytes = overhead + workers * slice;
-    keel_obs_stub_t *stub = calloc(1, bytes);
+    const size_t ring_bytes =
+        ((size_t)workers * cap * sizeof(keel_obs_event_rec_t) + 4095) & ~(size_t)4095;
+    /* Worker publication flags must remain valid between leases. */
+    keel_obs_stub_t *stub = calloc(1, overhead + workers * sizeof(obs_worker_t));
     if (!stub)
         return NULL;
-    /* Fault in the reserved pages before a worker can publish an event. */
-    for (size_t i = 0; i < bytes; i += 4096)
-        ((volatile unsigned char *)stub)[i] = 0;
 
     stub->config = *config;
+    stub->ring_bytes = ring_bytes;
+#if !defined(_WIN32)
+    /* Reserve the ring budget once without touching pages. Admission only
+     * faults in already-reserved pages and reclaim releases them with madvise. */
+    stub->rings = mmap(NULL, stub->ring_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | OBS_MAP_ANON, -1, 0);
+    if (stub->rings == MAP_FAILED) {
+        free(stub);
+        return NULL;
+    }
+#endif
 #if !defined(_WIN32)
     stub->listener = -1;
     stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
@@ -236,7 +266,6 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
     const uintptr_t mask = _Alignof(obs_worker_t) - 1;
     const size_t padding = (-(uintptr_t)(stub + 1)) & mask;
     stub->workers = (void *)((unsigned char *)(stub + 1) + padding);
-    stub->rings = (void *)(stub->workers + workers);
     atomic_init(&stub->active_site, 0);
     atomic_init(&stub->disabled_gen, 0);
     for (uint32_t i = 0; i < workers; ++i) {
@@ -257,6 +286,14 @@ void keel_obs_destroy(keel_obs_stub_t *stub) {
         unlink(stub->socket_path);
     }
 #endif
+    if (stub) {
+#if !defined(_WIN32)
+        if (stub->rings)
+            munmap(stub->rings, stub->ring_bytes);
+#else
+        free(stub->rings);
+#endif
+    }
     free(stub);
 }
 
@@ -264,16 +301,38 @@ static void retire(keel_obs_stub_t *stub) {
     atomic_store(&stub->active_site, 0);
 }
 
-/* Once the gate is zero, the controller can reuse the plan and slices after
+/* Once the gate is zero, the controller can reclaim the rings or reuse the plan after
  * observing each reader quiescent. The worker announces before rechecking the
  * gate. Sequential consistency prevents both sides from missing each other. */
+static bool workers_quiescent(const keel_obs_stub_t *stub) {
+    for (uint32_t i = 0; i < stub->config.worker_count; ++i) {
+        if (atomic_load(&stub->workers[i].reading_plan))
+            return false;
+    }
+    return true;
+}
+
+static void reclaim_retired_rings(keel_obs_stub_t *stub) {
+    if (stub->rings_live && !atomic_load(&stub->active_site) && workers_quiescent(stub)) {
+#if !defined(_WIN32)
+        madvise(stub->rings, stub->ring_bytes, OBS_RING_RELEASE);
+#else
+        free(stub->rings);
+        stub->rings = NULL;
+#endif
+        stub->rings_live = false;
+    }
+}
+
 static uint32_t enter_plan(keel_obs_stub_t *stub, obs_worker_t *worker) {
     atomic_store(&worker->reading_plan, true);
     return atomic_load(&stub->active_site);
 }
 
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id) {
-    if (worker_id >= stub->config.worker_count || !atomic_load(&stub->active_site))
+    if (OBS_LIKELY(!atomic_load_explicit(&stub->active_site, memory_order_relaxed)))
+        return;
+    if (worker_id >= stub->config.worker_count)
         return;
     obs_worker_t *worker = &stub->workers[worker_id];
     if (enter_plan(stub, worker) && obs_now(stub) >= stub->expires)
@@ -289,9 +348,13 @@ static keel_obs_event_rec_t *ring_slot(keel_obs_stub_t *stub, uint32_t worker,
 
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
                                      keel_obs_event_rec_t event) {
-    if (worker_id >= stub->config.worker_count || !event.site_id ||
-        atomic_load(&stub->active_site) != event.site_id)
+    const uint32_t active = atomic_load_explicit(&stub->active_site, memory_order_relaxed);
+    if (OBS_LIKELY(!active))
         return KEEL_OBS_EMIT_INACTIVE;
+    if (active != event.site_id || worker_id >= stub->config.worker_count)
+        return KEEL_OBS_EMIT_INACTIVE;
+    /* Pair with lease publication before checking the reset worker budget. */
+    atomic_thread_fence(memory_order_acquire);
     obs_worker_t *worker = &stub->workers[worker_id];
     if (atomic_load_explicit(&worker->exhausted, memory_order_relaxed))
         return KEEL_OBS_EMIT_THROTTLED;
@@ -340,6 +403,8 @@ static void trip(keel_obs_stub_t *stub, uint64_t now) {
 
 keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure) {
     const uint64_t now = obs_now(stub);
+    if (atomic_load(&stub->active_site) && now >= stub->expires)
+        retire(stub);
     const uint32_t soft = stub->config.soft_pressure;
     const uint32_t hard = stub->config.hard_pressure;
     const bool probe_exhausted = stub->probe_until &&
@@ -365,6 +430,7 @@ keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressur
         stub->probe_until = 0;
         stub->state = KEEL_OBS_CLOSED;
     }
+    reclaim_retired_rings(stub);
     return stub->state;
 }
 
@@ -407,9 +473,21 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
                               anchor->sensitive_mask))
         return KEEL_OBS_BAD_REQUEST;
 
-    for (uint32_t i = 0; i < stub->config.worker_count; ++i) {
-        if (atomic_load(&stub->workers[i].reading_plan))
+    if (!workers_quiescent(stub))
+        return KEEL_OBS_UNAVAILABLE;
+
+    if (!stub->rings_live) {
+#if defined(_WIN32)
+        stub->rings = malloc(stub->ring_bytes);
+        if (!stub->rings)
             return KEEL_OBS_UNAVAILABLE;
+#elif defined(__APPLE__)
+        madvise(stub->rings, stub->ring_bytes, OBS_RING_REUSE);
+#endif
+        /* Fault in the pages on the controller before workers publish events. */
+        for (size_t i = 0; i < stub->ring_bytes; i += 4096)
+            ((volatile unsigned char *)stub->rings)[i] = 0;
+        stub->rings_live = true;
     }
 
     for (uint32_t i = 0; i < stub->config.worker_count; ++i) {
@@ -497,6 +575,7 @@ static keel_obs_status_t request(keel_obs_stub_t *stub, uint16_t opcode,
     const uint64_t now = obs_now(stub);
     if (now >= stub->expires && atomic_load(&stub->active_site))
         retire(stub);
+    reclaim_retired_rings(stub);
 
     switch (opcode) {
     case KEEL_OBS_OP_OVERVIEW:
@@ -553,6 +632,7 @@ static keel_obs_status_t request(keel_obs_stub_t *stub, uint16_t opcode,
             trip(stub, now);
         else
             retire(stub);
+        reclaim_retired_rings(stub);
         return KEEL_OBS_OK;
     }
     default:

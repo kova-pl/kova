@@ -1,0 +1,80 @@
+import std.bytes.{ByteBuffer}
+import std.crypto.{CryptoErr}
+import std.crypto.ed25519.{generate_keypair, keypair_from_seed, public_key_from_seed, sign, verify}
+import std.encoding.{hex_decode}
+
+fn from_hex(text: String) -> Result[ByteBuffer, i64] {
+    let decoded = hex_decode(text) catch |_| { return Err(1) }
+    let bytes = decoded.to_bytes() catch |_| { return Err(2) }
+    return Ok(bytes)
+}
+
+fn check_vector(seed_hex: String, key_hex: String, message_hex: String, signature_hex: String) -> i64 {
+    let seed = from_hex(seed_hex) catch |_| { return 1 }
+    defer seed.destroy()
+    let expected_key = from_hex(key_hex) catch |_| { return 2 }
+    defer expected_key.destroy()
+    let message = from_hex(message_hex) catch |_| { return 3 }
+    defer message.destroy()
+    let expected_signature = from_hex(signature_hex) catch |_| { return 4 }
+    defer expected_signature.destroy()
+
+    let key = public_key_from_seed(seed) catch |_| { return 5 }
+    defer key.destroy()
+    if !key.eq(expected_key) { return 6 }
+    let signature = sign(seed, message) catch |_| { return 7 }
+    defer signature.destroy()
+    if !signature.eq(expected_signature) { return 8 }
+    if !verify(expected_key, message, expected_signature) { return 9 }
+
+    let pair = keypair_from_seed(seed) catch |_| { return 10 }
+    defer pair.destroy()
+    seed.clear()
+    let pair_key = pair.public_key() catch |_| { return 11 }
+    defer pair_key.destroy()
+    if !pair_key.eq(expected_key) { return 12 }
+    let pair_signature = pair.sign(message) catch |_| { return 13 }
+    defer pair_signature.destroy()
+    if !pair_signature.eq(expected_signature) { return 14 }
+
+    message.push_byte(0) catch |_| { return 15 }
+    if verify(key, message, signature) { return 16 }
+    if verify(seed, message, signature) || verify(key, message, seed) { return 17 }
+    match sign(seed, message) {
+        Ok(unexpected) => { unexpected.destroy(); return 18 },
+        Err(error) => { if error != CryptoErr.InvalidArgument { return 19 } },
+    }
+    return 0
+}
+
+fn check_generated_keypair() -> i64 {
+    let pair = generate_keypair() catch |_| { return 1 }
+    defer pair.destroy()
+    let key = pair.public_key() catch |_| { return 2 }
+    defer key.destroy()
+    let message = from_hex("610062ff") catch |_| { return 3 }
+    defer message.destroy()
+    let signature = pair.sign(message) catch |_| { return 4 }
+    defer signature.destroy()
+    if !verify(key, message, signature) { return 5 }
+    return 0
+}
+
+fn main() -> i64 {
+    // RFC 8032 §7.1, TEST 1 and TEST 2.
+    let first = check_vector(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    if first != 0 { return first }
+    let second = check_vector(
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "72",
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    if second != 0 { return 20 + second }
+    let generated = check_generated_keypair()
+    if generated != 0 { return 40 + generated }
+    return 0
+}

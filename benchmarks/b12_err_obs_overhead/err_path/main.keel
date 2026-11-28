@@ -1,0 +1,96 @@
+package main
+
+import std.err.{ServiceErrMgr}
+import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn getenv(name: String) -> String
+extern "c" fn atoll(value: String) -> i64
+
+enum ErrCode {
+    Expected,
+}
+
+struct Stats {
+    ok: i64,
+    err: i64,
+    checksum: i64,
+    elapsed_ns: i64,
+}
+
+@inline(.never)
+fn leaf(index: i64, fail: bool) -> Result[i64, ErrCode] {
+    if fail {
+        return Err(ErrCode.Expected)
+    }
+    return Ok(index * 3 + 7)
+}
+
+@inline(.never)
+fn middle(index: i64, fail: bool) -> Result[i64, ErrCode] {
+    let value = try leaf(index, fail)
+    return Ok(value)
+}
+
+@inline(.never)
+fn root(index: i64, fail: bool) -> Result[i64, ErrCode] {
+    let value = try middle(index, fail)
+    return Ok(value)
+}
+
+fn hot_loop(calls: i64, rate: i64) -> Stats {
+    let mut ok = 0
+    let mut errors = 0
+    let mut checksum = 0
+    let start = monotonic_now_ns()
+    let mut index = 0
+    while index < calls {
+        let fail = index % 100 < rate
+        match root(index, fail) {
+            Ok(value) => {
+                ok += 1
+                checksum += value
+            },
+            Err(code) => {
+                errors += 1
+                checksum += match code {
+                    ErrCode.Expected => 1,
+                }
+            },
+        }
+        index += 1
+    }
+    return Stats {
+        ok: ok, err: errors, checksum: checksum,
+        elapsed_ns: monotonic_now_ns() - start,
+    }
+}
+
+fn main() -> i64 {
+    let calls = unsafe { atoll(getenv("BENCH_ERR_CALLS")) }
+    let rate = unsafe { atoll(getenv("BENCH_ERR_RATE")) }
+    if calls < 0 || rate < 0 || rate > 100 {
+        return 2
+    }
+
+    let result = UnsafeCell[Stats].create(Stats {
+        ok: 0, err: 0, checksum: 0, elapsed_ns: 0,
+    })
+    let manager = ServiceErrMgr.create()
+    defer manager.destroy()
+    // The typed Result chain is propagated across three native frames inside
+    // the production error-manager boundary. Expected failures do not trap.
+    with (err: manager) {
+        result.set(hot_loop(calls, rate))
+    }
+
+    let stats = result.get()
+    println("calls=" ++ fmt_i64(calls) ++
+        " rate=" ++ fmt_i64(rate) ++
+        " ok=" ++ fmt_i64(stats.ok) ++
+        " err=" ++ fmt_i64(stats.err) ++
+        " checksum=" ++ fmt_i64(stats.checksum) ++
+        " elapsed_ns=" ++ fmt_i64(stats.elapsed_ns))
+    return 0
+}

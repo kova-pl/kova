@@ -1,7 +1,7 @@
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/obs/obsd_server.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <array>

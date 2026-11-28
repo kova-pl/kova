@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <atomic>

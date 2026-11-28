@@ -1,8 +1,7 @@
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/literals.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/build/detail/build_lex.hpp"
+#include "keel/common/json.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -27,6 +26,9 @@ namespace keel::build {
 namespace {
 
 namespace fs = std::filesystem;
+using detail::Token;
+using detail::TokenKind;
+using detail::decode_string_literal;
 
 struct GitSource {
     std::string url;
@@ -48,10 +50,10 @@ std::string read_fetch_file(const fs::path& path) {
 void parse_fetch_manifest(const fs::path& path, Manifest& manifest, GitSources& git_sources) {
     auto contents = read_fetch_file(path);
     const SourceFile source(path.string(), contents);
-    DiagEngine diagnostics;
-    auto tokens = Lexer(source, diagnostics).tokenize();
+    auto scanned = detail::BuildLexer(source.text()).scan();
+    auto& tokens = scanned.tokens;
     std::erase_if(tokens, [](const Token& token) {
-        return token.is_synthetic_semi() || token.kind == TokenKind::DocComment || token.kind == TokenKind::Newline;
+        return token.is_synthetic_semi() || token.kind == TokenKind::DocComment;
     });
 
     struct Object {
@@ -138,7 +140,7 @@ void parse_fetch_manifest(const fs::path& path, Manifest& manifest, GitSources& 
             object.selector = i;
         }
     }
-    if (diagnostics.has_errors()) fail("invalid token");
+    if (scanned.invalid) fail("invalid token");
     std::ranges::sort(edits, std::greater{}, [](const auto& edit) { return std::get<0>(edit); });
     for (const auto& [begin, end, replacement] : edits) contents.replace(begin, end - begin, replacement);
     std::string error;
@@ -588,7 +590,7 @@ private:
                 throw std::runtime_error("conflicting dependency selections for " + entry.name);
         }
         if (visiting_.contains(source)) throw std::runtime_error("cyclic dependency at " + source.string());
-        sources.push_back({source, alias, package.name});
+        sources.push_back({source, alias, package.name, package});
         if (added) {
             entry.dependencies = visit(source, package, nested_git, nested_git_root);
             result.entries.push_back(std::move(entry));

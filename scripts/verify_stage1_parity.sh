@@ -236,7 +236,7 @@ verify_stage1() {
     fi
     ((total += 1))
 
-    if [[ ! -f $source ]]; then
+    if [[ ! -f $source && ! ( $command == build && -d $source ) ]]; then
         printf 'FAIL Stage-1 %s %s (source missing)\n' "$command" "$label" >&2
         ((failures += 1))
         return
@@ -801,8 +801,7 @@ verify_stdlib_batteries() {
     verify_stage1 check "$root_dir/std/url/url.keel" 0
     verify_stage1 check "$root_dir/std/uuid/uuid.keel" 0
     local demo fixture
-    for demo in std_ergonomics_demo std_core_backend_demo std_services_demo \
-        std_data_demo std_net_demo; do
+    for demo in std_ergonomics_demo std_core_backend_demo std_services_demo std_net_demo; do
         fixture="$root_dir/tests/fixtures/$demo"
         verify_stage1 run "$fixture.keel" 0 "$fixture.stdout"
     done
@@ -810,11 +809,6 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_redis_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_pg_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/x_sqlite_demo.keel" 0 '' '' 77
-    verify_stage1 run "$root_dir/tests/fixtures/x_mysql_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/x_kafka_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
@@ -865,26 +859,32 @@ KEEL
     verify check "$project/src/main.keel" 0
 }
 
-verify_driver_imports() {
-    local project="$work_dir/driver-imports" caller="$work_dir/driver-caller" prior="$PWD"
-    mkdir -p "$project/src" "$caller/x/pg"
-    printf '{name: "driver_imports", version: "0.1.0"}\n' > "$project/keel.mod"
+verify_bundled_extension_imports() {
+    local project="$work_dir/bundled-extension" caller="$work_dir/extension-caller" prior="$PWD"
+    local bundle="$work_dir/extension-bundle"
+    mkdir -p "$project/src" "$caller/x/bundle_probe" "$bundle/bin" "$bundle/x/bundle_probe"
+    cp "$stage1" "$bundle/bin/keelc$suffix"
+    ln -s "$root_dir/std" "$bundle/std"
+    ln -s "$build_dir" "$bundle/lib"
+    local stage1="$bundle/bin/keelc$suffix"
+    cat > "$bundle/x/bundle_probe/bundle_probe.keel" <<'KEEL'
+package x.bundle_probe
+pub fn bundled_answer() -> i64 { return 42 }
+KEEL
+    printf '{name: "bundled_extension", version: "0.1.0"}\n' > "$project/keel.mod"
     cat > "$project/src/main.keel" <<'KEEL'
-package driver_imports
-import x.pg
-import x.redis
+package bundled_extension
+import x.bundle_probe.{bundled_answer}
 pub fn main() -> i64 {
-    let config = PgConfig.create("keel", "keel", "secret")
-    if config.user != "keel" || RedisErr.Closed != RedisErr.Closed { return 1 }
-    return 0
+    return bundled_answer() - 42
 }
 KEEL
-    printf 'package x.pg\n' > "$caller/x/pg/pg.keel"
-    verify check "$project/src/main.keel" 0
+    printf 'package x.bundle_probe\n' > "$caller/x/bundle_probe/bundle_probe.keel"
+    verify_stage1 check "$project/src/main.keel" 0
     cd "$project"
-    verify build "$project" 0
+    verify_stage1 build "$project" 0
     cd "$caller"
-    verify build "$project" 0
+    verify_stage1 build "$project" 0
     cd "$prior"
 }
 
@@ -930,7 +930,7 @@ verify_core() {
     verify_fmt
     verify_runtime
     verify_extension_imports
-    verify_driver_imports
+    verify_bundled_extension_imports
     verify_x_dependency
     verify_stdlib_batteries
 }

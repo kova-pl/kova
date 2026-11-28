@@ -2,6 +2,8 @@
 
 package std.collections
 
+extern "c" fn keel_typed_buf_clone_owned(buffer: TypedBuffer) -> TypedBuffer
+
 // Elements live in one aligned contiguous allocation. Growth preserves all
 // initialized elements. With mem scoped to an arena, both the header and its
 // storage belong to that arena and destroy becomes a no-op.
@@ -32,8 +34,18 @@ impl[T] Vec[T] {
         return Some(Vec[T] { handle: handle })
     }
 
+    // Copy the initialized elements into independent heap storage. As with
+    // clone(), element values are copied shallowly and keep their lifetimes.
+    // Destroy the returned vector after its last use. None indicates OOM.
+    pub fn try_clone_owned(self) -> Option[Vec[T]] {
+        let handle = unsafe { keel_typed_buf_clone_owned(self.handle) }
+        if handle == 0 { return None }
+        return Some(Vec[T] { handle: handle })
+    }
+
     @no_suspend pub fn len(self) -> i64 {
-        return unsafe { keel_typed_buf_len(self.handle) }
+        // The first two i64 words in typed_buf_t are the data address and length.
+        return if self.handle == 0 { 0 } else { unsafe { ptr_load[i64](self.handle, 1) } }
     }
 
     @no_suspend pub fn capacity(self) -> i64 {
@@ -56,11 +68,11 @@ impl[T] Vec[T] {
     }
 
     @no_suspend fn read(self, index: i64) -> T {
-        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) }
+        return unsafe { ptr_load[T](ptr_load[i64](self.handle, 0), index) }
     }
 
     @no_suspend fn write(self, index: i64, value: T) -> void {
-        unsafe { ptr_store[T](keel_typed_buf_data(self.handle), index, value) }
+        unsafe { ptr_store[T](ptr_load[i64](self.handle, 0), index, value) }
     }
 
     @no_suspend pub fn push(self, value: T) -> void {
@@ -221,13 +233,18 @@ impl[T] Vec[T] {
         }
     }
 
+    @no_suspend fn contains_index(self, index: i64) -> bool {
+        // A negative index becomes larger than any valid length.
+        return (index as u64) < (self.len() as u64)
+    }
+
     @no_suspend pub fn get(self, index: i64) -> Option[T] {
-        if index < 0 || index >= self.len() { return None }
+        if !self.contains_index(index) { return None }
         return Some(self.read(index))
     }
 
     @no_suspend pub fn set(self, index: i64, value: T) -> bool {
-        if index < 0 || index >= self.len() { return false }
+        if !self.contains_index(index) { return false }
         self.write(index, value)
         return true
     }
@@ -241,15 +258,11 @@ impl[T] Vec[T] {
     }
 
     @no_suspend pub fn index_get(self, index: i64) -> T {
-        let value = self.get(index) orelse {
-            assert_msg(false, "Vec index out of bounds")
-            return self.iter_get(index)
-        }
-        return value
+        return self.iter_get(index)
     }
 
-    pub fn index_set(mut self, index: i64, value: T) -> void {
-        if index < 0 || index >= self.len() {
+    @no_suspend pub fn index_set(mut self, index: i64, value: T) -> void {
+        if !self.contains_index(index) {
             assert_msg(false, "Vec index out of bounds")
             return
         }
@@ -259,7 +272,7 @@ impl[T] Vec[T] {
     pub fn iter_len(self) -> i64 { return self.len() }
 
     @no_suspend pub fn iter_get(self, index: i64) -> T {
-        if index < 0 || index >= self.len() {
+        if !self.contains_index(index) {
             assert_msg(false, "Vec index out of bounds")
         }
         return self.read(index)

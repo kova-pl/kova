@@ -1,9 +1,8 @@
 #pragma once
 
 #include "keel/build/global_cache.hpp"
-#include "keel/frontend/ast.hpp"
-#include "keel/sema/json.hpp"
-#include "keel/sema/query_engine.hpp"
+#include "keel/common/sha256.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -588,6 +587,11 @@ inline bool baseline_relaxed(const GovArtifactChange& change, std::string_view n
     return change.before && (!change.after || bench_relaxed(old_json, new_json));
 }
 
+// Effect bits in the bmeta v1 wire format.
+inline constexpr unsigned kNoSuspend = 0x01;
+inline constexpr unsigned kNoAlloc = 0x02;
+inline constexpr unsigned kPure = 0x04;
+
 inline std::map<std::string, unsigned> public_effect_masks(std::optional<std::string_view> bmeta) {
     std::map<std::string, unsigned> result;
     if (!bmeta) return result;
@@ -641,7 +645,7 @@ struct FixtureManifest {
     const bool ack_all = input.ack_all || std::ranges::any_of(input.trusted_human_acks, &GovAck::ack_all);
     if (ack_all) findings.push_back({"E1901", "--ack-all", "blanket acknowledgement is prohibited in CI"});
     const auto diff_hash = !ack_all && !input.diff.empty() && !input.trusted_human_acks.empty()
-        ? sema::content_hash(input.diff) : std::string{};
+        ? common::sha256_hex(input.diff) : std::string{};
     const auto acknowledged = [&](std::string_view scope) {
         return !diff_hash.empty() && std::ranges::any_of(input.trusted_human_acks, [&](const GovAck& ack) {
             return nonblank(ack.ack_id) && nonblank(ack.author) && nonblank(ack.reason) &&
@@ -665,14 +669,14 @@ struct FixtureManifest {
                 for (const auto& [symbol, old] : old_masks) {
                     const auto current = new_masks.find(symbol);
                     const auto mask = current == new_masks.end() ? 0u : current->second;
-                    constexpr auto guarantees = keel::NoAlloc | keel::NoSuspend | keel::Pure;
+                    constexpr auto guarantees = kNoAlloc | kNoSuspend | kPure;
                     const auto removed = old & ~mask & guarantees;
                     const auto scope = change.path + ":" + symbol;
                     if (removed == 0 || acknowledged(scope)) continue;
                     std::string message = "public contract lost";
-                    if (removed & keel::NoAlloc) message += " @no_alloc";
-                    if (removed & keel::NoSuspend) message += " @no_suspend";
-                    if (removed & keel::Pure) message += " @pure";
+                    if (removed & kNoAlloc) message += " @no_alloc";
+                    if (removed & kNoSuspend) message += " @no_suspend";
+                    if (removed & kPure) message += " @pure";
                     findings.push_back({"E1904", scope, std::move(message)});
                 }
             } catch (const std::runtime_error& error) {

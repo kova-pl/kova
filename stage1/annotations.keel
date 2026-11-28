@@ -54,8 +54,7 @@ fn annotation_targets(name: String) -> String {
         str_eq(name, "export") || str_eq(name, "domain_entry") { return "|fn|" }
     if str_eq(name, "effects_of") { return "|fn|" }
     if str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "no_suspend") { return "|fn|fn_type|" }
-    if str_eq(name, "view") { return "|struct|fn|" }
-    if str_eq(name, "state") { return "|struct|" }
+    if str_eq(name, "view") { return "|struct|" }
     if str_eq(name, "annotation") || str_eq(name, "invariant") { return "|struct|" }
     if str_eq(name, "unique") || str_eq(name, "derive") { return "|struct|enum|" }
     if str_eq(name, "must_use") { return "|fn|struct|enum|" }
@@ -86,7 +85,6 @@ fn annotation_repeatable(name: String) -> bool {
 fn annotation_flag(name: String) -> i64 {
     if str_eq(name, "unique") { return 4 }
     if str_eq(name, "view") { return 8 }
-    if str_eq(name, "state") { return DECL_UI_STATE }
     if str_eq(name, "pure") { return 32 }
     if str_eq(name, "no_alloc") { return 64 }
     if str_eq(name, "no_suspend") { return 128 }
@@ -317,6 +315,19 @@ fn parse_decl_prefix(st: CompilerState) -> i64 {
     return parse_annotation_prefix(st, "")
 }
 
+fn annotation_import_package(st: CompilerState, name: String, pos: i64) -> String {
+    let module = token_package(st, pos)
+    let mut i = 0
+    while i < ivec_len(st.annotation_import_modules) {
+        if ivec_get(st.annotation_import_modules, i) == module &&
+            str_eq(svec_get(st.annotation_import_names, i), name) {
+            return svec_get(st.annotation_import_packages, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
 fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
     let mut flags: i64 = 0
     if consume_kw(st, "pub") { flags = 16 }
@@ -346,12 +357,8 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
-        if str_eq(name, "view") && at_kw(st, "extern") &&
-            (!metadata_declaration(st, subject) || !str_eq(token_text(st, subject + 1), "keel")) {
-            report_error_at(st, pos, "E0801", "`@view` requires a function body")
-        } else if str_eq(name, "state") && !str_eq(target, "struct") {
-            report_error_at(st, pos, "E_UI_STATE_STRUCT", "`@state` requires a struct declaration")
-        } else if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
+            str_eq(annotation_import_package(st, name, pos), "") {
             report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
         }
         i += 1
@@ -376,6 +383,14 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+            let imported = annotation_import_package(st, name, pos)
+            if read_state_cell(st.annotation_name_pass) == 0 {
+                validate_schema_application(st, records, i, subject, target, imported)
+            }
+            i += 1
+            continue
+        }
         let intrinsic: i64 = annotation_flag(name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
@@ -386,8 +401,11 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         } else if str_eq(name, "may_suspend") {
             report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
         } else if str_eq(targets, "") {
-            if read_state_cell(st.annotation_name_pass) == 0 {
-                validate_schema_application(st, records, i, subject, target)
+            // Qualified markers in metadata describe a declaration already
+            // checked by its producer. Its schema need not be imported here.
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
+            if read_state_cell(st.annotation_name_pass) == 0 && !metadata_marker {
+                validate_schema_application(st, records, i, subject, target, "")
             }
         } else if annotation_conflict(st, records, i, name) {
             report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" ++ name ++ "`")
@@ -413,14 +431,6 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
     }
     if error_count(st) != before { return -1 }
-    if has_decl_flag(flags, 8) && str_eq(target, "fn") {
-        let dependent = find_annotation(st, records, "effects_of")
-        if dependent != 0 {
-            report_error_at(st, ivec_get(dependent, 0), "E0802", "`@view` requires unconditional `@no_suspend`")
-            return -1
-        }
-        flags = add_decl_flag(flags, 128)
-    }
     return flags
 }
 
@@ -452,7 +462,8 @@ fn skip_inactive_declaration(st: CompilerState) {
     }
 }
 
-fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String) {
+fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String,
+                               imported: String) {
     let entry: i64 = ivec_get(records, index)
     let pos: i64 = ivec_get(entry, 0)
     let name: String = annotation_name(entry)
@@ -464,7 +475,9 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
     let flags: i64 = ivec_get(aggregate_entry(st, ty), 7)
     let visible: bool = has_decl_flag(flags, 16) ||
         same_package(st, token_package(st, subject), token_package(st, declaration))
-    let qualified: bool = qualifier < 0 || str_eq(str_slice(name, 0, qualifier), package_name(st, declaration))
+    let pkg = package_name(st, declaration)
+    let qualified: bool = if !str_eq(imported, "") { str_eq(imported, pkg) }
+        else { qualifier < 0 || str_eq(str_slice(name, 0, qualifier), pkg) }
     if ty < 0 || schema == 0 || !visible || !qualified {
         if str_eq(name, "unroll") || str_eq(name, "simd") || str_eq(name, "prefetch") ||
             str_eq(name, "multiversion") {
@@ -484,7 +497,8 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
         let full_name: String = package_name(st, declaration) ++ "." ++ bare
         while i < index {
             let other: String = annotation_name(ivec_get(records, i))
-            if str_eq(other, bare) || str_eq(other, full_name) {
+            if (str_eq(other, bare) && (str_eq(annotation_targets(other), "") || !str_eq(imported, ""))) ||
+                str_eq(other, full_name) {
                 report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
                 return
             }
@@ -522,6 +536,7 @@ fn configure_annotation_target_triple(st: CompilerState, triple: String) {
     let _os: i64 = svec_push(st.target_config, os)
     let _arch: i64 = svec_push(st.target_config, arch)
     let _width: i64 = svec_push(st.target_config, i64_text(target_pointer_width(arch)))
+    let _triple: i64 = svec_push(st.target_config, triple)
 }
 
 fn target_pointer_width(arch: String) -> i64 {
@@ -559,7 +574,8 @@ fn schema_targets(st: CompilerState, schema: i64) -> String {
 fn valid_annotation_schema(st: CompilerState, schema: i64, flags: i64, subject: i64) -> bool {
     if has_decl_flag(flags, 4) || has_decl_flag(flags, 8) ||
         ivec_get(st.tok_kinds, subject + 2) == 91 ||
-        !str_eq(annotation_targets(token_text(st, subject + 1)), "") ||
+        (str_eq(package_name(st, subject), "") &&
+            !str_eq(annotation_targets(token_text(st, subject + 1)), "")) ||
         str_eq(schema_targets(st, schema), "") {
         return false
     }

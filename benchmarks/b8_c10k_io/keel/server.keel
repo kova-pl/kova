@@ -1,0 +1,62 @@
+import std.fmt.{fmt_i64}
+import std.http.{HttpKeepAliveConn, HttpRequest, HttpResponse, HttpServer}
+import std.io.{Reactor}
+import std.mem.{ArenaMgr}
+import std.task.{TaskMgr}
+import std.text.{parse_i64}
+
+extern "c" fn fflush(stream: i64) -> i32
+
+fn response(request: HttpRequest, timer: Reactor) -> HttpResponse {
+    if request.method == "GET" && request.body == "" {
+        if request.path == "/heartbeat" && request.query == "" {
+            return HttpResponse { status: 200, content_type: "application/json", body: "{\"ok\":true}" }
+        }
+        if request.path == "/io" {
+            let seed = parse_i64(request.query) orelse { return HttpResponse.bad_request("invalid seed") }
+            if seed < 12345 || seed > 12352 { return HttpResponse.bad_request("invalid seed") }
+            timer.sleep_ns(5000000) catch |_| { assert_eq(0, 1) }
+            let checksum = (seed * 6789 + 17) % 1000003
+            let body = "{\"checksum\":" ++ fmt_i64(checksum) ++ "}"
+            return HttpResponse { status: 200, content_type: "application/json", body: body }
+        }
+    }
+    return HttpResponse.not_found("not found")
+}
+
+fn exchange(conn: HttpKeepAliveConn, timer: Reactor) -> bool {
+    let readable = conn.wait_readable() catch |_| { return false }
+    if !readable { return false }
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let next = conn.next_request() catch |_| { return false }
+        let request = next orelse { return false }
+        conn.respond(response(request, timer), true) catch |_| { return false }
+    }
+    return true
+}
+
+fn serve(conn: HttpKeepAliveConn, timer: Reactor) -> void {
+    defer conn.close()
+    while exchange(conn, timer) {}
+}
+
+fn main() -> i64 {
+    let mut server = HttpServer.bind_loopback() catch |_| { return 1 }
+    defer server.close()
+    let timer = Reactor.create()
+    defer timer.destroy()
+    let manager = TaskMgr.isolated(0, 0)
+    defer manager.destroy()
+    println("ready " ++ fmt_i64(server.port()))
+    unsafe { fflush(0) }
+    while true {
+        let conn = server.accept_conn() catch |_| { return 1 }
+        manager.spawn(move || { serve(conn, timer) }) catch |_| {
+            conn.close()
+            return 1
+        }
+    }
+    return 0
+}

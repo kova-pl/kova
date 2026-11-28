@@ -19,7 +19,7 @@ case "$os-$arch" in
     *) preset="$os-$arch-release" ;;
 esac
 build=$(cd -- "${1:-$root/build/$preset}" && pwd)
-version=${2:-0.1.0}
+version=${2:-0.2.0}
 version=${version#v}
 if [[ $# -gt 2 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
     echo "Usage: $0 [build_dir] [version]" >&2
@@ -37,16 +37,18 @@ install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
 if [[ -f "$build/keel-obsd$suffix" ]]; then
     install -m 755 "$build/keel-obsd$suffix" "$package/bin/keel-obsd$suffix"
 fi
-runtime="$build/libkeel_rt.a"
-if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
-install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
+for runtime_name in keel_rt keel_crypto_rt; do
+    runtime="$build/lib$runtime_name.a"
+    if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
+    install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
+done
 # Include all WASM packs, including the standalone and PIC math archives.
 for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
     if [[ -f "$archive" ]]; then
         install -m 644 "$archive" "$package/lib/${archive##*/}"
     fi
 done
-cp -R "$root/std" "$root/x" "$root/include" "$root/README.md" "$package/"
+cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
 bundle_macho() {
@@ -111,11 +113,6 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
 import std.sync
-import x.pg
-import x.redis
-import x.sqlite
-import x.mysql
-import x.kafka
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -130,8 +127,7 @@ KEEL
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel",
-             "/x/sqlite/sqlite.keel", "/x/mysql/mysql.keel", "/x/kafka/kafka.keel"):
+for path in ("/std/sync/sync.keel",):
     assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
                for file in snapshot["files"]), f"expected bundled {path}"
 '

@@ -1,13 +1,12 @@
 #include "keel/driver/stage1_bridge.hpp"
 
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 
 namespace {
 
@@ -21,7 +20,21 @@ std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 // analyzer is also reachable through the symbol it emits for the capture-free
 // `stage1_analyze_snapshot` function. Keep the weak reference optional: the
 // private bootstrap and standalone tool tests must not gain a fake analyzer.
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER)
+extern "C" const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t);
+extern "C" int64_t keel_fn_stage1_analyzer_available();
+extern "C" const char* keel_fn_stage1_format_source(const char*, const char*);
+extern "C" int64_t keel_fn_stage1_format_available();
+
+#pragma comment(linker, "/alternatename:keel_fn_stage1_analyze_snapshot=keel_missing_stage1_analyzer")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_analyzer_available=keel_missing_stage1_callback")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_format_source=keel_missing_stage1_formatter")
+#pragma comment(linker, "/alternatename:keel_fn_stage1_format_available=keel_missing_stage1_callback")
+
+extern "C" const char* keel_missing_stage1_analyzer(const char*, int64_t, int64_t) { return nullptr; }
+extern "C" const char* keel_missing_stage1_formatter(const char*, const char*) { return nullptr; }
+extern "C" int64_t keel_missing_stage1_callback() { return 0; }
+#elif defined(__GNUC__) || defined(__clang__)
 extern "C" __attribute__((weak))
 const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
     return nullptr;
@@ -42,7 +55,7 @@ extern "C" __attribute__((weak)) int64_t keel_fn_stage1_format_available() {
 #endif
 
 keel_stage1_analyze_fn linked_analyzer() {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return &keel_fn_stage1_analyze_snapshot;
 #else
     return nullptr;
@@ -55,9 +68,9 @@ keel_stage1_analyze_fn effective_analyzer() {
 }
 
 struct OverlayView {
-    std::unordered_map<std::string, std::string> files;
+    keel::driver::SourceOverlay files;
 
-    explicit OverlayView(const keel::driver::ModuleLoader::Overlay& source) {
+    explicit OverlayView(const keel::driver::SourceOverlay& source) {
         files.reserve(source.size());
         for (const auto& [path, text] : source) files.emplace(normalize(path), text);
     }
@@ -327,7 +340,7 @@ std::optional<Stage1Snapshot> parse_stage1_snapshot(std::string_view text) {
 
 bool has_stage1_analyzer() {
     if (stage1_analyzer.load(std::memory_order_acquire)) return true;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_analyzer_available != nullptr &&
         keel_fn_stage1_analyzer_available() != 0;
 #else
@@ -335,8 +348,15 @@ bool has_stage1_analyzer() {
 #endif
 }
 
+std::string_view stage1_analysis_error() {
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) return "Stage-1 analyzer is not linked";
+#endif
+    return "Stage-1 analysis did not return a semantic snapshot";
+}
+
 bool has_stage1_formatter() {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     return keel_fn_stage1_format_available != nullptr &&
         keel_fn_stage1_format_available() != 0;
 #else
@@ -347,7 +367,7 @@ bool has_stage1_formatter() {
 Stage1FormatResult format_with_stage1(const std::string& path,
                                       const std::string& content) {
     Stage1FormatResult result;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
     if (!has_stage1_formatter()) {
         result.error = "Stage-1 formatter is not linked";
         return result;
@@ -375,7 +395,7 @@ Stage1FormatResult format_with_stage1(const std::string& path,
 }
 
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
-                                                  const ModuleLoader::Overlay* source,
+                                                  const SourceOverlay* source,
                                                   bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
@@ -389,7 +409,7 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
     return parse_snapshot(json ? json : "");
 }
 
-std::string raw_stage1_snapshot(const std::string& entry_path, const ModuleLoader::Overlay* source,
+std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
                                 bool include_lints) {
     const auto analyzer = effective_analyzer();
     if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};

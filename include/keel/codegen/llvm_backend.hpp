@@ -51,6 +51,8 @@ struct KirModuleContracts {
     const WasmChunkLinkage* wasm_chunk = nullptr;
     // Compiler-emitted canonical specialization names keyed by KIR symbol.
     std::unordered_map<std::string, std::string> generic_specializations;
+    // Public contract fingerprints for the frontend's layered WASM packages.
+    std::unordered_map<std::string, std::string> wasm_package_contracts;
 };
 
 struct CoroFrameEvidence {
@@ -188,6 +190,8 @@ public:
 
     // Optimized executables link automatic crash capture when line tables
     // are selected or KEEL_CRASH_OUT is set during linking.
+    [[nodiscard]] static bool archive_objects(const std::vector<std::string>& objects,
+                                              const std::string& output, std::string& error);
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
                                               std::string& error_out,

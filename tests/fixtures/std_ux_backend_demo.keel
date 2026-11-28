@@ -1,6 +1,5 @@
 //! Backend standard-library UX, bug, and leak regressions.
 
-import std.bytes.{Bytes, ByteBuffer}
 import std.cache.{Cache, CacheWordStorage}
 import std.fmt.{fmt_i64}
 import std.http.{HttpClient, HttpClientConn, HttpErr, HttpMiddleware, HttpRequest, HttpResponse,
@@ -8,13 +7,11 @@ import std.http.{HttpClient, HttpClientConn, HttpErr, HttpMiddleware, HttpReques
     MiddlewareStep, RouteParams, RoutedResponse, format_http_response_with_headers, header_value,
     parse_http_request}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.net.{TcpListener, TcpStream, NetErr, http_format_get}
-import x.pg.{PgConfig}
-import x.redis.{RedisClient, RedisErr}
+import std.net.{http_format_get}
 import std.sql.{SqlDb, SqlErr, SqlRuntimeErr, sql_build_select_eq_i64}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
-import std.text.{byte_len, contains}
+import std.text.{contains}
 
 fn require(label: String, ok: bool) -> void {
     if !ok { println("FAIL: " ++ label) }
@@ -204,15 +201,6 @@ fn check_json() -> Result[void, JsonDecodeErr] {
     return Ok(void)
 }
 
-fn check_pg_config() -> void {
-    let secure = PgConfig.create_with_system_entropy("keel", "keel", "secret")
-    require("system entropy config", match secure.entropy { Some(_) => true, None => false })
-    let upgraded = PgConfig.create("keel", "keel", "secret").with_system_entropy()
-    require("system entropy builder", match upgraded.entropy { Some(_) => true, None => false })
-    let plain = PgConfig.create("keel", "keel", "secret")
-    require("historical no-entropy default preserved", match plain.entropy { None => true, Some(_) => false })
-}
-
 fn check_cache() -> void {
     let words = CacheWordStorage.create(3)
     defer words.destroy()
@@ -233,101 +221,14 @@ fn check_net_format() -> void {
     require("GET formatter", request == "GET /health?live=1 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n")
 }
 
-fn expect_bytes(stream: TcpStream, expected: String, label: String) -> Result[void, NetErr] {
-    let want = Bytes.from_str(expected) catch |_| { return Err(NetErr.IoFailed) }
-    defer want.destroy()
-    let got = Bytes.create() catch |_| { return Err(NetErr.IoFailed) }
-    defer got.destroy()
-    while got.len() < want.len() {
-        let part = try stream.recv_bytes(want.len() - got.len())
-        if part.is_empty() { return Err(NetErr.IoFailed) }
-        got.append_bytes(part) catch |_| { return Err(NetErr.IoFailed) }
-        part.destroy()
-    }
-    if !got.eq(want) { return Err(NetErr.BadFrame) }
-    return Ok(void)
-}
-
-fn reply(stream: TcpStream, text: String) -> Result[void, NetErr] {
-    let sent = try stream.send(text)
-    if sent != byte_len(text) { return Err(NetErr.IoFailed) }
-    return Ok(void)
-}
-
-fn check_redis() -> Result[void, RedisErr] {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |error| { return Err(RedisErr.Network(error)) }
-    defer listener.close()
-    let port = listener.port
-    let manager = TaskMgr.isolated(1, 4)
-    defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
-    defer scope.destroy()
-    scope.spawn(move || {
-        let mut stream = listener.accept() catch |_| { require("accept redis", false); return }
-        defer stream.close()
-        expect_bytes(stream, "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n", "INCR") catch |_| {
-            require("redis INCR wire", false)
-        }
-        reply(stream, ":1\r\n") catch |_| { require("redis INCR reply", false) }
-        expect_bytes(stream, "*2\r\n$4\r\nDECR\r\n$1\r\nn\r\n", "DECR") catch |_| {
-            require("redis DECR wire", false)
-        }
-        reply(stream, ":0\r\n") catch |_| { require("redis DECR reply", false) }
-        expect_bytes(stream, "*3\r\n$6\r\nEXPIRE\r\n$1\r\nn\r\n$1\r\n5\r\n", "EXPIRE") catch |_| {
-            require("redis EXPIRE wire", false)
-        }
-        reply(stream, ":1\r\n") catch |_| { require("redis EXPIRE reply", false) }
-        expect_bytes(stream, "*2\r\n$3\r\nTTL\r\n$1\r\nn\r\n", "TTL") catch |_| {
-            require("redis TTL wire", false)
-        }
-        reply(stream, ":59\r\n") catch |_| { require("redis TTL reply", false) }
-        expect_bytes(stream, "*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$1\r\nv\r\n", "HSET") catch |_| {
-            require("redis HSET wire", false)
-        }
-        reply(stream, ":1\r\n") catch |_| { require("redis HSET reply", false) }
-        expect_bytes(stream, "*3\r\n$4\r\nHGET\r\n$1\r\nh\r\n$1\r\nf\r\n", "HGET") catch |_| {
-            require("redis HGET wire", false)
-        }
-        reply(stream, "$1\r\nv\r\n") catch |_| { require("redis HGET reply", false) }
-        expect_bytes(stream, "*3\r\n$4\r\nSADD\r\n$1\r\ns\r\n$1\r\nm\r\n", "SADD") catch |_| {
-            require("redis SADD wire", false)
-        }
-        reply(stream, ":1\r\n") catch |_| { require("redis SADD reply", false) }
-        expect_bytes(stream, "*3\r\n$5\r\nLPUSH\r\n$1\r\nl\r\n$1\r\nv\r\n", "LPUSH") catch |_| {
-            require("redis LPUSH wire", false)
-        }
-        reply(stream, ":1\r\n") catch |_| { require("redis LPUSH reply", false) }
-        expect_bytes(stream, "*2\r\n$4\r\nRPOP\r\n$1\r\nl\r\n", "RPOP") catch |_| {
-            require("redis RPOP wire", false)
-        }
-        reply(stream, "$1\r\nv\r\n") catch |_| { require("redis RPOP reply", false) }
-    }) catch |_| { return Err(RedisErr.Protocol) }
-
-    let client = try RedisClient.connect("127.0.0.1", port)
-    defer client.close()
-    assert_eq(try client.incr("n"), 1)
-    assert_eq(try client.decr("n"), 0)
-    require("expire", try client.expire("n", 5))
-    assert_eq(try client.ttl("n"), 59)
-    assert_eq(try client.hset("h", "f", "v"), 1)
-    require("hget", try client.hget("h", "f") == Some("v"))
-    assert_eq(try client.sadd("s", "m"), 1)
-    assert_eq(try client.lpush("l", "v"), 1)
-    require("rpop", try client.rpop("l") == Some("v"))
-    assert_eq(scope.join(), 0)
-    return Ok(void)
-}
-
 fn main() -> i64 {
     check_http_helpers() catch |_| { require("HTTP helpers", false) }
     check_http_client_headers() catch |_| { require("HTTP client headers", false) }
     check_http_urls() catch |_| { require("HTTP URL helpers", false) }
     check_sql() catch |_| { require("SQL helpers", false) }
     check_json() catch |_| { require("JSON builder helpers", false) }
-    check_pg_config()
     check_cache()
     check_net_format()
-    check_redis() catch |_| { require("Redis commands", false) }
     println("std backend UX demo PASS")
     return 0
 }

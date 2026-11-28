@@ -4,17 +4,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 
-echo "[1/5] keelc-bootstrap -> public keelc (Stage-1)"
+echo "[1/5] Build public keelc (Stage-1)"
 cmake --build "$BUILD_DIR" --target keelc
 cmp "$BUILD_DIR/keelc" "$BUILD_DIR/keelc-stage1"
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 export TMPDIR="$WORK_DIR"
+export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.keel"
-source="$ROOT_DIR/stage1/keelc_s1.keel"
+source="stage1/keelc_s1.keel"
 
 # Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
 # produced by CMake. Release/RelWithDebInfo seeds are built with --release.
@@ -39,21 +40,21 @@ test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
 echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
 # Mach-O link signatures include the output basename.
 link_output="$WORK_DIR/keelc"
-"$BUILD_DIR/keelc" build "$source" \
+(cd "$ROOT_DIR" && "$BUILD_DIR/keelc" build "$source" \
     -o "$link_output" \
     --emit-kir="$BUILD_DIR/stage2.kir" \
     --keep-obj="$BUILD_DIR/stage2.o" \
     "$OPT_FLAG" \
-    --self-link
+    --self-link)
 mv -f -- "$link_output" "$BUILD_DIR/keelc-stage2"
 
 echo "[4/5] keelc-stage2 -> keelc-stage3"
-"$BUILD_DIR/keelc-stage2" build "$source" \
+(cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" build "$source" \
     -o "$link_output" \
     --emit-kir="$BUILD_DIR/stage3.kir" \
     --keep-obj="$BUILD_DIR/stage3.o" \
     "$OPT_FLAG" \
-    --self-link
+    --self-link)
 mv -f -- "$link_output" "$BUILD_DIR/keelc-stage3"
 test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 

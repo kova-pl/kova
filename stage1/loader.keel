@@ -8,8 +8,10 @@ import annotations
 import kinds
 
 extern "c" fn keel_host_frontend_bmeta(path: String) -> String
+extern "c" fn keel_host_frontend_imports(path: String) -> String
+extern "c" fn keel_host_frontend_record_imports(path: String, display: String, imports: String)
 extern "c" fn keel_host_frontend_patch_file() -> String
-extern "c" fn keel_host_frontend_patch_package() -> String
+extern "c" fn keel_host_frontend_changed_package() -> String
 
 // Token streams are appended as files are discovered. The loader returns
 // their declaration offsets in DFS post-order, with one EOF per module.
@@ -135,8 +137,11 @@ fn skip_semis(st: CompilerState) {
     while consume_kind(st, TOK_SEMI) {}
 }
 
-fn snapshot_source(st: CompilerState, file: String, source: String, package_name: String) -> i64 {
-    if read_state_cell(st.structured_output) == 0 && read_state_cell(st.syntax_dump) == 0 { return 0 }
+const SNAPSHOT_SOURCE_ORIGIN: i64 = 6
+
+fn snapshot_source(st: CompilerState, file: String, source: String, package_name: String, origin: i64) -> i64 {
+    if read_state_cell(st.structured_output) == 0 && read_state_cell(st.syntax_dump) == 0 &&
+        read_state_cell(st.analysis_site_index) == 0 { return 0 }
     let record = ivec_new()
     let details = svec_new()
     let lines = ivec_new()
@@ -148,6 +153,7 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
     let _import_positions = ivec_push(record, ivec_new())
     let _import_resolved = ivec_push(record, svec_new())
     let _import_aliases = ivec_push(record, svec_new())
+    let _origin = ivec_push(record, origin)
     let _first = ivec_push(lines, 0)
     let mut i = 0
     while i < str_len(source) {
@@ -163,14 +169,15 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
     return record
 }
 
-// Paths and completion marks are indexed together. A path without a
-// completion mark is on the active DFS stack.
+// Paths and completion marks share an index. A path
+// without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
     let project = ivec_get(loader, 3)
     let path_index = ivec_get(loader, 4)
+    unsafe { keel_host_record_loaded_source(project, file) }
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
 
@@ -202,7 +209,8 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     }
     if from_metadata != 0 || source_has_extension(file, ".bmeta") {
         let before = error_count(st)
-        source = bmeta_module_source(st, source, display, logical_name)
+        let imports = if from_metadata != 0 { unsafe { keel_host_frontend_imports(file) } } else { "" }
+        source = bmeta_module_source(st, source, display, logical_name, imports)
         if str_eq(source, "") {
             if error_count(st) == before {
                 report_error(st, "E0151", display, 1, 1, "invalid package metadata")
@@ -210,7 +218,8 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             return false
         }
     }
-    let snapshot = snapshot_source(st, display, source, logical_name)
+    let origin = if from_overlay != 0 { 0 } else { unsafe { keel_host_source_origin(project, file) } }
+    let snapshot = snapshot_source(st, display, source, logical_name, origin)
     lex_source(st, source, display)
     if error_count(st) != 0 {
         return false
@@ -243,12 +252,20 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
         }
         skip_semis(st)
     }
-    let _module = ivec_push(st.module_starts, start)
+    let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
+    if read_state_cell(st.frontend_caching) != 0 {
+        let _source = svec_push(st.frontend_sources, if from_metadata == 0 { source } else { "" })
+        let _path = svec_push(st.frontend_sources, file)
+    }
+    if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {
+        let _bundled = ivec_push(st.bundled_layout_modules, module)
+    }
     if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
 
     let dir = path_dirname(file)
+    let import_start = cur_pos(st)
     while at_kw(st, "import") {
         let import_pos = cur_pos(st)
         advance(st)
@@ -273,6 +290,10 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
                             let _name = svec_push(st.isolate_alias_names, alias)
                             let _module = ivec_push(st.isolate_alias_modules, token_package(st, import_pos))
                         }
+                    } else if !str_eq(annotation_targets(item), "") {
+                        let _name = svec_push(st.annotation_import_names, item)
+                        let _package = svec_push(st.annotation_import_packages, name)
+                        let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
                     }
                     if !consume_kind(st, TOK_COMMA) {
                         break
@@ -323,9 +344,9 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             }
             if str_eq(resolved, "") {
                 resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", project_root)
-            }
-            if str_eq(resolved, "") {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
+                if str_eq(resolved, "") {
+                    resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
+                }
             }
         } else {
             resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
@@ -359,6 +380,11 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     }
 
     let _start = ivec_push(starts, cur_pos(st))
+    if read_state_cell(st.frontend_caching) != 0 {
+        let imports = str_slice(source, ivec_get(st.tok_offsets, import_start),
+                                ivec_get(st.tok_offsets, cur_pos(st)))
+        unsafe { keel_host_frontend_record_imports(file, display, imports) }
+    }
     ivec_set(loaded, id, 1)
     return true
 }
@@ -370,7 +396,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String,
                      logical_name: String) -> bool {
     let changed = unsafe { keel_host_frontend_patch_file() }
-    let changed_package = unsafe { keel_host_frontend_patch_package() }
+    let changed_package = unsafe { keel_host_frontend_changed_package() }
     if str_eq(changed, "") || str_eq(changed_package, "") {
         return load_module(st, loader, root, entry, logical_name)
     }
@@ -378,11 +404,7 @@ fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String
 }
 
 fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
-    let mut file = canonical_file(entry)
-    if str_eq(file, "") && read_state_cell(st.overlay_handle) != 0 &&
-        unsafe { keel_host_overlay_has(read_state_cell(st.overlay_handle), entry) } != 0 {
-        file = entry
-    }
+    let file = source_candidate(st, project, entry)
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
         return false

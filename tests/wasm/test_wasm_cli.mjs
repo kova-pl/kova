@@ -65,20 +65,22 @@ async function standalone(compiler, work) {
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
   exports.keel_wasm_free_bytes(pointer)
 
-  const sqlite = join(work, "sqlite-unavailable.keel")
-  const sqliteOutput = join(work, "sqlite-unavailable.wasm")
-  await writeFile(sqlite, `import x.sqlite
+  const bufferSource = join(work, "single-buffer.keel")
+  const bufferOutput = join(work, "single-buffer.wasm")
+  await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
-    return match SqliteDb.open_memory() {
-        Err(error) => if error.kind == SqliteErrorKind.BackendUnavailable && error.code == -1 { 42 } else { 0 },
-        Ok(db) => { db.close() catch |_| {}; 0 },
-    }
+    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    defer bytes.destroy()
+    let data = bytes.as_mut_ptr()
+    unsafe { *data = 42 as u8 }
+    bytes.set_len(1)
+    return (bytes.at(0) orelse 0 as u8) as i64
 }
 `)
-  build(compiler, sqlite, sqliteOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
-  const sqliteModule = await WebAssembly.compile(await readFile(sqliteOutput))
-  assert.deepEqual(WebAssembly.Module.imports(sqliteModule), [])
-  assert.equal((await WebAssembly.instantiate(sqliteModule)).exports.keel_fn_main(), 42n)
+  build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
+  const bufferModule = await WebAssembly.compile(await readFile(bufferOutput))
+  assert.deepEqual(WebAssembly.Module.imports(bufferModule), [])
+  assert.equal((await WebAssembly.instantiate(bufferModule)).exports.keel_fn_main(), 42n)
 }
 
 async function standaloneBridge(compiler, work) {
@@ -344,7 +346,7 @@ async function layered(compiler, work, t) {
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
 }
 
-async function externalBase(compiler, work, t) {
+async function externalBase(compiler, work, t, stage1) {
   const base = join(work, "base")
   const baseURL = "https://static.example/keel/v1"
   const targetArg = `--target=${browserTarget}`
@@ -429,8 +431,10 @@ async function externalBase(compiler, work, t) {
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   assert.deepEqual(await run("v2", "-Oz", 44n), v1)
 
-  const modernApp = join(work, "modern.keel")
-  await writeFile(modernApp, `package modern
+  // Modern std packages require the Stage-1 ABI used by the base packer.
+  if (stage1) {
+    const modernApp = join(work, "modern.keel")
+    await writeFile(modernApp, `package modern
 import std.text.{split_once}
 import std.bytes.{Bytes}
 lazy  import modern_route
@@ -449,14 +453,15 @@ fn main() -> i64 {
     return if pair.is_some() && text == "a=b" { modern_route.left() + modern_route.right() } else { 0 }
 }
 `)
-  await writeFile(join(work, "modern_route.keel"),
-    "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
-  const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
-  assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
-  const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
-  const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
-  assert.ok(routeId)
-  assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
+    await writeFile(join(work, "modern_route.keel"),
+      "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
+    const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
+    assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
+    const modernMap = JSON.parse(await readFile(join(work, "modern", "importmap.json")))
+    const routeId = Object.keys(modernMap.imports).find(id => id.startsWith("keel:modern_route@"))
+    assert.ok(routeId)
+    assert.ok(!modernMap.preload[modernMap.entry].includes(routeId), "the route must load lazily")
+  }
 
   const mirror = "https://mirror.example/base/"
   const check = JSON.parse(cli(compiler, ["check", app, ...flags, `--wasm-base-url=${mirror}`], work).stdout)
@@ -481,17 +486,34 @@ async function nestedSuspension(compiler, work) {
     "    return first.mount() + 1",
     "}",
   ].join("\n"))
-  await writeFile(join(work, "first.keel"), [
+  const first = join(work, "first.keel")
+  const routeSource = [
     "package first",
     "lazy import second",
-    "pub fn mount() -> i64 { return second.resolve() + 1 }",
-  ].join("\n"))
+    "fn value() -> i64 { return 41 }",
+    "pub fn mount() -> i64 { return value() }",
+  ].join("\n")
+  await writeFile(first, routeSource)
   await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
 
   const output = join(work, "nested-output")
-  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"])
+  const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"]
+  const env = {KEEL_DEBUG_WASM_CACHE: "1"}
+  build(compiler, input, output, work, flags, env)
+  const before = await readBundle(output)
+  const routeId = logicalId(before, "first")
+  assert.ok(WebAssembly.Module.imports(before.modules[before.map.entry].module)
+    .some(({module, name}) => module === `keel:lazy/${routeId}` && name === "keel_fn_mount"))
+
+  await writeFile(first, routeSource.replace("return 41", "return second.resolve() + 1"))
+  const log = build(compiler, input, output, work, flags, env)
+  assert.match(log, /\[wasm-cache\] miss nested_app\n/)
   const bundle = await readBundle(output)
   const provider = logicalId(bundle, "first")
+  assert.equal(provider, routeId)
+  assert.equal(bundle.map.entry, before.map.entry)
+  assert.notEqual(bundle.map.imports[bundle.map.entry], before.map.imports[before.map.entry])
+  assert.deepEqual(JSON.parse(cli(compiler, ["check", input, "--release", ...flags], work).stdout), bundle.map)
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
     .some(({module, name}) => module === `keel:lazy/${provider}` && name === "keel_sl_fn_mount"))
   assert.ok(WebAssembly.Module.exports(bundle.modules[provider].module)
@@ -564,7 +586,8 @@ fn main() -> i64 {
     const bundle = await readBundle(output)
     const provider = logicalId(bundle, "widgets")
     assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-      .some(({module, name}) => module === `keel:lazy/${provider}` && name.endsWith(`__${method}`)))
+      .some(({module, name}) => module === `keel:lazy/${provider}` &&
+        (name.endsWith(`__${method}`) || name.endsWith(`.${method}`))))
     const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
     const requests = []
     const loader = await createLoader(bundle.map, {
@@ -581,7 +604,7 @@ fn main() -> i64 {
   }
 }
 
-async function genericHomes(compiler, work) {
+async function genericHomes(compiler, work, stage1) {
   const input = join(work, "homes.keel")
   await writeFile(join(work, "generic.keel"), `package generic
 pub fn identity[T](value: T) -> T { return value }
@@ -603,12 +626,14 @@ fn main() -> i64 {
   build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
   const bundle = await readBundle(output)
   const entryImports = WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-  for (const [owner, suffix] of [["generic", "i64"], ["orders", "Order"]]) {
+  const specializations = stage1
+    ? [["generic", "keel_fn_identity$i64$"], ["generic", "keel_fn_identity$N5$Order"]]
+    : [["generic", "keel_fn_identity__i64"], ["orders", "keel_fn_identity__Order"]]
+  for (const [owner, symbol] of specializations) {
     const id = logicalId(bundle, owner)
     const exports = WebAssembly.Module.exports(bundle.modules[id].module)
-    const symbol = exports.find(({name}) => name.startsWith("keel_fn_identity__") && name.endsWith(suffix))
-    assert.ok(symbol, `expected identity[${suffix}] in ${owner}`)
-    assert.ok(entryImports.some(({module, name}) => module === id && name === symbol.name))
+    assert.ok(exports.some(({name}) => name === symbol), `expected ${symbol} in ${owner}`)
+    assert.ok(entryImports.some(({module, name}) => module === id && name === symbol))
   }
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
@@ -723,32 +748,41 @@ fn main() -> i64 {
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
-async function layeredSqliteStub(compiler, work) {
-  const source = join(work, "sqlite-app.keel")
-  const output = join(work, "sqlite-bundle")
-  await writeFile(source, `package sqlite_app
-lazy import sqlite_route
+async function layeredBuffer(compiler, work) {
+  const source = join(work, "buffer-app.keel")
+  const output = join(work, "buffer-bundle")
+  await writeFile(source, `package buffer_app
+lazy import buffer_route
 
-fn main() -> i64 { return sqlite_route.status() }
+fn main() -> i64 { return buffer_route.read() }
 `)
-  await writeFile(join(work, "sqlite_route.keel"), `package sqlite_route
-import std.internal.rt.{keel_sqlite_backend_status}
+  await writeFile(join(work, "buffer_route.keel"), `package buffer_route
+import std.bytes.{Bytes}
 
-pub fn status() -> i64 { return unsafe { keel_sqlite_backend_status() } as i64 }
+pub fn read() -> i64 {
+    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    defer bytes.destroy()
+    let data = bytes.as_mut_ptr()
+    unsafe { *data = 42 as u8 }
+    bytes.set_len(1)
+    return (bytes.at(0) orelse 0 as u8) as i64
+}
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
   const bundle = await readBundle(output)
   const core = bundle.modules[logicalId(bundle, "keel_rt_core")].module
-  assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_sqlite_")))
-  const route = logicalId(bundle, "sqlite_route")
+  assert.ok(WebAssembly.Module.exports(core).every(item => !item.name.startsWith("keel_bytes_")))
+  const route = logicalId(bundle, "buffer_route")
+  const bytes = logicalId(bundle, "std.bytes")
   assert.ok(!bundle.map.preload[bundle.map.entry].includes(route))
+  assert.ok(!bundle.map.preload[bundle.map.entry].includes(bytes))
   assert.ok(WebAssembly.Module.imports(bundle.modules[route].module)
-    .every(item => item.name !== "keel_sqlite_backend_status"))
+    .some(item => item.module === bytes))
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
     fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
   })
-  assert.equal(await loader.run(), -1n)
+  assert.equal(await loader.run(), 42n)
 }
 
 for (const compiler of compilers) {
@@ -761,18 +795,19 @@ for (const compiler of compilers) {
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
       if (target === "layered") {
-        await layered(compiler, work, t)
-        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t))
-        await nestedSuspension(compiler, work)
         const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
         assert.ifError(version.error)
-        if (version.status === 0 && version.stdout.includes("(stage1 self-hosted)"))
+        const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
+        await layered(compiler, work, t)
+        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t, stage1))
+        await nestedSuspension(compiler, work)
+        if (stage1)
           await t.test("Stage-1 compile-time loop in a layered app", () => stage1ComptimeLoop(compiler, work))
         await selectiveLazyType(compiler, work)
-        await genericHomes(compiler, work)
+        await genericHomes(compiler, work, stage1)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
-        await t.test("SQLite stub stays in its calling chunk", () => layeredSqliteStub(compiler, work))
+        await t.test("byte buffer runtime links through a lazy chunk", () => layeredBuffer(compiler, work))
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)

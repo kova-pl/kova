@@ -4,9 +4,11 @@
 #include "keel/codegen/target_abi.hpp"
 #include "keel/ir/analysis.hpp"
 #include "keel/common/target.hpp"
+#if KEEL_TEST_LEGACY_STAGE0
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/ir/lower.hpp"
+#endif
 
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
@@ -62,6 +64,7 @@ std::string read_text(const std::filesystem::path& path) {
     return contents.str();
 }
 
+#if KEEL_TEST_LEGACY_STAGE0
 void test_modal_reference_llvm() {
     const keel::SourceFile source("modal_codegen.keel", R"(
 enum Choice { Value(i64), Empty }
@@ -138,6 +141,7 @@ fn normal() { errdefer print_i64(9) }
     check(llvm.find("landingpad") == std::string::npos && llvm.find("@malloc(") == std::string::npos &&
           llvm.find("nounwind") != std::string::npos, "cleanup thunks use stack storage and nounwind");
 }
+#endif
 
 void test_cleanup_kir_compatibility() {
     const std::string word = "EXT keel_cleanup_push void i64 i32 i64 i64\n";
@@ -287,6 +291,36 @@ LinkResult build_shared_kir(const std::string& kir, const std::filesystem::path&
     result.misses = json_integer(result.timings, "cgu_misses");
     result.codegen_ms = static_cast<double>(json_integer(result.timings, "llvm_codegen_us")) / 1000.0;
     return result;
+}
+
+void test_cgu_context_slot_types(const std::filesystem::path& work) {
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "2");
+#else
+    setenv("KEEL_CGU_COUNT", "2", 1);
+#endif
+    // main is in shard 0 and context_leaf hashes to shard 1.
+    const auto kir = [](std::string_view main_type, std::string_view leaf_type) {
+        return "KIR 2\nFN main i64\nEXPR (ctx_get 917 " + std::string(main_type) +
+            ")\nRET (call context_leaf)\nENDFN\nFN context_leaf i64\nEXPR (ctx_get 917 " +
+            std::string(leaf_type) + ")\nRET (int 0)\nENDFN\n";
+    };
+    const auto conflicting = kir("bool", "i64");
+    check(build_kir(conflicting, work / "cold-context-conflict", nullptr).code == 2,
+          "cold KIR rejects conflicting inferred context slot types");
+    const auto warmup = build_kir(kir("i64", "i64"), work / "context-warmup", nullptr);
+    check(warmup.code == 0 && warmup.misses == 2, "valid inferred types populate both CGUs");
+    check(build_kir(conflicting, work / "partial-context-conflict", nullptr).code == 2,
+          "partial CGU hits still reject conflicting inferred context slot types");
+    const auto alternate = build_kir(kir("bool", "bool"), work / "context-alternate", nullptr);
+    check(alternate.code == 0 && alternate.misses == 2, "a different consistent slot type populates both CGUs");
+    check(build_kir(conflicting, work / "all-hit-context-conflict", nullptr).code == 2,
+          "CGU hits from different builds still reject conflicting inferred context slot types");
+#if defined(_WIN32)
+    _putenv_s("KEEL_CGU_COUNT", "");
+#else
+    unsetenv("KEEL_CGU_COUNT");
+#endif
 }
 
 #if defined(__APPLE__)
@@ -590,8 +624,11 @@ void test_cgu_locations_key(const std::filesystem::path& work) {
 }  // namespace
 
 int main() {
+#if KEEL_TEST_LEGACY_STAGE0
     test_modal_reference_llvm();
     test_cleanup_llvm();
+#endif
+
     test_cleanup_kir_compatibility();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /
@@ -612,6 +649,7 @@ int main() {
     test_kir_source_locations(work);
     test_host_entry_symbols(work);
     test_cgu_locations_key(work);
+    test_cgu_context_slot_types(work);
     test_wasm_cgu_cache(work);
     test_semantic_ids_and_open_world();
 

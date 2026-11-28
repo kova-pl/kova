@@ -1,7 +1,7 @@
 #pragma once
 
 #include "keel/build/registry.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <array>

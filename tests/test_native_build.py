@@ -1,0 +1,514 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+compiler = Path(sys.argv[1]).resolve()
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run(args, cwd, env, expect=0):
+    command = [str(arg) for arg in args]
+    result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=90)
+    if result.returncode != expect:
+        raise AssertionError(f"{command} exited {result.returncode}, expected {expect}\n"
+                             f"{result.stdout}{result.stderr}")
+    return result
+
+
+def test_native_project(work, env):
+    root = work / "project"
+    root.mkdir()
+    run([compiler, "init", root], work, env)
+    manifest = root / "keel.mod"
+    text = manifest.read_text()
+    text = text.replace("capabilities: []", "capabilities: [.proc]")
+    text = text.replace("{", '{\n    links_native: Some("z"),', 1)
+    write(manifest, text)
+
+    apple = sys.platform == "darwin"
+    apple_sources = ', b.path("glue/objective.m"), b.path("glue/objective_plus.mm")' if apple else ""
+    platform_libraries = ('app.link_system_library("framework:Foundation")\n'
+                          '    app.link_system_library("Foundation.framework")') if apple else 'app.link_system_library("m")'
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let enable = b.option[bool]("native", "Build the native implementation", false)
+    let app = b.add_exe("project", b.path("src/main.keel"))
+    if enable {{
+        let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py", "two words"])
+        let generated = generator.add_output_file("generated.c")
+        app.add_c_source_files([b.path("glue/main.c"), b.path("glue/plus.cpp"),
+                                b.path("glue/extra.cc"), generated{apple_sources}], ["-DADJUSTMENT=3"])
+        app.add_include_path(b.path("include files"))
+        {platform_libraries}
+    }}
+}}
+""")
+    write(root / "generate.py", """
+from pathlib import Path
+import sys
+assert sys.argv[1] == "two words"
+Path(sys.argv[2]).write_text("int generated(void) { return 7; }\\n")
+""")
+    write(root / "include files" / "answer.h", "#define ANSWER 10\n")
+    write(root / "glue/main.c", """
+#include "answer.h"
+#include <math.h>
+int native_value(void) {
+    volatile double angle = 0;
+    return ANSWER + ADJUSTMENT + (int)cos(angle);
+}
+""")
+    write(root / "glue/plus.cpp", """
+#include <string>
+extern "C" int cpp_value(void) { std::string text("hello"); return (int)text.size(); }
+""")
+    write(root / "glue/extra.cc", 'extern "C" int cc_value(void) { return 4; }\n')
+    if apple:
+        write(root / "glue/objective.m", """
+#import <Foundation/Foundation.h>
+int objc_value(void) { return (int)[@"Keel" length]; }
+""")
+        write(root / "glue/objective_plus.mm", """
+#import <Foundation/Foundation.h>
+#include <string>
+extern "C" int objcxx_value(void) { return (int)[@"Keel" length] + (int)std::string("c++").size(); }
+""")
+    objc_declarations = 'extern "c" fn objc_value() -> i32\nextern "c" fn objcxx_value() -> i32\n' if apple else ""
+    objc_values = " + objc_value() + objcxx_value()" if apple else ""
+    write(root / "src/main.keel", f"""
+package project
+extern "c" fn native_value() -> i32
+extern "c" fn cpp_value() -> i32
+extern "c" fn cc_value() -> i32
+extern "c" fn generated() -> i32
+extern "c" fn zlibVersion() -> i64
+{objc_declarations}
+fn main() -> i64 {{
+    let version = unsafe {{ zlibVersion() }}
+    if version == 0 {{ return 99 }}
+    return unsafe {{ (native_value() + cpp_value() + cc_value() + generated(){objc_values}) as i64 }}
+}}
+""")
+    binary = root / "program"
+    command = [compiler, "build", root, "-Dnative=true", "-o", binary]
+    expected = 41 if apple else 30
+    run(command, work, env)
+    run([binary], work, env, expect=expected)
+    cache = root / ".keel-cache/native"
+    original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
+    assert len(original) == (6 if apple else 4), original
+    run(command, work, env)
+    assert {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")} == original
+    write(root / "include files" / "answer.h", "#define ANSWER 11\n")
+    run(command, work, env)
+    run([binary], work, env, expect=expected + 1)
+
+
+def test_imported_native_package(work, env):
+    root = work / "consumer"
+    root.mkdir()
+    run([compiler, "init", root], work, env)
+    package = work / "x/wave_native"
+    write(package / "wave_native.keel", """
+package x.wave_native
+extern "c" fn wave_native_value() -> i32
+pub fn value() -> i32 { return unsafe { wave_native_value() } }
+""")
+    native = package / "native/impl.c"
+    write(native, "int wave_native_value(void) { return 42; }\n")
+    write(package / "keel.mod", '.{ name: "wave_native", links_native: Some("z"), }\n')
+    write(root / "src/main.keel", """
+package consumer
+import x.wave_native.{value}
+fn main() -> i64 { return value() as i64 }
+""")
+    binary = root / "consumer.bin"
+    command = [compiler, "build", root, "-o", binary]
+    run(command, work, env)
+    run([binary], work, env, expect=42)
+    write(native, "int wave_native_value(void) { return 43; }\n")
+    warm = run(command, work, env)
+    assert "whole-program frontend cache hit" in warm.stderr, warm.stderr
+    run([binary], work, env, expect=43)
+    write(native, '#error "unimported native package should not compile"\n')
+    write(root / "src/main.keel", "package consumer\nfn main() -> i64 { return 0 }\n")
+    run(command, work, env)
+
+
+def test_library_and_test_artifacts(work, env):
+    root = work / "artifacts"
+    root.mkdir()
+    run([compiler, "init", root, "--lib"], work, env)
+    build = root / "build.keel"
+    write(build, """
+pub fn build(mut b: Build) -> void {
+    let shared = b.option[bool]("shared", "Build a dynamic library", false)
+    let library = if shared {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .dynamic)
+    } else {
+        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .static)
+    }
+    library.add_c_source_files([b.path("glue/library.c")], [])
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("glue/test.c")], [])
+}
+""")
+    write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
+    write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
+    write(root / "checks/custom.keel", """
+extern "c" fn native_test_value() -> i32
+test "native source on test artifact" {
+    assert_eq(unsafe { native_test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    out = root / "keel-out/lib"
+    symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
+    assert "packaged_value" in symbols and "native_test_value" not in symbols, symbols
+    run([compiler, "build", root, "-Dshared=true"], work, env)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    symbols = run(["nm", "-g", out / f"libnativepack.{ext}"], work, env).stdout
+    assert "packaged_value" in symbols, symbols
+    run([compiler, "test", root], work, env)
+
+
+def test_generated_root(work, env):
+    root = work / "generated_root"
+    write(root / "keel.mod", '.{ name: "generated_root", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let source = generator.add_output_file("main.keel")
+    let native = generator.add_output_file("value.c")
+    let app = b.add_exe("app", source)
+    app.add_c_source_files([native], [])
+}}
+""")
+    write(root / "generate.py", '''
+from pathlib import Path
+import sys
+with Path("invocations.txt").open("a") as invocations:
+    invocations.write("generate\\n")
+Path(sys.argv[1]).write_text(\'''extern "c" fn generated_value() -> i32
+fn main() -> i64 { return unsafe { generated_value() } as i64 }
+\''')
+Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
+''')
+    binary = root / "generated_app"
+    run([compiler, "build", root, "-o", binary], work, env)
+    run([binary], work, env, expect=17)
+    assert (root / "invocations.txt").read_text() == "generate\n"
+
+
+def test_command_only_install(work, env):
+    root = work / "command_install"
+    write(root / "keel.mod", '.{ name: "command_install", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let command = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let output = command.add_output_file("payload.txt")
+    b.add_install_file(output, "share/payload.txt")
+}}
+""")
+    write(root / "generate.py", """
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_text(Path("input.txt").read_text())
+""")
+    installed = root / "keel-out/share/payload.txt"
+    for payload in ["first build\n", "second build\n"]:
+        write(root / "input.txt", payload)
+        run([compiler, "build", root], work, env)
+        assert installed.read_text() == payload
+
+
+def test_command_consumes_artifacts(work, env):
+    root = work / "artifact_command"
+    write(root / "keel.mod", '.{ name: "artifact_command", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let tool = b.add_exe("generator", b.path("tools/generator.keel"))
+    tool.add_c_source_files([b.path("tools/value.c")], ["-DGENERATED_VALUE=29"])
+    let generate = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "generator"])
+    generate.add_file_arg(tool.emitted_bin())
+    let source = generate.add_output_file("main.keel")
+    let app = b.add_exe("artifact_command", source)
+    b.install_artifact(app)
+    let report = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "artifact_command"])
+    report.add_file_arg(app.emitted_bin())
+    let payload = report.add_output_file("report.txt")
+    b.add_install_file(payload, "share/report.txt")
+}}
+""")
+    write(root / "tools/generator.keel", """
+extern "c" fn tool_value() -> i32
+fn main() -> i64 { return unsafe { tool_value() } as i64 }
+""")
+    write(root / "tools/value.c", "int tool_value(void) { return GENERATED_VALUE; }\n")
+    write(root / "consume.py", """
+from pathlib import Path
+import subprocess
+import sys
+name, binary, output = sys.argv[1:]
+assert Path(binary).parts[-3:] == (".keel-cache", "exe", name), binary
+value = subprocess.run([binary]).returncode
+assert value == 29, value
+if name == "generator":
+    Path(output).write_text(f"fn main() -> i64 {{ return {value} }}\\n")
+else:
+    Path(output).write_text(f"artifact exited {value}\\n")
+""")
+    output = root / "custom output"
+    run([compiler, "build", root, "-o", output], work, env)
+    run([output], work, env, expect=29)
+    assert (root / "keel-out/share/report.txt").read_text() == "artifact exited 29\n"
+
+
+def test_shared_test_root(work, env):
+    root = work / "shared_test_root"
+    write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    let first = b.add_test("first", b.path("checks/shared.keel"))
+    first.add_c_source_files([b.path("glue/first.c")], ["-DVALUE=11"])
+    let second = b.add_test("second", b.path("checks/shared.keel"))
+    second.add_c_source_files([b.path("glue/second.c")], ["-DVALUE=22"])
+}
+""")
+    for name, value in [("first", 11), ("second", 22)]:
+        write(root / f"glue/{name}.c", f"""
+#include <stdio.h>
+int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
+""")
+    write(root / "checks/shared.keel", """
+extern "c" fn test_value() -> i32
+test "shared test root" {
+    assert_eq(unsafe { test_value() } as i64, 0)
+}
+""")
+    result = run([compiler, "test", root], work, env)
+    assert result.stdout.count("native artifact first") == 1, result.stdout
+    assert result.stdout.count("native artifact second") == 1, result.stdout
+
+
+def test_explicit_native_sources(work, env):
+    root = work / "explicit"
+    write(root / "keel.mod", '.{ name: "explicit", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    b.add_exe("app", b.path("src/main.keel"))
+    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    tests.add_c_source_files([b.path("native/test.c")], ["-DTEST_ARTIFACT"])
+}
+""")
+    write(root / "src/main.keel", "fn main() -> i64 { return 0 }\n")
+    write(root / "native/test.c", """
+#ifndef TEST_ARTIFACT
+#error "this source belongs to the test artifact"
+#endif
+int test_value(void) { return 23; }
+""")
+    write(root / "checks/custom.keel", """
+extern "c" fn test_value() -> i32
+test "explicit native input" {
+    assert_eq(unsafe { test_value() } as i64, 23)
+}
+""")
+    run([compiler, "build", root], work, env)
+    run([compiler, "test", root], work, env)
+
+
+def test_incremental_package_cache(work, env):
+    root = work / "incremental"
+    write(root / "keel.mod", '.{ name: "incremental", }\n')
+    write(root / "src/main.keel", """
+package incremental
+import leaf
+import other
+fn main() -> i64 { return leaf_value() + other_value() }
+""")
+    base = root / "src/base/base.keel"
+    write(base, """
+package base
+pub struct Base { pub value: i64, }
+pub fn make_base() -> Base { return Base { value: 7 } }
+""")
+    write(root / "src/middle/middle.keel", """
+package middle
+import base
+pub struct Middle { pub base: Base, }
+pub fn make_middle() -> Middle { return Middle { base: make_base() } }
+""")
+    leaf = root / "src/leaf/leaf.keel"
+    write(leaf, """
+package leaf
+import middle
+fn bias() -> i64 { return 2 }
+pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
+""")
+    other = root / "src/other/other.keel"
+    write(other, "package other\npub fn other_value() -> i64 { return 3 }\n")
+    env = {**env, "KEEL_FRONTEND_CACHE": "1", "KEEL_CGU_CACHE": "1", "KEEL_CGU_COUNT": "4"}
+    kir = work / "incremental.kir"
+    exe = work / "incremental-app"
+
+    def build(source, checksum, *, reference=False):
+        build_env = {**env, "KEEL_FRONTEND_CACHE": "0"} if reference else env
+        result = run([compiler, "build", source, "-o", exe, "--timings", "--format=json",
+                      f"--emit-kir={kir}"], work, build_env)
+        run([exe], work, build_env, expect=checksum)
+        for line in result.stdout.splitlines():
+            data = json.loads(line)
+            if "frontend_whole_hits" in data:
+                return data, result.stderr
+        raise AssertionError(f"missing compiler timings\n{result.stdout}{result.stderr}")
+
+    build(root, 12)
+    write(leaf, leaf.read_text().replace("return 2", "return 4", 1))
+    timings, trace = build(root, 14)
+    assert timings["frontend_patch_hits"] == 1, (timings, trace)
+    assert timings["frontend_package_hits"] == 4, (timings, trace)
+    assert timings["frontend_package_misses"] == 1, (timings, trace)
+    patched = kir.read_bytes()
+    build(root, 14, reference=True)
+    assert kir.read_bytes() == patched
+
+    write(leaf, leaf.read_text().replace("return 4", "return 5", 1))
+    write(other, other.read_text().replace("return 3", "return 4", 1))
+    timings, trace = build(root, 16)
+    assert timings["frontend_patch_hits"] == 2, (timings, trace)
+    assert timings["frontend_package_hits"] == 3, (timings, trace)
+
+    # The pad changes the layout of Middle too, even though its source
+    # remains byte-identical. A stale caller would read the pad as value.
+    write(base, base.read_text().replace("{ pub value:", "{ pub pad: i64, pub value:")
+              .replace("{ value: 7", "{ pad: 99, value: 7"))
+    timings, trace = build(root, 16)
+    assert timings["frontend_patch_hits"] == 0, (timings, trace)
+    assert timings["frontend_invalidations"] == 1, (timings, trace)
+    rebuilt = kir.read_bytes()
+    build(root, 16, reference=True)
+    assert kir.read_bytes() == rebuilt
+
+    mirror = work / "incremental-mirror"
+    shutil.copytree(root, mirror, ignore=shutil.ignore_patterns(".keel-cache"))
+    timings, trace = build(mirror, 16)
+    assert timings["frontend_whole_hits"] == 1, (timings, trace)
+    assert timings["cgu_hits"] == timings["cgu_total"] == 4, (timings, trace)
+    assert timings["kir_deserialize_us"] == 0, (timings, trace)
+
+
+def test_package_patch_builtin_shadowing(work, env):
+    root = work / "builtin-shadowing"
+    write(root / "keel.mod", '.{ name: "builtin_shadowing", }\n')
+    write(root / "src/main.keel", """
+package builtin_shadowing
+import caller
+import sibling
+fn main() -> i64 { return caller_value() + sibling_value() }
+""")
+    caller = root / "src/caller/caller.keel"
+    sibling = root / "src/sibling/sibling.keel"
+    write(caller, "package caller\npub fn caller_value() -> i64 { return 1 }\n")
+    write(sibling, """
+package sibling
+fn assert(value: bool) -> i64 { return if value { 2 } else { 0 } }
+pub fn sibling_value() -> i64 { return assert(true) }
+""")
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
+    command = [compiler, "build", root, "--format=json"]
+    run(command, work, env)
+    write(caller, caller.read_text().replace("return 1", "assert(true)\n    return 1"))
+    write(sibling, sibling.read_text().replace("{ 2 }", "{ 3 }"))
+
+    warm = run(command, work, env, expect=1)
+    cold = run(command, work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    assert "package patch candidate: caller" in warm.stderr, warm.stderr
+    assert "package patch candidate: sibling" in warm.stderr, warm.stderr
+    assert "program-wide declaration shadows builtin assert" in warm.stderr, warm.stderr
+    assert warm.stdout == cold.stdout, (warm.stdout, cold.stdout)
+    assert '"E0211"' in warm.stdout, warm.stdout
+
+
+def test_package_patch_json_diagnostics(work, env):
+    root = work / "patch-diagnostics"
+    write(root / "keel.mod", '.{ name: "patch_diagnostics", }\n')
+    write(root / "src/main.keel", """
+package patch_diagnostics
+import first
+import second
+fn main() -> i64 { return first_value() + second_value() }
+""")
+    packages = {}
+    for name in ("first", "second"):
+        source = root / f"src/{name}/{name}.keel"
+        write(source, f"""
+package {name}
+@deprecated(note: "use a constant")
+fn {name}_legacy() -> i64 {{ return 1 }}
+pub fn {name}_value() -> i64 {{ return 1 }}
+""")
+        packages[name] = source
+
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
+    command = [compiler, "build", root, "--timings", "--format=json"]
+
+    def build(build_env):
+        result = run(command, work, build_env)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        envelopes = [record for record in records if "diagnostics" in record]
+        assert len(envelopes) == 1, (result.stdout, result.stderr)
+        assert envelopes[0]["error_count"] == 0, envelopes[0]
+        timings, = [record for record in records if "frontend_patch_hits" in record]
+        return envelopes[0], timings
+
+    initial, _ = build(env)
+    assert initial["diagnostics"] == [], initial
+    for name, source in packages.items():
+        write(source, source.read_text().replace(
+            f"fn {name}_value() -> i64 {{ return 1 }}",
+            f"fn {name}_value() -> i64 {{ return {name}_legacy() }}"))
+
+    patched, timings = build(env)
+    assert timings["frontend_patch_hits"] == 2, timings
+    assert patched["file"] == initial["file"], patched
+    warnings = patched["diagnostics"]
+    assert [(warning["severity"], warning["code"]) for warning in warnings] == [
+        ("warning", "deprecated"), ("warning", "deprecated")], warnings
+    assert "`first_legacy`" in warnings[0]["message"], warnings
+    assert "`second_legacy`" in warnings[1]["message"], warnings
+
+    # The first package can patch, then the second package changes its surface.
+    first = packages["first"]
+    second = packages["second"]
+    write(first, first.read_text().replace("return first_legacy()", "return first_legacy() + 1"))
+    write(second, second.read_text() + "\nfn added() -> i64 { return 1 }\n")
+    retried, timings = build(env)
+    assert timings["frontend_patch_hits"] == 0 and timings["frontend_invalidations"] == 1, timings
+    reference, _ = build({**env, "KEEL_FRONTEND_CACHE": "0"})
+    assert retried == reference, (retried, reference)
+
+
+with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
+    work = Path(directory).resolve()
+    env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
+    test_native_project(work, env)
+    test_imported_native_package(work, env)
+    test_library_and_test_artifacts(work, env)
+    test_generated_root(work, env)
+    test_command_only_install(work, env)
+    test_command_consumes_artifacts(work, env)
+    test_shared_test_root(work, env)
+    test_explicit_native_sources(work, env)
+    test_incremental_package_cache(work, env)
+    test_package_patch_builtin_shadowing(work, env)
+    test_package_patch_json_diagnostics(work, env)

@@ -1,11 +1,14 @@
 #pragma once
 
-#include "keel/driver/loader.hpp"
-#include "keel/driver/query_session.hpp"
 #include "keel/driver/stage1_bridge.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
+#include "json_string.hpp"
+
+#if !KEEL_HOST_ONLY
+#include "keel/driver/query_session.hpp"
 #include "semantic_tooling.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -474,15 +477,16 @@ inline Stage1Snapshot parse_stage1_snapshot(std::string_view text) {
 }
 
 inline std::optional<Stage1Snapshot> analyze_for_doc(const std::string& path, const std::string& compiler_exe) {
-    if (has_stage1_analyzer()) {
-        if (auto snapshot = analyze_with_stage1(path, nullptr, false); snapshot && !snapshot->files.empty())
-            return snapshot;
-    }
+    if (auto snapshot = analyze_with_stage1(path); snapshot && !snapshot->files.empty()) return snapshot;
+#if KEEL_HOST_ONLY
+    (void)compiler_exe;
+#else
     const auto compiler = discover_compiler(compiler_exe);
     if (compiler.empty()) return std::nullopt;
     const auto result = run_process(compiler, {"check", path, "--emit-sema-json"});
     auto snapshot = parse_stage1_snapshot(result.out);
     if (!snapshot.files.empty() || !snapshot.symbols.empty()) return snapshot;
+#endif
     return std::nullopt;
 }
 
@@ -892,6 +896,7 @@ inline std::string item_anchor(const DocItem& item, std::string_view parent = {}
 // Stage-0 fallback
 // ---------------------------------------------------------------------------
 
+#if !KEEL_HOST_ONLY
 inline DocItem parse_bdoc_item(const sema::Json& value) {
     DocItem item;
     item.kind = value.at("kind").text();
@@ -949,6 +954,8 @@ inline std::optional<DocModule> analyze_stage0_module(const std::string& path) {
         return std::nullopt;
     }
 }
+
+#endif
 
 // ---------------------------------------------------------------------------
 // Snapshot to documentation model
@@ -1328,7 +1335,12 @@ inline DocPackage build_package(const fs::path& input, const std::string& compil
         return left.generic_string() < right.generic_string();
     });
     std::unordered_set<std::string> remaining(allowed.begin(), allowed.end());
+#if KEEL_HOST_ONLY
+    (void)compiler_hint;
+    const std::string compiler;
+#else
     const auto compiler = discover_compiler(compiler_hint);
+#endif
     for (const auto& file : files) {
         const auto canonical = canonical_path(file);
         if (!remaining.contains(canonical)) continue;
@@ -1337,6 +1349,7 @@ inline DocPackage build_package(const fs::path& input, const std::string& compil
             add_snapshot(package, *snapshot, resolver, remaining);
             if (!remaining.contains(canonical)) continue;
         }
+#if !KEEL_HOST_ONLY
         if (auto module = analyze_stage0_module(canonical)) {
             module->path = canonical;
             module->name = module_display_name(canonical);
@@ -1344,6 +1357,7 @@ inline DocPackage build_package(const fs::path& input, const std::string& compil
             package.modules.push_back(std::move(*module));
             remaining.erase(canonical);
         }
+#endif
     }
     for (const auto& path : remaining) {
         DocModule module;
@@ -2573,6 +2587,12 @@ inline int run_doctest_cli(int argc, char** argv, const std::string& compiler_ex
             return 2;
         }
     }
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) {
+        std::cerr << "error: " << stage1_analysis_error() << '\n';
+        return 1;
+    }
+#endif
     if (input.empty()) input = ".";
     compiler = discover_compiler(compiler);
     const auto input_abs = fs::absolute(input);
@@ -2700,6 +2720,12 @@ inline int run_doc_cli(int argc, char** argv) {
         std::cerr << "error: --html requires -o <dir>\n";
         return 2;
     }
+#if KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) {
+        std::cerr << "error: " << stage1_analysis_error() << '\n';
+        return 1;
+    }
+#endif
     const auto package = build_package(input, {});
     if (package.modules.empty()) {
         std::cerr << "error: no Keel sources found in `" << input.string() << "`\n";

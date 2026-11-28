@@ -16,8 +16,8 @@ the compiler's own phase breakdown alongside wall time.
 body edit must be a one-package patch, the interface edit must be rejected and
 rebuilt, and the second worktree must reuse the first one's entries.
 ``--verify-cache`` additionally runs a small correctness suite that requires
-patched KIR to be byte-identical to a cache-disabled rebuild and checks every
-invalidation trigger (signature, layout, options, compiler binary).
+patched KIR to be byte-identical to a cache-disabled rebuild and checks
+invalidation and shared reuse across changes to code and import paths.
 """
 
 from __future__ import annotations
@@ -602,21 +602,28 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
 
 
 def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
-    """Verify cache invalidation for an edit and a retarget of a linked x package."""
+    """Check ancestor package mounts alongside an unrelated ancestor x directory."""
     with tempfile.TemporaryDirectory(prefix="keel-cache-x-link-") as directory:
         root = Path(directory)
-        workspace = root / "app"
+        parent = root / "projects"
+        workspace = parent / "app"
         target = root / "driver"
         target.mkdir()
         (workspace / "src").mkdir(parents=True)
-        (workspace / "x").mkdir()
+        (parent / "x").mkdir()
+        # macOS can put browser app clones in an x directory above TMPDIR.
+        # A dotted directory name cannot be a component of a bundled import.
+        clone = root / "x/com.example.code_sign_clone/Contents"
+        clone.mkdir(parents=True)
+        unrelated_source = clone / "ignored.keel"
+        unrelated_source.write_text("// unrelated\n", encoding="utf-8")
         (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
         (workspace / "src/main.keel").write_text(
             "package bench_monorepo\nimport x.probe\n"
             "pub fn main() -> i64 { println(marker())\nreturn 0 }\n",
             encoding="utf-8",
         )
-        mount = workspace / "x/probe"
+        mount = parent / "x/probe"
         try:
             mount.symlink_to(target, target_is_directory=True)
             (target / "cycle").symlink_to(target, target_is_directory=True)
@@ -636,6 +643,10 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         build()
         if build()["frontend_whole_hits"] != 1:
             raise SystemExit("bundled symlink: unchanged sources missed the whole-program cache")
+        unrelated_source.write_text("// unrelated edit\n", encoding="utf-8")
+        if build()["frontend_whole_hits"] != 1:
+            raise SystemExit("bundled symlink: an unrelated ancestor x directory invalidated the cache")
+
         source.write_text(template % "edited", encoding="utf-8")
         edited = build()
         if edited["frontend_whole_hits"] or edited["frontend_patch_hits"]:
@@ -652,7 +663,139 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         retargeted = build()
         if retargeted["frontend_whole_hits"] or retargeted["frontend_patch_hits"]:
             raise SystemExit("bundled symlink: changing the mount target reused frontend KIR")
-        return ["bundled symlink: source edits and mount retargets invalidate the frontend cache"]
+
+        if os.name != "nt":
+            # Stage-1 resolves a file link before looking for relative imports.
+            # A file alias can therefore reach into the skipped tree.
+            alias_source = clone / "alias.keel"
+            alias_source.write_text("package alias\nimport helper\n", encoding="utf-8")
+            (workspace / "src/alias.keel").symlink_to(alias_source)
+            (workspace / "src/main.keel").write_text(
+                "package bench_monorepo\nimport alias\n"
+                "pub fn main() -> i64 { println(helper_marker())\nreturn 0 }\n",
+                encoding="utf-8",
+            )
+            helper = clone / "helper.keel"
+            helper_template = 'package helper\npub fn helper_marker() -> String { return "%s" }\n'
+            helper.write_text(helper_template % "before", encoding="utf-8")
+            build()
+            helper.write_text(helper_template % "after", encoding="utf-8")
+            build()
+            if subprocess.check_output([str(output)], text=True).strip() != "after":
+                raise SystemExit("bundled symlink: an alias into the skipped tree reused stale KIR")
+
+        return ["bundled symlink: ancestor mounts, source edits, retargets and unrelated directories verified"]
+
+
+def import_resolution_cache_test(keelc: str) -> list[str]:
+    """Check cache behavior when aliases and bundled roots change import resolution."""
+    with tempfile.TemporaryDirectory(prefix="keel-cache-imports-") as directory:
+        root = Path(directory)
+
+        def write_app(workspace: Path, *imports: tuple[str, str]) -> None:
+            src = workspace / "src"
+            src.mkdir(parents=True)
+            (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
+            header = "".join(f"import {name}\n" for name, _ in imports)
+            body = "".join(f"    println({marker}())\n" for _, marker in imports)
+            (src / "main.keel").write_text(
+                f"package bench_monorepo\n{header}pub fn main() -> i64 {{\n{body}    return 0\n}}\n",
+                encoding="utf-8",
+            )
+
+        def write_probe(path: Path, package: str, marker: str, value: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                f'package {package}\npub fn {marker}() -> String {{ return "{value}" }}\n',
+                encoding="utf-8",
+            )
+
+        def check_build(tag: str, workspace: Path, cache: Path, expected: str, *, whole: int = 0) -> None:
+            output = workspace / ("probe.exe" if os.name == "nt" else "probe")
+            _, timings = run_build(keelc, workspace, output, cache)
+            if (timings["frontend_whole_hits"], timings["frontend_patch_hits"]) != (whole, 0):
+                raise SystemExit(f"{tag}: expected {whole} whole and 0 patch hits ({timings})")
+            actual = subprocess.check_output([str(output)], text=True).strip()
+            if actual != expected:
+                raise SystemExit(f"{tag}: expected program output {expected!r}, got {actual!r}")
+
+        shared = root / "shared-ancestor"
+        plain = shared / "plain/app"
+        uneven = shared / "empty/skipped/app"
+        for workspace in (plain, uneven):
+            write_app(workspace, ("x.probe", "probe_marker"))
+        write_probe(shared / "x/probe.keel", "x.probe", "probe_marker", "shared")
+        write_probe(uneven.parent / "x/vendor.bundle/unused.keel", "unused", "unused_marker", "skipped")
+        empty = uneven.parent.parent / "x/node_modules"
+        empty.mkdir(parents=True)
+        (empty / "package.json").write_text("{}\n", encoding="utf-8")
+        cache = root / "ancestor-cache"
+        check_build("asymmetric ancestor seed", plain, cache, "shared")
+        check_build("asymmetric skipped and empty ancestors", uneven, cache, "shared", whole=1)
+        notes = ["asymmetric ancestors: skipped and empty roots preserved the shared-cache hit"]
+
+        bundled = root / "bundled/app"
+        node_probe = bundled.parent / "x/node_modules/probe.keel"
+        write_app(bundled, ("x.node_modules.probe", "node_marker"))
+        write_probe(node_probe, "x.node_modules.probe", "node_marker", "node original")
+        (node_probe.parent / "package.json").write_text("{}\n", encoding="utf-8")
+        cache = root / "bundled-cache"
+        check_build("node_modules seed", bundled, cache, "node original")
+        check_build("node_modules warm", bundled, cache, "node original", whole=1)
+        write_probe(node_probe, "x.node_modules.probe", "node_marker", "node edited")
+        check_build("node_modules edit", bundled, cache, "node edited")
+        notes.append("bundled identifier: x.node_modules source edits invalidated the cache")
+
+        local = root / "local/app"
+        linked = root / "linked/app"
+        for workspace in (local, linked):
+            write_app(workspace, ("link.probe", "probe_marker"))
+            write_probe(workspace / "reference/probe.keel", "link.probe", "probe_marker", "local")
+        write_probe(local.parent / "x/vendor.bundle/unused.keel", "unused", "unused_marker", "skipped")
+        mount = linked.parent / "x/vendor.bundle"
+        mount.mkdir(parents=True)
+        external = root / "external/probe.keel"
+        write_probe(external, "link.probe", "probe_marker", "external")
+        std_target = root / "stdlib-probe"
+        std_source = std_target / "probe.keel"
+        write_probe(std_source, "std.probe", "std_marker", "std original")
+        (bundled.parent / "std").mkdir()
+        try:
+            (local / "src/link").symlink_to("../reference", target_is_directory=True)
+            (linked / "src/link").symlink_to(mount, target_is_directory=True)
+            (mount / "probe.keel").symlink_to(external)
+            (bundled.parent / "std/probe").symlink_to(std_target, target_is_directory=True)
+            (std_target / "cycle").symlink_to(std_target, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                return notes + ["import symlinks: skipped (Windows symlink privilege required)"]
+            raise
+
+        cache = root / "project-alias-cache"
+        check_build("project alias seed", local, cache, "local")
+        check_build("different worktree alias target", linked, cache, "external")
+        check_build("two-hop source alias warm", linked, cache, "external", whole=1)
+        write_probe(external, "link.probe", "probe_marker", "external edited")
+        check_build("two-hop source alias edit", linked, cache, "external edited")
+        check_build("two-hop source alias rebuilt", linked, cache, "external edited", whole=1)
+
+        replacement = mount.parent / "replacement.bundle"
+        replacement.mkdir()
+        (replacement / "probe.keel").symlink_to(external)
+        (linked / "src/link").unlink()
+        (linked / "src/link").symlink_to(replacement, target_is_directory=True)
+        check_build("project directory alias retarget", linked, cache, "external edited")
+        notes.append("project aliases: shared-cache isolation, two-hop edits and directory retargets verified")
+
+        std_app = bundled.parent / "std-app"
+        write_app(std_app, ("std.probe", "std_marker"))
+        cache = root / "stdlib-cache"
+        check_build("std directory symlink seed", std_app, cache, "std original")
+        check_build("std directory symlink warm", std_app, cache, "std original", whole=1)
+        write_probe(std_source, "std.probe", "std_marker", "std edited")
+        check_build("std directory symlink edit", std_app, cache, "std edited")
+        notes.append("stdlib alias: directory cycles terminated and source edits invalidated the cache")
+        return notes
 
 
 def mutate_compiler(keelc: str) -> str | None:
@@ -810,6 +953,7 @@ def main() -> int:
             notes = cache_self_test(keelc)
             notes += bundled_invalidation_test(keelc)
             notes += bundled_symlink_invalidation_test(keelc)
+            notes += import_resolution_cache_test(keelc)
             for note in notes:
                 print(f"[cache-self-test] {note}")
             print("[cache-self-test] all scenarios passed")

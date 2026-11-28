@@ -2,6 +2,7 @@
 
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
+#include "keel/driver/project_import_context.hpp"
 #include "keel/frontend/ast.hpp"
 #include "keel/sema/checker.hpp"
 
@@ -36,11 +37,6 @@ struct LoadedProgram {
         Span span;
     };
     [[nodiscard]] Location locate(Span span) const;
-};
-
-struct ProjectImportContext {
-    std::string root;
-    bool x_dependency = false;
 };
 
 // Recursively loads an entry `.keel` file and all local `import`ed modules in topological order.

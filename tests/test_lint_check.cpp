@@ -1,7 +1,6 @@
-#include "../src/driver/check_tool.hpp"
 #include "../src/driver/lint_tool.hpp"
 
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -78,24 +77,6 @@ struct RunResult {
     std::string err;
 };
 
-template <typename Invoke>
-RunResult capture_output(Invoke&& invoke) {
-    std::ostringstream out;
-    std::ostringstream err;
-    struct Restore {
-        std::streambuf* out;
-        std::streambuf* err;
-        ~Restore() {
-            std::cout.rdbuf(out);
-            std::cerr.rdbuf(err);
-        }
-    } restore{std::cout.rdbuf(out.rdbuf()), std::cerr.rdbuf(err.rdbuf())};
-    const int code = invoke();
-    std::cout.flush();
-    std::cerr.flush();
-    return {code, out.str(), err.str()};
-}
-
 class ScopedDirectory {
 public:
     explicit ScopedDirectory(const fs::path& path) : previous_(fs::current_path()) {
@@ -111,22 +92,14 @@ private:
 
 RunResult run_lint(const std::string& compiler, std::vector<std::string> arguments) {
     arguments.insert(arguments.begin(), "lint");
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(compiler.c_str()));
-    for (auto& argument : arguments) argv.push_back(argument.data());
-    return capture_output([&] {
-        return keel::driver::run_lint_cli(static_cast<int>(argv.size()), argv.data());
-    });
+    const auto result = keel::driver::detail::run_process(compiler, arguments);
+    return {result.status, result.out, result.err};
 }
 
 RunResult run_check(const std::string& compiler, std::vector<std::string> arguments) {
     arguments.insert(arguments.begin(), "check");
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(compiler.c_str()));
-    for (auto& argument : arguments) argv.push_back(argument.data());
-    return capture_output([&] {
-        return keel::driver::run_check_cli(static_cast<int>(argv.size()), argv.data(), compiler);
-    });
+    const auto result = keel::driver::detail::run_process(compiler, arguments);
+    return {result.status, result.out, result.err};
 }
 
 RunResult run_ai_context(const std::string& compiler, std::vector<std::string> arguments) {
@@ -350,12 +323,15 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
         compiler, {(root / "tests/fixtures/std_ux_backend_demo.keel").string(), "--format=json"});
     require(backend.code == 0, "split stdlib backend demo lint must succeed: " + backend.err);
     const auto backend_document = JsonReader(backend.out).read();
+    size_t unused_imports = 0;
     for (const auto& warning : backend_document.at("warnings").items()) {
         if (warning.at("rule").text() == "unused_imports") {
+            ++unused_imports;
             require(warning.at("message").text() == "unused import `std.sync`",
                     "backend demo must not report used split imports as unused: " + backend.out);
         }
     }
+    require(unused_imports == 1, "backend demo must report one unused import: " + backend.out);
 }
 
 void test_stage1_cross_package_generic_static(const std::string& compiler) {
@@ -1423,7 +1399,7 @@ void test_stage1_body_snapshot(const std::string& compiler) {
     }), "lint must use Stage-1 inferred effects for a newly introduced pure leaf");
 }
 
-void test_bmeta_body_cutoff(const std::string& compiler) {
+void test_bmeta_body_cutoff(const std::string& compiler, const std::string& seed) {
     FixtureDirectory fixture;
     const auto run = [&](const std::string& executable) {
         const auto file = (fixture.path / "api.keel").string();
@@ -1431,8 +1407,6 @@ void test_bmeta_body_cutoff(const std::string& compiler) {
         require(result.status == 0, result.out + result.err);
         return result.out;
     };
-    const auto seed = (fs::path(compiler).parent_path() /
-        (std::string("keelc-bootstrap") + fs::path(compiler).extension().string())).string();
     const std::string contracts =
         "package api\n"
         "pub const LIMIT: i64 = 4 + 5\n"
@@ -1445,19 +1419,19 @@ void test_bmeta_body_cutoff(const std::string& compiler) {
         "fn helper(n: i64) -> i64 { return n + 1 }\n"
         "pub fn process(n: i64) -> i64 { return helper(n) }\n");
     const auto header = run(compiler);
-    require(header == run(seed), "Stage-0 and Stage-1 must agree on header bytes");
+    if (!seed.empty()) require(header == run(seed), "Stage-0 and Stage-1 must agree on header bytes");
     fixture.write("api.keel", contracts +
         "fn extra(n: i64) -> i64 { return n + 2 }\n"
         "fn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
         "fn helper(n: i64) -> i64 { return extra(n) }\n"
         "pub fn process(n: i64) -> i64 { print_i64(n); return n }\n");
-    require(run(compiler) == header && run(seed) == header,
+    require(run(compiler) == header && (seed.empty() || run(seed) == header),
             "private helpers, dyn instantiations, and body effects must leave metadata byte-identical");
     fixture.write("api.keel", contracts +
         "pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
         "@no_suspend @inline(.always) pub fn process(n: i64) -> i64 { return n }\n");
     const auto changed = run(compiler);
-    require(changed == run(seed), "Stage-0 and Stage-1 must agree on explicit effects");
+    if (!seed.empty()) require(changed == run(seed), "Stage-0 and Stage-1 must agree on explicit effects");
     require(changed.find("\"annotations\":[{\"name\":\"inline\",\"args\":[\".\",\"always\"]}]") != std::string::npos,
             "explicit header annotations and their arguments must be serialized");
     require(JsonReader(changed).read().at("semantic_fingerprint").text() !=
@@ -1478,6 +1452,28 @@ void test_check_raw_modes(const std::string& compiler) {
 
     const auto syntax = run_check(compiler, {source.string(), "--syntax-only"});
     require(syntax.code == 0, "--syntax-only must succeed for valid source");
+
+    fixture.write("app/keel.mod", R"({name: "app", paths: ["src"],
+        deps: .{mounted: .{package: "library", path: "../lib"}}})");
+    fixture.write("lib/keel.mod", R"({name: "library", paths: ["src"]})");
+    fixture.write("lib/src/lib.keel", "package library\npub fn answer() -> i64 { return 42 }\n");
+    const auto first = fixture.write("app/src/first.keel",
+        "package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
+    const auto second = fixture.write("app/src/second.keel",
+        "package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n");
+    {
+        const ScopedDirectory cwd(fixture.path / "app");
+        const auto fetch = keel::driver::detail::run_process(compiler, {"fetch"});
+        require(fetch.status == 0, "could not fetch the fixture's local manifest dependency: " + fetch.out + fetch.err);
+    }
+    const auto first_snapshot = run_check(compiler, {first.string(), "--emit-sema-json"});
+    const auto second_snapshot = run_check(compiler, {second.string(), "--emit-sema-json"});
+    require(first_snapshot.code == 0 && second_snapshot.code == 0,
+            "single-target semantic snapshots must resolve the manifest alias: " +
+                first_snapshot.out + second_snapshot.out + first_snapshot.err + second_snapshot.err);
+    const auto combined = run_check(compiler, {first.string(), second.string(), "--emit-sema-json"});
+    require(combined.code == 0 && combined.out == first_snapshot.out + second_snapshot.out,
+            "multi-target semantic snapshots must match single-target checks: " + combined.out + combined.err);
 }
 
 void test_check_watch(const std::string& compiler) {
@@ -1541,12 +1537,16 @@ void test_lint_symlink_dispatch(const std::string& compiler) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cerr << "usage: test_lint_check <path-to-keelc>\n";
+    if (argc < 2 || argc > 3) {
+        std::cerr << "usage: test_lint_check <path-to-keelc> [path-to-keelc-bootstrap]\n";
         return 2;
     }
     const std::string compiler = canonical_path(argv[1]);
     try {
+        if (argc == 3) {
+            test_bmeta_body_cutoff(compiler, canonical_path(argv[2]));
+            return 0;
+        }
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
@@ -1566,7 +1566,7 @@ int main(int argc, char** argv) {
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
-        test_bmeta_body_cutoff(compiler);
+        test_bmeta_body_cutoff(compiler, {});
         test_stage1_body_snapshot(compiler);
         test_stage1_comptime_companion(compiler);
         test_memory_sanitizer_cli(compiler);

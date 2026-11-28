@@ -121,6 +121,8 @@ IrModule Lowerer::lower(const FileAst& file) {
         external.is_extern = true;
         external.borrow_mut_self = sema_.trait_mut_receivers.contains(name);
         external.from_metadata = fn.from_metadata;
+        const auto* symbol = sema_.symbols.lookup_fn(name);
+        external.wasm_math_intrinsic = symbol && symbol->defining_pkg == "std.math" && symbol->extern_abi == "c";
         for (size_t i = 0; i < fn.params.size(); ++i) external.params.push_back({fn.params[i].name, params.at(i)});
         return external;
     };
@@ -1056,18 +1058,6 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             }
         },
         node.kind);
-}
-
-void dump_ir(const IrModule& mod, std::ostream& out) {
-    out << "module " << (mod.package_name.empty() ? "<anon>" : mod.package_name) << "\n";
-    for (const auto& fn : mod.functions) {
-        out << "fn " << fn.name << "(";
-        for (size_t i = 0; i < fn.params.size(); ++i) {
-            if (i > 0) out << ", ";
-            out << fn.params[i].name << ": " << mod.types->to_string(fn.params[i].type);
-        }
-        out << ") -> " << mod.types->to_string(fn.ret_type) << " { /* " << fn.body.size() << " stmts */ }\n";
-    }
 }
 
 }  // namespace keel::ir

@@ -1,12 +1,16 @@
 #pragma once
 
+#include "json_string.hpp"
+
+#if !KEEL_HOST_ONLY
 #include "semantic_tooling.hpp"
+#include "keel/driver/query_session.hpp"
+#include "keel/frontend/formatter.hpp"
+#endif
 
 #include "keel/codegen/kir_backend.h"
-#include "keel/driver/query_session.hpp"
 #include "keel/driver/stage1_bridge.hpp"
-#include "keel/frontend/formatter.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -14,13 +18,17 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <istream>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,9 +39,14 @@ namespace fs = std::filesystem;
 
 class LanguageServer {
 public:
+#if KEEL_HOST_ONLY
+    LanguageServer(std::istream& input, std::ostream& output)
+        : input_(input), output_(output) {}
+#else
     LanguageServer(std::istream& input, std::ostream& output, SemanticQueryOptions options)
         : input_(input), output_(output), options_(std::move(options)),
           stage1_(has_stage1_analyzer()) {}
+#endif
 
     int run() {
         while (const auto frame = read_frame()) {
@@ -167,15 +180,19 @@ private:
 
     std::istream& input_;
     std::ostream& output_;
+#if !KEEL_HOST_ONLY
     SemanticQueryOptions options_;
     SemanticQuerySession session_;
-    ModuleLoader::Overlay overlay_;
+#endif
+    SourceOverlay overlay_;
     std::map<std::string, Document> documents_;
     std::map<std::string, std::string> original_uris_;
     std::map<std::string, CachedSnapshot> cache_;
     std::string workspace_root_;
     std::uint64_t revision_ = 1;
-    mutable bool stage1_;
+#if !KEEL_HOST_ONLY
+    bool stage1_;
+#endif
     bool initialized_ = false;
     bool shutdown_ = false;
 
@@ -353,10 +370,12 @@ private:
         return Analysis{root, shared};
     }
 
+#if !KEEL_HOST_ONLY
     bool probe_stage1(const std::string& path) {
         if (stage1_ && !analyze(path)) stage1_ = false;
         return stage1_;
     }
+#endif
 
     // ── JSON fragments ───────────────────────────────────────────────────────
 
@@ -622,11 +641,16 @@ private:
                                                        entry.offset, entry.length);
                     }
                 }
+#if KEEL_HOST_ONLY
+            } else if (const auto text = text_for(path)) {
+                diagnostics = diagnostic_json(Text(*text), "E0000", 1, stage1_analysis_error(), 0, 0);
+#endif
             }
             publish(document, diagnostics);
         }
     }
 
+#if !KEEL_HOST_ONLY
     // ── Fallback (Stage-0) implementation ────────────────────────────────────
 
     static std::size_t utf8_width(unsigned char first) {
@@ -734,18 +758,23 @@ private:
                "},\"range\":" + legacy_range(file, span) + "}";
     }
 
+#endif
+
     std::optional<std::string> format_document(const std::string& path,
                                                const std::string& text) const {
-        if (has_stage1_formatter()) {
-            const auto formatted = format_with_stage1(path, text);
-            if (!formatted.ok) return std::nullopt;
-            return formatted.output;
+#if !KEEL_HOST_ONLY
+        if (!has_stage1_formatter()) {
+            const SourceFile file(path, text);
+            DiagEngine diagnostics;
+            return Formatter::format(file, diagnostics);
         }
-        const SourceFile file(path, text);
-        DiagEngine diagnostics;
-        return Formatter::format(file, diagnostics);
+#endif
+        const auto formatted = format_with_stage1(path, text);
+        if (!formatted.ok) return std::nullopt;
+        return formatted.output;
     }
 
+#if !KEEL_HOST_ONLY
     std::string fallback_formatting(const std::string& path) const {
         const auto text = text_for(path);
         if (!text) return "[]";
@@ -755,6 +784,8 @@ private:
         return "[{\"range\":" + legacy_range(file, {0, static_cast<uint32_t>(text->size())}) +
                ",\"newText\":" + json_string(*formatted) + "}]";
     }
+
+#endif
 
     // ── Hover ────────────────────────────────────────────────────────────────
 
@@ -1885,8 +1916,7 @@ private:
         documents_[path] = {uri, document.at("version").number<int64_t>().value_or(0)};
         ++revision_;
         if (workspace_root_.empty()) workspace_root_ = fs::path(path).parent_path().generic_string();
-        if (probe_stage1(path)) diagnose_stage1();
-        else fallback_diagnose();
+        diagnose_documents(path);
     }
 
     void change_document(const Json& document, const Json& params) {
@@ -1902,8 +1932,7 @@ private:
         }
         found->second.version = version.value_or(found->second.version + 1);
         ++revision_;
-        if (probe_stage1(path)) diagnose_stage1();
-        else fallback_diagnose();
+        diagnose_documents(path);
     }
 
     void close_document(const Json& document) {
@@ -1914,8 +1943,16 @@ private:
         documents_.erase(found);
         overlay_.erase(path);
         ++revision_;
-        if (stage1_) diagnose_stage1();
+        diagnose_documents();
+    }
+
+    void diagnose_documents([[maybe_unused]] const std::string& path = {}) {
+#if KEEL_HOST_ONLY
+        diagnose_stage1();
+#else
+        if (path.empty() ? stage1_ : probe_stage1(path)) diagnose_stage1();
         else fallback_diagnose();
+#endif
     }
 
     static std::string capabilities_json() {
@@ -1980,6 +2017,12 @@ private:
         } else if (method == "textDocument/inlayHint") {
             reply(id, inlay_hints(path, params));
         } else if (method == "textDocument/formatting") {
+#if KEEL_HOST_ONLY
+            if (!has_stage1_formatter()) {
+                error(id, -32603, "Stage-1 formatter is not linked");
+                return;
+            }
+#endif
             reply(id, formatting(path));
         } else {
             error(id, -32601, "Method not found");
@@ -1987,6 +2030,9 @@ private:
     }
 
     void handle_request(std::string_view method, const Json& params, std::string_view id) {
+#if KEEL_HOST_ONLY
+        handle_stage1_request(method, params, id);
+#else
         if (stage1_) {
             if (method != "workspace/symbol") {
                 const auto uri = params.at("textDocument").at("uri").text();
@@ -2006,6 +2052,7 @@ private:
             reply(id, path.empty() ? "[]" : fallback_formatting(path));
         else
             error(id, -32601, "Method not found");
+#endif
     }
 
     bool dispatch(const Json& message) {
@@ -2020,6 +2067,12 @@ private:
         }
         if (method == "exit" && !request) return true;
         if (method == "initialize" && request && !initialized_) {
+#if KEEL_HOST_ONLY
+            if (!has_stage1_analyzer()) {
+                error(id.source, -32603, stage1_analysis_error());
+                return false;
+            }
+#endif
             initialized_ = true;
             const auto& params = message.at("params");
             auto root_uri = params.at("rootUri").text();

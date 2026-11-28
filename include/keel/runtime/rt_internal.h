@@ -410,6 +410,17 @@ bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carri
  * leases have returned. A null pool requests an uncached lease. */
 #define KEEL_STACK_RECLAIM_DISABLED SIZE_MAX
 typedef struct keel_stack keel_stack_t;
+#if defined(__cplusplus)
+typedef std::atomic<size_t> keel_stack_counter_t;
+#else
+typedef _Atomic size_t keel_stack_counter_t;
+#endif
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_exec_rec_t* head;
+} keel_exec_cache_t;
+#define KEEL_EXEC_CACHE_CAPACITY 16
+
 typedef struct keel_stack_pool {
     keel_os_mutex_t gate;
     keel_stack_t* head;
@@ -418,6 +429,8 @@ typedef struct keel_stack_pool {
     size_t capacity;
     size_t reclaim_watermark;
     keel_stack_stats_t stats;
+    keel_stack_counter_t carrier_cached;
+    keel_stack_counter_t carrier_reused;
 } keel_stack_pool_t;
 
 typedef struct {
@@ -442,6 +455,8 @@ void keel_stack_pool_destroy(keel_stack_pool_t* pool);
 keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool);
 keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool);
 void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack);
+void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack);
+bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool);
 /* Reclaim the physical pages of every cached stack. */
 size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool);
 /* Tier 2: evict physical pages strictly below the page containing SP. The
@@ -491,7 +506,20 @@ typedef struct {
     void (*deadline_remove)(void* owner, keel_wake_target_t* target);
 } keel_exec_scheduler_ops_t;
 
-keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
+/* Coalesce ready work from a batch of native reactor notifications. End the
+ * batch before invoking any callback that can wait on the published work. */
+void keel_sched_wake_batch_begin(void);
+void keel_sched_wake_batch_end(void);
+
+
+keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool,
+                                        keel_exec_cache_t* cache);
+/* Called after terminal dispatch has returned to the scheduler. Cache access is
+ * carrier-local, except that idle-stack reclaim may detach the list. */
+bool keel_exec_cache_init(keel_exec_cache_t* cache);
+void keel_exec_cache_destroy(keel_exec_cache_t* cache);
+void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache);
+size_t keel_exec_cache_clear(keel_exec_cache_t* cache);
 /* Spawn path for freeze mode: no stack is acquired until the first dispatch. */
 keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
 void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);

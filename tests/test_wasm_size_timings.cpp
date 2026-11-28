@@ -7,7 +7,7 @@
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace --wasm-debug -o "$run/trace.wasm" &&
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o "$run/layered")
 //   c++ -std=c++23 -Iinclude tests/test_wasm_size_timings.cpp \
-//     "$lane/libkeel_build.a" "$lane/libkeel_frontend.a" "$lane/libkeel_common.a" -o "$run/test_wasm_size_timings"
+//     "$lane/libkeel_build.a" "$lane/libkeel_common.a" -o "$run/test_wasm_size_timings"
 //   "$run/test_wasm_size_timings"
 //   "$run/test_wasm_size_timings" "$run/trace.wasm" "$run/layered"
 
