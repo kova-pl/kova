@@ -16,7 +16,7 @@ ports, and out-of-range prefix lengths.
 Run the acceptance corpus from the repository root:
 
 ```sh
-/Users/jihuayu/code/keel/build/keelc run tests/dwu/009/address_corpus.keel
+keelc run tests/dwu/009/address_corpus.keel
 ```
 
 Expected output:
