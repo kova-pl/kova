@@ -79,9 +79,25 @@ impl ShutdownController {
         return (self.state + word * sizeof[i64]()) as usize
     }
 
-    // Returns true only for the call that performed the open -> closed
-    // transition. Later concurrent or sequential triggers preserve the first
-    // generation and reason and return false.
+    fn complete_shutdown(self) -> void {
+        if self.is_shut_down() {
+            return
+        }
+        // Completion can wake a waiter while more waiters are still pending.
+        // An awakened waiter can finish the latch too and publish closed
+        // without waiting for the trigger gate.
+        self.ready.complete()
+        unsafe {
+            keel_atomic_i64_store(
+                self.state_word_address(SHUTDOWN_CLOSED_WORD),
+                1,
+                SHUTDOWN_RELEASE,
+            )
+        }
+    }
+
+    // Returns true only for the first trigger. Later concurrent or sequential
+    // triggers preserve the first generation and reason and return false.
     pub fn trigger_with_reason(self, reason: i64) -> bool {
         self.lock_gate()
         defer self.gate.unlock()
@@ -94,13 +110,8 @@ impl ShutdownController {
                 reason,
                 SHUTDOWN_RELAXED,
             )
-            keel_atomic_i64_store(
-                self.state_word_address(SHUTDOWN_CLOSED_WORD),
-                1,
-                SHUTDOWN_RELEASE,
-            )
         }
-        self.ready.complete()
+        self.complete_shutdown()
         return true
     }
 
@@ -193,7 +204,13 @@ impl ShutdownController {
             return Ok(void)
         }
         defer self.end_wait()
-        return self.ready.wait()
+        return match self.ready.wait() {
+            Ok(_) => {
+                self.complete_shutdown()
+                Ok(void)
+            },
+            Err(err) => Err(err),
+        }
     }
 
     // Returns true when shutdown was observed before the relative timeout
@@ -213,7 +230,10 @@ impl ShutdownController {
         }
         defer self.end_wait()
         return match self.ready.wait_until(deadline) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.complete_shutdown()
+                true
+            },
             Err(_) => false,
         }
     }
