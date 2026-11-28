@@ -25,8 +25,14 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-oracle-") as tmp:
     run(generate)
     whole_module = run(work / ("typed" + suffix))
     shards = run(work / ("sharded" + suffix))
+    seed = (work / "portable.ll").read_text(encoding="utf-8")
+    assert seed.startswith('source_filename = "stage1_seed.kova"\n')
+    assert not any(marker in seed for marker in ("target triple", "target datalayout", "/bootstrap/host-only/"))
+    assert 'declare i64 @"kovar_argc"()' in seed
+    assert 'define i32 @"main"()' in seed
+    portable = run(work / ("portable" + suffix))
     for opt in ("--opt=0", "--release"):
         legacy = work / ("legacy" + suffix)
         run(oracle, work / "oracle.kir", legacy, opt)
-        assert run(legacy) == whole_module == shards == "BCD", (opt, whole_module, shards)
-        print(f"PASS typed module, two CGUs, and legacy oracle ({opt})")
+        assert run(legacy) == whole_module == shards == portable == "BCD", (opt, whole_module, shards, portable)
+        print(f"PASS typed module, two CGUs, portable IR, and legacy oracle ({opt})")

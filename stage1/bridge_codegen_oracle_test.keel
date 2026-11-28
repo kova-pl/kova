@@ -134,11 +134,14 @@ fn oracle_program(target: KirTarget) -> KirProgram {
     let c_int = kir_intern_type(mod.types, KirType { ..kir_type(KIR_T_INT), signed: true, bits: 32 })
     let putchar = KirDecl { ..bridge_codegen_decl(mod, "display", KIR_DECL_EXTERN, c_int), link_name: "putchar" }
     putchar.signature.params.push(c_int)
+    let argc = bridge_codegen_decl(mod, "kovar_argc", KIR_DECL_EXTERN, int)
     let main = bridge_codegen_decl(mod, "main", KIR_DECL_FUNCTION, c_int)
     assert_eq(kir_add_decl(mod, putchar), true)
+    assert_eq(kir_add_decl(mod, argc), true)
     assert_eq(kir_add_decl(mod, main), true)
     let probe = oracle_catch(program, int)
     let cfg = kir_cfg()
+    let _argc = kir_emit_value(cfg, cfg.entry, bridge_codegen_call(argc), KirValue { ty: int })
     let mut mode: u64 = 0
     while mode < 3 {
         let call = bridge_codegen_call(probe)
@@ -176,6 +179,15 @@ fn main() -> i64 {
     let link = bridge_link_objects(target, "typed" ++ unsafe { keel_host_executable_suffix() },
         objects, "", 0, false, false)
     if !str_eq(link, "") { unsafe { keel_eprintln(link) }; return 1 }
+    let portable = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(),
+        portable_seed: true, bridge_abi: true, source_file: "/bootstrap/host-only/module.kova" })
+    let seed_error = bridge_compile_ir(portable, target.triple, "portable.o")
+    if !str_eq(seed_error, "") { unsafe { keel_eprintln(seed_error) }; return 1 }
+    if unsafe { keel_write_file("portable.ll", portable.ir) } != 0 { return 1 }
+    svec_set(objects, 0, "portable.o")
+    let seed_link = bridge_link_objects(target, "portable" ++ unsafe { keel_host_executable_suffix() },
+        objects, "", 0, false, false)
+    if !str_eq(seed_link, "") { unsafe { keel_eprintln(seed_link) }; return 1 }
     let units = kir_partition_cgus(verified, 2) catch |error| {
         unsafe { keel_eprintln(error) }
         return 1
