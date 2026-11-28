@@ -156,7 +156,13 @@ private:
         auto& layout = entry->second;
         if (!inserted) return layout;
         const auto& fields = record.at("fields").items();
-        if (record.at("is_generic").flag() || annotation(record, "repr") || annotation(record, "align")
+        if (record.at("is_generic").flag()) {
+            result_.diagnostics.push_back(diagnostic("E_UI_STATE_LAYOUT",
+                "`@state` requires a concrete struct layout", location(record)));
+            return layout;
+        }
+        const auto repr = record.at("repr").text("native");
+        if ((repr != "native" && repr != "c") || annotation(record, "align")
             || std::ranges::any_of(fields, [](const Json& field) { return annotation(field, "align"); })) {
             result_.diagnostics.push_back(diagnostic("E_UI_STATE_LAYOUT",
                 "`@state` requires a plain struct layout", location(record)));
