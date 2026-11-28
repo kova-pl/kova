@@ -13,6 +13,7 @@ pub struct GzipHeader {
     pub extra: ByteString,
     pub name: ByteString,
     pub comment: ByteString,
+    // Populated by the parser; the writer recomputes FHCRC from the header.
     pub header_crc: u16,
 }
 
@@ -95,7 +96,7 @@ fn crc32_update(mut crc: u32, byte: u8) -> u32 {
     return crc
 }
 
-pub fn crc32_range(input: ByteString, start: i64, end: i64) -> u32 {
+fn crc32_range(input: ByteString, start: i64, end: i64) -> u32 {
     if start < 0 || end < start || end > input.len() {
         return 0
     }
@@ -132,7 +133,6 @@ fn read_optional(
     mut offset: i64,
     field_limit: i64,
     header_limit: i64,
-    truncated: bool,
 ) -> Result[FieldRead, GzipError] {
     let field_start = offset
     while available(input, offset) > 0 {
@@ -149,7 +149,7 @@ fn read_optional(
             return Err(GzipError.HeaderLimitExceeded)
         }
     }
-    return Err(if truncated { GzipError.TruncatedHeader } else { GzipError.TruncatedHeader })
+    return Err(GzipError.TruncatedHeader)
 }
 
 fn validate_header(header: GzipHeader, limits: GzipLimits) -> Result[i64, GzipError] {
@@ -233,6 +233,7 @@ fn push_u32_le(buffer: ByteBuffer, value: u32) -> Result[void, GzipError] {
     return Ok(void)
 }
 
+// Serialize one member header. Optional fields must agree with their flags.
 pub fn write_header(header: GzipHeader, limits: GzipLimits) -> Result[ByteBuffer, GzipError] {
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
@@ -266,6 +267,7 @@ pub fn write_header(header: GzipHeader, limits: GzipLimits) -> Result[ByteBuffer
     return Ok(output)
 }
 
+// Parse one header at a caller-selected byte offset and return the payload start.
 pub fn read_header(
     input: ByteString,
     start: i64,
@@ -330,7 +332,6 @@ pub fn read_header(
             cursor,
             limits.max_name_bytes,
             limits.max_header_bytes,
-            true,
         )
         name = field.value
         cursor = field.next
@@ -342,7 +343,6 @@ pub fn read_header(
             cursor,
             limits.max_comment_bytes,
             limits.max_header_bytes,
-            true,
         )
         comment = field.value
         cursor = field.next
