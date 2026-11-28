@@ -42,8 +42,10 @@ table entries cannot overflow otherwise unrelated civil resolutions.
 Civil resolution accepts years `-9999..9999`; the POSIX evaluator covers
 the adjacent UTC years `-10000..10000`.
 
-`Tzdb`, `Zone.transitions`, and `Zone.types` are shared handles. Destroy
-only the owning `Tzdb` once, after all lookups are complete.
+`Tzdb` and `Zone` are shared handles. Zone transition and type tables are
+private; use `transition_count`/`transition_at` and
+`type_count`/`type_at` for read-only indexed access. Destroy only the
+owning `Tzdb` once, after all lookups are complete.
 
 ## Validation
 
