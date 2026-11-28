@@ -2,8 +2,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
+import zlib
 
 from scripts.obs_hunt.invariant_templates import (
     DynamicInvariantMiner,
@@ -25,6 +27,54 @@ from scripts.obs_hunt.trace_ingest import (
 
 FIXTURES = Path(__file__).with_name("fixtures")
 KEELC = Path(os.environ.get("RFC12_KEELC", "/Users/jihuayu/code/keel/build/keelc"))
+_WIRE_HEADER = struct.Struct("<IHHIIQII")
+_RING_RECORD = struct.Struct("<QQQIIIHHQQQ")
+_PRODUCER_RECORD_V1 = 0x1000
+
+
+def _frame(opcode, status, payload):
+    prefix = struct.pack("<IHHIIQI", 0x53424F4B, 1, opcode, len(payload), 0, 0, status)
+    crc = zlib.crc32(prefix + bytes(4) + payload)
+    return prefix + struct.pack("<I", crc) + payload
+
+
+def _producer_record(mono_ns, task, generation, site, worker, kind, seq,
+                     *, obj=0, obj_generation=0, request=0):
+    return _RING_RECORD.pack(mono_ns, task, request, generation, site, worker,
+                             kind, _PRODUCER_RECORD_V1, obj, obj_generation, seq)
+
+
+def _native_record(mono_ns, task, generation, site, worker, kind):
+    return _RING_RECORD.pack(mono_ns, task, 0, generation, site, worker, kind, 0, 0, 0, 0)
+
+
+def _manifest(build_id):
+    return _frame(1, 0, build_id.ljust(32, b"\0") + bytes(28 * 8))
+
+
+def _poll(records, dropped=0, status=1):
+    return _frame(7, status, struct.pack("<II", len(records), dropped) + b"".join(records))
+
+
+def _flight_recorder_capture(times=None):
+    times = times or {}
+    first = [
+        _producer_record(times.get("submit1", 103), 7, 1, 24, 0, 0x106, 5,
+                         obj=619, obj_generation=1, request=700),
+        _producer_record(times.get("complete1", 108), 7, 1, 27, 0, 0x107, 9,
+                         obj=619, obj_generation=1, request=700),
+        _producer_record(times.get("acquire", 112), 7, 1, 22, 0, 0x102, 12,
+                         obj=400, obj_generation=1),
+        _producer_record(times.get("release", 118), 7, 1, 23, 0, 0x103, 15,
+                         obj=400, obj_generation=1),
+    ]
+    second = [
+        _producer_record(times.get("submit2", 130), 7, 2, 24, 1, 0x106, 2,
+                         obj=619, obj_generation=2, request=701),
+        _producer_record(times.get("complete2", 140), 7, 2, 27, 1, 0x107, 6,
+                         obj=619, obj_generation=2, request=701),
+    ]
+    return _manifest(b"track-a-flight") + _poll(first, dropped=1) + _poll(second, dropped=1)
 
 
 def run_keel_test(source):
@@ -155,21 +205,55 @@ class TraceIngestTests(unittest.TestCase):
 
     def test_native_poll_ring(self):
         path = FIXTURES / "flight_recorder.capture"
+        self.assertEqual(path.read_bytes(), _flight_recorder_capture())
         trace = load_trace(path, "rt_obs_stub")
         validate_trace(trace)
         self.assertEqual(trace["build_id"], b"track-a-flight".ljust(32, b"\0").hex())
         self.assertEqual(trace["producer_version"], "1")
         self.assertFalse(trace["complete"])
-        events = trace["events"]
-        self.assertEqual([(e["task"], e["seq"]) for e in events],
-                         [("task:7@1", 0), ("task:7@1", 1), ("task:7@2", 0), ("task:7@2", 1)])
-        self.assertTrue(all(e["kind"] == "task_suspend"
-                            and e["source"] == {"site_id": 13, "worker": 0, "order": "fifo"}
-                            and e["object"] is None and e["peer"] is None for e in events))
+        events = {event["id"]: event for event in trace["events"]}
+        self.assertEqual(list(events), [
+            "task:7@1/5", "task:7@1/9", "task:7@1/12", "task:7@1/15",
+            "task:7@2/2", "task:7@2/6",
+        ])
+        self.assertEqual(events["task:7@1/5"]["kind"], "io_submit")
+        self.assertEqual(events["task:7@1/5"]["object"], "io:619@1")
+        self.assertEqual(events["task:7@1/9"]["object"], "io:619@1")
+        self.assertEqual(events["task:7@1/9"]["peer"], "task:7@1/5")
+        self.assertEqual(events["task:7@2/2"]["object"], "io:619@2")
+        self.assertEqual(events["task:7@2/6"]["object"], "io:619@2")
+        self.assertEqual(events["task:7@2/6"]["peer"], "task:7@2/2")
+        self.assertEqual(events["task:7@1/12"]["object"], "lock:400@1")
+        self.assertEqual(events["task:7@1/15"]["object"], "lock:400@1")
+        self.assertTrue(all(event["source"]["order"] == "producer"
+                            for event in trace["events"]))
+
+        reordered_times = _flight_recorder_capture({
+            "submit1": 999, "complete1": 50, "acquire": 800, "release": 40,
+            "submit2": 900, "complete2": 10,
+        })
+        self.assertEqual(normalize_flight_recorder(reordered_times), trace)
+
         capture = path.read_bytes()
-        self.assertEqual(normalize_flight_recorder(capture[:-1])["events"], events[:2])
+        self.assertEqual(normalize_flight_recorder(capture[:-1])["events"],
+                         trace["events"][:4])
         with self.assertRaisesRegex(ValueError, "CRC"):
             normalize_flight_recorder(capture[:-1] + bytes([capture[-1] ^ 1]))
+
+    def test_native_migrated_task_without_sequence_is_inconclusive(self):
+        captured = (
+            _manifest(b"track-a-flight")
+            + _poll([_native_record(100, 9, 1, 13, 0, 13)])
+            + _poll([_native_record(200, 9, 1, 13, 1, 13)])
+        )
+        trace = normalize_flight_recorder(captured)
+        self.assertFalse(trace["complete"])
+        self.assertEqual([event["seq"] for event in trace["events"]], [0, 1])
+        self.assertTrue(all(event["source"]["order"] == "missing"
+                            for event in trace["events"]))
+        report, = hunt_concurrency(trace)
+        gaps = {gap["code"] for gap in report["result"]["evidence"]["gaps"]}
+        self.assertIn("missing_task_seq", gaps)
 
     def test_structured_logger(self):
         path = FIXTURES / "structured_trace.jsonl"

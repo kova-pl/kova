@@ -32,6 +32,10 @@ _SEMANTIC = (
 )
 _WIRE_HEADER = struct.Struct("<IHHIIQII")
 _RING_RECORD = struct.Struct("<QQQIIIHHQQQ")
+# PollRing producer-record extension v1. Raw runtime records leave flags at
+# zero and carry a tier-0 site in event_kind. A producer record puts a
+# semantic kind in event_kind, [object, generation, task seq] in fields, and
+# keeps request_tag as the I/O match token.
 _PRODUCER_RECORD_VERSION_MASK = 0xF000
 _PRODUCER_RECORD_VERSION_1 = 0x1000
 _SEMANTIC_DOMAIN = {
@@ -246,6 +250,11 @@ def normalize_flight_recorder(contents):
 
     This export contains filtered worker rings. It has no capture-wide
     coverage declaration, so even a drained ring is incomplete for analysis.
+    Raw records retain their tier-0 anchor kind and provide no
+    synchronization objects. Producer-extension records carry semantic kinds,
+    lifetime-qualified objects, an explicit task sequence, and I/O match
+    tokens. A task split across worker rings without producer sequences has
+    no evidenced total order.
     """
     offset = 0
     build_id = None
