@@ -12,6 +12,7 @@
 
 package std.path.components
 
+import std.collections.{Vec}
 import std.internal.rt
 
 pub enum PathStyle {
@@ -387,6 +388,46 @@ fn append_component(mut writer: PathWriter, component: Component) -> PathWriter 
     return writer
 }
 
+fn first_prefix(path: PathView) -> Option[Prefix] {
+    let mut cursor = path.components()
+    match cursor.next() {
+        Some(Component.Prefix(value)) => { return Some(value) },
+        _ => {},
+    }
+    return None
+}
+
+fn is_prefix_only(path: PathView) -> bool {
+    let mut cursor = path.components()
+    match cursor.next() {
+        Some(Component.Prefix(_)) => {},
+        _ => { return false },
+    }
+    match cursor.next() {
+        Some(_) => { return false },
+        None => { return true },
+    }
+    return false
+}
+
+fn append_under_prefix(prefix: Prefix, child: PathView, style: PathStyle) -> PathBuf {
+    let mut writer = PathWriter.create(style)
+    writer.set_prefix(prefix)
+    let mut cursor = child.components()
+    while true {
+        match cursor.next() {
+            Some(component) => {
+                match component {
+                    Component.Prefix(_) => {},
+                    _ => { writer = append_component(writer, component) },
+                }
+            },
+            None => { break },
+        }
+    }
+    return PathBuf { text: writer.finish(), style: style }
+}
+
 impl Prefix {
     pub fn text(self) -> String {
         let buffer = unsafe { keel_buf_new() }
@@ -733,6 +774,58 @@ impl PathView {
         return Some(PathView { text: writer.finish(), style: self.style })
     }
 
+    // Joining uses the receiver's path syntax. An empty child is a no-op.
+    // Any child prefix replaces the receiver; a Windows root-relative child
+    // keeps the receiver's drive or UNC prefix while replacing the body.
+    pub fn join(self, child: PathView) -> PathBuf {
+        let style = self.style
+        if child.text == "" {
+            return PathBuf { text: self.text, style: style }
+        }
+        let child_prefix = first_prefix(child)
+        match child_prefix {
+            Some(_) => {
+                return PathBuf { text: child.text, style: style }
+            },
+            None => {},
+        }
+        if child.has_root() {
+            let base_prefix = first_prefix(self)
+            match base_prefix {
+                Some(prefix) => { return append_under_prefix(prefix, child, style) },
+                None => { return PathBuf { text: child.text, style: style } },
+            }
+        }
+        if self.text == "" {
+            return PathBuf { text: child.text, style: style }
+        }
+        if is_prefix_only(self) {
+            return PathBuf { text: self.text ++ child.text, style: style }
+        }
+        let size = text_len(self.text)
+        if is_sep(text_byte(self.text, size - 1), style) {
+            return PathBuf { text: self.text ++ child.text, style: style }
+        }
+        let sep = if style == PathStyle.Windows { "\\" } else { "/" }
+        return PathBuf { text: self.text ++ sep ++ child.text, style: style }
+    }
+
+    pub fn join_buf(self, child: PathBuf) -> PathBuf {
+        return self.join(child.as_view())
+    }
+
+    pub fn push(self, child: PathView) -> PathBuf {
+        return self.join(child)
+    }
+
+    pub fn to_path_buf(self) -> PathBuf {
+        return PathBuf { text: self.text, style: self.style }
+    }
+
+    pub fn normalize_lexical(self) -> PathBuf {
+        return normalize_path(self)
+    }
+
     pub fn components(self) -> Components {
         let scan = scan_prefix(self.text, self.style)
         return Components {
@@ -747,6 +840,64 @@ impl PathView {
             done: false,
         }
     }
+}
+
+fn normalize_path(path: PathView) -> PathBuf {
+    let style = path.style
+    let mut prefix: Option[Prefix] = None
+    let mut rooted = false
+    let mut parts = Vec[String].create()
+    let mut cursor = path.components()
+    while true {
+        let component = match cursor.next() {
+            Some(value) => value,
+            None => { break },
+        }
+        match component {
+            Component.Prefix(value) => { prefix = Some(value) },
+            Component.RootDir => { rooted = true },
+            Component.CurDir => {},
+            Component.ParentDir => {
+                if parts.len() > 0 {
+                    let last = parts.get(parts.len() - 1) orelse ""
+                    if last == ".." {
+                        parts.push("..")
+                    } else {
+                        let _ = parts.pop()
+                    }
+                } else if !rooted {
+                    parts.push("..")
+                }
+            },
+            Component.Normal(value) => { parts.push(value) },
+        }
+    }
+
+    let mut writer = PathWriter.create(style)
+    let mut has_prefix = false
+    match prefix {
+        Some(value) => {
+            writer.set_prefix(value)
+            has_prefix = true
+        },
+        None => {},
+    }
+    if rooted {
+        writer.set_root()
+    }
+    let mut index = 0
+    while index < parts.len() {
+        let value = parts.get(index) orelse { break }
+        writer = append_effective_component(writer, Component.Normal(value))
+        index += 1
+    }
+    if parts.len() == 0 && !has_prefix && !rooted {
+        if path.text == "" {
+            return PathBuf { text: "", style: style }
+        }
+        return PathBuf { text: ".", style: style }
+    }
+    return PathBuf { text: writer.finish(), style: style }
 }
 
 impl PathBuf {
@@ -788,6 +939,85 @@ impl PathBuf {
 
     pub fn is_empty(self) -> bool {
         return self.text == ""
+    }
+
+    pub fn has_nul(self) -> bool {
+        return self.as_view().has_nul()
+    }
+
+    pub fn has_root(self) -> bool {
+        return self.as_view().has_root()
+    }
+
+    pub fn is_absolute(self) -> bool {
+        return self.as_view().is_absolute()
+    }
+
+    pub fn parent(self) -> Option[PathBuf] {
+        return match self.as_view().parent() {
+            Some(value) => Some(PathBuf.from_view(value)),
+            None => None,
+        }
+    }
+
+    pub fn file_name(self) -> Option[String] {
+        return self.as_view().file_name()
+    }
+
+    pub fn file_stem(self) -> Option[String] {
+        return self.as_view().file_stem()
+    }
+
+    pub fn extension(self) -> Option[String] {
+        return self.as_view().extension()
+    }
+
+    pub fn starts_with(self, prefix: PathBuf) -> bool {
+        return self.as_view().starts_with(prefix.as_view())
+    }
+
+    pub fn starts_with_view(self, prefix: PathView) -> bool {
+        return self.as_view().starts_with(prefix)
+    }
+
+    pub fn strip_prefix(self, prefix: PathBuf) -> Option[PathBuf] {
+        return self.strip_prefix_view(prefix.as_view())
+    }
+
+    pub fn strip_prefix_view(self, prefix: PathView) -> Option[PathBuf] {
+        return match self.as_view().strip_prefix(prefix) {
+            Some(value) => Some(PathBuf.from_view(value)),
+            None => None,
+        }
+    }
+
+    pub fn join(self, child: PathBuf) -> PathBuf {
+        return self.as_view().join(child.as_view())
+    }
+
+    pub fn join_view(self, child: PathView) -> PathBuf {
+        return self.as_view().join(child)
+    }
+
+    // Functional push; returns the owned result and leaves the receiver value
+    // unchanged, matching the pure-value PathBuf contract.
+    pub fn push(self, child: PathBuf) -> PathBuf {
+        return self.join(child)
+    }
+
+    pub fn push_view(self, child: PathView) -> PathBuf {
+        return self.join_view(child)
+    }
+
+    pub fn pop(self) -> PathBuf {
+        return match self.as_view().parent() {
+            Some(value) => PathBuf.from_view(value),
+            None => self,
+        }
+    }
+
+    pub fn normalize_lexical(self) -> PathBuf {
+        return normalize_path(self.as_view())
     }
 
     pub fn components(self) -> Components {
