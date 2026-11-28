@@ -861,17 +861,25 @@ KEEL
 
 verify_bundled_extension_imports() {
     local project="$work_dir/bundled-extension" caller="$work_dir/extension-caller" prior="$PWD"
-    mkdir -p "$project/src" "$caller/x/ui"
+    local bundle="$work_dir/extension-bundle"
+    mkdir -p "$project/src" "$caller/x/bundle_probe" "$bundle/bin" "$bundle/x/bundle_probe"
+    cp "$stage1" "$bundle/bin/keelc$suffix"
+    ln -s "$root_dir/std" "$bundle/std"
+    ln -s "$build_dir" "$bundle/lib"
+    local stage1="$bundle/bin/keelc$suffix"
+    cat > "$bundle/x/bundle_probe/bundle_probe.keel" <<'KEEL'
+package x.bundle_probe
+pub fn bundled_answer() -> i64 { return 42 }
+KEEL
     printf '{name: "bundled_extension", version: "0.1.0"}\n' > "$project/keel.mod"
     cat > "$project/src/main.keel" <<'KEEL'
 package bundled_extension
-import x.ui.{PrimitiveKind}
+import x.bundle_probe.{bundled_answer}
 pub fn main() -> i64 {
-    if PrimitiveKind.View == PrimitiveKind.Text { return 1 }
-    return 0
+    return bundled_answer() - 42
 }
 KEEL
-    printf 'package x.ui\n' > "$caller/x/ui/ui.keel"
+    printf 'package x.bundle_probe\n' > "$caller/x/bundle_probe/bundle_probe.keel"
     verify_stage1 check "$project/src/main.keel" 0
     cd "$project"
     verify_stage1 build "$project" 0

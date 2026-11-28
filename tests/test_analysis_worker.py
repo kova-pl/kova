@@ -279,22 +279,27 @@ def check_failed_graph_cache(root):
 
 def check_referenced_contracts(root):
     root.mkdir()
+    (root / "markers.keel").write_text("""package markers
+@annotation(targets: [.fn])
+pub struct entrypoint {}
+@annotation(targets: [.struct])
+pub struct settings {}
+pub struct Counter { pub count: i64 }
+""")
     entry = root / "main.keel"
     entry.write_text("""package app
-import x.ui
+import markers
 import leaf.{child}
-@x.ui.state struct Settings { count: i64 = 1 }
-@x.ui.view fn parent() -> UiNode { return child() }
+@markers.settings struct Settings { count: i64 = 1 }
+@markers.entrypoint fn parent() -> i64 { return child().count }
 """)
     (root / "leaf.keel").write_text("""package leaf
-import x.ui
-pub @x.ui.view fn child() -> UiNode {
-    return Text(TextProps { text: Rx.const("child") })
-}
+import markers
+pub @markers.entrypoint fn child() -> Counter { return Counter { count: 42 } }
 """)
-    selection = "x.ui.view,x.ui.state"
+    selection = "markers.entrypoint,markers.settings"
     full = json.loads(export(entry, root / "full.json", selection))
-    assert {"app", "leaf", "x.ui"} <= {p["name"] for p in full["packages"]}
+    assert {"app", "leaf", "markers"} <= {p["name"] for p in full["packages"]}
     assert any(item["qualified_name"] == "app.Settings" for item in full["structs"])
     full["packages"] = [package for package in full["packages"] if package["name"] == "leaf"]
     with analysis_worker() as send:

@@ -322,315 +322,121 @@ fn main() -> i64 {
         assert source.read_bytes()[span["offset"]:span["end_offset"]] == spelling
 
 
-def check_builtin_annotation():
-    diagnostics = json.loads(run(
-        "check", FIXTURES / "ui_view_builtin_fn_neg.keel", "--format=json", expected=1
-    ))["diagnostics"]
+def check_builtin_annotation(temp):
+    source = temp / "invalid-annotation.keel"
+    source.write_text("@view fn invalid() {}\n")
+    diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
 
-def check_state_layout(temp):
-    fixture = FIXTURES / "ui_state_snap_gen1.keel"
-    selected = export(fixture, temp / "state-qualified.json", "--analysis-filter=x.ui.state")
-    assert selected == export(fixture, temp / "state-bare.json", "--analysis-filter=state")
-    state = by_name(selected["structs"])["conformance.ui_state_snap.AppStore"]
-    assert [annotation["qualified_name"] for annotation in state["annotations"]] == ["x.ui.state"]
-    assert (state["size_bytes"], state["align_bytes"]) == (40, 8)
+def check_annotated_layout(temp):
+    (temp / "markers.keel").write_text("""package markers
+@annotation(targets: [.struct])
+pub struct persisted {}
+""")
+    source = temp / "layouts.keel"
+    source.write_text("""package demo.state
+import markers.{persisted}
+
+struct Handle { idx: i32, generation: i32 }
+enum Mode { Light, Dark }
+
+@persisted struct Record {
+    count: Handle,
+    title: String = "v1",
+    legacy_flag: bool = false,
+}
+
+@persisted struct Config {
+    left: Settings = Settings { dark: true },
+    right: Settings,
+    mode: Mode = Mode.Dark,
+}
+
+@persisted struct Settings {
+    dark: bool = false,
+    signed32: i32 = -13,
+    signed64: i64 = -15,
+    unsigned32: u32 = 16909060,
+    unsigned64: u64 = 72623859790382856,
+    scale: f32 = -0.0,
+    gain: f64 = -1.25,
+    text: String = "雪\\n",
+}
+""", encoding="utf-8")
+    selected = export(source, temp / "state-qualified.json", "--analysis-filter=markers.persisted")
+    assert selected == export(source, temp / "state-bare.json", "--analysis-filter=persisted")
+    records = by_name(selected["structs"])
+    record = records["demo.state.Record"]
+    assert [annotation["qualified_name"] for annotation in record["annotations"]] == ["markers.persisted"]
+    assert (record["size_bytes"], record["align_bytes"]) == (40, 8)
     assert [
         (field["name"], field["offset_bytes"], field["size_bytes"], field["align_bytes"],
          field["has_default"], field["default_bytes_hex"])
-        for field in state["fields"]
+        for field in record["fields"]
     ] == [
         ("count", 0, 8, 4, False, None),
         ("title", 8, 24, 8, True, "7631"),
         ("legacy_flag", 32, 1, 1, True, "00"),
     ]
-    excluded = export(fixture, temp / "unrelated-state.json", "--analysis-filter=unrelated.state")
+    excluded = export(source, temp / "unrelated-state.json", "--analysis-filter=unrelated.persisted")
     assert not excluded["structs"] and not excluded["enums"] and not excluded["functions"]
 
-    nested = export(FIXTURES / "ui_state_snap_nested.keel", temp / "nested.json", "--analysis-filter=x.ui.state")
-    payload = (compact(replay_state_schemas(nested)) + "\n").encode()
-    assert hashlib.sha256(payload).hexdigest() == "3b7abe8d4db205009fd4f06166a44d76c0b98569fc3374bb92196ca0cb9c4200"
-
-
-def compact(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def fingerprint(text):
-    value = 14695981039346656037
-    for byte in text.encode():
-        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
-    return value
-
-
-def replay_state_schemas(report):
-    records = by_name(report["structs"])
-    enums = {enum["type_ref"] for enum in report["enums"]}
-    structs = {record["type_ref"]: record for record in records.values()}
-    codecs = {"bool": 1, "i32": 2, "i64": 3, "u32": 4, "u64": 5, "f32": 6, "f64": 7, "String": 8}
-
-    def codec(field):
-        if field["type_ref"] in enums:
-            return 10
-        if field["type"] == "SignalHandle":
-            return 9
-        return codecs.get(field["type"])
-
-    def nested_default(record, term):
-        assert term[:2] == ["struct", record["link_name"]]
-        fields = {key.removesuffix("="): val for key, val in zip(term[2::2], term[3::2], strict=True)}
-        result = {}
-        for field in record["fields"]:
-            val = fields[field["name"]]
-            field_codec = codec(field)
-            if field_codec is None:
-                result[field["name"]] = nested_default(structs[field["type_ref"]], val)
-                continue
-            if field_codec == 8:
-                encoded = json.loads(val[1]).encode()
-            elif field_codec in (6, 7):
-                value = float.fromhex(val[-1]) if "0x" in val[-1] else float(val[-1])
-                encoded = struct.pack("<f" if field_codec == 6 else "<d", value)
-            else:
-                width = 4 if field_codec == 10 else field["size_bytes"]
-                encoded = int(val[-1]).to_bytes(width, "little", signed=field_codec in (2, 3))
-            result[field["name"]] = list(encoded)
-        return result
-
-    def schema_for(record):
-        identity = record["qualified_name"]
-        layout = "keel.state_layout.v1:" + compact(identity)
-        fields = []
-        for field in record["fields"]:
-            field_codec = codec(field)
-            descriptor = {
-                "declaring_type": identity, "field_name": field["name"], "codec_id": field_codec,
-                "offset": field["offset_bytes"], "width": field["size_bytes"], "align": field["align_bytes"],
-            }
-            associated = None if field_codec is not None else structs[field["type_ref"]]
-            if associated:
-                descriptor["nested_type"] = associated["qualified_name"]
-                child = schema_for(associated)
-                layout += compact({**descriptor, "nested_fingerprint": child["state_layout_fingerprint"]})
-            else:
-                layout += compact(descriptor)
-            value = None
-            if field["has_default"]:
-                if associated:
-                    value = nested_default(associated, field["default_value"])
-                else:
-                    native = bytes.fromhex(field["default_bytes_hex"])
-                    value = list(native[:4] if field_codec == 10 else native)
-            fields.append({**descriptor, "is_signal": field_codec == 9, "required": True,
-                           "has_default": field["has_default"], "default_value": value})
-        return {
-            "declaring_type": identity, "state_layout_fingerprint": fingerprint(layout),
-            "width": record["size_bytes"], "align": record["align_bytes"], "fields": fields,
-        }
-
-    abi = 65536 + report["pointer_bytes"]
-    schemas = [schema_for(r) for _, r in sorted(records.items())
-               if any(a["qualified_name"] == "x.ui.state" for a in r["annotations"])]
-    hashes = ",".join(str(schema["state_layout_fingerprint"]) for schema in schemas)
-    return {
-        "schema": "keel.ui_state_schemas.v1", "target_abi_id": abi,
-        "state_layout_fingerprint": fingerprint(f"keel.state_catalog.v1:{abi}:{hashes}"),
-        "ui_state_schemas": schemas,
+    config = records["demo.state.Config"]
+    left, right, mode = config["fields"]
+    settings = records["demo.state.Settings"]
+    assert left["type_ref"] == right["type_ref"] == settings["type_ref"]
+    assert left["default_eval_error"] is None and not right["has_default"]
+    default = left["default_value"]
+    assert default[:2] == ["struct", settings["link_name"]]
+    fields = {name.removesuffix("="): value for name, value in zip(default[2::2], default[3::2], strict=True)}
+    assert fields == {
+        field["name"]: ["bool", "1"] if field["name"] == "dark" else field["default_value"]
+        for field in settings["fields"]
     }
+    assert [field["default_bytes_hex"] for field in settings["fields"]] == [
+        "00", "f3ffffff", "f1ffffffffffffff", "04030201", "0807060504030201",
+        "00000080", "000000000000f4bf", "e99baa0a",
+    ]
+    assert mode["default_value"] == ["enum", "Mode", "Dark", "1"]
 
 
-class BasicViewLowering:
-    """Test consumer for the operations and primitives in the basic fixture."""
+def check_filtered_call_graph(temp):
+    (temp / "operations.keel").write_text("""package operations
+@annotation(targets: [.fn])
+pub struct entrypoint {}
 
-    primitives = {"Column": 0, "Text": 1, "Scroll": 3, "Canvas": 6, "Overlay": 7}
-    properties = (
-        "transform opacity scroll_x scroll_y bg color border_color shadow radius text width height "
-        "min_width min_height max_width max_height padding margin gap flex direction align justify "
-        "font font_size border_width when_branch items dynamic_children window_drag backdrop"
-    ).split()
+pub struct Input { pub value: i64 }
 
-    def __init__(self, report):
-        self.abi = 65536 + report["pointer_bytes"]
-        self.functions = {f["link_name"]: f for f in report["functions"] + report["symbols"]}
-        self.templates = []
-        self.styles = []
-        self.slot = 0
+pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
+    return transform(input.value)
+}
+""")
+    source = temp / "call_graph.keel"
+    source.write_text("""package demo.calls
+import operations
 
-    def returned(self, link, args):
-        header, *statements = self.functions[link]["kir_body"]
-        env = {param.split(":", 1)[0]: arg for param, arg in zip(header[3:], args)}
-        if statements[0][0] == "EXPR":
-            statements = statements[0][1][3][1:]
-        for statement in statements:
-            if statement[0].lower() == "let":
-                _, name, _, value = statement
-                env[name] = self.value(value, env, link)
-            elif statement[0].lower() in ("ret", "tail"):
-                return self.value(statement[1], env, link)
-        raise AssertionError(f"Missing return in {link}")
-
-    def value(self, term, env, link):
-        op, *args = term
-        if op == "bool":
-            return int(args[0])
-        if op == "str":
-            return json.loads(args[0])
-        if op == "scalar":
-            ty, value = args
-            if ty.startswith("f"):
-                return float.fromhex(value) if "0x" in value else float(value)
-            return int(value)
-        if op == "enum":
-            return tuple(args)
-        if op == "var":
-            return env[args[0]]
-        if op == "field":
-            return self.value(args[0], env, link)[args[1]]
-        if op == "ifexpr":
-            return self.value(args[2] if self.value(args[1], env, link) else args[3], env, link)
-        if op in ("struct", "struct_spread"):
-            fields = self.value(args[1], env, link).copy() if op == "struct_spread" else {}
-            start = 2 if op == "struct_spread" else 1
-            for name, member in zip(args[start::2], args[start + 1::2], strict=True):
-                fields[name.removesuffix("=")] = self.value(member, env, link)
-            return fields
-        if op == "wrap":
-            return None if args[0] == "none" else self.value(args[-1], env, link)
-        if op == "new":
-            return self.value(args[0], env, link)
-        if op == "SLICE_LITERAL":
-            return [self.value(value, env, link) for value in args[1:]]
-        if op == "CLOSURE":
-            return lambda: self.returned(args[1], [self.value(expr, env, link) for expr in args[2:]])
-        if op == "call":
-            target, *operands = args
-            values = [self.value(value, env, link) for value in operands]
-            name = self.functions[target]["name"]
-            if name in (*self.primitives, "When"):
-                site, = [site for site in self.functions[link]["calls"] if site["term"] == term]
-                span = {key: site["span"][key] for key in ("file", "line", "col", "end_line", "end_col")}
-                return name, values[0], span
-            if name in ("const", "peek_once"):
-                return values[0]
-            return self.returned(target, values)
-        raise AssertionError(f"Unexpected operation {op}")
-
-    @staticmethod
-    def literal(codec, bits=0, text=""):
-        return {"codec_id": codec, "bits": bits, "text": text}
-
-    def prop(self, name, value):
-        ident = self.properties.index(name)
-        tier = 0 if ident <= 3 else 1 if ident <= 8 or ident == 30 else 2
-        if ident == 9:
-            literal = self.literal(8, text=value)
-        elif ident in (4, 5, 6):
-            literal = self.literal(4, {"Transparent": 0, "FgPrimary": 0x172033FF}[value[1]])
-        elif ident in (7, 20, 21, 22, 23, 30):
-            literal = self.literal(10, int(value[2]))
-        elif ident == 29:
-            literal = self.literal(1, value)
-        else:
-            if ident in (16, 17):
-                value = value["top"]
-            literal = self.literal(6, struct.unpack("<I", struct.pack("<f", value))[0])
-        return {"property_id": ident, "dirty_tier": tier, "value": literal}
-
-    def next_slot(self):
-        self.slot += 1
-        return self.slot
-
-    def template(self, node):
-        index = len(self.templates)
-        nodes = []
-        self.templates.append({"template_id": index, "nodes": nodes})
-        self.node(node, nodes, (False, False))
-        return index
-
-    def node(self, call, nodes, parent):
-        name, props, span = call
-        index = len(nodes)
-        nodes.append(None)
-        slot = self.next_slot()
-        primitive = self.primitives[name]
-
-        style = props["style"].copy()
-        if name == "Column" and props["gap"] >= 0:
-            style["gap"] = props["gap"]
-        style_constant = {"props": [self.prop(prop, style[prop]) for prop in self.properties if prop in style]}
-        if style_constant not in self.styles:
-            self.styles.append(style_constant)
-        width = style["width"] >= 0 or parent[0]
-        height = style["height"] >= 0 or (parent[1] and style["flex"] > 0)
-        rigid = primitive in (3, 7) or (width and height) or style["sized_by_parent"]
-        repaint = primitive == 3 or style["repaint_boundary"]
-        offers = (style["align"][1] == "Stretch" and width, primitive != 3 and height)
-
-        writes = [self.prop(key, props[key]) for key in ("color", "text", "font", "scroll_x", "scroll_y")
-                  if props.get(key) is not None]
-        bags = []
-        if props.get("macos"):
-            bags.append({"platform_mask": 1, "props": [self.prop("backdrop", props["macos"]["backdrop"])]})
-        if props.get("desktop"):
-            bags.append({"platform_mask": 23, "props": [self.prop("window_drag", props["desktop"]["window_drag"])]})
-        children = []
-        for child in props.get("children", []):
-            if child[0] == "When":
-                branch = child[1]
-                yes = self.template(branch["then_view"]())
-                no = self.template(branch["else_view"]())
-                expr = {"op": 0, "value": self.literal(1, branch["cond"]), "import_idx": 0}
-                children.append(self.child(1, yes, no, self.next_slot(), [expr]))
-            else:
-                child_index = self.node(child, nodes, offers)
-                children.append(self.child(0, child_index, 4294967295, 0, []))
-        nodes[index] = {
-            "structural_slot_id": slot, "primitive": primitive,
-            "dirty_tier": 3 if any(child["kind"] for child in children) else 2,
-            "boundary_flags": int(bool(rigid)) + 2 * int(bool(repaint)),
-            "style_idx": self.styles.index(style_constant), "props": writes,
-            "rx_bindings": [], "event_bindings": [], "platform_bags": bags,
-            "children": children, "source_span": span,
-        }
-        return index
-
-    @staticmethod
-    def child(kind, index, alternative, slot, expression):
-        return {"kind": kind, "index": index, "else_template": alternative, "structural_slot_id": slot,
-                "expression": expression}
-
-    def lower(self, entry):
-        self.template(self.returned(entry["link_name"], []))
-        return {
-            "schema": "keel.view_hir.v1",
-            "view_id": fingerprint(entry["qualified_name"]),
-            "module": entry["package"], "fn_name": entry["name"], "target_abi_id": self.abi,
-            "state_layout_fingerprint": fingerprint(f"{self.abi}:"),
-            "field_imports": [], "callback_imports": [], "child_imports": [],
-            "style_constants": self.styles, "templates": self.templates,
-        }
-
-
-def check_view_inputs(temp):
-    fixture = FIXTURES / "ui_view_basic.keel"
-    report = export(fixture, temp / "view-analysis.json", "--analysis-filter=x.ui.view")
-    assert [record["name"] for record in report["functions"]] == ["panel"]
-    panel, = report["functions"]
-    assert [annotation["qualified_name"] for annotation in panel["annotations"]] == ["x.ui.view"]
+@operations.entrypoint fn calculate(seed: i64) -> i64 {
+    return apply(Input { value: 42 }, |value: i64| value + seed)
+}
+""")
+    report = export(source, temp / "calls.json", "--analysis-filter=operations.entrypoint")
+    entry, = report["functions"]
+    assert entry["qualified_name"] == "demo.calls.calculate"
+    assert [annotation["qualified_name"] for annotation in entry["annotations"]] == ["operations.entrypoint"]
     symbols = {symbol["link_name"]: symbol for symbol in report["symbols"]}
-    sites = [*panel["calls"], *(call for symbol in symbols.values() for call in symbol["calls"])]
-    spans = {tuple(site["span"][k] for k in ("line", "col", "end_line", "end_col")) for site in sites}
-    gold = BasicViewLowering(report).lower(panel)
-    payload = (compact(gold) + "\n").encode()
-    assert hashlib.sha256(payload).hexdigest() == "b766ed43054a39b993b88c795dd04b4a8e2438b57334d293dcc66ac4b559b1a3"
-    for template in gold["templates"]:
-        for node in template["nodes"]:
-            location = node["source_span"]
-            assert tuple(location[k] for k in ("line", "col", "end_line", "end_col")) in spans
-    assert any(symbol.get("synthetic") and symbol.get("kir_body") for symbol in symbols.values())
-    assert any(symbol["package"] == "x.ui" and symbol["name"] == "Column" for symbol in symbols.values())
-    assert "ColumnProps" in {record["link_name"] for record in report["structs"]}
+    call, = entry["calls"]
+    assert call["callee"] == "operations.apply[i64]"
+    assert call["term"] in list(terms(entry["kir_body"]))
+    span = call["span"]
+    assert source.read_bytes()[span["offset"]:span["end_offset"]] == (
+        b"apply(Input { value: 42 }, |value: i64| value + seed)"
+    )
+    specialization = symbols[call["link_name"]]
+    assert specialization["qualified_name"] == call["callee"] and specialization["package"] == "operations"
+    (_, _, closure_link, _), = [term for term in terms(call["term"]) if term[:1] == ["CLOSURE"]]
+    assert symbols[closure_link]["synthetic"] and symbols[closure_link]["kir_body"]
+    assert "operations.Input" in by_name(report["structs"])
 
 
 def check_project_layout_validation(temp):
@@ -657,6 +463,6 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_target(temp)
     check_effects(temp)
     check_mutable_call(temp)
-    check_builtin_annotation()
-    check_state_layout(temp)
-    check_view_inputs(temp)
+    check_builtin_annotation(temp)
+    check_annotated_layout(temp)
+    check_filtered_call_graph(temp)
