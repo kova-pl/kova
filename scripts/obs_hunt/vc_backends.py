@@ -21,6 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from . import proof_artifacts
+except ImportError:  # pragma: no cover - direct script execution
+    import proof_artifacts
+
 
 VC_VERSION = 1
 RESULT_VERSION = 1
@@ -254,10 +259,6 @@ def _expect_nonempty_string(value: Any, path: str) -> str:
 def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
     origin = _expect_mapping(origin, path)
 
-    for key in ("build_id", "input_digest"):
-        if key in origin and origin[key] is not None:
-            _expect_nonempty_string(origin[key], f"{path}.{key}")
-
     for key in ("operation_ids", "event_ids", "compiler_operation_ids"):
         if key not in origin:
             continue
@@ -266,6 +267,14 @@ def _check_origin(origin: Any, path: str) -> Mapping[str, Any]:
             _expect_nonempty_string(value, f"{path}.{key}[{index}]")
 
     return origin
+
+
+def _validate_shared_vc_contract(vc: Mapping[str, Any]) -> None:
+    try:
+        proof_artifacts.validate_vc_v1(vc)
+    except proof_artifacts.ContractValidationError as exc:
+        path, _, message = str(exc).partition(": ")
+        raise VCValidationError(message, path) from exc
 
 
 def _check_bound(bound: Any, scope: str, path: str) -> Any:
@@ -793,6 +802,7 @@ def validate_vc(
         _fail("goal expression must be Bool", "$.goal")
 
     bound = _check_bound(vc["bound"], scope, "$.bound")
+    _validate_shared_vc_contract(vc)
 
     checked = ValidatedVC(
         version=VC_VERSION,
@@ -2488,9 +2498,11 @@ def check_vc(
     full solver transcript is retained below ``out_dir``.
     """
 
-    raw_vc = vc if isinstance(vc, Mapping) else None
+    raw_vc = _validated_vc_as_dict(vc) if isinstance(vc, ValidatedVC) else vc
     try:
         checked = _as_validated_vc(vc, proof_registry=proof_registry)
+        if isinstance(vc, ValidatedVC):
+            _validate_shared_vc_contract(raw_vc)
     except VCValidationError as exc:
         return validation_error_result(
             raw_vc, exc, fallback_vc_id=fallback_vc_id
@@ -2514,7 +2526,7 @@ def check_vc(
         )
     timeout = float(timeout)
 
-    if checked.scope == TRACE_SCOPE and checked.origin.get("complete") is False:
+    if checked.scope == TRACE_SCOPE and checked.origin.get("complete") is not True:
         return make_result(
             checked.id,
             checked.scope,

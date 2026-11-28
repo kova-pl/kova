@@ -526,9 +526,9 @@ def _validated_result_or_error(
     result: Mapping[str, Any],
     item: VCInput,
 ) -> dict[str, Any]:
+    evidence = result.get("evidence")
     try:
         validate_result_v1(result)
-        evidence = result.get("evidence")
         is_input_error = (
             result.get("status") == "error"
             and isinstance(evidence, Mapping)
@@ -542,20 +542,27 @@ def _validated_result_or_error(
             validate_result_evidence(result, item.raw)
     except (ContractValidationError, TypeError) as exc:
         scope = result.get("scope")
-        if scope not in {"program", "trace"}:
+        if scope not in ("program", "trace"):
             scope = "program"
         vc_id = result.get("vc_id")
         if not isinstance(vc_id, str) or not vc_id:
             vc_id = item.fallback_id
+        replacement_evidence = {
+            "kind": "internal",
+            "source": item.source,
+            "errors": [{"path": "ResultV1", "message": str(exc)}],
+        }
+        if isinstance(evidence, Mapping):
+            for field in ("result", "manifest", "vc"):
+                path = evidence.get(field)
+                if isinstance(path, str):
+                    replacement_evidence[field] = path
         return make_result(
             vc_id,
             scope,
             "error",
             f"result contract validation failed: {exc}",
-            {
-                "kind": "internal",
-                "errors": [{"path": "ResultV1", "message": str(exc)}],
-            },
+            replacement_evidence,
         )
     return dict(result)
 

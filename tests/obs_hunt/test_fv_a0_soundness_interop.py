@@ -4,13 +4,24 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
 
 from scripts.obs_hunt import proof_artifacts
+from scripts.obs_hunt import solver_runner
 from scripts.obs_hunt import vc_backends
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 Z3_PATH = os.environ.get("RFC12_Z3", "/opt/homebrew/bin/z3")
 GOAL_ASSERTION = "rfc12_goal_negated"
 SOLVER = {
@@ -38,6 +49,33 @@ def program_vc(vc_id: str, premises: list[dict], goal=GOAL) -> dict:
         "premises": copy.deepcopy(premises),
         "goal": copy.deepcopy(goal),
         "bound": None,
+    }
+
+
+def trace_vc(complete=True) -> dict:
+    origin = {
+        "build_id": "test-build",
+        "input_digest": "sha256:test-trace",
+    }
+    if complete is not None:
+        origin["complete"] = complete
+    return {
+        "version": 1,
+        "id": "vc:trace:incomplete",
+        "scope": "trace",
+        "profile": "QF_LIA",
+        "origin": origin,
+        "symbols": {"step_0": "Int"},
+        "premises": [
+            {
+                "id": "p0",
+                "basis": "observation",
+                "ref": "event:0",
+                "expr": ["le", ["int", "0"], ["v", "step_0"]],
+            }
+        ],
+        "goal": ["lt", ["v", "step_0"], ["int", "1"]],
+        "bound": {"max_steps": 1, "timeout_ms": 1000},
     }
 
 
@@ -469,6 +507,156 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
             [outer_artifact, inner_artifact],
         )
         self.assertEqual(artifact["vc"], consumer_vc)
+
+
+@unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
+class FrozenFormatInteropTests(unittest.TestCase):
+    def test_solver_runner_result_validates_and_enters_proof_cache(self):
+        vc = program_vc(
+            "vc:runner:interop",
+            [
+                {
+                    "id": "p0",
+                    "basis": "path",
+                    "ref": "guard",
+                    "expr": ASSUMPTION,
+                }
+            ],
+            goal=ASSUMPTION,
+        )
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            vc_path = root / "vc.json"
+            vc_path.write_text(json.dumps(vc), encoding="utf-8")
+            env = os.environ.copy()
+            env["RFC12_Z3"] = Z3_PATH
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.obs_hunt.solver_runner",
+                    "--vc",
+                    str(vc_path),
+                    "--out",
+                    str(root / "out"),
+                    "--no-differential",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            result = json.loads(completed.stdout)
+            self.assertEqual(result["status"], "proved")
+            proof_artifacts.validate_result_evidence(result, vc)
+
+            cache = proof_artifacts.ProofCache(
+                root / "cache",
+                prelude_digest="sha256:prelude",
+                emitter_digest="sha256:emitter",
+                solver=result["evidence"]["solver"],
+            )
+            self.assertIsNotNone(cache.put(vc, result))
+
+    def test_runner_replaces_persisted_verdict_after_contract_rejection(self):
+        vc = program_vc("vc:runner:rejected-result", [], goal=["bool", True])
+
+        def check_with_missing_refutation(*args, **kwargs):
+            result = vc_backends.check_vc(*args, **kwargs)
+            self.assertEqual(result["status"], "proved")
+            result["evidence"].pop("refutation")
+            return result
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            vc_path = root / "vc.json"
+            vc_path.write_text(json.dumps(vc), encoding="utf-8")
+            out = root / "out"
+            stdout = io.StringIO()
+            with mock.patch.object(
+                solver_runner, "check_vc", side_effect=check_with_missing_refutation
+            ), redirect_stdout(stdout):
+                exit_code = solver_runner.main([
+                    "--vc", str(vc_path), "--out", str(out), "--z3", Z3_PATH,
+                    "--no-differential",
+                ])
+
+            self.assertEqual(exit_code, 3)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(result["status"], "error")
+            self.assertIn("refutation", result["reason"])
+            evidence = result["evidence"]
+
+            def read_record(path):
+                return json.loads((out / path).read_text(encoding="utf-8"))
+
+            self.assertEqual(read_record(evidence["result"]), result)
+            self.assertEqual(read_record("result.json"), result)
+            self.assertEqual(read_record("results.json"), [result])
+            manifest = read_record(evidence["manifest"])
+            self.assertEqual(manifest["status"], "error")
+            self.assertEqual(manifest["reason"], result["reason"])
+            batch_record, = read_record("manifest.json")["results"]
+            self.assertEqual(batch_record["status"], "error")
+            self.assertEqual(read_record(batch_record["path"]), result)
+
+
+class BackendContractGateTests(unittest.TestCase):
+    def test_program_contract_rejection_precedes_solving_and_artifact_writes(self):
+        for origin in ({}, {
+            "build_id": "test-build",
+            "input_digest": "sha256:test-input",
+            "operation_ids": ["op:1", "op:1"],
+        }):
+            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as tempdir:
+                vc = program_vc("vc:program:invalid-origin", [], goal=["bool", True])
+                vc["origin"] = origin
+                with mock.patch.object(vc_backends, "discover_tools") as discover:
+                    result = vc_backends.check_vc(vc, tempdir)
+                discover.assert_not_called()
+                self.assertEqual(list(Path(tempdir).iterdir()), [])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["evidence"]["kind"], "validation")
+                proof_artifacts.validate_result_v1(result)
+
+
+class IncompleteTraceGateTests(unittest.TestCase):
+    def test_check_vc_fails_closed_before_solver_execution(self):
+        vc = trace_vc(complete=False)
+        with tempfile.TemporaryDirectory() as tempdir:
+            result = vc_backends.check_vc(
+                vc,
+                tempdir,
+                z3_path="/nonexistent/z3",
+            )
+            self.assertEqual(
+                list(Path(tempdir).iterdir()),
+                [],
+            )
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["reason"], "missing_trace_evidence")
+        self.assertEqual(vc_backends.result_exit_code(result), 3)
+        proof_artifacts.validate_result_v1(result)
+
+    def test_invalid_trace_completeness_fails_before_solver_execution(self):
+        missing = trace_vc(complete=None)
+        missing["goal"] = ["bool", True]
+        prevalidated = replace(vc_backends.validate_vc(trace_vc()), origin=missing["origin"])
+        for vc in (missing, trace_vc(complete=1), prevalidated):
+            with self.subTest(vc=vc), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.object(vc_backends, "discover_tools") as discover:
+                    result = vc_backends.check_vc(vc, tempdir)
+                discover.assert_not_called()
+                self.assertEqual(list(Path(tempdir).iterdir()), [])
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["scope"], "trace")
+                self.assertEqual(result["evidence"]["kind"], "validation")
+                self.assertIn("origin.complete", result["evidence"]["errors"][0]["path"])
+                self.assertEqual(vc_backends.result_exit_code(result), 2)
+                proof_artifacts.validate_result_v1(result)
 
 
 if __name__ == "__main__":
