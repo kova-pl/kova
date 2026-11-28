@@ -96,6 +96,8 @@ class SemVerTests(unittest.TestCase):
             "1.2.3 || 1.2.3",
             "1.2.3, 1.2.3",
             "not a range",
+            "*+build.1",
+            "*-alpha",
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(IndexFormatError) as raised:
@@ -104,6 +106,16 @@ class SemVerTests(unittest.TestCase):
                     raised.exception.code,
                     "invalid_version_requirement",
                 )
+
+    def test_normalized_requirement_respects_the_length_limit(self) -> None:
+        raw = "||".join(str(major) for major in range(1, 201))
+        self.assertEqual(len(raw), 890)
+        with self.assertRaises(IndexFormatError) as raised:
+            VersionRequirement.parse(raw)
+        self.assertEqual(
+            raised.exception.code,
+            "invalid_version_requirement",
+        )
 
 
 if __name__ == "__main__":

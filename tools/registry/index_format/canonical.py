@@ -58,6 +58,13 @@ def _validate_string(text: str, path: str) -> None:
         ) from error
 
 
+def _recursion_error() -> JSONParseError:
+    return JSONParseError(
+        "JSON nesting exceeds the supported depth",
+        code="malformed_json",
+    )
+
+
 def strict_json_loads(data: str | bytes | bytearray) -> Any:
     """Decode one strict JSON value, rejecting duplicate keys and non-finite numbers."""
     if isinstance(data, (bytes, bytearray)):
@@ -88,12 +95,17 @@ def strict_json_loads(data: str | bytes | bytearray) -> Any:
         raise
     except JSONParseError:
         raise
+    except RecursionError as error:
+        raise _recursion_error() from error
     except (json.JSONDecodeError, UnicodeError, ValueError) as error:
         raise JSONParseError(
             f"invalid JSON: {error}",
             code="malformed_json",
         ) from error
-    _check_strings(value, "$", _validate_string)
+    try:
+        _check_strings(value, "$", _validate_string)
+    except RecursionError as error:
+        raise _recursion_error() from error
     return value
 
 

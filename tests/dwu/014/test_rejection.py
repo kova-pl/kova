@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 
 import support
 from tools.registry.index_format import (
     IndexFormatError,
+    JSONParseError,
     parse_auto,
     parse_ndjson,
     parse_snapshot,
@@ -59,6 +61,14 @@ class RejectionTests(unittest.TestCase):
         with self.assertRaises(IndexFormatError) as raised:
             parse_snapshot(json.dumps(document))
         self.assertEqual(raised.exception.code, "unknown_field")
+
+    def test_excessive_nesting_is_reported_as_malformed_json(self) -> None:
+        depth = sys.getrecursionlimit() + 100
+        payload = "[" * depth + "0" + "]" * depth
+        with self.assertRaises(JSONParseError) as raised:
+            parse_auto(payload)
+        self.assertEqual(raised.exception.code, "malformed_json")
+        self.assertTrue(raised.exception.path)
 
     def test_digest_mismatch_is_not_treated_as_a_warning(self) -> None:
         document = json.loads(support.GOLDEN_JSON.read_bytes())

@@ -22,6 +22,13 @@ from .model import (
 _HEADER_FIELDS = frozenset({"digest", "epoch", "format"})
 
 
+def _split_ndjson_lines(text: str) -> list[str]:
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def _decode_text(data: str | bytes | bytearray) -> str:
     if isinstance(data, (bytes, bytearray)):
         try:
@@ -72,7 +79,7 @@ def parse_ndjson(data: str | bytes | bytearray) -> Snapshot:
             "a UTF-8 byte-order mark is not allowed",
             code="malformed_json",
         )
-    lines = text.splitlines()
+    lines = _split_ndjson_lines(text)
     if not lines:
         raise ValidationError(
             "NDJSON snapshot is empty; a snapshot header is required",
@@ -163,7 +170,8 @@ def serialize_ndjson_bytes(snapshot: Snapshot) -> bytes:
 
 def _looks_like_ndjson(data: str | bytes | bytearray) -> bool:
     text = _decode_text(data)
-    first_line = text.splitlines()[0] if text.splitlines() else ""
+    lines = _split_ndjson_lines(text)
+    first_line = lines[0] if lines else ""
     try:
         value = strict_json_loads(first_line)
     except (IndexError, JSONParseError):
