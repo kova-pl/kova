@@ -588,7 +588,7 @@ private:
                 throw std::runtime_error("conflicting dependency selections for " + entry.name);
         }
         if (visiting_.contains(source)) throw std::runtime_error("cyclic dependency at " + source.string());
-        sources.push_back({source, alias, package.name});
+        sources.push_back({source, alias, package.name, package});
         if (added) {
             entry.dependencies = visit(source, package, nested_git, nested_git_root);
             result.entries.push_back(std::move(entry));

@@ -188,6 +188,8 @@ public:
 
     // Optimized executables link automatic crash capture when line tables
     // are selected or KEEL_CRASH_OUT is set during linking.
+    [[nodiscard]] static bool archive_objects(const std::vector<std::string>& objects,
+                                              const std::string& output, std::string& error);
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
                                               std::string& error_out,

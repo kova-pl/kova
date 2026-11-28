@@ -116,6 +116,14 @@ int64_t keel_host_project_x_dependency(int64_t project);
 const char* keel_host_project_cwd(int64_t project);
 const char* keel_host_source_path(int64_t project, const char* candidate);
 const char* keel_host_source_text(int64_t project, const char* path);
+int64_t keel_backend_archive_kir(const char* kir, const char* output, const char* keep_object,
+                                 int64_t opt_level, const char* native_objects, int64_t verify_llvm);
+int64_t keel_host_project_library_output(int64_t project);
+void keel_host_reset_loaded_sources(int64_t project);
+void keel_host_record_loaded_source(int64_t project, const char* path);
+int64_t keel_host_prepare_native_link(int64_t project, const char* entry, const char* target,
+                                      int64_t testing, const char* libraries, const char* cache, int64_t archive);
+const char* keel_host_native_link_args(int64_t project);
 
 #ifdef __cplusplus
 }

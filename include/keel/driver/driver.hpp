@@ -41,9 +41,10 @@ struct Options {
     std::string wasm_static_manifest;
     std::string wasm_base_url;
     std::string init_mode = "bin";
-    std::string target_triple = "x86_64-linux-gnu";
+    std::string target_triple;
     bool system_libs = false;
     bool shared_library = false;
+    bool static_library = false;
     bool build_help = false;
     uint64_t bench_iterations = 10;
     uint64_t bench_warmup = 1;
