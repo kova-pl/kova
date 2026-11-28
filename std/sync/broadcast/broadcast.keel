@@ -13,6 +13,7 @@ pub enum BroadcastErr {
     TimedOut,
     Canceled,
     Other,
+    Busy,
 }
 
 pub type BroadcastError = BroadcastErr
@@ -54,8 +55,8 @@ struct SubscriberSlot {
     waiting: i64,
 }
 
-// The owner contributes one reference. Every Receiver holds another, so
-// Broadcast.destroy may close and unlink its owner while receivers drain.
+// The owner contributes one reference and each subscription holds another
+// through retirement, including while a registered receive finishes.
 pub struct Broadcast[T] {
     gate: CoMutex,
     ring: Vec[T],
@@ -258,6 +259,18 @@ impl[T] Receiver[T] {
         let _ = self.broadcast.subscribers.set(self.index, slot)
     }
 
+    // Retire a destroyed slot after its registered receive has left the wait.
+    fn retire_locked(self, slot: SubscriberSlot) -> bool {
+        let mut retired = slot
+        retired.waiting = 0
+        self.store_slot(retired)
+        retired.wake.destroy()
+        self.broadcast.free.push(self.index)
+        let refs = self.broadcast.state.index_get(state_refs_word()) - 1
+        let _ = self.broadcast.state.set(state_refs_word(), refs)
+        return refs == 0
+    }
+
     fn take_locked(self) -> Result[T, BroadcastErr] {
         let mut slot = self.slot()
         if slot.active != 1 {
@@ -299,61 +312,61 @@ impl[T] Receiver[T] {
     }
 
     fn recv_until(self, deadline_ns: i64, timed: bool) -> Result[T, BroadcastErr] {
-        let mut failed = false
-        let mut failure = BroadcastErr.Other
+        let broadcast = self.broadcast
+        broadcast.gate.lock()
+        let current = self.slot()
+        if current.active == 1 && current.waiting != 0 {
+            broadcast.gate.unlock()
+            return Err(BroadcastErr.Busy)
+        }
+
+        let mut failure: Option[BroadcastErr] = None
         while true {
-            self.broadcast.gate.lock()
             match self.take_locked() {
-                Ok(value) => {
-                    self.broadcast.gate.unlock()
-                    return Ok(value)
-                },
                 Err(BroadcastErr.Empty) => {
-                    if failed {
-                        self.broadcast.gate.unlock()
-                        return Err(failure)
+                    if let Some(error) = failure {
+                        broadcast.gate.unlock()
+                        return Err(error)
                     }
                 },
-                Err(error) => {
-                    self.broadcast.gate.unlock()
-                    return Err(error)
+                result => {
+                    broadcast.gate.unlock()
+                    return result
                 },
             }
 
             let mut slot = self.slot()
-            if slot.active != 1 {
-                self.broadcast.gate.unlock()
-                return Err(BroadcastErr.Closed)
-            }
             slot.waiting = 1
             self.store_slot(slot)
             let wake = slot.wake
-            self.broadcast.gate.unlock()
+            broadcast.gate.unlock()
 
             let waited = if timed { wake.wait_until(deadline_ns) } else { wake.wait() }
-            match waited {
-                Ok(_) => {},
-                Err(error) => {
-                    failed = true
-                    failure = broadcast_wait_error(error)
-                },
+            failure = match waited {
+                Ok(_) => None,
+                Err(error) => Some(broadcast_wait_error(error)),
             }
 
-            self.broadcast.gate.lock()
+            broadcast.gate.lock()
             slot = self.slot()
             if slot.active == -1 {
-                self.broadcast.gate.unlock()
+                let release = self.retire_locked(slot)
+                broadcast.gate.unlock()
+                if release {
+                    broadcast.release_storage()
+                }
                 return Err(BroadcastErr.Closed)
             }
+            wake.destroy()
             slot.waiting = 0
             slot.wake = Completion.create()
             self.store_slot(slot)
-            self.broadcast.gate.unlock()
-            wake.destroy()
         }
         return Err(BroadcastErr.Other)
     }
 
+    // One blocking receive may be registered per subscription. Overlapping
+    // calls to recv or recv_timeout return Busy while that wait is active.
     pub fn recv(self) -> Result[T, BroadcastErr] {
         return self.recv_until(0, false)
     }
@@ -398,25 +411,24 @@ impl[T] Receiver[T] {
         self.broadcast.gate.unlock()
     }
 
+    // Unsubscribe immediately. A registered receive retires the slot after
+    // returning from its completion wait.
     pub fn destroy(self) -> void {
         let broadcast = self.broadcast
-        let index = self.index
         broadcast.gate.lock()
-        let mut slot = broadcast.subscribers.index_get(index)
+        let mut slot = self.slot()
+        let mut release = false
         if slot.active != -1 {
-            if slot.active == 1 && slot.waiting != 0 {
-                slot.wake.complete()
-            }
             slot.active = -1
-            slot.waiting = 0
-            let _ = broadcast.subscribers.set(index, slot)
-            slot.wake.destroy()
-            broadcast.free.push(index)
+            if slot.waiting != 0 {
+                self.store_slot(slot)
+                slot.wake.complete()
+            } else {
+                release = self.retire_locked(slot)
+            }
         }
-        let refs = broadcast.state.index_get(state_refs_word()) - 1
-        let _ = broadcast.state.set(state_refs_word(), refs)
         broadcast.gate.unlock()
-        if refs == 0 {
+        if release {
             broadcast.release_storage()
         }
     }

@@ -306,6 +306,93 @@ fn test_receiver_close_wakes_wait() -> void {
     require("receiver close unsubscribes", channel.subscriber_count() == 0)
 }
 
+fn test_receiver_destroy_wakes_wait() -> void {
+    let channel = Broadcast[i64].create(1)
+    let receiver = channel.subscribe()
+    let closed = Mutex[bool].create(false)
+    defer closed.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        closed.set(match receiver.recv() {
+            Err(BroadcastErr.Closed) => true,
+            _ => false,
+        })
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("receiver destroy waiter spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("receiver destroy wait is registered", receiver.is_waiting())
+
+    // The only carrier finishes this task before the signaled receiver resumes.
+    match scope.spawn(move || {
+        receiver.destroy()
+        require("destroyed receiver unsubscribes immediately", channel.subscriber_count() == 0)
+        let replacement = channel.subscribe()
+        match channel.send(91) {
+            Ok(_) => {},
+            Err(_) => { require("replacement receiver send", false) },
+        }
+        require_value("replacement receiver gets its own message", replacement.try_recv(), 91)
+        replacement.destroy()
+        channel.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("receiver destroy task spawn", false) },
+    }
+
+    require("receiver destroy scope join", scope.join() == 0)
+    require("destroy wakes receive after owner teardown", closed.get())
+}
+
+fn test_overlapping_blocking_receives() -> void {
+    let channel = Broadcast[i64].create(2)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    let result = Mutex[i64].create(-1)
+    defer result.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        result.set(match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => -2,
+        })
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("first blocking receive spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("first blocking receive is registered", receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.Busy) => {},
+        _ => { require("second blocking receive reports Busy", false) },
+    }
+    match channel.send(17) {
+        Ok(_) => {},
+        Err(_) => { require("overlapping receive send", false) },
+    }
+    require("overlapping receive scope join", scope.join() == 0)
+    require("first blocking receive gets the message", result.get() == 17)
+    require("receive registration cleared after wake", !receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("subscription accepts another receive after wake", false) },
+    }
+}
+
 fn test_owner_destroy_before_receiver() -> void {
     let channel = Broadcast[i64].create(2)
     let receiver = channel.subscribe()
@@ -578,6 +665,8 @@ fn main() -> i64 {
     test_timeout_expiry_and_ready_winner()
     test_timeout_wakeup()
     test_receiver_close_wakes_wait()
+    test_receiver_destroy_wakes_wait()
+    test_overlapping_blocking_receives()
     test_owner_destroy_before_receiver()
     test_close_wakes_after_drain()
     test_concurrent_senders_and_receivers()

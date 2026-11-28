@@ -6,7 +6,8 @@ The acceptance suite covers:
 - `Lagged(skipped)` reporting and resumption at the oldest retained value;
 - tail-positioned `subscribe`, `Broadcast.clone`, and `Receiver.clone`;
 - close/drain ordering and closed wakeups for parked receivers;
-- receiver close and destroy without residual subscriptions;
+- receiver close and destroy during a wait, including owner teardown before the receiver resumes;
+- `Busy` for overlapping blocking receives on one subscription and reuse after the first completes;
 - owner teardown while receivers still drain buffered values;
 - `recv_timeout` expiry, ready-value precedence, and timeout wakeup;
 - concurrent senders and receivers observing one identical FIFO order;
