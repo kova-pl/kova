@@ -401,6 +401,28 @@ import x.ui
     assert read_units() == {"page": before["page"]}
 
 
+def check_independent_preview_state(temp):
+    project = temp / "independent-state"
+    project.mkdir()
+    entry = project / "main.keel"
+    entry.write_text("""import x.ui
+
+@x.ui.state struct Independent {
+    unsupported: u8,
+}
+
+@x.ui.view fn page() -> UiNode {
+    return Text(TextProps { text: Rx.const("preview") })
+}
+""")
+    result = subprocess.run(
+        [COMPILER, "ui", "dev", project, "--once", "--agent-stream"],
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "E_UI_STATE_LAYOUT" in result.stderr and "unsupported" in result.stderr, result.stderr
+    assert "dev_ready" not in result.stdout, result.stdout
+
+
 def check_reactive_fields(temp):
     source = temp / "reactive.keel"
     source.write_text("""package reactive
@@ -486,6 +508,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_call_spans(temp)
     check_diagnostics()
     check_child_contract(temp)
+    check_independent_preview_state(temp)
     check_reactive_fields(temp)
     check_each(temp)
     check_image(temp)
