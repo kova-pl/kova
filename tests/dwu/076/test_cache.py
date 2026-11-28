@@ -5,6 +5,7 @@ from __future__ import annotations
 from _thread import RLock
 from concurrent.futures import ThreadPoolExecutor
 import errno
+from io import FileIO
 import multiprocessing
 import os
 from pathlib import Path
@@ -35,6 +36,18 @@ def _publish_after_fork(root: Path, data: bytes, parent_released) -> None:
     if not parent_released.wait(10):
         raise TimeoutError("parent did not release the publication lock")
     ContentAddressedCache(root).store_bytes(data)
+
+
+def _fork_and_check_descriptor_closed(fd: int) -> int:
+    child_pid = os.fork()
+    if child_pid == 0:
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            os._exit(0 if error.errno == errno.EBADF else 2)
+        os._exit(1)
+    _, status = os.waitpid(child_pid, 0)
+    return os.waitstatus_to_exitcode(status)
 
 
 def _repair_cache_in_child(root: Path, data: bytes, ready) -> None:
@@ -214,8 +227,6 @@ class CacheTests(unittest.TestCase):
     def test_fork_during_publication_descriptor_open(self) -> None:
         self.cache.ensure()
         target = self.cache.object_path(sha256_bytes(b"artifact opened during fork"))
-        lock_path = target.with_suffix(".lock")
-        real_open = os.open
         opened = Queue()
         finish_open = Event()
         fork_finished = Event()
@@ -226,40 +237,48 @@ class CacheTests(unittest.TestCase):
                 finish_open.set()
                 return super().acquire()
 
-        def open_sidecar(path, *args, **kwargs):
-            fd = real_open(path, *args, **kwargs)
-            if path == lock_path:
-                opened.put(fd)
+        class PausingFile(FileIO):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                opened.put(self.fileno())
                 if not finish_open.wait(5):
-                    os.close(fd)
                     raise TimeoutError("fork did not reach the descriptor guard")
-            return fd
 
         def hold_publication_lock() -> None:
             with _publication_lock(target):
                 if not fork_finished.wait(5):
                     raise TimeoutError("fork did not finish")
 
-        with patch.object(cache_module, "_publication_fds_guard", ForkGuard()):
-            with patch.object(cache_module.os, "open", open_sidecar):
+        with patch.object(cache_module, "_publication_files_guard", ForkGuard()):
+            with patch.object(cache_module, "FileIO", PausingFile):
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     writer = executor.submit(hold_publication_lock)
                     try:
-                        fd = opened.get(timeout=5)
-                        child_pid = os.fork()
-                        if child_pid == 0:
-                            try:
-                                os.fstat(fd)
-                            except OSError as error:
-                                os._exit(0 if error.errno == errno.EBADF else 2)
-                            os._exit(1)
-                        _, status = os.waitpid(child_pid, 0)
+                        status = _fork_and_check_descriptor_closed(opened.get(timeout=5))
                     finally:
                         finish_open.set()
                         fork_finished.set()
                     writer.result()
 
         self.assertEqual(status, 0, "child inherited the publication descriptor")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_same_thread_fork_during_publication_descriptor_open(self) -> None:
+        data = b"artifact opened on the forking thread"
+        digest = sha256_bytes(data)
+        child_status = None
+
+        class ForkingFile(FileIO):
+            def __init__(self, *args, **kwargs):
+                nonlocal child_status
+                super().__init__(*args, **kwargs)
+                child_status = _fork_and_check_descriptor_closed(self.fileno())
+
+        with patch.object(cache_module, "FileIO", ForkingFile):
+            self.assertEqual(self.cache.store_bytes(data).digest, digest)
+
+        self.assertEqual(child_status, 0, "child inherited the publication descriptor")
+        self.assertEqual(self.cache.read(digest), data)
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
@@ -289,31 +308,27 @@ class CacheTests(unittest.TestCase):
             child.close()
 
     @unittest.skipIf(os.name == "nt", "requires POSIX publication locks")
-    def test_tracking_memory_error_closes_publication_descriptor(self) -> None:
+    def test_tracking_memory_error_leaves_publication_file_unopened(self) -> None:
         data = b"artifact retried after tracking failure"
         digest = sha256_bytes(data)
 
-        class FailingDescriptorSet(set[int]):
-            def add(self, fd: int) -> None:
-                self.fd = fd
+        class FailingFileSet(set[FileIO]):
+            def add(self, handle: FileIO) -> None:
+                self.handle = handle
                 if insert_before_failure:
-                    super().add(fd)
+                    super().add(handle)
                 raise MemoryError("descriptor tracking failed")
 
+        lock_path = self.cache.object_path(digest).with_suffix(".lock")
         for insert_before_failure in (False, True):
             with self.subTest(insert_before_failure=insert_before_failure):
-                tracked = FailingDescriptorSet()
-                with patch.object(cache_module, "_publication_fds", tracked):
+                tracked = FailingFileSet()
+                with patch.object(cache_module, "_publication_files", tracked):
                     with self.assertRaisesRegex(MemoryError, "descriptor tracking failed"):
                         self.cache.store_bytes(data)
 
-                try:
-                    os.fstat(tracked.fd)
-                except OSError as error:
-                    self.assertEqual(error.errno, errno.EBADF)
-                else:
-                    os.close(tracked.fd)
-                    self.fail("publication descriptor was left open")
+                self.assertTrue(tracked.handle.closed)
+                self.assertFalse(lock_path.exists())
                 self.assertFalse(tracked)
                 self.assertFalse(self.cache.has(digest))
                 self.assertEqual(self.cache.staging_files(), ())
@@ -324,7 +339,7 @@ class CacheTests(unittest.TestCase):
     def test_sigint_at_descriptor_guard_exit_closes_publication_descriptor(self) -> None:
         data = b"artifact retried after SIGINT"
         digest = sha256_bytes(data)
-        tracked: set[int] = set()
+        tracked: set[FileIO] = set()
 
         class InterruptingGuard(RLock):
             fd = None
@@ -332,14 +347,14 @@ class CacheTests(unittest.TestCase):
             def __exit__(self, *args):
                 super().__exit__(*args)
                 if self.fd is None and tracked:
-                    self.fd = next(iter(tracked))
+                    self.fd = next(iter(tracked)).fileno()
                     signal.raise_signal(signal.SIGINT)
 
         guard = InterruptingGuard()
         handler = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, handler)
-        with patch.object(cache_module, "_publication_fds", tracked):
-            with patch.object(cache_module, "_publication_fds_guard", guard):
+        with patch.object(cache_module, "_publication_files", tracked):
+            with patch.object(cache_module, "_publication_files_guard", guard):
                 with self.assertRaises(KeyboardInterrupt):
                     self.cache.store_bytes(data)
 
