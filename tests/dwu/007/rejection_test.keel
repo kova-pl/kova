@@ -1,0 +1,265 @@
+package dwu.w1_007.rejection_test
+
+import std.archive.tar.{TAR_BLOCK_BYTES, TarErr, TarHeader, TarReader, TarType, pax_record,
+    tar_encode_header, tar_header_zero, tar_rewrite_header_checksum,
+}
+import std.bytes.{ByteBuffer, Bytes}
+import std.text.{repeat}
+
+fn require(condition: bool, message: String) -> void {
+    if !condition {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn new_buffer() -> Result[ByteBuffer, TarErr] {
+    let data = Bytes.with_capacity(0) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(data)
+}
+
+fn text_bytes(value: String) -> Result[ByteBuffer, TarErr] {
+    let data = Bytes.from_str(value) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(data)
+}
+
+fn append(output: ByteBuffer, data: ByteBuffer) -> Result[void, TarErr] {
+    output.append_bytes(data) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn append_byte(output: ByteBuffer, value: i64) -> Result[void, TarErr] {
+    output.push_byte(value as u8) catch |_| { return Err(TarErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn append_zeroes(output: ByteBuffer, count: i64) -> Result[void, TarErr] {
+    let mut index = 0
+    while index < count {
+        try append_byte(output, 0)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn append_header(output: ByteBuffer, header: TarHeader) -> Result[void, TarErr] {
+    let block = try tar_encode_header(header)
+    defer block.destroy()
+    return append(output, block)
+}
+
+fn append_padding(output: ByteBuffer, size: i64) -> Result[void, TarErr] {
+    return append_zeroes(output, (TAR_BLOCK_BYTES - size % TAR_BLOCK_BYTES) % TAR_BLOCK_BYTES)
+}
+
+fn append_end(output: ByteBuffer) -> Result[void, TarErr] {
+    return append_zeroes(output, 1024)
+}
+
+fn regular_header(path: String, size: i64) -> TarHeader {
+    return TarHeader {
+        path: path,
+        link_path: "",
+        kind: TarType.Regular,
+        size: size,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    }
+}
+
+fn first_error(archive: ByteBuffer) -> Option[TarErr] {
+    let mut reader = TarReader.create(archive)
+    return match reader.next() {
+        Err(error) => Some(error),
+        _ => None,
+    }
+}
+
+fn expect_error(archive: ByteBuffer, expected: TarErr, label: String) -> void {
+    let actual = first_error(archive)
+    let matches = match actual {
+        Some(error) => error == expected,
+        None => false,
+    }
+    require(matches, label)
+}
+
+fn test_eof_rules() -> Result[void, TarErr] {
+    let empty = try new_buffer()
+    defer empty.destroy()
+    expect_error(empty, TarErr.TruncatedHeader, "empty input lacks an end marker")
+
+    let one_zero = try new_buffer()
+    defer one_zero.destroy()
+    try append_zeroes(one_zero, TAR_BLOCK_BYTES)
+    expect_error(one_zero, TarErr.TruncatedHeader, "one zero block is not EOF")
+
+    let valid_end = try new_buffer()
+    defer valid_end.destroy()
+    try append_end(valid_end)
+    let mut reader = TarReader.create(valid_end)
+    require(match try reader.next() { None => true, _ => false },
+        "two zero blocks are explicit EOF",
+    )
+    require(match try reader.next() { None => true, _ => false },
+        "EOF is stable across repeated reads",
+    )
+
+    let trailing = try new_buffer()
+    defer trailing.destroy()
+    try append_end(trailing)
+    try append_byte(trailing, 1)
+    expect_error(trailing, TarErr.TrailingData, "nonzero bytes after EOF are rejected")
+
+    let bad_second = try new_buffer()
+    defer bad_second.destroy()
+    try append_zeroes(bad_second, TAR_BLOCK_BYTES)
+    let block = try tar_header_zero()
+    defer block.destroy()
+    block.set(0, 1) catch |_| { return Err(TarErr.OutOfMemory) }
+    try append(bad_second, block)
+    expect_error(bad_second, TarErr.InvalidHeader, "second EOF block must be zero")
+    return Ok(void)
+}
+
+fn test_padding_rejection() -> Result[void, TarErr] {
+    let archive = try new_buffer()
+    defer archive.destroy()
+    try append_header(archive, regular_header("padded.bin", 1))
+    try append_byte(archive, 65)
+    let mut index = 0
+    while index < TAR_BLOCK_BYTES - 1 {
+        try append_byte(archive, 66)
+        index += 1
+    }
+    try append_end(archive)
+    expect_error(archive, TarErr.InvalidPadding, "nonzero payload padding is rejected")
+    return Ok(void)
+}
+
+fn pax_archive(records: String, end: bool) -> Result[ByteBuffer, TarErr] {
+    let archive = try new_buffer()
+    let payload = try text_bytes(records)
+    defer payload.destroy()
+    try append_header(archive, TarHeader {
+        path: "PaxHeaders/entry",
+        link_path: "",
+        kind: TarType.PaxExtended,
+        size: payload.len(),
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append(archive, payload)
+    try append_padding(archive, payload.len())
+    if end {
+        try append_end(archive)
+    }
+    return Ok(archive)
+}
+
+fn test_pax_rejection() -> Result[void, TarErr] {
+    let malformed = try pax_archive(try pax_record("path", "safe.txt"), false)
+    defer malformed.destroy()
+    malformed.set(TAR_BLOCK_BYTES, 120) catch |_| { return Err(TarErr.OutOfMemory) }
+    expect_error(malformed, TarErr.InvalidPax, "corrupt PAX length syntax is rejected")
+
+    let pending = try pax_archive(try pax_record("path", "safe.txt"), true)
+    defer pending.destroy()
+    expect_error(pending, TarErr.InvalidPax, "PAX header without a following entry is rejected")
+
+    let empty_pending = try pax_archive("", true)
+    defer empty_pending.destroy()
+    expect_error(empty_pending, TarErr.InvalidPax, "empty PAX header still requires an entry")
+
+    let truncated = try new_buffer()
+    defer truncated.destroy()
+    try append_header(truncated, TarHeader {
+        path: "PaxHeaders/cut",
+        link_path: "",
+        kind: TarType.PaxExtended,
+        size: 20,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append_byte(truncated, 49)
+    expect_error(truncated, TarErr.TruncatedData, "truncated PAX payload is rejected")
+    return Ok(void)
+}
+
+fn test_data_truncation_and_checksum() -> Result[void, TarErr] {
+    let archive = try new_buffer()
+    defer archive.destroy()
+    try append_header(archive, regular_header("cut.bin", 5))
+    try append_byte(archive, 1)
+    try append_byte(archive, 2)
+    expect_error(archive, TarErr.TruncatedData, "truncated file data is rejected")
+
+    let checksum = try new_buffer()
+    defer checksum.destroy()
+    try append_header(checksum, regular_header("checksum.bin", 0))
+    checksum.set(0, 97) catch |_| { return Err(TarErr.OutOfMemory) }
+    try append_end(checksum)
+    expect_error(checksum, TarErr.InvalidChecksum, "bad header checksum is rejected")
+    return Ok(void)
+}
+
+fn test_invalid_headers() -> Result[void, TarErr] {
+    let bad_type = try tar_encode_header(regular_header("type.bin", 0))
+    defer bad_type.destroy()
+    bad_type.set(156, 57) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(bad_type)
+    expect_error(bad_type, TarErr.InvalidTypeFlag, "invalid typeflag is rejected")
+
+    let bad_size = try tar_encode_header(regular_header("size.bin", 0))
+    defer bad_size.destroy()
+    bad_size.set(134, 58) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(bad_size)
+    expect_error(bad_size, TarErr.InvalidSize, "malformed size field is rejected")
+
+    let symlink_size = try tar_encode_header(regular_header("symlink", 1))
+    defer symlink_size.destroy()
+    symlink_size.set(156, 50) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(symlink_size)
+    expect_error(symlink_size, TarErr.InvalidSize, "symlink with data size is rejected")
+
+    let negative_base256 = try tar_encode_header(regular_header("negative.bin", 0))
+    defer negative_base256.destroy()
+    negative_base256.set(124, 255) catch |_| { return Err(TarErr.OutOfMemory) }
+    try tar_rewrite_header_checksum(negative_base256)
+    expect_error(negative_base256, TarErr.InvalidSize, "negative base-256 size is rejected")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let first = match test_eof_rules() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let second = match test_padding_rejection() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let third = match test_pax_rejection() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fourth = match test_data_truncation_and_checksum() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    let fifth = match test_invalid_headers() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth, "rejection test failed")
+    println("dwu w1-007 rejection PASS")
+    return 0
+}
