@@ -259,22 +259,6 @@ fn test_bind_without_procfs() -> Result[void, UnixError] {
     },
     )
 
-    require(
-        "simulate helper exit before reporting",
-        unsafe { setenv("DWU041_HELPER_DIES", "1", 1) } == 0,
-    )
-    let interrupted = UnixListener.bind_cleanup(addr)
-    let _cleared_exit = unsafe { unsetenv("DWU041_HELPER_DIES") }
-    require("a helper that exits without reporting returns IoFailed", match interrupted {
-        Err(UnixError.IoFailed) => true,
-        Err(_) => false,
-        Ok(move listener) => {
-            listener.close()
-            false
-        },
-    },
-    )
-
     let original_cwd = cwd() catch |_| { return Err(UnixError.IoFailed) }
     let listener = try UnixListener.bind_cleanup(addr)
     defer listener.close()
@@ -285,6 +269,31 @@ fn test_bind_without_procfs() -> Result[void, UnixError] {
     )
     let client = try UnixStream.connect(addr)
     client.close()
+    return Ok(void)
+}
+
+fn test_helper_exit() -> Result[void, UnixError] {
+    let parent = test_root() ++ "/helper-exit"
+    require("create helper exit directory", unsafe { mkdir(parent, 448) } == 0)
+    let addr = try UnixAddr.from_path(parent ++ "/endpoint")
+    require("force the relative bind helper", unsafe { setenv("DWU041_NO_PROC", "1", 1) } == 0)
+    require(
+        "simulate helper exit before reporting",
+        unsafe { setenv("DWU041_HELPER_DIES", "1", 1) } == 0,
+    )
+    let interrupted = UnixListener.bind_cleanup(addr)
+    let _cleared_exit = unsafe { unsetenv("DWU041_HELPER_DIES") }
+    let _cleared_proc = unsafe { unsetenv("DWU041_NO_PROC") }
+    require("a helper that exits without reporting returns IoFailed", match interrupted {
+        Err(UnixError.IoFailed) => true,
+        Err(_) => false,
+        Ok(move listener) => {
+            listener.close()
+            false
+        },
+    },
+    )
+    require("helper exit leaves no staging artifacts", unsafe { rmdir(parent) } == 0)
     return Ok(void)
 }
 
@@ -362,6 +371,7 @@ fn main() {
             assert(false)
         }
         test_wait_denied() catch |_| { assert(false) }
+        test_helper_exit() catch |_| { assert(false) }
         if unix_supports_abstract() {
             test_bind_without_procfs() catch |error| {
                 reject("bind without procfs", error)

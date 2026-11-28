@@ -66,10 +66,9 @@ INTERPOSE(int, mkdirat, (int parent, const char *path, mode_t mode))
 
 static int rollback_pipe[2] = {-1, -1};
 static pid_t rollback_child;
-
-#ifdef __linux__
 static pid_t inherited_child;
 
+#ifdef __linux__
 INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
 {
     int result = CALL_REAL(fstatfs, fd, status);
@@ -81,7 +80,6 @@ INTERPOSE(int, fstatfs, (int fd, struct statfs *status))
 
 INTERPOSE(pid_t, fork, (void))
 {
-#ifdef __linux__
     if (getenv("DWU041_HELPER_DIES")) {
         // Simulate a concurrent fork that inherits the parent's open descriptors.
         inherited_child = CALL_REAL(fork);
@@ -97,7 +95,6 @@ INTERPOSE(pid_t, fork, (void))
         // Fail the test if bind waits for the unrelated child to exit.
         alarm(5);
     }
-#endif
     if (!getenv("DWU041_WAIT_DENIED"))
         return CALL_REAL(fork);
 
@@ -141,7 +138,6 @@ INTERPOSE(int, unlinkat, (int directory, const char *path, int flags))
     return result;
 }
 
-#ifdef __linux__
 INTERPOSE(int, unsetenv, (const char *name))
 {
     if (strcmp(name, "DWU041_HELPER_DIES") == 0) {
@@ -150,12 +146,11 @@ INTERPOSE(int, unsetenv, (const char *name))
             fprintf(stderr, "expected a live test descriptor holder\n");
             abort();
         }
-        while (waitpid(inherited_child, NULL, 0) < 0 && errno == EINTR) {}
+        while (CALL_REAL(waitpid, inherited_child, NULL, 0) < 0 && errno == EINTR) {}
         inherited_child = 0;
     }
     return CALL_REAL(unsetenv, name);
 }
-#endif
 
 #ifdef __APPLE__
 INTERPOSE(int, pipe, (int descriptors[2]))
@@ -185,6 +180,7 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
             return -1;
         }
     }
+#endif
     if (address->sa_family == AF_UNIX &&
         length == offsetof(struct sockaddr_un, sun_path) + sizeof("s") &&
         memcmp(((const struct sockaddr_un *)address)->sun_path, "s", sizeof("s")) == 0) {
@@ -193,6 +189,10 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
             return -1;
         }
         if (getenv("DWU041_HELPER_DIES")) {
+#ifdef __APPLE__
+            // Give the parent time to enter waitpid before the helper exits.
+            usleep(100000);
+#endif
             if (CALL_REAL(bind, fd, address, length) != 0) {
                 perror("bind before aborting helper");
                 abort();
@@ -200,7 +200,6 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
             _exit(1);
         }
     }
-#endif
     if (rollback_child == 0 && rollback_pipe[0] >= 0) {
         char unused;
         ssize_t result;

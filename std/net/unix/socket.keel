@@ -53,6 +53,8 @@ const PROC_SUPER_MAGIC: i64 = 0x9fa0
 const BIND_RESULT_MAP_FLAGS: i32 = 0x1001 // MAP_ANON | MAP_SHARED
 @cfg(target_os: "linux")
 const BIND_RESULT_MAP_FLAGS: i32 = 0x21 // MAP_ANONYMOUS | MAP_SHARED
+@cfg(target_os: "macos")
+const WNOHANG: i32 = 1
 const BIND_RESULT_PROTECTION: i32 = 3 // PROT_READ | PROT_WRITE
 const STAGING_MODE: u32 = 448 // 0700
 const STAGED_SOCKET: String = "s"
@@ -96,6 +98,7 @@ extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
 extern "c" fn fork() -> i32
 extern "c" fn fchdir(directory: i32) -> i32
 extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
+extern "c" fn usleep(microseconds: u32) -> i32
 extern "c" fn _exit(status: i32) -> void
 extern "c" fn mmap(
     address: i64,
@@ -803,19 +806,24 @@ fn unix_has_proc_fd_directory() -> bool {
 @cfg(target_os: "linux")
 fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     if !unix_has_proc_fd_directory() {
-        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
+        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS, 0)
     }
     let short_path = PROC_FD_DIRECTORY ++ "/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
     unix_bind_address(fd, try unix_sockaddr_text(short_path, 2)) catch |error| {
         if error != UnixError.NotFound && error != UnixError.PermissionDenied {
             return Err(error)
         }
-        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
+        return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS, 0)
     }
     return Ok(void)
 }
 
-fn unix_bind_staged_relative(fd: i32, directory: i32, map_flags: i32) -> Result[void, UnixError] {
+fn unix_bind_staged_relative(
+    fd: i32,
+    directory: i32,
+    map_flags: i32,
+    wait_options: i32,
+) -> Result[void, UnixError] {
     let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
     defer { unsafe { free(address.address) } }
     let result_size = 4 as usize
@@ -849,7 +857,15 @@ fn unix_bind_staged_relative(fd: i32, directory: i32, map_flags: i32) -> Result[
             _exit(0)
         }
     }
-    while unsafe { waitpid(child, 0, 0) } < 0 {
+    while true {
+        let waited = unsafe { waitpid(child, 0, wait_options) }
+        if waited > 0 {
+            break
+        }
+        if waited == 0 {
+            let _slept = unsafe { usleep(1000) }
+            continue
+        }
         let errno = unix_os_errno()
         if errno == ECHILD {
             break
@@ -870,7 +886,9 @@ fn unix_bind_staged_relative(fd: i32, directory: i32, map_flags: i32) -> Result[
 
 @cfg(target_os: "macos")
 fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
-    return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS)
+    // XNU can auto-reap this helper without waking a blocking waitpid while
+    // other children are alive. Poll for its exit before reading the result.
+    return unix_bind_staged_relative(fd, directory, BIND_RESULT_MAP_FLAGS, WNOHANG)
 }
 
 @cfg(target_os: "windows")
