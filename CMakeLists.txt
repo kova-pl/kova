@@ -744,6 +744,16 @@ endif()
 
 # Tests
 enable_testing()
+
+add_executable(keelc_llvm_lld_shim_tests tests/test_llvm_lld_shim.cpp)
+target_include_directories(keelc_llvm_lld_shim_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(keelc_llvm_lld_shim_tests PRIVATE keel_llvm_lld_shim)
+add_dependencies(keelc_llvm_lld_shim_tests keelc-ll-seed-boot)
+keel_enable_warnings(keelc_llvm_lld_shim_tests)
+keel_apply_rpath(keelc_llvm_lld_shim_tests)
+add_test(NAME keelc_llvm_lld_shim_tests
+    COMMAND keelc_llvm_lld_shim_tests "$<TARGET_FILE:keelc-ll-seed-boot>" "${_keel_macos_sdk}")
+
 set(_keel_audit_nm_arg "")
 if(WIN32)
     find_program(KEEL_AUDIT_NM NAMES llvm-nm
