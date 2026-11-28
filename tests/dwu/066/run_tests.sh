@@ -55,7 +55,7 @@ esac
     -Dreaddir=dwu066_readdir -Dpread=dwu066_pread -Dfsync=dwu066_fsync \
     -Drealloc=dwu066_realloc "${syscall_hooks[@]}" \
     -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$root/include" \
     -c "$here/test_hooks.c" -o "$scratch/test_hooks.o"
 
 cd "$root"

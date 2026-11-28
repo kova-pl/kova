@@ -12,6 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "keel/runtime/rt_types.h"
+
 #if defined(__linux__)
 #include <linux/openat2.h>
 #include <sys/syscall.h>
@@ -21,6 +23,17 @@ static bool fail_readdir;
 static bool yielded_entry;
 static bool occupy_rename;
 static bool move_parent;
+
+int64_t dwu066_name_view(void) {
+    static const char text[] = "prefix/long-file-name-that-exceeds-inline-storage/suffix";
+    static keel_str_t view;
+    bool ok;
+    view = keel_str_slice(keel_str_from_static(text, sizeof(text) - 1),
+                          sizeof("prefix/") - 1, sizeof(text) - sizeof("/suffix"), &ok);
+    assert(ok && keel_str_len(view) > KEEL_STR_INLINE_CAP);
+    assert(keel_str_data(&view)[keel_str_len(view)] == '/');
+    return (int64_t)(intptr_t)&view;
+}
 
 static int64_t handle_reallocations;
 

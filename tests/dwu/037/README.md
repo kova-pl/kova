@@ -18,9 +18,9 @@ The runner resolves the compiler in this order:
 3. `/Users/jihuayu/code/keel/build/keelc`
 4. `keelc` on `PATH`
 
-It checks formatting, compiles the suite, runs it in a private temporary
-directory, compares stdout with `main.stdout`, removes the temporary directory,
-and reports `dirty_files=0` after a successful run.
+It checks formatting, compiles the suite, and runs it with `--sanitize=mem`
+in a private temporary directory. It compares stdout with `main.stdout`,
+removes the temporary directory, and reports `dirty_files=0` after a successful run.
 
 Expected output:
 

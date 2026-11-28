@@ -45,6 +45,6 @@ if "$compiler" check "$here/read_dir_copy.keel" >"$scratch/read-dir-copy.log" 2>
     printf 'expected the compiler to reject copying ReadDir\n' >&2
     exit 1
 fi
-TMPDIR="$scratch" "$compiler" run "$here/main.keel" >"$scratch/stdout"
+TMPDIR="$scratch" "$compiler" run "$here/main.keel" --sanitize=mem >"$scratch/stdout"
 cat "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"

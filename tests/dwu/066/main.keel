@@ -7,6 +7,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.capability.{
     Dir,
+    DirEntry,
     File,
     FileKind,
     Fs,
@@ -14,6 +15,7 @@ import std.fs.capability.{
     Metadata,
     OpenOptions,
     ReadDir,
+    ReadDirBuilder,
 }
 import std.fs.os.{OsFs}
 import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
@@ -21,6 +23,7 @@ import std.os.{env_get, pid}
 import std.path.components.{PathView}
 
 extern "c" fn dwu066_handle_reallocations() -> i64
+extern "c" fn dwu066_name_view() -> i64
 extern "c" fn dwu066_reject_next_dir_sync(test_case: i32) -> void
 extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
@@ -594,6 +597,19 @@ fn read_dir_in_arena(fs: OsFs, dir: Dir) -> Result[ReadDir, FsError] {
     return with (mem: arena) { fs.read_dir(dir, 2) }
 }
 
+fn check_snapshot_name_view() -> Result[void, FsError] {
+    let name = unsafe { ptr_load[String](dwu066_name_view(), 0) }
+    let expected = "long-file-name-that-exceeds-inline-storage"
+    assert_eq(name, expected)
+    let mut builder = try ReadDirBuilder.create(1)
+    assert_eq(builder.try_push(DirEntry { name: name, kind: FileKind.File }), true)
+    let mut snapshot = builder.finish()
+    defer snapshot.destroy()
+    let entry = (try snapshot.next()) orelse { return Err(FsError.Io) }
+    assert_msg(entry.name == expected, "snapshot copied bytes beyond the end of a String view")
+    return Ok(void)
+}
+
 fn check_owned_snapshot(fs: OsFs) -> Result[void, FsError] {
     let dir = try fs.open_dir(PathView.posix("data/nested/snapshot"))
     defer fs.close_dir(dir) catch |_| {}
@@ -611,23 +627,21 @@ fn check_owned_snapshot(fs: OsFs) -> Result[void, FsError] {
     assert_eq(snapshot.remaining(), 2)
     let expected_name = "a-long-file-name-that-exceeds-inline-string-storage"
     let yield_arena = ArenaMgr.create(4096)
+    defer yield_arena.destroy()
     let used = yield_arena.used()
-    let yielded = with (mem: yield_arena) { snapshot.next() }
-    assert_eq(yield_arena.used(), used)
-    yield_arena.destroy()
-    let first = (try yielded) orelse { return Err(FsError.Io) }
-    assert_msg(
-        first.name == expected_name,
-        "snapshot lost the name after its source arena was destroyed",
-    )
-    assert_eq(first.kind, FileKind.File)
-    assert_eq(snapshot.remaining(), 1)
+    with (mem: yield_arena) {
+        let first = (try snapshot.next()) orelse { return Err(FsError.Io) }
+        assert_msg(yield_arena.used() > used, "long name was not allocated in the caller arena")
+        assert_msg(first.name == expected_name, "snapshot lost the name from its source arena")
+        assert_eq(first.kind, FileKind.File)
+        assert_eq(snapshot.remaining(), 1)
 
-    try snapshot.close()
-    try snapshot.close()
-    assert_eq(snapshot.remaining(), 0)
-    expect_error(snapshot.next(), FsError.Closed)
-    assert_msg(first.name == expected_name, "snapshot close invalidated the yielded name")
+        try snapshot.close()
+        try snapshot.close()
+        assert_eq(snapshot.remaining(), 0)
+        expect_error(snapshot.next(), FsError.Closed)
+        assert_msg(first.name == expected_name, "snapshot close invalidated the yielded name")
+    }
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, live_handles)
     return Ok(void)
@@ -757,6 +771,7 @@ fn run(root: String) -> Result[void, FsError] {
     try check_handle_reuse(root)
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
+    try check_snapshot_name_view()
     try check_owned_snapshot(fs)
     try check_zero_size_read(fs)
     try check_proc_read()
