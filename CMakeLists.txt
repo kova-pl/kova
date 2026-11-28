@@ -642,6 +642,7 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     keel_enable_warnings(keel_dev)
     target_link_libraries(keel_driver PRIVATE keel_dev)
     target_compile_definitions(keel_driver PRIVATE KEEL_HAS_DEV_TOOLS=1)
+    add_subdirectory(tools/keel_ui)
 
     foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
         set(target keelc_${suite}_tests)
