@@ -14,7 +14,7 @@ let _ = cache.put(2, 20)
 assert_eq(cache.get(1) orelse 0, 10)
 assert_eq(cache.peek(2) orelse 0, 20)
 let evicted = cache.put(3, 30)
-assert_eq(evicted orelse LruEntry[i64, i64] { key: 0, value: 0 }.value, 20)
+assert_msg(match evicted { Some(entry) => entry.value == 20, None => false }, "evicts the LRU pair")
 cache.destroy()
 ```
 
@@ -45,7 +45,7 @@ serially and destroy it once.
 Keys must be immutable value keys whose memory scope outlives the cache. A
 value allocated in a short-lived arena or `MutIsland` must be evacuated before
 admission. `put_evacuated` is constrained to values implementing
-`LruEvacuable`; call it while the cache's destination memory scope is active,
+`Evacuable`; call it while the cache's destination memory scope is active,
 then destroy the source scope. `is_arena_backed` reports whether the cache's
 own storage belongs to an arena so callers can refuse to move that handle into
 a longer-lived scope by mistake.
