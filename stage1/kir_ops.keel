@@ -3,8 +3,6 @@ package keelc_stage1
 import std.collections
 import kir_decls
 
-struct KirValueId { slot: i64 = -1, }
-
 const KIR_OPERAND_VALUE: i64 = 1
 const KIR_OPERAND_CONST: i64 = 2
 
@@ -98,6 +96,9 @@ struct KirInstruction {
     failure_order: i64 = 0,
     region: KirRegionId = KirRegionId {},
     destination: KirRegionId = KirRegionId {},
+    // Manager identity remains explicit even for a scalar evacuation that
+    // needs no runtime call or buffer copy.
+    manager: KirValueId = KirValueId {},
     copies_buffers: bool = false,
     span: KirSpan = KirSpan {},
 }
@@ -114,10 +115,19 @@ fn kir_literal(ty: TypeId, constant: KirConstant) -> KirOperand {
     return KirOperand { kind: KIR_OPERAND_CONST, ty: ty, constant: constant }
 }
 
+fn kir_empty_constant(value: KirConstant) -> bool {
+    return value.kind == KIR_CONST_NONE && value.lo == 0 && value.hi == 0 && str_eq(value.bytes, "")
+}
+
+fn kir_operand_absent(operand: KirOperand) -> bool {
+    return operand.kind == 0 && operand.value.slot == -1 && str_eq(operand.ty.key, "") &&
+        kir_empty_constant(operand.constant)
+}
+
 fn kir_operand_valid(mod: KirModule, operand: KirOperand) -> bool {
     if operand.kind == KIR_OPERAND_VALUE {
         return operand.value.slot >= 0 && kir_value_type(mod.types, operand.ty) &&
-            operand.constant.kind == KIR_CONST_NONE
+            kir_empty_constant(operand.constant)
     }
     return operand.kind == KIR_OPERAND_CONST && operand.value.slot == -1 &&
         kir_constant_valid(mod.types, operand.ty, operand.constant, mod.target.pointer_bits)
@@ -436,6 +446,14 @@ fn kir_op_valid(mod: KirModule, inst: KirInstruction) -> bool {
         i += 1
     }
     let op = inst.opcode
+    let atomic = op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE
+    let has_symbol = op >= KIR_OP_GLOBAL_ADDR && op <= KIR_OP_CLOSURE ||
+        op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_EVACUATE
+    if (!has_symbol && !kir_symbol_absent(inst.symbol)) ||
+        (inst.symbol.namespace == 0 && !kir_symbol_absent(inst.symbol)) ||
+        (op != KIR_OP_SIZEOF && op != KIR_OP_ALIGNOF && !str_eq(inst.subject.key, "")) ||
+        (!atomic && (inst.order != 0 || inst.failure_order != 0)) ||
+        (op != KIR_OP_EVACUATE && inst.copies_buffers) { return false }
     if op >= KIR_OP_COPY && op <= KIR_OP_INT { return kir_op_scalar(mod.types, inst) }
     if op >= KIR_OP_RECORD && op <= KIR_OP_SLICE_RANGE { return kir_op_aggregate(mod.types, inst) }
     if op >= KIR_OP_SIZEOF && op <= KIR_OP_STORE { return kir_op_pointer(mod.types, inst) }

@@ -18,6 +18,7 @@ const KIR_SYMBOL_TYPE: i64 = 2
 const KIR_SYMBOL_TRAIT: i64 = 3
 
 struct TypeId { key: String = "", }
+struct KirValueId { slot: i64 = -1, }
 struct KirRegionId { slot: i64 = -1, }
 
 struct KirSpan {
@@ -44,6 +45,11 @@ fn kir_symbol_key(symbol: SymbolId) -> String {
 fn kir_symbol_valid(symbol: SymbolId) -> bool {
     return symbol.namespace >= KIR_SYMBOL_VALUE && symbol.namespace <= KIR_SYMBOL_TRAIT &&
         !str_eq(symbol.path, "") && !str_eq(symbol.package_name, "")
+}
+
+fn kir_symbol_absent(symbol: SymbolId) -> bool {
+    return symbol.namespace == 0 && str_eq(symbol.package_name, "") &&
+        str_eq(symbol.path, "") && str_eq(symbol.specialization, "")
 }
 
 fn kir_symbol_eq(a: SymbolId, b: SymbolId) -> bool {
@@ -106,11 +112,15 @@ const KIR_CAP_REF: i64 = 16
 const KIR_CAP_RO_REF: i64 = 32
 const KIR_CAP_SLICE: i64 = 64
 const KIR_CAP_VIEW: i64 = 128
+const KIR_CAP_MODE_CROSSING: i64 = 256
+const KIR_CAP_MANAGER: i64 = 512
+const KIR_CAP_LOCAL_MASK: i64 = KIR_CAP_BUFFER | KIR_CAP_LINEAR | KIR_CAP_OPAQUE | KIR_CAP_ANY_ERROR | KIR_CAP_VIEW | KIR_CAP_MODE_CROSSING | KIR_CAP_MANAGER
 
 struct KirRegion {
     parent: KirRegionId = KirRegionId {},
     kind: i64,
-    // The actual manager is a typed SSA operand on region operations.
+    // The manager is defined in the parent region and dominates its uses.
+    manager: KirValueId,
     span: KirSpan = KirSpan {},
 }
 
@@ -136,6 +146,7 @@ struct KirLayout {
     size: i64 = -1,
     align: i64 = 0,
     repr: i64 = KIR_REPR_NATIVE,
+    tag_bits: i64 = 0,
     offsets: Vec[i64],
     // The offset lists for an enum follow variant and field order.
     variants: Vec[Vec[i64]],
@@ -267,9 +278,15 @@ fn kir_offsets_valid(offsets: Vec[i64], size: i64) -> bool {
     return true
 }
 
+fn kir_tag_width_valid(ty: KirType, bits: i64) -> bool {
+    if bits == 0 { return true }
+    return ty.kind == KIR_T_ENUM && (bits == 8 || bits == 16 || bits == 32 || bits == 64) &&
+        (bits != 8 || ty.variants.len() <= 256) && (bits != 16 || ty.variants.len() <= 65536)
+}
+
 fn kir_layout_valid(ty: KirType, layout: KirLayout) -> bool {
     if layout.size < 0 || layout.align <= 0 || (layout.align & (layout.align - 1)) != 0 ||
-        layout.repr < KIR_REPR_NATIVE || layout.repr > KIR_REPR_RUNTIME ||
+        layout.repr < KIR_REPR_NATIVE || layout.repr > KIR_REPR_RUNTIME || !kir_tag_width_valid(ty, layout.tag_bits) ||
         layout.size % layout.align != 0 || layout.offsets.len() != ty.fields.len() ||
         layout.variants.len() != ty.variants.len() || !kir_offsets_valid(layout.offsets, layout.size) {
         return false
@@ -325,7 +342,9 @@ fn kir_fields_valid(types: KirTypeTable, fields: Vec[KirField], named: bool) -> 
 fn kir_type_valid(types: KirTypeTable, ty: KirType) -> bool {
     if ty.kind < KIR_T_VOID || ty.kind > KIR_T_OPAQUE || !kir_type_arity(ty) ||
         ty.mode < KIR_MODE_NONE || ty.mode > KIR_MODE_TEMP_RO || ty.count < 0 ||
-        ty.address_space < 0 || (ty.capabilities & 143) != ty.capabilities {
+        ty.address_space < 0 || (ty.capabilities & KIR_CAP_LOCAL_MASK) != ty.capabilities ||
+        !kir_tag_width_valid(ty, ty.layout.tag_bits) ||
+        (ty.layout.size == -1 && (ty.layout.align != 0 || ty.layout.offsets.len() != 0 || ty.layout.variants.len() != 0)) {
         return false
     }
     if (ty.kind != KIR_T_INT && ty.signed) ||
@@ -347,7 +366,7 @@ fn kir_type_valid(types: KirTypeTable, ty: KirType) -> bool {
         if !kir_symbol_valid(ty.symbol) || ty.symbol.namespace != KIR_SYMBOL_TYPE { return false }
     } else if ty.kind == KIR_T_DYN {
         if !kir_symbol_valid(ty.symbol) || ty.symbol.namespace != KIR_SYMBOL_TRAIT { return false }
-    }
+    } else if !kir_symbol_absent(ty.symbol) { return false }
     if (ty.kind != KIR_T_RECORD && ty.fields.len() != 0) ||
         (ty.kind != KIR_T_ENUM && ty.variants.len() != 0) || !kir_fields_valid(types, ty.fields, true) {
         return false
@@ -428,7 +447,8 @@ fn kir_type_facts(types: KirTypeTable, id: TypeId) -> i64 {
     if ty.kind == KIR_T_PTR || ty.kind == KIR_T_REF { facts = facts | KIR_CAP_REF }
     if ty.mode == KIR_MODE_ANY || ty.mode == KIR_MODE_TEMP_RO { facts = facts | KIR_CAP_RO_REF }
     if ty.kind == KIR_T_CLOSURE || ty.kind == KIR_T_DYN || ty.kind == KIR_T_MEM {
-        return facts | KIR_CAP_OPAQUE
+        if ty.kind == KIR_T_MEM { return facts | KIR_CAP_OPAQUE | KIR_CAP_MANAGER }
+        return if (facts & KIR_CAP_MODE_CROSSING) != 0 { facts } else { facts | KIR_CAP_OPAQUE }
     }
     if ty.kind == KIR_T_PTR || ty.kind == KIR_T_REF || ty.kind == KIR_T_FN_PTR { return facts }
     if ty.kind == KIR_T_SLICE { return facts | KIR_CAP_SLICE }
@@ -458,7 +478,7 @@ fn kir_field_facts(types: KirTypeTable, fields: Vec[KirField]) -> i64 {
 
 fn kir_evacuable(facts: i64) -> bool {
     return (facts & (KIR_CAP_LINEAR | KIR_CAP_OPAQUE | KIR_CAP_ANY_ERROR | KIR_CAP_REF |
-        KIR_CAP_SLICE | KIR_CAP_VIEW)) == 0
+        KIR_CAP_SLICE | KIR_CAP_VIEW | KIR_CAP_MANAGER)) == 0
 }
 
 fn kir_region_has(regions: Vec[KirRegion], id: KirRegionId) -> bool {

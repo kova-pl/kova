@@ -42,7 +42,8 @@ fn kir_verify_types(mod: KirModule, out: Vec[KirDiagnostic]) -> bool {
         if kir_is_nominal(ty.kind) || ty.kind == KIR_T_DYN {
             let slot = kir_decl_slot(mod, ty.symbol)
             let kind = if ty.kind == KIR_T_DYN { KIR_DECL_TRAIT } else { KIR_DECL_TYPE }
-            if slot < 0 || mod.declarations.index_get(slot).kind != kind {
+            if slot < 0 || mod.declarations.index_get(slot).kind != kind ||
+                (kind == KIR_DECL_TYPE && !kir_type_eq(id, mod.declarations.index_get(slot).ty)) {
                 return kir_issue(out, "KIR_TYPE_SYMBOL", ty.symbol, KirSpan {})
             }
         }
@@ -80,6 +81,7 @@ fn kir_verify_scopes(cfg: KirCfg) -> bool {
     while i < cfg.regions.len() {
         let region = cfg.regions.index_get(i)
         if region.parent.slot < -1 || region.parent.slot >= i ||
+            region.manager.slot < 0 || region.manager.slot >= cfg.values.len() ||
             region.kind < KIR_REGION_LOCAL_MUT || region.kind > KIR_REGION_ARENA ||
             !kir_span_valid(region.span) { return false }
         i += 1
@@ -253,7 +255,8 @@ fn kir_verify_term(mod: KirModule, cfg: KirCfg, decl: KirDecl, block: KirBlock) 
     let term = block.term
     let kind = term.kind
     let n = term.first.len()
-    if !kir_span_valid(term.span) || kind < KIR_TERM_JUMP || kind > KIR_TERM_UNREACHABLE ||
+    if (term.value.kind == 0 && !kir_operand_absent(term.value)) ||
+        !kir_span_valid(term.span) || kind < KIR_TERM_JUMP || kind > KIR_TERM_UNREACHABLE ||
         (kind != KIR_TERM_SWITCH && term.cases.len() != 0) { return false }
     if kind <= KIR_TERM_SWITCH {
         if term.reason != KIR_EXIT_NORMAL { return false }
@@ -443,11 +446,19 @@ fn kir_verify_phi(ctx: KirUses, at: i64, pos: i64, edge: KirEdge) -> bool {
     return true
 }
 
-fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId) -> bool {
+fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId, at: i64, pos: i64) -> bool {
     let cfg = ctx.cfg
     let types = ctx.mod.types
     let op = inst.opcode
     if !kir_region_has(cfg.regions, inst.region) || !kir_region_has(cfg.regions, inst.destination) { return false }
+    if op >= KIR_OP_REGION_ENTER && op <= KIR_OP_EVACUATE {
+        if inst.region.slot < 0 || ctx.cfg.regions.index_get(inst.region.slot).manager.slot != inst.manager.slot {
+            return false
+        }
+        let manager = cfg.values.index_get(inst.manager.slot)
+        if (kir_type_facts(types, manager.ty) & KIR_CAP_MANAGER) == 0 ||
+            !kir_uses_value(ctx, kir_operand(inst.manager, manager.ty), at, pos) { return false }
+    }
     if op == KIR_OP_EVACUATE {
         if inst.region.slot < 0 || inst.region.slot != active.slot ||
             cfg.regions.index_get(active.slot).parent.slot != inst.destination.slot { return false }
@@ -459,7 +470,8 @@ fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId) 
             inst.copies_buffers == ((facts & KIR_CAP_BUFFER) != 0) && !result.stack && result.retained_by.slot == -1
     }
     if op == KIR_OP_REGION_ENTER || op == KIR_OP_REGION_LEAVE {
-        if inst.region.slot < 0 || inst.destination.slot != -1 || kir_op_has_result(inst) { return false }
+        if inst.destination.slot != -1 || kir_op_has_result(inst) || inst.operands.len() == 0 ||
+            inst.operands.index_get(0).value.slot != inst.manager.slot { return false }
         return if op == KIR_OP_REGION_ENTER { cfg.regions.index_get(inst.region.slot).parent.slot == active.slot }
             else { inst.region.slot == active.slot }
     }
@@ -481,14 +493,14 @@ fn kir_op_region_valid(ctx: KirUses, inst: KirInstruction, active: KirRegionId) 
             active.slot >= 0 && cfg.regions.index_get(active.slot).kind != KIR_REGION_FROZEN_RO &&
             (op == KIR_OP_REGION_NEW || source.region.slot == inst.region.slot)
     }
-    return inst.region.slot == -1 && inst.destination.slot == -1 && !inst.copies_buffers
+    return inst.region.slot == -1 && inst.destination.slot == -1 && inst.manager.slot == -1
 }
 
-fn kir_op_lifetime(ctx: KirUses, inst: KirInstruction, active: KirRegionId) -> bool {
+fn kir_op_lifetime(ctx: KirUses, inst: KirInstruction, active: KirRegionId, at: i64, pos: i64) -> bool {
     let cfg = ctx.cfg
     let types = ctx.mod.types
     let op = inst.opcode
-    if !kir_op_region_valid(ctx, inst, active) { return false }
+    if !kir_op_region_valid(ctx, inst, active, at, pos) { return false }
     if op >= KIR_OP_REGION_ENTER && op <= KIR_OP_EVACUATE { return true }
     if op == KIR_OP_STORE || op == KIR_OP_ATOMIC_STORE || op == KIR_OP_ATOMIC_RMW || op == KIR_OP_ATOMIC_CMPXCHG {
         let ptr = kir_operand_info(cfg, inst.operands.index_get(0))
@@ -634,7 +646,7 @@ fn kir_verify_uses(ctx: KirUses, decl: KirDecl, order: Vec[KirBlockId], out: Vec
                 }
                 k += 1
             }
-            if !kir_op_lifetime(ctx, inst, scope.region) {
+            if !kir_op_lifetime(ctx, inst, scope.region, at, j) {
                 return kir_issue(out, "KIR_ISLAND_ESCAPE_OR_EVACUATE", decl.symbol, inst.span)
             }
             j += 1
