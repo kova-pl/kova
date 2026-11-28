@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 import support
 from tools.registry.lock_trust import (
     ExpiredKeyError,
     LockTrustError,
+    Lockfile,
     LockedPackage,
     RevokedKeyError,
     SignatureMetadata,
@@ -47,6 +49,8 @@ class Ed25519VectorTests(unittest.TestCase):
         )
         self.assertEqual(ed25519_public_key(seed), public)
         self.assertEqual(ed25519_sign(seed, b""), signature)
+        self.assertEqual(ed25519_public_key(seed.hex()), public)
+        self.assertEqual(ed25519_sign(seed.hex(), ""), signature)
         self.assertTrue(ed25519_verify(public, b"", signature))
         self.assertFalse(ed25519_verify(public, b"x", signature))
 
@@ -57,11 +61,21 @@ class Ed25519VectorTests(unittest.TestCase):
         self.assertNotEqual(first, support.OTHER_SIGNER.sign(b"payload"))
         store = TrustStore((support.SIGNER.trusted_key(),))
         self.assertEqual(verify_signature(b"payload", first, store).key_id, support.KEY_ID)
+        raw = SignatureMetadata(
+            algorithm="ed25519",
+            key_id=support.KEY_ID,
+            value=support.SIGNER.sign_bytes(b"payload"),
+        )
+        self.assertEqual(
+            verify_signature(b"payload", raw, store).key_id,
+            support.KEY_ID,
+        )
 
     def test_signing_key_public_key_matches_trusted_key(self) -> None:
         trusted = support.SIGNER.trusted_key()
         self.assertEqual(trusted.public_key, support.SIGNER.public_key)
         self.assertEqual(trusted.fingerprint, support.sha256_bytes(trusted.public_key_bytes))
+        self.assertNotIn(support.SEED.hex(), repr(support.SIGNER))
 
 
 class TrustStoreTests(unittest.TestCase):
@@ -70,6 +84,10 @@ class TrustStoreTests(unittest.TestCase):
         store = parse_trust_store(fixture)
         self.assertEqual(store.key(support.KEY_ID).public_key, support.SIGNER.public_key)
         self.assertEqual(serialize_trust_store(store).encode("utf-8"), fixture)
+        self.assertEqual(
+            (store.to_json() + "\n").encode("utf-8"),
+            fixture,
+        )
         self.assertTrue(store.digest.startswith("sha256:"))
 
     def test_keys_sort_deterministically(self) -> None:
@@ -98,6 +116,7 @@ class TrustStoreTests(unittest.TestCase):
         self.assertEqual(serialize_trust_store(first), serialize_trust_store(second))
         unsorted = TrustStore(tuple(reversed(first.keys)))
         self.assertEqual(unsorted.digest, first.digest)
+        self.assertEqual(unsorted.body(), first.body())
 
     def test_duplicate_key_ids_are_rejected(self) -> None:
         key = support.SIGNER.trusted_key()
@@ -112,6 +131,14 @@ class TrustStoreTests(unittest.TestCase):
         )
         normalized = validate_trusted_key(key)
         self.assertEqual(normalized.public_key, support.SIGNER.public_key)
+        raw = TrustedKey(
+            key_id=support.KEY_ID,
+            public_key=support.SIGNER.public_key_bytes,
+        )
+        self.assertEqual(
+            validate_trusted_key(raw).public_key,
+            support.SIGNER.public_key,
+        )
 
     def test_invalid_public_keys_are_rejected(self) -> None:
         with self.assertRaises(LockTrustError) as raised:
@@ -224,6 +251,26 @@ class SignedIdentityTests(unittest.TestCase):
         self.assertEqual(report.packages, ("http_client@1.4.3", "json_core@1.2.0"))
         self.assertEqual(report.key_ids, (support.KEY_ID,))
         self.assertEqual(report.digest, lockfile.digest)
+
+    def test_unsigned_structure_can_be_explicitly_inspected(self) -> None:
+        lockfile = parse_lockfile(support.fixture_bytes("lockfile.json"))
+        unsigned = Lockfile(
+            packages=tuple(
+                replace(package, signature=None)
+                for package in lockfile.packages
+            ),
+            index_digest=lockfile.index_digest,
+        )
+        report = verify_lockfile(
+            unsigned,
+            TrustStore(()),
+            require_signatures=False,
+        )
+        self.assertFalse(report.signed)
+        self.assertEqual(
+            report.packages,
+            ("http_client@1.4.3", "json_core@1.2.0"),
+        )
 
     def test_generic_signature_verifies_canonical_lock_payload(self) -> None:
         lockfile = parse_lockfile(support.fixture_bytes("lockfile.json"))

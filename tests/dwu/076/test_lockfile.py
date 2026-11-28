@@ -32,6 +32,10 @@ class GoldenLockTests(unittest.TestCase):
             serialize_lockfile(self.lockfile).encode("utf-8"),
             self.fixture,
         )
+        self.assertEqual(
+            (self.lockfile.to_json() + "\n").encode("utf-8"),
+            self.fixture,
+        )
 
     def test_round_trip_preserves_digest_and_signatures(self) -> None:
         reparsed = parse_lockfile(
@@ -76,6 +80,7 @@ class GoldenLockTests(unittest.TestCase):
             serialize_lockfile(reordered).encode("utf-8"),
             self.fixture,
         )
+        self.assertEqual(reordered.body(), self.lockfile.body())
 
     def test_tampered_package_is_rejected_by_digest(self) -> None:
         tampered = json.loads(self.fixture)

@@ -117,6 +117,53 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(outputs[0], outputs[1])
         self.assertEqual(outputs[0], self.lock_path.read_bytes())
 
+    def test_lock_accepts_a_json_signing_key(self) -> None:
+        key_path = self.root / "release-key.json"
+        key_path.write_text(
+            json.dumps(
+                {
+                    "algorithm": "ed25519",
+                    "key_id": support.KEY_ID,
+                    "private_key": support.SEED.hex(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        output = self.root / "json-key.lock"
+        completed = self.run_cli(
+            "lock",
+            str(self.index_path),
+            "--require",
+            "http_client=^1.4",
+            "--signing-key",
+            str(key_path),
+            "-o",
+            str(output),
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode())
+        self.assertEqual(output.read_bytes(), self.lock_path.read_bytes())
+
+    def test_lock_accepts_a_signature_manifest(self) -> None:
+        manifest = {
+            f"{package.name}@{package.version}": package.signature.to_mapping()
+            for package in self.golden_lock.packages
+        }
+        manifest_path = self.root / "signatures.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        output = self.root / "manifest.lock"
+        completed = self.run_cli(
+            "lock",
+            str(self.index_path),
+            "--require",
+            "http_client=^1.4",
+            "--signatures",
+            str(manifest_path),
+            "-o",
+            str(output),
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode())
+        self.assertEqual(output.read_bytes(), self.lock_path.read_bytes())
+
     def test_lock_without_signing_identity_exits_nonzero(self) -> None:
         output = self.root / "unsigned.lock"
         completed = self.run_cli(
