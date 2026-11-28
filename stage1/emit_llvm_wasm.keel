@@ -144,9 +144,9 @@ fn llvm_wasip2_span_load(body: LlvmBody, slot: String) -> LlvmCanonicalSpan {
     return LlvmCanonicalSpan { address: llvm_cast(body, LlvmValue { ty: word, value: address }, ptr_ty), length: length }
 }
 
-// Lift a UTF-8 canonical string while its caller-owned linear memory is valid.
-// No nul-terminated C conversion is needed, including for embedded zero bytes.
-fn llvm_wasip2_lift_string(body: LlvmBody, span: LlvmCanonicalSpan) -> String {
+// Copy the UTF-8 bytes before returning the canonical allocation. Realloc
+// treats a zero old size as an empty span and leaves its sentinel alone.
+fn llvm_wasip2_take_string(body: LlvmBody, span: LlvmCanonicalSpan) -> String {
     let target = body.out.target
     let word = llvm_scalar(target, "u32")
     let ptr_ty = llvm_scalar(target, "ptr")
@@ -164,6 +164,7 @@ fn llvm_wasip2_lift_string(body: LlvmBody, span: LlvmCanonicalSpan) -> String {
     copy.push(args.index_get(1))
     copy.push(LlvmValue { ty: word, value: "0" })
     let _copy = llvm_external_call(body, "str_value_copy", "void", copy, true)
+    let _free = llvm_wasip2_realloc(body, span.address, span.length, "1", "0")
     return llvm_load(body, ty, result, ty.align)
 }
 
@@ -245,7 +246,7 @@ fn llvm_wasip2_export(out: LlvmOutput, export_name: String, implementation: Stri
             params.push(word)
             params.push(word)
             let address = llvm_cast(body, LlvmValue { ty: word, value: operand }, ptr_ty)
-            let value = llvm_wasip2_lift_string(body, LlvmCanonicalSpan { address: address, length: length })
+            let value = llvm_wasip2_take_string(body, LlvmCanonicalSpan { address: address, length: length })
             args.push(LlvmValue { ty: ty, value: value })
         } else {
             if ty.kind != LLVM_TY_INT && ty.kind != LLVM_TY_FLOAT {
@@ -350,9 +351,7 @@ fn llvm_wasip2_call(body: LlvmBody, symbol: String, semantic: LlvmSignature, val
         args.push(LlvmValue { ty: ptr_ty, value: slot })
         let _call = llvm_call(body, llvm_global(symbol), physical, args)
         let result = llvm_wasip2_span_load(body, slot)
-        let text = llvm_wasip2_lift_string(body, result)
-        let _free = llvm_wasip2_realloc(body, result.address, result.length, "1", "0")
-        return text
+        return llvm_wasip2_take_string(body, result)
     }
     let value = llvm_call(body, llvm_global(symbol), physical, args)
     return llvm_cast(body, LlvmValue { ty: physical.result, value: value }, semantic.result)
