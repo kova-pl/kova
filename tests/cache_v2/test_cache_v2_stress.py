@@ -1,5 +1,6 @@
 """Run Cache Storage v2 acceptance tests through the public compiler CLI."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import time
 import unittest
 
@@ -174,8 +176,8 @@ class CacheV2Tests(unittest.TestCase):
         )
         return source
 
-    def assert_program(self, output):
-        self.assertEqual(command([output], output.parent, self.env).stdout.strip(), "cache-v2")
+    def assert_program(self, output, expected="cache-v2"):
+        self.assertEqual(command([output], output.parent, self.env).stdout.strip(), expected)
 
     def assert_warm_build(self, timings):
         self.assertEqual(timings["frontend_whole_hits"], 1, timings)
@@ -408,6 +410,115 @@ class CacheV2Tests(unittest.TestCase):
         rejected = self.cache("pull", *ref, env=bad_env, expected_status=1)
         self.assertIn("bundle checksum", rejected.stderr)
         self.assertFalse(list(rejected_hot.rglob("*")), "corrupt bundle published entries or left staging files")
+
+    @unittest.skipIf(sys.platform == "win32", "Git index stat matching needs POSIX file identities")
+    def test_virtual_workspace_and_shared_cache_across_16_worktrees(self):
+        main_source = self.make_project()
+        sources = [main_source]
+        for index in range(5):
+            name = f"support{index}"
+            path = main_source.with_name(f"{name}.{self.extension}")
+            path.write_text(f"package {name}\npub fn value() -> i64 {{ return {index} }}\n", encoding="utf-8")
+            sources.append(path)
+
+        self.env = {key: value for key, value in self.env.items() if not key.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+        def git(*args):
+            return command(["git", *args], self.project, self.env).stdout
+
+        git("init", "--quiet", "--template=")
+        git("add", "--all")
+        git("-c", "user.name=Cache v2", "-c", "user.email=cache@example.invalid",
+            "commit", "--quiet", "-m", "Cache v2 fixture")
+        git("update-index", "--index-version", "4")
+        trees = [self.root / f"worktree-{index:02}" for index in range(16)]
+        variant = self.root / "variant"
+        for tree in [variant, *trees]:
+            git("worktree", "add", "--quiet", "--detach", tree, "HEAD")
+
+        source_relative = main_source.relative_to(self.project)
+        edited = main_source.read_text(encoding="utf-8").replace('"cache-v2"', '"cache-wt"')
+        self.assertEqual(len(edited.encode("utf-8")), main_source.stat().st_size)
+        for tree in [variant, *trees]:
+            path = tree / source_relative
+            staged = path.with_suffix(".saving")
+            staged.write_text(edited, encoding="utf-8")
+            os.replace(staged, path)
+
+        settle_until = time.monotonic() + 3.3  # The Git stat fast path has a 3 s racy-clean window.
+        self.build(self.root / "pristine-program")
+        self.build(self.root / "edited-program", project=variant)
+        self.assert_program(self.root / "edited-program", "cache-wt")
+        time.sleep(max(0, settle_until - time.monotonic()))
+
+        pack = self.root / "baseline.kpk"
+        self.cache("seal", pack)
+        data = pack.read_bytes()
+        _, entries = self.pack_index(data)
+        offset, size = entries["base-tree.manifest"]
+        source_oids = {line.split()[1] for line in git(
+            "ls-files", "--stage", "--", *(path.relative_to(self.project) for path in sources),
+        ).splitlines()}
+        manifest_oids = {line.split()[0] for line in data[offset:offset + size].decode().splitlines()[1:]}
+        self.assertEqual(manifest_oids, source_oids)
+
+        # Compare fresh indexes while keeping the rest of the inputs (including
+        # bundled library sources) identical. A whole hit keeps the loader out
+        # of these totals, which isolates the workspace hashing reads.
+        with_pack = {**self.env, **self.settings(
+            BASE_CACHE_DIRS=pack, LOCAL_CACHE_DIR=self.root / "control-base-local",
+        )}
+        without_pack = {**self.env, **self.settings(LOCAL_CACHE_DIR=self.root / "control-cold-local")}
+        control = self.root / "control-program"
+        packed = self.build(control, env=with_pack)
+        unpacked = self.build(control, env=without_pack)
+        self.assert_warm_build(packed)
+        self.assert_warm_build(unpacked)
+        bundled_reads = packed["cache_io"]["source_files_read"]
+        self.assertEqual(unpacked["cache_io"]["source_files_read"] - bundled_reads, len(sources))
+
+        snapshots = {tree: workspace_files(tree) for tree in trees}
+        for base in (pack, None):
+            with self.subTest(base=base):
+                tier = "hydrate" if base else "compile"
+                barrier = Barrier(len(trees), timeout=COMMAND_TIMEOUT)
+                hot = self.root / f"shared-{tier}-hot"
+                env = {**self.env, **self.settings(
+                    HOT_CACHE_DIR=hot, SCRATCH_DIR=self.root / f"shared-{tier}-scratch", TEST_FORCE_ENOLCK=1,
+                )}
+                if base:
+                    env.update(self.settings(BASE_CACHE_DIRS=base))
+
+                def build_worktree(tree):
+                    output = self.root / f"{tree.name}-program"
+                    barrier.wait()
+                    timings = self.build(output, project=tree, env=env)
+                    self.assert_program(output, "cache-wt")
+                    return timings
+
+                with ThreadPoolExecutor(max_workers=len(trees)) as executor:
+                    builds = list(executor.map(build_worktree, trees))
+                for tree, timings in zip(trees, builds):
+                    with self.subTest(worktree=tree.name):
+                        self.assertEqual(workspace_files(tree), snapshots[tree])
+                        self.assertEqual(timings["cache_io"]["zones"]["hot_exec"]["path"], str(hot))
+                        if base:
+                            self.assert_warm_build(timings)
+                            self.assertEqual(timings["cache_io"]["source_files_read"], bundled_reads + 1, timings)
+                self.assertFalse(list(hot.rglob("*.tmp")), "shared hot cache retained staging files")
+                self.assertFalse(list((self.root / f"shared-{tier}-scratch").rglob("*.lock")))
+                self.assert_warm_build(self.build(self.root / "warm-program", project=trees[0], env=env))
+                self.assert_program(self.root / "warm-program", "cache-wt")
+
+        indexes = {
+            Path(self.cache_info(project=tree)["local_cache"]) / "stat-index.v2" for tree in trees
+        }
+        self.assertEqual(len(indexes), len(trees))
+        for index in indexes:
+            self.assertEqual(index.parent.parent, self.local / "workspaces")
+            self.assertTrue(index.is_file(), index)
+        self.assertEqual(pack.read_bytes(), data)
 
 
 def main():
