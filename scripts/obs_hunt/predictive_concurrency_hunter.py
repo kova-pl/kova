@@ -182,7 +182,10 @@ class Schedule:
                 continue
             if kind in _REQUEST or kind == "lock_acquire" and request is None:
                 for lock, acquire in held.items():
-                    if lock != obj:
+                    # A request can wait on a lock the same task already
+                    # holds. A repeat acquire is instead an unsupported
+                    # reentrant acquisition and is reported below.
+                    if lock != obj or kind in _REQUEST:
                         self.lock_order[lock].append(LockEdge(lock, obj, acquire, event_id))
             if kind in _REQUEST:
                 request = obj
@@ -344,7 +347,7 @@ class Schedule:
                 last_release[obj] = event_id
             elif event_id in blocked:
                 acquire = holders.get(obj)
-                if acquire != blocked[event_id] or self.events[acquire]["task"] == task:
+                if acquire != blocked[event_id]:
                     return None
                 edges.add((acquire, event_id))
                 waits[task] = self.events[acquire]["task"]

@@ -525,6 +525,22 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(report["result"]["evidence"]["witness"]["choices"]["blocked_tasks"],
                          dict(zip(locks, locks[1:] + locks[:1])))
 
+    def test_same_task_lock_request_is_a_self_deadlock(self):
+        lock = "lock:L@1"
+        records = [
+            event("acquire", "a", 0, "lock_acquire", lock),
+            event("request", "a", 1, "lock_request", lock),
+        ]
+        report, = hunt_concurrency(trace(*records))
+        result = report["result"]
+        self.assertEqual(result["status"], "witness")
+        self.assertEqual(result["reason"], "reachable_blocked_state")
+        witness = result["evidence"]["witness"]
+        self.assertEqual(witness["choices"]["blocked_tasks"], {"a": "a"})
+        self.assertEqual([event["id"] for event in witness["events"]], ["acquire", "request"])
+        self.assertIn(["acquire", "request"], witness["edges"])
+        self.assertTrue(witness["replay"]["validated"])
+
     def test_missing_peer_loss_and_bound_are_inconclusive(self):
         channel = "channel:7@1"
         send = event("send", "a", 0, "channel_send", channel)
