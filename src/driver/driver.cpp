@@ -3070,7 +3070,7 @@ struct FrontendCacheEntry {
 struct FrontendKirSegment {
     bool function = false;
     std::string name;
-    std::vector<std::string> lines;
+    std::vector<std::string_view> lines;
 };
 
 struct ParsedFrontendKir {
@@ -4166,8 +4166,8 @@ std::string compose_frontend_key(std::string_view compiler, std::string_view opt
     return build::blake3_hex(material);
 }
 
-std::vector<std::string> split_lines(std::string_view text) {
-    std::vector<std::string> lines;
+std::vector<std::string_view> split_lines(std::string_view text) {
+    std::vector<std::string_view> lines;
     size_t start = 0;
     while (start < text.size()) {
         const auto end = text.find('\n', start);
@@ -4194,7 +4194,7 @@ bool parse_frontend_kir(std::string_view text, ParsedFrontendKir& parsed, std::s
         FrontendKirSegment segment;
         segment.function = true;
         const auto name_end = lines[i].find_first_of(" \t", 3);
-        segment.name = lines[i].substr(3, name_end == std::string::npos ? std::string::npos : name_end - 3);
+        segment.name = lines[i].substr(3, name_end == std::string_view::npos ? name_end : name_end - 3);
         if (segment.name.empty()) {
             error = "KIR function has an empty name";
             return false;
@@ -4218,22 +4218,6 @@ bool parse_frontend_kir(std::string_view text, ParsedFrontendKir& parsed, std::s
     return true;
 }
 
-std::string render_frontend_kir(const ParsedFrontendKir& parsed) {
-    std::string out;
-    size_t size = 0;
-    for (const auto& segment : parsed.segments) {
-        for (const auto& line : segment.lines) size += line.size() + 1;
-    }
-    out.reserve(size);
-    for (const auto& segment : parsed.segments) {
-        for (const auto& line : segment.lines) {
-            out += line;
-            out.push_back('\n');
-        }
-    }
-    return out;
-}
-
 // KIR renames compiler-generated locals (`$closure.N`, `$tmp.N`). The ids come
 // from program-global counters, so a single-package compile numbers them
 // differently from a whole-program compile. Any injective renaming is
@@ -4242,6 +4226,7 @@ std::string render_frontend_kir(const ParsedFrontendKir& parsed) {
 template <typename Callback>
 void for_each_generated_token(std::string_view text, std::string_view prefix,
                               Callback&& callback) {
+    if (!text.contains(prefix)) return;
     size_t position = 0;
     bool quoted = false;
     while (position < text.size()) {
@@ -4276,14 +4261,14 @@ bool text_has_generated_token(std::string_view text, std::string_view prefix) {
     return found;
 }
 
-std::vector<std::string> collected_generated_tokens(const std::vector<std::string>& lines,
+std::vector<std::string> collected_generated_tokens(const std::vector<std::string_view>& lines,
                                                     std::string_view prefix) {
     std::vector<std::string> tokens;
     std::unordered_set<std::string> seen;
     for (const auto& line : lines) {
         for_each_generated_token(line, prefix, [&](size_t begin, size_t end) {
-            if (seen.insert(line.substr(begin, end - begin)).second)
-                tokens.push_back(line.substr(begin, end - begin));
+            if (seen.emplace(line.substr(begin, end - begin)).second)
+                tokens.emplace_back(line.substr(begin, end - begin));
         });
     }
     return tokens;
@@ -4314,7 +4299,7 @@ std::string replace_closure_tokens(
 // rename is injective. A body edit that changes the temporary count keeps the
 // single-package ids, which are still unique inside the function.
 std::unordered_map<std::string, std::string> temporary_mapping(
-    const std::vector<std::string>& base_lines, const std::vector<std::string>& new_lines) {
+    const std::vector<std::string_view>& base_lines, const std::vector<std::string_view>& new_lines) {
     std::unordered_map<std::string, std::string> mapping;
     const auto base = collected_generated_tokens(base_lines, "$tmp.");
     const auto fresh = collected_generated_tokens(new_lines, "$tmp.");
@@ -4333,6 +4318,30 @@ bool frontend_debug_enabled() {
 
 void frontend_debug(std::string_view message) {
     if (frontend_debug_enabled()) std::cerr << "[frontend-cache] " << message << '\n';
+}
+
+// Metadata emits EXT with the same types as FN, but without parameter names.
+bool frontend_extern_matches(std::string_view ext, std::string_view definition) {
+    size_t depth = 0;
+    size_t start = 3;
+    int operand = 0;
+    std::string signature = "EXT";
+    for (size_t i = start; i <= definition.size(); ++i) {
+        const char ch = i == definition.size() ? ' ' : definition[i];
+        if (ch == '(' || ch == '[') ++depth;
+        if (ch == ')' || ch == ']') --depth;
+        if (ch != ' ' || depth != 0) continue;
+        auto token = definition.substr(start, i - start);
+        if (operand++ >= 2) {
+            const auto colon = token.find(':');
+            if (colon == token.npos) return false;
+            token.remove_prefix(colon + 1);
+        }
+        signature.push_back(' ');
+        signature += token;
+        start = i + 1;
+    }
+    return signature == ext;
 }
 
 bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
@@ -4394,16 +4403,14 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     // Every non-function directive emitted by the single-package compile must
     // already exist verbatim in the cached whole-program KIR. Otherwise a
     // private aggregate/layout change would leave stale declarations behind.
-    std::unordered_map<std::string, int64_t> base_directives;
-    std::unordered_set<std::string> base_function_names;
+    std::unordered_map<std::string_view, int64_t> base_directives;
     for (const auto& segment : base.segments) {
         if (segment.function) {
-            base_function_names.insert(segment.name);
             continue;
         }
         for (const auto& line : segment.lines) ++base_directives[line];
     }
-    std::unordered_map<std::string, int64_t> new_directives;
+    std::unordered_map<std::string_view, int64_t> new_directives;
     for (const auto& segment : changed.segments) {
         if (segment.function) continue;
         for (const auto& line : segment.lines) {
@@ -4414,14 +4421,16 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
             // Metadata turns every imported function definition into an extern
             // declaration (`EXT name ret params`), which omits parameter names
             // and so never matches the cached `FN` header textually. Accept it
-            // when the cached KIR defines a function with that name.
+            // only if it agrees with the cached definition's signature.
             if (line.starts_with("EXT ")) {
                 const auto space = line.find(' ', 4);
                 const auto name = line.substr(
                     4, space == std::string::npos ? std::string::npos : space - 4);
-                if (base_function_names.contains(name)) continue;
+                const auto def = base.blocks.find(std::string(name));
+                if (def != base.blocks.end() &&
+                    frontend_extern_matches(line, base.segments[def->second].lines.front())) continue;
             }
-            error = "patched KIR introduced new directive `" + line + "`";
+            error = "patched KIR introduced new directive `" + std::string(line) + "`";
             return false;
         }
     }
@@ -4483,7 +4492,7 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     // through their own bodies.
     std::vector<std::string> new_closures;
     std::unordered_set<std::string> seen_closures;
-    const auto collect_closures = [&](const std::vector<std::string>& lines) {
+    const auto collect_closures = [&](const std::vector<std::string_view>& lines) {
         for (const auto& line : lines) {
             for_each_generated_token(line, "$closure.", [&](size_t begin, size_t end) {
                 const std::string token(line.substr(begin, end - begin));
@@ -4515,67 +4524,34 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     for (size_t i = 0; i < new_closures.size(); ++i)
         closure_mapping.emplace(new_closures[i], old_changed_closures[i]);
 
-    ParsedFrontendKir result;
-    result.segments.reserve(base.segments.size() + new_closures.size());
-    std::unordered_set<std::string> old_closure_set(
-        old_changed_closures.begin(), old_changed_closures.end());
-    const auto remap_segment = [&](const FrontendKirSegment& cached,
-                                   const FrontendKirSegment& fresh) {
+    std::unordered_map<std::string, std::string> new_closure_for;
+    for (const auto& [fresh, cached] : closure_mapping)
+        new_closure_for.emplace(cached, fresh);
+    output.reserve(base_kir.size());
+    const auto append_segment = [&](const FrontendKirSegment& cached,
+                                    const FrontendKirSegment& fresh) {
         const auto temps = temporary_mapping(cached.lines, fresh.lines);
-        FrontendKirSegment replacement;
-        replacement.function = true;
-        replacement.name = cached.name;
-        replacement.lines.reserve(fresh.lines.size());
         for (const auto& line : fresh.lines) {
             auto text = replace_closure_tokens(line, closure_mapping);
             if (!temps.empty()) text = replace_generated_tokens(text, "$tmp.", temps);
-            replacement.lines.push_back(std::move(text));
+            output += text;
+            output.push_back('\n');
         }
-        return replacement;
     };
-    bool inserted_closures = false;
     for (const auto& segment : base.segments) {
-        if (!segment.function) {
-            result.segments.push_back(segment);
+        if (segment.function && old_changed_functions.contains(segment.name)) {
+            append_segment(segment, changed.segments[changed.blocks.at(segment.name)]);
             continue;
         }
-        if (old_changed_functions.contains(segment.name)) {
-            const auto found = changed.blocks.find(segment.name);
-            if (found == changed.blocks.end()) {
-                error = "new KIR is missing function `" + segment.name + "`";
-                return false;
-            }
-            result.segments.push_back(remap_segment(segment, changed.segments[found->second]));
+        if (const auto closure = new_closure_for.find(segment.name); closure != new_closure_for.end()) {
+            append_segment(segment, changed.segments[changed.blocks.at(closure->second)]);
             continue;
         }
-        if (old_closure_set.contains(segment.name)) {
-            if (!inserted_closures) {
-                for (const auto& closure : new_closures) {
-                    const auto found = changed.blocks.find(closure);
-                    if (found == changed.blocks.end()) {
-                        error = "new KIR is missing closure `" + closure + "`";
-                        return false;
-                    }
-                    const auto cached = base.blocks.find(closure_mapping.at(closure));
-                    if (cached == base.blocks.end()) {
-                        error = "cached closure `" + closure_mapping.at(closure) + "` is missing";
-                        return false;
-                    }
-                    result.segments.push_back(
-                        remap_segment(base.segments[cached->second],
-                                      changed.segments[found->second]));
-                }
-                inserted_closures = true;
-            }
-            continue;
+        for (const auto line : segment.lines) {
+            output += line;
+            output.push_back('\n');
         }
-        result.segments.push_back(segment);
     }
-    if (!new_closures.empty() && !inserted_closures) {
-        error = "cached changed-package closures were not found in base KIR";
-        return false;
-    }
-    output = render_frontend_kir(result);
     return true;
 }
 
