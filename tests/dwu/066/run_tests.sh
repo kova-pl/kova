@@ -37,6 +37,7 @@ trap cleanup EXIT
 mkdir -p "$scratch/root/data/nested" "$scratch/root/move-dir" "$scratch/outside"
 printf 'hello' >"$scratch/root/data/hello.txt"
 printf 'original' >"$scratch/root/move-dir/input"
+touch "$scratch/root/data/nested/zero-size"
 touch "$scratch/root/data/write-only"
 chmod 200 "$scratch/root/data/write-only"
 printf 'outside\n' >"$scratch/outside/secret.txt"
@@ -49,7 +50,7 @@ case "$(uname -s)" in
     *) printf 'unsupported host\n' >&2; exit 1 ;;
 esac
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
-    -Dreaddir=dwu066_readdir "${syscall_hooks[@]}" \
+    -Dreaddir=dwu066_readdir -Dpread=dwu066_pread "${syscall_hooks[@]}" \
     -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
     -c "$here/test_hooks.c" -o "$scratch/test_hooks.o"

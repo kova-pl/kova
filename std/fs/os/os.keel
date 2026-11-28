@@ -33,7 +33,6 @@ import std.internal.rt.{
 import std.path.components.{Component, PathStyle, PathView}
 
 extern "c" fn close(fd: i32) -> i32
-extern "c" fn pread(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> i64
 extern "c" fn fsync(fd: i32) -> i32
 extern "c" fn keel_cap_require(bit: u64) -> bool
 
@@ -54,6 +53,7 @@ extern "c" fn keel_confined_fs_open_file(
     truncate: bool,
 ) -> i32
 extern "c" fn keel_confined_fs_write_at(fd: i32, data: *mut u8, count: i64, offset: i64) -> i64
+extern "c" fn keel_confined_fs_read_at(fd: i32, data: *mut u8, count: i64, offset: i64) -> i64
 extern "c" fn keel_confined_fs_file_size(fd: i32) -> i64
 extern "c" fn keel_confined_fs_metadata(root: i32, path: String, size: *mut u8) -> i32
 extern "c" fn keel_confined_fs_create_dir(root: i32, path: String) -> i32
@@ -435,14 +435,6 @@ impl OsFs {
         return Ok(stream)
     }
 
-    fn file_size(fd: i32) -> Result[i64, FsError] {
-        let size = unsafe { keel_confined_fs_file_size(fd) }
-        if size < 0 {
-            return Err(os_error(errno_read()))
-        }
-        return Ok(size)
-    }
-
     fn remove(self, path: PathView, directory: bool) -> Result[void, FsError] {
         if !self.is_active() {
             return Err(FsError.Closed)
@@ -763,9 +755,11 @@ impl Fs for OsFs {
         let count = if max_bytes == 0 {
             0
         } else {
-            let size = try OsFs.file_size(handle.fd)
-            let available = if start < size { size - start } else { 0 }
-            if max_bytes < available { max_bytes } else { available }
+            // Use st_size as an allocation hint. Virtual files can report
+            // zero bytes, and a regular file can grow before the read.
+            let size = unsafe { keel_confined_fs_file_size(handle.fd) }
+            let hint = if start < size { size - start } else { 65536 }
+            if max_bytes < hint { max_bytes } else { hint }
         }
         let buffer = Bytes.owned_with_capacity(count) catch |_| {
             return Err(FsError.LimitExceeded)
@@ -773,11 +767,12 @@ impl Fs for OsFs {
         if count == 0 {
             return Ok(buffer)
         }
-        let address = buffer.as_mut_ptr()
-        let mut received = unsafe { pread(handle.fd, address, count as usize, start) }
-        while received < 0 && errno_read() == 4 {
-            received = unsafe { pread(handle.fd, address, count as usize, start) }
-        }
+        let received = unsafe { keel_confined_fs_read_at(
+            handle.fd,
+            buffer.as_mut_ptr(),
+            count,
+            start,
+        ) }
         if received < 0 {
             let status = errno_read()
             buffer.destroy()

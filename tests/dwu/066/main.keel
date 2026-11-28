@@ -3,6 +3,7 @@
 package tests.dwu_066
 
 import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_i64}
 import std.fs.capability.{
     Dir,
     File,
@@ -14,9 +15,10 @@ import std.fs.capability.{
 }
 import std.fs.os.{OsFs}
 import std.mem.{ArenaMgr, MemManager, QuotaArenaMgr}
-import std.os.{env_get}
+import std.os.{env_get, pid}
 import std.path.components.{PathView}
 
+extern "c" fn dwu066_read_zero_size_fixture() -> void
 extern "c" fn dwu066_fail_next_readdir() -> void
 extern "c" fn dwu066_occupy_next_rename() -> void
 extern "c" fn dwu066_move_next_open_parent() -> void
@@ -534,6 +536,49 @@ fn check_owned_reads(fs: OsFs) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_zero_size_read(fs: OsFs) -> Result[void, FsError] {
+    let path = PathView.posix("data/nested/zero-size")
+    let metadata = try fs.metadata(path, false)
+    assert_eq(metadata.len, 0)
+    let file = try fs.open(path, OpenOptions.read_only())
+    defer fs.close_file(file) catch |_| {}
+    unsafe { dwu066_read_zero_size_fixture() }
+    let empty = try fs.read_at(file, 2, 0)
+    defer empty.destroy()
+    assert_eq(empty.len(), 0)
+    let data = try fs.read_at(file, 2, 3)
+    defer data.destroy()
+    assert_eq(data.len(), 3)
+    assert_eq(data.capacity() <= 3, true)
+    let text = data.to_str() catch |_| { return Err(FsError.Io) }
+    assert_eq(text, "234")
+    let eof = try fs.read_at(file, 2, 3)
+    defer eof.destroy()
+    assert_eq(eof.len(), 0)
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn check_proc_read() -> Result[void, FsError] {
+    let fs = try OsFs.rooted("/proc")
+    defer fs.destroy()
+    let path = fmt_i64(pid()) ++ "/status"
+    let metadata = try fs.metadata(PathView.posix(path), false)
+    assert_eq(metadata.len, 0)
+    let file = try fs.open(PathView.posix(path), OpenOptions.read_only())
+    defer fs.close_file(file) catch |_| {}
+    let data = try fs.read_at(file, 0, 5)
+    defer data.destroy()
+    let text = data.to_str() catch |_| { return Err(FsError.Io) }
+    assert_eq(text, "Name:")
+    return Ok(void)
+}
+
+@cfg(target_os: "macos")
+fn check_proc_read() -> Result[void, FsError] {
+    return Ok(void)
+}
+
 fn check_mutation_boundary(fs: OsFs) -> Result[void, FsError] {
     expect_error(fs.create_dir(PathView.posix("data/new-dir")), FsError.Unsupported)
     expect_error(
@@ -580,6 +625,8 @@ fn run(root: String) -> Result[void, FsError] {
     try check_backend_lifetime(root)
     try check_allocator_reentry(fs, root)
     try check_owned_reads(fs)
+    try check_zero_size_read(fs)
+    try check_proc_read()
     try check_mutation_boundary(fs)
     return Ok(void)
 }

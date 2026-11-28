@@ -230,6 +230,13 @@ int32_t keel_confined_fs_open_dir(int32_t root, const char *path) {
     return resolve(root, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
+int64_t keel_confined_fs_read_at(int32_t fd, uint8_t *data, int64_t count, int64_t offset) {
+    ssize_t received;
+    do { received = pread(fd, data, (size_t)count, offset); }
+    while (received < 0 && errno == EINTR);
+    return received;
+}
+
 int64_t keel_confined_fs_write_at(int32_t fd, const uint8_t *data, int64_t count, int64_t offset) {
     int64_t written = 0;
     while (written < count) {

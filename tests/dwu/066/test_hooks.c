@@ -20,6 +20,21 @@ static bool yielded_entry;
 static bool occupy_rename;
 static bool move_parent;
 
+static bool read_zero_size_fixture;
+
+void dwu066_read_zero_size_fixture(void) {
+    read_zero_size_fixture = true;
+}
+
+ssize_t dwu066_pread(int fd, void *data, size_t count, off_t offset) {
+    if (!read_zero_size_fixture) return pread(fd, data, count, offset);
+
+    read_zero_size_fixture = false;
+    assert(count == 3 && offset == 2);
+    memcpy(data, "234", count);
+    return (ssize_t)count;
+}
+
 void dwu066_fail_next_readdir(void) {
     fail_readdir = true;
     yielded_entry = false;
