@@ -218,11 +218,12 @@ struct FileStatKey {
     uint64_t inode = 0;
     uint64_t size = 0;
     uint64_t mtime_ns = 0;
+    uint64_t ctime_ns = 0; // Zero when inode change time is unavailable.
 
     auto operator<=>(const FileStatKey&) const = default;
 };
 
-// Persistent `(device, inode, size, mtime_ns) -> blake3` index. A hit avoids the
+// Persistent `(device, inode, size, mtime_ns, ctime_ns) -> blake3` index. A hit avoids the
 // full-file BLAKE3 read while still handing genuine content hashes to ActionKey.
 class WorkspaceHashIndex {
 public:

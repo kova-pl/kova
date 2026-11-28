@@ -178,8 +178,11 @@ void test_zones(const Commands& cmd) {
     const auto cold_json = build();
     const auto cold = keel::sema::JsonReader(cold_json).read();
     io = cold.at("cache_io");
-    check(fs::is_regular_file(output) && fs::is_regular_file(zones.local_cache / "stat-index.v1") &&
-          !fs::exists(project / ".keel-cache"), "build delivers output and routes frontend state off workspace");
+    check(fs::is_regular_file(output) && !fs::exists(project / ".keel-cache"),
+          "build delivers output and keeps frontend state off workspace");
+#ifndef _WIN32
+    check(fs::is_regular_file(zones.local_cache / "stat-index.v2"), "build persists the workspace stat index");
+#endif
     check(io.at("io_profile").text() == "network-low-io" &&
           io.at("source_files_read").number<uint64_t>().value_or(0) > 0 &&
           io.at("stat_count").number<uint64_t>().value_or(0) > 0 &&
@@ -284,10 +287,30 @@ void test_atomic_and_hash(const fs::path& root) {
     check(index.save(error), error);
     auto reopened = WorkspaceHashIndex::for_local_cache(root / "index");
     check(reopened.load(error), error);
+#ifndef _WIN32
+    std::this_thread::sleep_for(3100ms); // Let both mtime and ctime settle.
+#endif
     for (int i = 0; i < 10; ++i)
         check(reopened.hash_file(source, error) == blake3_hex("bbbb"), error);
+#ifdef _WIN32
+    check(reopened.full_reads() == 10 && reopened.hits() == 0,
+          "without change metadata, settled sources still get hashed");
+#else
     check(reopened.full_reads() == 0 && reopened.hits() == 10 && reopened.stat_count() == 10,
           "settled sources hit the persistent stat index");
+#endif
+    const auto settled_mtime = fs::last_write_time(source);
+    write(source, "cccc");
+    fs::last_write_time(source, settled_mtime);
+    check(fs::last_write_time(source) == settled_mtime && !reopened.lookup(source) &&
+              reopened.hash_file(source, error) == blake3_hex("cccc"),
+          "a same-size edit restoring a settled mtime invalidates the cached hash");
+
+    const auto old_index_path = root / "index/stat-index.v1";
+    write(old_index_path, "stat-index.v1\n");
+    WorkspaceHashIndex old_index(old_index_path);
+    check(reopened.index_path() != old_index_path && !old_index.load(error),
+          "legacy rows without change metadata cannot populate the stat index");
 
     WorkspaceDirectoryIndex listing;
     check(listing.may_contain(source) && !listing.may_contain(source.parent_path() / "absent.keel"),

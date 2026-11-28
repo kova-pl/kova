@@ -1182,7 +1182,7 @@ constexpr std::string_view kRecordHeaderV3 = "keel.action.v3";
 constexpr std::string_view kEarlyRecordHeader = "keel.early.v1";
 constexpr std::string_view kUsedSymbolsMarker = "@used-symbols";
 constexpr auto kRecordMode = fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read;
-constexpr std::string_view kStatIndexHeader = "stat-index.v1";
+constexpr std::string_view kStatIndexHeader = "stat-index.v2";
 constexpr std::string_view kStepDagSnapshot = "step_dag.v1";
 
 bool valid_digest(std::string_view key) {
@@ -1329,6 +1329,7 @@ bool stat_file_key(const fs::path& file, FileStatKey& key, std::string& error) {
     key.inode = static_cast<uint64_t>(info.st_ino);
     key.size = static_cast<uint64_t>(info.st_size);
     key.mtime_ns = static_cast<uint64_t>(info.st_mtime) * 1'000'000'000ull;
+    // The CRT's st_ctime describes creation time on Windows.
 #else
     struct stat info {};
     if (::stat(file.c_str(), &info) != 0) {
@@ -1345,19 +1346,24 @@ bool stat_file_key(const fs::path& file, FileStatKey& key, std::string& error) {
 #if defined(__APPLE__)
     key.mtime_ns = static_cast<uint64_t>(info.st_mtimespec.tv_sec) * 1'000'000'000ull +
                    static_cast<uint64_t>(info.st_mtimespec.tv_nsec);
+    key.ctime_ns = static_cast<uint64_t>(info.st_ctimespec.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_ctimespec.tv_nsec);
 #else
     key.mtime_ns = static_cast<uint64_t>(info.st_mtim.tv_sec) * 1'000'000'000ull +
                    static_cast<uint64_t>(info.st_mtim.tv_nsec);
+    key.ctime_ns = static_cast<uint64_t>(info.st_ctim.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_ctim.tv_nsec);
 #endif
 #endif
     return true;
 }
 
-bool settled_timestamp(uint64_t mtime_ns) {
+bool settled_stat_key(const FileStatKey& key) {
     using namespace std::chrono;
     const auto cutoff = duration_cast<nanoseconds>(system_clock::now().time_since_epoch() -
                                                    seconds(3)).count();
-    return cutoff > 0 && mtime_ns < static_cast<uint64_t>(cutoff);
+    return cutoff > 0 && key.ctime_ns != 0 &&
+           std::max(key.mtime_ns, key.ctime_ns) < static_cast<uint64_t>(cutoff);
 }
 
 bool stat_size_matches(const fs::path& path, std::optional<uint64_t> expected, std::string& error) {
@@ -2380,7 +2386,7 @@ std::optional<FileStatKey> WorkspaceHashIndex::stat_file(const fs::path& file, s
 std::optional<std::string> WorkspaceHashIndex::lookup(const std::filesystem::path& file) const {
     std::string error;
     const auto key = stat_file(file, error);
-    if (!key || !settled_timestamp(key->mtime_ns)) return std::nullopt;
+    if (!key || !settled_stat_key(*key)) return std::nullopt;
     std::lock_guard lock(mutex_);
     const auto found = entries_.find(*key);
     if (found == entries_.end() || found->second.path != normalize_cache_path(file.string()))
@@ -2398,7 +2404,7 @@ std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::
         {
             std::lock_guard lock(mutex_);
             const auto found = entries_.find(*before);
-            if (settled_timestamp(before->mtime_ns) && found != entries_.end() &&
+            if (settled_stat_key(*before) && found != entries_.end() &&
                 found->second.path == path) {
                 ++hits_;
                 return found->second.digest;
@@ -2410,11 +2416,11 @@ std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::
         auto after = stat_file(file, stat_error);
         if (const auto* forced = env_value("KEEL_TEST_FORCE_TORN_READ");
             attempt == 0 && forced && std::string_view(forced) == "1" && after)
-            after->mtime_ns ^= 1;
+            after->ctime_ns ^= 1;
         if (after != before) continue;
         if (!error.empty()) return std::nullopt;
         auto digest = blake3_hex(bytes);
-        {
+        if (before->ctime_ns != 0) {
             std::lock_guard lock(mutex_);
             const auto found = entries_.find(*before);
             if (found == entries_.end() || found->second.path != path || found->second.digest != digest) {
@@ -2443,7 +2449,7 @@ std::string WorkspaceHashIndex::hash_file_or_throw(const std::filesystem::path& 
 void WorkspaceHashIndex::remember(const std::filesystem::path& file, std::string digest) {
     FileStatKey key;
     std::string error;
-    if (!stat_file_key(file, key, error)) return;
+    if (!stat_file_key(file, key, error) || key.ctime_ns == 0) return;
     std::lock_guard lock(mutex_);
     entries_[key] = {key, std::move(digest), normalize_cache_path(file.string())};
     ++revision_;
@@ -2470,7 +2476,8 @@ bool WorkspaceHashIndex::load(std::string& error) {
         Entry entry;
         std::string digest;
         if (!(fields >> entry.key.device >> entry.key.inode >> entry.key.size >> entry.key.mtime_ns >>
-              digest >> std::ws) || !valid_digest(digest)) {
+              entry.key.ctime_ns >> digest >> std::ws) || entry.key.ctime_ns == 0 ||
+            !valid_digest(digest)) {
             error = "invalid stat index entry";
             return false;
         }
@@ -2497,7 +2504,7 @@ bool WorkspaceHashIndex::save(std::string& error) const {
         snapshot = revision_;
         for (const auto& [key, entry] : entries_) {
             output << key.device << ' ' << key.inode << ' ' << key.size << ' ' << key.mtime_ns << ' '
-                   << entry.digest << ' ' << entry.path << '\n';
+                   << key.ctime_ns << ' ' << entry.digest << ' ' << entry.path << '\n';
         }
     }
     // Serialize saves so an older snapshot cannot overtake a newer one.
