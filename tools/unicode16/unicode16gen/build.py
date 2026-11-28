@@ -8,7 +8,7 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
-from .manifest import InputManifest
+from .manifest import InputManifest, REQUIRED_BUILD_INPUT_PATHS
 
 
 UNICODE_VERSION = "16.0.0"
@@ -622,6 +622,13 @@ def _load_compositions(
 
 def build_tables(input_manifest: InputManifest) -> BuildResult:
     """Parse all pinned inputs into canonical, sorted lookup tables."""
+    pinned_paths = {pin.path for pin in input_manifest.sources}
+    missing = sorted(REQUIRED_BUILD_INPUT_PATHS - pinned_paths)
+    if missing:
+        raise Unicode16BuildError(
+            "input manifest is missing required UCD source pins: " + ", ".join(missing)
+        )
+
     data_root = input_manifest.data_root
     aliases = _load_aliases(data_root)
     (

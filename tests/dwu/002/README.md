@@ -10,6 +10,7 @@ bash tests/dwu/002/run_tests.sh
 The suite verifies:
 
 - every vendored UCD input against its SHA-256 pin;
+- rejection of an input manifest that omits a source consumed by the builder;
 - byte-identical output across repeated runs, reversed input-manifest order,
   different process hash seeds, and an in-place rerun of read-only outputs;
 - the exact stable dataset SHA-256 and its documented hash recipe;
