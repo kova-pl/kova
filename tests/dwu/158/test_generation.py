@@ -175,6 +175,37 @@ class BindingContentTests(support.ToolTestCase):
             "wasi:cli/stdout@0.2.0#get-stdout",
         )
 
+    def test_command_terminal_imports_match_wasi_0_2_0(self) -> None:
+        slug = "wasi-cli-command-0.2.0"
+        document = self.handles(slug)
+        resources = {item["id"]: item for item in document["resources"]}
+        functions = {item["component_id"]: item for item in document["functions"]}
+        header = self.files[f"{slug}/bindings.h"].decode("utf-8")
+        imports = self.files[f"{slug}/imports.keel"].decode("utf-8")
+
+        for name in ("terminal-input", "terminal-output"):
+            interface_id = InterfaceId.parse(f"wasi:cli/{name}@0.2.0")
+            interface = self.registry.interfaces[interface_id]
+            self.assertEqual([(item.name, item.kind) for item in interface.types], [(name, "resource")])
+            self.assertFalse(interface.functions)
+            resource = resources[f"{interface_id}#{name}"]
+            self.assertEqual(resource["methods"], [])
+            self.assertIn(resource["own"]["drop"], header)
+
+        for stream, resource in (
+            ("stdin", "terminal-input"),
+            ("stdout", "terminal-output"),
+            ("stderr", "terminal-output"),
+        ):
+            getter = functions[f"wasi:cli/terminal-{stream}@0.2.0#get-terminal-{stream}"]
+            self.assertEqual(getter["wit_result"], f"option<{resource}>")
+            self.assertIn(getter["c_symbol"], header)
+            self.assertIn(getter["c_symbol"], imports)
+
+        for method in ("set_raw_mode", "get_terminal_size"):
+            self.assertNotIn(method, header)
+            self.assertNotIn(method, imports)
+
     def test_filesystem_bindings_match_wasi_0_2_0(self) -> None:
         slug = "wasi-cli-command-0.2.0"
         functions = {item["id"]: item for item in self.handles(slug)["functions"]}
