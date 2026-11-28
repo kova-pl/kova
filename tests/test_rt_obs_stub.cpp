@@ -522,8 +522,12 @@ void concurrent_ring() {
 
 void in_flight_plan_reuse() {
     Clock clock;
-    const auto cfg = config_for(clock);
+    auto cfg = config_for(clock);
+    cfg.ring_capacity = 32768;
     auto stub = init(cfg);
+    CHECK(keel_obs_emit(stub.get(), 0, event(111)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub.get(), 0);
+    CHECK(clock.reads.load() == 0);
     const auto old = open(stub, cfg, 61);
     std::thread producer([&] {
         Clock::pause = true;
@@ -538,11 +542,20 @@ void in_flight_plan_reuse() {
     clock.resume.store(true);
     clock.resume.notify_one();
     producer.join();
+    const auto reads = clock.reads.load();
+    CHECK(keel_obs_emit(stub.get(), 0, event(333)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub.get(), 0);
+    CHECK(clock.reads.load() == reads);
+    CHECK(keel_obs_health(stub.get(), 0) == KEEL_OBS_CLOSED);
 
     const auto fresh = open(stub, cfg, 62);
     CHECK(fresh.lease_id == old.lease_id + 1);
     auto page = poll_request(cfg, fresh.lease_id);
     CHECK(page.call(stub) == KEEL_OBS_OK && page.body.page.count == 0);
+    CHECK(keel_obs_emit(stub.get(), 1, event(444)) == KEEL_OBS_EMIT_RECORDED);
+    page = poll_request(cfg, fresh.lease_id, 1);
+    CHECK(page.call(stub) == KEEL_OBS_OK && page.body.page.count == 1);
+    CHECK(page.body.page.records[0].entity_id == 444);
 }
 
 #ifndef _WIN32
