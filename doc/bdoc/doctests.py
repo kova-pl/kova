@@ -1,5 +1,7 @@
 """Extract and verify examples with the existing Keel doctest tools."""
 
+from collections import defaultdict
+from hashlib import sha256
 import math
 from pathlib import Path
 import subprocess
@@ -15,7 +17,7 @@ from .schema import (
 from .sources import point
 
 SUFFIXES = {".keel", ".markdown", ".md"}
-RUNNER = Path(__file__).resolve().parents[2] / "tools/doc/doctest/run.py"
+RUNNER = Path(__file__).with_name("_doctest_runner.py").resolve()
 
 
 def extract_examples(sources, files, ranges):
@@ -50,18 +52,34 @@ def diagnostic_location(sources, item):
         return None
 
 
-def verify_examples(sources, examples, *, compiler, timeout):
+def verify_examples(sources, examples, package_roots, *, compiler, timeout):
     require(type(timeout) in (int, float) and 0 < timeout < math.inf,
             "doctest timeout must be finite and positive")
     if not examples:
         return
     locations = {example_key(example): example for example in examples}
     require(len(locations) == len(examples), "duplicate doctest locations")
-    files = sorted({path for path, _, _ in locations})
-    command = [sys.executable, "-B", str(RUNNER), "--json", "--timeout", str(timeout)]
+    groups = defaultdict(dict)
+    for location, example in locations.items():
+        groups[package_roots[location[0]]][location] = example
+    command = [sys.executable, "-B", str(RUNNER), "--timeout", str(timeout)]
     if compiler is not None:
         command.extend(["--compiler", str(compiler)])
-    command.extend(str(sources.root / path) for path in files)
+
+    results = []
+    for package_root in sorted(groups, key=lambda root: str(root or "")):
+        locations = groups[package_root]
+        files = sorted({path for path, _, _ in locations})
+        group_command = command.copy()
+        if package_root is not None:
+            group_command.extend(["--package-root", str(package_root)])
+        group_command.extend(str(sources.root / path) for path in files)
+        results.extend(verify_group(sources, locations, group_command))
+    for example, result in results:
+        example["result"] = result
+
+
+def verify_group(sources, locations, command):
     process = subprocess.run(command, capture_output=True, check=False)
     if process.returncode not in (0, 1):
         raise BundleError("doctest runner failed: " + process.stderr.decode("utf-8", "replace").strip())
@@ -71,7 +89,9 @@ def verify_examples(sources, examples, *, compiler, timeout):
         for item in report["examples"]:
             path = sources.normalize(item["file"])
             example = locations.pop((path, item["line"], item["column"]))
-            for field in ("mode", "isolation", "expected"):
+            digest = sha256(example["code"].encode("utf-8")).hexdigest()
+            require(item["code_sha256"] == digest, f"doctest code changed after extraction: {example['id']}")
+            for field in ("mode", "isolation", "expected", "error"):
                 require(item[field] == example[field], "doctest report options disagree with extraction")
             diagnostics = []
             for diagnostic in item["diagnostics"]:
@@ -82,7 +102,7 @@ def verify_examples(sources, examples, *, compiler, timeout):
             require(status in {"passed", "failed", "skipped"}, "invalid doctest report status")
             counts[status] += 1
             counts["checked"] += status != "skipped"
-            example["result"] = {"status": status, "diagnostics": sorted(diagnostics, key=diagnostic_key)}
+            yield example, {"status": status, "diagnostics": sorted(diagnostics, key=diagnostic_key)}
         require(not locations and report["summary"] == counts
                 and process.returncode == int(counts["failed"] > 0),
                 "doctest report did not account for every extracted example")

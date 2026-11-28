@@ -1,5 +1,6 @@
 """Validation for the versioned .bdoc payload."""
 
+from bisect import bisect_left
 from collections import defaultdict
 import re
 
@@ -65,12 +66,6 @@ def validate_span(span):
     require(all(type(value) is int and 1 <= value <= MAX_COORDINATE
                 for value in coordinates), "source span coordinates are out of bounds")
     require(coordinates[:2] <= coordinates[2:], "source span ends before it starts")
-
-
-def contains(outer, inner):
-    return (outer["rel_path"] == inner["rel_path"]
-            and positions(outer)[:2] <= positions(inner)[:2]
-            and positions(inner)[2:] <= positions(outer)[2:])
 
 
 def identity_name(name):
@@ -187,25 +182,50 @@ def diagnostic_key(diagnostic):
             diagnostic["code"] is not None, diagnostic["code"] or "")
 
 
+class _DocRangeIndex:
+    """Index one file's ranges by priority, with a max-end tree for containment."""
+
+    def __init__(self, entries):
+        entries.sort()
+        self._starts = [start for start, _, _ in entries]
+        self._ids = [symbol_id for _, _, symbol_id in entries]
+        self._size = 1 << (len(entries) - 1).bit_length()
+        self._max_ends = [(0, 0)] * (2 * self._size)
+        for index, (_, end, _) in enumerate(entries, self._size):
+            self._max_ends[index] = end
+        for node in range(self._size - 1, 0, -1):
+            self._max_ends[node] = max(self._max_ends[node * 2], self._max_ends[node * 2 + 1])
+
+    def owner(self, span):
+        line, col, end_line, end_col = positions(span)
+        first = bisect_left(self._starts, (-line, -col))
+        end = (end_line, end_col)
+
+        # Search the eligible suffix in priority order. A subtree whose latest
+        # end falls short cannot contain the example, so each lookup is O(log n).
+        def find(node, left, right):
+            if right <= first or self._max_ends[node] < end:
+                return None
+            if right - left == 1:
+                return self._ids[left]
+            middle = (left + right) // 2
+            return find(node * 2, left, middle) or find(node * 2 + 1, middle, right)
+
+        return find(1, 0, self._size)
+
+
 def doc_ranges(symbols):
-    """Index documentation ranges by file, with inner ranges first."""
     by_file = defaultdict(list)
     for symbol in symbols:
         if span := symbol["doc_span"]:
-            by_file[span["rel_path"]].append(symbol)
-
-    def priority(symbol):
-        line, col, end_line, end_col = positions(symbol["doc_span"])
-        return -line, -col, end_line, end_col, symbol["id"]
-
-    for entries in by_file.values():
-        entries.sort(key=priority)
-    return by_file
+            line, col, end_line, end_col = positions(span)
+            by_file[span["rel_path"]].append(((-line, -col), (end_line, end_col), symbol["id"]))
+    return {path: _DocRangeIndex(entries) for path, entries in by_file.items()}
 
 
 def example_owner(span, ranges):
-    return next((item["id"] for item in ranges.get(span["rel_path"], ())
-                 if contains(item["doc_span"], span)), None)
+    index = ranges.get(span["rel_path"])
+    return index.owner(span) if index is not None else None
 
 
 def validate_examples(records, symbols):

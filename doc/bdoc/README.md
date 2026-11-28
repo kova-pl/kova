@@ -41,7 +41,7 @@ include additional Keel or Markdown files.
 
 ```json
 {
-  "doctest_files": ["alpha/guide.md"],
+  "doctest_files": ["alpha/guide.md", {"path": "guides/tutorial.md", "package_root": "alpha"}],
   "packages": [
     {
       "name": "alpha",
@@ -84,7 +84,10 @@ one-based lines and UTF-8 byte columns with an exclusive end. The builder
 validates endpoints against the source text.
 
 The builder scans `.keel`, `.md` and `.markdown` files named by symbol spans
-or `doctest_files`. An example belongs to the symbol whose `doc_span`
+or `doctest_files`. Use a path string for automatic package discovery or an
+object with `path` and `package_root` to select the package for a file. The
+package root must be inside the checkout and contain `keel.mod`. Use `.` for
+a package at the checkout root. An example belongs to the symbol whose `doc_span`
 contains it. When spans overlap, the latest start wins, then the earliest
 end, then the canonical symbol ID. Standalone examples remain available
 through the unfiltered example view.
@@ -102,10 +105,11 @@ python3 -B -m doc.bdoc --input site.json --source-root /path/to/checkout \
 ```
 
 The extractor retains example code, including hidden setup lines, and source
-locations. The optional verification step runs the existing
-`tools/doc/doctest/run.py` with native Stage-1 `keelc`, using its package
-discovery, timeouts and isolation modes. Use process-isolated fences for
-trusted examples that should run as native executables. See the runner's
+locations. The optional verification step uses the runner in
+`tools/doc/doctest/run.py` with native Stage-1 `keelc`. It groups files by
+package root and checks the SHA-256 of the code read by the runner before
+attaching results. A code mismatch aborts the build. Use process-isolated
+fences for trusted examples that should run as native executables. See the runner's
 [mode and compiler documentation](../../tools/doc/doctest/README.md).
 
 The result is `null` until verification runs. Verified examples record

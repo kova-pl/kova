@@ -15,16 +15,28 @@ class SourceTree:
         self._texts = {}
         self._lines = {}
 
-    def normalize(self, path):
+    def _resolve(self, path, *, allow_root=False):
         require(isinstance(path, str), "source path must be a string")
-        relative_path(path[1:] if path.startswith("/") else path)
+        if not (allow_root and path in {".", "/"}):
+            relative_path(path[1:] if path.startswith("/") else path)
         try:
             resolved = (self.root / path).resolve(strict=True)
         except (OSError, RuntimeError) as error:
             raise BundleError(f"cannot resolve source path {path!r}: {error}") from error
         require(resolved.is_relative_to(self.root), f"source path escapes checkout: {path!r}")
+        return resolved
+
+    def normalize(self, path):
+        resolved = self._resolve(path)
         require(resolved.is_file(), f"source path is not a file: {path!r}")
         return relative_path(resolved.relative_to(self.root).as_posix())
+
+    def package_root(self, path):
+        resolved = self._resolve(path, allow_root=True)
+        require(resolved.is_dir() and (resolved / "keel.mod").is_file(),
+                f"doctest package root must contain keel.mod: {path!r}")
+        self.normalize(str(resolved / "keel.mod"))
+        return resolved
 
     def text(self, path):
         if path not in self._texts:

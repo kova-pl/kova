@@ -11,13 +11,15 @@ from unittest.mock import patch
 
 from doc.bdoc import Bundle, BundleError, build_bundle
 from doc.bdoc.bundle import encode_json
+from doc.bdoc.schema import doc_ranges, example_owner, positions
 from tools.doc.site_render import render_site
 
 
 ALPHA = "alpha/src/lib.keel"
 PARTS = "alpha/src/parts.keel"
 BETA = "beta/src/lib.keel"
-GUIDE = "beta/guide.md"
+GUIDE = "guides/beta.md"
+ALPHA_GUIDE = "guides/alpha.md"
 ANSWER = "symbol:fn:alpha/core/answer"
 RESPONSE = "symbol:struct:beta/api/Response"
 SOURCES = {
@@ -52,8 +54,14 @@ pub struct Response {
 }
 """,
     GUIDE: """> - ```keel,no_run
+>   import beta
 >   let status: i64 = 200
 >   ```
+""",
+    ALPHA_GUIDE: """```keel,no_run
+import alpha
+let result: i64 = answer()
+```
 """,
 }
 
@@ -80,7 +88,11 @@ def make_checkout(root, *, shuffled=False, absolute=False):
 
     document = {
         "site_name": "Bundle fixtures",
-        "doctest_files": [source(GUIDE), source(PARTS), source(ALPHA)],
+        "doctest_files": [
+            {"path": source(GUIDE), "package_root": source("beta")},
+            {"path": source(ALPHA_GUIDE), "package_root": source("alpha")},
+            source(GUIDE), source(PARTS), source(ALPHA),
+        ],
         "packages": [
             {"name": "alpha", "doc": "Alpha package.", "modules": [
                 {"name": "core", "imports": {"wire": "beta.api"}, "symbols": [
@@ -166,13 +178,14 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(example["mode"], "run")
         self.assertEqual(example["isolation"], "process")
         self.assertEqual(example["result"], {"status": "passed", "diagnostics": []})
-        self.assertEqual([item["result"]["status"] for item in bundle.examples()], ["passed"] * 3)
+        self.assertEqual([item["result"]["status"] for item in bundle.examples()], ["passed"] * 4)
         compile_failure, = (item for item in bundle.examples() if item["mode"] == "compile_fail")
         self.assertEqual(compile_failure["expected"], "E0202")
         self.assertEqual(compile_failure["result"]["diagnostics"],
                          [{"code": "E0202", "source_span": span(ALPHA, 13, 25, 13, 25)}])
-        guide, = (item for item in bundle.examples() if item["symbol_id"] is None)
-        self.assertEqual(guide["source_span"], span(GUIDE, 2, 5, 2, 26))
+        alpha_guide, guide = (item for item in bundle.examples() if item["symbol_id"] is None)
+        self.assertEqual(alpha_guide["source_span"]["rel_path"], ALPHA_GUIDE)
+        self.assertEqual(guide["source_span"], span(GUIDE, 2, 5, 3, 26))
         self.assertEqual(guide["mode"], "no_run")
 
         reference, = bundle.references(ANSWER)
@@ -227,6 +240,86 @@ class BundleTests(unittest.TestCase):
             {"code": None, "source_span": span(bad, 2, 1, 2, 1)},
             {"code": "E0202", "source_span": span(bad, 2, 21, 2, 21)},
         ])
+
+    def test_rejects_verification_of_changed_code(self):
+        guide = self.root / GUIDE
+        text = guide.read_text(encoding="utf-8")
+        guide.write_text(text.replace("200", '"x"'), encoding="utf-8")
+        run = subprocess.run
+
+        def edit_before_verifying(command, **kwargs):
+            if str(guide) in command:
+                guide.write_text(text, encoding="utf-8")
+                result = run(command, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                report, = json.loads(result.stdout)["examples"]
+                self.assertEqual(report["status"], "passed")
+                return result
+            return run(command, **kwargs)
+
+        with patch("doc.bdoc.doctests.subprocess.run", side_effect=edit_before_verifying):
+            with self.assertRaisesRegex(BundleError, "doctest code changed after extraction"):
+                build_bundle(self.document, self.root, verify=True)
+
+    def test_rejects_invalid_doctest_package_roots(self):
+        (self.root / "outside").symlink_to(self.scratch, target_is_directory=True)
+        for root, message in (("../alpha", "invalid relative source path"),
+                              ("outside", "escapes checkout"),
+                              ("guides", "must contain keel.mod")):
+            with self.subTest(root=root), self.assertRaisesRegex(BundleError, message):
+                self.document["doctest_files"] = [{"path": GUIDE, "package_root": root}]
+                build_bundle(self.document, self.root)
+        self.document["doctest_files"] = [
+            {"path": GUIDE, "package_root": root} for root in ("alpha", "beta")
+        ]
+        with self.assertRaisesRegex(BundleError, "conflicting doctest package roots"):
+            build_bundle(self.document, self.root)
+
+    def test_example_owner_overlap_priority(self):
+        path = "overlap.md"
+        ranges = doc_ranges([
+            {"id": "outer", "doc_span": span(path, 1, 1, 11, 1)},
+            {"id": "wide", "doc_span": span(path, 2, 2, 8, 1)},
+            {"id": "second", "doc_span": span(path, 2, 2, 6, 1)},
+            {"id": "first", "doc_span": span(path, 2, 2, 6, 1)},
+            {"id": "later_column", "doc_span": span(path, 2, 3, 6, 1)},
+            {"id": "latest", "doc_span": span(path, 3, 1, 4, 1)},
+        ])
+        for example, owner in [
+            (span(path, 3, 1, 4, 1), "latest"),
+            (span(path, 3, 1, 5, 1), "later_column"),
+            (span(path, 2, 2, 6, 1), "first"),
+            (span(path, 2, 2, 6, 2), "wide"),
+            (span(path, 3, 1, 9, 1), "outer"),
+            (span(path, 3, 1, 12, 1), None),
+            (span("other.md", 3, 1, 4, 1), None),
+        ]:
+            with self.subTest(example=example):
+                self.assertEqual(example_owner(example, ranges), owner)
+
+    def test_many_disjoint_examples_roundtrip(self):
+        count = 10_000
+        path = "disjoint.md"
+        (self.root / path).write_text("```keel,no_run\nassert(true)\n```\n" * count, encoding="utf-8")
+        symbols = [
+            {"name": f"item_{index:05d}", "kind": "fn",
+             "source_span": span(path, 4 + 3 * index, 1, 4 + 3 * index, 1),
+             "doc_span": span(path, 1 + 3 * index, 1, 3 + 3 * index, 4)}
+            for index in range(count)
+        ]
+        document = {"packages": [{"name": "scale", "modules": [{"name": "core", "symbols": symbols}]}]}
+        span_reads = 0
+
+        def bounded_positions(span):
+            nonlocal span_reads
+            span_reads += 1
+            self.assertLessEqual(span_reads, 30 * count, "example ownership repeatedly scans documentation spans")
+            return positions(span)
+
+        with patch("doc.bdoc.schema.positions", new=bounded_positions):
+            bundle = Bundle.from_bytes(build_bundle(document, self.root).to_bytes())
+        self.assertEqual([example["symbol_id"] for example in bundle.examples()],
+                         [f"symbol:fn:scale/core/{symbol['name']}" for symbol in symbols])
 
     def test_corrupt_or_truncated_archive(self):
         data = build_bundle(self.document, self.root).to_bytes()

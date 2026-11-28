@@ -6,7 +6,7 @@ from tools.doc.site_model import build_site_from_mapping, symbol_page_id
 
 from .bundle import Bundle
 from .doctests import SUFFIXES, extract_examples, verify_examples
-from .schema import array, doc_ranges, kind_name, reference_key, require
+from .schema import array, doc_ranges, kind_name, record, reference_key, require
 from .sources import SourceTree
 
 
@@ -61,18 +61,25 @@ def build_bundle(document, source_root, *, verify=False, compiler=None, timeout=
                 "kind": link.kind,
             })
 
-    files = set()
-    for path in array(document.get("doctest_files", []), "doctest_files"):
-        path = sources.normalize(path)
+    files = {}
+    for entry in array(document.get("doctest_files", []), "doctest_files"):
+        if isinstance(entry, dict):
+            record(entry, "path package_root", "doctest file")
+            path = sources.normalize(entry["path"])
+            package_root = sources.package_root(entry["package_root"])
+            require(files.get(path) in (None, package_root), f"conflicting doctest package roots for {path!r}")
+            files[path] = package_root
+        else:
+            path = sources.normalize(entry)
+            files.setdefault(path, None)
         require(Path(path).suffix in SUFFIXES, f"unsupported doctest source {path!r}")
-        files.add(path)
     for symbol in symbols:
         for span in (symbol["source_span"], symbol["doc_span"]):
             if span and Path(span["rel_path"]).suffix in SUFFIXES:
-                files.add(span["rel_path"])
+                files.setdefault(span["rel_path"], None)
     examples = extract_examples(sources, files, doc_ranges(symbols))
     if verify:
-        verify_examples(sources, examples, compiler=compiler, timeout=timeout)
+        verify_examples(sources, examples, files, compiler=compiler, timeout=timeout)
 
     return Bundle({
         "site_name": model.site_name,
