@@ -1,6 +1,7 @@
 #include "keel/build/wasm_split.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <source_location>
@@ -407,12 +408,27 @@ void test_concurrent_apply() {
     std::erase(tools.lazy_packages, "route");
     std::erase_if(tools.rewrite_imports, [](const auto& rewrite) { return rewrite.target_package == "route"; });
 
+    const auto set_scratch = [](const char* path) {
+#ifdef _WIN32
+        check(_putenv_s("KEEL_SCRATCH_DIR", path ? path : "") == 0, "set scratch override");
+#else
+        check((path ? ::setenv("KEEL_SCRATCH_DIR", path, 1) : ::unsetenv("KEEL_SCRATCH_DIR")) == 0,
+              "set scratch override");
+#endif
+    };
+    const char* inherited = std::getenv("KEEL_SCRATCH_DIR");
+    const auto original_scratch = inherited ? std::optional<std::string>(inherited) : std::nullopt;
+    set_scratch((project.root / "route-scratch").string().c_str());
+
     std::promise<void> verifying_route, release_route, starting_tools;
     auto entered = verifying_route.get_future();
     auto release = release_route.get_future();
     auto started = starting_tools.get_future();
     auto first = std::async(std::launch::async, [&] {
         return apply_wasm_split_plan(route, symbols, project.root, false, [&](const WasmSplitSources&) {
+            // The first writer already holds its lock. Start the next writer
+            // with a different scratch root while this writer is paused.
+            set_scratch((project.root / "tools-scratch").string().c_str());
             verifying_route.set_value();
             release.wait();
             return std::string{};
@@ -433,6 +449,7 @@ void test_concurrent_apply() {
 
     const auto winner = first.get();
     const auto loser = second.get();
+    set_scratch(original_scratch ? original_scratch->c_str() : nullptr);
     check(waiting == std::future_status::timeout, "second apply did not wait for source verification");
     check(winner.ok && winner.edits.size() == 1 && winner.edits.front().applied, winner.json());
     check(!loser.ok && std::ranges::none_of(loser.edits, &WasmPlanEdit::applied), loser.json());
