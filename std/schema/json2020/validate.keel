@@ -3,7 +3,6 @@
 package std.schema.json2020
 
 import std.collections.{Vec}
-import std.json.{JsonCursor}
 import std.text.scan.{byte_at, byte_len, byte_slice}
 
 struct ActiveFrame {
@@ -85,17 +84,22 @@ fn active_contains(ctx: ValidationContext, doc_index: i64, schema_node: i64,
     return false
 }
 
-fn enter_schema(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
-    instance: i64,
-) -> Result[void, SchemaError] {
+fn charge_validation_steps(ctx: ValidationContext, amount: i64) -> Result[void, SchemaError] {
     let mut counter = ctx.counters.get(0) orelse {
         return Err(SchemaError.LimitExceeded)
     }
-    counter.steps += 1
-    ctx.counters.set(0, counter)
-    if counter.steps > ctx.limits.max_steps {
+    if counter.steps > ctx.limits.max_steps || amount > ctx.limits.max_steps - counter.steps {
         return Err(SchemaError.LimitExceeded)
     }
+    counter.steps += amount
+    ctx.counters.set(0, counter)
+    return Ok(void)
+}
+
+fn enter_schema(ctx: ValidationContext, doc_index: i64, schema_node: i64,
+    instance: i64,
+) -> Result[void, SchemaError] {
+    try charge_validation_steps(ctx, 1)
     if active_contains(ctx, doc_index, schema_node, instance) {
         return Err(SchemaError.CycleDetected("instance schema re-entry"))
     }
@@ -472,32 +476,11 @@ fn apply_assertions(ctx: ValidationContext, schema: JsonDocument, doc_index: i64
             if !schema.is_number(multiple_node) {
                 return Err(SchemaError.InvalidSchema("multipleOf must be a number"))
             }
-            let divisor = JsonCursor.create(schema.text_at(multiple_node)).read_f64() catch |_| {
-                return Err(SchemaError.InvalidSchema("multipleOf must be a number"))
-            }
-            if divisor <= 0.0 {
+            let divisor = schema.number_at(multiple_node)
+            if divisor.negative || divisor.digits == "" {
                 return Err(SchemaError.InvalidSchema("multipleOf must be greater than zero"))
             }
-            let approximate = JsonCursor.create(ctx.instance.text_at(instance)).read_f64() catch |_| {
-                return Err(SchemaError.InvalidJson)
-            }
-            let quotient = approximate / divisor
-            let mut divisible = true
-            if quotient > 9223372036854775807.0 || quotient < -9223372036854775808.0 {
-                divisible = false
-            } else {
-                let nearest = if quotient < 0.0 {
-                    (quotient - 0.5) as i64
-                } else {
-                    (quotient + 0.5) as i64
-                }
-                let delta = quotient - (nearest as f64)
-                let tolerance = 0.000000001
-                if delta > tolerance || delta < -tolerance {
-                    divisible = false
-                }
-            }
-            if !divisible {
+            if !try decimal_is_multiple(ctx, value, divisor) {
                 result.valid = false
                 fail_keyword(ctx, doc_index, schema_node, "multipleOf", instance_path,
                     "number is not a multiple of the declared divisor",
