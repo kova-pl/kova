@@ -27,7 +27,7 @@ model = build_site([
 ])
 
 assert model.pages[0].id == "package:kovar.http"
-assert model.symbols[0].id == "symbol:struct:kovar.http.client.Response"
+assert model.symbols[0].id == "symbol:struct:kovar.http/client/Response"
 print(model.to_json())
 ```
 
@@ -43,11 +43,13 @@ Logical IDs never depend on display titles, URLs, or input order.
 | --- | --- |
 | Package page | `package:<package>` |
 | Module page | `package:<package>/module:<module>` |
-| Symbol | `symbol:<kind>:<package>.<module>.<name>` |
+| Symbol | `symbol:<kind>:<package>/<module>/<name>` |
 
 Package, module, symbol, import, and alias names reject whitespace and the
 reserved characters `/`, `#`, `?`, `:`, and `\`. Symbol kinds are lower-case
-identifiers such as `struct`, `enum`, `trait`, `fn`, and `const`.
+identifiers such as `struct`, `enum`, `trait`, `fn`, and `const`. The slash
+delimiters in symbol IDs preserve package and module component boundaries even
+when either name contains dots.
 
 ## URLs and anchors
 
