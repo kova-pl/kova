@@ -63,12 +63,13 @@ def canonical_json(value):
 
 # Quoted keys support dependency aliases which are not Keel identifiers.
 _TOKEN = re.compile(
-    r'(?P<ignored>\s+|//[^\n]*|/\*[\s\S]*?\*/)'
+    r'(?P<ignored>\s+|//[^\n]*)'
     r'|(?P<string>"(?:[^"\\\x00-\x1f]|\\[^\n])*")'
     r'|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)'
     r'|(?P<number>[0-9]+)'
     r'|(?P<punct>[.{}\[\]:,])'
 )
+_BLOCK_COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 
 
 @dataclass(frozen=True)
@@ -89,9 +90,21 @@ class _Literal:
         column = self.start - self.text.rfind("\n", 0, self.start)
         fail(f"{self.source}:{line}:{column}", message)
 
+    def _skip_block_comment(self):
+        depth = 1
+        for delimiter in _BLOCK_COMMENT_DELIMITER.finditer(self.text, self.end + 2):
+            depth += 1 if delimiter[0] == "/*" else -1
+            if depth == 0:
+                self.end = delimiter.end()
+                return
+        self._error("unterminated block comment")
+
     def _next(self):
         while self.end < len(self.text):
             self.start = self.end
+            if self.text.startswith("/*", self.end):
+                self._skip_block_comment()
+                continue
             match = _TOKEN.match(self.text, self.end)
             if not match:
                 self._error("invalid token in kovar.mod literal")

@@ -630,6 +630,18 @@ class StandaloneTests(unittest.TestCase):
                     self.assertIn("unpaired Unicode surrogate", error["message"])
                     target.write_text(original, encoding="utf-8")
 
+    def test_literal_parser_skips_nested_block_comments(self):
+        text = (
+            '/* outer /* inner /* deepest */ inner */ outer */\n'
+            '.{ schema: "kovar.mod/v1", name: /* outer /* inner */ outer */ "app",\n'
+            '   version: "1", capabilities: [], requires: .{} }\n'
+            '/* trailing /* inner */ trailing */'
+        )
+        self.assertEqual(candidate.parse_manifest(text), candidate.Manifest.from_dict(manifest("app", {})))
+
+        with self.assertRaisesRegex(candidate.AuthorityError, r"kovar\.mod:4:1: unterminated block comment"):
+            candidate.parse_manifest(text.removesuffix(" trailing */"), "kovar.mod")
+
     def test_literal_parser_rejects_ambiguous_or_invalid_values(self):
         valid = '.{ schema: "kovar.mod/v1", name: "app", version: "1", capabilities: [], requires: .{} }'
         self.assertEqual(candidate.parse_manifest("/* ok */\n" + valid).name, "app")
