@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -19,6 +22,64 @@ CACHE_SETTINGS = (
 )
 CGU_COUNT = 4
 COMMAND_TIMEOUT = 90
+
+# Only delay writes to the test pack or its staging file. On the first write,
+# the optional marker lets Python interrupt the writer without a timing race.
+SLOW_PACK_WRITES = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifndef __APPLE__
+#include <dlfcn.h>
+#endif
+
+static int is_pack(int fd) {
+    const char *target = getenv("CACHE_V2_SLOW_PACK");
+    if (!target) return 0;
+    char path[PATH_MAX];
+#ifdef __APPLE__
+    if (fcntl(fd, F_GETPATH, path) < 0) return 0;
+#else
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(link, path, sizeof(path) - 1);
+    if (length < 0) return 0;
+    path[length] = '\0';
+#endif
+    size_t prefix = strlen(target);
+    return strncmp(path, target, prefix) == 0 && (path[prefix] == '\0' || path[prefix] == '.');
+}
+
+#ifdef __APPLE__
+static ssize_t slow_write(int fd, const void *bytes, size_t size) {
+    ssize_t written = write(fd, bytes, size);
+#else
+ssize_t write(int fd, const void *bytes, size_t size) {
+    ssize_t (*next_write)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+    ssize_t written = next_write(fd, bytes, size);
+#endif
+    if (written > 0 && is_pack(fd)) {
+        usleep(3000);
+        const char *marker = getenv("CACHE_V2_PAUSE_MARKER");
+        if (marker) {
+            int ready = open(marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (ready < 0) _exit(125);
+            close(ready);
+            for (;;) pause();
+        }
+    }
+    return written;
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement, *original; } interpose = {slow_write, write};
+#endif
+"""
 
 
 def command(argv, cwd, env, expected_status=0):
@@ -121,6 +182,46 @@ class CacheV2Tests(unittest.TestCase):
         self.assertEqual(timings["cgu_hits"], CGU_COUNT, timings)
         self.assertEqual(timings["cgu_misses"], 0, timings)
 
+    def pack_index(self, data):
+        self.assertEqual(data[:4], b"KPK1")
+        self.assertEqual(data[-4:], b"KEND")
+        footer = len(data) - 92
+        table, table_size, archive_size = struct.unpack_from("<QQQ", data, footer)
+        self.assertEqual(table + table_size, footer)
+        self.assertLessEqual(64 + archive_size, table)
+        self.assertEqual(data[64:72], b"!<arch>\n")
+        entries = {}
+        row = table
+        while row < footer:
+            name_size, offset, size = struct.unpack_from("<QQQ", data, row)
+            self.assertGreaterEqual(offset, 64)
+            self.assertEqual(offset % 64, 0)
+            self.assertLessEqual(offset + size, table)
+            row += 24
+            self.assertRegex(data[row:row + 64], rb"^[0-9a-f]{64}$")
+            row += 64
+            name = data[row:row + name_size].decode("utf-8")
+            self.assertNotIn(name, entries)
+            entries[name] = (offset, size)
+            row += name_size
+        self.assertEqual(row, footer)
+        self.assertIn("base-tree.manifest", entries)
+        return table, entries
+
+    def slow_pack_environment(self, pack):
+        source = self.root / "slow_pack_writes.c"
+        source.write_text(SLOW_PACK_WRITES, encoding="utf-8")
+        library = self.root / "slow_pack_writes.so"
+        cc = shlex.split(os.environ.get("CC", "cc"))
+        flags, libraries, preload = {
+            "darwin": (["-dynamiclib"], [], "DYLD_INSERT_LIBRARIES"),
+            "linux": (["-shared", "-fPIC"], ["-ldl"], "LD_PRELOAD"),
+        }[sys.platform]
+        command([*cc, *flags, source, "-o", library, *libraries], self.root, self.env)
+        env = {**self.env, preload: str(library), "CACHE_V2_SLOW_PACK": str(pack)}
+        env.pop("CACHE_V2_PAUSE_MARKER", None)
+        return env
+
     def test_cache_zones_precedence_and_workspace_delivery(self):
         self.make_project()
         base = self.root / "base.kpk"
@@ -178,6 +279,135 @@ class CacheV2Tests(unittest.TestCase):
         self.assert_program(output)
         self.assert_warm_build(self.build(output, env=env))
         self.assertFalse(list(scratch.rglob("*.lock")), "ENOLCK fallback created cache locks")
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "write injection needs dyld or ld.so")
+    def test_cache_file_interrupted_slow_pack_publication(self):
+        self.make_project()
+        record = self.hot / "ac" / "ab" / "record"
+        record.parent.mkdir(parents=True)
+        payload = b"slow pack payload\n" * 400_000
+        record.write_bytes(payload)
+        pack = self.root / "interrupted.kpk"
+        marker = self.root / "writer-paused"
+        env = self.slow_pack_environment(pack)
+        argv = [self.binary, "cache", "seal", pack, "--project", self.project]
+        with subprocess.Popen(
+            argv, cwd=self.project, env={**env, "CACHE_V2_PAUSE_MARKER": str(marker)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as writer:
+            try:
+                deadline = time.monotonic() + COMMAND_TIMEOUT
+                while not marker.exists():
+                    if writer.poll() is not None or time.monotonic() >= deadline:
+                        if writer.poll() is None:
+                            writer.kill()
+                        stdout, stderr = writer.communicate()
+                        self.fail(f"writer never reached the pause (exit {writer.returncode})\n{stdout}\n{stderr}")
+                    time.sleep(0.01)
+                self.assertFalse(pack.exists(), "the first write reached the public pack path")
+                partial, = self.root.glob(f"{pack.name}.*.tmp")
+                self.assertRegex(partial.name, r"\.[0-9a-f]{32}\.tmp$")
+                self.assertEqual(partial.read_bytes()[:4], b"KPK1")
+                self.assertLess(partial.stat().st_size, len(payload))
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+                writer.communicate(timeout=COMMAND_TIMEOUT)
+
+        self.assertFalse(pack.exists(), "killed writer published a pack")
+        self.assertTrue(partial.exists(), "test did not leave a staging file to recover past")
+        self.cache("seal", pack, env=env)
+        data = pack.read_bytes()
+        _, entries = self.pack_index(data)
+        offset, size = entries[record.relative_to(self.hot).as_posix()]
+        self.assertEqual(data[offset:offset + size], payload)
+        self.assertFalse(pack.stat().st_mode & stat.S_IWUSR)
+        self.assertEqual(list(self.root.glob(f"{pack.name}.*.tmp")), [partial])
+
+        inode = pack.stat().st_ino
+        record.write_bytes(b"replacement")
+        duplicate = self.cache("seal", pack, expected_status=1)
+        self.assertIn("pack output already exists", duplicate.stderr)
+        self.assertEqual(pack.stat().st_ino, inode)
+        self.assertEqual(pack.read_bytes(), data)
+
+    def test_cache_storage_rejects_corrupt_kpk1_and_rebuilds(self):
+        self.make_project()
+        output = self.root / "program"
+        self.build(output)
+        pack = self.root / "valid.kpk"
+        self.cache("seal", pack)
+        data = pack.read_bytes()
+        table, entries = self.pack_index(data)
+        cgus = sorted(name for name in entries if name.startswith("cas/") and name.endswith(".o"))
+        self.assertEqual(len(cgus), CGU_COUNT)
+        self.assertTrue(any(name.endswith(".kir") for name in entries))
+        self.assertTrue(any(name.endswith(".bmeta") for name in entries))
+
+        def flip_byte(offset):
+            return data[:offset] + bytes([data[offset] ^ 1]) + data[offset + 1:]
+
+        truncated = self.root / "truncated.kpk"
+        truncated.write_bytes(data[:-1])
+        bad_table = self.root / "bad-table.kpk"
+        bad_table.write_bytes(flip_byte(table))
+        bad_object = self.root / "bad-object.kpk"
+        object_offset, object_size = entries[cgus[0]]
+        bad_object.write_bytes(flip_byte(object_offset))
+
+        for label, bases, misses, frontend_hits in (
+            ("valid", [pack], 0, 1),
+            ("truncated", [truncated], CGU_COUNT, 0),
+            ("bad table", [bad_table], CGU_COUNT, 0),
+            ("bad object", [bad_object], 1, 1),
+            ("fallback", [truncated, bad_table, pack], 0, 1),
+        ):
+            with self.subTest(pack=label):
+                hot = self.root / f"hot-{label.replace(' ', '-')}"
+                env = {**self.env, **self.settings(
+                    BASE_CACHE_DIRS=os.pathsep.join(map(str, bases)), HOT_CACHE_DIR=hot,
+                )}
+                timings = self.build(output, env=env)
+                self.assertEqual(timings["frontend_whole_hits"], frontend_hits, timings)
+                self.assertEqual(timings["cgu_misses"], misses, timings)
+                self.assertEqual(timings["cgu_hits"], CGU_COUNT - misses, timings)
+                self.assert_program(output)
+                if bases == [bad_object]:
+                    self.assertEqual((hot / cgus[0]).read_bytes(), data[object_offset:object_offset + object_size])
+                self.assert_warm_build(self.build(output, env=env))
+        self.assertEqual(pack.read_bytes(), data)
+
+    def test_cache_bundle_round_trip_gc_and_corruption(self):
+        self.make_project()
+        program = self.root / "program"
+        self.build(program)
+        ref = ("--workspace", "app", "--branch", "main", "--client", "test-client")
+        env = {**self.env, **self.settings(TEST_FORCE_ENOLCK=1)}
+        old = self.cache("push", *ref, env=env).stdout.strip()
+        current = self.cache("push", *ref, env=env).stdout.strip()
+        self.assertRegex(current, r"^[0-9a-f]{64}-[0-9a-f]{32}\.kbs$")
+        self.assertNotEqual(current, old)
+        slot = self.archive / "refs" / "app" / "main" / "test-client.json"
+        self.assertEqual(json.loads(slot.read_text(encoding="utf-8")), {"bundle": current})
+        self.cache("gc", "--max-age", "0", env=env)
+        bundle, = (self.archive / "bundles").iterdir()
+        self.assertEqual(bundle.name, current)
+        data = bundle.read_bytes()
+        self.assertEqual(data[:4], b"KSB1")
+
+        pull_env = {**env, **self.settings(HOT_CACHE_DIR=self.root / "pulled-hot")}
+        pulled = self.cache("pull", *ref, env=pull_env).stdout.strip()
+        self.assertRegex(pulled, r"^pulled [1-9][0-9]* bytes$")
+        self.assert_warm_build(self.build(program, env=pull_env))
+        self.assert_program(program)
+
+        bundle.chmod(bundle.stat().st_mode | stat.S_IWUSR)
+        bundle.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        rejected_hot = self.root / "rejected-hot"
+        bad_env = {**env, **self.settings(HOT_CACHE_DIR=rejected_hot)}
+        rejected = self.cache("pull", *ref, env=bad_env, expected_status=1)
+        self.assertIn("bundle checksum", rejected.stderr)
+        self.assertFalse(list(rejected_hot.rglob("*")), "corrupt bundle published entries or left staging files")
 
 
 def main():
