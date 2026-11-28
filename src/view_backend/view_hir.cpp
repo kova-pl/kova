@@ -82,6 +82,18 @@ OBJECT(ChildBinding,
     MEMBER(expression);)
 OBJECT(SourceSpan,
     MEMBER(file); MEMBER(line); MEMBER(col); MEMBER(end_line); MEMBER(end_col);)
+OBJECT(AgentBinding, MEMBER(kind); MEMBER(text); MEMBER(field_idx);)
+OBJECT(AgentNumericRange, MEMBER(min_bits); MEMBER(max_bits); MEMBER(step_bits);)
+OBJECT(AgentValueDomain, MEMBER(kind); MEMBER(numeric_range); MEMBER(closed_items);)
+OBJECT(AgentPolicyDescriptor, MEMBER(kind); MEMBER(confirm_expr);)
+OBJECT(AgentCapabilityDescriptor, MEMBER(name); MEMBER(flags); MEMBER(policy_idx);)
+OBJECT(AgentActionDescriptor,
+    MEMBER(name); MEMBER(callback_idx); MEMBER(parameters); MEMBER(capability_idx); MEMBER(policy_idx);)
+OBJECT(AgentNodeDescriptor,
+    MEMBER(template_id); MEMBER(structural_slot_id); MEMBER(component_kind); MEMBER(label_expr);
+    MEMBER(section_chain); MEMBER(row_text_slot); MEMBER(value_domain); MEMBER(policy_kind);
+    MEMBER(confirm_expr); MEMBER(agent_flags); MEMBER(shown_predicate); MEMBER(actions);
+    MEMBER(capabilities); MEMBER(policies); MEMBER(source_span);)
 OBJECT(ViewNode,
     MEMBER(structural_slot_id); MEMBER(primitive); MEMBER(dirty_tier);
     MEMBER(boundary_flags); MEMBER(style_idx); MEMBER(props); MEMBER(rx_bindings);
@@ -90,7 +102,12 @@ OBJECT(ViewTemplate, MEMBER(template_id); MEMBER(nodes);)
 OBJECT(ViewHirUnit,
     MEMBER(schema); MEMBER(view_id); MEMBER(module); MEMBER(fn_name);
     MEMBER(target_abi_id); MEMBER(state_layout_fingerprint); MEMBER(field_imports);
-    MEMBER(callback_imports); MEMBER(child_imports); MEMBER(style_constants); MEMBER(templates);)
+    MEMBER(callback_imports); MEMBER(child_imports); MEMBER(style_constants); MEMBER(templates);
+    if constexpr (std::is_const_v<std::remove_reference_t<decltype(value)>>) {
+        if (!value.agent_descriptors.empty()) MEMBER(agent_descriptors);
+    } else {
+        field("agent_descriptors", value.agent_descriptors, true);
+    })
 
 #undef OBJECT
 #undef MEMBER
@@ -122,6 +139,9 @@ void write_json(std::string& out, const T& value) {
         write_json(out, static_cast<std::underlying_type_t<T>>(value));
     } else if constexpr (std::is_integral_v<T>) {
         out += std::to_string(value);
+    } else if constexpr (requires { value.has_value(); }) {
+        if (value) write_json(out, *value);
+        else out += "null";
     } else if constexpr (requires { value.begin(); value.end(); }) {
         out += '[';
         bool first = true;
@@ -162,6 +182,10 @@ void read_json(const Json& json, T& value) {
             value = *parsed;
             return;
         }
+    } else if constexpr (requires { value.has_value(); }) {
+        if (std::holds_alternative<std::monostate>(json.value)) value.reset();
+        else read_json(json, value.emplace());
+        return;
     } else if constexpr (requires { value.emplace_back(); }) {
         if (const auto* array = std::get_if<Json::Array>(&json.value)) {
             value.reserve(array->size());
@@ -170,10 +194,12 @@ void read_json(const Json& json, T& value) {
         }
     } else if (const auto* object = std::get_if<Json::Object>(&json.value)) {
         size_t count = 0;
-        members(value, [&](std::string_view name, auto& field) {
+        members(value, [&](std::string_view name, auto& field, bool optional = false) {
             const auto it = object->find(name);
-            if (it == object->end())
+            if (it == object->end()) {
+                if (optional) return;
                 throw std::runtime_error("missing ViewHIR field: " + std::string(name));
+            }
             read_json(it->second, field);
             ++count;
         }, std::type_identity<T>{});

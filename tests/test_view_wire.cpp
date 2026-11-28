@@ -289,6 +289,29 @@ void test_round_trip() {
     accepts(std::span(unaligned).subspan(1), sample.registry);
 }
 
+void test_agent_hir_json() {
+    auto sample = fixture();
+    const auto original = serialize_view_hir_json(sample.unit);
+    check(original.find("\"agent_descriptors\"") == std::string::npos);
+    auto& descriptor = sample.unit.agent_descriptors.emplace_back();
+    descriptor.template_id = 203;
+    descriptor.structural_slot_id = 10;
+    descriptor.component_kind = "select";
+    descriptor.label_expr = {AgentBindingKind::Signal, {}, 1};
+    descriptor.section_chain = {"通知设置", "邮件"};
+    descriptor.value_domain = {AgentValueDomainKind::ClosedItems, std::nullopt, {"yes", "no"}};
+    descriptor.policy_kind = AgentPolicyKind::Confirm;
+    descriptor.confirm_expr = AgentBinding{AgentBindingKind::StaticString, "Change preference?"};
+    descriptor.capabilities = {{"preferences.write"}};
+    descriptor.actions = {{"select", 3, {GermanString24}, 0, 0}};
+    descriptor.source_span = SourceSpan{"/keel-ws/ui/panel.keel", 1, 2, 3, 4};
+    const auto json = serialize_view_hir_json(sample.unit);
+    check(parse_view_hir_json(json) == sample.unit);
+    check(serialize_view_hir_json(parse_view_hir_json(json)) == json);
+    sample.unit.agent_descriptors.clear();
+    check(serialize_view_hir_json(sample.unit) == original);
+}
+
 void test_json_and_digests() {
     check(compute_view_hir_digest(ViewHirUnit{}) ==
           "a632333d94b52a32ec8a00334ba95cf7772bf6023cd78445697e69707cb27462");
@@ -670,6 +693,7 @@ int main(int argc, char** argv) {
     }
     check(argc == 1, "expected --round-trip <file>");
     test_round_trip();
+    test_agent_hir_json();
     test_json_and_digests();
     test_header_and_directory();
     test_authority();

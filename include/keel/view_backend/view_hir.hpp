@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,7 +37,10 @@ enum class CodecId : uint16_t {
     GermanString24 = 8, SignalHandle8 = 9, EnumTag32 = 10,
 };
 
-enum class CallbackRole : uint8_t { EventVoid = 0, PureMemoThunk = 1, PackageHostFn = 2 };
+enum class CallbackRole : uint8_t {
+    EventVoid = 0, PureMemoThunk = 1, PackageHostFn = 2,
+    PureChangeValidator = 3, AgentActionEntry = 4,
+};
 
 // Stable IDs shared by static props, reactive writes, and style constants.
 enum class PropertyId : uint16_t {
@@ -164,6 +168,80 @@ struct SourceSpan {
     bool operator==(const SourceSpan&) const = default;
 };
 
+enum class AgentPolicyKind : uint8_t { Allow = 0, Confirm = 1, Secret = 2, Hidden = 3 };
+
+enum AgentNodeFlags : uint8_t {
+    FLAG_CLOSED_DOMAIN = 0x01, FLAG_REVEALS_CHILDREN = 0x02,
+    FLAG_SHOWN_PREDICATE = 0x04, FLAG_VIRTUAL_SOURCE = 0x08,
+};
+
+enum class AgentValueDomainKind : uint8_t { None, Bool, NumericRange, ClosedItems, Text };
+enum class AgentBindingKind : uint8_t { StaticString, Field, Signal };
+
+struct AgentBinding {
+    AgentBindingKind kind = AgentBindingKind::StaticString;
+    std::string text;
+    uint32_t field_idx = kNoIndex;
+    bool operator==(const AgentBinding&) const = default;
+};
+
+struct AgentNumericRange {
+    // IEEE-754 binary64 bits, following the same convention as Literal.
+    uint64_t min_bits = 0;
+    uint64_t max_bits = 0;
+    uint64_t step_bits = 0;
+    bool operator==(const AgentNumericRange&) const = default;
+};
+
+struct AgentValueDomain {
+    AgentValueDomainKind kind = AgentValueDomainKind::None;
+    std::optional<AgentNumericRange> numeric_range;
+    std::vector<std::string> closed_items;
+    bool operator==(const AgentValueDomain&) const = default;
+};
+
+struct AgentPolicyDescriptor {
+    AgentPolicyKind kind = AgentPolicyKind::Allow;
+    std::optional<AgentBinding> confirm_expr;
+    bool operator==(const AgentPolicyDescriptor&) const = default;
+};
+
+struct AgentCapabilityDescriptor {
+    std::string name;
+    uint16_t flags = 0; // Reserved in KVW1 v1.1.
+    uint16_t policy_idx = 0;
+    bool operator==(const AgentCapabilityDescriptor&) const = default;
+};
+
+struct AgentActionDescriptor {
+    std::string name;
+    uint32_t callback_idx = kNoIndex;
+    std::vector<CodecId> parameters;
+    uint16_t capability_idx = UINT16_MAX;
+    uint16_t policy_idx = 0;
+    bool operator==(const AgentActionDescriptor&) const = default;
+};
+
+struct AgentNodeDescriptor {
+    uint32_t template_id = 0;
+    uint32_t structural_slot_id = 0;
+    std::string component_kind;
+    AgentBinding label_expr;
+    std::vector<std::string> section_chain;
+    uint32_t row_text_slot = kNoIndex;
+    AgentValueDomain value_domain;
+    AgentPolicyKind policy_kind = AgentPolicyKind::Allow;
+    std::optional<AgentBinding> confirm_expr;
+    uint8_t agent_flags = 0;
+    std::optional<AgentBinding> shown_predicate;
+    std::vector<AgentActionDescriptor> actions;
+    std::vector<AgentCapabilityDescriptor> capabilities;
+    // Policy index zero denotes the node policy. Additional entries are one-based.
+    std::vector<AgentPolicyDescriptor> policies;
+    std::optional<SourceSpan> source_span;
+    bool operator==(const AgentNodeDescriptor&) const = default;
+};
+
 struct ViewNode {
     uint32_t structural_slot_id = 0;
     PrimitiveKind primitive = PrimitiveKind::View;
@@ -198,6 +276,7 @@ struct ViewHirUnit {
     std::vector<ChildViewImport> child_imports;
     std::vector<StyleConstant> style_constants;
     std::vector<ViewTemplate> templates; // The first template is the entry point.
+    std::vector<AgentNodeDescriptor> agent_descriptors;
     bool operator==(const ViewHirUnit&) const = default;
 };
 
