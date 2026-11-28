@@ -937,7 +937,11 @@ class _Function:
         body_path = self.branch(branches, (*path, 1), guard, True)
         hypotheses = [_premise("contract", ref, _contract_expr(annotation, arbitrary))
                       for ref, annotation in annotations]
-        for outgoing, effects in self.walk(body, arbitrary, body_path, path[:-1], path[-1] + 1):
+        diagnostics = len(self.output.diagnostics)
+        outgoing_states = list(self.walk(body, arbitrary, body_path, path[:-1], path[-1] + 1))
+        if len(self.output.diagnostics) != diagnostics:
+            raise _UnmodeledPath
+        for outgoing, effects in outgoing_states:
             for i, (ref, annotation) in enumerate(annotations):
                 self.emit(f"contract.loop.preservation.{i}", path, effects,
                           _contract_expr(annotation, outgoing), source,

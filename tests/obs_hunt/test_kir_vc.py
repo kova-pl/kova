@@ -110,8 +110,7 @@ class KirVCTest(unittest.TestCase):
     def test_live_compiler_build_matches_checked_capture(self):
         compare_analysis(self.live, self.captured)
         self.assertEqual(self.live_output, self.captured_output)
-        issue, = self.live_output.diagnostics
-        self.assertIn(".alias_unmodeled:", issue["vc_id"])
+        issue, = [d for d in self.live_output.diagnostics if ".alias_unmodeled:" in d["vc_id"]]
         self.assertEqual(issue["status"], "unsupported")
         self.assertEqual(issue["evidence"]["obligation"], "ownership.alias")
         self.assertEqual(issue["evidence"]["missing_field"], "kir.ownership.alias_identity")
@@ -330,6 +329,16 @@ class KirVCTest(unittest.TestCase):
                 if model:
                     self.assertIs(model["again"], True)
                     self.assertIs(model["valid@rfc12.contracts.loop_weak:2"], True)
+
+    def test_unsupported_loop_body_fails_closed(self):
+        for evidence, output in [("live", self.live_output), ("capture", self.captured_output)]:
+            with self.subTest(evidence=evidence):
+                issue, = [d for d in output.diagnostics if ".loop_unsupported:" in d["vc_id"]]
+                self.assertEqual(issue["status"], "unsupported")
+                self.assertEqual(issue["evidence"]["missing_field"], "kir.block.expression_control_flow")
+                self.assertEqual(issue["evidence"]["obligation"], "function.control_flow")
+                self.assertFalse(self.vcs(output, "loop_unsupported", "contract.return.ensures.0"))
+                self.assertFalse(self.vcs(output, "loop_unsupported", "contract.loop.preservation.0"))
 
     def test_missing_ownership_and_defer_evidence(self):
         changed = copy.deepcopy(self.captured)
