@@ -4,6 +4,7 @@ import std.collections
 import runtime_abi
 import emit_llvm_types
 import emit_llvm_ops
+import kir_types
 
 fn llvm_record_definition(out: LlvmOutput, shape: LlvmRecord) {
     llvm_line(out.types, shape.ty.ir ++ " = type " ++ shape.body)
@@ -371,4 +372,187 @@ fn llvm_abi_result_parts(body: LlvmBody, result: String, plan: LlvmAbiValue) -> 
         i += 1
     }
     return parts
+}
+
+struct LlvmTypes {
+    out: LlvmOutput,
+    kir: KirTypeTable,
+    lowered: Vec[LlvmType],
+    records: Vec[LlvmRecord],
+    tagged: Vec[LlvmTagged],
+    record_slots: i64,
+    tagged_slots: i64,
+}
+
+fn llvm_type_table(out: LlvmOutput, kir: KirTypeTable) -> LlvmTypes {
+    let types = LlvmTypes {
+        out: out, kir: kir, lowered: Vec[LlvmType].new(), records: Vec[LlvmRecord].new(),
+        tagged: Vec[LlvmTagged].new(), record_slots: ivec_new(), tagged_slots: ivec_new(),
+    }
+    let mut i = 0
+    while i < kir.rows.len() {
+        types.lowered.push(llvm_scalar(out.target, ""))
+        let _record = ivec_push(types.record_slots, -1)
+        let _tagged = ivec_push(types.tagged_slots, -1)
+        i += 1
+    }
+    return types
+}
+
+fn llvm_kir_record(types: LlvmTypes, id: TypeId) -> LlvmRecord {
+    let _lowered = llvm_lower_type(types, id)
+    return types.records.index_get(ivec_get(types.record_slots, kir_type_slot(types.kir, id)))
+}
+
+fn llvm_kir_tagged(types: LlvmTypes, id: TypeId) -> LlvmTagged {
+    let _lowered = llvm_lower_type(types, id)
+    return types.tagged.index_get(ivec_get(types.tagged_slots, kir_type_slot(types.kir, id)))
+}
+
+fn llvm_kir_niche(types: LlvmTypes, ty: KirType) -> bool {
+    if ty.kind != KIR_T_OPTION { return false }
+    let inner = kir_type_kind(types.kir, ty.args.index_get(0))
+    return inner == KIR_T_REF || inner == KIR_T_DYN
+}
+
+fn llvm_lower_record(types: LlvmTypes, ty: KirType, name: String) -> LlvmRecord {
+    let fields = Vec[LlvmField].new()
+    let packed = ty.layout.repr == KIR_REPR_PACKED
+    let transparent = ty.layout.repr == KIR_REPR_TRANSPARENT
+    let mut offset = 0
+    let mut i = 0
+    while i < ty.fields.len() {
+        let field = ty.fields.index_get(i)
+        let mut value = llvm_lower_type(types, field.ty)
+        if ty.layout.repr == KIR_REPR_RUNTIME && field.name == "message" &&
+            (ty.symbol.path == "$isolate.native_trap" || (ty.symbol.path == "NativeTrapInfo" && ty.symbol.package_name == "std.err")) {
+            value = llvm_scalar(types.out.target, "ptr")
+        }
+        let mut natural = if packed { 1 } else { value.align }
+        let mut position = llvm_align(offset, natural)
+        if ty.layout.size >= 0 {
+            let expected = ty.layout.offsets.index_get(i)
+            while position < expected && natural < ty.layout.align {
+                natural *= 2
+                position = llvm_align(offset, natural)
+            }
+            if position != expected { llvm_error(types.out, "LLVM field offset differs for " ++ name ++ "." ++ field.name) }
+        }
+        fields.push(LlvmField { ty: value, alignment: natural })
+        offset = position + value.size
+        i += 1
+    }
+    return llvm_record(name, fields, packed, ty.layout.align, transparent)
+}
+
+fn llvm_lower_tagged(types: LlvmTypes, ty: KirType, name: String) -> LlvmTagged {
+    let variants = Vec[LlvmVariant].new()
+    let union_type = ty.kind == KIR_T_ERROR_UNION
+    let count = if union_type { ty.args.len() } else { ty.variants.len() }
+    let mut i = 0
+    while i < count {
+        let fields = Vec[LlvmType].new()
+        if union_type {
+            fields.push(llvm_lower_type(types, ty.args.index_get(i)))
+        } else {
+            let variant = ty.variants.index_get(i)
+            let mut j = 0
+            while j < variant.fields.len() {
+                fields.push(llvm_lower_type(types, variant.fields.index_get(j).ty))
+                j += 1
+            }
+        }
+        variants.push(llvm_variant(fields, union_type))
+        i += 1
+    }
+    let explicit_repr = ty.layout.repr != KIR_REPR_NATIVE
+    let tag_bits = if !union_type && explicit_repr && ty.layout.align > 0 && ty.layout.align < 4 {
+        ty.layout.align * 8
+    } else { 32 }
+    let tagged = llvm_tagged(types.out.target, name, tag_bits, variants, explicit_repr, ty.layout.align, union_type)
+    if !union_type && ty.layout.size >= 0 {
+        i = 0
+        while i < count {
+            let actual = variants.index_get(i).offsets
+            let expected = ty.layout.variants.index_get(i)
+            let payload_start = ivec_get(tagged.record.offsets, 1)
+            let mut j = 0
+            while j < expected.len() {
+                if ivec_get(actual, j) + payload_start != expected.index_get(j) {
+                    llvm_error(types.out, "LLVM enum payload offset differs for " ++ name)
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    return tagged
+}
+
+fn llvm_lower_type(types: LlvmTypes, id: TypeId) -> LlvmType {
+    let target = types.out.target
+    let slot = kir_type_slot(types.kir, id)
+    if slot < 0 {
+        llvm_error(types.out, "LLVM lowering requires an interned KIR type")
+        return llvm_scalar(target, "void")
+    }
+    let known = types.lowered.index_get(slot)
+    if known.ir != "" { return known }
+    let ty = types.kir.rows.index_get(slot)
+    let kind = ty.kind
+    let mut lowered = llvm_scalar(target, "void")
+    if kind == KIR_T_BOOL { lowered = llvm_scalar(target, "bool") }
+    if kind == KIR_T_CHAR { lowered = llvm_scalar(target, "char") }
+    if kind == KIR_T_STRING { lowered = llvm_text_type() }
+    if kind == KIR_T_INT {
+        let width = if ty.bits == 0 { target.pointer_bytes * 8 } else { ty.bits }
+        lowered = llvm_scalar(target, (if ty.signed { "i" } else { "u" }) ++ i64_text(width))
+    }
+    if kind == KIR_T_FLOAT { lowered = llvm_scalar(target, "f" ++ i64_text(ty.bits)) }
+    if kind == KIR_T_PTR || kind == KIR_T_REF || kind == KIR_T_FN_PTR || kind == KIR_T_MEM {
+        if ty.address_space != 0 { llvm_error(types.out, "LLVM lowering requires address space zero") }
+        lowered = llvm_scalar(target, "ptr")
+    }
+    if kind == KIR_T_DYN || kind == KIR_T_CLOSURE { lowered = llvm_pair_type(target) }
+    if kind == KIR_T_SLICE { lowered = llvm_slice_type(target) }
+    if kind == KIR_T_ARRAY {
+        let element = llvm_lower_type(types, ty.args.index_get(0))
+        if element.size != 0 && ty.count > 9223372036854775807 / element.size {
+            llvm_error(types.out, "LLVM array allocation size overflows i64")
+        } else {
+            lowered = llvm_array_type(element, ty.count)
+        }
+    }
+    if kind == KIR_T_OPAQUE { lowered = llvm_lower_type(types, ty.representation) }
+    if kind == KIR_T_OPTION || kind == KIR_T_RESULT {
+        let inner = llvm_lower_type(types, ty.args.index_get(0))
+        if llvm_kir_niche(types, ty) {
+            lowered = inner
+        } else {
+            let has_error = kind == KIR_T_RESULT
+            let err = if has_error { llvm_lower_type(types, ty.args.index_get(1)) } else { llvm_scalar(target, "void") }
+            let wrapper = llvm_record("", llvm_wrapper_fields(target, inner, err, has_error), false, 0, false)
+            lowered = llvm_storage(wrapper.ty.ir, wrapper.ty.size, wrapper.ty.align)
+        }
+    }
+    if kind == KIR_T_RECORD {
+        let record = llvm_lower_record(types, ty, "record." ++ kir_symbol_key(ty.symbol))
+        ivec_set(types.record_slots, slot, types.records.len())
+        types.records.push(record)
+        llvm_record_definition(types.out, record)
+        lowered = record.ty
+    }
+    if kind == KIR_T_ENUM || kind == KIR_T_ERROR_UNION {
+        let name = (if kind == KIR_T_ENUM { "enum." } else { "errunion." }) ++ id.key
+        let tagged = llvm_lower_tagged(types, ty, name)
+        ivec_set(types.tagged_slots, slot, types.tagged.len())
+        types.tagged.push(tagged)
+        llvm_record_definition(types.out, tagged.record)
+        lowered = llvm_storage(tagged.record.ty.ir, tagged.record.ty.size, tagged.record.ty.align)
+    }
+    if ty.layout.size >= 0 && (ty.layout.size != lowered.size || ty.layout.align != lowered.align) {
+        llvm_error(types.out, "LLVM allocation layout differs from verified KIR for " ++ id.key)
+    }
+    let _saved = types.lowered.set(slot, lowered)
+    return lowered
 }
