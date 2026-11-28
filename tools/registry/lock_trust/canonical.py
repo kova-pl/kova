@@ -10,7 +10,6 @@ from typing import Any
 
 from ..index_format.canonical import (
     canonical_json as _canonical_json,
-    canonical_json_bytes as _canonical_json_bytes,
     strict_json_loads as _strict_json_loads,
 )
 from ..index_format.errors import (

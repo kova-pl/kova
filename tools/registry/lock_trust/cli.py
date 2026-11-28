@@ -19,7 +19,6 @@ from .errors import (
     ValidationError,
 )
 from .model import (
-    Lockfile,
     SignatureMetadata,
     parse_lockfile,
     serialize_lockfile_bytes,
@@ -32,8 +31,6 @@ from .replay import (
 )
 from .trust import (
     SigningKey,
-    TrustStore,
-    load_trust_store,
     parse_trust_store,
     verify_lockfile,
 )

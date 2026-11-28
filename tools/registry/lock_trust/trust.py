@@ -13,6 +13,7 @@ from ..index_format import PackageRecord, Snapshot, validate_snapshot
 from ..index_format.errors import IndexFormatError
 from .canonical import (
     binary_from_text,
+    canonical_json,
     canonical_json_bytes,
     encode_base64url,
     normalize_binary_text,
@@ -21,7 +22,6 @@ from .canonical import (
 )
 from .errors import (
     ExpiredKeyError,
-    MissingKeyError,
     MissingSignatureError,
     RevokedKeyError,
     SignatureMismatchError,
@@ -150,6 +150,15 @@ class TrustedKey:
 
     @property
     def public_key_bytes(self) -> bytes:
+        if isinstance(self.public_key, (bytes, bytearray, memoryview)):
+            raw = bytes(self.public_key)
+            if len(raw) != _PUBLIC_KEY_BYTES:
+                raise ValidationError(
+                    "expected exactly 32 public-key bytes",
+                    path="public_key",
+                    code="invalid_public_key",
+                )
+            return raw
         return binary_from_text(
             self.public_key,
             length=_PUBLIC_KEY_BYTES,
@@ -162,6 +171,12 @@ class TrustedKey:
         return sha256_bytes(self.public_key_bytes)
 
     def effective_status(self, now: datetime | str | None = None) -> str:
+        if self.status not in KEY_STATUSES:
+            raise _fail(
+                f"key status must be one of {', '.join(KEY_STATUSES)}",
+                "status",
+                "invalid_key_status",
+            )
         if self.status == "revoked":
             return "revoked"
         if self.status == "expired":
@@ -175,10 +190,15 @@ class TrustedKey:
         return self.effective_status(now) == "active"
 
     def to_mapping(self) -> dict[str, Any]:
+        public_key = (
+            encode_base64url(self.public_key)
+            if isinstance(self.public_key, (bytes, bytearray, memoryview))
+            else self.public_key
+        )
         result: dict[str, Any] = {
             "algorithm": self.algorithm,
             "key_id": self.key_id,
-            "public_key": self.public_key,
+            "public_key": public_key,
             "status": self.status,
         }
         if self.expires_at is not None:
@@ -210,15 +230,25 @@ def validate_trusted_key(
             path + ".algorithm",
             "invalid_signature_algorithm",
         )
-    try:
-        public_key = normalize_binary_text(
-            key.public_key,
-            length=_PUBLIC_KEY_BYTES,
-            path=path + ".public_key",
-            code="invalid_public_key",
-        )
-    except ValidationError:
-        raise
+    if isinstance(key.public_key, (bytes, bytearray, memoryview)):
+        raw_public_key = bytes(key.public_key)
+        if len(raw_public_key) != _PUBLIC_KEY_BYTES:
+            raise _fail(
+                "expected exactly 32 public-key bytes",
+                path + ".public_key",
+                "invalid_public_key",
+            )
+        public_key = encode_base64url(raw_public_key)
+    else:
+        try:
+            public_key = normalize_binary_text(
+                key.public_key,
+                length=_PUBLIC_KEY_BYTES,
+                path=path + ".public_key",
+                code="invalid_public_key",
+            )
+        except ValidationError:
+            raise
     if _decode_public_key(public_key) is None:
         raise _fail(
             "public key is not a valid Ed25519 point",
@@ -336,10 +366,8 @@ class TrustStore:
         return sha256_bytes(canonical_json_bytes(canonical.body()))
 
     def body(self) -> dict[str, Any]:
-        return {
-            "format": TRUST_FORMAT,
-            "keys": [key.to_mapping() for key in self.keys],
-        }
+        canonical = validate_trust_store(self)
+        return _trust_store_body(canonical.keys)
 
     def to_mapping(self) -> dict[str, Any]:
         return validate_trust_store(self).body()
@@ -443,8 +471,18 @@ class TrustStore:
     def load(cls, path: str) -> "TrustStore":
         return load_trust_store(path)
 
+    @classmethod
+    def from_file(cls, path: str) -> "TrustStore":
+        return load_trust_store(path)
+
     def serialize(self) -> str:
         return serialize_trust_store(self)
+
+    def dump(self, path: str) -> None:
+        dump_trust_store(self, path)
+
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
 
     def verify(
         self,
@@ -466,9 +504,19 @@ class TrustStore:
     def __len__(self) -> int:
         return len(self.keys)
 
+    def __contains__(self, key_id: object) -> bool:
+        return any(key.key_id == key_id for key in self.keys)
+
 
 KeyRing = TrustStore
 TrustStoreModel = TrustStore
+
+
+def _trust_store_body(keys: tuple[TrustedKey, ...]) -> dict[str, Any]:
+    return {
+        "format": TRUST_FORMAT,
+        "keys": [key.to_mapping() for key in keys],
+    }
 
 
 def validate_trust_store(
@@ -573,8 +621,10 @@ def dump_trust_store(store: TrustStore, path: str) -> None:
 _P = 2**255 - 19
 _L = 2**252 + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_D2 = 2 * _D % _P
 _I = pow(2, (_P - 1) // 4, _P)
 _IDENTITY = (0, 1)
+_EXT_IDENTITY = (0, 1, 1, 0)
 
 
 def _recover_x(y: int, sign: int) -> int | None:
@@ -611,28 +661,72 @@ def _encode_point(point: tuple[int, int]) -> bytes:
     return value.to_bytes(32, "little")
 
 
-def _point_add(
-    left: tuple[int, int],
-    right: tuple[int, int],
+def _to_extended(point: tuple[int, int]) -> tuple[int, int, int, int]:
+    x, y = point
+    return (x, y, 1, x * y % _P)
+
+
+def _from_extended(
+    point: tuple[int, int, int, int],
 ) -> tuple[int, int]:
-    x1, y1 = left
-    x2, y2 = right
-    product = _D * x1 * x2 * y1 * y2 % _P
-    x3 = (x1 * y2 + x2 * y1) * pow(1 + product, _P - 2, _P) % _P
-    y3 = (y1 * y2 + x1 * x2) * pow(1 - product, _P - 2, _P) % _P
-    return (x3, y3)
+    x, y, z, _ = point
+    inverse = pow(z, _P - 2, _P)
+    return (x * inverse % _P, y * inverse % _P)
 
 
-def _scalar_mult(point: tuple[int, int], scalar: int) -> tuple[int, int]:
-    result = _IDENTITY
+def _extended_add(
+    left: tuple[int, int, int, int],
+    right: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = left
+    x2, y2, z2, t2 = right
+    a = (y1 - x1) * (y2 - x2) % _P
+    b = (y1 + x1) * (y2 + x2) % _P
+    c = t1 * _D2 * t2 % _P
+    d = 2 * z1 * z2 % _P
+    e = b - a
+    f = d - c
+    g = d + c
+    h = b + a
+    return (
+        e * f % _P,
+        g * h % _P,
+        f * g % _P,
+        e * h % _P,
+    )
+
+
+def _extended_equal(
+    left: tuple[int, int, int, int],
+    right: tuple[int, int, int, int],
+) -> bool:
+    x1, y1, z1, _ = left
+    x2, y2, z2, _ = right
+    return (
+        x1 * z2 % _P == x2 * z1 % _P
+        and y1 * z2 % _P == y2 * z1 % _P
+    )
+
+
+def _scalar_mult_extended(
+    point: tuple[int, int, int, int],
+    scalar: int,
+) -> tuple[int, int, int, int]:
+    result = _EXT_IDENTITY
     addend = point
     value = int(scalar)
     while value:
         if value & 1:
-            result = _point_add(result, addend)
-        addend = _point_add(addend, addend)
+            result = _extended_add(result, addend)
+        addend = _extended_add(addend, addend)
         value >>= 1
     return result
+
+
+def _scalar_mult(point: tuple[int, int], scalar: int) -> tuple[int, int]:
+    return _from_extended(
+        _scalar_mult_extended(_to_extended(point), scalar)
+    )
 
 
 def _base_point() -> tuple[int, int]:
@@ -644,6 +738,7 @@ def _base_point() -> tuple[int, int]:
 
 
 _BASE = _base_point()
+_BASE_EXTENDED = _to_extended(_BASE)
 
 
 def _clamp_scalar(digest: bytes) -> int:
@@ -676,37 +771,58 @@ def _decode_public_key(public_key: str | bytes) -> tuple[int, int] | None:
     return point
 
 
-def ed25519_public_key(seed: bytes | bytearray | memoryview) -> bytes:
-    raw = bytes(seed)
+def _seed_bytes(seed: bytes | bytearray | memoryview | str) -> bytes:
+    if isinstance(seed, str):
+        raw = binary_from_text(
+            seed,
+            length=32,
+            path="seed",
+            code="invalid_private_key",
+        )
+    else:
+        raw = bytes(seed)
     if len(raw) != 32:
         raise ValidationError(
             "an Ed25519 seed must contain exactly 32 bytes",
             path="seed",
             code="invalid_private_key",
         )
+    return raw
+
+
+def _message_bytes(message: bytes | bytearray | memoryview | str) -> bytes:
+    if isinstance(message, str):
+        return message.encode("utf-8")
+    return bytes(message)
+
+
+def ed25519_public_key(
+    seed: bytes | bytearray | memoryview | str,
+) -> bytes:
+    raw = _seed_bytes(seed)
     digest = hashlib.sha512(raw).digest()
     scalar = _clamp_scalar(digest)
-    return _encode_point(_scalar_mult(_BASE, scalar))
+    return _encode_point(
+        _from_extended(_scalar_mult_extended(_BASE_EXTENDED, scalar))
+    )
 
 
 def ed25519_sign(
-    seed: bytes | bytearray | memoryview,
-    message: bytes | bytearray | memoryview,
+    seed: bytes | bytearray | memoryview | str,
+    message: bytes | bytearray | memoryview | str,
 ) -> bytes:
-    raw_seed = bytes(seed)
-    if len(raw_seed) != 32:
-        raise ValidationError(
-            "an Ed25519 seed must contain exactly 32 bytes",
-            path="seed",
-            code="invalid_private_key",
-        )
-    payload = bytes(message)
+    raw_seed = _seed_bytes(seed)
+    payload = _message_bytes(message)
     digest = hashlib.sha512(raw_seed).digest()
     scalar = _clamp_scalar(digest)
     prefix = digest[32:]
-    public_key = _encode_point(_scalar_mult(_BASE, scalar))
+    public_key = _encode_point(
+        _from_extended(_scalar_mult_extended(_BASE_EXTENDED, scalar))
+    )
     nonce = int.from_bytes(hashlib.sha512(prefix + payload).digest(), "little") % _L
-    encoded_r = _encode_point(_scalar_mult(_BASE, nonce))
+    encoded_r = _encode_point(
+        _from_extended(_scalar_mult_extended(_BASE_EXTENDED, nonce))
+    )
     challenge = int.from_bytes(
         hashlib.sha512(encoded_r + public_key + payload).digest(),
         "little",
@@ -717,7 +833,7 @@ def ed25519_sign(
 
 def ed25519_verify(
     public_key: bytes | bytearray | memoryview | str,
-    message: bytes | bytearray | memoryview,
+    message: bytes | bytearray | memoryview | str,
     signature: bytes | bytearray | memoryview | str,
 ) -> bool:
     point = _decode_public_key(public_key)
@@ -754,12 +870,15 @@ def ed25519_verify(
     else:
         raw_public = bytes(public_key)
     challenge = int.from_bytes(
-        hashlib.sha512(encoded_r + raw_public + bytes(message)).digest(),
+        hashlib.sha512(encoded_r + raw_public + _message_bytes(message)).digest(),
         "little",
     ) % _L
-    return _scalar_mult(_BASE, response) == _point_add(
-        r_point,
-        _scalar_mult(point, challenge),
+    return _extended_equal(
+        _scalar_mult_extended(_BASE_EXTENDED, response),
+        _extended_add(
+            _to_extended(r_point),
+            _scalar_mult_extended(_to_extended(point), challenge),
+        ),
     )
 
 
@@ -787,6 +906,12 @@ class SigningKey:
                 "invalid_private_key",
             )
         object.__setattr__(self, "seed", raw)
+
+    def __repr__(self) -> str:
+        return (
+            f"SigningKey(key_id={self.key_id!r}, "
+            f"algorithm={self.algorithm!r})"
+        )
 
     @property
     def public_key_bytes(self) -> bytes:
@@ -1041,6 +1166,9 @@ class VerificationResult:
             result["index_digest"] = self.index_digest
         return result
 
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
+
 
 def verify_lockfile(
     lockfile: Lockfile,
@@ -1055,22 +1183,27 @@ def verify_lockfile(
     )
     key_ids: set[str] = set()
     packages: list[str] = []
+    signed = False
     for index, package in enumerate(canonical.packages):
+        packages.append(f"{package.name}@{package.version}")
         if package.signature is None:
-            raise MissingSignatureError(
-                "locked package has no signature metadata",
-                path=f"lockfile.packages[{index}].signature",
-                code="missing_signature",
-            )
+            if require_signatures:
+                raise MissingSignatureError(
+                    "locked package has no signature metadata",
+                    path=f"lockfile.packages[{index}].signature",
+                    code="missing_signature",
+                )
+            continue
         key = verify_locked_package(package, trust_store, now=now)
         key_ids.add(key.key_id)
-        packages.append(f"{package.name}@{package.version}")
+        signed = True
     return VerificationResult(
         kind="lockfile",
         digest=canonical.digest,
         packages=tuple(packages),
         key_ids=tuple(sorted(key_ids)),
         index_digest=canonical.index_digest,
+        signed=signed,
     )
 
 
@@ -1276,6 +1409,8 @@ def verify_index_digest(snapshot: Snapshot) -> str:
 
 
 verify_snapshot = verify_index
+parse_trust = parse_trust_store
+serialize_trust = serialize_trust_store
 
 
 __all__ = [
@@ -1300,7 +1435,9 @@ __all__ = [
     "normalize_timestamp",
     "parse_timestamp",
     "parse_trust_store",
+    "parse_trust",
     "serialize_trust_store",
+    "serialize_trust",
     "serialize_trust_store_bytes",
     "sign_payload",
     "trust_store_from_mapping",

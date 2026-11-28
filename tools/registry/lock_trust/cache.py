@@ -13,7 +13,7 @@ from typing import Any
 
 from ..index_format import normalize_sha256
 from ..index_format.errors import IndexFormatError
-from .canonical import sha256_bytes
+from .canonical import canonical_json, sha256_bytes
 from .errors import (
     ArtifactDigestMismatchError,
     CacheCorruptError,
@@ -89,6 +89,9 @@ class CacheEntry:
             "size": self.size,
         }
 
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
+
 
 @dataclass(frozen=True, slots=True)
 class CacheScan:
@@ -110,6 +113,9 @@ class CacheScan:
             "entries": [entry.to_mapping() for entry in self.entries],
             "ok": self.ok,
         }
+
+    def to_json(self) -> str:
+        return canonical_json(self.to_mapping())
 
 
 class AtomicCacheWriter:

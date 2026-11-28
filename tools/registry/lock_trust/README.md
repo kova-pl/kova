@@ -154,6 +154,8 @@ artifacts.
 Add the repository root to `sys.path`, then:
 
 ```python
+from pathlib import Path
+
 from tools.registry.index_format import parse_snapshot
 from tools.registry.lock_trust import (
     ContentAddressedCache,
@@ -177,7 +179,8 @@ report = verify_lockfile(parsed, trust)
 
 cache = ContentAddressedCache("cache")
 for package in parsed.packages:
-    cache.store_file(artifact_path(package), package.artifact_digest)
+    artifact = Path("artifacts") / f"{package.name}-{package.version}"
+    cache.store_file(artifact, package.artifact_digest)
 replayed = replay_lockfile(parsed, trust, cache, output_dir="vendor")
 ```
 
