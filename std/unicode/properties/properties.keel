@@ -1,0 +1,1009 @@
+//! Unicode 16.0.0 code-point, range, and property-of-strings queries.
+//!
+//! The data is generated from the pinned UCD and Emoji 16.0 inputs in
+//! `tools/unicode16`. All property names and ordinary property values accept
+//! Unicode loose matching: case, whitespace, hyphens, and underscores are
+//! ignored.
+
+package std.unicode.properties
+
+import std.internal.rt
+
+import tables
+
+pub const CODE_POINT_MAX: i64 = 1114111
+pub const UNICODE_VERSION: String = "16.0.0"
+pub const DATASET_SHA256: String = "2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515"
+
+pub enum PropertyKind {
+    Enumerated,
+    ScriptExtensions,
+    Binary,
+    String,
+}
+
+pub struct DatasetInfo {
+    pub unicode_version: String,
+    pub sha256: String,
+    pub code_point_max: i64,
+}
+
+pub struct CodePointRange {
+    pub first: i64,
+    pub last: i64,
+}
+
+pub struct Property {
+    code: i64,
+}
+
+impl Property {
+    pub fn canonical_name(self) -> String {
+        return property_name(self.code)
+    }
+
+    pub fn kind(self) -> PropertyKind {
+        return property_kind_from_code(self.code)
+    }
+}
+
+pub struct ScriptExtensions {
+    set_id: i64,
+}
+
+impl ScriptExtensions {
+    pub fn len(self) -> i64 {
+        return scx_set_count(self.set_id)
+    }
+
+    pub fn contains(self, script_name: String) -> bool {
+        let script = script_id(script_name)
+        if script < 0 {
+            return false
+        }
+        return scx_contains(self.set_id, script)
+    }
+
+    pub fn at(self, index: i64) -> Option[String] {
+        if index < 0 || index >= scx_set_count(self.set_id) {
+            return None
+        }
+        let script = scx_script_at(self.set_id, index)
+        if script < 0 {
+            return None
+        }
+        return Some(script_name(script))
+    }
+
+    pub fn iter(self) -> ScriptExtensionWalk {
+        return ScriptExtensionWalk { set_id: self.set_id, index: 0 }
+    }
+}
+
+pub struct ScriptExtensionWalk {
+    set_id: i64,
+    index: i64,
+}
+
+impl ScriptExtensionWalk {
+    pub fn next(mut self) -> Option[String] {
+        let count = scx_set_count(self.set_id)
+        if self.index >= count {
+            return None
+        }
+        let script = scx_script_at(self.set_id, self.index)
+        self.index += 1
+        if script < 0 {
+            return None
+        }
+        return Some(script_name(script))
+    }
+}
+
+pub struct RangeWalk {
+    code: i64,
+    mode: i64,
+    target: i64,
+    index: i64,
+    pending_first: i64,
+    pending_last: i64,
+    has_pending: bool,
+    binary_id: i64,
+    binary_cursor: i64,
+    done: bool,
+}
+
+struct Scalar {
+    code: i64,
+    width: i64,
+}
+
+struct ScalarList {
+    values: [16]i64,
+    count: i64,
+    valid: bool,
+}
+
+pub fn dataset() -> DatasetInfo {
+    return DatasetInfo {
+        unicode_version: UNICODE_VERSION,
+        sha256: DATASET_SHA256,
+        code_point_max: CODE_POINT_MAX,
+    }
+}
+
+pub fn unicode_version() -> String {
+    return UNICODE_VERSION
+}
+
+pub fn dataset_sha256() -> String {
+    return DATASET_SHA256
+}
+
+pub fn dataset_integrity_ok() -> bool {
+    return data_format_ok() && version() == UNICODE_VERSION &&
+    digest() == DATASET_SHA256
+}
+
+fn property_kind_from_code(code: i64) -> PropertyKind {
+    let kind = table_property_kind(code)
+    if kind == 1 {
+        return PropertyKind.ScriptExtensions
+    }
+    if kind == 2 {
+        return PropertyKind.Binary
+    }
+    if kind == 3 {
+        return PropertyKind.String
+    }
+    return PropertyKind.Enumerated
+}
+
+pub fn property(name: String) -> Option[Property] {
+    let code = property_code(name)
+    if code == 0 {
+        return None
+    }
+    return Some(Property { code: code })
+}
+
+pub fn canonical_property(name: String) -> Option[String] {
+    let resolved = property(name) orelse {
+        return None
+    }
+    return Some(resolved.canonical_name())
+}
+
+pub fn property_kind(name: String) -> Option[PropertyKind] {
+    let resolved = property(name) orelse {
+        return None
+    }
+    return Some(resolved.kind())
+}
+
+pub fn is_binary_property(name: String) -> bool {
+    let resolved = property(name) orelse {
+        return false
+    }
+    return resolved.kind() == PropertyKind.Binary
+}
+
+pub fn is_string_property(name: String) -> bool {
+    let resolved = property(name) orelse {
+        return false
+    }
+    return resolved.kind() == PropertyKind.String
+}
+
+pub fn property_alias_count(name: String) -> Option[i64] {
+    let resolved = property(name) orelse {
+        return None
+    }
+    return Some(table_property_alias_count(resolved.code))
+}
+
+pub fn property_alias_at(name: String, index: i64) -> Option[String] {
+    let resolved = property(name) orelse {
+        return None
+    }
+    let count = table_property_alias_count(resolved.code)
+    if index < 0 || index >= count {
+        return None
+    }
+    return Some(table_property_alias_at(resolved.code, index))
+}
+
+fn decimal_text(value: i64) -> String {
+    if value == 0 {
+        return "0"
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_i64(buffer, value) }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn canonical_value(property_name: String, value: String) -> Option[String] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.Binary {
+        let flag = binary_value(value)
+        if flag == 1 {
+            return Some("Yes")
+        }
+        if flag == 0 {
+            return Some("No")
+        }
+        return None
+    }
+    if kind == PropertyKind.String {
+        return None
+    }
+    if resolved.code == 1 {
+        let group = gc_group_id(value)
+        if group >= 0 {
+            return Some(gc_group_name(group))
+        }
+        let actual = enum_value_id(1, value)
+        if actual >= 0 {
+            return Some(enum_value_name(1, actual))
+        }
+        return None
+    }
+    if resolved.code == 2 || resolved.code == 3 {
+        let script = script_id(value)
+        if script >= 0 {
+            return Some(script_name(script))
+        }
+        return None
+    }
+    if resolved.code == 6 {
+        let combining = ccc_value(value)
+        if combining >= 0 {
+            return Some(decimal_text(combining))
+        }
+        return None
+    }
+    let value_id = enum_value_id(resolved.code, value)
+    if value_id < 0 {
+        return None
+    }
+    return Some(enum_value_name(resolved.code, value_id))
+}
+
+fn valid_code_point(code_point: i64) -> bool {
+    return code_point >= 0 && code_point <= CODE_POINT_MAX
+}
+
+fn range_value_id(code: i64, code_point: i64) -> i64 {
+    let count = table_range_count(code)
+    if count <= 0 {
+        return -1
+    }
+    let base = range_offset(code)
+    let mut low = 0
+    let mut high = count - 1
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let record = base + middle * 10
+        let first = data_u32(record)
+        let last = data_u32(record + 4)
+        if code_point < first {
+            high = middle - 1
+        } else if code_point > last {
+            low = middle + 1
+        } else {
+            return data_u16(record + 8)
+        }
+    }
+    return -1
+}
+
+fn binary_member(id: i64, code_point: i64) -> bool {
+    if id < 0 {
+        return false
+    }
+    let count = binary_span_count(id)
+    let base = binary_span_offset(id)
+    let mut low = 0
+    let mut high = count - 1
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let record = base + middle * 8
+        let first = data_u32(record)
+        let last = data_u32(record + 4)
+        if code_point < first {
+            high = middle - 1
+        } else if code_point > last {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn scx_set_local_offset(set_id: i64) -> i64 {
+    return data_u32(scx_set_index_offset() + set_id * 4)
+}
+
+fn scx_set_count(set_id: i64) -> i64 {
+    if set_id < 0 || set_id >= scx_set_total() {
+        return 0
+    }
+    let offset = scx_set_data_offset() + scx_set_local_offset(set_id)
+    return data_u16(offset)
+}
+
+fn scx_script_at(set_id: i64, index: i64) -> i64 {
+    if index < 0 || index >= scx_set_count(set_id) {
+        return -1
+    }
+    let offset = scx_set_data_offset() + scx_set_local_offset(set_id)
+    return data_u16(offset + 2 + index * 2)
+}
+
+fn scx_contains(set_id: i64, script: i64) -> bool {
+    let count = scx_set_count(set_id)
+    let mut index = 0
+    while index < count {
+        if scx_script_at(set_id, index) == script {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn binary_id_for_property(resolved: Property) -> i64 {
+    return resolved.code - 1000
+}
+
+fn string_id_for_property(resolved: Property) -> i64 {
+    return resolved.code - 2000
+}
+
+pub fn general_category(code_point: i64) -> Option[String] {
+    return property_value(code_point, "General_Category")
+}
+
+pub fn script(code_point: i64) -> Option[String] {
+    return property_value(code_point, "Script")
+}
+
+pub fn script_extensions(code_point: i64) -> Option[ScriptExtensions] {
+    if !valid_code_point(code_point) {
+        return None
+    }
+    let set_id = range_value_id(3, code_point)
+    if set_id < 0 {
+        return None
+    }
+    return Some(ScriptExtensions { set_id: set_id })
+}
+
+pub fn script_extension_count(code_point: i64) -> Option[i64] {
+    let extensions = script_extensions(code_point) orelse {
+        return None
+    }
+    return Some(extensions.len())
+}
+
+pub fn has_script_extension(code_point: i64, script_name: String) -> bool {
+    let extensions = script_extensions(code_point) orelse {
+        return false
+    }
+    return extensions.contains(script_name)
+}
+
+pub fn grapheme_cluster_break(code_point: i64) -> Option[String] {
+    return property_value(code_point, "Grapheme_Cluster_Break")
+}
+
+pub fn indic_conjunct_break(code_point: i64) -> Option[String] {
+    return property_value(code_point, "Indic_Conjunct_Break")
+}
+
+pub fn combining_class(code_point: i64) -> Option[i64] {
+    if !valid_code_point(code_point) {
+        return None
+    }
+    let value = range_value_id(6, code_point)
+    if value < 0 {
+        return None
+    }
+    return Some(value)
+}
+
+pub fn quick_check(property_name: String, code_point: i64) -> Option[String] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    if resolved.code < 7 || resolved.code > 10 {
+        return None
+    }
+    return property_value(code_point, property_name)
+}
+
+pub fn property_value(code_point: i64, property_name: String) -> Option[String] {
+    if !valid_code_point(code_point) {
+        return None
+    }
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.String {
+        return None
+    }
+    if kind == PropertyKind.Binary {
+        // Any, ASCII, and Assigned still have value names; all other binary
+        // properties use the conventional Yes/No pair.
+        if binary_member(binary_id_for_property(resolved), code_point) {
+            return Some("Yes")
+        }
+        return Some("No")
+    }
+    if kind == PropertyKind.ScriptExtensions {
+        return None
+    }
+    let value = range_value_id(resolved.code, code_point)
+    if value < 0 {
+        return None
+    }
+    if resolved.code == 6 {
+        return Some(decimal_text(value))
+    }
+    return Some(enum_value_name(resolved.code, value))
+}
+
+pub fn matches_property(code_point: i64, property_name: String) -> bool {
+    if !valid_code_point(code_point) {
+        return false
+    }
+    let resolved = property(property_name) orelse {
+        return false
+    }
+    if resolved.kind() != PropertyKind.Binary {
+        return false
+    }
+    return binary_member(binary_id_for_property(resolved), code_point)
+}
+
+pub fn matches_code_point(
+    code_point: i64,
+    property_name: String,
+    value: String,
+) -> bool {
+    if !valid_code_point(code_point) {
+        return false
+    }
+    let resolved = property(property_name) orelse {
+        return false
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.String {
+        return false
+    }
+    if kind == PropertyKind.Binary {
+        let target = if value == "" { 1 } else { binary_value(value) }
+        if target < 0 {
+            return false
+        }
+        let member = binary_member(binary_id_for_property(resolved), code_point)
+        return if target == 1 { member } else { !member }
+    }
+    if kind == PropertyKind.ScriptExtensions {
+        let script = script_id(value)
+        if script < 0 {
+            return false
+        }
+        return scx_contains(range_value_id(3, code_point), script)
+    }
+    if resolved.code == 1 {
+        let group = gc_group_id(value)
+        if group >= 0 {
+            return gc_in_group(group, range_value_id(1, code_point))
+        }
+        let target = enum_value_id(1, value)
+        return target >= 0 && range_value_id(1, code_point) == target
+    }
+    if resolved.code == 6 {
+        let target = ccc_value(value)
+        return target >= 0 && range_value_id(6, code_point) == target
+    }
+    let target = enum_value_id(resolved.code, value)
+    return target >= 0 && range_value_id(resolved.code, code_point) == target
+}
+
+fn decode_scalar(base: i64, size: i64, position: i64) -> Scalar {
+    if position < 0 || position >= size {
+        return Scalar { code: -1, width: 1 }
+    }
+    let first = unsafe { ptr_load[u8](base, position) } as i64
+    if first < 128 {
+        return Scalar { code: first, width: 1 }
+    }
+    let invalid = Scalar { code: -1, width: 1 }
+    if first < 194 || first > 244 {
+        return invalid
+    }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    if position + width > size {
+        return invalid
+    }
+    let mut code = first & (127 >> width)
+    let mut offset = 1
+    while offset < width {
+        let next = unsafe { ptr_load[u8](base, position + offset) } as i64
+        if next < 128 || next > 191 {
+            return invalid
+        }
+        code = code * 64 + next - 128
+        offset += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+    (code >= 55296 && code <= 57343) || code > CODE_POINT_MAX {
+        return invalid
+    }
+    return Scalar { code: code, width: width }
+}
+
+fn scalar_list(text: String, limit: i64) -> ScalarList {
+    let size = text.len
+    let base = string_base(text)
+    let mut values: [16]i64 = [0; 16]
+    let mut count = 0
+    let mut position = 0
+    while position < size {
+        let scalar = decode_scalar(base, size, position)
+        if scalar.code < 0 {
+            return ScalarList { values: values, count: 0, valid: false }
+        }
+        if count >= limit || count >= 16 {
+            return ScalarList { values: values, count: 0, valid: false }
+        }
+        values[count] = scalar.code
+        count += 1
+        position += scalar.width
+    }
+    return ScalarList { values: values, count: count, valid: true }
+}
+
+fn compare_sequence(id: i64, sequence_index: i64, values: [16]i64, count: i64) -> i64 {
+    let record = string_ref_offset(id) + sequence_index * 5
+    let code_point_offset = data_u32(record)
+    let sequence_length = data_byte(record + 4)
+    let common = if count < sequence_length { count } else { sequence_length }
+    let mut index = 0
+    while index < common {
+        let candidate = data_u32(
+            string_codepoint_offset() + (code_point_offset + index) * 4
+        )
+        if values[index] < candidate {
+            return -1
+        }
+        if values[index] > candidate {
+            return 1
+        }
+        index += 1
+    }
+    if count < sequence_length {
+        return -1
+    }
+    if count > sequence_length {
+        return 1
+    }
+    return 0
+}
+
+pub fn matches_string(text: String, property_name: String) -> bool {
+    let resolved = property(property_name) orelse {
+        return false
+    }
+    if resolved.kind() != PropertyKind.String {
+        return false
+    }
+    let id = string_id_for_property(resolved)
+    let scalars = scalar_list(text, string_max_length())
+    if !scalars.valid || scalars.count == 0 {
+        return false
+    }
+    let mut low = 0
+    let mut high = string_ref_count(id) - 1
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let order = compare_sequence(id, middle, scalars.values, scalars.count)
+        if order < 0 {
+            high = middle - 1
+        } else if order > 0 {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn string_sequence_count(property_name: String) -> Option[i64] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    if resolved.kind() != PropertyKind.String {
+        return None
+    }
+    return Some(string_ref_count(string_id_for_property(resolved)))
+}
+
+pub fn string_sequence_length(property_name: String, index: i64) -> Option[i64] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    if resolved.kind() != PropertyKind.String {
+        return None
+    }
+    let id = string_id_for_property(resolved)
+    if index < 0 || index >= string_ref_count(id) {
+        return None
+    }
+    let record = string_ref_offset(id) + index * 5
+    return Some(data_byte(record + 4))
+}
+
+pub fn string_sequence_code_point(
+    property_name: String,
+    index: i64,
+    position: i64,
+) -> Option[i64] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    if resolved.kind() != PropertyKind.String {
+        return None
+    }
+    let id = string_id_for_property(resolved)
+    if index < 0 || index >= string_ref_count(id) {
+        return None
+    }
+    let record = string_ref_offset(id) + index * 5
+    let length = data_byte(record + 4)
+    if position < 0 || position >= length {
+        return None
+    }
+    let offset = data_u32(record)
+    return Some(data_u32(
+        string_codepoint_offset() + (offset + position) * 4
+    ))
+}
+
+fn push_utf8(buffer: i64, code: i64) -> void {
+    if code < 128 {
+        unsafe { keel_buf_push_byte(buffer, code) }
+        return
+    }
+    if code < 2048 {
+        unsafe { keel_buf_push_byte(buffer, 192 | (code >> 6)) }
+        unsafe { keel_buf_push_byte(buffer, 128 | (code & 63)) }
+        return
+    }
+    if code < 65536 {
+        unsafe { keel_buf_push_byte(buffer, 224 | (code >> 12)) }
+        unsafe { keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63)) }
+        unsafe { keel_buf_push_byte(buffer, 128 | (code & 63)) }
+        return
+    }
+    unsafe { keel_buf_push_byte(buffer, 240 | (code >> 18)) }
+    unsafe { keel_buf_push_byte(buffer, 128 | ((code >> 12) & 63)) }
+    unsafe { keel_buf_push_byte(buffer, 128 | ((code >> 6) & 63)) }
+    unsafe { keel_buf_push_byte(buffer, 128 | (code & 63)) }
+}
+
+pub fn string_sequence(property_name: String, index: i64) -> Option[String] {
+    let length = string_sequence_length(property_name, index) orelse {
+        return None
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut position = 0
+    while position < length {
+        let code = string_sequence_code_point(property_name, index, position) orelse {
+            return None
+        }
+        push_utf8(buffer, code)
+        position += 1
+    }
+    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
+
+pub fn default_value(property_name: String) -> Option[String] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.Binary {
+        return Some("No")
+    }
+    if kind == PropertyKind.String || kind == PropertyKind.ScriptExtensions {
+        return None
+    }
+    if resolved.code == 6 {
+        return Some("0")
+    }
+    let value = default_value_id(resolved.code)
+    if value < 0 {
+        return None
+    }
+    return Some(enum_value_name(resolved.code, value))
+}
+
+pub fn ranges(property_name: String, value: String) -> Option[RangeWalk] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.String {
+        return None
+    }
+    if kind == PropertyKind.Binary {
+        let target = if value == "" { 1 } else { binary_value(value) }
+        if target < 0 {
+            return None
+        }
+        return Some(RangeWalk {
+            code: resolved.code,
+            mode: 4,
+            target: target,
+            index: 0,
+            pending_first: 0,
+            pending_last: 0,
+            has_pending: false,
+            binary_id: binary_id_for_property(resolved),
+            binary_cursor: 0,
+            done: false,
+        })
+    }
+    if kind == PropertyKind.ScriptExtensions {
+        let target = script_id(value)
+        if target < 0 {
+            return None
+        }
+        return Some(RangeWalk {
+            code: 3,
+            mode: 3,
+            target: target,
+            index: 0,
+            pending_first: 0,
+            pending_last: 0,
+            has_pending: false,
+            binary_id: -1,
+            binary_cursor: 0,
+            done: false,
+        })
+    }
+    if resolved.code == 1 {
+        let group = gc_group_id(value)
+        if group >= 0 {
+            return Some(RangeWalk {
+                code: 1,
+                mode: 2,
+                target: group,
+                index: 0,
+                pending_first: 0,
+                pending_last: 0,
+                has_pending: false,
+                binary_id: -1,
+                binary_cursor: 0,
+                done: false,
+            })
+        }
+        let target = enum_value_id(1, value)
+        if target < 0 {
+            return None
+        }
+        return Some(RangeWalk {
+            code: 1,
+            mode: 1,
+            target: target,
+            index: 0,
+            pending_first: 0,
+            pending_last: 0,
+            has_pending: false,
+            binary_id: -1,
+            binary_cursor: 0,
+            done: false,
+        })
+    }
+    if resolved.code == 6 {
+        let target = ccc_value(value)
+        if target < 0 {
+            return None
+        }
+        return Some(RangeWalk {
+            code: 6,
+            mode: 1,
+            target: target,
+            index: 0,
+            pending_first: 0,
+            pending_last: 0,
+            has_pending: false,
+            binary_id: -1,
+            binary_cursor: 0,
+            done: false,
+        })
+    }
+    let target = enum_value_id(resolved.code, value)
+    if target < 0 {
+        return None
+    }
+    return Some(RangeWalk {
+        code: resolved.code,
+        mode: 1,
+        target: target,
+        index: 0,
+        pending_first: 0,
+        pending_last: 0,
+        has_pending: false,
+        binary_id: -1,
+        binary_cursor: 0,
+        done: false,
+    })
+}
+
+fn range_matches(walk: RangeWalk, value: i64) -> bool {
+    if walk.mode == 1 {
+        return value == walk.target
+    }
+    if walk.mode == 2 {
+        return gc_in_group(walk.target, value)
+    }
+    if walk.mode == 3 {
+        return scx_contains(value, walk.target)
+    }
+    return false
+}
+
+impl RangeWalk {
+    pub fn next(mut self) -> Option[CodePointRange] {
+        if self.done {
+            return None
+        }
+        if self.mode == 4 {
+            return self.next_binary()
+        }
+        let count = table_range_count(self.code)
+        while self.index < count {
+            let record = range_offset(self.code) + self.index * 10
+            let first = data_u32(record)
+            let last = data_u32(record + 4)
+            let value = data_u16(record + 8)
+            self.index += 1
+            if range_matches(self, value) {
+                if !self.has_pending {
+                    self.pending_first = first
+                    self.pending_last = last
+                    self.has_pending = true
+                } else if first == self.pending_last + 1 {
+                    self.pending_last = last
+                } else {
+                    let result = CodePointRange {
+                        first: self.pending_first,
+                        last: self.pending_last,
+                    }
+                    self.pending_first = first
+                    self.pending_last = last
+                    return Some(result)
+                }
+            } else if self.has_pending {
+                let result = CodePointRange {
+                    first: self.pending_first,
+                    last: self.pending_last,
+                }
+                self.has_pending = false
+                return Some(result)
+            }
+        }
+        self.done = true
+        if self.has_pending {
+            self.has_pending = false
+            return Some(CodePointRange {
+                first: self.pending_first,
+                last: self.pending_last,
+            })
+        }
+        return None
+    }
+
+    fn next_binary(mut self) -> Option[CodePointRange] {
+        let count = binary_span_count(self.binary_id)
+        let base = binary_span_offset(self.binary_id)
+        if self.target == 1 {
+            while self.index < count {
+                let record = base + self.index * 8
+                self.index += 1
+                return Some(CodePointRange {
+                    first: data_u32(record),
+                    last: data_u32(record + 4),
+                })
+            }
+            self.done = true
+            return None
+        }
+        while self.index < count {
+            let record = base + self.index * 8
+            let first = data_u32(record)
+            let last = data_u32(record + 4)
+            self.index += 1
+            if self.binary_cursor < first {
+                let result = CodePointRange {
+                    first: self.binary_cursor,
+                    last: first - 1,
+                }
+                self.binary_cursor = last + 1
+                return Some(result)
+            }
+            if self.binary_cursor <= last {
+                self.binary_cursor = last + 1
+            }
+        }
+        self.done = true
+        if self.binary_cursor <= CODE_POINT_MAX {
+            return Some(CodePointRange {
+                first: self.binary_cursor,
+                last: CODE_POINT_MAX,
+            })
+        }
+        return None
+    }
+}
+
+pub fn range_count(property_name: String, value: String) -> Option[i64] {
+    let mut walk = ranges(property_name, value) orelse {
+        return None
+    }
+    let mut count = 0
+    while true {
+        match walk.next() {
+            Some(_) => { count += 1 },
+            None => { break },
+        }
+    }
+    return Some(count)
+}
+
+pub fn range_at(
+    property_name: String,
+    value: String,
+    index: i64,
+) -> Option[CodePointRange] {
+    if index < 0 {
+        return None
+    }
+    let mut walk = ranges(property_name, value) orelse {
+        return None
+    }
+    let mut current = 0
+    while true {
+        match walk.next() {
+            Some(range) => {
+                if current == index {
+                    return Some(range)
+                }
+                current += 1
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+pub fn binary_ranges(property_name: String, value: String) -> Option[RangeWalk] {
+    let resolved = property(property_name) orelse {
+        return None
+    }
+    if resolved.kind() != PropertyKind.Binary {
+        return None
+    }
+    return ranges(property_name, value)
+}
