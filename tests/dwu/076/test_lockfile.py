@@ -118,6 +118,26 @@ class GoldenLockTests(unittest.TestCase):
             (DependencyEdge("json_core", "1.2.0"),),
         )
 
+    def test_package_payload_is_independent_of_edge_order(self) -> None:
+        source = support.source("a", "1.0.0")
+        edges = (
+            DependencyEdge("z", "1.0.0"),
+            DependencyEdge("b", "2.0.0"),
+        )
+        first = LockedPackage(
+            name="a",
+            version="1.0.0",
+            source=source,
+            dependencies=edges,
+        )
+        second = LockedPackage(
+            name="a",
+            version="1.0.0",
+            source=source,
+            dependencies=tuple(reversed(edges)),
+        )
+        self.assertEqual(first.payload_bytes(), second.payload_bytes())
+
     def test_lock_values_are_immutable(self) -> None:
         package = self.lockfile.packages[0]
         with self.assertRaises((AttributeError, TypeError)):

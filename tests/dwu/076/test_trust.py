@@ -16,6 +16,7 @@ from tools.registry.lock_trust import (
     TrustedKey,
     UnknownKeyError,
     canonical_index_payload,
+    canonical_lock_payload,
     ed25519_public_key,
     ed25519_sign,
     ed25519_verify,
@@ -95,6 +96,8 @@ class TrustStoreTests(unittest.TestCase):
             sorted([support.KEY_ID, support.OTHER_KEY_ID]),
         )
         self.assertEqual(serialize_trust_store(first), serialize_trust_store(second))
+        unsorted = TrustStore(tuple(reversed(first.keys)))
+        self.assertEqual(unsorted.digest, first.digest)
 
     def test_duplicate_key_ids_are_rejected(self) -> None:
         key = support.SIGNER.trusted_key()
@@ -162,11 +165,21 @@ class KeyStatusTests(unittest.TestCase):
         with self.assertRaises(RevokedKeyError) as raised:
             support.revoked_store().verify_key(support.KEY_ID, now=support.NOW)
         self.assertEqual(raised.exception.code, "revoked_key")
+        with self.assertRaises(RevokedKeyError):
+            support.trust_store().revoke(support.KEY_ID).verify_key(
+                support.KEY_ID,
+                now=support.NOW,
+            )
 
     def test_explicit_expired_key_is_rejected(self) -> None:
         with self.assertRaises(ExpiredKeyError) as raised:
             support.expired_store().verify_key(support.KEY_ID, now=support.NOW)
         self.assertEqual(raised.exception.code, "expired_key")
+        with self.assertRaises(ExpiredKeyError):
+            support.trust_store().expire(support.KEY_ID).verify_key(
+                support.KEY_ID,
+                now=support.NOW,
+            )
 
     def test_expiration_timestamp_is_evaluated_at_the_boundary(self) -> None:
         store = support.expiring_store(support.EARLY)
@@ -212,6 +225,43 @@ class SignedIdentityTests(unittest.TestCase):
         self.assertEqual(report.key_ids, (support.KEY_ID,))
         self.assertEqual(report.digest, lockfile.digest)
 
+    def test_generic_signature_verifies_canonical_lock_payload(self) -> None:
+        lockfile = parse_lockfile(support.fixture_bytes("lockfile.json"))
+        signature = support.SIGNER.sign(canonical_lock_payload(lockfile))
+        self.assertEqual(
+            verify_signature(
+                canonical_lock_payload(lockfile),
+                signature,
+                support.trust_store(),
+                now=support.NOW,
+            ).key_id,
+            support.KEY_ID,
+        )
+
+    def test_signature_helpers_accept_models_directly(self) -> None:
+        lockfile = parse_lockfile(support.fixture_bytes("lockfile.json"))
+        signature = support.SIGNER.sign(lockfile)
+        self.assertEqual(
+            verify_signature(
+                lockfile,
+                signature,
+                support.trust_store(),
+                now=support.NOW,
+            ).key_id,
+            support.KEY_ID,
+        )
+        snapshot = support.release_snapshot()
+        index_signature = support.SIGNER.sign(snapshot)
+        self.assertEqual(
+            verify_signature(
+                snapshot,
+                index_signature,
+                support.trust_store(),
+                now=support.NOW,
+            ).key_id,
+            support.KEY_ID,
+        )
+
     def test_locked_package_tamper_is_rejected(self) -> None:
         package = LockedPackage(
             name="a",
@@ -236,6 +286,7 @@ class SignedIdentityTests(unittest.TestCase):
             support.trust_store(),
             signature,
             now=support.NOW,
+            require_all=True,
         )
         self.assertTrue(report.ok)
         self.assertTrue(report.signed)
