@@ -1562,6 +1562,7 @@ private:
         std::size_t brace_depth = 0;
         std::size_t paren_depth = 0;
         bool expect_variant = false;
+        std::string enum_variant;
 
         const auto current = [&]() -> const Container* {
             return containers.empty() ? nullptr : &containers.back();
@@ -1577,9 +1578,8 @@ private:
             entry.name = std::string(name);
             entry.kind = std::move(kind);
             entry.owner = std::string(owner);
-            entry.qualified_name = entry.owner.empty()
-                ? (package.empty() ? entry.name : package + "." + entry.name)
-                : entry.owner + "." + entry.name;
+            const auto member = entry.owner.empty() ? entry.name : entry.owner + "." + entry.name;
+            entry.qualified_name = package.empty() ? member : package + "." + member;
             entry.container = entry.owner.empty() ? package : entry.owner;
             entry.file = path;
             entry.offset = static_cast<int64_t>(offset);
@@ -1595,6 +1595,12 @@ private:
                     containers.push_back({pending->kind, pending->name, brace_depth});
                     expect_variant = pending->kind == "enum";
                     pending.reset();
+                } else if (const auto* container = current();
+                           container && container->kind == "enum" &&
+                           brace_depth == container->depth + 1 && !enum_variant.empty()) {
+                    containers.push_back({"enum_payload", container->name + "." + enum_variant, brace_depth});
+                    enum_variant.clear();
+                    expect_variant = false;
                 }
                 continue;
             }
@@ -1604,6 +1610,7 @@ private:
                     expect_variant = false;
                     containers.pop_back();
                 }
+                if (containers.empty() || current()->kind != "enum") enum_variant.clear();
                 continue;
             }
             if (token.text == "(" || token.text == "[") {
@@ -1615,7 +1622,8 @@ private:
                 continue;
             }
             const auto* container = current();
-            if (container && container->kind == "struct" && brace_depth == container->depth &&
+            if (container && (container->kind == "struct" || container->kind == "enum_payload") &&
+                brace_depth == container->depth &&
                 token.text == ":" && i > 0 && tokens[i - 1].identifier) {
                 const auto& name = tokens[i - 1];
                 add_symbol("field", name.text, container->name, name.offset, name.text.size());
@@ -1625,10 +1633,12 @@ private:
                 paren_depth == 0) {
                 if (token.text == ",") {
                     expect_variant = true;
+                    enum_variant.clear();
                     continue;
                 }
                 if (token.identifier && expect_variant) {
                     add_symbol("variant", token.text, container->name, token.offset, token.text.size());
+                    enum_variant = std::string(token.text);
                     expect_variant = false;
                     continue;
                 }
@@ -1694,6 +1704,13 @@ private:
                     const auto& name = tokens[i + 1];
                     add_symbol(std::string(token.text), name.text, {}, name.offset, name.text.size());
                 }
+                continue;
+            }
+            if (direct && token.text == "let" && i + 4 < tokens.size() &&
+                tokens[i + 1].identifier && tokens[i + 2].text == ":" &&
+                tokens[i + 3].text == "Key" && tokens[i + 4].text == "[") {
+                const auto& name = tokens[i + 1];
+                add_symbol("const", name.text, {}, name.offset, name.text.size());
                 continue;
             }
             if (direct && token.text == "fn" && i + 2 < tokens.size() &&

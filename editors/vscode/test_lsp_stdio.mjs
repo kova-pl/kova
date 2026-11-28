@@ -14,6 +14,7 @@ const mainPath = path.join(root, 'main – demo.keel');
 const helperPath = path.join(root, 'helper.keel');
 const lintedPath = path.join(root, 'linted.keel');
 const cachePath = path.join(root, 'cache.keel');
+const scannerPath = path.join(root, 'scanner.keel');
 const bulkDirectory = path.join(root, 'bulk');
 const bulkFiles = [];
 
@@ -103,6 +104,14 @@ const replacedHelperText = `package helper
 
 pub fn externally_replaced_helper() -> i64 { 7 }
 `;
+const scannerText = `package scanner
+
+let LSP_CONTEXT: Key[i64] = Key[i64] {}
+
+pub enum Payload {
+    Named { value: i64 },
+}
+`;
 
 const lintedText = `package linted
 
@@ -130,6 +139,7 @@ fs.writeFileSync(mainPath, mainText);
 fs.writeFileSync(helperPath, helperText);
 fs.writeFileSync(lintedPath, lintedText);
 fs.writeFileSync(cachePath, 'package cache\n\npub fn disk_cache_before_open() -> i64 { 1 }\n');
+fs.writeFileSync(scannerPath, scannerText);
 fs.mkdirSync(bulkDirectory);
 for (let index = 0; index < bulkFileCount; ++index) {
     const suffix = String(index).padStart(2, '0');
@@ -269,6 +279,17 @@ try {
     }, 5000), [], 'workspace/symbol retained a declaration from a deleted disk file');
     fs.writeFileSync(helperPath, helperText);
     assert.equal((await client.request('workspace/symbol', { query: 'answer' }, 5000)).length, 1);
+
+    for (const [query, name] of [
+        ['demo.Point.sum', 'sum'],
+        ['demo.Shape.Square.side', 'side'],
+        ['scanner.LSP_CONTEXT', 'LSP_CONTEXT'],
+        ['scanner.Payload.Named.value', 'value']
+    ]) {
+        const matches = await client.request('workspace/symbol', { query }, 5000);
+        assert.equal(matches.length, 1, `${query}: ${JSON.stringify(matches)}`);
+        assert.equal(matches[0].name, name);
+    }
 
     const bulkHit = await client.request('workspace/symbol', { query: bulkSymbol }, 5000);
     assert.equal(bulkHit.length, 1, JSON.stringify(bulkHit));
