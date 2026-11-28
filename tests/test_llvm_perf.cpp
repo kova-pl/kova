@@ -64,6 +64,14 @@ int build_kir(const std::string& kir, const std::filesystem::path& executable, i
         kir.c_str(), executable.string().c_str(), nullptr, level, 0, nullptr, 0, 0));
 }
 
+int build_static_kir(const std::string& kir, const std::filesystem::path& executable, int level) {
+    keel::codegen::CodegenOptions options;
+    options.opt_level = level;
+    options.linkage = keel::codegen::LinkageMode::Static;
+    return static_cast<int>(keel::codegen::link_native_kir(
+        kir.c_str(), executable.string().c_str(), nullptr, false, nullptr, false, options));
+}
+
 std::string_view function_body(std::string_view ir, std::string_view name) {
     const auto start = ir.find(std::string(name) + "(");
     if (start == std::string_view::npos) return {};
@@ -590,8 +598,8 @@ ENDFN
 )KIR";
     const auto debug_exe = work / "hello-debug";
     const auto release_exe = work / "hello-release";
-    check(build_kir(std::string(hello), debug_exe, 0) == 0, "debug hello builds");
-    check(build_kir(std::string(hello), release_exe, 3) == 0, "release hello builds");
+    check(build_static_kir(std::string(hello), debug_exe, 0) == 0, "debug hello builds");
+    check(build_static_kir(std::string(hello), release_exe, 3) == 0, "release hello builds");
     std::error_code error;
     const auto debug_size = std::filesystem::file_size(debug_exe, error);
     const auto release_size = std::filesystem::file_size(release_exe, error);
