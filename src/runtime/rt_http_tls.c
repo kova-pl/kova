@@ -1356,22 +1356,21 @@ static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_
 /* Serialize and send one buffered response. `reason` is the language-side
  * phrase, `extra_headers` is a validated CRLF-terminated block, and `allow`
  * is the pre-validated Allow value. Returns the bytes written or an error. */
-int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
-                                     const char* content_type, const char* body,
-                                     int32_t keep_alive, int32_t head_only,
-                                     const char* extra_headers, const char* allow) {
+int64_t keel_http_wire_send_response_bytes(int64_t handle, int64_t status, const char* reason,
+                                           const char* content_type, const char* body, int64_t bytes,
+                                           int32_t keep_alive, int32_t head_only,
+                                           const char* extra_headers, const char* allow) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
-    if (status < 100 || status > 599) return KEEL_HTTP_MALFORMED;
-    if (!body) body = "";
+    if (status < 100 || status > 599 || bytes < 0 || (!body && bytes)) return KEEL_HTTP_MALFORMED;
+    if (bytes > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
     if (!reason) reason = "";
     if (!content_type) content_type = "";
     if (!allow) allow = "";
     if (!extra_headers) extra_headers = "";
     if (!head_field_text(reason) || !head_field_text(content_type) || !head_field_text(allow) ||
         !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
-    size_t body_size = strlen(body);
-    if (body_size > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
+    size_t body_size = (size_t)bytes;
     bool no_content = status < 200 || status == 204 || status == 205 || status == 304;
     if (no_content && body_size) return KEEL_HTTP_MALFORMED;
     bool include_length = !(no_content && status != 205);
@@ -1405,6 +1404,15 @@ int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char*
     int64_t sent = wire_send_parts(wire, data, head_size, body, body_size);
     wire_head_trim(wire);
     return sent;
+}
+
+int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
+                                     const char* content_type, const char* body,
+                                     int32_t keep_alive, int32_t head_only,
+                                     const char* extra_headers, const char* allow) {
+    return keel_http_wire_send_response_bytes(handle, status, reason, content_type, body,
+                                              body ? (int64_t)strlen(body) : 0,
+                                              keep_alive, head_only, extra_headers, allow);
 }
 
 /* The frame produced by keel_http_wire_recv already carries a terminator, so

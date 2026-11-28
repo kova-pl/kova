@@ -67,6 +67,14 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response);
 const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes);
 int64_t keel_http_wire_send(int64_t handle, const char* wire, int64_t bytes);
+int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
+                                     const char* content_type, const char* body,
+                                     int32_t keep_alive, int32_t head_only,
+                                     const char* extra_headers, const char* allow);
+int64_t keel_http_wire_send_response_bytes(int64_t handle, int64_t status, const char* reason,
+                                           const char* content_type, const char* body, int64_t bytes,
+                                           int32_t keep_alive, int32_t head_only,
+                                           const char* extra_headers, const char* allow);
 
 /* One owner of the controller; concurrent signal and queries are allowed.
  * Close the controller after accept/wait callers have returned. Outstanding
