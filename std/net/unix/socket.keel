@@ -1,0 +1,700 @@
+//! Kovar Unix-domain listeners and connected streams.
+//!
+//! The wrappers are linear resources: `close(move self)` is the only release
+//! path, so a live descriptor cannot be copied or silently dropped. Listener
+//! cleanup is opt-in and unlinks only the pathname recorded at bind time.
+
+package std.net.unix
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.internal.rt.{keel_bytes_commit, keel_bytes_data, keel_str_address}
+
+import addr
+
+extern "c" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+extern "c" fn bind(fd: i32, address: i64, length: u32) -> i32
+extern "c" fn listen(fd: i32, backlog: i32) -> i32
+extern "c" fn accept(fd: i32, address: i64, length: i64) -> i32
+extern "c" fn connect(fd: i32, address: i64, length: u32) -> i32
+extern "c" fn send(fd: i32, data: i64, length: i64, flags: i32) -> i64
+extern "c" fn recv(fd: i32, data: *mut u8, length: usize, flags: i32) -> i64
+extern "c" fn shutdown(fd: i32, how: i32) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn unlink(path: String) -> i32
+extern "c" fn malloc(size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+extern "c" fn memset(address: i64, byte: i32, length: i64) -> i64
+
+@cfg(target_os: "macos")
+extern "c" fn __error() -> i64
+@cfg(target_os: "linux")
+extern "c" fn __errno_location() -> i64
+
+@cfg(target_os: "macos")
+fn unix_os_errno() -> i64 {
+    return unsafe { ptr_load[i32](__error(), 0) } as i64
+}
+@cfg(target_os: "linux")
+fn unix_os_errno() -> i64 {
+    return unsafe { ptr_load[i32](__errno_location(), 0) } as i64
+}
+@cfg(target_os: "windows")
+fn unix_os_errno() -> i64 {
+    return 0
+}
+@cfg(target_os: "wasip2")
+fn unix_os_errno() -> i64 {
+    return 0
+}
+@cfg(target_os: "unknown")
+fn unix_os_errno() -> i64 {
+    return 0
+}
+
+@cfg(target_os: "macos")
+fn unix_os_error(errno: i64) -> UnixError {
+    return match errno {
+        1 => UnixError.PermissionDenied,
+        2 => UnixError.NotFound,
+        4 => UnixError.Interrupted,
+        9 => UnixError.Closed,
+        12 => UnixError.OutOfMemory,
+        13 => UnixError.PermissionDenied,
+        22 => UnixError.InvalidAddr,
+        23 => UnixError.TooManyOpenFiles,
+        24 => UnixError.TooManyOpenFiles,
+        28 => UnixError.NoSpace,
+        32 => UnixError.BrokenPipe,
+        35 => UnixError.WouldBlock,
+        38 => UnixError.InvalidAddr,
+        47 => UnixError.InvalidAddr,
+        48 => UnixError.AddrInUse,
+        54 => UnixError.ConnectionReset,
+        57 => UnixError.NotConnected,
+        60 => UnixError.TimedOut,
+        61 => UnixError.ConnectionRefused,
+        63 => UnixError.PathTooLong,
+        _ => UnixError.IoFailed,
+    }
+}
+@cfg(target_os: "linux")
+fn unix_os_error(errno: i64) -> UnixError {
+    return match errno {
+        1 => UnixError.PermissionDenied,
+        2 => UnixError.NotFound,
+        4 => UnixError.Interrupted,
+        9 => UnixError.Closed,
+        11 => UnixError.WouldBlock,
+        12 => UnixError.OutOfMemory,
+        13 => UnixError.PermissionDenied,
+        22 => UnixError.InvalidAddr,
+        23 => UnixError.TooManyOpenFiles,
+        24 => UnixError.TooManyOpenFiles,
+        28 => UnixError.NoSpace,
+        32 => UnixError.BrokenPipe,
+        36 => UnixError.PathTooLong,
+        88 => UnixError.InvalidAddr,
+        97 => UnixError.InvalidAddr,
+        98 => UnixError.AddrInUse,
+        104 => UnixError.ConnectionReset,
+        107 => UnixError.NotConnected,
+        110 => UnixError.TimedOut,
+        111 => UnixError.ConnectionRefused,
+        _ => UnixError.IoFailed,
+    }
+}
+@cfg(target_os: "windows")
+fn unix_os_error(errno: i64) -> UnixError {
+    let _unused = errno
+    return UnixError.Unsupported
+}
+@cfg(target_os: "wasip2")
+fn unix_os_error(errno: i64) -> UnixError {
+    let _unused = errno
+    return UnixError.Unsupported
+}
+@cfg(target_os: "unknown")
+fn unix_os_error(errno: i64) -> UnixError {
+    let _unused = errno
+    return UnixError.Unsupported
+}
+
+fn unix_last_error() -> UnixError {
+    return unix_os_error(unix_os_errno())
+}
+
+@cfg(target_os: "macos")
+fn unix_os_socket() -> i32 {
+    return unsafe { socket(1, 1, 0) }
+}
+@cfg(target_os: "linux")
+fn unix_os_socket() -> i32 {
+    return unsafe { socket(1, 1, 0) }
+}
+@cfg(target_os: "windows")
+fn unix_os_socket() -> i32 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_socket() -> i32 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_socket() -> i32 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_bind(fd: i32, address: i64, length: i64) -> i32 {
+    return unsafe { bind(fd, address, length as u32) }
+}
+@cfg(target_os: "linux")
+fn unix_os_bind(fd: i32, address: i64, length: i64) -> i32 {
+    return unsafe { bind(fd, address, length as u32) }
+}
+@cfg(target_os: "windows")
+fn unix_os_bind(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_bind(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_bind(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_listen(fd: i32, backlog: i32) -> i32 {
+    return unsafe { listen(fd, backlog) }
+}
+@cfg(target_os: "linux")
+fn unix_os_listen(fd: i32, backlog: i32) -> i32 {
+    return unsafe { listen(fd, backlog) }
+}
+@cfg(target_os: "windows")
+fn unix_os_listen(fd: i32, backlog: i32) -> i32 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_listen(fd: i32, backlog: i32) -> i32 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_listen(fd: i32, backlog: i32) -> i32 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_accept(fd: i32) -> i32 {
+    return unsafe { accept(fd, 0, 0) }
+}
+@cfg(target_os: "linux")
+fn unix_os_accept(fd: i32) -> i32 {
+    return unsafe { accept(fd, 0, 0) }
+}
+@cfg(target_os: "windows")
+fn unix_os_accept(fd: i32) -> i32 {
+    let _unused = fd
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_accept(fd: i32) -> i32 {
+    let _unused = fd
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_accept(fd: i32) -> i32 {
+    let _unused = fd
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_connect(fd: i32, address: i64, length: i64) -> i32 {
+    return unsafe { connect(fd, address, length as u32) }
+}
+@cfg(target_os: "linux")
+fn unix_os_connect(fd: i32, address: i64, length: i64) -> i32 {
+    return unsafe { connect(fd, address, length as u32) }
+}
+@cfg(target_os: "windows")
+fn unix_os_connect(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_connect(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_connect(fd: i32, address: i64, length: i64) -> i32 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_send(fd: i32, address: i64, length: i64) -> i64 {
+    return unsafe { send(fd, address, length, 524288) }
+}
+@cfg(target_os: "linux")
+fn unix_os_send(fd: i32, address: i64, length: i64) -> i64 {
+    return unsafe { send(fd, address, length, 16384) }
+}
+@cfg(target_os: "windows")
+fn unix_os_send(fd: i32, address: i64, length: i64) -> i64 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_send(fd: i32, address: i64, length: i64) -> i64 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_send(fd: i32, address: i64, length: i64) -> i64 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_recv(fd: i32, address: *mut u8, length: i64) -> i64 {
+    return unsafe { recv(fd, address, length as usize, 0) }
+}
+@cfg(target_os: "linux")
+fn unix_os_recv(fd: i32, address: *mut u8, length: i64) -> i64 {
+    return unsafe { recv(fd, address, length as usize, 0) }
+}
+@cfg(target_os: "windows")
+fn unix_os_recv(fd: i32, address: *mut u8, length: i64) -> i64 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_recv(fd: i32, address: *mut u8, length: i64) -> i64 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_recv(fd: i32, address: *mut u8, length: i64) -> i64 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_shutdown(fd: i32, how: i32) -> i32 {
+    return unsafe { shutdown(fd, how) }
+}
+@cfg(target_os: "linux")
+fn unix_os_shutdown(fd: i32, how: i32) -> i32 {
+    return unsafe { shutdown(fd, how) }
+}
+@cfg(target_os: "windows")
+fn unix_os_shutdown(fd: i32, how: i32) -> i32 {
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_shutdown(fd: i32, how: i32) -> i32 {
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_shutdown(fd: i32, how: i32) -> i32 {
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_os_close(fd: i32) {
+    let _closed = unsafe { close(fd) }
+}
+@cfg(target_os: "linux")
+fn unix_os_close(fd: i32) {
+    let _closed = unsafe { close(fd) }
+}
+@cfg(target_os: "windows")
+fn unix_os_close(fd: i32) {
+    let _unused = fd
+}
+@cfg(target_os: "wasip2")
+fn unix_os_close(fd: i32) {
+    let _unused = fd
+}
+@cfg(target_os: "unknown")
+fn unix_os_close(fd: i32) {
+    let _unused = fd
+}
+
+@cfg(target_os: "macos")
+fn unix_os_unlink(path: String) -> i32 {
+    return unsafe { unlink(path) }
+}
+@cfg(target_os: "linux")
+fn unix_os_unlink(path: String) -> i32 {
+    return unsafe { unlink(path) }
+}
+@cfg(target_os: "windows")
+fn unix_os_unlink(path: String) -> i32 {
+    let _unused = path
+    return -1
+}
+@cfg(target_os: "wasip2")
+fn unix_os_unlink(path: String) -> i32 {
+    let _unused = path
+    return -1
+}
+@cfg(target_os: "unknown")
+fn unix_os_unlink(path: String) -> i32 {
+    let _unused = path
+    return -1
+}
+
+@cfg(target_os: "macos")
+fn unix_sockaddr_set_family(address: i64) {
+    unsafe { ptr_store[u8](address, 1, 1 as u8) }
+}
+@cfg(target_os: "linux")
+fn unix_sockaddr_set_family(address: i64) {
+    unsafe {
+        ptr_store[u8](address, 0, 1 as u8)
+        ptr_store[u8](address, 1, 0 as u8)
+    }
+}
+@cfg(target_os: "windows")
+fn unix_sockaddr_set_family(address: i64) {
+    let _unused = address
+}
+@cfg(target_os: "wasip2")
+fn unix_sockaddr_set_family(address: i64) {
+    let _unused = address
+}
+@cfg(target_os: "unknown")
+fn unix_sockaddr_set_family(address: i64) {
+    let _unused = address
+}
+
+@cfg(target_os: "macos")
+fn unix_sockaddr_finish(address: i64, length: i64) {
+    unsafe { ptr_store[u8](address, 0, length as u8) }
+}
+@cfg(target_os: "linux")
+fn unix_sockaddr_finish(address: i64, length: i64) {
+}
+@cfg(target_os: "windows")
+fn unix_sockaddr_finish(address: i64, length: i64) {
+}
+@cfg(target_os: "wasip2")
+fn unix_sockaddr_finish(address: i64, length: i64) {
+}
+@cfg(target_os: "unknown")
+fn unix_sockaddr_finish(address: i64, length: i64) {
+}
+
+struct UnixSockaddr {
+    address: i64,
+    length: i64,
+}
+
+fn unix_sockaddr_build(addr: UnixAddr) -> Result[UnixSockaddr, UnixError] {
+    if addr.is_unnamed() {
+        return Err(UnixError.InvalidAddr)
+    }
+    let storage = unsafe { malloc(112) }
+    if storage == 0 {
+        return Err(UnixError.OutOfMemory)
+    }
+    let _cleared = unsafe { memset(storage, 0, 112) }
+    unix_sockaddr_set_family(storage)
+
+    if addr.is_abstract() {
+        if !unix_supports_abstract() {
+            unsafe { free(storage) }
+            return Err(UnixError.Unsupported)
+        }
+        let name = addr.as_abstract() orelse {
+            unsafe { free(storage) }
+            return Err(UnixError.InvalidAddr)
+        }
+        unsafe { ptr_store[u8](storage, 2, 0 as u8) }
+        let mut index = 0
+        while index < name.len {
+            unsafe { ptr_store[u8](storage, 3 + index, keel_str_byte_at(name, index) as u8) }
+            index += 1
+        }
+        let length = 3 + name.len
+        unix_sockaddr_finish(storage, length)
+        return Ok(UnixSockaddr { address: storage, length: length })
+    }
+
+    let path = addr.as_path() orelse {
+        unsafe { free(storage) }
+        return Err(UnixError.InvalidAddr)
+    }
+    let mut index = 0
+    while index < path.len {
+        unsafe { ptr_store[u8](storage, 2 + index, keel_str_byte_at(path, index) as u8) }
+        index += 1
+    }
+    let length = 3 + path.len
+    unix_sockaddr_finish(storage, length)
+    return Ok(UnixSockaddr { address: storage, length: length })
+}
+
+fn unix_close_fd(fd: i32) {
+    if fd >= 0 {
+        unix_os_close(fd)
+    }
+}
+
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+fn unix_shutdown_how(how: Shutdown) -> i32 {
+    return match how {
+        Shutdown.Read => 0,
+        Shutdown.Write => 1,
+        Shutdown.Both => 2,
+    }
+}
+
+@unique
+pub struct UnixListener {
+    fd: i32,
+    addr: UnixAddr,
+    unlink_on_close: bool,
+}
+
+impl UnixListener {
+    // Leaves an existing pathname in place and reports AddrInUse.
+    pub fn bind(addr: UnixAddr) -> Result[UnixListener, UnixError] {
+        return UnixListener.bind_policy(addr, false)
+    }
+
+    // Removes the bound pathname when this listener is closed.
+    pub fn bind_cleanup(addr: UnixAddr) -> Result[UnixListener, UnixError] {
+        return UnixListener.bind_policy(addr, true)
+    }
+
+    // Reclaims a stale filesystem socket after AddrInUse, then binds with
+    // close-time cleanup enabled. An active listener at the same path may be
+    // unlinked too; callers should use this only for known-abandoned endpoints.
+    pub fn bind_reclaim(addr: UnixAddr) -> Result[UnixListener, UnixError] {
+        let listener = UnixListener.bind_policy(addr, false) catch |error| {
+            if error != UnixError.AddrInUse {
+                return Err(error)
+            }
+            if !addr.is_path() {
+                return Err(UnixError.AddrInUse)
+            }
+            let path = addr.as_path() orelse { return Err(UnixError.InvalidAddr) }
+            let removed = unix_os_unlink(path)
+            if removed != 0 {
+                let unlink_error = unix_last_error()
+                if unlink_error != UnixError.NotFound {
+                    return Err(unlink_error)
+                }
+            }
+            return UnixListener.bind_policy(addr, true)
+        }
+        return Ok(move listener)
+    }
+
+    fn bind_policy(addr: UnixAddr, unlink_on_close: bool) -> Result[UnixListener, UnixError] {
+        if !unix_supported() {
+            return Err(UnixError.Unsupported)
+        }
+        if addr.is_unnamed() {
+            return Err(UnixError.InvalidAddr)
+        }
+        let fd = unix_os_socket()
+        if fd < 0 {
+            return Err(unix_last_error())
+        }
+        let sockaddr = unix_sockaddr_build(addr) catch |error| {
+            unix_close_fd(fd)
+            return Err(error)
+        }
+        defer { unsafe { free(sockaddr.address) } }
+        if unix_os_bind(fd, sockaddr.address, sockaddr.length) != 0 {
+            let error = unix_last_error()
+            unix_close_fd(fd)
+            return Err(error)
+        }
+        if unix_os_listen(fd, 128) != 0 {
+            let error = unix_last_error()
+            unix_close_fd(fd)
+            if unlink_on_close && addr.is_path() {
+                let path = addr.as_path() orelse { return Err(error) }
+                let _removed = unix_os_unlink(path)
+            }
+            return Err(error)
+        }
+        return Ok(UnixListener { fd: fd, addr: addr, unlink_on_close: unlink_on_close })
+    }
+
+    pub fn accept(self) -> Result[UnixStream, UnixError] {
+        if !unix_supported() {
+            return Err(UnixError.Unsupported)
+        }
+        while true {
+            let peer = unix_os_accept(self.fd)
+            if peer >= 0 {
+                return Ok(UnixStream { fd: peer, peer: UnixAddr.unnamed() })
+            }
+            if unix_os_errno() != 4 {
+                return Err(unix_last_error())
+            }
+        }
+        return Err(UnixError.IoFailed)
+    }
+
+    pub fn fd(self) -> i32 {
+        return self.fd
+    }
+
+    pub fn local_addr(self) -> UnixAddr {
+        return self.addr
+    }
+
+    pub fn unlinks_on_close(self) -> bool {
+        return self.unlink_on_close
+    }
+
+    pub fn close(move self) {
+        self.destroy()
+    }
+
+    fn destroy(self) {
+        if self.unlink_on_close && self.addr.is_path() {
+            let path = match self.addr.as_path() {
+                Some(value) => value,
+                None => "",
+            }
+            if path != "" {
+                let _removed = unix_os_unlink(path)
+            }
+        }
+        unix_close_fd(self.fd)
+    }
+}
+
+@unique
+pub struct UnixStream {
+    fd: i32,
+    peer: UnixAddr,
+}
+
+impl UnixStream {
+    pub fn connect(addr: UnixAddr) -> Result[UnixStream, UnixError] {
+        if !unix_supported() {
+            return Err(UnixError.Unsupported)
+        }
+        if addr.is_unnamed() {
+            return Err(UnixError.InvalidAddr)
+        }
+        let fd = unix_os_socket()
+        if fd < 0 {
+            return Err(unix_last_error())
+        }
+        let sockaddr = unix_sockaddr_build(addr) catch |error| {
+            unix_close_fd(fd)
+            return Err(error)
+        }
+        defer { unsafe { free(sockaddr.address) } }
+        if unix_os_connect(fd, sockaddr.address, sockaddr.length) != 0 {
+            let error = unix_last_error()
+            unix_close_fd(fd)
+            return Err(error)
+        }
+        return Ok(UnixStream { fd: fd, peer: addr })
+    }
+
+    // Reads one available chunk. An empty value with a positive limit marks EOF.
+    pub fn read(self, max_bytes: i64) -> Result[String, UnixError] {
+        let bytes = try self.read_bytes(max_bytes)
+        let text = bytes.to_str() catch |_| {
+            bytes.destroy()
+            return Err(UnixError.InvalidUtf8)
+        }
+        bytes.destroy()
+        return Ok(text)
+    }
+
+    // The caller owns the returned buffer and must destroy it.
+    pub fn read_bytes(self, max_bytes: i64) -> Result[ByteBuffer, UnixError] {
+        if max_bytes < 0 {
+            return Err(UnixError.InvalidArgument)
+        }
+        let bytes = Bytes.owned_with_capacity(max_bytes) catch |_| {
+            return Err(UnixError.OutOfMemory)
+        }
+        if max_bytes == 0 {
+            return Ok(bytes)
+        }
+        let address = unsafe { keel_bytes_data(bytes.runtime_handle()) }
+        while true {
+            let count = unix_os_recv(self.fd, address, max_bytes)
+            if count >= 0 {
+                unsafe { keel_bytes_commit(bytes.runtime_handle(), count) }
+                return Ok(bytes)
+            }
+            if unix_os_errno() != 4 {
+                let error = unix_last_error()
+                bytes.destroy()
+                return Err(error)
+            }
+        }
+        bytes.destroy()
+        return Err(UnixError.IoFailed)
+    }
+
+    // Writes one chunk. A positive result may be smaller than the input.
+    pub fn write(self, data: String) -> Result[i64, UnixError] {
+        if data.len == 0 {
+            return Ok(0)
+        }
+        return self.send_once(data, 0, data.len)
+    }
+
+    pub fn write_all(self, data: String) -> Result[void, UnixError] {
+        let mut written = 0
+        while written < data.len {
+            let count = try self.send_once(data, written, data.len - written)
+            if count == 0 {
+                return Err(UnixError.BrokenPipe)
+            }
+            written += count
+        }
+        return Ok(void)
+    }
+
+    fn send_once(self, data: String, offset: i64, length: i64) -> Result[i64, UnixError] {
+        let address = unsafe { keel_str_address(data) } + offset
+        while true {
+            let count = unix_os_send(self.fd, address, length)
+            if count >= 0 {
+                return Ok(count)
+            }
+            if unix_os_errno() != 4 {
+                return Err(unix_last_error())
+            }
+        }
+        return Err(UnixError.IoFailed)
+    }
+
+    pub fn shutdown(self, how: Shutdown) -> Result[void, UnixError] {
+        if unix_os_shutdown(self.fd, unix_shutdown_how(how)) != 0 {
+            return Err(unix_last_error())
+        }
+        return Ok(void)
+    }
+
+    pub fn fd(self) -> i32 {
+        return self.fd
+    }
+
+    pub fn peer_addr(self) -> UnixAddr {
+        return self.peer
+    }
+
+    pub fn close(move self) {
+        self.destroy()
+    }
+
+    fn destroy(self) {
+        unix_close_fd(self.fd)
+    }
+}
