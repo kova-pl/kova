@@ -1,0 +1,377 @@
+//! RFC 1952 member-header parser and writer.
+
+package std.compress.gzip
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.encoding.{ByteString}
+
+pub struct GzipHeader {
+    pub flags: u8,
+    pub mtime: u32,
+    pub xfl: u8,
+    pub os: u8,
+    pub extra: ByteString,
+    pub name: ByteString,
+    pub comment: ByteString,
+    pub header_crc: u16,
+}
+
+impl GzipHeader {
+    pub fn new() -> GzipHeader {
+        return GzipHeader {
+            flags: 0,
+            mtime: 0,
+            xfl: 0,
+            os: OS_UNKNOWN,
+            extra: ByteString.from_str(""),
+            name: ByteString.from_str(""),
+            comment: ByteString.from_str(""),
+            header_crc: 0,
+        }
+    }
+}
+
+pub struct GzipHeaderRead {
+    pub header: GzipHeader,
+    pub next_offset: i64,
+}
+
+struct FieldRead {
+    value: ByteString,
+    next: i64,
+}
+
+fn limits_valid(limits: GzipLimits) -> bool {
+    return limits.max_header_bytes >= 0 &&
+    limits.max_extra_bytes >= 0 &&
+    limits.max_name_bytes >= 0 &&
+    limits.max_comment_bytes >= 0 &&
+    limits.max_output_bytes >= 0
+}
+
+fn available(input: ByteString, offset: i64) -> i64 {
+    if offset < 0 || offset > input.len() {
+        return 0
+    }
+    return input.len() - offset
+}
+
+fn require_bytes(input: ByteString, offset: i64, count: i64) -> Result[void, GzipError] {
+    if count < 0 || offset < 0 || offset > input.len() || count > input.len() - offset {
+        return Err(GzipError.TruncatedHeader)
+    }
+    return Ok(void)
+}
+
+fn input_byte(input: ByteString, offset: i64) -> u8 {
+    return input.at(offset) orelse 0
+}
+
+fn read_u16_le(input: ByteString, offset: i64) -> Result[u16, GzipError] {
+    try require_bytes(input, offset, 2)
+    return Ok((input_byte(input, offset) as u16) |
+        ((input_byte(input, offset + 1) as u16) << 8))
+}
+
+fn read_u32_le(input: ByteString, offset: i64) -> Result[u32, GzipError] {
+    try require_bytes(input, offset, 4)
+    return Ok((input_byte(input, offset) as u32) |
+        ((input_byte(input, offset + 1) as u32) << 8) |
+        ((input_byte(input, offset + 2) as u32) << 16) |
+        ((input_byte(input, offset + 3) as u32) << 24))
+}
+
+fn crc32_update(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32
+    let mut bit = 0
+    while bit < 8 {
+        let low = crc & 1
+        crc >>= 1
+        if low != 0 {
+            crc ^= 0xedb88320
+        }
+        bit += 1
+    }
+    return crc
+}
+
+pub fn crc32_range(input: ByteString, start: i64, end: i64) -> u32 {
+    if start < 0 || end < start || end > input.len() {
+        return 0
+    }
+    let mut crc: u32 = 0xffffffff
+    let mut offset = start
+    while offset < end {
+        crc = crc32_update(crc, input_byte(input, offset))
+        offset += 1
+    }
+    return crc ^ 0xffffffff
+}
+
+pub fn crc32_bytes(input: ByteString) -> u32 {
+    return crc32_range(input, 0, input.len())
+}
+
+fn copy_field(input: ByteString, start: i64, end: i64) -> Result[ByteString, GzipError] {
+    let count = end - start
+    let buffer = Bytes.with_capacity(count) catch |_| { return Err(GzipError.AllocationFailed) }
+    let mut offset = start
+    while offset < end {
+        buffer.push_byte(input_byte(input, offset)) catch |_| {
+            buffer.destroy()
+            return Err(GzipError.AllocationFailed)
+        }
+        offset += 1
+    }
+    return Ok(ByteString.from_bytes(buffer))
+}
+
+fn read_optional(
+    input: ByteString,
+    start: i64,
+    mut offset: i64,
+    field_limit: i64,
+    header_limit: i64,
+    truncated: bool,
+) -> Result[FieldRead, GzipError] {
+    let field_start = offset
+    while available(input, offset) > 0 {
+        if input_byte(input, offset) == 0 {
+            let value = try copy_field(input, field_start, offset)
+            let next = offset + 1
+            if next - start > header_limit {
+                return Err(GzipError.HeaderLimitExceeded)
+            }
+            return Ok(FieldRead { value: value, next: next })
+        }
+        offset += 1
+        if offset - field_start > field_limit || offset - start > header_limit {
+            return Err(GzipError.HeaderLimitExceeded)
+        }
+    }
+    return Err(if truncated { GzipError.TruncatedHeader } else { GzipError.TruncatedHeader })
+}
+
+fn validate_header(header: GzipHeader, limits: GzipLimits) -> Result[i64, GzipError] {
+    if (header.flags & RESERVED_FLAGS) != 0 {
+        return Err(GzipError.ReservedFlags)
+    }
+    if (header.flags & FEXTRA) == 0 && header.extra.len() != 0 {
+        return Err(GzipError.InvalidHeader)
+    }
+    if (header.flags & FNAME) == 0 && header.name.len() != 0 {
+        return Err(GzipError.InvalidHeader)
+    }
+    if (header.flags & FCOMMENT) == 0 && header.comment.len() != 0 {
+        return Err(GzipError.InvalidHeader)
+    }
+    if header.extra.len() > 65535 || header.extra.len() > limits.max_extra_bytes ||
+    header.name.len() > limits.max_name_bytes ||
+    header.comment.len() > limits.max_comment_bytes {
+        return Err(GzipError.HeaderLimitExceeded)
+    }
+
+    let mut offset = 0
+    while offset < header.name.len() {
+        if input_byte(header.name, offset) == 0 {
+            return Err(GzipError.InvalidHeader)
+        }
+        offset += 1
+    }
+    offset = 0
+    while offset < header.comment.len() {
+        if input_byte(header.comment, offset) == 0 {
+            return Err(GzipError.InvalidHeader)
+        }
+        offset += 1
+    }
+
+    let mut size = 10
+    if (header.flags & FEXTRA) != 0 {
+        size += 2 + header.extra.len()
+    }
+    if (header.flags & FNAME) != 0 {
+        size += header.name.len() + 1
+    }
+    if (header.flags & FCOMMENT) != 0 {
+        size += header.comment.len() + 1
+    }
+    if (header.flags & FHCRC) != 0 {
+        size += 2
+    }
+    if size > limits.max_header_bytes {
+        return Err(GzipError.HeaderLimitExceeded)
+    }
+    return Ok(size)
+}
+
+fn push_byte(buffer: ByteBuffer, value: u8) -> Result[void, GzipError] {
+    buffer.push_byte(value) catch |_| { return Err(GzipError.AllocationFailed) }
+    return Ok(void)
+}
+
+fn push_header_bytes(buffer: ByteBuffer, value: ByteString) -> Result[void, GzipError] {
+    let mut offset = 0
+    while offset < value.len() {
+        try push_byte(buffer, input_byte(value, offset))
+        offset += 1
+    }
+    return Ok(void)
+}
+
+fn push_u16_le(buffer: ByteBuffer, value: u16) -> Result[void, GzipError] {
+    try push_byte(buffer, (value & 255) as u8)
+    try push_byte(buffer, ((value >> 8) & 255) as u8)
+    return Ok(void)
+}
+
+fn push_u32_le(buffer: ByteBuffer, value: u32) -> Result[void, GzipError] {
+    try push_byte(buffer, (value & 255) as u8)
+    try push_byte(buffer, ((value >> 8) & 255) as u8)
+    try push_byte(buffer, ((value >> 16) & 255) as u8)
+    try push_byte(buffer, ((value >> 24) & 255) as u8)
+    return Ok(void)
+}
+
+pub fn write_header(header: GzipHeader, limits: GzipLimits) -> Result[ByteBuffer, GzipError] {
+    if !limits_valid(limits) {
+        return Err(GzipError.InvalidLimit)
+    }
+    let size = try validate_header(header, limits)
+    let output = Bytes.with_capacity(size) catch |_| { return Err(GzipError.AllocationFailed) }
+    try push_byte(output, 0x1f)
+    try push_byte(output, 0x8b)
+    try push_byte(output, GZIP_METHOD)
+    try push_byte(output, header.flags)
+    try push_u32_le(output, header.mtime)
+    try push_byte(output, header.xfl)
+    try push_byte(output, header.os)
+    if (header.flags & FEXTRA) != 0 {
+        try push_u16_le(output, header.extra.len() as u16)
+        try push_header_bytes(output, header.extra)
+    }
+    if (header.flags & FNAME) != 0 {
+        try push_header_bytes(output, header.name)
+        try push_byte(output, 0)
+    }
+    if (header.flags & FCOMMENT) != 0 {
+        try push_header_bytes(output, header.comment)
+        try push_byte(output, 0)
+    }
+    if (header.flags & FHCRC) != 0 {
+        let partial = ByteString.from_bytes(output)
+        let crc = crc32_range(partial, 0, partial.len())
+        try push_u16_le(output, (crc & 65535) as u16)
+    }
+    return Ok(output)
+}
+
+pub fn read_header(
+    input: ByteString,
+    start: i64,
+    limits: GzipLimits,
+) -> Result[GzipHeaderRead, GzipError] {
+    if !limits_valid(limits) {
+        return Err(GzipError.InvalidLimit)
+    }
+    if start < 0 || start > input.len() {
+        return Err(GzipError.TruncatedHeader)
+    }
+    let remaining = input.len() - start
+    if remaining == 0 {
+        return Err(GzipError.TruncatedHeader)
+    }
+    if input_byte(input, start) != 0x1f {
+        return Err(GzipError.BadMagic)
+    }
+    if remaining < 2 {
+        return Err(GzipError.TruncatedHeader)
+    }
+    if input_byte(input, start + 1) != 0x8b {
+        return Err(GzipError.BadMagic)
+    }
+    if remaining < 10 {
+        return Err(GzipError.TruncatedHeader)
+    }
+    if input_byte(input, start + 2) != GZIP_METHOD {
+        return Err(GzipError.UnsupportedMethod)
+    }
+    let flags = input_byte(input, start + 3)
+    if (flags & RESERVED_FLAGS) != 0 {
+        return Err(GzipError.ReservedFlags)
+    }
+
+    let mtime = try read_u32_le(input, start + 4)
+    let xfl = input_byte(input, start + 8)
+    let os = input_byte(input, start + 9)
+    let mut cursor = start + 10
+    let mut extra = ByteString.from_str("")
+    let mut name = ByteString.from_str("")
+    let mut comment = ByteString.from_str("")
+
+    if (flags & FEXTRA) != 0 {
+        try require_bytes(input, cursor, 2)
+        let extra_len = (try read_u16_le(input, cursor)) as i64
+        cursor += 2
+        if extra_len > limits.max_extra_bytes {
+            return Err(GzipError.HeaderLimitExceeded)
+        }
+        try require_bytes(input, cursor, extra_len)
+        if cursor + extra_len - start > limits.max_header_bytes {
+            return Err(GzipError.HeaderLimitExceeded)
+        }
+        extra = try copy_field(input, cursor, cursor + extra_len)
+        cursor += extra_len
+    }
+    if (flags & FNAME) != 0 {
+        let field = try read_optional(
+            input,
+            start,
+            cursor,
+            limits.max_name_bytes,
+            limits.max_header_bytes,
+            true,
+        )
+        name = field.value
+        cursor = field.next
+    }
+    if (flags & FCOMMENT) != 0 {
+        let field = try read_optional(
+            input,
+            start,
+            cursor,
+            limits.max_comment_bytes,
+            limits.max_header_bytes,
+            true,
+        )
+        comment = field.value
+        cursor = field.next
+    }
+
+    let mut header_crc: u16 = 0
+    if (flags & FHCRC) != 0 {
+        try require_bytes(input, cursor, 2)
+        header_crc = try read_u16_le(input, cursor)
+        let actual = (crc32_range(input, start, cursor) & 65535) as u16
+        if actual != header_crc {
+            return Err(GzipError.HeaderCrcMismatch)
+        }
+        cursor += 2
+    }
+    if cursor - start > limits.max_header_bytes {
+        return Err(GzipError.HeaderLimitExceeded)
+    }
+    return Ok(GzipHeaderRead {
+        header: GzipHeader {
+            flags: flags,
+            mtime: mtime,
+            xfl: xfl,
+            os: os,
+            extra: extra,
+            name: name,
+            comment: comment,
+            header_crc: header_crc,
+        },
+        next_offset: cursor,
+    })
+}

@@ -1,0 +1,100 @@
+//! RFC 1952 member-header vectors and writer validation.
+
+package dwu006_header
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.gzip.{FHCRC, FNAME, FEXTRA, FCOMMENT, FTEXT, GzipError, GzipHeader,
+    GzipLimits, crc32_bytes, read_header, write_header,
+}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+
+fn bytes(hex: String) -> ByteString {
+    return match hex_decode(hex) {
+        Ok(value) => value,
+        Err(_) => ByteString.from_str(""),
+    }
+}
+
+fn hex(buffer: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(buffer))
+}
+
+fn expect_header(text: String, error: GzipError) -> bool {
+    return match read_header(bytes(text), 0, GzipLimits.new()) {
+        Err(found) => found == error,
+        Ok(_) => false,
+    }
+}
+
+fn main() -> i64 {
+    let limits = GzipLimits.new()
+    let empty = GzipHeader.new()
+    let minimal = write_header(empty, limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer minimal.destroy()
+    assert_eq(hex(minimal), "1f8b08000000000000ff")
+
+    let parsed_minimal = read_header(ByteString.from_bytes(minimal), 0, limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    assert_eq(parsed_minimal.next_offset, 10)
+    assert_eq(parsed_minimal.header.flags as i64, 0)
+    assert_eq(parsed_minimal.header.mtime as i64, 0)
+    assert_eq(parsed_minimal.header.xfl as i64, 0)
+    assert_eq(parsed_minimal.header.os as i64, 255)
+    assert_eq(parsed_minimal.header.extra.len(), 0)
+    assert_eq(parsed_minimal.header.name.len(), 0)
+    assert_eq(parsed_minimal.header.comment.len(), 0)
+
+    let all_header = "1f8b081f7856341204030700414203000102036361742e62696e006477752d30303600154e"
+    assert_eq(crc32_bytes(bytes("313233343536373839")) as i64, 3421780262)
+    let parsed_all = read_header(bytes(all_header), 0, limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    assert_eq(parsed_all.header.flags as i64, (FTEXT | FHCRC | FEXTRA | FNAME | FCOMMENT) as i64)
+    assert_eq(parsed_all.header.mtime as i64, 305419896)
+    assert_eq(parsed_all.header.xfl as i64, 4)
+    assert_eq(parsed_all.header.os as i64, 3)
+    assert_eq(hex_encode_bytes(parsed_all.header.extra), "41420300010203")
+    assert_eq(hex_encode_bytes(parsed_all.header.name), "6361742e62696e")
+    assert_eq(hex_encode_bytes(parsed_all.header.comment), "6477752d303036")
+    assert_eq(parsed_all.header.header_crc as i64, 19989)
+    assert_eq(parsed_all.next_offset, 37)
+
+    let rewritten = write_header(parsed_all.header, limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer rewritten.destroy()
+    assert_eq(hex(rewritten), all_header)
+
+    let mut bad_magic = GzipHeader.new()
+    bad_magic.flags = 0xe0
+    assert(match write_header(bad_magic, limits) {
+        Err(GzipError.ReservedFlags) => true,
+        _ => false,
+    })
+    let mut mismatched = GzipHeader.new()
+    mismatched.name = bytes("6e616d65")
+    assert(match write_header(mismatched, limits) {
+        Err(GzipError.InvalidHeader) => true,
+        _ => false,
+    })
+    assert(expect_header("1e8b08000000000000ff", GzipError.BadMagic))
+    assert(expect_header("1f8c08000000000000ff", GzipError.BadMagic))
+    assert(expect_header("1f8b07000000000000ff", GzipError.UnsupportedMethod))
+    assert(expect_header("1f8b08200000000000ff", GzipError.ReservedFlags))
+    assert(expect_header("1f8b0800", GzipError.TruncatedHeader))
+    assert(expect_header("1f8b081f7856341204030700414203", GzipError.TruncatedHeader))
+    assert(expect_header(
+        "1f8b081f7856341204030700414203000102036361742e62696e006477752d30303600164e",
+        GzipError.HeaderCrcMismatch,
+    ))
+
+    println("gzip header PASS")
+    return 0
+}
