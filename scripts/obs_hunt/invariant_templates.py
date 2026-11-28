@@ -9,7 +9,10 @@ counterexample hunting.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
 from enum import Enum
 from itertools import combinations
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -42,12 +45,99 @@ class MinedInvariant:
     whyml_expr: str           # Emitted Why3 / MLCFG predicate
     priority: int             # Used by Gate 4 subsumption pruning
     check_fn: Callable[[Dict[str, Any], Dict[str, Any]], bool]
+    expr: list
+    sample_status: str = "Ok"
+    basis: str = field(default="observation", init=False)
+    scope: str = field(default="trace", init=False)
 
 
 @dataclass(frozen=True)
 class InputEnvelope:
     bounds: Dict[str, Tuple[int, int]]
     pairwise_le: List[Tuple[str, str]]
+    basis: str = field(default="observation", init=False)
+    scope: str = field(default="trace", init=False)
+
+
+def _digest(record):
+    return sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _integer(value):
+    return ["int", str(value)]
+
+
+def _in(name):
+    return ["v", f"in.{name}"]
+
+
+def _out(name):
+    return ["v", f"out.{name}"]
+
+
+def _fold(op, expressions):
+    """Build a balanced binary expression using only v1 operators."""
+    if not expressions:
+        return ["bool", op == "and"]
+    if len(expressions) == 1:
+        return expressions[0]
+    middle = len(expressions) // 2
+    return [op, _fold(op, expressions[:middle]), _fold(op, expressions[middle:])]
+
+
+def _variables(expr):
+    if expr[0] == "v":
+        return {expr[1]}
+    return set().union(*(_variables(arg) for arg in expr[1:] if isinstance(arg, list)))
+
+
+def _contains_expression(expr, needle):
+    if expr == needle:
+        return True
+    if isinstance(expr, list):
+        return any(_contains_expression(item, needle) for item in expr if isinstance(item, list))
+    return False
+
+
+def establishment_vc(candidate, compiler_vc):
+    """Use an independently produced program VC's context to test a conjecture.
+
+    The compiler supplies the operation, symbol interpretation and premises.
+    A candidate can only supply the goal. The caller must solve the returned
+    obligation and validate dependencies through the program backend.
+    """
+    if (candidate["version"] != 1 or candidate["scope"] != "trace"
+            or candidate["origin"].get("basis") != "observation"
+            or compiler_vc["version"] != 1 or compiler_vc["scope"] != "program"
+            or compiler_vc["bound"] is not None
+            or compiler_vc["origin"]["build_id"] != candidate["origin"]["build_id"]
+            or compiler_vc["profile"] != candidate["profile"]
+            or type(candidate["origin"].get("complete")) is not bool
+            or not isinstance(candidate["bound"], dict) or not candidate["bound"]):
+        raise ValueError("expected an observation and an independent program context for its build")
+    variables = _variables(candidate["goal"])
+    if any(name not in candidate["symbols"]
+           or compiler_vc["symbols"].get(name) != candidate["symbols"][name]
+           for name in variables):
+        raise ValueError("the program context does not establish the candidate's symbol sorts")
+    for premise in candidate["premises"]:
+        if (premise["basis"] != "observation"
+                or _contains_expression(premise["expr"], candidate["goal"])):
+            raise ValueError("candidate establishment cannot assume the observation")
+    premise_ids = set()
+    for premise in compiler_vc["premises"]:
+        if premise["id"] in premise_ids:
+            raise ValueError("duplicate program premise ID")
+        premise_ids.add(premise["id"])
+        if premise["basis"] not in {"semantics", "path", "contract", "proved"}:
+            raise ValueError("candidate establishment cannot assume the observation")
+        if _contains_expression(premise["expr"], candidate["goal"]):
+            raise ValueError("candidate establishment cannot assume the observation")
+    vc = deepcopy(compiler_vc)
+    vc["goal"] = deepcopy(candidate["goal"])
+    vc["id"] = f"establish:{_digest(vc)}"
+    return vc
+
 
 
 def infer_semantic_dim(name: str, explicit: Optional[SemanticDim] = None) -> SemanticDim:
@@ -106,9 +196,11 @@ class DynamicInvariantMiner:
             if vals:
                 bounds[f.name] = (min(vals), max(vals))
                 in_by_dim.setdefault(f.dim, []).append(f.name)
-        for dim, keys in in_by_dim.items():
+        for keys in in_by_dim.values():
             for a, b in combinations(keys, 2):
                 if a.split("_")[0] == b.split("_")[0] or any(t in b for t in ("limit", "cap", "total", "len")):
+                    if any(a not in s["in"] or b not in s["in"] for s in ok_samples):
+                        continue
                     if all(s["in"][a] <= s["in"][b] for s in ok_samples):
                         pairwise.append((a, b))
                     elif all(s["in"][b] <= s["in"][a] for s in ok_samples):
@@ -132,10 +224,10 @@ class DynamicInvariantMiner:
         out_by_dim: Dict[SemanticDim, List[str]] = {}
         for f in fields:
             if f.dim == SemanticDim.OPAQUE_ID:
-                continue  # Gate 1: never synthesize arithmetic invariants on IDs
-            if f.role in ("in", "pre_state"):
+                continue
+            if f.role in ("in", "pre_state") and all(f.name in s["in"] for s in ok_samples):
                 in_by_dim.setdefault(f.dim, []).append(f.name)
-            elif f.role in ("out", "post_state"):
+            elif f.role in ("out", "post_state") and all(f.name in s["out"] for s in ok_samples):
                 out_by_dim.setdefault(f.dim, []).append(f.name)
 
         discovered: List[MinedInvariant] = []
@@ -160,6 +252,7 @@ class DynamicInvariantMiner:
                                     expl_tag=f"conservation_{'_'.join(parts)}_eq_{total_k}",
                                     keel_expr=f"{keel_lhs} == res.{total_k}",
                                     whyml_expr=f"{why_lhs} = Int64.to_int result.{total_k}",
+                                    expr=["eq", _fold("add", [_out(p) for p in parts]), _out(total_k)],
                                     priority=100,
                                     check_fn=lambda inp, out, ps=parts, tk=total_k: sum(out[p] for p in ps) == out[tk],
                                 ))
@@ -185,6 +278,8 @@ class DynamicInvariantMiner:
                                     expl_tag=f"quota_cap_{pair[0]}_{pair[1]}",
                                     keel_expr=f"res.{pair[0]} + res.{pair[1]} <= {cap_keel}",
                                     whyml_expr=f"Int64.to_int result.{pair[0]} + Int64.to_int result.{pair[1]} <= {cap_why}",
+                                    expr=["le", ["add", _out(pair[0]), _out(pair[1])],
+                                          _out(cap_k) if cap_sec == "out" else _in(cap_k)],
                                     priority=96,
                                     check_fn=lambda inp, out, p=pair, ck=cap_k, cs=cap_sec: (
                                         out[p[0]] + out[p[1]] <= (out[ck] if cs == "out" else inp[ck])
@@ -208,6 +303,7 @@ class DynamicInvariantMiner:
                                     f"Int64.to_int result.{out_pair[0]} + Int64.to_int result.{out_pair[1]} = "
                                     f"Int64.to_int {in_pair[0]} + Int64.to_int {in_pair[1]}"
                                 ),
+                                expr=["eq", ["add", *map(_out, out_pair)], ["add", *map(_in, in_pair)]],
                                 priority=95,
                                 check_fn=lambda inp, out, ip=in_pair, op=out_pair: (
                                     inp[ip[0]] + inp[ip[1]] == out[op[0]] + out[op[1]]
@@ -223,6 +319,7 @@ class DynamicInvariantMiner:
                         expl_tag=f"non_neg_{out_k}",
                         keel_expr=f"res.{out_k} >= 0",
                         whyml_expr=f"Int64.to_int result.{out_k} >= 0",
+                        expr=["le", _integer(0), _out(out_k)],
                         priority=90,
                         check_fn=lambda inp, out, ok=out_k: out[ok] >= 0,
                     ))
@@ -238,6 +335,7 @@ class DynamicInvariantMiner:
                         expl_tag=f"le_{a}_{b}",
                         keel_expr=f"res.{a} <= res.{b}",
                         whyml_expr=f"Int64.to_int result.{a} <= Int64.to_int result.{b}",
+                        expr=["le", _out(a), _out(b)],
                         priority=80,
                         check_fn=lambda inp, out, ka=a, kb=b: out[ka] <= out[kb],
                     ))
@@ -248,6 +346,7 @@ class DynamicInvariantMiner:
                         expl_tag=f"le_{b}_{a}",
                         keel_expr=f"res.{b} <= res.{a}",
                         whyml_expr=f"Int64.to_int result.{b} <= Int64.to_int result.{a}",
+                        expr=["le", _out(b), _out(a)],
                         priority=80,
                         check_fn=lambda inp, out, ka=b, kb=a: out[ka] <= out[kb],
                     ))
@@ -265,6 +364,7 @@ class DynamicInvariantMiner:
                             expl_tag=f"cap_{out_k}_by_{in_k}",
                             keel_expr=f"res.{out_k} <= {in_k}",
                             whyml_expr=f"Int64.to_int result.{out_k} <= Int64.to_int {in_k}",
+                            expr=["le", _out(out_k), _in(in_k)],
                             priority=75,
                             check_fn=lambda inp, out, ok=out_k, ik=in_k: out[ok] <= inp[ik],
                         ))
@@ -287,6 +387,10 @@ class DynamicInvariantMiner:
                     expl_tag="state_dag_whitelist",
                     keel_expr=f"({si}, res.{so}) in [{edges_txt}]",
                     whyml_expr=why_disj,
+                    expr=_fold("or", [
+                        ["and", ["eq", _in(si), _integer(u)], ["eq", _out(so), _integer(v)]]
+                        for u, v in sorted(observed_edges)
+                    ]),
                     priority=85,
                     check_fn=lambda inp, out, k_in=si, k_out=so, allowed=observed_edges: (
                         (inp[k_in], out[k_out]) in allowed
@@ -296,18 +400,21 @@ class DynamicInvariantMiner:
         err_samples = [s for s in samples if s.get("status") == "Err"]
         if len(err_samples) >= 5:
             common_state_keys = [
-                f.name for f in fields if f.role == "post_state" and any(
+                f.name for f in fields if f.role == "post_state" and f.dim != SemanticDim.OPAQUE_ID and any(
                     p.name == f.name and p.role == "pre_state" for p in fields
                 )
             ]
             for sk in common_state_keys:
-                if all(s["out"][sk] == s["in"][sk] for s in err_samples):
+                if all(sk in s["out"] and sk in s["in"] and s["out"][sk] == s["in"][sk]
+                       for s in err_samples):
                     discovered.append(MinedInvariant(
                         template_id="T6_ErrRollbackAtomicity",
                         domain="state",
                         expl_tag=f"err_rollback_{sk}",
                         keel_expr=f"res.is_err() => self.{sk} == old(self.{sk})",
                         whyml_expr=f"Int64.to_int self_out.{sk} = Int64.to_int self_in.{sk}",
+                        expr=["eq", _out(sk), _in(sk)],
+                        sample_status="Err",
                         priority=92,
                         check_fn=lambda inp, out, k=sk: out[k] == inp[k],
                     ))
@@ -327,6 +434,8 @@ class DynamicInvariantMiner:
                         expl_tag=f"len_step_{lo}",
                         keel_expr=f"{d_min} <= res.{lo} - {li} <= {d_max}",
                         whyml_expr=f"{d_min} <= Int64.to_int result.{lo} - Int64.to_int {li} <= {d_max}",
+                        expr=["and", ["le", _integer(d_min), ["sub", _out(lo), _in(li)]],
+                              ["le", ["sub", _out(lo), _in(li)], _integer(d_max)]],
                         priority=82,
                         check_fn=lambda inp, out, ki=li, ko=lo, lo_b=d_min, hi_b=d_max: (
                             lo_b <= out[ko] - inp[ki] <= hi_b
@@ -340,6 +449,7 @@ class DynamicInvariantMiner:
                         expl_tag=f"index_safe_{io}",
                         keel_expr=f"0 <= res.{io} && res.{io} < {li}",
                         whyml_expr=f"0 <= Int64.to_int result.{io} < Int64.to_int {li}",
+                        expr=["and", ["le", _integer(0), _out(io)], ["lt", _out(io), _in(li)]],
                         priority=88,
                         check_fn=lambda inp, out, ki=li, ko=io: 0 <= out[ko] < inp[ki],
                     ))
@@ -355,6 +465,7 @@ class DynamicInvariantMiner:
                     expl_tag=f"handle_gen_match_{ha}_{hb}",
                     keel_expr=f"{ha} == {hb}",
                     whyml_expr=f"Int64.to_int {ha} = Int64.to_int {hb}",
+                    expr=["eq", _in(ha), _in(hb)],
                     priority=89,
                     check_fn=lambda inp, out, a=ha, b=hb: inp[a] == inp[b],
                 ))
@@ -367,6 +478,7 @@ class DynamicInvariantMiner:
                     expl_tag=f"handle_gen_mono_{ho}",
                     keel_expr=f"res.{ho} >= {hi}",
                     whyml_expr=f"Int64.to_int result.{ho} >= Int64.to_int {hi}",
+                    expr=["le", _in(hi), _out(ho)],
                     priority=87,
                     check_fn=lambda inp, out, ki=hi, ko=ho: out[ko] >= inp[ki],
                 ))
@@ -381,6 +493,7 @@ class DynamicInvariantMiner:
                         expl_tag=f"monotonic_{vl_out}",
                         keel_expr=f"res.{vl_out} >= {vl_in}",
                         whyml_expr=f"Int64.to_int result.{vl_out} >= Int64.to_int {vl_in}",
+                        expr=["le", _in(vl_in), _out(vl_out)],
                         priority=70,
                         check_fn=lambda inp, out, ki=vl_in, ko=vl_out: out[ko] >= inp[ki],
                     ))
@@ -397,6 +510,79 @@ class DynamicInvariantMiner:
         return deduped[:self.max_postconditions]
 
 
+    def mine_candidates(self, fields, samples, *, build_id, event_ids, complete=True):
+        """Emit trace-scoped VCV1 conjectures over the captured scalar samples."""
+        event_ids = list(event_ids)
+        if (not isinstance(build_id, str) or not build_id or type(complete) is not bool
+                or len(event_ids) != len(samples)
+                or any(not isinstance(ref, str) or not ref for ref in event_ids)
+                or len(set(event_ids)) != len(event_ids)):
+            raise ValueError("each sample needs a unique event ID and capture provenance")
+        fields = [f for f in fields if f.dim != SemanticDim.OPAQUE_ID]
+        samples = [
+            {
+                "status": sample.get("status", "Ok"),
+                **{
+                    section: {name: value for name, value in sample.get(section, {}).items()
+                              if type(value) is int}
+                    for section in ("in", "out")
+                },
+            }
+            for sample in samples
+        ]
+        digest = _digest([build_id, complete, sorted(zip(event_ids, samples))])
+        conjectures = [(inv.expl_tag, inv.sample_status, inv.expr, inv.basis)
+                       for inv in self.mine_postconditions(fields, samples)]
+        envelope = self.mine_input_envelope(fields, samples)
+        for name, (low, high) in sorted(envelope.bounds.items()):
+            conjectures.append((
+                f"observed_range_{name}", "Ok",
+                ["and", ["le", _integer(low), _in(name)], ["le", _in(name), _integer(high)]],
+                envelope.basis,
+            ))
+        for left, right in sorted(envelope.pairwise_le):
+            conjectures.append((f"observed_le_{left}_{right}", "Ok",
+                                ["le", _in(left), _in(right)], envelope.basis))
+
+        candidates = {}
+        for tag, status, goal, basis in conjectures:
+            names = sorted(_variables(goal))
+            rows = []
+            refs = []
+            for ref, sample in sorted(zip(event_ids, samples)):
+                if sample["status"] != status:
+                    continue
+                values = [sample[section].get(name) for section, name in
+                          (symbol.split(".", 1) for symbol in names)]
+                if all(value is not None for value in values):
+                    rows.append(tuple(values))
+                    refs.append(ref)
+            if not rows:
+                continue
+            observed = _fold("or", [
+                _fold("and", [["eq", ["v", "sample"], _integer(index)]] + [
+                    ["eq", ["v", symbol], _integer(value)]
+                    for symbol, value in zip(names, row)
+                ])
+                for index, row in enumerate(rows)
+            ])
+            vc_id = f"candidate:{tag}:{_digest([digest, status, goal])}"
+            candidates[vc_id] = {
+                "version": 1,
+                "id": vc_id,
+                "scope": "trace",
+                "profile": "QF_LIA",
+                "origin": {"build_id": build_id, "input_digest": digest, "event_ids": refs,
+                           "complete": complete, "basis": basis, "sample_status": status},
+                "symbols": dict.fromkeys([*names, "sample"], "Int"),
+                "premises": [{"id": "captured_samples", "basis": basis,
+                              "ref": f"capture:{digest}", "expr": observed}],
+                "goal": goal,
+                "bound": {"max_events": len(rows)},
+            }
+        return list(candidates.values())
+
+
 def synthesize_keel_regression_test(
     fn_name: str,
     witness_inputs: Dict[str, int],
@@ -404,10 +590,91 @@ def synthesize_keel_regression_test(
 ) -> str:
     """Generates a self-contained Keel regression unit test from a confirmed Replay counterexample."""
     args_str = ", ".join(f"{k}: {v}" for k, v in witness_inputs.items())
+    call_args = ", ".join(str(value) for value in witness_inputs.values())
     assertions = "\n    ".join(f"assert({expr})" for expr in broken_exprs)
     return (
         f'test "hunt regression: {fn_name} ({args_str})" {{\n'
-        f"    let res = {fn_name}({args_str})\n"
+        f"    let res = {fn_name}({call_args})\n"
         f"    {assertions}\n"
         f"}}\n"
+    )
+
+
+def synthesize_channel_close_regression_test(
+    send_event_id: Any,
+    close_event_id: Optional[str] = None,
+    *,
+    witness_order: Optional[Sequence[str]] = None,
+    payload: int = 42,
+) -> str:
+    """Emit a runnable Keel check in the selected channel witness order.
+
+    ``send_event_id`` may be the witness record returned in ResultV1 evidence,
+    an ordered sequence of witness events, or the legacy send event ID. When
+    only legacy IDs are supplied, the modeled close-before-send order is used.
+    """
+    if isinstance(send_event_id, dict):
+        events = send_event_id.get("events")
+        if close_event_id is not None or not isinstance(events, list):
+            raise ValueError("channel regression witness needs an event list")
+        witness_order = [event.get("id") for event in events]
+        send_ids = [event.get("id") for event in events if event.get("kind") == "channel_send"]
+        close_ids = [event.get("id") for event in events if event.get("kind") == "channel_close"]
+        if len(send_ids) != 1 or len(close_ids) != 1:
+            raise ValueError("channel regression witness needs one send and one close")
+        send_event_id, close_event_id = send_ids[0], close_ids[0]
+    elif isinstance(send_event_id, (list, tuple)):
+        if close_event_id is not None:
+            raise ValueError("channel regression witness needs one event list")
+        events = list(send_event_id)
+        if all(isinstance(event, dict) for event in events):
+            witness_order = [event.get("id") for event in events]
+            send_ids = [event.get("id") for event in events if event.get("kind") == "channel_send"]
+            close_ids = [event.get("id") for event in events if event.get("kind") == "channel_close"]
+            if len(send_ids) != 1 or len(close_ids) != 1:
+                raise ValueError("channel regression witness needs one send and one close")
+            send_event_id, close_event_id = send_ids[0], close_ids[0]
+        else:
+            witness_order = [event for event in events if isinstance(event, str)]
+
+    if (not isinstance(send_event_id, str) or not send_event_id
+            or not isinstance(close_event_id, str) or not close_event_id
+            or send_event_id == close_event_id):
+        raise ValueError("channel regression needs distinct send and close event IDs")
+    if type(payload) is not int or not -(2 ** 63) <= payload < 2 ** 63:
+        raise ValueError("channel regression payload must be a signed 64-bit integer")
+
+    if witness_order is None:
+        witness_order = [close_event_id, send_event_id]
+    if (not all(isinstance(event_id, str) for event_id in witness_order)
+            or len(set(witness_order)) != len(witness_order)
+            or {send_event_id, close_event_id} - set(witness_order)):
+        raise ValueError("channel witness order must contain exactly one send and one close")
+
+    def comment(value):
+        return value.replace("\r", " ").replace("\n", " ")
+
+    channel_order = [event_id for event_id in witness_order
+                     if event_id in {send_event_id, close_event_id}]
+    send_before_close = channel_order.index(send_event_id) < channel_order.index(close_event_id)
+    expected_send = "Ok(_) => 1, Err(_) => 0" if send_before_close else "Err(SyncErr.Closed) => 1, _ => 0"
+    operations = []
+    for event_id in channel_order:
+        if event_id == close_event_id:
+            operations.append("    channel.close()")
+        else:
+            operations.extend([
+                f"    let sent = channel.send({payload})",
+                f"    assert_eq(match sent {{ {expected_send} }}, 1)",
+            ])
+    ordering = "send-before-close" if send_before_close else "close-before-send"
+    return (
+        "package rfc12.channel_close_regression\n\n"
+        f"// witness: {' -> '.join(comment(event_id) for event_id in witness_order)}\n"
+        "import std.sync.{Channel, SyncErr}\n\n"
+        f'test "channel close witness preserves {ordering} ordering" {{\n'
+        "    let channel = Channel.create(1)\n"
+        "    defer channel.destroy()\n"
+        + "\n".join(operations) + "\n"
+        "}\n"
     )
