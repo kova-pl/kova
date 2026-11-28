@@ -341,18 +341,8 @@ private:
         const auto op = term.op();
         using enum CodecId;
         if (codec == GermanString24 && op == "str") {
-            const auto raw = term.at(1).text();
-            // KIR keeps literal control bytes other than tab, CR, and LF.
-            const auto escaped = [&] {
-                std::string result;
-                for (unsigned char ch : raw) {
-                    if (ch < 32) result += quote(std::string(1, static_cast<char>(ch))).substr(1, 6);
-                    else result += static_cast<char>(ch);
-                }
-                return result;
-            }();
-            const auto parsed = sema::JsonReader(escaped).read();
-            return Literal{codec, 0, parsed.text()};
+            if (auto value = decode_kir_string(term.at(1).text())) return Literal{codec, 0, std::move(*value)};
+            return {};
         }
         std::optional<uint64_t> bits;
         if (codec == Bool && op == "bool") bits = integer(term.at(1).text());

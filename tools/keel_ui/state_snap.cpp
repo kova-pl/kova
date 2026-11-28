@@ -119,13 +119,7 @@ private:
         }
         if (!type.codec || *type.codec == CodecId::SignalHandle8) return {};
         if (*type.codec == CodecId::GermanString24 && op == "str") {
-            const auto quoted = operand(term, 1).text();
-            try {
-                const auto value = sema::JsonReader(quoted).read();
-                if (std::holds_alternative<std::string>(value.value)) return snapshot_string(value.text());
-            } catch (const std::runtime_error&) {
-                return {};
-            }
+            if (const auto value = decode_kir_string(operand(term, 1).text())) return snapshot_string(*value);
             return {};
         }
         if (op != "int" && op != "scalar" && op != "bool" && op != "enum") return {};

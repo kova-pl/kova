@@ -90,6 +90,31 @@ inline void comma_append(std::string& list, std::string_view item) {
     list += item;
 }
 
+inline std::optional<std::string> decode_kir_string(std::string_view atom) {
+    if (atom.size() < 2 || atom.front() != '"' || atom.back() != '"') return {};
+    atom.remove_prefix(1);
+    atom.remove_suffix(1);
+    std::string value;
+    value.reserve(atom.size());
+    for (size_t i = 0; i < atom.size(); ++i) {
+        switch (const auto byte = atom[i]) {
+            case '"': return {};
+            case '\\':
+                if (++i == atom.size()) return {};
+                switch (atom[i]) {
+                    case 'n': value += '\n'; break;
+                    case 'r': value += '\r'; break;
+                    case 't': value += '\t'; break;
+                    case '"': case '\\': value += atom[i]; break;
+                    default: return {};
+                }
+                break;
+            default: value += byte;
+        }
+    }
+    return value;
+}
+
 inline uint32_t target_abi(const Json& document) {
     return 65536 + document.at("pointer_bytes").number<uint32_t>().value_or(0);
 }

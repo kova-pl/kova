@@ -103,6 +103,27 @@ def check_nested(temp):
     assert document["ui_state_schemas"] != catalog["ui_state_schemas"]
 
 
+def check_string_default_bytes(temp):
+    source = temp / "string-defaults.keel"
+    source.write_text(r'''package defaults
+import x.ui
+
+@x.ui.state struct Inner {
+    label: String = "雪\0\t\r\n\"\\",
+}
+
+@x.ui.state struct Outer {
+    inner: Inner = Inner {},
+}
+''', encoding="utf-8")
+    output = temp / "string-defaults.jsonl"
+    keel("ui", "check", source, f"--emit-state-schemas={output}")
+    inner, outer = json.loads(output.read_bytes())["ui_state_schemas"]
+    expected = "雪\0\t\r\n\"\\".encode()
+    assert bytes(inner["fields"][0]["default_value"]) == expected
+    assert bytes(outer["fields"][0]["default_value"]["label"]) == expected
+
+
 def check_annotation():
     document = json.loads(keel("ui", "check", FIXTURES / "ui_state_snap_target_neg.keel",
                                "--format=json", expected=1))
@@ -115,4 +136,5 @@ with TemporaryDirectory(prefix="keel-state-snap-") as work:
     temp = Path(work)
     check_migration(temp)
     check_nested(temp)
+    check_string_default_bytes(temp)
     check_annotation()
