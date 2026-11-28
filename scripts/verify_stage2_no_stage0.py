@@ -22,6 +22,7 @@ PRODUCTION_LIBRARIES = {
     "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 NATIVE_LIBRARIES = {"keel_host_shim", "keel_llvm_lld_shim", "keel_rt"}
+NATIVE_ARCHIVE = re.compile(r"(?:lib)?(" + "|".join(sorted(NATIVE_LIBRARIES)) + r")\.(?:a|lib)$")
 NATIVE_FOREIGN = re.compile(r"^(?:__imp_)?_?keel_(?:host|backend)_")
 STAGE0_OBJECT = re.compile(
     r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader|c_interop_stage0)\.cpp\.(?:o|obj)$",
@@ -111,6 +112,7 @@ def audit_library_name(name, source, build_owned=False, native=False):
 
 
 def audit_link_input(name, source, build_dir, search_dirs=(), native=False):
+    native_archives = set()
     paths = input_paths(name, source, build_dir)
     if "/" not in name and "\\" not in name and LIBRARY_FILE.search(name):
         paths.extend(directory / name for directory in search_dirs)
@@ -125,6 +127,9 @@ def audit_link_input(name, source, build_dir, search_dirs=(), native=False):
                                    build_owned and candidate.suffix.lower() in {".a", ".lib"}, native)
             elif candidate.suffix.lower() in {".ld", ".lds", ".rsp"}:
                 raise AuditError(f"{source}: unaudited linker input {candidate}")
+        if native and NATIVE_ARCHIVE.fullmatch(resolved.name.lower()) and resolved.is_file():
+            native_archives.add(resolved)
+    return native_archives
 
 
 def take_argument(arguments, flag, source):
@@ -143,6 +148,7 @@ def audit_response(rsp, build_dir, native=False):
                 search_dirs.extend(input_paths(directory, rsp, build_dir))
     libraries = []
     inputs = []
+    native_archives = set()
     arguments = iter(expand_response(rsp, build_dir))
     for token, source in arguments:
         if token in {"-l", "--library"}:
@@ -170,15 +176,16 @@ def audit_response(rsp, build_dir, native=False):
             raise AuditError(f"{source}: missing library name")
         audit_library_name(Path(name.removeprefix(":").replace("\\", "/")).name, source, native=native)
         if name.startswith(":"):
-            audit_link_input(name[1:], source, build_dir, search_dirs, native)
+            native_archives.update(audit_link_input(name[1:], source, build_dir, search_dirs, native))
         else:
             for directory in search_dirs:
                 for suffix in (".a", ".so", ".dylib", ".lib", ".dll.a"):
                     candidate = directory / f"lib{name}{suffix}"
                     if candidate.is_file():
-                        audit_link_input(str(candidate), source, build_dir, native=native)
+                        native_archives.update(audit_link_input(str(candidate), source, build_dir, native=native))
     for name, source in inputs:
-        audit_link_input(name, source, build_dir, search_dirs, native)
+        native_archives.update(audit_link_input(name, source, build_dir, search_dirs, native))
+    return native_archives
 
 
 def audit_symbols(stdout, executable):
@@ -222,14 +229,23 @@ def audit_executable(executable, nm):
     audit_symbols(read_nm(executable, nm, "-C"), executable)
 
 
-def audit_native_imports(stdout, object_path):
+def native_definitions(stdout):
+    definitions = set()
+    for line in stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and NATIVE_FOREIGN.match(fields[0]) and fields[1] != "U":
+            definitions.add(fields[0])
+    return definitions
+
+
+def audit_native_imports(stdout, object_path, definitions=()):
     imports = set()
     for line in stdout.splitlines():
         fields = line.split(maxsplit=1)
-        if fields and NATIVE_FOREIGN.match(fields[0]):
+        if fields and NATIVE_FOREIGN.match(fields[0]) and fields[0] not in definitions:
             imports.add(fields[0])
     if imports:
-        raise AuditError(f"{object_path}: forbidden native imports\n" + "\n".join(sorted(imports)))
+        raise AuditError(f"{object_path}: {len(imports)} unresolved native imports\n" + "\n".join(sorted(imports)))
 
 
 class SelfTests(unittest.TestCase):
@@ -273,8 +289,20 @@ class SelfTests(unittest.TestCase):
     def test_native_closure_symbols(self):
         audit_native_imports("_keel_llvm_describe_target U 0 0\nkeel_rt_domain_boot U", "stage2.o")
         symbols = "_keel_host_run U 0 0\nkeel_backend_archive_kir U\n__imp_keel_host_close U"
-        with self.assertRaisesRegex(AuditError, "(?s)forbidden native imports.*_keel_host_run.*keel_backend_archive"):
+        with self.assertRaisesRegex(AuditError, "(?s)3 unresolved native imports.*_keel_host_run.*keel_backend_archive"):
             audit_native_imports(symbols, "stage2.o")
+        definitions = native_definitions("shim.o:\n_keel_host_run T 0 10\nkeel_backend_archive_kir U\n")
+        audit_native_imports("_keel_host_run U", "stage2.o", definitions)
+        with self.assertRaisesRegex(AuditError, "(?s)2 unresolved native imports.*keel_backend_archive"):
+            audit_native_imports(symbols, "stage2.o", definitions)
+
+    def test_native_archive_discovery(self):
+        shim = self.build_dir / "libkeel_host_shim.a"
+        runtime = self.build_dir / "libkeel_rt.a"
+        for archive in (shim, runtime):
+            archive.touch()
+        self.rsp.write_text("libkeel_host_shim.a -L. -lkeel_rt -lc++", encoding="utf-8")
+        self.assertEqual(audit_response(self.rsp, self.build_dir, native=True), {shim, runtime})
 
     def test_bare_coff_library_names(self):
         self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")
@@ -356,6 +384,7 @@ def main():
         build_dir = args.build_dir.resolve(strict=True)
         if not build_dir.is_dir():
             raise AuditError(f"{build_dir}: expected a build directory")
+        archives = audit_response(args.rsp, build_dir, native=bool(args.native_object))
         if args.executables or args.native_object:
             nm = args.nm
             if not nm:
@@ -365,9 +394,11 @@ def main():
                     raise AuditError("could not find nm or llvm-nm; specify --nm")
             for executable in args.executables:
                 audit_executable(executable, nm)
+            definitions = set()
+            for archive in sorted(archives):
+                definitions.update(native_definitions(read_nm(archive, nm, "-g", "-P", "--defined-only")))
             for object_path in args.native_object:
-                audit_native_imports(read_nm(object_path, nm, "-P", "-u"), object_path)
-        audit_response(args.rsp, build_dir, native=bool(args.native_object))
+                audit_native_imports(read_nm(object_path, nm, "-P", "-u"), object_path, definitions)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"verify_stage2_no_stage0: {error}\n")
     print(f"Stage-0 audit passed for {args.rsp} and {len(args.executables)} executable(s)")
