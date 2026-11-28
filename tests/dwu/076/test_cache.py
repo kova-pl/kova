@@ -5,11 +5,14 @@ from __future__ import annotations
 import multiprocessing
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
-import support  # noqa: F401
+import support
 from tools.registry.lock_trust import (
     ArtifactDigestMismatchError,
     CacheCorruptError,
@@ -171,6 +174,34 @@ class CacheTests(unittest.TestCase):
         entry = self.cache.store_bytes(data, digest)
         self.assertEqual(entry.digest, digest)
         self.assertEqual(self.cache.read(digest), data)
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "requires POSIX fork callbacks")
+    def test_before_fork_callback_can_publish_to_cache(self) -> None:
+        data = "artifact published before fork"
+        # Use a fresh interpreter to register the callback before importing the cache.
+        script = dedent("""\
+            import os
+            import sys
+
+            def publish():
+                cache.store_bytes(sys.argv[2].encode())
+
+            os.register_at_fork(before=publish)
+            from tools.registry.lock_trust import ContentAddressedCache
+
+            cache = ContentAddressedCache(sys.argv[1])
+            child_pid = os.fork()
+            if child_pid == 0:
+                os._exit(0)
+            os.waitpid(child_pid, 0)
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root), data],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+        self.assertEqual(self.cache.read(sha256_bytes(data.encode())), data.encode())
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
