@@ -681,6 +681,42 @@ class ProvenanceTests(unittest.TestCase):
                 minimal=True,
             )
 
+    def test_artifact_derives_conservative_minimization_provenance(self):
+        vc = program_vc()
+        proved = result_for(
+            vc,
+            "proved",
+            evidence={"unsat_core": ["p:path", "p:nonneg"]},
+        )
+        proved_artifact = artifacts.build_proof_artifact(
+            vc,
+            proved,
+            **identity_kwargs(),
+        )
+        self.assertEqual(
+            proved_artifact["minimization"]["unsat_core"],
+            {
+                "mode": "sufficient_subset",
+                "assertion_ids": ["p:path", "p:nonneg"],
+                "minimal": False,
+            },
+        )
+
+        countermodel = result_for(vc, "countermodel")
+        countermodel_artifact = artifacts.build_proof_artifact(
+            vc,
+            countermodel,
+            **identity_kwargs(),
+        )
+        self.assertEqual(
+            countermodel_artifact["minimization"]["replay"]["status"],
+            "not_attempted",
+        )
+        self.assertEqual(
+            countermodel_artifact["minimization"]["replay"]["shrink_budget"],
+            0,
+        )
+
     def test_proved_premise_requires_validated_transitive_dependency(self):
         vc = program_vc()
         vc["premises"].append(

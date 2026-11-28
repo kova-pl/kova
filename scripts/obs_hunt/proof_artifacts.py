@@ -980,6 +980,61 @@ def _normalize_minimization(provenance: Mapping[str, Any] | None) -> dict[str, A
     return copy.deepcopy(dict(provenance))
 
 
+def _derive_minimization(result: Mapping[str, Any]) -> dict[str, Any]:
+    provenance = default_minimization_provenance()
+    evidence = result.get("evidence")
+    if isinstance(evidence, Mapping):
+        core = evidence.get("unsat_core")
+        if isinstance(core, (list, tuple)):
+            assertion_ids = [value for value in core if isinstance(value, str) and value]
+            if assertion_ids:
+                provenance["unsat_core"] = {
+                    "mode": "sufficient_subset",
+                    "assertion_ids": assertion_ids,
+                    "minimal": False,
+                }
+
+        replay = evidence.get("replay")
+        if isinstance(replay, Mapping):
+            status = replay.get("status")
+            if status not in {
+                "not_applicable",
+                "not_attempted",
+                "passed",
+                "failed",
+                "budget_exhausted",
+            }:
+                status = "not_attempted"
+            budget = replay.get("shrink_budget", 0)
+            if not _is_int(budget) or budget < 0:
+                budget = 0
+            attempts = replay.get("attempts", 0)
+            if not _is_int(attempts) or attempts < 0:
+                attempts = 0
+            derived_replay: dict[str, Any] = {
+                "status": status,
+                "shrink_budget": budget,
+                "attempts": attempts,
+            }
+            for field in ("causal_event_ids", "shrunk_event_ids"):
+                values = replay.get(field)
+                if isinstance(values, (list, tuple)):
+                    event_ids = [
+                        value for value in values if isinstance(value, str) and value
+                    ]
+                    if event_ids:
+                        derived_replay[field] = event_ids
+            provenance["replay"] = derived_replay
+        elif result.get("status") in {"countermodel", "witness"}:
+            provenance["replay"] = {
+                "status": "not_attempted",
+                "shrink_budget": 0,
+                "attempts": 0,
+            }
+    validate_minimization_provenance(provenance)
+    return provenance
+
+
 def source_map_for_vc(vc: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Create a current-source map for an obligation.
 
@@ -1096,7 +1151,11 @@ def build_proof_artifact(
         "dependencies": _normalize_dependencies(dependencies),
         "prelude_digest": prelude_digest,
         "emitter_digest": emitter_digest,
-        "minimization": _normalize_minimization(minimization),
+        "minimization": (
+            _normalize_minimization(minimization)
+            if minimization is not None
+            else _derive_minimization(result)
+        ),
         "source_map": (
             copy.deepcopy(list(source_map))
             if source_map is not None
