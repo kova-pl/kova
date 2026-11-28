@@ -1,4 +1,4 @@
-//! DWU 012 exact ownership-release accounting for evictions and drains.
+//! DWU 012 exact ownership-release accounting for replacements, evictions, and drains.
 
 package dwu.w1_012_drop
 
@@ -52,6 +52,34 @@ fn release_ticket(mut ticket: Ticket) -> void {
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
+}
+
+fn set_release_count() -> void {
+    let ledger = Ledger.create()
+    let buffer = RingBuf[Ticket].with_capacity(1)
+    buffer.push_back(Ticket { id: 1, ledger: ledger })
+
+    let rejected = Ticket { id: 4, ledger: ledger }
+    match buffer.set(1, rejected) {
+        Some(_) => { require("set rejects out-of-bounds index", false) },
+        None => { release_ticket(rejected) },
+    }
+    match buffer.set(0, Ticket { id: 2, ledger: ledger }) {
+        Some(ticket) => {
+            require("set returns the original ticket", ticket.id == 1)
+            release_ticket(ticket)
+        },
+        None => { require("set returns replaced ticket", false) },
+    }
+    require("set releases rejected and replaced tickets", ledger.released() == 2 &&
+        ledger.released_sum() == 5,
+    )
+    require("clear releases the replacement", buffer.clear_with(release_ticket) == 1)
+    require("set releases each ticket once", ledger.released() == 3 &&
+        ledger.released_sum() == 7 && buffer.is_empty(),
+    )
+    buffer.destroy()
+    ledger.destroy()
 }
 
 fn overwrite_release_count() -> void {
@@ -169,6 +197,7 @@ fn zero_capacity_ownership() -> void {
 }
 
 pub fn main() -> i64 {
+    set_release_count()
     overwrite_release_count()
     drain_release_count()
     drained_vector_ownership()
