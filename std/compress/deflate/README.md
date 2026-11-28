@@ -39,9 +39,10 @@ compressed stream is inspected.
 ## Validation contract
 
 - Every Huffman tree is canonical and checked for oversubscribed, incomplete,
-  and out-of-range code lengths. A single one-bit distance code is accepted as
-  the RFC 1951 exception; an entirely unused distance alphabet is accepted but
-  fails if a length token actually references it.
+  and out-of-range code lengths. A single one-bit literal/length or distance
+  code is accepted as the RFC 1951 exception; a literal/length singleton must
+  be EOB. An entirely unused distance alphabet is accepted but fails if a
+  length token actually references it.
 - Literal/length trees must contain the end-of-block symbol, and decode symbols
   `286`/`287` are rejected. Distance symbols `30`/`31` are rejected.
 - Back-references must point into already produced output and must not exceed
