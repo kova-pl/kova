@@ -349,14 +349,15 @@ void keel_vthread_set_dispatch(keel_vthread_dispatch_fn dispatch) {
     atomic_store_explicit(&application_dispatch, dispatch, memory_order_release);
 }
 
-void keel_vthread_invoke_dispatch(int64_t entry, int64_t arg) {
+keel_vthread_dispatch_fn keel_vthread_default_dispatch(void) {
     keel_vthread_dispatch_fn dispatch = atomic_load_explicit(&application_dispatch, memory_order_acquire);
-    (dispatch ? dispatch : KEEL_DEFAULT_DISPATCH)(entry, arg);
+    return dispatch ? dispatch : KEEL_DEFAULT_DISPATCH;
 }
 
 typedef struct {
     int64_t entry;
     int64_t arg;
+    keel_vthread_dispatch_fn dispatch;
 } scope_dispatch_t;
 
 static int run_scoped_entry(keel_cancel_state_t* cancel, void* context, int64_t* result) {
@@ -367,7 +368,7 @@ static int run_scoped_entry(keel_cancel_state_t* cancel, void* context, int64_t*
         (cancel->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)cancel->deadline_ns)) {
         return -1;
     }
-    keel_vthread_invoke_dispatch(call.entry, call.arg);
+    call.dispatch(call.entry, call.arg);
     return 0;
 }
 
@@ -381,10 +382,15 @@ int64_t keel_vthread_scope_create(int64_t handle, int64_t deadline_ns) {
 }
 
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg) {
+    return keel_vthread_scope_spawn_dispatch_with(scope, entry, arg, keel_vthread_default_dispatch());
+}
+
+int64_t keel_vthread_scope_spawn_dispatch_with(int64_t scope, int64_t entry, int64_t arg,
+                                              keel_vthread_dispatch_fn dispatch) {
     if (!scope) return KEEL_SPAWN_SHUTTING_DOWN;
     scope_dispatch_t* call = malloc(sizeof(*call));
     if (!call) return KEEL_SPAWN_OVERLOADED;
-    *call = (scope_dispatch_t){.entry = entry, .arg = arg};
+    *call = (scope_dispatch_t){.entry = entry, .arg = arg, .dispatch = dispatch};
     keel_spawn_err_t status = keel_vscope_spawn((keel_vscope_t*)(intptr_t)scope, run_scoped_entry, call);
     if (status != KEEL_SPAWN_OK) free(call);
     return status;

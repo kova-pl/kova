@@ -1175,11 +1175,14 @@ target_include_directories(keelc_debug_fast_link_tests SYSTEM PRIVATE ${LLVM_INC
 keel_enable_warnings(keelc_debug_fast_link_tests)
 keel_apply_rpath(keelc_debug_fast_link_tests)
 add_dependencies(keelc_debug_fast_link_tests keelc)
-add_test(NAME keelc_debug_fast_link_tests COMMAND keelc_debug_fast_link_tests
+set(_keel_debug_fast_link_args
     "${_keel_public_exe}" "${CMAKE_C_COMPILER}" "$<IF:$<BOOL:${MSVC}>,msvc,unix>"
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "$<TARGET_FILE:keel_rt>"
     "${LLVM_TOOLS_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(keelc_debug_fast_link_tests PROPERTIES TIMEOUT 180)
+add_test(NAME keelc_debug_fast_link_tests COMMAND keelc_debug_fast_link_tests ${_keel_debug_fast_link_args})
+add_test(NAME keelc_debug_fast_link_shared_dispatch COMMAND keelc_debug_fast_link_tests
+    ${_keel_debug_fast_link_args} shared-dispatch)
+set_tests_properties(keelc_debug_fast_link_tests keelc_debug_fast_link_shared_dispatch PROPERTIES TIMEOUT 180)
 
 add_executable(keelc_global_cache_tests tests/test_global_cache.cpp)
 target_link_libraries(keelc_global_cache_tests PRIVATE keel_codegen)

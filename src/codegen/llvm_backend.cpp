@@ -255,6 +255,10 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
     return {};
 }
 
+bool is_numeric_task_submission(std::string_view symbol) {
+    return symbol == "keel_vthread_spawn_dispatch" || symbol == "keel_vthread_scope_spawn_dispatch";
+}
+
 template<class Type, class Ptr, class Declare>
 void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_create", i64, {i64});
@@ -305,6 +309,7 @@ public:
         declare_runtime();
         declare_types();
         declare_functions();
+        const auto task_adapters = bind_numeric_task_dispatch();
         emit_vtables();
         bool has_main = false;
         sema::SemTypeId main_ret = tp_.void_type();
@@ -315,6 +320,8 @@ public:
             }
             if (!function_is_external(fn)) emit_function(fn);
         }
+        for (auto* adapter : task_adapters)
+            if (adapter->use_empty()) adapter->eraseFromParent();
 
         if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
             emit_c_main_wrapper(main_ret);
@@ -1821,6 +1828,32 @@ private:
         }
     }
 
+
+    std::vector<llvm::Function*> bind_numeric_task_dispatch() {
+        std::vector<llvm::Function*> adapters;
+        if (llvm_mod_->getTargetTriple().isWasm() || (shared_library_ && native_dylib_symbols_))
+            return adapters;
+        const auto dispatcher = fn_map_.find("keel_vthread_entry");
+        if (dispatcher == fn_map_.end() ||
+            dispatcher->second->getFunctionType() != llvm::FunctionType::get(void_ty(), {i64_ty(), i64_ty()}, false))
+            return adapters;
+
+        const auto submission_type = llvm::FunctionType::get(i64_ty(), {i64_ty(), i64_ty(), i64_ty()}, false);
+        for (auto& [symbol, function] : fn_map_) {
+            if (!is_numeric_task_submission(symbol) || function->getName() != symbol ||
+                function->getFunctionType() != submission_type) continue;
+            const auto submit = llvm_mod_->getOrInsertFunction(symbol + "_with",
+                llvm::FunctionType::get(i64_ty(), {i64_ty(), i64_ty(), i64_ty(), ptr_ty()}, false));
+            auto* adapter = llvm::Function::Create(submission_type, llvm::GlobalValue::InternalLinkage,
+                                                   symbol + ".module", llvm_mod_.get());
+            llvm::IRBuilder<> build(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+            build.CreateRet(build.CreateCall(submit,
+                {adapter->getArg(0), adapter->getArg(1), adapter->getArg(2), dispatcher->second}));
+            function = adapter;
+            adapters.push_back(adapter);
+        }
+        return adapters;
+    }
 
     void emit_vtables() {
         const bool sharded = shard_count_ > 1;
@@ -9298,6 +9331,9 @@ NativeDependencyPartition partition_native_dependencies(const ir::IrModule& modu
             const auto vt = vtables.find(name);
             if (vt != vtables.end()) refs.symbols.insert(vt->second->method_fns.begin(), vt->second->method_fns.end());
         }
+        // Numeric submissions implicitly reference the executable's dispatcher.
+        if (std::ranges::any_of(refs.symbols, is_numeric_task_submission))
+            refs.symbols.insert("keel_vthread_entry");
         for (const auto& name : refs.symbols) {
             const auto target = definitions.find(name);
             if (target == definitions.end()) {

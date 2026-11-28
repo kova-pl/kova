@@ -235,7 +235,9 @@ int main(void) {
 
     keel_vthread_set_dispatch(dispatch);
     int64_t tasks = keel_vthread_local_create(1);
-    if (!tasks || spawn_in_library(tasks) != KEEL_SPAWN_OK || !keel_vthread_join(tasks, 0)) return 9;
+    if (!tasks || spawn_in_library(tasks) != KEEL_SPAWN_OK) return 9;
+    keel_vthread_set_dispatch(NULL);
+    if (!keel_vthread_join(tasks, 0)) return 9;
     keel_vthread_destroy(tasks);
     if (dispatched != 42) return 10;
     keel_rt_domain_shutdown();
@@ -263,6 +265,62 @@ int main(void) {
         require(!LlvmBackend::link_shared_library(object.string(), library.string(), error, {archive.string()}, shared) &&
                     error.contains("cannot embed the static Keel runtime"), "reject static runtime in shared library: " + error);
     }
+}
+
+void test_shared_dispatch(const fs::path& work, const std::string& keelc, const std::string& compiler,
+                          bool msvc, const fs::path& include) {
+    write(work / "dispatch.keel", R"KEEL(
+extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "c" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
+extern "c" fn keel_vthread_chan_send(channel: i64, value: i64) -> i64
+
+fn keel_vthread_entry(entry: i64, channel: i64) -> void {
+    assert_eq(unsafe { keel_vthread_chan_send(channel, entry) }, 1)
+}
+
+@export fn submit_tasks(manager: i64, scope: i64, channel: i64) -> i64 {
+    assert_eq(unsafe { keel_vthread_spawn_dispatch(manager, 19, channel) }, 0)
+    return unsafe { keel_vthread_scope_spawn_dispatch(scope, 23, channel) }
+}
+)KEEL");
+    const auto library = work / ("libdispatch" + LlvmBackend::shared_library_suffix());
+    run(work, {keelc, "build", (work / "dispatch.keel").string(), "--shared", "-o", library.string()});
+    write(work / "host.c", R"C(
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_keel_abi.h"
+
+extern int64_t submit_tasks(int64_t manager, int64_t scope, int64_t channel);
+
+int main(void) {
+    keel_rt_domain_boot();
+    int64_t manager = keel_vthread_local_create(2);
+    int64_t scope = keel_vthread_scope_create(manager, 0);
+    int64_t channel = keel_vthread_chan_create(2);
+    if (!manager || !scope || !channel || submit_tasks(manager, scope, channel) != KEEL_SPAWN_OK) return 1;
+    if (!keel_vthread_join(manager, 0) || keel_vthread_scope_join(scope) != 0) return 2;
+    int64_t slot = keel_vthread_slot_create();
+    if (!slot || !keel_vthread_chan_try_recv(channel, slot)) return 3;
+    const int64_t first = keel_vthread_slot_value(slot);
+    if (!keel_vthread_chan_try_recv(channel, slot)) return 4;
+    const int64_t second = keel_vthread_slot_value(slot);
+    if (!((first == 19 && second == 23) || (first == 23 && second == 19))) return 5;
+    keel_vthread_slot_destroy(slot);
+    keel_vthread_chan_destroy(channel);
+    keel_vthread_scope_destroy(scope);
+    keel_vthread_destroy(manager);
+    keel_rt_domain_shutdown();
+    return 0;
+}
+)C");
+    const auto object = work / "host.o";
+    compile_c(work, compiler, msvc, include, work / "host.c", object);
+    const auto executable = executable_path(work / "host");
+    const CodegenOptions dynamic{.linkage = LinkageMode::Dynamic};
+    std::string error;
+    const bool linked = LlvmBackend::link_executable(object.string(), executable.string(), error,
+                                                       {link_input(library).string()}, dynamic);
+    require(linked, "link C dispatcher host: " + error);
+    run(work, {executable.string()});
 }
 
 std::vector<fs::path> merged_libraries(const fs::path& cache) {
@@ -449,7 +507,8 @@ fn main() -> i64 {
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 8, "expected keelc, C compiler, compiler style, headers, static runtime, LLVM tools, build dir");
+        require(argc == 8 || argc == 9, "expected keelc, C compiler, compiler style, headers, static runtime, "
+                                        "LLVM tools, build dir, and optional test case");
         set_environment("DYLD_LIBRARY_PATH", nullptr);
         set_environment("LD_LIBRARY_PATH", nullptr);
         set_environment("KEEL_CACHE_DIR", nullptr);
@@ -460,6 +519,11 @@ int main(int argc, char** argv) {
         set_environment("TMP", scratch.path.string().c_str());
 #endif
         set_environment("KEEL_GLOBAL_CACHE_DIR", (scratch.path / "cache").string().c_str());
+        if (argc == 9) {
+            require(std::string_view(argv[8]) == "shared-dispatch", "unknown test case");
+            test_shared_dispatch(scratch.path, argv[1], argv[2], std::string_view(argv[3]) == "msvc", argv[4]);
+            return 0;
+        }
         test_runtime_boundary(scratch.path, argv[2], std::string_view(argv[3]) == "msvc", argv[4], argv[5], argv[6]);
         test_project(scratch.path, argv[1], argv[6]);
         std::cout << "Debug fast-link checks passed\n";
