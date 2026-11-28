@@ -17,6 +17,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
+void add_native_library(NativeLinkInputs& inputs, std::string_view name);
+
 class NativeScratch {
 public:
     explicit NativeScratch(const fs::path& cache) {
@@ -142,11 +144,14 @@ fs::path compile_native(const fs::path& source, const std::vector<std::string>& 
     if (objc) add_native_library(inputs, "objc");
     if (cxx) add_native_library(inputs, "c++");
 #elif !defined(_WIN32)
-    if (cxx) {
-        auto library = run_tool({tool, "-print-file-name=libstdc++.so"}, root);
-        if (const auto last = library.find_last_not_of("\r\n"); last != std::string::npos) library.resize(last + 1);
-        if (fs::path(library).is_absolute()) append_unique(inputs.libraries, std::move(library));
-        else add_native_library(inputs, "stdc++");
+    if (cxx && inserted) {
+        for (const auto* name : {"stdc++", "gcc_s"}) {
+            auto library = run_tool({tool, "-print-file-name=lib" + std::string(name) + ".so"}, root);
+            if (const auto last = library.find_last_not_of("\r\n"); last != std::string::npos) library.resize(last + 1);
+            if (fs::path(library).is_absolute()) append_unique(inputs.libraries, std::move(library));
+            else add_native_library(inputs, name);
+        }
+        add_native_library(inputs, "m");
     }
     (void)objc;
 #else
@@ -184,14 +189,6 @@ fs::path compile_native(const fs::path& source, const std::vector<std::string>& 
     return object;
 }
 
-}  // namespace
-
-std::string native_host_target() {
-    const auto arch = std::string(keel_host_arch());
-    const std::string_view os = keel_host_os();
-    return arch + (os == "macos" ? "-macos-none" : os == "windows" ? "-windows-msvc" : "-linux-gnu");
-}
-
 void add_native_library(NativeLinkInputs& inputs, std::string_view name) {
     if (!build::valid_system_library(name)) throw std::runtime_error("invalid native library " + std::string(name));
     if (name.starts_with("framework:") || name.ends_with(".framework")) {
@@ -213,34 +210,168 @@ void add_native_library(NativeLinkInputs& inputs, std::string_view name) {
 #endif
 }
 
-void build_native_inputs(const fs::path& root, const build::StepDag& dag,
-                         const std::vector<build::StepId>& artifacts, const fs::path& cache,
-                         NativeLinkInputs& inputs) {
-    std::optional<NativeScratch> scratch;
+void build_artifact(const fs::path& root, const build::StepDag& dag, build::StepId id,
+                    const fs::path& cache, NativeLinkInputs& inputs) {
+    const auto& artifact = dag.steps().at(id);
+    for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
+    const auto order = dag.prune_and_schedule(id);
+    if (artifact.native_sources.empty() && std::ranges::none_of(order, [&](auto dep) {
+            return dag.steps()[dep].kind == build::StepKind::SystemCommand;
+        })) return;
+    build::TargetTriple target;
+    build::TargetTriple host;
+    if (!build::TargetTriple::parse(artifact.target, target) ||
+        !build::TargetTriple::parse(native_host_target(), host) ||
+        target.os != host.os || target.arch != host.arch || target.abi != host.abi)
+        throw std::runtime_error("native sources require the host target, got " + artifact.target);
+
+    NativeScratch scratch(cache);
     std::set<build::StepId> completed;
     std::map<std::string, std::string> versions;
-    const auto includes = runtime_includes();
-    for (const auto id : artifacts) {
-        const auto& artifact = dag.steps().at(id);
-        const auto order = dag.prune_and_schedule(id);
-        if (artifact.native_sources.empty() && std::ranges::none_of(order, [&](auto dep) {
-                const auto kind = dag.steps()[dep].kind;
-                return kind == build::StepKind::SystemCommand;
-            })) {
-            for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
-            continue;
-        }
-        if (!scratch) scratch.emplace(cache);
-        generate_inputs(root, scratch->path, dag, id, completed);
-        auto headers = includes;
-        for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, scratch->path, path));
-        for (const auto& source : artifact.native_sources) {
-            const auto path = input_path(root, scratch->path, source.path);
-            append_unique(inputs.objects, compile_native(path, source.flags, headers, root, cache,
-                                                        scratch->path, versions, inputs).string());
-        }
-        for (const auto& name : artifact.system_libraries) add_native_library(inputs, name);
+    auto headers = runtime_includes();
+    generate_inputs(root, scratch.path, dag, id, completed);
+    for (const auto& path : artifact.include_paths) headers.push_back(input_path(root, scratch.path, path));
+    for (const auto& source : artifact.native_sources) {
+        const auto path = input_path(root, scratch.path, source.path);
+        append_unique(inputs.objects, compile_native(path, source.flags, headers, root, cache,
+                                                    scratch.path, versions, inputs).string());
     }
+}
+
+fs::path extension_package_root(const fs::path& source) {
+    for (auto dir = source.parent_path(); dir != dir.parent_path(); dir = dir.parent_path()) {
+        if (dir.parent_path().filename() == "x" &&
+            (fs::is_regular_file(dir / "keel.mod") || fs::is_regular_file(dir / "build.keel") ||
+             fs::is_directory(dir / "native"))) return dir;
+    }
+    return {};
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + path.string());
+    std::string bytes(std::istreambuf_iterator<char>(file), {});
+    if (file.bad()) throw std::runtime_error("cannot read " + path.string());
+    return bytes;
+}
+
+build::StepId select_artifact(const build::StepDag& dag, const build::BuildEvalResult& evaluation,
+                             const fs::path& root, const std::set<fs::path>& sources,
+                             bool dependency, bool testing) {
+    const auto matches = [&](const build::BuildStep& node) {
+        return !node.inputs.empty() &&
+            sources.contains(fs::weakly_canonical(root / node.inputs.front().rel_path));
+    };
+    if (!testing && evaluation.entry_step != build::kInvalidStep &&
+        matches(dag.steps()[evaluation.entry_step])) return evaluation.entry_step;
+    for (const auto& node : dag.steps()) {
+        const bool eligible = testing ? node.kind == build::StepKind::CompileTest :
+            node.kind == build::StepKind::CompileLib || node.kind == build::StepKind::CompileExe ||
+            node.kind == build::StepKind::CompileBench;
+        if (eligible && matches(node)) return node.id;
+    }
+    if (dependency && evaluation.entry_step != build::kInvalidStep &&
+        dag.steps()[evaluation.entry_step].kind == build::StepKind::CompileLib) return evaluation.entry_step;
+    return build::kInvalidStep;
+}
+
+void build_package(const fs::path& root, const build::Manifest& manifest, const std::set<fs::path>& sources,
+                   const build::BuildEvalDomain& domain, const fs::path& cache, bool dependency,
+                   bool testing, NativeLinkInputs& inputs) {
+    build::StepDag dag;
+    auto id = build::kInvalidStep;
+    if (fs::is_regular_file(root / "build.keel")) {
+        build::BuildOptions options;
+        build::BuildEvalResult evaluation;
+        std::string error;
+        if (!domain.evaluate(read_file(root / "build.keel"), manifest, dag, options, evaluation, error))
+            throw std::runtime_error((root / "build.keel").string() + ": " + error);
+        id = select_artifact(dag, evaluation, root, sources, dependency, testing);
+    }
+    if (id == build::kInvalidStep || dag.steps()[id].native_sources.empty()) {
+        std::vector<fs::path> paths;
+        if (fs::is_directory(root / "native")) {
+            for (const auto& file : fs::directory_iterator(root / "native")) {
+                if (file.is_regular_file() && file.path().extension() == ".c")
+                    paths.push_back(file.path().lexically_relative(root));
+            }
+        }
+        if (!paths.empty()) {
+            if (id == build::kInvalidStep) {
+                build::BuildStep step;
+                step.target = domain.target_triple;
+                id = dag.add_step(std::move(step));
+            }
+            std::ranges::sort(paths);
+            for (const auto& path : paths)
+                dag.add_native_source(id, {build::kInvalidStep, path.generic_string(), false}, {});
+        }
+    }
+    if (id != build::kInvalidStep) build_artifact(root, dag, id, cache, inputs);
+    if (!manifest.links_native.empty()) add_native_library(inputs, manifest.links_native);
+}
+
+}  // namespace
+
+std::string native_host_target() {
+    const auto arch = std::string(keel_host_arch());
+    const std::string_view os = keel_host_os();
+    return arch + (os == "macos" ? "-macos-none" : os == "windows" ? "-windows-msvc" : "-linux-gnu");
+}
+
+bool native_dependency_path(const NativeProject& project, std::string_view path) {
+    return project.overlay_sources.contains(fs::path(path).make_preferred().string()) ||
+           !extension_package_root(fs::path(path)).empty();
+}
+
+NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const NativeProject& project,
+                                       const std::vector<std::string>& loaded_paths, const fs::path& entry,
+                                       std::string_view target, bool testing, const fs::path& global_cache) {
+    const auto host = native_host_target();
+    const std::string triple = target.empty() ? host : std::string(target);
+    const auto cache = project_root.empty() ? fs::absolute(global_cache) / "native"
+                                            : project_root / ".keel-cache/native";
+    std::map<fs::path, std::set<fs::path>> dependency_sources;
+    for (const auto& path : loaded_paths) {
+        const auto overlay = project.overlay_sources.find(fs::path(path).make_preferred().string());
+        if (overlay != project.overlay_sources.end()) {
+            const auto& [root, source] = overlay->second;
+            dependency_sources[root].insert(source);
+        } else if (const auto root = extension_package_root(path); !root.empty() && root != project_root) {
+            dependency_sources[root].insert(path);
+        }
+    }
+    std::map<fs::path, build::Manifest> dependencies;
+    std::vector<build::Manifest> closure{project.manifest};
+    for (const auto& [root, sources] : dependency_sources) {
+        build::Manifest manifest;
+        manifest.name = root.filename().string();
+        std::string error;
+        if (const auto found = project.dependency_manifests.find(root); found != project.dependency_manifests.end())
+            manifest = found->second;
+        else if (fs::is_regular_file(root / "keel.mod") &&
+            !build::parse_keel_mod(read_file(root / "keel.mod"), manifest, error))
+            throw std::runtime_error(root.string() + ": " + error);
+        closure.push_back(manifest);
+        dependencies.emplace(root, std::move(manifest));
+    }
+    std::string error;
+    if (!build::validate_links_native_unique(closure, error)) throw std::runtime_error(error);
+    NativeLinkInputs inputs;
+    if (!project_root.empty()) {
+        build_package(project_root, project.manifest, {fs::weakly_canonical(entry)},
+                      {triple, host, project.flags}, cache, false, testing, inputs);
+    }
+    for (const auto& [root, manifest] : dependencies) {
+        build_package(root, manifest, dependency_sources.at(root), {triple, host, {}}, cache, true, false, inputs);
+    }
+    return inputs;
+}
+
+void run_build_commands(const fs::path& root, const build::StepDag& dag, build::StepId target) {
+    NativeScratch scratch(fs::absolute(root) / ".keel-cache/native");
+    std::set<build::StepId> completed;
+    generate_inputs(fs::absolute(root), scratch.path, dag, target, completed);
 }
 
 }  // namespace keel::driver

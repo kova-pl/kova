@@ -41,7 +41,7 @@ struct Options {
     std::string wasm_static_manifest;
     std::string wasm_base_url;
     std::string init_mode = "bin";
-    std::string target_triple = "x86_64-linux-gnu";
+    std::string target_triple;
     bool system_libs = false;
     bool shared_library = false;
     bool build_help = false;

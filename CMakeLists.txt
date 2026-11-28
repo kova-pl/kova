@@ -793,6 +793,10 @@ add_executable(keelc_build_system_tests tests/test_build_system.cpp)
 target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
 keel_enable_warnings(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME keelc_build_system_native COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
+endif()
 
 add_executable(keelc_wasm_size_timings_tests tests/test_wasm_size_timings.cpp)
 target_link_libraries(keelc_wasm_size_timings_tests PRIVATE keel_build)
