@@ -802,6 +802,14 @@ keel_apply_rpath(keelc_governance_cli_tests)
 add_dependencies(keelc_governance_cli_tests keelc)
 add_test(NAME keelc_governance_cli_tests COMMAND keelc_governance_cli_tests "${_keel_public_exe}")
 
+add_executable(keelc_tool_dispatch_tests tests/test_tool_dispatch.cpp)
+target_include_directories(keelc_tool_dispatch_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/driver")
+add_dependencies(keelc_tool_dispatch_tests keelc)
+keel_enable_warnings(keelc_tool_dispatch_tests)
+add_test(NAME keelc_tool_dispatch_tests
+         COMMAND keelc_tool_dispatch_tests "${_keel_public_exe}")
+set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
+
 foreach(suite IN ITEMS wasm_split obs_manifest_gov ephemeral_probe obs_client_cursor)
     set(target keelc_${suite}_tests)
     add_executable(${target} tests/test_${suite}.cpp)
