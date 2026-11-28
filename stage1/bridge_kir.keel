@@ -127,10 +127,55 @@ fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64) -> 
     return Some(BridgeKirFunction { decl: decl, parameters: parameters, first: first, end: end })
 }
 
+struct BridgeKirLocal {
+    value: KirOperand,
+    ty: TypeId,
+    addressable: bool = false,
+}
+
+struct BridgeKirLoop {
+    condition: KirBlockId,
+    exit: KirBlockId,
+}
+
 struct BridgeKirBody {
     module: KirModule,
     cfg: KirCfg,
-    locals: Vec[HashMap[String, KirOperand]],
+    locals: Vec[HashMap[String, BridgeKirLocal]],
+    assignments: HashMap[String, i64],
+    loops: Vec[BridgeKirLoop],
+}
+
+fn bridge_kir_local(body: BridgeKirBody, name: String) -> Option[BridgeKirLocal] {
+    let mut scope = body.locals.len() - 1
+    while scope >= 0 {
+        if let Some(local) = body.locals.index_get(scope).get(name) { return Some(local) }
+        scope -= 1
+    }
+    return None
+}
+
+fn bridge_kir_read_local(body: BridgeKirBody, block: KirBlockId, local: BridgeKirLocal) -> KirOperand {
+    if !local.addressable { return local.value }
+    let inst = kir_instruction(KIR_OP_LOAD)
+    inst.operands.push(local.value)
+    return kir_emit_value(body.cfg, block, inst, KirValue { ty: local.ty })
+}
+
+fn bridge_kir_bind(body: BridgeKirBody, block: KirBlockId, name: String, value: KirOperand) {
+    let mut local = BridgeKirLocal { value: value, ty: value.ty }
+    if body.assignments.contains(name) {
+        let mut ptr = kir_type(KIR_T_PTR)
+        ptr.mode = KIR_MODE_MUT
+        ptr.args.push(value.ty)
+        let ty = kir_intern_type(body.module.types, ptr)
+        let inst = kir_instruction(KIR_OP_STACK_SLOT)
+        inst.operands.push(value)
+        local.value = kir_emit_value(body.cfg, block, inst, KirValue { ty: ty, stack: true })
+        local.addressable = true
+    }
+    let scope = body.locals.index_get(body.locals.len() - 1)
+    let _bound = scope.insert(name, local)
 }
 
 fn bridge_kir_int(literal: String, width: i64, signed: bool) -> Option[u128] {
@@ -236,12 +281,8 @@ fn bridge_kir_expr(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, s
     let operand = body_token(form, first)
     let types = body.module.types
     if op == "var" && end == first + 1 {
-        let mut scope = body.locals.len() - 1
-        while scope >= 0 {
-            if let Some(local) = body.locals.index_get(scope).get(operand) { return Some(local) }
-            scope -= 1
-        }
-        return None
+        let local = bridge_kir_local(body, operand) orelse { return None }
+        return Some(bridge_kir_read_local(body, block, local))
     }
     if op == "bool" && end == first + 1 && (operand == "0" || operand == "1") {
         return Some(kir_literal(bridge_kir_type(body.module, "bool"),
@@ -318,11 +359,57 @@ fn bridge_kir_expr(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, s
     return Some(kir_emit_value(body.cfg, block, inst, KirValue { ty: decl.signature.result }))
 }
 
+fn bridge_kir_assignment_place(form: SnapshotForm, start: i64) -> i64 {
+    let head = body_token(form, start)
+    if head == "SET" || head == "set" { return start + 1 }
+    if head == "UPDATE" || head == "update" { return start + 2 }
+    return -1
+}
+
+fn bridge_kir_assign(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, start: i64, place: i64,
+                     end: i64) -> bool {
+    if place + 4 >= end || body_token(form, place) != "(" || body_token(form, place + 1) != "var" ||
+        body_next(form, place) != place + 4 || body_next(form, place + 4) != end { return false }
+    let local = bridge_kir_local(body, body_token(form, place + 2)) orelse { return false }
+    if !local.addressable { return false }
+    let mut value = bridge_kir_expr(body, block, form, place + 4, 0) orelse { return false }
+    if !kir_type_eq(local.ty, value.ty) { return false }
+    if place == start + 2 {
+        let update = body_token(form, start + 1)
+        if !build_one_of(update, "+=|-=|*=|/=|%=|&=|^=|<<=|>>=") && update != "|=" { return false }
+        if kir_type_kind(body.module.types, local.ty) != KIR_T_INT { return false }
+        let left = bridge_kir_read_local(body, block, local)
+        let inst = KirInstruction { ..kir_instruction(KIR_OP_BINARY),
+            operator: str_slice(update, 0, str_len(update) - 1) }
+        inst.operands.push(left)
+        inst.operands.push(value)
+        value = kir_emit_value(body.cfg, block, inst, KirValue { ty: local.ty })
+    }
+    let store = kir_instruction(KIR_OP_STORE)
+    store.operands.push(local.value)
+    store.operands.push(value)
+    kir_emit(body.cfg, block, store)
+    return true
+}
+
 // An absent result rejects the form. A block with slot -1 has no fallthrough.
 fn bridge_kir_statement(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
                          start: i64, end: i64, depth: i64) -> Option[KirBlockId] {
     if depth == 128 { return None }
     let head = body_token(form, start)
+    if head == "if" { return bridge_kir_if(body, block, form, start + 1, end, depth + 1) }
+    if head == "while" { return bridge_kir_while(body, block, form, start + 1, end, depth + 1) }
+    if build_one_of(head, "BREAK|break|CONTINUE|continue") {
+        if end != start + 1 || body.loops.len() == 0 { return None }
+        let loop = body.loops.index_get(body.loops.len() - 1)
+        let target = if head == "BREAK" || head == "break" { loop.exit } else { loop.condition }
+        if !kir_terminate(body.cfg, block, kir_jump_term(kir_edge(target), KirSpan {})) { return None }
+        return Some(KirBlockId {})
+    }
+    let place = bridge_kir_assignment_place(form, start)
+    if place >= 0 {
+        return if bridge_kir_assign(body, block, form, start, place, end) { Some(block) } else { None }
+    }
     if !build_one_of(head, "LET|let|EXPR|expr|RET|ret") { return None }
     let binding = head == "LET" || head == "let"
     let returning = head == "RET" || head == "ret"
@@ -332,15 +419,15 @@ fn bridge_kir_statement(body: BridgeKirBody, block: KirBlockId, form: SnapshotFo
         if expression >= end || body_next(form, expression) != end { return None }
         if !binding && !returning && body_token(form, expression) == "(" &&
             body_token(form, expression + 1) == "ifexpr" {
-            return bridge_kir_if(body, block, form, expression, end - 1, depth + 1)
+            if body_token(form, expression + 2) != "void" { return None }
+            return bridge_kir_if(body, block, form, expression + 3, end - 1, depth + 1)
         }
         operand = bridge_kir_expr(body, block, form, expression, 0) orelse { return None }
     }
     if binding {
         let ty = bridge_kir_type(body.module, body_token(form, start + 2))
         if ty.key == "" || !kir_type_eq(ty, operand.ty) { return None }
-        let scope = body.locals.index_get(body.locals.len() - 1)
-        let _bound = scope.insert(body_token(form, start + 1), operand)
+        bridge_kir_bind(body, block, body_token(form, start + 1), operand)
     } else if returning {
         let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, operand, KirSpan {})
         if !kir_terminate(body.cfg, block, exit) { return None }
@@ -352,7 +439,7 @@ fn bridge_kir_statement(body: BridgeKirBody, block: KirBlockId, form: SnapshotFo
 fn bridge_kir_block(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
                      start: i64, depth: i64) -> Option[KirBlockId] {
     if body_token(form, start) != "(" || body_token(form, start + 1) != "block" { return None }
-    body.locals.push(HashMap[String, KirOperand].new())
+    body.locals.push(HashMap[String, BridgeKirLocal].new())
     defer { let _scope = body.locals.pop() }
     let end = body_next(form, start) - 1
     let mut cursor = start + 2
@@ -395,18 +482,17 @@ fn bridge_kir_condition(body: BridgeKirBody, block: KirBlockId, form: SnapshotFo
 }
 
 fn bridge_kir_if(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
-                  start: i64, end: i64, depth: i64) -> Option[KirBlockId] {
-    if body_token(form, start + 2) != "void" { return None }
-    let condition = start + 3
+                  condition: i64, end: i64, depth: i64) -> Option[KirBlockId] {
     let yes = body_next(form, condition)
     let no = body_next(form, yes)
-    if yes <= condition || no <= yes || no >= end || body_next(form, no) != end { return None }
+    if yes <= condition || no <= yes || no > end || (no < end && body_next(form, no) != end) { return None }
     let scope = KirScopeId { slot: 0 }
     let on_true = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
     let on_false = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
     if !bridge_kir_condition(body, block, form, condition, on_true, on_false, 0) { return None }
     let true_tail = bridge_kir_block(body, on_true, form, yes, depth) orelse { return None }
-    let false_tail = bridge_kir_block(body, on_false, form, no, depth) orelse { return None }
+    let false_tail = if no == end { on_false }
+        else { bridge_kir_block(body, on_false, form, no, depth) orelse { return None } }
     if true_tail.slot < 0 && false_tail.slot < 0 { return Some(KirBlockId {}) }
 
     let join = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
@@ -419,30 +505,90 @@ fn bridge_kir_if(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
     return Some(join)
 }
 
+fn bridge_kir_while(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm, condition: i64,
+                       end: i64, depth: i64) -> Option[KirBlockId] {
+    let start = body_next(form, condition)
+    if start <= condition || start >= end || body_next(form, start) != end { return None }
+    let scope = KirScopeId { slot: 0 }
+    let test = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let enter = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let exit = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    if !kir_terminate(body.cfg, block, kir_jump_term(kir_edge(test), KirSpan {})) ||
+        !bridge_kir_condition(body, test, form, condition, enter, exit, 0) { return None }
+    body.loops.push(BridgeKirLoop { condition: test, exit: exit })
+    defer { let _loop = body.loops.pop() }
+    let tail = bridge_kir_block(body, enter, form, start, depth) orelse { return None }
+    if tail.slot >= 0 && !kir_terminate(body.cfg, tail, kir_jump_term(kir_edge(test), KirSpan {})) { return None }
+    return Some(exit)
+}
+
+// Line-form control flow and parenthesized bodies share the same lexical scopes.
+fn bridge_kir_function_form(function: BridgeKirFunction, lines: i64) -> Option[SnapshotForm] {
+    let out = buf_new()
+    let nesting = Vec[String].new()
+    buf_push_str(out, "(block")
+    let mut i = function.first
+    while i < function.end {
+        let line = svec_get(lines, i)
+        i += 1
+        if str_starts_with(line, ";") || line == "" { continue }
+        if str_starts_with(line, "IF ") {
+            nesting.push("IF")
+            buf_push_str(out, " (if " ++ build_tail(line, 3) ++ " (block")
+        } else if str_starts_with(line, "WHILE ") {
+            nesting.push("WHILE")
+            buf_push_str(out, " (while " ++ build_tail(line, 6) ++ " (block")
+        } else if line == "ELSE" || line == "ENDIF" || line == "ENDWHILE" {
+            let top = nesting.pop() orelse { return None }
+            if line == "ELSE" {
+                if top != "IF" { return None }
+                nesting.push("ELSE")
+                buf_push_str(out, ") (block")
+            } else {
+                if (line == "ENDWHILE") != (top == "WHILE") { return None }
+                buf_push_str(out, "))")
+            }
+        } else {
+            buf_push_str(out, " (" ++ line ++ ")")
+        }
+    }
+    if nesting.len() != 0 { return None }
+    buf_push_str(out, ")")
+    let form = snapshot_form(buf_as_str(out))
+    return if form.valid { Some(form) } else { None }
+}
+
+fn bridge_kir_assignments(form: SnapshotForm) -> HashMap[String, i64] {
+    let names = HashMap[String, i64].new()
+    let mut i = 1
+    while i < svec_len(form.tokens) {
+        if body_token(form, i - 1) == "(" {
+            let place = bridge_kir_assignment_place(form, i)
+            if place >= 0 && body_token(form, place) == "(" && body_token(form, place + 1) == "var" {
+                let _assigned = names.insert(body_token(form, place + 2), 1)
+            }
+        }
+        i += 1
+    }
+    return names
+}
+
 fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64) -> bool {
+    let form = bridge_kir_function_form(function, lines) orelse { return false }
     let cfg = kir_cfg()
-    let locals = HashMap[String, KirOperand].new()
-    let body = BridgeKirBody { module: program.module, cfg: cfg, locals: Vec[HashMap[String, KirOperand]].new() }
-    body.locals.push(locals)
+    let body = BridgeKirBody { module: program.module, cfg: cfg, assignments: bridge_kir_assignments(form),
+        locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new() }
+    body.locals.push(HashMap[String, BridgeKirLocal].new())
     let decl = function.decl
     let mut i = 0
     while i < svec_len(function.parameters) {
         let ty = decl.signature.params.index_get(i)
         let id = kir_add_parameter(cfg, cfg.entry, KirValue { ty: ty })
-        let _param = locals.insert(svec_get(function.parameters, i), kir_operand(id, ty))
+        bridge_kir_bind(body, cfg.entry, svec_get(function.parameters, i), kir_operand(id, ty))
         i += 1
     }
 
-    let mut live = cfg.entry
-    i = function.first
-    while i < function.end && live.slot >= 0 {
-        let line = svec_get(lines, i)
-        i += 1
-        if str_starts_with(line, ";") || line == "" { continue }
-        let form = snapshot_form(line)
-        if !form.valid { return false }
-        live = bridge_kir_statement(body, live, form, 0, svec_len(form.tokens), 0) orelse { return false }
-    }
+    let live = bridge_kir_block(body, cfg.entry, form, 0, 0) orelse { return false }
     if live.slot >= 0 {
         let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, KirOperand {}, KirSpan {})
         if !kir_terminate(cfg, live, exit) { return false }

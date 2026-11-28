@@ -174,3 +174,29 @@ test "verified Bridge bodies lower sized integer literals and casts" {
         }
     }
 }
+
+test "verified Bridge loops keep assignments in their lexical scope" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nFN main i64\nLET i i64 (scalar i64 0)\nLET total i64 (scalar i64 0)\n" ++
+        "WHILE (bin < (var i) (scalar i64 5))\nUPDATE += (var i) (scalar i64 1)\n" ++
+        "IF (bin == (var i) (scalar i64 2))\nLET total i64 (scalar i64 100)\n" ++
+        "SET (var total) (scalar i64 200)\nCONTINUE\n" ++
+        "ELSE\nIF (bin == (var i) (scalar i64 4))\nBREAK\nENDIF\nENDIF\n" ++
+        "UPDATE += (var total) (var i)\nENDWHILE\nRET (var total)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected a verified loop body")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "alloca i64"), true)
+    assert_eq(contains(emitted.ir, "load i64, ptr"), true)
+    assert_eq(contains(emitted.ir, "store i64 200, ptr"), true)
+
+    let bad = "KIR 2\nFN main i64\nBREAK\nRET (scalar i64 0)\nENDFN\n"
+    if let Some(_invalid) = bridge_verify_kir(bad, target) {
+        assert_msg(false, "expected a break outside a loop to fail verification")
+    }
+}
