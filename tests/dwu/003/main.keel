@@ -27,6 +27,34 @@ fn component_text(value: PathView) -> String {
     return result
 }
 
+fn assert_some_text(actual: Option[String], expected: String, label: String) -> void {
+    match actual {
+        Some(value) => assert_eq(value, expected),
+        None => assert_msg(false, label),
+    }
+}
+
+fn assert_no_text(actual: Option[String], label: String) -> void {
+    match actual {
+        Some(_) => assert_msg(false, label),
+        None => {},
+    }
+}
+
+fn assert_parent(actual: Option[PathView], expected: String, label: String) -> void {
+    match actual {
+        Some(value) => assert_eq(value.as_str(), expected),
+        None => assert_msg(false, label),
+    }
+}
+
+fn assert_no_parent(actual: Option[PathView], label: String) -> void {
+    match actual {
+        Some(_) => assert_msg(false, label),
+        None => {},
+    }
+}
+
 fn main() -> i64 {
     assert_eq(PathView.posix("").as_str(), "")
     assert_eq(component_text(PathView.posix("")), "")
@@ -43,6 +71,78 @@ fn main() -> i64 {
     assert_eq(component_text(verbatim_drive), "Prefix(\\\\?\\C:)|RootDir|Normal(x)")
     assert_eq(component_text(PathView.windows("\\\\.\\COM1")), "Prefix(\\\\.\\COM1)")
     assert_eq(PathView.windows("a\\b").style(), PathStyle.Windows)
+
+    assert_no_parent(PathView.posix("").parent(), "empty path has no parent")
+    assert_no_parent(PathView.posix("/").parent(), "root has no parent")
+    assert_parent(PathView.posix("/foo").parent(), "/", "root child parent")
+    assert_parent(PathView.posix("foo/bar").parent(), "foo", "nested parent")
+    assert_parent(PathView.posix("foo//bar/").parent(), "foo", "repeated separator parent")
+    assert_parent(PathView.posix("./foo").parent(), ".", "curdir parent")
+    assert_parent(PathView.posix("foo/.").parent(), "", "trailing dot parent")
+    assert_parent(PathView.posix("foo/..").parent(), "foo", "parent component parent")
+    assert_parent(PathView.posix("/../a").parent(), "/..", "root parent preserved")
+    assert_parent(PathView.posix("//foo").parent(), "/", "collapsed root parent")
+
+    assert_parent(PathView.windows("C:\\foo\\bar").parent(), "C:\\foo", "drive nested parent")
+    assert_parent(PathView.windows("C:\\foo").parent(), "C:\\", "drive root child parent")
+    assert_parent(PathView.windows("C:foo").parent(), "C:", "drive relative parent")
+    assert_no_parent(PathView.windows("C:").parent(), "drive prefix has no parent")
+    let unc_child = PathView.windows("\\\\server\\share\\foo").parent()
+    assert_parent(unc_child, "\\\\server\\share\\", "UNC child parent")
+    assert_parent(
+        PathView.windows("\\\\?\\C:\\foo").parent(),
+        "\\\\?\\C:\\",
+        "verbatim drive parent",
+    )
+    assert_parent(PathView.windows("\\foo").parent(), "\\", "root relative parent")
+
+    assert_no_text(PathView.posix("").file_name(), "empty filename")
+    assert_no_text(PathView.posix("/").file_name(), "root filename")
+    assert_no_text(PathView.posix("foo/..").file_name(), "parent filename")
+    assert_no_text(PathView.windows("\\\\server\\share").file_name(), "UNC root filename")
+    assert_some_text(PathView.posix("foo/").file_name(), "foo", "trailing slash filename")
+    assert_some_text(PathView.posix("foo/.").file_name(), "foo", "trailing dot filename")
+    assert_some_text(PathView.windows("C:\\a\\name.txt").file_name(), "name.txt", "drive filename")
+
+    assert_no_text(PathView.posix(".hidden").extension(), "hidden extension")
+    assert_some_text(PathView.posix(".hidden").file_stem(), ".hidden", "hidden stem")
+    assert_some_text(PathView.posix("archive.tar.gz").file_stem(), "archive.tar", "multi-dot stem")
+    assert_some_text(PathView.posix("archive.tar.gz").extension(), "gz", "multi-dot extension")
+    assert_some_text(PathView.posix("foo.").file_stem(), "foo", "trailing dot stem")
+    assert_some_text(PathView.posix("foo.").extension(), "", "trailing dot extension")
+    assert_some_text(PathView.posix("foo..txt").file_stem(), "foo.", "double dot stem")
+    assert_some_text(PathView.posix("foo..txt").extension(), "txt", "double dot extension")
+    assert_some_text(PathView.posix("...").file_stem(), "..", "dots stem")
+    assert_some_text(PathView.posix("...").extension(), "", "dots extension")
+
+    assert_eq(PathView.posix("foo/bar").starts_with(PathView.posix("foo")), true)
+    assert_eq(PathView.posix("foo/bar").starts_with(PathView.posix("foo/")), true)
+    assert_eq(PathView.posix("foo//bar").starts_with(PathView.posix("foo/bar")), true)
+    assert_eq(PathView.posix("foo").starts_with(PathView.posix("")), true)
+    assert_eq(PathView.posix("foobar").starts_with(PathView.posix("foo")), false)
+    assert_eq(PathView.windows("C:\\Foo\\Bar").starts_with(PathView.windows("c:\\foo")), true)
+    assert_eq(PathView.windows("\\foo").starts_with(PathView.windows("C:\\")), false)
+    assert_eq(PathView.posix("foo/bar").starts_with(PathView.windows("foo")), false)
+
+    let stripped = PathView.posix("foo/bar").strip_prefix(PathView.posix("foo"))
+    assert_parent(stripped, "bar", "strip nested prefix")
+    let stripped_dot = PathView.posix("foo/./bar").strip_prefix(PathView.posix("foo"))
+    assert_parent(stripped_dot, "bar", "strip with interior dot")
+    let stripped_exact = PathView.posix("foo/bar").strip_prefix(PathView.posix("foo/bar"))
+    assert_parent(stripped_exact, "", "strip exact path")
+    let stripped_empty = PathView.posix("foo//bar").strip_prefix(PathView.posix(""))
+    assert_parent(stripped_empty, "foo//bar", "strip empty keeps text")
+    let stripped_root = PathView.posix("/foo/bar").strip_prefix(PathView.posix("/foo"))
+    assert_parent(stripped_root, "bar", "strip rooted prefix")
+    let stripped_drive = PathView.windows("C:\\foo\\bar").strip_prefix(PathView.windows("C:\\foo"))
+    assert_parent(stripped_drive, "bar", "strip drive prefix")
+    let unc_path = PathView.windows("\\\\server\\share\\a")
+    let unc_prefix = PathView.windows("\\\\server\\share")
+    let stripped_unc = unc_path.strip_prefix(unc_prefix)
+    assert_parent(stripped_unc, "a", "strip UNC prefix")
+    let missing = PathView.posix("foo/bar").strip_prefix(PathView.posix("baz"))
+    assert_no_parent(missing, "strip nonmatching prefix")
+
     println("dwu-003 path component smoke PASS")
     return 0
 }
