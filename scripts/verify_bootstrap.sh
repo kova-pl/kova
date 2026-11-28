@@ -14,7 +14,7 @@ export TMPDIR="$WORK_DIR"
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.keel"
-source="$ROOT_DIR/stage1/keelc_s1.keel"
+source="stage1/keelc_s1.keel"
 
 # Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
 # produced by CMake. Release/RelWithDebInfo seeds are built with --release.
@@ -37,20 +37,20 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
 
 echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
-"$BUILD_DIR/keelc" build "$source" \
+(cd "$ROOT_DIR" && "$BUILD_DIR/keelc" build "$source" \
     -o "$BUILD_DIR/keelc-stage2" \
     --emit-kir="$BUILD_DIR/stage2.kir" \
     --keep-obj="$BUILD_DIR/stage2.o" \
     "$OPT_FLAG" \
-    --self-link
+    --self-link)
 
 echo "[4/5] keelc-stage2 -> keelc-stage3"
-"$BUILD_DIR/keelc-stage2" build "$source" \
+(cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" build "$source" \
     -o "$BUILD_DIR/keelc-stage3" \
     --emit-kir="$BUILD_DIR/stage3.kir" \
     --keep-obj="$BUILD_DIR/stage3.o" \
     "$OPT_FLAG" \
-    --self-link
+    --self-link)
 test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"

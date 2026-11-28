@@ -1926,7 +1926,7 @@ private:
                R"("number","comment","operator","decorator"],"tokenModifiers":["declaration","readonly",)"
                R"("defaultLibrary","deprecated"]},"full":true},)"
                R"("inlayHintProvider":true,"documentFormattingProvider":true},)"
-               R"("serverInfo":{"name":"keelc","version":"0.2.0"}})";
+               R"("serverInfo":{"name":"keelc","version":"0.1.0"}})";
     }
 
     void handle_stage1_request(std::string_view method, const Json& params, std::string_view id) {

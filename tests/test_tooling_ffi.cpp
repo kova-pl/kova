@@ -186,7 +186,7 @@ void test_public_cli(const FixtureDirectory& fixtures, const std::string& compil
         return result.out;
     };
 
-    require(check({"--version"}).find("keelc 0.2.0 (stage1 self-hosted)") != std::string::npos,
+    require(check({"--version"}).find("keelc 0.1.0 (stage1 self-hosted)") != std::string::npos,
             "the public compiler must be Stage-1");
 
     const auto cli_project = fixtures.path / "cli_project";

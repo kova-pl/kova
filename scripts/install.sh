@@ -3,7 +3,7 @@
 set -eu
 
 repo=${KEEL_REPO:-jihuayu/keel}
-version=${KEEL_VERSION:-v0.2.0}
+version=${KEEL_VERSION:-v0.1.0}
 prefix=${KEEL_PREFIX:-"$HOME/.local"}
 
 usage() {

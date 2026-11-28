@@ -4017,16 +4017,22 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
                                        int shard_index,
                                        int shard_count,
                                        const KirSourceLocationTable* locations,
-                                       const std::string& split_dwarf_file) {
+                                       const std::string& split_dwarf_file,
+                                       const std::string& split_dwarf_out_path) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    std::string split = split_dwarf_file;
+    std::string split;
+    std::string split_out;
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (split.empty() && *level == llvm::OptimizationLevel::O0) split = obj_path + ".dwo";
+    if (*level == llvm::OptimizationLevel::O0) {
+        split = split_dwarf_file.empty() ? (obj_path + ".dwo") : split_dwarf_file;
+        split_out = split_dwarf_out_path.empty() ? split : split_dwarf_out_path;
+    }
 #else
     (void)split_dwarf_file;
+    (void)split_dwarf_out_path;
 #endif
     const auto tm = create_native_target_machine(*level, error_out, split);
     if (!tm) return false;
@@ -4044,15 +4050,24 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
         error_out = "cannot open object output `" + obj_path + "`: " + ec.message();
         return false;
     }
+    std::unique_ptr<llvm::raw_fd_ostream> dwo_dest;
+    if (!split_out.empty()) {
+        dwo_dest = std::make_unique<llvm::raw_fd_ostream>(split_out, ec, llvm::sys::fs::OF_None);
+        if (ec) {
+            error_out = "cannot open split DWARF output `" + split_out + "`: " + ec.message();
+            return false;
+        }
+    }
 
     llvm::legacy::PassManager pass;
-    if (tm->addPassesToEmitFile(pass, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+    if (tm->addPassesToEmitFile(pass, dest, dwo_dest.get(), llvm::CodeGenFileType::ObjectFile)) {
         error_out = "LLVM TargetMachine cannot emit object file";
         return false;
     }
     const int64_t emit_start = monotonic_now_ns();
     pass.run(*llvm_mod);
     dest.flush();
+    if (dwo_dest) dwo_dest->flush();
     timings_.llvm_codegen_us += elapsed_us(emit_start);
     return true;
 }
@@ -7343,9 +7358,7 @@ public:
         if (error || size == 0) return std::nullopt;
         if (require_dwo) {
             const auto dwo = dwo_path_for(key);
-            if (!std::filesystem::is_regular_file(dwo, error)) return std::nullopt;
-            const auto dwo_size = std::filesystem::file_size(dwo, error);
-            if (error || dwo_size == 0) return std::nullopt;
+            if (!std::filesystem::is_regular_file(dwo, error) || error) return std::nullopt;
         }
         return path;
     }
@@ -7535,6 +7548,7 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                 }
                 LlvmBackend backend;
                 std::string split_dwarf_file;
+                std::string split_dwarf_out;
                 std::filesystem::path dwo_temp;
 #if defined(__linux__)
                 if (split_dwarf) {
@@ -7546,12 +7560,14 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                         if (result.error.empty()) result.error = error;
                         continue;
                     }
-                    split_dwarf_file = dwo_temp.string();
+                    split_dwarf_file = cache.dwo_path_for(keys[index]).string();
+                    split_dwarf_out = dwo_temp.string();
                 }
 #endif
                 if (!backend.compile_object_shard(shards[index].module, temp.string(), error, opts,
                                                   shards[index].index, shard_count,
-                                                  &source.locations, split_dwarf_file)) {
+                                                  &source.locations, split_dwarf_file,
+                                                  split_dwarf_out)) {
                     std::error_code ec;
                     std::filesystem::remove(temp, ec);
                     if (!dwo_temp.empty()) std::filesystem::remove(dwo_temp, ec);

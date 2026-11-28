@@ -42,6 +42,9 @@ try {
     foreach ($asset in @('std', 'include', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $package -Recurse
     }
+    if (Test-Path -LiteralPath (Join-Path $root 'bootstrap') -PathType Container) {
+        Copy-Item -LiteralPath (Join-Path $root 'bootstrap') -Destination $package -Recurse
+    }
 
     Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
     $unpacked = Join-Path $work 'unpacked'

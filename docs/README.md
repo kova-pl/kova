@@ -1,12 +1,12 @@
-# Keel 编程语言官方文档中心（v0.2 现状 · v1.0 架构定稿）
+# Keel 编程语言官方文档中心（v0.1.0 基线 · v1.0 架构定稿）
 
-> **[必读：Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](DESIGN_GOALS.md)** · **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)** — 确立 Keel 以 **AI Agent 为默认第一代码作者** 的演进方向与四项最高原则：无 GC（或可选单岛静默微 GC `LocalGcMgr`）低尾延迟、Go 级体验 + 亚秒级 Debug + 全局缓存多 Worktree 复用、基于 Stage-1 Typed HIR 的渐进式注解诊断与逐条确认闭环、库作者高优化上限与业务开发者低犯错概率。
+> **[必读：Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](DESIGN_GOALS.md)** · **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)** · **[Stage-0 退役与自举版本规范 (`docs/design/stage0-retirement.md`)](design/stage0-retirement.md)** — 确立 Keel 以 **AI Agent 为默认第一代码作者** 的演进方向与四项最高原则：无 GC（或可选单岛静默微 GC `LocalGcMgr`）低尾延迟、Go 级体验 + 亚秒级 Debug + 全局缓存多 Worktree 复用、基于 Stage-1 Typed HIR 的渐进式注解诊断与逐条确认闭环、库作者高优化上限与业务开发者低犯错概率。
 
 欢迎来到 **Keel（龙骨）** 官方中文文档。Keel 是一门面向**高并发、多租户服务端与云原生基础设施**以及 **AI 协同编程（AI Coding）** 设计的现代静态编译型系统编程语言——追求如 [Go](https://go.dev/doc/) 一般直观的无染色开发体验与开箱即用标准库，同时具备如 [Rust](https://doc.rust-lang.org/) 一般可在编译期验证的内存、借用、错误与资源安全边界，并通过**世界分级模态 `MemManager` 孤岛**消除全局追踪式 GC 尾延迟毛刺。
 
 本目录参照 [Go Documentation](https://go.dev/doc/) 与 [The Rust Bookshelf](https://doc.rust-lang.org/) 的组织方式，提供从入门教程、专题深潜、工程惯用法到底层编译器规范的完整文档矩阵。
 
-> **版本诚实边界提示**：当前 `keelc` 处于 **v0.2 自举实装阶段**（文档中可运行示例与基准数据均对应 v0.2 真实代码）；**v1.0 世界分级模态内核（R1–R7 七条黄金法则）** 已在 [`design/v1-modal-kernel.md`](design/v1-modal-kernel.md) 锁定为最终目标架构，各章节均已同步对齐并明确区分「v0.2 已实装现状」与「v1.0 目标架构契约」。
+> **版本与自举发布边界提示**：当前 `release/v0.1.0` 分支对应 **v0.1.0 自举引导基线**（内置确定性 KIR 引导种子 `bootstrap/stage1_seed.kir` 与无 Stage-0 前端引导模式 `-DKEEL_BOOTSTRAP_FROM_SEED=ON`）。后续演进严格遵循自举版本铁律（详见 [`design/stage0-retirement.md`](design/stage0-retirement.md) 第 2 节）：**凡涉及自举编译链的破坏性更新（需刷新引导种子或破坏 KIR/自举契约），必须发布新的中版本（`0.x.0`）；无破坏性自举更新则发布小版本（`0.x.z`）**。**v1.0 世界分级模态内核（R1–R7 七条黄金法则）** 已在 [`design/v1-modal-kernel.md`](design/v1-modal-kernel.md) 锁定为最终目标架构。
 > **网页版阅读提示**：交互式网页文档已独立发布在仓库的 `gh-pages` 分支（适配 GitHub Pages），提供左侧目录树、全文即时搜索、明/暗/护眼主题切换以及分栏对照的“实例学 Keel”浏览体验。
 
 ## 一、从哪里开始阅读？
@@ -15,6 +15,7 @@
 | :---- | :---- | :---- | :---- |
 | **5 分钟快速上手** | 首次接触 Keel，想立即编译运行第一个原生程序与多文件工程 | [Tutorial: Get started with Go](https://go.dev/doc/tutorial/getting-started) | [第 1 章：快速上手与工具链导览](guide/01-getting-started.md) |
 | **v1.0 最终架构全景（核心设计）** | 想一次看清世界分级模态 `MemManager`、R1–R7 铁律、砍除清单与 Spring AOP 替代范式 | — | [v1.0 世界分级模态内核最终规范](design/v1-modal-kernel.md) |
+| **自举引导、去 C++ 路线与发版规则** | 参与编译器开发，了解 KIR 中枢架构、种子提取/滚动刷新与 `0.x.0` / `0.x.z` 发版铁律 | — | [Stage-0 退役与自举版本规范](design/stage0-retirement.md) |
 | **Keel 编程语言指南（The Book）** | 系统掌握语法、复合类型、模态 `MemManager` 内存模型、错误处理、泛型与无染色并发 | [The Rust Programming Language](https://doc.rust-lang.org/book/) | [阅读第 1–9 章完整指南](#二keel-编程语言指南目录guide) |
 | **隐式 `context` 与自定义 `Manager` 专题** | 深入理解 `DomainSlot` / `ScopedSlot`、`Key[T]`、`OwnerGuard` 与三合一 `Manager` 扩展契约 | — | [隐式 `context`](guide/06-context.md) · [自定义 `Manager`](guide/07-custom-managers.md) |
 | **Effective Keel 最佳实践** | 已有 Go / Rust / C++ / Java Spring 经验，希望写出地道、低尾延迟的 Keel 代码 | [Effective Go](https://go.dev/doc/effective_go) | [第 10 章：Effective Keel 与迁移速查](guide/10-effective-keel.md) |
@@ -47,7 +48,7 @@
 - **[隐式 `context` 与作用域依赖注入](guide/06-context.md)**
   `DomainSlot` vs `ScopedSlot` 统一槽位模型、`BudgetLedger` 原子分层预算、`net.allow_egress` 出口收窄、逃逸闭包 `AttenuationCap`、`Key[T]` 与多槽位同块绑定、`.bmeta` 头部契约 vs `.sema.json` 遥测分离及工程红线。
 - **[统一 `Manager` 架构与自定义 Mem / Task / Error 管理器](guide/07-custom-managers.md)**
-  **含 v0.2 已实装可运行演示与 v1.0 最终目标契约对照**：`OwnerGuard` 栈守卫与 16B 栈帧证据记录、`with (mgr)` 多 Trait 静态展开、`MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `LocalGcMgr` / `SlotMap`）+ `std.alloc`、`TaskManager`（`BoundedTaskMgr`）、`ErrorManager`（`ServiceErrMgr` / `decide` + `std.err.isolate`）与三合一 `HttpMgr`。
+  **含当前已实装可运行演示与 v1.0 最终目标契约对照**：`OwnerGuard` 栈守卫与 16B 栈帧证据记录、`with (mgr)` 多 Trait 静态展开、`MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `LocalGcMgr` / `SlotMap`）+ `std.alloc`、`TaskManager`（`BoundedTaskMgr`）、`ErrorManager`（`ServiceErrMgr` / `decide` + `std.err.isolate`）与三合一 `HttpMgr`。
 
 ## 三、核心特性一图速览
 
@@ -61,9 +62,10 @@
 
 ## 四、编译器与架构参考规范（Reference Specs）
 
-如果你正在参与 `keelc` 编译器、运行时或构建工具开发，请优先查阅 **v1.0 最终架构定稿** 与底层参考规范：
+如果你正在参与 `keelc` 编译器、运行时或构建工具开发，请优先查阅 **v1.0 最终架构定稿**、**自举与去 C++ 规范**及底层参考规范：
 
 - **[Keel v1.0 世界分级模态 `MemManager` 内核最终架构规范（权威定稿）](design/v1-modal-kernel.md)**
+- **[Stage-0 C++ 退役、自举引导与编译器去 C++ 演进规范（含 `0.x.0` / `0.x.z` 发版铁律）](design/stage0-retirement.md)**
 - [Keel 四层协程与连接内存架构规范](design/coro-memory-tiers.md)
 - [Keel 跨语言与 500 包增量构建实测基准](../benchmarks/cross_lang/results.md)
 - [Keel v0.1 冻结文法规范（EBNF 与前端解析契约）](keel_v0.1_grammar.md)

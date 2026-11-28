@@ -38,6 +38,9 @@ runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
 cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
+if [[ -d "$root/bootstrap" ]]; then
+    cp -R "$root/bootstrap" "$package/"
+fi
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
 bundle_macho() {
