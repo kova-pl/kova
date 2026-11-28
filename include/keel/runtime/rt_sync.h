@@ -207,14 +207,19 @@ keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_
 
 typedef struct {
     keel_completion_t completion;
-    uint64_t triggered_at_ns;
+#if defined(__cplusplus)
+    std::atomic<uint64_t> triggered_at_ns;
+#else
+    _Atomic uint64_t triggered_at_ns;
+#endif
 } keel_shutdown_t;
 
 keel_shutdown_t* keel_shutdown_create(void);
 void keel_shutdown_destroy(keel_shutdown_t* shutdown);
 void keel_shutdown_init(keel_shutdown_t* shutdown);
 void keel_shutdown_trigger(keel_shutdown_t* shutdown);
-/* A positive deadline also honors the current scope and shield deadlines. */
+/* A nonpositive deadline polls without locking. A positive deadline also
+ * honors the current scope and shield deadlines. */
 bool keel_shutdown_is_triggered(const keel_shutdown_t* shutdown, int64_t deadline_ns);
 keel_wait_status_t keel_shutdown_wait(keel_shutdown_t* shutdown, keel_cancel_state_t* cancel,
                                      int64_t deadline_ns);

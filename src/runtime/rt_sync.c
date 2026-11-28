@@ -433,10 +433,14 @@ static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
     w->node->owner_ctx = w;
 }
 
-/* Shutdown publication, polling and expiry share the source gate. The
- * recorded time orders the transition even if registration or wake is late. */
-static bool shutdown_ready_locked(const keel_shutdown_t* shutdown, uint64_t deadline) {
-    return shutdown->completion.completed && (!deadline || shutdown->triggered_at_ns < deadline);
+_Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
+               "shutdown polling requires a lock-free timestamp");
+
+/* The source gate serializes clock sampling and publication with expiry.
+ * Polls read the publication directly, including the caller's shutdown data. */
+static bool shutdown_ready(const keel_shutdown_t* shutdown, uint64_t deadline) {
+    uint64_t triggered_at = atomic_load_explicit(&shutdown->triggered_at_ns, memory_order_acquire);
+    return triggered_at != UINT64_MAX && (!deadline || triggered_at < deadline);
 }
 
 static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool expired, bool* retired) {
@@ -451,7 +455,7 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool expired
     keel_wait_gate_lock(&op->gate);
     if (op->outcome == KEEL_WAIT_PENDING) {
         if (waiter->shutdown) {
-            if (outcome != KEEL_WAIT_CANCELED && shutdown_ready_locked(waiter->shutdown, limits->deadline)) {
+            if (outcome != KEEL_WAIT_CANCELED && shutdown_ready(waiter->shutdown, limits->deadline)) {
                 outcome = KEEL_WAIT_COMPLETED;
                 arm = waiter->arm;
             }
@@ -1477,7 +1481,7 @@ keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_
 
 void keel_shutdown_init(keel_shutdown_t* shutdown) {
     keel_completion_init(&shutdown->completion);
-    shutdown->triggered_at_ns = 0;
+    atomic_init(&shutdown->triggered_at_ns, UINT64_MAX);
 }
 
 keel_shutdown_t* keel_shutdown_create(void) {
@@ -1497,16 +1501,20 @@ void keel_shutdown_trigger(keel_shutdown_t* shutdown) {
         keel_os_mutex_unlock(&source->gate);
         return;
     }
-    shutdown->triggered_at_ns = keel_monotonic_now_ns();
+    uint64_t now = keel_monotonic_now_ns();
     completion->completed = true;
+    /* Reserve UINT64_MAX for the open state. Deadlines are signed 64-bit. */
+    atomic_store_explicit(&shutdown->triggered_at_ns, now == UINT64_MAX ? UINT64_MAX - 1 : now,
+                          memory_order_release);
     sync_publish_unlock(source, completion, &completion->waiters);
 }
 
 bool keel_shutdown_is_triggered(const keel_shutdown_t* shutdown, int64_t deadline_ns) {
-    uint64_t deadline = deadline_ns > 0 ? sync_limits(keel_task_ambient_cancel(), deadline_ns).deadline : 0;
+    if (deadline_ns <= 0) return shutdown_ready(shutdown, 0);
+    uint64_t deadline = sync_limits(keel_task_ambient_cancel(), deadline_ns).deadline;
     sync_source_t* source = source_for(&shutdown->completion);
     keel_os_mutex_lock(&source->gate);
-    bool ready = shutdown_ready_locked(shutdown, deadline);
+    bool ready = shutdown_ready(shutdown, deadline);
     keel_os_mutex_unlock(&source->gate);
     return ready;
 }

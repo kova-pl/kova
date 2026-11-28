@@ -4,8 +4,9 @@ This gate covers `std.sync.shutdown`:
 
 - a gate serializes `shutdown()` / `trigger()` and the native shutdown latch
   publishes the first generation and reason;
-- polling, registration, and timeout decisions share the latch's publication
-  lock, including when a shield supplies an earlier deadline;
+- nonblocking polls read the published latch atomically, while registration
+  and timeout decisions share the publication lock, including when a shield
+  supplies an earlier deadline;
 - `wait()` and `wait_timeout()` clean up the waiter count on every result, and
   later polls and waits observe the sticky shutdown;
 - timeout expiry and nonblocking polls with the gate held, early wakeup,
