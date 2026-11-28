@@ -736,6 +736,9 @@ add_test(NAME keelc_stage2_no_stage0
 add_test(NAME keelc_emit_analysis_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_emit_analysis.py"
             "${_keel_public_exe}")
+add_test(NAME keelc_analysis_worker
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
+            "${_keel_public_exe}")
 
 option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend, dev tools, and their tests" OFF)
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
@@ -785,6 +788,7 @@ if(KEEL_ENABLE_VIEW_BACKEND)
         target_link_libraries(keel_driver PRIVATE keel_dev)
         target_compile_definitions(keel_driver PRIVATE KEEL_HAS_DEV_TOOLS=1)
     endif()
+    add_subdirectory(tools/keel_ui)
 
     foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
         set(target keelc_${suite}_tests)

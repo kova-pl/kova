@@ -745,6 +745,7 @@ private:
             if (bag.platform_mask & PLATFORM_WEB) merge_props(properties, bag.props);
 
         const Expression* text_binding = nullptr;
+        std::map<PropertyId, const Expression*> reactive_attributes;
         std::map<PropertyId, const Expression*> reactive_styles;
         std::map<PropertyId, Literal> folded_styles;
         for (const auto& binding : node.rx_bindings) {
@@ -753,6 +754,9 @@ private:
             if (id == PropertyId::Text) {
                 require(!text_binding, "duplicate SSR reactive text binding");
                 text_binding = &binding.expression;
+            } else if (id == PropertyId::Src || id == PropertyId::Placeholder) {
+                require(reactive_attributes.emplace(id, &binding.expression).second,
+                        "duplicate SSR reactive attribute binding");
             } else if (!css_property(id).name.empty()) {
                 require(reactive_styles.emplace(id, &binding.expression).second,
                         "duplicate SSR reactive CSS binding");
@@ -795,6 +799,7 @@ private:
                 return !is_constant(event->capture);
             });
         const bool anchor_node = (void_element && dynamic_text) || dynamic_capture || !reactive_styles.empty() ||
+            std::ranges::any_of(reactive_attributes, [](const auto& entry) { return !is_constant(*entry.second); }) ||
             std::ranges::any_of(attrs, [](const auto& entry) { return !is_constant(*entry.second); });
         auto& html = builder.html;
         if (anchor_node) html += anchor(node.structural_slot_id);
@@ -813,6 +818,27 @@ private:
             emit_value(builder, attribute_context(attribute), *expression);
             html += '"';
         }
+        auto emit_property_attribute = [&](PropertyId id, std::string_view name, HoleContext context) {
+            const auto binding = reactive_attributes.find(id);
+            const auto property = properties.find(id);
+            if (binding == reactive_attributes.end() && property == properties.end()) return;
+            html += ' ';
+            html += name;
+            html += "=\"";
+            if (binding != reactive_attributes.end()) {
+                emit_value(builder, context, *binding->second);
+            } else {
+                const auto& literal = *property->second;
+                require(literal.codec_id == CodecId::GermanString24 && detail::valid_utf8(literal.text),
+                        "invalid SSR attribute literal");
+                write_html_string(context, literal.text, append_to(html));
+            }
+            html += '"';
+        };
+        if (node.primitive == PrimitiveKind::Image && !attrs.contains(SsrWebAttribute::Src))
+            emit_property_attribute(PropertyId::Src, "src", HoleContext::Url);
+        if (node.primitive == PrimitiveKind::Input)
+            emit_property_attribute(PropertyId::Placeholder, "placeholder", HoleContext::Attribute);
         if (!reactive_styles.empty()) {
             html += " style=\"";
             for (const auto& [id, expression] : reactive_styles) {

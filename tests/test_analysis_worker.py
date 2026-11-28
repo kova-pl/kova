@@ -1,0 +1,278 @@
+import json
+import math
+import statistics
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Thread
+
+
+COMPILER = Path(sys.argv[1]).resolve()
+
+
+def export(entry, output, filter_name="", target=""):
+    process = subprocess.run(
+        [COMPILER, "check", entry, f"--emit-analysis={output}",
+         *([f"--analysis-filter={filter_name}"] if filter_name else []),
+         *([f"--target={target}"] if target else [])],
+        capture_output=True,
+        timeout=30,
+    )
+    assert process.returncode == 0, (process.args, process.stdout, process.stderr)
+    return output.read_bytes()
+
+
+def check_annotation_identity(root):
+    # The compiler currently requires unique struct names within an import graph.
+    # Exercise the same bare schema name in two separate graphs.
+    for package in ("demo.ann", "other.ann"):
+        project = root / package
+        schema = project / package.replace(".", "/")
+        schema.parent.mkdir(parents=True)
+        schema.with_suffix(".keel").write_text(
+            f"package {package}\n@annotation(targets: [.fn, .struct]) pub struct Foo {{}}\n"
+        )
+        entry = project / "main.keel"
+        entry.write_text(
+            f"package app\nimport {package}.{{Foo}}\n"
+            f"@{package}.Foo fn qualified() -> i64 {{ return 1 }}\n"
+            "@Foo fn bare() -> i64 { return 2 }\n"
+            "@Foo struct Tagged {}\n"
+        )
+        output = project / "analysis.json"
+        qualified = export(entry, output, f"{package}.Foo")
+        assert qualified == export(entry, output, "Foo")
+        report = json.loads(qualified)
+        functions = {function["name"]: function for function in report["functions"]}
+        assert set(functions) == {"qualified", "bare"}, functions
+        for item, spelling in [(functions["qualified"], f"{package}.Foo"),
+                               (functions["bare"], "Foo"), (report["structs"][0], "Foo")]:
+            annotation, = item["annotations"]
+            assert annotation["name"] == spelling, annotation
+            assert annotation["qualified_name"] == f"{package}.Foo", annotation
+        unrelated = "other.ann" if package == "demo.ann" else "demo.ann"
+        excluded = json.loads(export(entry, output, f"{unrelated}.Foo"))
+        assert excluded["functions"] == excluded["structs"] == []
+
+
+@contextmanager
+def analysis_worker():
+    with TemporaryFile() as stderr, subprocess.Popen(
+        [COMPILER, "check", "--analysis-worker"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+    ) as process:
+        responses = Queue()
+
+        def read_responses():
+            for line in process.stdout:
+                responses.put(line)
+            responses.put(b"")
+
+        reader = Thread(target=read_responses, daemon=True)
+        reader.start()
+
+        def exchange(request):
+            line = request if isinstance(request, bytes) else json.dumps(request).encode()
+            process.stdin.write(line + b"\n")
+            process.stdin.flush()
+            reply = responses.get(timeout=30)
+            if not reply:
+                stderr.seek(0)
+                raise AssertionError(stderr.read().decode(errors="replace"))
+            return reply, json.loads(reply)
+
+        try:
+            yield exchange
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+            assert responses.get(timeout=10) == b""
+        finally:
+            if process.poll() is None:
+                process.kill()
+            reader.join(timeout=10)
+
+
+def check_overlay_parity(root):
+    source = root / "src"
+    source.mkdir(parents=True)
+    manifest = root / "keel.mod"
+    manifest.write_text('.{name: "app", version: "0.1.0"}\n')
+    entry = source / "main.keel"
+    entry.write_text("""package app
+import leaf.{leaf_value}
+import marker
+import shared.{Payload, calculate, seed}
+
+const SEED = comptime seed()
+fn caller(item: Payload) -> i64 { return calculate(item) + SEED }
+fn from_leaf() -> i64 { return leaf_value() }
+fn main() -> i64 { return 0 }
+""")
+    leaf = source / "leaf.keel"
+    leaf_original = "package leaf\npub fn leaf_value() -> i64 { return 1 }\n"
+    leaf.write_text(leaf_original)
+    marker = source / "marker.keel"
+    marker.write_text("package marker\npub fn marker_value() -> i64 { return 1 }\n")
+    shared = source / "shared.keel"
+    shared_original = """package shared
+pub comptime fn seed() -> i64 { return 5 }
+pub struct Payload { pub number: i64 }
+@inline(.always) pub @no_suspend fn calculate(item: Payload) -> i64 { return item.number + 1 }
+"""
+    shared.write_text(shared_original)
+    leaf_edit = leaf_original.replace("return 1", "return 2")
+    shared_edit = """package shared
+pub comptime fn seed() -> i64 { return 9 }
+pub struct Payload { pub number: i64, pub flag: bool }
+extern "c" fn keel_coro_yield()
+@inline(.always) pub fn calculate(item: Payload) -> i64 {
+    unsafe { keel_coro_yield() }
+    return item.number + 7
+}
+"""
+    output = root / "worker.json"
+    clean = root / "clean.json"
+    request = {"entry": str(entry), "project_root": str(root), "output": str(output)}
+
+    def one_shot_edits(edits):
+        originals = {path: path.read_bytes() if path.exists() else None for path in edits}
+        try:
+            for path, text in edits.items():
+                path.write_text(text)
+            return export(entry, clean)
+        finally:
+            for path, data in originals.items():
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+
+    with analysis_worker() as send:
+        def check(request_id, edits=None, **options):
+            message = {**request, "id": request_id, **options}
+            if edits:
+                message["overlays"] = {str(path): text for path, text in edits.items()}
+                message["changed"] = list(message["overlays"])
+            raw, response = send(message)
+            assert response["id"] == request_id, response
+            return raw, response
+
+        def compare(request_id, edits=None):
+            _, response = check(request_id, edits)
+            assert response["ok"] and response["output"] == str(output), response
+            assert response["elapsed_ms"] >= 0
+            expected = one_shot_edits(edits or {})
+            assert output.read_bytes() == expected
+            return json.loads(expected)
+
+        warm = compare("warm")
+        compare("leaf overlay", {leaf: leaf_edit})
+        compare("empty overlay", {marker: ""})
+        edited = compare("shared overlay", {shared: shared_edit})
+        old_fns = {item["name"]: item for item in warm["functions"]}
+        new_fns = {item["name"]: item for item in edited["functions"]}
+        old_call, = old_fns["caller"]["calls"]
+        new_call, = new_fns["caller"]["calls"]
+        assert not old_call["may_suspend"] and new_call["may_suspend"]
+        assert new_fns["caller"]["effects"]["may_suspend"]
+        assert old_fns["caller"]["kir_body"] != new_fns["caller"]["kir_body"]
+        assert old_fns["calculate"]["kir_body"] != new_fns["calculate"]["kir_body"]
+        assert warm["structs"][0]["layout_fingerprint"] != edited["structs"][0]["layout_fingerprint"]
+
+        previous = output.read_bytes()
+        for invalid in ("pub fn leaf_value( {", 'pub fn leaf_value() -> i64 { return "bad" }'):
+            bad_source = f"package leaf\n{invalid}\n"
+            _, failed = check("bad edit", {leaf: bad_source})
+            assert failed["ok"] is False and failed["error"], failed
+            assert any(item["severity"] == "error" for item in failed["diagnostics"]), failed
+            assert output.read_bytes() == previous
+            leaf.write_text(bad_source)
+            clean_error = subprocess.run(
+                [COMPILER, "check", entry, f"--emit-analysis={clean}", "--json"],
+                capture_output=True,
+                timeout=30,
+            )
+            leaf.write_text(leaf_original)
+            assert clean_error.returncode == 1, clean_error
+            assert failed["diagnostics"] == json.loads(clean_error.stdout)["diagnostics"]
+        compare("fixed", {leaf: leaf_edit})
+        compare("overlays removed")
+
+        _, malformed = send(b"{")
+        assert malformed["id"] is None and malformed["ok"] is False and malformed["diagnostics"] == []
+        _, wrong_type = check("bad options", overlays=[])
+        assert wrong_type["ok"] is False and wrong_type["diagnostics"] == []
+
+        target = "wasm32-unknown-unknown"
+        raw, inline = send({"id": "inline", "entry": str(entry), "target": target, "filter": "app"})
+        assert inline["ok"] and inline["analysis"]["schema"] == "keel.analysis.v1", inline
+        expected = export(entry, clean, "app", target)
+        assert b'"analysis":' + expected.rstrip(b"\n") + b"," in raw
+
+        leaf.write_text(leaf_edit)
+        compare("on-disk edit")
+        leaf.unlink()
+        _, missing = check("lost module", changed=[str(leaf)])
+        assert missing["ok"] is False and missing["diagnostics"], missing
+        compare("restored module in memory", {leaf: leaf_original})
+        leaf.write_text(leaf_original)
+        compare("restored on disk")
+
+        manifest.write_text("invalid manifest\n")
+        _, failed = check("invalid manifest")
+        assert failed["ok"] is False, failed
+        manifest.write_text('.{name: "app", version: "0.1.1"}\n')
+        compare("restored manifest")
+        _, shutdown = send({"id": "done", "cmd": "shutdown"})
+        assert shutdown == {"id": "done", "ok": True}, shutdown
+
+
+def check_warm_edit_latency(project):
+    source = project / "src"
+    source.mkdir(parents=True)
+    (project / "keel.mod").write_text('.{name: "p000", version: "0.1.0"}\n')
+    entry = source / "main.keel"
+    entry.write_text("package p000\n" + "".join(f"import p{i:03}.{{value_{i:03}}}\n" for i in range(1, 50))
+                     + "fn main() -> i64 { return value_017() }\n")
+
+    def module(package, value):
+        return f"package p{package:03}\npub fn value_{package:03}() -> i64 {{ return {value} }}\n"
+
+    for i in range(1, 50):
+        (source / f"p{i:03}.keel").write_text(module(i, i))
+    edited = source / "p017.keel"
+    output = project / "worker.json"
+    request = {"entry": str(entry), "project_root": str(project), "output": str(output)}
+
+    samples = []
+    with analysis_worker() as send:
+        for index in range(41):
+            message = {**request, "id": index}
+            if index:
+                message.update(overlays={str(edited): module(17, 100 + index)}, changed=[str(edited)])
+            start = time.perf_counter_ns()
+            _, response = send(message)
+            elapsed = (time.perf_counter_ns() - start) / 1_000_000
+            assert response["ok"] and response["id"] == index, response
+            if index:
+                samples.append(elapsed)
+        edited.write_text(module(17, 140))
+        assert output.read_bytes() == export(entry, project / "clean.json")
+        assert len(json.loads(output.read_bytes())["packages"]) == 50
+        # Closing stdin also exits successfully.
+
+    p50 = statistics.median(samples)
+    p95 = sorted(samples)[math.ceil(0.95 * len(samples)) - 1]
+    print(f"50-package warm edit ({len(samples)} requests) P50 {p50:.2f} ms, P95 {p95:.2f} ms", flush=True)
+    assert p95 <= 130, f"warm edit P95 {p95:.2f} ms exceeds 130 ms"
+
+
+with TemporaryDirectory(prefix="keel-analysis-worker-") as temporary:
+    root = Path(temporary).resolve()
+    check_annotation_identity(root)
+    check_overlay_parity(root / "parity")
+    check_warm_edit_latency(root / "latency")

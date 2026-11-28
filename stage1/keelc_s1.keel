@@ -42,6 +42,8 @@ extern "c" fn keel_host_observed_build(project: i64, input: String, kir: String,
 extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
     args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
+extern "c" fn keel_host_run_analysis_worker() -> i64
+extern "c" fn keel_host_analysis_empty_overlay(project: i64, source: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
 extern "c" fn keel_host_frontend_end()
@@ -404,6 +406,7 @@ fn print_usage() {
     println("  doc   [file|dir] [--html] [-o <path|dir>] [--json]")
     println("  --emit-view-hir writes one ViewHIR v1 JSON object per line")
     println("  --emit-analysis=<path> writes keel.analysis.v1 from check, build, or keelc <entry>")
+    println("  check --analysis-worker serves analysis requests over stdin/stdout")
     println("  --analysis-filter=<name> selects an annotation or package prefix")
     println("  lint  [file|dir|./...] [--fix] [--format=json]")
     println("  tidy  [project_dir] [--check] [--format=json]")
@@ -1052,6 +1055,44 @@ fn stage1_analyzer_available() -> i64 {
     return 1
 }
 
+@export(symbol: "keel_stage1_check_analysis")
+fn stage1_check_analysis(input: String, project: i64, target: String, filter: String, path: String) -> String {
+    let mut triple = target
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    if !str_eq(triple, "") && !wasm_target(triple) {
+        if unsafe { keel_backend_is_host_target(triple) } == 0 {
+            report_error(st, "E0917", input, 1, 1, "unsupported target '" ++ triple ++ "'")
+            return diagnostic_json(st, input)
+        }
+        triple = ""
+    }
+    configure_annotation_target_triple(st, triple)
+    write_state_cell(st.analysis_site_index, sym_index_new())
+    let starts = ivec_new()
+    let previous_width = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
+    let mut emitted = false
+    if load_program(st, input, starts, project) && error_count(st) == 0 {
+        // The loader snapshots sources in the same order as the host records
+        // them. Restore empty overlays before hashing their original text.
+        let mut i = 0
+        while i < ivec_len(st.snapshot_file_records) {
+            let details = ivec_get(ivec_get(st.snapshot_file_records, i), 0)
+            if str_eq(svec_get(details, 0), " ") && unsafe { keel_host_analysis_empty_overlay(project, i) } != 0 {
+                svec_set(details, 0, "")
+            }
+            i += 1
+        }
+        let kir = compile_program_to_kir(st, starts, 0)
+        if error_count(st) == 0 && !str_eq(kir, "") {
+            emitted = emit_analysis(st, kir, path, filter, stage1_version())
+        }
+    }
+    let _width = unsafe { keel_host_set_pointer_width(previous_width) }
+    if emitted { return "" }
+    return diagnostic_json(st, input)
+}
+
 @export(symbol: "keel_stage1_lower_dev_views")
 fn stage1_lower_dev_views(input: String, project: i64, path: String) -> i64 {
     let mut opts = default_cli_options(0)
@@ -1252,6 +1293,13 @@ fn main() -> i64 {
     if str_eq(command, "--help") || str_eq(command, "-h") || str_eq(command, "help") {
         print_usage()
         return 0
+    }
+    if str_eq(command, "check") && any_arg_equals("--analysis-worker") {
+        if argc != 3 {
+            cli_error("use keelc check --analysis-worker without additional arguments")
+            return 2
+        }
+        return unsafe { keel_host_run_analysis_worker() }
     }
     if str_eq(command, "check") && (any_arg_equals("--ci-governance") || unsafe { keel_host_check_uses_tool(argc) } != 0) {
         return unsafe { keel_host_dispatch_current_tool(argc) }

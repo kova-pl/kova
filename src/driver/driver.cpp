@@ -45,6 +45,7 @@
 #endif
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_test.h"
 
@@ -65,6 +66,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -91,6 +93,9 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+#if !defined(_WIN32)
+#include <sys/stat.h>
 #endif
 
 namespace keel::driver {
@@ -2505,6 +2510,8 @@ int execute(const Options& opts) {
 
 namespace {
 
+struct AnalysisWorkerSources;
+
 struct HostProject {
     std::vector<ProjectInput> inputs;
     std::string root;
@@ -2517,6 +2524,7 @@ struct HostProject {
     int64_t library_output = 0;
     std::optional<WasmSplitBuild> wasm_split;
     bool x_dependency = false;
+    AnalysisWorkerSources* analysis_sources = nullptr;
 };
 
 HostProject& host_project(int64_t handle) {
@@ -2524,6 +2532,7 @@ HostProject& host_project(int64_t handle) {
 }
 
 thread_local std::string host_project_error;
+thread_local std::string* analysis_worker_document = nullptr;
 
 struct FrontendCachePackage {
     std::string name;
@@ -4756,6 +4765,10 @@ extern "C" const char* keel_host_content_sha256(const char* text) {
 }
 
 extern "C" int64_t keel_host_write_analysis(const char* path, const char* text) {
+    if (analysis_worker_document) {
+        analysis_worker_document->assign(text);
+        return 0;
+    }
     return write_atomic(path, text) ? 0 : 1;
 }
 
@@ -5154,17 +5167,96 @@ extern "C" const char* keel_host_native_link_args(int64_t handle) {
     return host_project(handle).native_link_args.c_str();
 }
 
+namespace {
+
+struct AnalysisFileStamp {
+#if defined(_WIN32)
+    fs::file_time_type modified;
+    uintmax_t size;
+#else
+    dev_t device;
+    ino_t inode;
+    time_t changed_seconds;
+    long changed_nanoseconds;
+    off_t size;
+#endif
+    bool operator==(const AnalysisFileStamp&) const = default;
+};
+
+std::optional<AnalysisFileStamp> analysis_file_stamp(const fs::path& path) {
+#if defined(_WIN32)
+    std::error_code error;
+    const auto modified = fs::last_write_time(path, error);
+    if (error) return {};
+    const auto size = fs::file_size(path, error);
+    if (error) return {};
+    return AnalysisFileStamp{modified, size};
+#else
+    struct stat info{};
+    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return {};
+#if defined(__APPLE__)
+    const auto changed = info.st_ctimespec;
+#else
+    const auto changed = info.st_ctim;
+#endif
+    return AnalysisFileStamp{info.st_dev, info.st_ino, changed.tv_sec, changed.tv_nsec, info.st_size};
+#endif
+}
+
+struct AnalysisWorkerSources {
+    struct CachedFile {
+        AnalysisFileStamp stamp;
+        std::string text;
+    };
+    std::unordered_map<std::string, CachedFile> disk;
+    ModuleLoader::Overlay overlays;
+
+    const char* read(const std::string& path, const ModuleLoader::Overlay& project_overlay) {
+        // The loader falls back to disk on "". A space keeps an empty
+        // overlay token-free, and the worker restores its exact source text.
+        if (const auto file = overlays.find(path); file != overlays.end())
+            return file->second.empty() ? " " : file->second.c_str();
+        if (const auto file = project_overlay.find(path); file != project_overlay.end())
+            return file->second.c_str();
+        const auto stamp = analysis_file_stamp(path);
+        if (!stamp) {
+            disk.erase(path);
+            return "";
+        }
+        if (const auto cached = disk.find(path); cached != disk.end() && cached->second.stamp == *stamp)
+            return cached->second.text.c_str();
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return "";
+        std::ostringstream text;
+        text << input.rdbuf();
+        if (input.bad()) return "";
+        const auto file = disk.insert_or_assign(path, CachedFile{*stamp, std::move(text).str()}).first;
+        return file->second.text.c_str();
+    }
+};
+
+}  // namespace
+
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
     if (!handle) return "";
     thread_local std::string path;
     std::error_code error;
-    const auto absolute = fs::weakly_canonical(candidate, error);
-    if (error || !host_project(handle).overlay.contains(absolute.string())) return "";
+    auto absolute = fs::weakly_canonical(candidate, error);
+    if (error) return "";
+    const auto& project = host_project(handle);
+    const auto key = absolute.make_preferred().string();
+    if (!project.overlay.contains(key) &&
+        (!project.analysis_sources || !project.analysis_sources->overlays.contains(key))) return "";
     path = absolute.generic_string();
     return path.c_str();
 }
 
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
+    if (!path) return "";
+    auto* project = handle ? &host_project(handle) : nullptr;
+    const auto key = fs::path(path).make_preferred().string();
+    if (project && project->analysis_sources && project->analysis_sources->overlays.contains(key))
+        return project->analysis_sources->read(key, project->overlay);
     if (frontend_session && frontend_session->cacheable && path) {
         // Relative imports from a resolved link can reach files outside the
         // walked trees. Only publish entries whose source reads were covered.
@@ -5198,10 +5290,230 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
             return metadata.c_str();
         }
     }
-    if (!handle) return "";
-    const auto& overlay = host_project(handle).overlay;
-    const auto found = overlay.find(fs::path(path).make_preferred().string());
+    if (!project) return "";
+    const auto& overlay = project->overlay;
+    if (project->analysis_sources)
+        return project->analysis_sources->read(key, overlay);
+    const auto found = overlay.find(key);
     return found == overlay.end() ? "" : found->second.c_str();
+}
+
+extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t source) {
+    const auto& project = host_project(handle);
+    const auto path = fs::path(project.loaded_paths.at(static_cast<size_t>(source))).make_preferred().string();
+    const auto& overlays = project.analysis_sources->overlays;
+    const auto file = overlays.find(path);
+    return file != overlays.end() && file->second.empty();
+}
+
+#if defined(_MSC_VER)
+extern "C" const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*);
+extern "C" const char* keel_missing_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*) {
+    return nullptr;
+}
+#pragma comment(linker, "/alternatename:keel_stage1_check_analysis=keel_missing_stage1_check_analysis")
+#else
+extern "C" __attribute__((weak))
+const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*) {
+    return nullptr;
+}
+#endif
+
+namespace {
+
+const std::string& worker_string(const sema::Json& value, std::string_view field) {
+    if (const auto* text = std::get_if<std::string>(&value.value);
+        text && text->find('\0') == std::string::npos) return *text;
+    throw std::runtime_error(std::string(field) + " must be a string without NUL bytes");
+}
+
+std::string worker_option(const sema::Json& request, std::string_view field) {
+    const auto& value = request.at(field);
+    return value.source.empty() ? std::string{} : worker_string(value, field);
+}
+
+fs::path worker_path(std::string_view value, std::string_view field) {
+    const fs::path path(value);
+    if (!path.is_absolute()) throw std::runtime_error(std::string(field) + " must be an absolute path");
+    return path;
+}
+
+fs::path worker_project_root(const fs::path& entry, const std::string& requested) {
+    if (!requested.empty()) {
+        const auto root = fs::weakly_canonical(worker_path(requested, "project_root"));
+        if (!fs::is_directory(root)) throw std::runtime_error("project_root must be a directory");
+        return root;
+    }
+    for (auto root = entry.parent_path();; root = root.parent_path()) {
+        if (fs::is_regular_file(root / "keel.mod")) return root;
+        if (root == root.parent_path()) return {};
+    }
+}
+
+class AnalysisWorker {
+public:
+    std::string check(const sema::Json& request) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto entry = fs::weakly_canonical(worker_path(worker_option(request, "entry"), "entry"));
+        if (fs::is_directory(entry)) throw std::runtime_error("entry must be a source file");
+        const auto root = worker_project_root(entry, worker_option(request, "project_root"));
+        const auto target = worker_option(request, "target");
+        const auto filter = worker_option(request, "filter");
+        const auto output = worker_option(request, "output");
+        if (!request.at("output").source.empty()) (void)worker_path(output, "output");
+
+        ModuleLoader::Overlay overlays;
+        const auto& overlay_value = request.at("overlays");
+        if (!overlay_value.source.empty()) {
+            const auto* files = std::get_if<sema::Json::Object>(&overlay_value.value);
+            if (!files) throw std::runtime_error("overlays must be an object");
+            for (const auto& [path, text] : *files) {
+                if (path.find('\0') != std::string::npos) throw std::runtime_error("overlay path contains a NUL byte");
+                const auto key = fs::weakly_canonical(worker_path(path, "overlay path")).make_preferred().string();
+                if (!overlays.emplace(key, worker_string(text, "overlay text")).second)
+                    throw std::runtime_error("overlays contain multiple paths for " + key);
+            }
+        }
+        std::vector<std::string> changed;
+        const auto& changed_value = request.at("changed");
+        if (!changed_value.source.empty()) {
+            const auto* files = std::get_if<sema::Json::Array>(&changed_value.value);
+            if (!files) throw std::runtime_error("changed must be an array");
+            for (const auto& file : *files) {
+                const auto path = worker_path(worker_string(file, "changed path"), "changed path");
+                changed.push_back(fs::weakly_canonical(path).make_preferred().string());
+            }
+        }
+
+        if (!root.empty() && std::ranges::find(changed, (root / "keel.mod").string()) != changed.end())
+            project_.reset();
+        refresh_project(entry, root);
+        sources_.overlays = std::move(overlays);
+        for (const auto& path : changed) sources_.disk.erase(path);
+        // Imports and all semantic state are rebuilt, so edits to a dependency
+        // are visible to callers even when its package interface is unchanged.
+        auto prior_paths = std::move(project_->loaded_paths);
+        project_->loaded_paths.clear();
+        const auto input = entry.generic_string();
+        const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(project_.get()));
+        std::string document;
+        const auto diagnostics = compile(input, handle, target, filter, output, document);
+        sources_.overlays.clear();
+        if (!diagnostics.empty()) {
+            project_->loaded_paths = std::move(prior_paths);
+            const auto report = sema::JsonReader(diagnostics).read();
+            const auto& items = report.at("diagnostics");
+            std::string error = "analysis failed";
+            for (const auto& item : items.items()) {
+                if (item.at("severity").text() == "error") {
+                    error = item.at("message").text(error);
+                    break;
+                }
+            }
+            return failure(error, items.source);
+        }
+        if (document.empty()) return failure("Stage-1 produced no analysis");
+        if (!prior_paths.empty() && project_->loaded_paths != prior_paths) {
+            std::unordered_set<std::string> loaded;
+            for (const auto& path : project_->loaded_paths) loaded.insert(fs::path(path).make_preferred().string());
+            std::erase_if(sources_.disk, [&](const auto& file) { return !loaded.contains(file.first); });
+            project_.reset();
+        }
+
+        if (!output.empty() && !write_atomic(output, document))
+            return failure("failed to write analysis export to " + output);
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
+        if (document.ends_with('\n')) document.pop_back();
+        const auto payload = output.empty() ? "\"analysis\":" + document
+                                            : "\"output\":" + doc_detail::json_quote(output);
+        return "\"ok\":true," + payload + ",\"elapsed_ms\":" + std::to_string(elapsed.count());
+    }
+
+    static std::string failure(std::string_view error, std::string_view diagnostics = "[]") {
+        return "\"ok\":false,\"error\":" + doc_detail::json_quote(error) +
+               ",\"diagnostics\":" + std::string(diagnostics.empty() ? "[]" : diagnostics);
+    }
+
+private:
+    void refresh_project(const fs::path& entry, const fs::path& root) {
+        const auto stamp = root.empty() ? std::nullopt : analysis_file_stamp(root / "keel.mod");
+        if (entry != entry_ || root != root_ || stamp != manifest_) {
+            sources_.disk.clear();
+            project_.reset();
+        }
+        // Dependency mounts are snapshots of a separate tree, including its
+        // lockfile and package manifests. Resolve them again to detect edits
+        // and new/deleted files even when the client only watches this root.
+        if (project_ && project_->native.dependency_manifests.empty()) return;
+        auto project = std::make_unique<HostProject>();
+        project->root = root.generic_string();
+        if (stamp) project->overlay = load_project_overlay(root, project->native.manifest, &project->native);
+        project->x_dependency = project->native.manifest.has_dependency_alias("x");
+        project->analysis_sources = &sources_;
+        project_ = std::move(project);
+        entry_ = entry;
+        root_ = root;
+        manifest_ = stamp;
+    }
+
+    static std::string compile(const std::string& entry, int64_t project, const std::string& target,
+                               const std::string& filter, const std::string& output, std::string& document) {
+        // Stage-1 strings and buffers can use a request-scoped runtime arena.
+        const std::unique_ptr<keel_chunk_mgr_t, decltype(&keel_chunk_mgr_dispose)> arena(
+            keel_chunk_mgr_create(std::numeric_limits<int64_t>::max()), keel_chunk_mgr_dispose);
+        if (!arena) throw std::bad_alloc();
+        struct Scope {
+            Scope(keel_chunk_mgr_t* arena, std::string& buffer) {
+                keel_mem_push(arena);
+                analysis_worker_document = &buffer;
+            }
+            ~Scope() {
+                analysis_worker_document = nullptr;
+                keel_mem_pop();
+            }
+        } scope(arena.get(), document);
+        const auto* diagnostics = keel_stage1_check_analysis(entry.c_str(), project, target.c_str(),
+            filter.c_str(), output.empty() ? entry.c_str() : output.c_str());
+        if (!diagnostics) throw std::runtime_error("analysis worker requires the Stage-1 compiler");
+        return diagnostics;
+    }
+
+    AnalysisWorkerSources sources_;
+    std::unique_ptr<HostProject> project_;
+    fs::path entry_;
+    fs::path root_;
+    std::optional<AnalysisFileStamp> manifest_;
+};
+
+}  // namespace
+
+extern "C" int64_t keel_host_run_analysis_worker() {
+    AnalysisWorker worker;
+    for (std::string line; std::getline(std::cin, line);) {
+        std::string_view id = "null";
+        std::string response;
+        bool shutdown = false;
+        try {
+            const auto request = sema::JsonReader(line).read();
+            if (!std::holds_alternative<sema::Json::Object>(request.value))
+                throw std::runtime_error("request must be a JSON object");
+            if (!request.at("id").source.empty()) id = request.at("id").source;
+            const auto command = worker_option(request, "cmd");
+            if (command == "shutdown") {
+                response = "\"ok\":true";
+                shutdown = true;
+            } else {
+                if (!command.empty()) throw std::runtime_error("unknown command " + command);
+                if (request.at("id").source.empty()) throw std::runtime_error("request requires an id");
+                response = worker.check(request);
+            }
+        } catch (const std::exception& error) {
+            response = AnalysisWorker::failure(error.what());
+        }
+        std::cout << "{\"id\":" << id << ',' << response << '}' << std::endl;
+        if (shutdown) break;
+    }
+    return 0;
 }
 
 #if KEEL_HAS_DEV_TOOLS
