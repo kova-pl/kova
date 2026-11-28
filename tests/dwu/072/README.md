@@ -62,7 +62,8 @@ Run the native staging checks independently on Linux or macOS without
 - On macOS, a competing process replaces the stage before the inode check or
   reuses its old name during sync. The first case fails before writing. After
   detachment, both successful publication and sync failure preserve the
-  competing entry.
+  competing entry. An injected unlink success with a still-linked stage also
+  fails before writing or publication.
 - Real `OsFs` extraction of flat archives plus top-level and nested symlink
   escape attempts against a host directory. A hard-linked destination rejects
   replacement before mutation on `OsFs`.

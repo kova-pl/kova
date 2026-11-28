@@ -25,6 +25,7 @@ static enum {
     DESTINATION_TAKEN,
 #if defined(__APPLE__)
     STAGE_REPLACED,
+    STAGE_STILL_LINKED,
     STAGE_REUSED,
     STAGE_REUSED_FAIL_SYNC,
 #endif
@@ -76,6 +77,15 @@ int dwu_072_observe_fstatat(int dir, const char *name, struct stat *info, int fl
     return fstatat(dir, name, info, flags);
 }
 
+// Exercise the post-unlink guard with an inode that still has a link.
+int dwu_072_observe_unlinkat(int dir, const char *name, int flags) {
+    if (scenario == STAGE_STILL_LINKED) {
+        assert(staging_dir >= 0 && strcmp(name, staging_name) == 0);
+        return 0;
+    }
+    return unlinkat(dir, name, flags);
+}
+
 static void check_staging_entry(void) {
     assert(staging_dir >= 0);
     if (stage_reused) {
@@ -88,6 +98,11 @@ static void check_staging_entry(void) {
         assert(read(fd, received, sizeof(received)) == sizeof(received));
         assert(memcmp(received, competing_contents, sizeof(received)) == 0);
         assert(close(fd) == 0);
+        assert(unlinkat(staging_dir, staging_name, 0) == 0);
+    } else if (scenario == STAGE_STILL_LINKED) {
+        struct stat entry;
+        assert(fstatat(staging_dir, staging_name, &entry, AT_SYMLINK_NOFOLLOW) == 0);
+        assert(S_ISREG(entry.st_mode) && entry.st_size == 0 && entry.st_nlink == 1);
         assert(unlinkat(staging_dir, staging_name, 0) == 0);
     } else {
         struct stat entry;
@@ -193,6 +208,10 @@ int main(int argc, char **argv) {
 
 #if defined(__APPLE__)
     scenario = STAGE_REPLACED;
+    assert(create_file(0) == -1 && errno == ESTALE);
+    expect_empty_root();
+
+    scenario = STAGE_STILL_LINKED;
     assert(create_file(0) == -1 && errno == ESTALE);
     expect_empty_root();
 

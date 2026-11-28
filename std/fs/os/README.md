@@ -28,21 +28,24 @@ destination.
 `create_file_atomic` writes and syncs the file before publishing it atomically
 as a direct child of the root. Linux links an unnamed `O_TMPFILE` inode from
 its descriptor, using procfs when the caller lacks `CAP_DAC_READ_SEARCH`.
-macOS creates a randomly named empty file in a private system-provided
-per-user directory on the same volume. It checks the entry against the open
-descriptor, unlinks it, and confirms the descriptor has no remaining links
-before writing. After syncing, `fclonefileat` atomically creates a copy-on-write
-clone at a vacant destination. Once the stage is unnamed, closing its
-descriptor releases it on success or failure.
+macOS creates an empty file with `O_CREAT | O_EXCL` and a 64-bit random suffix
+in a private system-provided per-user directory on the same volume. It checks
+the entry against the open descriptor to reject an already visible replacement,
+then unlinks it. The backend requires `st_nlink == 0` on that descriptor
+before writing.
 
-Darwin's initial unlink still resolves a name. A process that can write to the
-per-user staging directory could replace the entry between the inode check and
-unlink. The unlink can then remove the replacement, and a stage moved by the
-other process may remain. The backend requires an unlinked descriptor before
-writing and uses that descriptor for publication, so the staging name cannot
-redirect publication or post-write cleanup. This operation requires macOS
-filesystem support for cloning an unlinked file. Filesystems without the
-required staging support return `FsError.Unsupported`.
+On macOS, the staging directory owner's UID is inside the trust boundary.
+XNU lacks `O_TMPFILE`, `funlink`, and an inode-conditioned `unlinkat`. A
+same-UID process can replace the name between the inode check and unlink,
+causing the unlink to remove the replacement and leave the original stage
+linked. A second `0700` directory also permits access by that UID. If the
+stage is still linked after unlink returns, the backend fails before writing.
+
+After syncing, `fclonefileat` uses the staged descriptor to atomically create
+a copy-on-write clone at a vacant destination. Closing the descriptor releases
+the unnamed stage on success or failure. This requires filesystem support for
+cloning an unlinked file. Filesystems without the required staging support
+return `FsError.Unsupported`.
 
 Path keys reflect the destination directory's filename rules. On macOS,
 `OsFs` supplies ASCII keys for APFS and HFS volumes using the volume's case

@@ -561,14 +561,17 @@ static int open_staging_dir(int root, int location) {
 }
 
 static int detach_staging_file(int dir, const char *name, int file) {
+    // Reject a replacement already present at lookup.
     struct stat opened, entry;
     if (fstat(file, &opened) < 0 || fstatat(dir, name, &entry, AT_SYMLINK_NOFOLLOW) < 0)
         return -1;
     if (entry.st_dev != opened.st_dev || entry.st_ino != opened.st_ino || opened.st_nlink != 1)
         return fail(ESTALE);
 
-    // Darwin cannot condition unlinkat on inode identity. Limit that window
-    // to the empty file in the per-user directory, before writing any data.
+    // XNU has no O_TMPFILE, funlink, or inode-conditioned unlinkat. This
+    // name-based unlink trusts processes with the staging directory owner's
+    // UID. A swap after the check can remove a replacement and leave the
+    // original linked. Require zero links on our descriptor before writing.
     if (unlinkat(dir, name, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) < 0) return -1;
     if (fstat(file, &opened) < 0) return -1;
     return opened.st_nlink == 0 ? 0 : fail(ESTALE);
@@ -603,7 +606,7 @@ static int publish_file(int root, const char *path, const uint8_t *data, int64_t
     close(dir);
 
     if (write_and_sync(file, data, count) < 0) return close_failed(file, errno);
-    // Clone directly from the synced descriptor. The destination must be vacant.
+    // fclonefileat requires a readable source fd and a vacant destination.
     if (fclonefileat(file, root, path, CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH) < 0)
         return close_failed(file, errno);
     close(file);

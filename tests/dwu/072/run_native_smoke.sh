@@ -9,7 +9,7 @@ trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/root"
 hooks=(-Dfsync=dwu_072_observe_fsync)
 if [[ "$(uname -s)" == Darwin ]]; then
-    hooks+=(-Dfstatat=dwu_072_observe_fstatat)
+    hooks+=(-Dfstatat=dwu_072_observe_fstatat -Dunlinkat=dwu_072_observe_unlinkat)
 fi
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
     "${hooks[@]}" -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
