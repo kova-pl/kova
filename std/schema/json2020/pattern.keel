@@ -1,0 +1,88 @@
+//! JSON Schema pattern matching with bounded Unicode letter properties.
+
+package std.schema.json2020
+
+import std.regex.{RxRegex}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+// Broad Unicode letter blocks. Character classes are intentionally
+// conservative: digits and punctuation remain excluded, while every script
+// covered by the Kovar regex bridge stays available.
+fn unicode_letter_class() -> String {
+    return "[A-Za-zªµºÀ-ÖØ-öø-ÿĀ-ſƀ-ɏɐ-ʯͰ-ͳͶ-ͷͺ-ͽ" ++
+    "Α-Ωα-ωϴ-ϵἀ-῿" ++
+    "Ѐ-ӿԀ-ԯ" ++
+    "Ա-ֆ" ++
+    "א-ת" ++
+    "ء-يٱ-ۓ" ++
+    "ऀ-ह" ++
+    "ก-๛" ++
+    "ᬀ-᭿" ++
+    "ᴀ-ᵿ" ++
+    "Ḁ-ỿ" ++
+    "Ⰰ-Ɀ" ++
+    "ぁ-ゖァ-ヺ" ++
+    "㐀-䶿一-鿿" ++
+    "Ꙁ-ꚟ" ++
+    "가-힣" ++
+    "豈-﫿" ++
+    "Ａ-Ｚａ-ｚ" ++
+    "𐐀-𐐯]"
+}
+
+fn expand_unicode_letters(pattern: String) -> String {
+    let size = byte_len(pattern)
+    let mut output = ""
+    let mut in_class = false
+    let mut index = 0
+    while index < size {
+        let ch = byte_at(pattern, index)
+        if ch == 92 && index + 1 < size {
+            let escaped = byte_at(pattern, index + 1)
+            if escaped == 92 {
+                output = output ++ byte_slice(pattern, index, index + 2)
+                index += 2
+                continue
+            }
+            if !in_class && escaped == 112 && index + 2 < size &&
+            byte_at(pattern, index + 2) == 123 {
+                let mut close = index + 3
+                while close < size && byte_at(pattern, close) != 125 {
+                    close += 1
+                }
+                if close < size {
+                    let name = byte_slice(pattern, index + 3, close)
+                    if name == "Letter" || name == "L" {
+                        output = output ++ unicode_letter_class()
+                        index = close + 1
+                        continue
+                    }
+                }
+            }
+            output = output ++ byte_slice(pattern, index, index + 2)
+            index += 2
+            continue
+        }
+        if ch == 91 {
+            in_class = true
+        } else if ch == 93 && in_class {
+            in_class = false
+        }
+        output = output ++ byte_slice(pattern, index, index + 1)
+        index += 1
+    }
+    return output
+}
+
+fn json_pattern_matches(pattern: String, text: String) -> Result[bool, SchemaError] {
+    if pattern == "" {
+        return Ok(true)
+    }
+    let expanded = expand_unicode_letters(pattern)
+    let regex = RxRegex.compile(expanded) catch |_| {
+        return Err(SchemaError.InvalidPattern(pattern))
+    }
+    let matched = regex.is_match(text)
+    regex.destroy()
+    return Ok(matched)
+}
