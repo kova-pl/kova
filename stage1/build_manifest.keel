@@ -23,13 +23,14 @@ struct BuildData {
     values: i64,
     labels: i64,
     children: i64,
+    spans: i64,
     diagnostics: i64,
 }
 
 fn build_data(source: String, name: String, json: bool) -> BuildData {
     return BuildData { source: source, name: name, json: json, cursor: build_int_buffer(1, 0),
         kinds: build_int_buffer(1, 0), values: svec_new(), labels: svec_new(), children: build_int_buffer(1, 0),
-        diagnostics: svec_new() }
+        spans: build_int_buffer(2, 0), diagnostics: svec_new() }
 }
 
 fn build_pos(data: BuildData) -> i64 { return ivec_get(data.cursor, 0) }
@@ -190,6 +191,8 @@ fn build_new_node(data: BuildData, kind: i64, label: String, value: String, chil
     let _label = svec_push(data.labels, label)
     let _value = svec_push(data.values, value)
     let _children = ivec_push(data.children, children)
+    let _start = ivec_push(data.spans, 0)
+    let _end = ivec_push(data.spans, 0)
     return node
 }
 
@@ -259,6 +262,17 @@ fn build_read_collection(data: BuildData, label: String, depth: i64, object: boo
 }
 
 fn build_read_value(data: BuildData, label: String, depth: i64) -> i64 {
+    build_skip(data)
+    let start = build_pos(data)
+    let node = build_read_value_at(data, label, depth)
+    if node != 0 {
+        ivec_set(data.spans, node * 2, start)
+        ivec_set(data.spans, node * 2 + 1, build_pos(data))
+    }
+    return node
+}
+
+fn build_read_value_at(data: BuildData, label: String, depth: i64) -> i64 {
     if depth >= 64 { return build_data_error(data, "data nesting exceeds 64 levels") }
     if build_take(data, 123) { return build_read_collection(data, label, depth, true) }
     if build_take(data, 91) { return build_read_collection(data, label, depth, false) }
@@ -485,7 +499,7 @@ fn build_dependency_valid(data: BuildData, node: i64) -> bool {
     let branch = build_field_text(data, node, "branch")
     let hash = build_field_text(data, node, "hash")
     let lazy = build_field(data, node, "lazy")
-    if lazy != 0 && !build_one_of(build_value(data, lazy), "true|false") { return false }
+    if lazy != 0 && (build_kind(data, lazy) != BUILD_DATA_WORD || !build_one_of(build_value(data, lazy), "true|false")) { return false }
     let keys = build_strings("path url git rev tag branch hash", 32)
     let mut i = 0
     while i < svec_len(keys) {
@@ -632,6 +646,8 @@ fn build_compat_family(version: String) -> String {
 fn build_lock_entry_valid(d: BuildData, node: i64, local_sources: bool) -> bool {
     let name = build_field_text(d, node, "name")
     let version = build_field_text(d, node, "version")
+    let version_alias = build_field(d, node, "vers")
+    if version_alias != 0 && build_field(d, node, "version") != 0 { return false }
     let mut url = build_field_text(d, node, "url")
     let source = build_field_text(d, node, "source")
     let git = build_field_text(d, node, "git")
@@ -647,9 +663,36 @@ fn build_lock_entry_valid(d: BuildData, node: i64, local_sources: bool) -> bool 
         str_eq(build_integrity_hash(build_field_text(d, node, "hash")), "") ||
         !build_manifest_list(d, build_field(d, node, "capabilities"), 3) ||
         !build_manifest_options(d, build_field(d, node, "options")) { return false }
+    let fields = build_strings("name version vers url source git rev hash", 32)
+    let mut i = 0
+    while i < svec_len(fields) {
+        if !build_data_string_field(d, node, svec_get(fields, i)) { return false }
+        i += 1
+    }
+    let lazy = build_field(d, node, "lazy")
+    if lazy != 0 && (build_kind(d, lazy) != BUILD_DATA_WORD || !build_one_of(build_value(d, lazy), "true|false")) { return false }
+    let native = build_field(d, node, "links_native")
+    if native != 0 && !build_data_string_field(d, node, "links_native") && build_kind(d, native) != BUILD_DATA_OPTION {
+        return false
+    }
+    let deps = build_field(d, node, "deps")
+    if deps != 0 {
+        if build_kind(d, deps) != BUILD_DATA_OBJECT { return false }
+        let children = build_children(d, deps)
+        i = 0
+        while i < ivec_len(children) {
+            let child = ivec_get(children, i)
+            if !build_package_name(build_label(d, child)) || build_kind(d, child) != BUILD_DATA_STRING ||
+                !build_version(build_value(d, child)) { return false }
+            i += 1
+        }
+    }
     let fp = build_field(d, node, "fingerprint")
-    if fp != 0 && !build_fingerprint_valid(build_value(d, fp), name) { return false }
-    if local_sources && str_starts_with(url, "path:") { return build_manifest_path(build_tail(url, 5), true, false) }
+    if fp != 0 && ((build_kind(d, fp) != BUILD_DATA_STRING && build_kind(d, fp) != BUILD_DATA_NUMBER) ||
+        !build_fingerprint_valid(build_value(d, fp), name)) { return false }
+    if local_sources && str_starts_with(url, "path:") {
+        return str_eq(rev, "") && build_manifest_path(build_tail(url, 5), true, false)
+    }
     if str_starts_with(url, "git+") || !str_eq(rev, "") {
         if str_starts_with(url, "git+") { url = build_tail(url, 4) }
         let hash = build_find_byte(url, 35, 0)
@@ -660,7 +703,7 @@ fn build_lock_entry_valid(d: BuildData, node: i64, local_sources: bool) -> bool 
             url = str_slice(url, 0, hash)
         }
         return build_commit_id(rev) && ((build_http_url(url, true) && !build_contains(url, "?")) ||
-            (local_sources && (str_starts_with(url, "file://") || build_manifest_path(url, true, false))))
+            (local_sources && str_starts_with(url, "file://") && build_absolute(build_tail(url, 7))))
     }
     return build_registry_url(url) || build_http_url(url, false)
 }
