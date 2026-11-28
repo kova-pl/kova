@@ -481,6 +481,85 @@ fn open[T](item: T) {
     assert source.read_bytes()[loop["offset"]:loop["end_offset"]] == b"while n < 1 { n += 1 }"
 
 
+def check_effect_proofs(temp):
+    definitions = temp / "proof_defs.keel"
+    definitions.write_text("""package samples.proof_defs
+
+@pure @no_alloc @no_suspend
+pub extern "c" fn abs(value: i32) -> i32
+
+@pure @no_alloc @no_suspend
+pub fn checked(value: i64) -> i64 { return value + 1 }
+
+@no_alloc
+pub fn no_alloc_only(value: i64) -> i64 { return value }
+
+@pure @no_alloc @no_suspend
+pub fn identity[T](value: T) -> T { return value }
+""")
+    source = temp / "proof_entry.keel"
+    source.write_text("""package samples.proof_entry
+import proof_defs
+
+fn use_checked(value: i64) -> i64 { return no_alloc_only(identity(checked(value))) }
+fn use_external(value: i32) -> i32 { return unsafe { abs(value) } }
+""")
+    all_effects = {"pure", "no_alloc", "no_suspend"}
+
+    def assert_proofs(function, declared, verified):
+        assert function["effects"]["proofs"] == {
+            effect: {"declared": effect in declared, "verified": effect in verified}
+            for effect in all_effects
+        }
+
+    report = export(source, temp / "proofs.json")
+    functions = by_name(report["functions"])
+    checked = functions["samples.proof_defs.checked"]
+    external = functions["samples.proof_defs.abs"]
+    open_generic = functions["samples.proof_defs.identity"]
+    specialized = functions["samples.proof_defs.identity[i64]"]
+    for record in (checked, external, open_generic, specialized):
+        assert all(record["effects"][flag] for flag in ("is_pure", "no_alloc", "no_suspend"))
+        assert not record["effects"]["may_suspend"]
+    assert checked["kir_body"] and specialized["kir_body"]
+    assert external["kir_body"] is None and open_generic["kir_body"] is None
+    assert open_generic["is_generic"] and not specialized["is_generic"]
+    for function in (checked, specialized):
+        assert_proofs(function, all_effects, all_effects)
+    for function in (external, open_generic):
+        assert_proofs(function, all_effects, set())
+    assert_proofs(functions["samples.proof_entry.use_checked"], set(), set())
+    assert_proofs(functions["samples.proof_defs.no_alloc_only"], {"no_alloc"}, {"no_alloc"})
+
+    out = temp / "proofs-filtered.json"
+    filtered = export(source, out, "--analysis-filter=samples.proof_entry")
+    snapshot = out.read_bytes()
+    export(source, out, "--analysis-filter=samples.proof_entry")
+    assert out.read_bytes() == snapshot
+    linked = by_name(filtered["symbols"])
+    assert set(linked) == {f"samples.proof_defs.{name}" for name in ("checked", "abs", "no_alloc_only", "identity[i64]")}
+    for name, record in linked.items():
+        assert record["effects"]["proofs"] == functions[name]["effects"]["proofs"]
+    assert linked["samples.proof_defs.no_alloc_only"]["kir_body"] is None
+
+    rejected = temp / "rejected-effect.keel"
+    for code, body in (
+        ("E0209", "@pure fn rejected() { ordinary() }"),
+        ("E0219", "@no_alloc fn rejected(a: String, b: String) -> String { return a ++ b }"),
+        ("E0220", "@no_suspend fn rejected() { ordinary() }"),
+    ):
+        rejected.write_text(f"fn ordinary() {{}}\n{body}\n")
+        result = subprocess.run([COMPILER, "check", rejected, f"--emit-analysis={out}"], capture_output=True, text=True)
+        assert result.returncode == 1 and f"error[{code}]" in result.stderr, result.stderr
+        assert out.read_bytes() == snapshot
+
+
+def check_exporter_boundaries():
+    exporter = Path(__file__).resolve().parents[1] / "stage1" / "analysis_export.keel"
+    assert not re.search(r"\b(?:ui|view|agent|policy)\b|agent_policy|ui_view|kview|widget|e_ui_",
+                         exporter.read_text(), re.IGNORECASE)
+
+
 def check_mutable_call(temp):
     source = temp / "mutable.keel"
     source.write_text("""package demo.mutable
@@ -842,6 +921,8 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_alias_origins(temp)
     check_helper_references(temp)
     check_effects(temp)
+    check_effect_proofs(temp)
+    check_exporter_boundaries()
     check_mutable_call(temp)
     check_state_layout(temp)
     check_view_inputs(temp)
