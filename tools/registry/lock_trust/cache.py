@@ -33,24 +33,20 @@ _publication_fds_guard = Lock()
 
 
 def _close_inherited_publication_fds() -> None:
-    try:
-        for fd in _publication_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        _publication_fds.clear()
-    finally:
-        _publication_fds_guard.release()
+    global _publication_fds_guard
+
+    for fd in _publication_fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _publication_fds.clear()
+    _publication_fds_guard = Lock()
 
 
 if hasattr(os, "register_at_fork"):
-    # Serialize fork with descriptor creation and disposal in other threads.
-    os.register_at_fork(
-        before=_publication_fds_guard.acquire,
-        after_in_parent=_publication_fds_guard.release,
-        after_in_child=_close_inherited_publication_fds,
-    )
+    # Other before-fork callbacks can publish to the cache.
+    os.register_at_fork(after_in_child=_close_inherited_publication_fds)
 
 
 def _normalize_digest(
