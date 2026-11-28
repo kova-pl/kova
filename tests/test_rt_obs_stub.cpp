@@ -12,6 +12,17 @@
 #include <thread>
 #include <vector>
 
+#ifdef __APPLE__
+#ifndef __has_feature
+#define __has_feature(feature) 0
+#endif
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/allocator_interface.h>
+#else
+#include <malloc/malloc.h>
+#endif
+#endif
+
 #ifndef _WIN32
 #include <poll.h>
 #include <sys/socket.h>
@@ -558,6 +569,37 @@ void in_flight_plan_reuse() {
     CHECK(page.body.page.records[0].entity_id == 444);
 }
 
+#ifdef __APPLE__
+void lazy_ring_allocation() {
+    auto heap_bytes = [] {
+#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
+        return __sanitizer_get_current_allocated_bytes();
+#else
+        malloc_statistics_t stats{};
+        malloc_zone_statistics(nullptr, &stats);
+        return stats.size_in_use;
+#endif
+    };
+    Clock clock;
+    auto cfg = config_for(clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    constexpr std::size_t slack = 512 * 1024;
+    const auto ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    const auto before = heap_bytes();
+    auto stub = init(cfg);
+    const auto idle = heap_bytes();
+    CHECK(idle <= before + slack);
+
+    const auto lease = open(stub, cfg, 63);
+    CHECK(heap_bytes() >= idle + ring_bytes);
+    auto close = close_request(cfg, lease.lease_id);
+    CHECK(close.call(stub) == KEEL_OBS_OK);
+    CHECK(heap_bytes() <= idle + slack);
+}
+#endif
+
 #ifndef _WIN32
 struct TestSocket {
     char directory[32] = "/tmp/keel-obs-test.XXXXXXXX";
@@ -761,6 +803,9 @@ int main() {
         {"bounded idempotency history", finite_idempotency_history},
         {"150,000 concurrent SPSC attempts", concurrent_ring},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
+#ifdef __APPLE__
+        {"ring allocation and release at lease boundaries", lazy_ring_allocation},
+#endif
 #ifndef _WIN32
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},
