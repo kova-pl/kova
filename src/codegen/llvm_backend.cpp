@@ -8878,17 +8878,20 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
         }
     }
 
-    if (result.misses == 0) {
-        return;
-    }
-
     if (pending) {
         const auto started = monotonic_now_ns();
         pending->parse_bodies([&](size_t function) {
-            return misses[static_cast<size_t>(assignment[function])];
+            if (misses[static_cast<size_t>(assignment[function])]) return true;
+            // These forms can infer slot types from their operands. Include
+            // them in the module-wide check even when their objects are cached.
+            // Substring matches may conservatively include bodies with literals.
+            const auto& body = source.function_text.at(module.functions[function].name);
+            return body.contains("ctx_get") || body.contains("WITH_CTX") || body.contains("with_expr");
         });
         result.body_deserialize_us = elapsed_us(started);
     }
+    if (result.misses == 0) return;
+
     for (size_t i = 0; i < shards.size(); ++i) {
         if (misses[i]) materialize_cgu_shard(module, assignment, shards[i]);
     }
