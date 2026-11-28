@@ -35,8 +35,10 @@ Coverage includes:
   early-return interruption, each preserving the prior destination;
 - commit failure when the destination is a directory or the staged-file sync
   fails, preserving the prior destination and removing the staged sibling;
-- injected staging permission failure, rejection of shared writable parents,
-  and invalid or overlong paths, including terminal dots;
+- injected staging permission failure and rejection of shared writable
+  directories in the destination's chain;
+- rejection of absolute, empty, and overlong destinations, parent components,
+  embedded NULs, trailing separators, and terminal dots;
 - an injected short write followed by an error, a shorter fallback write, and
   a failed commit that preserves the destination;
 - `TempDir` creation, nested file/directory teardown, `keep`/`persist`,
