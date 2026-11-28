@@ -1,0 +1,125 @@
+//! Strict IP socket address parsing and formatting for Kovar.
+
+package std.net.address
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice}
+
+import ip
+import ipv4
+import ipv6
+
+@pure @no_alloc @no_suspend extern "c" fn keel_str_byte_at(text: String, index: i64) -> i64
+
+pub struct AddrPort {
+    pub addr: IpAddr,
+    pub port: i64,
+}
+
+fn addrport_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn addrport_find_byte(text: String, byte: i64, start: i64) -> i64 {
+    let mut index = start
+    while index < text.len {
+        if addrport_byte(text, index) == byte {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn addrport_parse_port(text: String, start: i64, end: i64) -> Result[i64, AddrErr] {
+    if start < 0 || start >= end || end > text.len {
+        return Err(AddrErr.InvalidPort)
+    }
+    let mut value = 0
+    let mut digits = 0
+    let mut index = start
+    while index < end {
+        let ch = addrport_byte(text, index)
+        if ch < 48 || ch > 57 {
+            return Err(AddrErr.InvalidPort)
+        }
+        value = value * 10 + ch - 48
+        if value > 65535 {
+            return Err(AddrErr.InvalidPort)
+        }
+        digits += 1
+        if digits > 5 {
+            return Err(AddrErr.InvalidPort)
+        }
+        index += 1
+    }
+    return Ok(value)
+}
+
+impl AddrPort {
+    @pure @no_alloc
+    pub fn new(addr: IpAddr, port: i64) -> Result[AddrPort, AddrErr] {
+        if port < 0 || port > 65535 {
+            return Err(AddrErr.InvalidPort)
+        }
+        return Ok(AddrPort { addr: addr, port: port })
+    }
+
+    pub fn parse(text: String) -> Result[AddrPort, AddrErr] {
+        if text.len == 0 {
+            return Err(AddrErr.Empty)
+        }
+        if addrport_byte(text, 0) == 91 {
+            let close = addrport_find_byte(text, 93, 1)
+            if close <= 1 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            let v6 = try Ipv6Addr.parse(byte_slice(text, 1, close))
+            if close + 1 >= text.len || addrport_byte(text, close + 1) != 58 {
+                return Err(AddrErr.InvalidPort)
+            }
+            let port = try addrport_parse_port(text, close + 2, text.len)
+            return Ok(AddrPort { addr: IpAddr.V6(v6), port: port })
+        }
+
+        let colon = addrport_find_byte(text, 58, 0)
+        if colon <= 0 {
+            return Err(AddrErr.InvalidPort)
+        }
+        if addrport_find_byte(text, 58, colon + 1) >= 0 {
+            return Err(AddrErr.InvalidPort)
+        }
+        let v4 = try Ipv4Addr.parse(byte_slice(text, 0, colon))
+        let port = try addrport_parse_port(text, colon + 1, text.len)
+        return Ok(AddrPort { addr: IpAddr.V4(v4), port: port })
+    }
+
+    @pure
+    pub fn to_string(self) -> String {
+        let port = fmt_i64(self.port)
+        return match self.addr {
+            IpAddr.V4(address) => address.to_string() ++ ":" ++ port,
+            IpAddr.V6(address) => "[" ++ address.to_string() ++ "]:" ++ port,
+        }
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    @pure @no_alloc
+    pub fn eq(self, other: AddrPort) -> bool {
+        return self.port == other.port && self.addr.eq(other.addr)
+    }
+
+    @pure @no_alloc
+    pub fn is_ipv4(self) -> bool {
+        return self.addr.is_ipv4()
+    }
+
+    @pure @no_alloc
+    pub fn is_ipv6(self) -> bool {
+        return self.addr.is_ipv6()
+    }
+}
