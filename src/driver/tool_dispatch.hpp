@@ -43,7 +43,10 @@ inline void append_search_directory(std::vector<std::filesystem::path>& director
         directories.push_back(std::move(directory));
 }
 
-inline std::vector<std::filesystem::path> split_search_path(std::string_view value) {
+enum class search_path_source { system, tool };
+
+inline std::vector<std::filesystem::path> split_search_path(
+    std::string_view value, [[maybe_unused]] search_path_source source) {
     std::vector<std::filesystem::path> directories;
     if (value.empty()) return directories;
     std::size_t start = 0;
@@ -53,7 +56,7 @@ inline std::vector<std::filesystem::path> split_search_path(std::string_view val
 #if defined(_WIN32)
             value[i] == ';';
 #else
-            (value[i] == ':' || value[i] == ';');
+            (value[i] == ':' || (source == search_path_source::tool && value[i] == ';'));
 #endif
         if (!at_end && !separator) continue;
         append_search_directory(directories, std::filesystem::path(value.substr(start, i - start)));
@@ -145,11 +148,11 @@ inline std::optional<std::filesystem::path> find_external_tool(
     std::vector<std::filesystem::path> directories;
     if (!keelc_path.empty()) append_search_directory(directories, keelc_path.parent_path());
     if (tool_path_env) {
-        for (const auto& directory : split_search_path(tool_path_env))
+        for (const auto& directory : split_search_path(tool_path_env, search_path_source::tool))
             append_search_directory(directories, directory);
     }
     if (system_path_env) {
-        for (const auto& directory : split_search_path(system_path_env))
+        for (const auto& directory : split_search_path(system_path_env, search_path_source::system))
             append_search_directory(directories, directory);
     }
 

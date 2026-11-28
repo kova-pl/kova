@@ -385,6 +385,29 @@ void test_path_discovery(const fs::path& compiler) {
     check(record.arguments == std::vector<std::string>{"from-path"}, "forward PATH arguments");
 }
 
+void test_path_directory_with_semicolon(const fs::path& compiler) {
+#if defined(_WIN32)
+    (void)compiler;
+#else
+    TempDirectory temp("path-semicolon");
+    const auto tools = temp.path() / "vendor;stable" / "bin";
+    const auto mock = copy_executable(self_executable, tools / mock_tool_filename("demo"));
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.unset();
+    ScopedEnvironment path("PATH");
+    const char* existing_path = std::getenv("PATH");
+    path.set(tools.string() + ":" + (existing_path ? existing_path : ""));
+    MockEnvironment mock_environment(temp.path() / "record.txt", 29);
+
+    const auto result = run_command(compiler, {"demo", "semicolon"});
+    check(result.status == 29, "find a PATH tool in a directory containing ';': " + result.err);
+    const auto record = read_mock_record(temp.path() / "record.txt");
+    check_same_path(record.argv0, mock, "never split a POSIX PATH entry on ';'");
+    check(record.arguments == std::vector<std::string>{"semicolon"},
+          "forward arguments from a ';' PATH directory");
+#endif
+}
+
 void test_symlink_parent_execution(const fs::path& compiler) {
 #if defined(_WIN32)
     (void)compiler;
@@ -493,6 +516,7 @@ int main(int argc, char** argv) {
     test_tool_path_lists(compiler);
     test_sibling_discovery(compiler);
     test_path_discovery(compiler);
+    test_path_directory_with_semicolon(compiler);
     test_symlink_parent_execution(compiler);
     test_missing_tool(compiler);
     test_unsafe_names_are_rejected(compiler);
