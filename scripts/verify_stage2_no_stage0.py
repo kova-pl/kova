@@ -27,7 +27,7 @@ STAGE0_OBJECT = re.compile(
 LIBRARY_FILE = re.compile(r"(?:\.dll\.a|\.a|\.lib|\.dylib|\.dll|\.so(?:\.[^/]+)?)$", re.IGNORECASE)
 STAGE0_SYMBOL = re.compile(
     r"(?<![\w:])keel::(?:frontend::|Lexer::|Parser::|Formatter::|"
-    r"sema::(?:Checker|BmetaEmitter|BmetaReader)|comptime::|ir::Lowerer|"
+    r"sema::|comptime::|ir::Lowerer|"
     r"driver::(?:ModuleLoader|SemanticQuerySession))"
 )
 DEFINED_SYMBOL = re.compile(r"^\s*[\da-fA-F]+\s+([A-Za-z])\s+(\S.*)$")
@@ -230,7 +230,7 @@ class SelfTests(unittest.TestCase):
         )
         self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkeel_codegen -lc++')
         audit_symbols(
-            "0000 T main\n0001 W keel::sema::TypePool::get()\n0002 t keel::sema::Json::at()\n"
+            "0000 T main\n0001 W keel::kir::TypePool::get()\n0002 t keel::common::Json::at()\n"
             "         U keel::sema::Checker::run()\n         w keel::comptime::evaluate()",
             "keelc-stage2",
         )
@@ -287,6 +287,7 @@ class SelfTests(unittest.TestCase):
             "keel::frontend::lex()", "keel::Lexer::tokenize()", "keel::Parser::parse_file()",
             "keel::Formatter::format()", "keel::sema::Checker::run()", "keel::sema::BmetaEmitter::emit()",
             "keel::sema::BmetaReader::read()", "keel::comptime::evaluate()", "keel::ir::Lowerer::lower()",
+            "keel::sema::TypePool::get()", "keel::sema::Json::at()",
             "keel::driver::ModuleLoader::load()", "keel::driver::SemanticQuerySession::run()",
         )
         for kind in "TtWwDdRrSs":

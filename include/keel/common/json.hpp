@@ -11,7 +11,7 @@
 #include <variant>
 #include <vector>
 
-namespace keel::sema {
+namespace keel::common {
 
 struct Json {
     struct Number { std::string_view text; };
@@ -202,9 +202,9 @@ private:
     }
 };
 
-}  // namespace keel::sema
-
-namespace keel::common {
-using sema::Json;
-using sema::JsonReader;
 }  // namespace keel::common
+
+namespace keel::sema {
+using common::Json;
+using common::JsonReader;
+}  // namespace keel::sema

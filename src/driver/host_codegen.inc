@@ -575,7 +575,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
                            const SourceOverlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
                            const codegen::KirSourceLocationTable* locations = nullptr) {
     const auto snapshot = observation_snapshot(opts.input_path, overlay);
-    const auto sema = sema::JsonReader(snapshot).read();
+    const auto sema = common::JsonReader(snapshot).read();
     for (const auto& diagnostic : sema.at("diagnostics").items())
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
     const auto root = wasm_project_root(opts.input_path, project);
@@ -625,7 +625,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
         const auto specialization = std::string_view(frame.generic_specialization);
         const auto name = specialization.empty() ? std::string_view(frame.symbol)
                                                  : specialization.substr(0, specialization.find('['));
-        const auto symbol = std::ranges::find_if(symbols, [&](const sema::Json& row) {
+        const auto symbol = std::ranges::find_if(symbols, [&](const common::Json& row) {
             if (row.at("kind").text() != "fn") return false;
             if (row.at("qualified_name").text() == frame.symbol) return true;
             if (row.at("name").text() != name) return false;
@@ -695,7 +695,7 @@ struct BoundProbeSymbol {
 
 BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const kir::TypePool& types,
                                    std::string target, const std::string& key,
-                                   const sema::Json::Array& declarations) {
+                                   const common::Json::Array& declarations) {
     BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
     const auto field = [&](std::string name, kir::SemTypeId type, unsigned argument,
                            std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
@@ -788,7 +788,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
         }
         if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
         const auto snapshot = observation_snapshot(input, &overlay);
-        const auto semantic = sema::JsonReader(snapshot).read();
+        const auto semantic = common::JsonReader(snapshot).read();
         const auto& declarations = semantic.at("symbols").items();
         const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
             return item.at("kind").text() == "fn" && item.at("qualified_name").text() == spec->target();

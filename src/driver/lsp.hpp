@@ -50,9 +50,9 @@ public:
 
     int run() {
         while (const auto frame = read_frame()) {
-            sema::Json message;
+            common::Json message;
             try {
-                message = sema::JsonReader(*frame).read();
+                message = common::JsonReader(*frame).read();
             } catch (const std::runtime_error&) {
                 error("null", -32700, "Parse error");
                 continue;
@@ -63,7 +63,7 @@ public:
     }
 
 private:
-    using Json = sema::Json;
+    using Json = common::Json;
 
     struct Position {
         std::size_t line = 0;
