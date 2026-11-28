@@ -2,29 +2,18 @@
 
 package std.collections.ring_buf
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.internal.opaque.{OpaqueHandle}
 
 extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
 @no_suspend extern "c" fn keel_typed_buf_data(buffer: i64) -> i64
-@no_suspend extern "c" fn keel_typed_buf_set_len(buffer: i64, new_len: i64) -> void
 extern "c" fn keel_typed_buf_destroy(buffer: i64) -> void
-
-struct RingStorageTag {}
 
 struct RingState {
     storage: i64,
     capacity: i64,
     head: i64,
     length: i64,
-}
-
-@no_suspend fn ring_load_state(header: i64) -> RingState {
-    return unsafe { ptr_load[RingState](keel_typed_buf_data(header), 0) }
-}
-
-@no_suspend fn ring_store_state(header: i64, state: RingState) -> void {
-    unsafe { ptr_store[RingState](keel_typed_buf_data(header), 0, state) }
 }
 
 fn ring_element_size[T]() -> i64 {
@@ -74,30 +63,28 @@ fn ring_storage_create[T](capacity: i64) -> i64 {
     ring_storage_write[T](state.storage, ring_physical(state, index), value)
 }
 
-// The head and length live in one opaque header allocation so mutating methods
-// retain the same `let`-binding ergonomics as the other standard collections.
-// The element buffer never reallocates: capacity is fixed for its lifetime.
+// Bytes owns the shared, arena-aware bookkeeping. The raw pointer into it
+// prevents evacuation until the ring's live elements can be copied as well.
 pub struct RingBuf[T] {
-    header: OpaqueHandle[RingStorageTag],
+    header: Bytes,
+    header_state: *mut RingState,
 }
 
 impl[T] RingBuf[T] {
     pub fn with_capacity(capacity: i64) -> RingBuf[T] {
         assert_msg(capacity >= 0, "RingBuf capacity must be non-negative")
         let storage = ring_storage_create[T](capacity)
-        let header = unsafe {
-            keel_typed_buf_create(sizeof[RingState](), alignof[RingState](), 1)
+        let header = Bytes.with_capacity(sizeof[RingState]()) catch |_| {
+            unsafe { keel_typed_buf_destroy(storage) }
+            assert_msg(false, "RingBuf state allocation failed")
+            return RingBuf[T].with_capacity(capacity)
         }
-        assert_msg(header != 0, "RingBuf state allocation failed")
-        unsafe { keel_typed_buf_set_len(header, 1) }
-        ring_store_state(header, RingState {
-            storage: storage,
-            capacity: capacity,
-            head: 0,
-            length: 0,
-        },
-        )
-        return RingBuf[T] { header: OpaqueHandle[RingStorageTag].from_raw(header) }
+        // The fixed-size header stays aligned and its data pointer remains
+        // valid until destruction.
+        let header_state = unsafe { header.as_mut_ptr() as *mut RingState }
+        let buffer = RingBuf[T] { header: header, header_state: header_state }
+        buffer.store(RingState { storage: storage, capacity: capacity, head: 0, length: 0 })
+        return buffer
     }
 
     pub fn new(capacity: i64) -> RingBuf[T] {
@@ -109,11 +96,11 @@ impl[T] RingBuf[T] {
     }
 
     @no_suspend fn state(self) -> RingState {
-        return ring_load_state(self.header.raw())
+        return unsafe { *self.header_state }
     }
 
     @no_suspend fn store(self, state: RingState) -> void {
-        ring_store_state(self.header.raw(), state)
+        unsafe { *self.header_state = state }
     }
 
     @no_suspend pub fn len(self) -> i64 {
@@ -344,9 +331,7 @@ impl[T] RingBuf[T] {
 
     pub fn destroy(self) -> void {
         let state = self.state()
-        unsafe {
-            keel_typed_buf_destroy(state.storage)
-            keel_typed_buf_destroy(self.header.raw())
-        }
+        unsafe { keel_typed_buf_destroy(state.storage) }
+        self.header.destroy()
     }
 }
