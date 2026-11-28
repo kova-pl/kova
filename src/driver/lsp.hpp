@@ -1468,6 +1468,149 @@ private:
     static constexpr std::size_t max_workspace_tokens = 1000000;
     static constexpr std::size_t max_workspace_tokens_per_file = 250000;
 
+    static bool index_template_tag(std::string_view word) {
+        return word == "f" || word == "sql" || word == "cmd" || word == "log";
+    }
+
+    static std::size_t skip_index_quoted(std::string_view source, std::size_t& line, std::size_t start);
+    static std::size_t skip_index_template_hole(std::string_view source, std::size_t& line, std::size_t start);
+    static std::size_t skip_index_template(std::string_view source, std::size_t& line, std::size_t start);
+
+    static std::size_t skip_index_quoted(std::string_view source, std::size_t& line, std::size_t start) {
+        const char quote = source[start];
+        std::size_t i = start + 1;
+        while (i < source.size()) {
+            if (source[i] == '\\' && i + 1 < source.size()) {
+                if (source[i + 1] == '\n') ++line;
+                i += 2;
+                continue;
+            }
+            if (source[i] == '\n') ++line;
+            if (source[i] == quote) return i + 1;
+            if (quote == '"' && source[i] == '$' && i + 1 < source.size()) {
+                if (source[i + 1] == '{') {
+                    i = skip_index_template_hole(source, line, i + 2);
+                    continue;
+                }
+                if (identifier_start(static_cast<unsigned char>(source[i + 1]))) {
+                    i += 2;
+                    while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        return i;
+    }
+
+    static std::size_t skip_index_template_hole(std::string_view source, std::size_t& line, std::size_t start) {
+        std::vector<char> delimiters;
+        std::size_t i = start;
+        while (i < source.size()) {
+            const auto ch = static_cast<unsigned char>(source[i]);
+            if (ch == '\n') {
+                ++line;
+                ++i;
+                continue;
+            }
+            if (std::isspace(ch)) {
+                ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+                while (i < source.size() && source[i] != '\n') ++i;
+                continue;
+            }
+            if (ch == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                int depth = 1;
+                i += 2;
+                while (i < source.size() && depth > 0) {
+                    if (source[i] == '\n') ++line;
+                    if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (source[i] == '*' && i + 1 < source.size() && source[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                continue;
+            }
+            if (identifier_start(ch)) {
+                const auto begin = i++;
+                while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                if (i < source.size() && source[i] == '"' &&
+                    index_template_tag(source.substr(begin, i - begin))) {
+                    i = skip_index_template(source, line, i);
+                }
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                i = skip_index_quoted(source, line, i);
+                continue;
+            }
+            if (ch == '(' || ch == '[' || ch == '{') {
+                delimiters.push_back(static_cast<char>(ch == '(' ? ')' : ch == '[' ? ']' : '}'));
+                ++i;
+                continue;
+            }
+            if (ch == ')' || ch == ']' || ch == '}') {
+                if (delimiters.empty()) {
+                    if (ch == '}') return i + 1;
+                    ++i;
+                    continue;
+                }
+                if (delimiters.back() == static_cast<char>(ch)) delimiters.pop_back();
+                ++i;
+                continue;
+            }
+            if (ch == ':' && delimiters.empty() &&
+                (i + 1 >= source.size() || source[i + 1] != ':')) {
+                ++i;
+                while (i < source.size() && source[i] != '}' && source[i] != '\n') ++i;
+                return i < source.size() && source[i] == '}' ? i + 1 : i;
+            }
+            ++i;
+        }
+        return i;
+    }
+
+    static std::size_t skip_index_template(std::string_view source, std::size_t& line, std::size_t start) {
+        std::size_t i = start + 1;
+        while (i < source.size()) {
+            if (source[i] == '\\' && i + 1 < source.size()) {
+                if (source[i + 1] == '\n') ++line;
+                i += 2;
+                continue;
+            }
+            if (source[i] == '\n') ++line;
+            if (source[i] == '"') return i + 1;
+            if (source[i] == '{') {
+                if (i + 1 < source.size() && source[i + 1] == '{') {
+                    i += 2;
+                } else {
+                    i = skip_index_template_hole(source, line, i + 1);
+                }
+                continue;
+            }
+            if (source[i] == '$' && i + 1 < source.size()) {
+                if (source[i + 1] == '{') {
+                    i = skip_index_template_hole(source, line, i + 2);
+                    continue;
+                }
+                if (identifier_start(static_cast<unsigned char>(source[i + 1]))) {
+                    i += 2;
+                    while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        return i;
+    }
+
     static std::vector<IndexToken> index_tokens(std::string_view source, std::size_t token_limit) {
         std::vector<IndexToken> tokens;
         tokens.reserve(std::min({source.size() / 5, std::size_t{65536}, token_limit}));
@@ -1506,26 +1649,17 @@ private:
                 continue;
             }
             if (ch == '"' || ch == '\'') {
-                const char quote = static_cast<char>(ch);
-                ++i;
-                while (i < source.size()) {
-                    if (source[i] == '\\' && i + 1 < source.size()) {
-                        if (source[i + 1] == '\n') ++line;
-                        i += 2;
-                        continue;
-                    }
-                    if (source[i] == '\n') ++line;
-                    if (source[i] == quote) {
-                        ++i;
-                        break;
-                    }
-                    ++i;
-                }
+                i = skip_index_quoted(source, line, i);
                 continue;
             }
             if (identifier_start(ch)) {
                 const auto begin = i++;
                 while (i < source.size() && identifier_char(static_cast<unsigned char>(source[i]))) ++i;
+                if (i < source.size() && source[i] == '"' &&
+                    index_template_tag(source.substr(begin, i - begin))) {
+                    i = skip_index_template(source, line, i);
+                    continue;
+                }
                 tokens.push_back({source.substr(begin, i - begin), begin, line, true});
                 continue;
             }

@@ -111,6 +111,12 @@ let LSP_CONTEXT: Key[i64] = Key[i64] {}
 pub enum Payload {
     Named { value: i64 },
 }
+
+pub fn template_with_quoted_brace() -> String {
+    return f"{format("{")}"
+}
+
+pub fn after_template() -> i64 { 1 }
 `;
 
 const lintedText = `package linted
@@ -284,7 +290,8 @@ try {
         ['demo.Point.sum', 'sum'],
         ['demo.Shape.Square.side', 'side'],
         ['scanner.LSP_CONTEXT', 'LSP_CONTEXT'],
-        ['scanner.Payload.Named.value', 'value']
+        ['scanner.Payload.Named.value', 'value'],
+        ['scanner.after_template', 'after_template']
     ]) {
         const matches = await client.request('workspace/symbol', { query }, 5000);
         assert.equal(matches.length, 1, `${query}: ${JSON.stringify(matches)}`);
