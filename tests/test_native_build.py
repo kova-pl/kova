@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -326,6 +327,86 @@ test "explicit native input" {
     run([compiler, "test", root], work, env)
 
 
+def test_incremental_package_cache(work, env):
+    root = work / "incremental"
+    write(root / "keel.mod", '.{ name: "incremental", }\n')
+    write(root / "src/main.keel", """
+package incremental
+import leaf
+import other
+fn main() -> i64 { return leaf_value() + other_value() }
+""")
+    base = root / "src/base/base.keel"
+    write(base, """
+package base
+pub struct Base { pub value: i64, }
+pub fn make_base() -> Base { return Base { value: 7 } }
+""")
+    write(root / "src/middle/middle.keel", """
+package middle
+import base
+pub struct Middle { pub base: Base, }
+pub fn make_middle() -> Middle { return Middle { base: make_base() } }
+""")
+    leaf = root / "src/leaf/leaf.keel"
+    write(leaf, """
+package leaf
+import middle
+fn bias() -> i64 { return 2 }
+pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
+""")
+    other = root / "src/other/other.keel"
+    write(other, "package other\npub fn other_value() -> i64 { return 3 }\n")
+    env = {**env, "KEEL_FRONTEND_CACHE": "1", "KEEL_CGU_CACHE": "1", "KEEL_CGU_COUNT": "4"}
+    kir = work / "incremental.kir"
+    exe = work / "incremental-app"
+
+    def build(source, checksum, *, reference=False):
+        build_env = {**env, "KEEL_FRONTEND_CACHE": "0"} if reference else env
+        result = run([compiler, "build", source, "-o", exe, "--timings", "--format=json",
+                      f"--emit-kir={kir}"], work, build_env)
+        run([exe], work, build_env, expect=checksum)
+        for line in result.stdout.splitlines():
+            data = json.loads(line)
+            if "frontend_whole_hits" in data:
+                return data, result.stderr
+        raise AssertionError(f"missing compiler timings\n{result.stdout}{result.stderr}")
+
+    build(root, 12)
+    write(leaf, leaf.read_text().replace("return 2", "return 4", 1))
+    timings, trace = build(root, 14)
+    assert timings["frontend_patch_hits"] == 1, (timings, trace)
+    assert timings["frontend_package_hits"] == 4, (timings, trace)
+    assert timings["frontend_package_misses"] == 1, (timings, trace)
+    patched = kir.read_bytes()
+    build(root, 14, reference=True)
+    assert kir.read_bytes() == patched
+
+    write(leaf, leaf.read_text().replace("return 4", "return 5", 1))
+    write(other, other.read_text().replace("return 3", "return 4", 1))
+    timings, trace = build(root, 16)
+    assert timings["frontend_patch_hits"] == 2, (timings, trace)
+    assert timings["frontend_package_hits"] == 3, (timings, trace)
+
+    # The pad changes the layout of Middle too, even though its source
+    # remains byte-identical. A stale caller would read the pad as value.
+    write(base, base.read_text().replace("{ pub value:", "{ pub pad: i64, pub value:")
+              .replace("{ value: 7", "{ pad: 99, value: 7"))
+    timings, trace = build(root, 16)
+    assert timings["frontend_patch_hits"] == 0, (timings, trace)
+    assert timings["frontend_invalidations"] == 1, (timings, trace)
+    rebuilt = kir.read_bytes()
+    build(root, 16, reference=True)
+    assert kir.read_bytes() == rebuilt
+
+    mirror = work / "incremental-mirror"
+    shutil.copytree(root, mirror, ignore=shutil.ignore_patterns(".keel-cache"))
+    timings, trace = build(mirror, 16)
+    assert timings["frontend_whole_hits"] == 1, (timings, trace)
+    assert timings["cgu_hits"] == timings["cgu_total"] == 4, (timings, trace)
+    assert timings["kir_deserialize_us"] == 0, (timings, trace)
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -337,3 +418,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_command_consumes_artifacts(work, env)
     test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)
+    test_incremental_package_cache(work, env)
