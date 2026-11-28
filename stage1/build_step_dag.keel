@@ -345,7 +345,7 @@ fn build_analysis_source_key(step: BuildStep, scratch: String, virtual_files: i6
         i += 1
     }
     i = 0
-    while virtual_files != 0 && i < svec_len(virtual_files) {
+    while i < svec_len(virtual_files) {
         if build_string_index(covered, svec_get(virtual_files, i)) < 0 { return "" }
         i += 1
     }
@@ -364,12 +364,12 @@ fn build_add_resolved_source(inputs: i64, path: String) -> bool {
     return true
 }
 
-struct BuildCompileInputs { files: i64, virtual_key: String }
+struct BuildCompileInputs { files: i64, resolution_key: String }
 
 // Syntax snapshots identify disk inputs cheaply. If the compiler supplied
 // sources through an overlay, hash the content it actually analyzed.
 fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs {
-    let invalid = BuildCompileInputs { files: 0, virtual_key: "" }
+    let invalid = BuildCompileInputs { files: 0, resolution_key: "" }
     let args = build_compile_check_args(step)
     let _syntax = svec_push(args, "--syntax-only")
     let _snapshot = svec_push(args, "--emit-sema-json")
@@ -392,12 +392,15 @@ fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs 
     let virtual_files = svec_new()
     let main = build_normal_path(unsafe { keel_path_realpath(build_path(step.cwd, step.compile_source)) })
     if str_eq(main, "") || !build_add_package_inputs(inputs, directories, main) { return invalid }
+    let source_dir = build_parent(main)
+    let resolution = buf_new()
+    build_option_frame(resolution, i64_text(ivec_len(entries)))
     let mut i = 0
     while i < ivec_len(entries) {
         let file = ivec_get(entries, i)
         let display = build_field_text(d, file, "path")
         if str_eq(display, "") { return invalid }
-        let path = build_normal_path(build_path(build_parent(main), display))
+        let path = build_normal_path(build_path(source_dir, display))
         let kind = build_file_stat(path).kind
         if !build_add_package_inputs(inputs, directories, path) { return invalid }
         if kind == 0 {
@@ -406,18 +409,25 @@ fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs 
         let imports = build_field(d, file, "import_decls")
         if build_kind(d, imports) != BUILD_DATA_ARRAY { return invalid }
         let children = build_children(d, imports)
+        build_option_frame(resolution, path_relative(source_dir, path))
+        build_option_frame(resolution, i64_text(ivec_len(children)))
         let mut j = 0
         while j < ivec_len(children) {
             let edge = ivec_get(children, j)
+            let name = build_field_text(d, edge, "path")
             let resolved = build_field_text(d, edge, "resolved_path")
+            build_option_frame(resolution, name)
             if str_eq(resolved, "") {
-                if !build_one_of(build_field_text(d, edge, "path"), "std.io|std.build|std.meta") { return invalid }
+                if !build_one_of(name, "std.io|std.build|std.meta") { return invalid }
+                build_option_frame(resolution, "")
             } else {
                 let input = build_normal_path(resolved)
                 if !build_absolute(input) { return invalid }
+                let relative = path_relative(source_dir, input)
+                build_option_frame(resolution, relative)
                 let resolved_kind = build_file_stat(input).kind
                 if resolved_kind == 0 {
-                    let _virtual = svec_push(virtual_files, path_relative(build_parent(main), input))
+                    let _virtual = svec_push(virtual_files, relative)
                 } else if resolved_kind != 1 || !build_add_package_inputs(inputs, directories, input) ||
                     !build_add_resolved_source(inputs, input) { return invalid }
             }
@@ -428,7 +438,8 @@ fn build_compile_inputs(step: BuildStep, scratch: String) -> BuildCompileInputs 
     if build_string_index(inputs, main) < 0 { return invalid }
     let virtual_key = if svec_len(virtual_files) > 0 { build_analysis_source_key(step, scratch, virtual_files) } else { "" }
     if svec_len(virtual_files) > 0 && str_eq(virtual_key, "") { return invalid }
-    return BuildCompileInputs { files: inputs, virtual_key: virtual_key }
+    build_option_frame(resolution, virtual_key)
+    return BuildCompileInputs { files: inputs, resolution_key: build_blake3_text(buf_as_str(resolution)) }
 }
 
 fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: String, options_key: String, deps: i64, resolved: BuildCompileInputs) -> BuildWorkspaceHash {
@@ -453,7 +464,7 @@ fn build_step_key(step: BuildStep, workspace: BuildWorkspaceIndex, toolchain: St
         build_add_compile_input(inputs, path)
         i += 1
     }
-    build_option_frame(out, resolved.virtual_key)
+    build_option_frame(out, resolved.resolution_key)
     i = 0
     while resolved.files != 0 && i < svec_len(resolved.files) {
         build_add_compile_input(inputs, svec_get(resolved.files, i))
@@ -595,7 +606,6 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
         let children = ivec_new()
         let ids = ivec_new()
         let keys = svec_new()
-        let input_sets = Vec[BuildCompileInputs].new()
         while cursor < ivec_len(plan.order) && ivec_len(children) < options.jobs && str_eq(error, "") {
             let id = ivec_get(plan.order, cursor)
             if ivec_get(plan.levels, id) != level { break }
@@ -604,7 +614,7 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             let wants_cache = !step.side_effect && svec_len(step.outputs) != 0
             let needs_resolution = wants_cache && !str_eq(step.compile_source, "")
             let resolved = if needs_resolution { build_compile_inputs(step, workspace.zones.scratch) }
-                else { BuildCompileInputs { files: 0, virtual_key: "" } }
+                else { BuildCompileInputs { files: 0, resolution_key: "" } }
             let key = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
             if !str_eq(key.error, "") && !needs_resolution { error = key.error; break }
             if str_eq(step.kind, "aggregate") {
@@ -627,7 +637,6 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             let _pid = ivec_push(children, process)
             let _id = ivec_push(ids, id)
             let _key = svec_push(keys, if cacheable { key.digest } else { "" })
-            input_sets.push(resolved)
         }
         i = 0
         while i < ivec_len(children) {
@@ -638,13 +647,15 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
                 if str_eq(error, "") { error = "build step " ++ step.name ++ " exited with status " ++ i64_text(exit_code) }
             } else {
                 let key = svec_get(keys, i)
-                let resolved = input_sets.get(i) orelse BuildCompileInputs { files: 0, virtual_key: "" }
                 let mut cacheable = !str_eq(key, "")
-                if cacheable && resolved.files != 0 {
-                    let virtual_matches = str_eq(resolved.virtual_key, "") ||
-                        str_eq(build_analysis_source_key(step, workspace.zones.scratch, 0), resolved.virtual_key)
-                    let current = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
-                    cacheable = virtual_matches && str_eq(current.error, "") && str_eq(current.digest, key)
+                if cacheable && !str_eq(step.compile_source, "") {
+                    // A new import candidate can change resolution without modifying any old input.
+                    let resolved = build_compile_inputs(step, workspace.zones.scratch)
+                    cacheable = resolved.files != 0
+                    if cacheable {
+                        let current = build_step_key(step, workspace, toolchain, option_key, deps, resolved)
+                        cacheable = str_eq(current.error, "") && str_eq(current.digest, key)
+                    }
                 }
                 let saved = build_save_action(step, workspace.zones, key, cacheable)
                 if str_eq(error, "") { error = saved.error }
@@ -652,7 +663,6 @@ fn build_execute_dag(graph: BuildDag, target: i64, workspace: BuildWorkspaceInde
             }
             i += 1
         }
-        input_sets.destroy()
     }
     let _saved = build_save_workspace_index(workspace)
     return BuildRun { hits: hits, misses: misses, error: error }
