@@ -1360,17 +1360,102 @@ def _extract_smt_errors(text: str) -> tuple[str, ...]:
     return tuple(errors)
 
 
+def _infer_z3_request(smtlib2: str) -> str | None:
+    if re.search(r"(?m)^[ \t]*\(get-model\)[ \t]*$", smtlib2):
+        return "get-model"
+    if re.search(r"(?m)^[ \t]*\(get-unsat-core\)[ \t]*$", smtlib2):
+        return "get-unsat-core"
+    return None
+
+
+def _validate_z3_response(
+    stdout: str,
+    request: str | None,
+) -> tuple[str, Any]:
+    if request not in {None, "get-model", "get-unsat-core"}:
+        raise ValueError(f"unsupported SMT response request {request!r}")
+
+    expressions = _parse_smt_sexprs(stdout)
+    if not expressions:
+        raise SolverOutputError("Z3 emitted an empty response")
+    status = expressions[0]
+    if not isinstance(status, str) or status not in {"sat", "unsat", "unknown"}:
+        raise SolverOutputError(
+            "Z3 response did not start with exactly sat, unsat, or unknown"
+        )
+
+    if request is None:
+        if len(expressions) != 1:
+            raise SolverOutputError(
+                "Z3 emitted unexpected data after the satisfiability result"
+            )
+        return status, None
+
+    if request == "get-model":
+        if status != "sat":
+            if len(expressions) != 1:
+                raise SolverOutputError(
+                    "Z3 emitted a model without a sat result"
+                )
+            return status, None
+        if len(expressions) != 2:
+            raise SolverOutputError(
+                "Z3 sat response did not contain exactly one model"
+            )
+        model = expressions[1]
+        if not isinstance(model, list):
+            raise SolverOutputError("Z3 model response is not an S-expression")
+        definitions = model[1:] if model and model[0] == "model" else model
+        checked_definitions: list[list[Any]] = []
+        for definition in definitions:
+            if (
+                not isinstance(definition, list)
+                or len(definition) != 5
+                or definition[0] != "define-fun"
+                or not isinstance(definition[1], str)
+                or not isinstance(definition[2], list)
+                or definition[2]
+                or not isinstance(definition[3], str)
+            ):
+                raise SolverOutputError(
+                    "Z3 model contained an unexpected expression"
+                )
+            checked_definitions.append(definition)
+        return status, tuple(checked_definitions)
+
+    if status != "unsat":
+        if len(expressions) != 1:
+            raise SolverOutputError(
+                "Z3 emitted an unsat core without an unsat result"
+            )
+        return status, None
+    if len(expressions) != 2:
+        raise SolverOutputError(
+            "Z3 unsat response did not contain exactly one unsat core"
+        )
+    core = expressions[1]
+    if not isinstance(core, list) or any(
+        not isinstance(label, str) for label in core
+    ):
+        raise SolverOutputError("Z3 unsat core is not a flat symbol list")
+    return status, tuple(core)
+
+
 def run_z3(
     smtlib2: str,
     *,
     z3_path: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    request: str | None = None,
 ) -> SolverRun:
     """Run one complete SMT-LIB2 script through the direct Z3 CLI."""
 
     executable = z3_path or os.environ.get("RFC12_Z3") or _default_z3_path()
     if not executable:
         raise SolverUnavailableError("no z3 executable was found")
+    if request not in {None, "get-model", "get-unsat-core"}:
+        raise ValueError(f"unsupported SMT request {request!r}")
+    expected_request = request or _infer_z3_request(smtlib2)
 
     command = (executable, "-smt2", "-in")
     started = time.monotonic()
@@ -1399,7 +1484,7 @@ def run_z3(
             errors=errors,
             reason="Z3 timed out",
         )
-    except OSError as exc:
+    except Exception as exc:
         elapsed_ms = (time.monotonic() - started) * 1000.0
         return SolverRun(
             status="error",
@@ -1417,11 +1502,9 @@ def run_z3(
     stderr = completed.stderr or ""
     combined = stdout + "\n" + stderr
     errors = _extract_smt_errors(combined)
-
-    result_tokens = re.findall(
-        r"(?m)^[ \t]*(sat|unsat|unknown)[ \t]*$", stdout
-    )
-    unsupported = re.search(r"(?m)^[ \t]*unsupported[ \t]*$", combined) is not None
+    unsupported = re.search(
+        r"(?m)^[ \t]*unsupported[ \t]*$", combined
+    ) is not None
 
     if errors:
         status = "error"
@@ -1429,22 +1512,26 @@ def run_z3(
     elif completed.returncode != 0:
         status = "error"
         reason = f"Z3 exited with status {completed.returncode}"
-    elif len(result_tokens) > 1:
-        status = "error"
-        reason = f"Z3 emitted multiple satisfiability results: {result_tokens}"
     elif unsupported:
-        if result_tokens:
-            status = "error"
-            reason = "Z3 reported unsupported together with a satisfiability result"
-        else:
+        if stdout.strip() == "unsupported" and not stderr.strip():
             status = "unsupported"
             reason = "Z3 reported an unsupported operation"
-    elif not result_tokens:
-        status = "error"
-        reason = "Z3 emitted no sat/unsat/unknown result"
+        else:
+            status = "unknown"
+            reason = "Z3 emitted unsupported together with another response"
+    elif stderr.strip():
+        status = "unknown"
+        reason = "Z3 wrote unrecognized data to stderr"
     else:
-        status = result_tokens[0]
-        reason = f"Z3 returned {status}"
+        try:
+            status, _payload = _validate_z3_response(
+                stdout, expected_request
+            )
+        except SolverOutputError as exc:
+            status = "unknown"
+            reason = f"malformed Z3 response: {exc}"
+        else:
+            reason = f"Z3 returned {status}"
 
     return SolverRun(
         status=status,
@@ -1734,13 +1821,12 @@ def _parse_smt_sexprs(text: str) -> list[Any]:
 def parse_unsat_core(stdout: str) -> tuple[str, ...]:
     """Parse the symbol list from a ``(get-unsat-core)`` response."""
 
-    for expression in _parse_smt_sexprs(stdout):
-        if not isinstance(expression, list):
-            continue
-        if any(isinstance(item, list) for item in expression):
-            continue
-        return tuple(str(item) for item in expression)
-    raise SolverOutputError("Z3 unsat response contained no unsat core")
+    status, core = _validate_z3_response(stdout, "get-unsat-core")
+    if status != "unsat":
+        raise SolverOutputError(
+            f"Z3 unsat-core response had status {status!r}"
+        )
+    return tuple(str(label) for label in core)
 
 
 def _walk_define_funs(node: Any) -> list[list[Any]]:
@@ -1775,6 +1861,13 @@ def _parse_model_value(value: Any, sort: str) -> Any:
     raise SolverOutputError(f"unsupported Int model value {value!r}")
 
 
+def _is_z3_assertion_name(name: str) -> bool:
+    return (
+        name == GOAL_ASSERTION_NAME
+        or re.fullmatch(r"rfc12_premise_[0-9]+", name) is not None
+    )
+
+
 def parse_model(
     stdout: str,
     symbols: Mapping[str, str] | ValidatedVC | None = None,
@@ -1792,11 +1885,18 @@ def parse_model(
         symbol_map = {}
         sorts = {}
 
+    status, raw_definitions = _validate_z3_response(stdout, "get-model")
+    if status != "sat":
+        raise SolverOutputError(f"Z3 model response had status {status!r}")
+
     definitions: dict[str, list[Any]] = {}
-    for definition in _walk_define_funs(_parse_smt_sexprs(stdout)):
-        if len(definition) < 5:
-            raise SolverOutputError("malformed define-fun in Z3 model")
-        definitions[str(definition[1])] = definition
+    for definition in raw_definitions:
+        name = str(definition[1])
+        if name in definitions:
+            raise SolverOutputError(
+                f"Z3 model defined {name!r} more than once"
+            )
+        definitions[name] = definition
 
     if symbol_map:
         reverse_map = {
@@ -1809,6 +1909,16 @@ def parse_model(
             if not name.startswith("rfc12_premise_")
             and name != GOAL_ASSERTION_NAME
         }
+    unexpected = {
+        name
+        for name in set(definitions) - set(reverse_map)
+        if not _is_z3_assertion_name(name)
+    }
+    if unexpected:
+        raise SolverOutputError(
+            "Z3 model contained unexpected definition(s): "
+            + ", ".join(repr(name) for name in sorted(unexpected))
+        )
     model: dict[str, Any] = {}
     for smt_name, original_name in reverse_map.items():
         definition = definitions.get(smt_name)
@@ -1894,6 +2004,7 @@ class _SolverSession:
             script,
             z3_path=self.z3_path,
             timeout=self.timeout,
+            request=request,
         )
         self.store.record_run(
             label,
@@ -1929,10 +2040,15 @@ class _SolverSession:
                 "error", "Z3 returned an empty unsat core"
             )
 
-        validation = self._query_selection(
-            f"{phase}-core-validate",
-            current,
-        )
+        try:
+            validation = self._query_selection(
+                f"{phase}-core-validate",
+                current,
+            )
+        except SolverOutputError as exc:
+            raise _MinimizationFailure(
+                "unknown", f"malformed Z3 unsat core: {exc}"
+            ) from exc
         if validation.status == "error":
             raise _MinimizationFailure("error", validation.reason)
         if validation.timed_out:
@@ -1960,7 +2076,13 @@ class _SolverSession:
                 f"{phase}-minimize-{counter:02d}-"
                 f"{_safe_path_component(label, 'assertion')}"
             )
-            trial_run = self._query_selection(label_text, trial)
+            try:
+                trial_run = self._query_selection(label_text, trial)
+            except SolverOutputError as exc:
+                raise _MinimizationFailure(
+                    "unknown",
+                    f"malformed Z3 unsat core at {label}: {exc}",
+                ) from exc
             deletion_checks.append(
                 {
                     "removed": label,
@@ -1996,7 +2118,14 @@ class _SolverSession:
                 f"unexpected minimization result at {label}: {trial_run.status}",
             )
 
-        premise_indices, includes_goal = _labels_to_selection(self.vc, current)
+        try:
+            premise_indices, includes_goal = _labels_to_selection(
+                self.vc, current
+            )
+        except SolverOutputError as exc:
+            raise _MinimizationFailure(
+                "unknown", f"malformed Z3 unsat core: {exc}"
+            ) from exc
         return {
             "assertions": list(current),
             "premise_ids": [
@@ -2040,7 +2169,9 @@ class _SolverSession:
         try:
             initial_core = parse_unsat_core(core_run.stdout)
         except SolverOutputError as exc:
-            raise _MinimizationFailure("error", str(exc)) from exc
+            raise _MinimizationFailure(
+                "unknown", f"malformed Z3 unsat core: {exc}"
+            ) from exc
         return self.minimize_core(phase, initial_core)
 
 
@@ -2082,7 +2213,7 @@ def _failure_reason(phase: str, run: SolverRun) -> str:
     if run.status == "unsupported":
         return f"{phase}: Z3 reported an unsupported query"
     if run.status == "unknown":
-        return f"{phase}: Z3 returned unknown"
+        return f"{phase}: {run.reason}"
     return f"{phase}: {run.reason}"
 
 
@@ -2309,8 +2440,8 @@ def check_vc(
             return _finalize_result(
                 checked,
                 store,
-                "error",
-                f"failed to parse Z3 countermodel: {exc}",
+                "unknown",
+                f"malformed Z3 countermodel response: {exc}",
                 evidence,
                 tool_map,
             )

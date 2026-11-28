@@ -68,6 +68,15 @@ def established_result(vc_id):
     }
 
 
+def write_executable(path, body):
+    path.write_text(
+        "#!/usr/bin/env python3\n" + body,
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
 class VCSchemaTests(unittest.TestCase):
     def assert_invalid(self, vc, fragment):
         with self.assertRaises(VCValidationError) as ctx:
@@ -542,6 +551,107 @@ class Z3BackendTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertNotEqual(result["status"], "proved")
         self.assertNotEqual(result["status"], "countermodel")
+
+
+class SolverFailClosedTests(unittest.TestCase):
+    def run_with_fake_z3(self, body, vc=None):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        root = Path(tempdir.name)
+        fake = write_executable(root / "z3", body)
+        result = check_vc(
+            vc or base_vc(id="fail_closed"),
+            root / "out",
+            z3_path=str(fake),
+        )
+        return result, root
+
+    def test_extra_response_text_never_proves(self):
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-unsat-core)" in data:
+    print("unsat")
+    print("(rfc12_premise_0 rfc12_goal_negated)")
+elif "(assert (! (not " in data:
+    print("unsat")
+else:
+    print("sat")
+print("unexpected trailing response data")
+"""
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertIn("malformed Z3 response", result["reason"])
+
+    def test_unknown_unsat_core_label_fails_closed(self):
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+data = sys.stdin.read()
+if "(get-unsat-core)" in data:
+    print("unsat")
+    print("(bogus_label)")
+elif "(assert (! (not " in data:
+    print("unsat")
+else:
+    print("sat")
+"""
+        )
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertIn("unknown assertion label", result["reason"])
+
+    def test_solver_crash_is_structured_error(self):
+        result, _ = self.run_with_fake_z3(
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+sys.stdin.read()
+print("solver crashed", file=sys.stderr)
+raise SystemExit(9)
+"""
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertNotEqual(result["status"], "proved")
+        self.assertIn("exited with status 9", result["reason"])
+
+    def test_unrecognized_stderr_fails_closed(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        root = Path(tempdir.name)
+        fake = write_executable(
+            root / "z3",
+            """
+import sys
+
+if "--version" in sys.argv:
+    print("Z3 fake wrapper 1.0")
+    raise SystemExit(0)
+
+sys.stdin.read()
+print("sat")
+print("unexpected diagnostic", file=sys.stderr)
+""",
+        )
+        run = run_z3("(check-sat)\n", z3_path=str(fake))
+        self.assertEqual(run.status, "unknown")
+        self.assertIn("stderr", run.reason)
 
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
