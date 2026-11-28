@@ -1,0 +1,407 @@
+//! Strict IPv6 parsing and RFC 5952 canonical formatting for Kovar.
+
+package std.net.address
+
+import std.fmt.{fmt_hex_lower}
+import std.text.{byte_slice}
+
+import ipv4
+
+@pure @no_alloc @no_suspend extern "c" fn keel_str_byte_at(text: String, index: i64) -> i64
+
+pub struct Ipv6Addr {
+    pub segments: [8]u16,
+    zone_id: Option[String],
+}
+
+struct HextetRun {
+    values: [8]u16,
+    count: i64,
+}
+
+fn ipv6_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn ipv6_find_byte(text: String, byte: i64) -> i64 {
+    let size = text.len
+    let mut index = 0
+    while index < size {
+        if ipv6_byte(text, index) == byte {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn ipv6_hex_value(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn ipv6_zone_byte(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+    (ch >= 97 && ch <= 122) || ch == 45 || ch == 46 || ch == 95
+}
+
+fn ipv6_validate_zone(text: String, start: i64, end: i64) -> Result[void, AddrErr] {
+    if start >= end {
+        return Err(AddrErr.InvalidZone)
+    }
+    let mut index = start
+    while index < end {
+        if !ipv6_zone_byte(ipv6_byte(text, index)) {
+            return Err(AddrErr.InvalidZone)
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn ipv6_parse_zone(text: String, start: i64, end: i64) -> Result[String, AddrErr] {
+    try ipv6_validate_zone(text, start, end)
+    return Ok(byte_slice(text, start, end))
+}
+
+fn ipv6_parse_hextet(text: String, start: i64, end: i64) -> Result[u16, AddrErr] {
+    let digits = end - start
+    if digits < 1 || digits > 4 {
+        return Err(AddrErr.InvalidIpv6)
+    }
+    let mut value = 0
+    let mut index = start
+    while index < end {
+        let digit = ipv6_hex_value(ipv6_byte(text, index))
+        if digit < 0 {
+            return Err(AddrErr.InvalidIpv6)
+        }
+        value = value * 16 + digit
+        index += 1
+    }
+    return Ok(value as u16)
+}
+
+fn ipv6_parse_run(text: String, allow_ipv4: bool) -> Result[HextetRun, AddrErr] {
+    let size = text.len
+    let mut run = HextetRun { values: [0 as u16; 8], count: 0 }
+    if size == 0 {
+        return Ok(run)
+    }
+    let mut index = 0
+    while index < size {
+        let start = index
+        while index < size && ipv6_byte(text, index) != 58 {
+            index += 1
+        }
+        if index == start {
+            return Err(AddrErr.InvalidIpv6)
+        }
+        let token = byte_slice(text, start, index)
+        if ipv6_find_byte(token, 46) >= 0 {
+            if !allow_ipv4 || index != size {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            let v4 = match Ipv4Addr.parse(token) {
+                Ok(address) => address,
+                Err(_) => { return Err(AddrErr.InvalidIpv6) },
+            }
+            if run.count + 2 > 8 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            run.values[run.count] = ((v4.octets[0] as u16) << 8) | (v4.octets[1] as u16)
+            run.values[run.count + 1] = ((v4.octets[2] as u16) << 8) | (v4.octets[3] as u16)
+            run.count += 2
+        } else {
+            if run.count >= 8 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            run.values[run.count] = try ipv6_parse_hextet(text, start, index)
+            run.count += 1
+        }
+        if index < size {
+            index += 1
+            if index >= size || ipv6_byte(text, index) == 58 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+        }
+    }
+    return Ok(run)
+}
+
+@pure @no_alloc
+fn ipv6_copy_values(target: [8]u16, source: HextetRun, start: i64) -> [8]u16 {
+    let mut out = target
+    let mut index = 0
+    while index < source.count {
+        out[start + index] = source.values[index]
+        index += 1
+    }
+    return out
+}
+
+@pure
+fn ipv6_join_segments(segments: [8]u16, start: i64, end: i64) -> String {
+    let mut out = ""
+    let mut index = start
+    while index < end {
+        if index > start {
+            out = out ++ ":"
+        }
+        out = out ++ fmt_hex_lower(segments[index] as i64)
+        index += 1
+    }
+    return out
+}
+
+@pure @no_alloc
+fn ipv6_is_mapped(segments: [8]u16) -> bool {
+    return segments[0] == 0 && segments[1] == 0 && segments[2] == 0 &&
+    segments[3] == 0 && segments[4] == 0 && segments[5] == 65535
+}
+
+@pure @no_alloc
+fn ipv6_mapped_v4(segments: [8]u16) -> Ipv4Addr {
+    return Ipv4Addr.new(
+        (segments[6] >> 8) as u8,
+        (segments[6]&255) as u8,
+        (segments[7] >> 8) as u8,
+        (segments[7]&255) as u8,
+    )
+}
+
+@pure
+fn ipv6_canonical(segments: [8]u16) -> String {
+    if ipv6_is_mapped(segments) {
+        return "::ffff:" ++ ipv6_mapped_v4(segments).to_string()
+    }
+    let mut best_start = -1
+    let mut best_len = 0
+    let mut index = 0
+    while index < 8 {
+        if segments[index] != 0 {
+            index += 1
+            continue
+        }
+        let start = index
+        while index < 8 && segments[index] == 0 {
+            index += 1
+        }
+        let run = index - start
+        if run >= 2 && run > best_len {
+            best_start = start
+            best_len = run
+        }
+    }
+    if best_start < 0 {
+        return ipv6_join_segments(segments, 0, 8)
+    }
+    let left = ipv6_join_segments(segments, 0, best_start)
+    let right = ipv6_join_segments(segments, best_start + best_len, 8)
+    if left == "" && right == "" {
+        return "::"
+    }
+    if left == "" {
+        return "::" ++ right
+    }
+    if right == "" {
+        return left ++ "::"
+    }
+    return left ++ "::" ++ right
+}
+
+impl Ipv6Addr {
+    @pure @no_alloc
+    pub fn new(segments: [8]u16) -> Ipv6Addr {
+        return Ipv6Addr { segments: segments, zone_id: None }
+    }
+
+    @pure @no_alloc
+    pub fn from_segments(segments: [8]u16) -> Ipv6Addr {
+        return Ipv6Addr { segments: segments, zone_id: None }
+    }
+
+    @pure @no_alloc
+    pub fn from_bytes(bytes: [16]u8) -> Ipv6Addr {
+        let mut segments: [8]u16 = [0 as u16; 8]
+        let mut index = 0
+        while index < 8 {
+            segments[index] = ((bytes[index * 2] as u16) << 8) |
+            (bytes[index * 2 + 1] as u16)
+            index += 1
+        }
+        return Ipv6Addr { segments: segments, zone_id: None }
+    }
+
+    pub fn parse(text: String) -> Result[Ipv6Addr, AddrErr] {
+        if text.len == 0 {
+            return Err(AddrErr.Empty)
+        }
+        let mut zone_id: Option[String] = None
+        let mut address = text
+        let percent = ipv6_find_byte(text, 37)
+        if percent >= 0 {
+            zone_id = Some(try ipv6_parse_zone(text, percent + 1, text.len))
+            address = byte_slice(text, 0, percent)
+        }
+        if address.len == 0 {
+            return Err(AddrErr.InvalidIpv6)
+        }
+
+        let size = address.len
+        let mut double_colon = -1
+        let mut index = 0
+        while index + 1 < size {
+            if ipv6_byte(address, index) == 58 && ipv6_byte(address, index + 1) == 58 {
+                double_colon = index
+                break
+            }
+            index += 1
+        }
+
+        let mut segments: [8]u16 = [0 as u16; 8]
+        if double_colon >= 0 {
+            let left = try ipv6_parse_run(byte_slice(address, 0, double_colon), false)
+            let right = try ipv6_parse_run(byte_slice(address, double_colon + 2, size), true)
+            if left.count + right.count >= 8 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            segments = ipv6_copy_values(segments, left, 0)
+            segments = ipv6_copy_values(segments, right, 8 - right.count)
+        } else {
+            let whole = try ipv6_parse_run(address, true)
+            if whole.count != 8 {
+                return Err(AddrErr.InvalidIpv6)
+            }
+            segments = ipv6_copy_values(segments, whole, 0)
+        }
+        return Ok(Ipv6Addr { segments: segments, zone_id: zone_id })
+    }
+
+    @pure
+    pub fn to_string(self) -> String {
+        let text = ipv6_canonical(self.segments)
+        match self.zone_id {
+            Some(zone) => { return text ++ "%" ++ zone },
+            None => { return text },
+        }
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    @pure @no_alloc
+    pub fn to_bytes(self) -> [16]u8 {
+        let mut bytes: [16]u8 = [0 as u8; 16]
+        let mut index = 0
+        while index < 8 {
+            bytes[index * 2] = (self.segments[index] >> 8) as u8
+            bytes[index * 2 + 1] = (self.segments[index]&255) as u8
+            index += 1
+        }
+        return bytes
+    }
+
+    @pure @no_alloc
+    pub fn segment(self, index: i64) -> Option[u16] {
+        if index < 0 || index >= 8 {
+            return None
+        }
+        return Some(self.segments[index])
+    }
+
+    pub fn with_zone(self, zone: String) -> Result[Ipv6Addr, AddrErr] {
+        try ipv6_validate_zone(zone, 0, zone.len)
+        return Ok(Ipv6Addr { segments: self.segments, zone_id: Some(zone) })
+    }
+
+    @pure @no_alloc
+    pub fn zone_id(self) -> Option[String] {
+        return self.zone_id
+    }
+
+    @pure @no_alloc
+    pub fn without_zone(self) -> Ipv6Addr {
+        return Ipv6Addr { segments: self.segments, zone_id: None }
+    }
+
+    @pure @no_alloc
+    pub fn has_zone(self) -> bool {
+        return match self.zone_id {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    @pure @no_alloc
+    pub fn eq_address(self, other: Ipv6Addr) -> bool {
+        let mut index = 0
+        while index < 8 {
+            if self.segments[index] != other.segments[index] {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    @pure @no_alloc
+    pub fn eq(self, other: Ipv6Addr) -> bool {
+        if !self.eq_address(other) {
+            return false
+        }
+        return match self.zone_id {
+            Some(left) => match other.zone_id {
+                Some(right) => left == right,
+                None => false,
+            },
+            None => match other.zone_id {
+                Some(_) => false,
+                None => true,
+            },
+        }
+    }
+
+    @pure @no_alloc
+    pub fn is_unspecified(self) -> bool {
+        return self.eq_address(Ipv6Addr.new([0 as u16; 8]))
+    }
+
+    @pure @no_alloc
+    pub fn is_loopback(self) -> bool {
+        return self.eq_address(Ipv6Addr.new([
+            0 as u16, 0 as u16, 0 as u16, 0 as u16,
+            0 as u16, 0 as u16, 0 as u16, 1 as u16,
+        ]))
+    }
+
+    @pure @no_alloc
+    pub fn is_multicast(self) -> bool {
+        return (self.segments[0]&65280) == 65280
+    }
+
+    @pure @no_alloc
+    pub fn is_ipv4_mapped(self) -> bool {
+        return ipv6_is_mapped(self.segments)
+    }
+
+    @pure @no_alloc
+    pub fn to_ipv4_mapped(self) -> Option[Ipv4Addr] {
+        if !self.is_ipv4_mapped() {
+            return None
+        }
+        return Some(ipv6_mapped_v4(self.segments))
+    }
+}

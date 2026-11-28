@@ -1,9 +1,6 @@
 #pragma once
 
 #include "keel/driver/baseline.hpp"
-#if !KEEL_HOST_ONLY
-#include "keel/driver/query_session.hpp"
-#endif
 #include "keel/driver/stage1_bridge.hpp"
 #include "keel/common/json.hpp"
 
@@ -350,83 +347,11 @@ inline bool known_lint_rule(std::string_view rule) {
     return lint_codes().contains(std::string(rule));
 }
 
-#if !KEEL_HOST_ONLY
-inline std::optional<Stage1Snapshot> snapshot_from_stage0(
-    const std::string& entry,
-    const SourceOverlay* overlay = nullptr) {
-    try {
-        SemanticQueryOptions options;
-        options.local_lints = true;
-        static SemanticQuerySession session;
-        const auto publication = session.analyze(canonical_string(entry), options,
-                                                 std::stop_token{}, overlay);
-        if (!publication.value) return std::nullopt;
-        const auto& analysis = *publication.value;
-        Stage1Snapshot snapshot;
-        snapshot.schema_version = 1;
-        for (const auto& source : analysis.program.sources) {
-            Stage1File file;
-            file.path = source->path();
-            snapshot.files.push_back(std::move(file));
-        }
-        for (const auto& diagnostic : analysis.diagnostics.diagnostics()) {
-            const auto location = analysis.program.locate(diagnostic.span);
-            Stage1Diagnostic converted;
-            converted.code = diagnostic.code;
-            converted.message = diagnostic.message;
-            converted.hint = diagnostic.hint;
-            converted.file = location.source ? location.source->path() : entry;
-            converted.offset = location.span.offset;
-            converted.length = location.span.length;
-            if (location.source) {
-                const auto start = location.source->line_col(location.span.offset);
-                const auto end = location.source->line_col(location.span.offset + location.span.length);
-                converted.line = static_cast<int>(start.line);
-                converted.col = static_cast<int>(start.col);
-                converted.end_line = static_cast<int>(end.line);
-                converted.end_col = static_cast<int>(end.col);
-            }
-            converted.severity = diagnostic.severity == Severity::Error ? "error" :
-                diagnostic.severity == Severity::Warning ? "warning" : "note";
-            if (converted.severity == "warning" && known_lint_rule(converted.code)) {
-                Stage1Lint lint;
-                lint.rule = converted.code;
-                lint.code = lint_codes().at(converted.code);
-                lint.severity = "warning";
-                lint.message = converted.message;
-                lint.file = converted.file;
-                lint.offset = converted.offset;
-                lint.length = converted.length;
-                lint.line = converted.line;
-                lint.col = converted.col;
-                lint.end_line = converted.end_line;
-                lint.end_col = converted.end_col;
-                snapshot.lints.push_back(std::move(lint));
-            } else {
-                snapshot.diagnostics.push_back(std::move(converted));
-            }
-        }
-        return snapshot;
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
-}
-
-#endif
-
 inline std::optional<Stage1Snapshot> analyze_snapshot_for(const std::string& entry,
                                                           const std::string& compiler) {
     const auto path = canonical_string(entry);
-#if KEEL_HOST_ONLY
     (void)compiler;
     return analyze_with_stage1(path, nullptr, true);
-#else
-    if (has_stage1_analyzer()) return analyze_with_stage1(path, nullptr, true);
-    if (!compiler.empty()) {
-        if (auto snapshot = snapshot_from_compiler(compiler, path)) return snapshot;
-    }
-    return snapshot_from_stage0(path);
-#endif
 }
 
 inline bool snapshot_has_errors(const Stage1Snapshot& snapshot) {
@@ -447,38 +372,8 @@ inline bool validate_candidate(const std::string& entry,
     const SourceOverlay overlay{{path, content}};
     if (const auto snapshot = analyze_with_stage1(path, &overlay, true))
         return !snapshot_has_errors(*snapshot);
-#if KEEL_HOST_ONLY
     (void)compiler;
     return false;
-#else
-    if (!compiler.empty()) {
-        const auto directory = fs::path(path).parent_path();
-        const auto candidate = directory /
-            (".keel-lint-" + std::to_string(next_temp_id()) + ".keel");
-        {
-            std::ofstream output(candidate, std::ios::binary);
-            output << content;
-            if (!output) {
-                std::error_code error;
-                fs::remove(candidate, error);
-                return false;
-            }
-        }
-        const auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string());
-        std::error_code error;
-        fs::remove(candidate, error);
-        return snapshot && !snapshot_has_errors(*snapshot);
-    }
-    try {
-        SemanticQueryOptions options;
-        options.local_lints = false;
-        static SemanticQuerySession session;
-        const auto publication = session.analyze(path, options, {}, &overlay);
-        return publication.value && !publication.value->diagnostics.has_errors();
-    } catch (const std::exception&) {
-        return false;
-    }
-#endif
 }
 
 inline bool atomic_write_file(const fs::path& path, std::string_view content) {
@@ -1161,37 +1056,7 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
 
     SourceOverlay overlay;
     overlay.emplace(path, source);
-#if KEEL_HOST_ONLY
     return analyze_with_stage1(path, &overlay, true);
-#else
-    if (has_stage1_analyzer()) return analyze_with_stage1(path, &overlay, true);
-
-    if (!compiler.empty()) {
-        std::error_code error;
-        const auto directory = fs::temp_directory_path(error);
-        if (!error) {
-            const auto candidate = directory /
-                ("keel-lint-" + std::to_string(next_temp_id()) + "-" +
-                 std::to_string(static_cast<unsigned long long>(
-                     std::chrono::steady_clock::now().time_since_epoch().count())) +
-                 ".keel");
-            if (atomic_write_file(candidate, source)) {
-                struct Cleanup {
-                    fs::path path;
-                    ~Cleanup() {
-                        std::error_code error;
-                        fs::remove(path, error);
-                    }
-                } cleanup{candidate};
-                if (auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string())) {
-                    remap_snapshot_paths(*snapshot, candidate.generic_string(), path);
-                    return snapshot;
-                }
-            }
-        }
-    }
-    return snapshot_from_stage0(path, &overlay);
-#endif
 }
 
 inline bool source_uses_memory_manager(const SourceFileModel& model,
@@ -2566,10 +2431,6 @@ inline int run_lint_cli(int argc, char** argv) {
     }
 
     std::string compiler;
-#if !KEEL_HOST_ONLY
-    if (argc > 0 && (has_stage1_analyzer() || detail::is_keel_compiler(argv[0] ? argv[0] : "")))
-        compiler = argv[0];
-#endif
 
     std::size_t applied = 0;
     if (fix) {

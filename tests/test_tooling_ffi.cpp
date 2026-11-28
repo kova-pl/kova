@@ -836,7 +836,9 @@ void test_lsp(const FixtureDirectory& fixtures) {
     };
     const auto init = response();
     const auto capabilities = keel::sema::JsonReader(init).read().at("result").at("capabilities");
-    require(capabilities.at("textDocumentSync").number<int>() == 1 &&
+    const auto& sync = capabilities.at("textDocumentSync");
+    require(sync.at("openClose").flag() && sync.at("change").number<int>() == 1 &&
+            !sync.at("save").at("includeText").flag() &&
             capabilities.at("hoverProvider").flag() && capabilities.at("documentFormattingProvider").flag(),
             "LSP must advertise implemented capabilities");
     const auto open = response();

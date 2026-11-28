@@ -1,0 +1,106 @@
+//! HPACK header field representation encoding.
+
+package std.http.hpack
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+
+fn representation_append(output: Bytes, part: Bytes) -> Result[void, HpackErr] {
+    output.append_bytes(part) catch |_| {
+        part.destroy()
+        return Err(HpackErr.BufferError)
+    }
+    part.destroy()
+    return Ok(void)
+}
+
+pub fn encode_string(input: String, huffman: bool) -> Result[Bytes, HpackErr] {
+    return encode_string_bytes(ByteString.from_str(input), huffman)
+}
+
+fn encode_string_bytes(input: ByteString, huffman: bool) -> Result[Bytes, HpackErr] {
+    let payload = if huffman {
+        try huffman_encode_bytes(input)
+    } else {
+        try copy_byte_range(input, 0, input.len())
+    }
+    let prefix = if huffman { 128 } else { 0 }
+    let length = encode_integer(payload.len(), 7, prefix) catch |error| {
+        payload.destroy()
+        return Err(error)
+    }
+    let output = Bytes.with_capacity(length.len() + payload.len()) catch |_| {
+        length.destroy()
+        payload.destroy()
+        return Err(HpackErr.BufferError)
+    }
+    representation_append(output, length) catch |error| {
+        output.destroy()
+        payload.destroy()
+        return Err(error)
+    }
+    representation_append(output, payload) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(output)
+}
+
+pub fn encode_indexed(index: i64) -> Result[Bytes, HpackErr] {
+    if index <= 0 {
+        return Err(HpackErr.InvalidIndex)
+    }
+    return encode_integer(index, 7, 128)
+}
+
+pub fn encode_literal(field: HeaderField, name_index: i64, indexing: HeaderIndexing,
+    huffman: bool,
+) -> Result[Bytes, HpackErr] {
+    if name_index < 0 {
+        return Err(HpackErr.InvalidIndex)
+    }
+    let prefix = match indexing {
+        HeaderIndexing.Incremental => 64,
+        HeaderIndexing.WithoutIndexing => 0,
+        HeaderIndexing.NeverIndexed => 16,
+    }
+    let prefix_bits = match indexing {
+        HeaderIndexing.Incremental => 6,
+        _ => 4,
+    }
+    let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
+    let name_prefix = encode_integer(name_index, prefix_bits, prefix) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    representation_append(output, name_prefix) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    if name_index == 0 {
+        let name = encode_string_bytes(field.name, huffman) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        representation_append(output, name) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    let value = encode_string_bytes(field.value, huffman) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    representation_append(output, value) catch |error| {
+        output.destroy()
+        return Err(error)
+    }
+    return Ok(output)
+}
+
+pub fn encode_table_size_update(size: i64) -> Result[Bytes, HpackErr] {
+    if size < 0 {
+        return Err(HpackErr.InvalidTableSizeUpdate)
+    }
+    return encode_integer(size, 5, 32)
+}

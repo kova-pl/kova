@@ -1,0 +1,134 @@
+//! Shared RFC 7541 types for the Kovar HPACK implementation.
+
+package std.http.hpack
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+
+pub enum HpackErr {
+    BufferError,
+    InvalidPrefix,
+    Truncated,
+    IntegerOverflow,
+    InvalidIndex,
+    InvalidTableSizeUpdate,
+    TableSizeExceedsLimit,
+    InvalidHuffman,
+    InvalidFieldText,
+    HeaderListTooLarge,
+}
+
+// How a literal header field is represented on the wire.
+pub enum HeaderIndexing {
+    Incremental,
+    WithoutIndexing,
+    NeverIndexed,
+}
+
+// How a decoded header field was represented on the wire.
+pub enum HeaderRepresentation {
+    Indexed,
+    IncrementalIndexing,
+    WithoutIndexing,
+    NeverIndexed,
+}
+
+pub struct HeaderField {
+    pub name: ByteString,
+    pub value: ByteString,
+}
+
+impl HeaderField {
+    pub fn new(name: String, value: String) -> HeaderField {
+        return HeaderField { name: ByteString.from_str(name), value: ByteString.from_str(value) }
+    }
+
+    // The field borrows both buffers. Keep them live and unchanged while using the field.
+    pub fn from_bytes(name: Bytes, value: Bytes) -> HeaderField {
+        return HeaderField {
+            name: ByteString.from_bytes(name),
+            value: ByteString.from_bytes(value),
+        }
+    }
+
+    pub fn is(self, name: String, value: String) -> bool {
+        return field_bytes_equal(self.name, ByteString.from_str(name)) &&
+        field_bytes_equal(self.value, ByteString.from_str(value))
+    }
+}
+
+pub struct DecodedHeader {
+    pub name: Bytes,
+    pub value: Bytes,
+    pub representation: HeaderRepresentation,
+}
+
+// Releases every field and the vector returned by HpackDecoder.decode.
+pub fn destroy_decoded_headers(headers: Vec[DecodedHeader]) -> void {
+    while !headers.is_empty() {
+        let header = headers.pop() orelse { break }
+        let name = header.name
+        let value = header.value
+        name.destroy()
+        value.destroy()
+    }
+    headers.destroy()
+}
+
+struct FieldBytes {
+    name: Bytes,
+    value: Bytes,
+}
+
+impl FieldBytes {
+    fn copy(field: HeaderField) -> Result[FieldBytes, HpackErr] {
+        let name = try copy_byte_range(field.name, 0, field.name.len())
+        let value = copy_byte_range(field.value, 0, field.value.len()) catch |error| {
+            name.destroy()
+            return Err(error)
+        }
+        return Ok(FieldBytes { name: name, value: value })
+    }
+
+    fn view(self) -> HeaderField { return HeaderField.from_bytes(self.name, self.value) }
+
+    fn destroy(self) -> void {
+        let name = self.name
+        let value = self.value
+        name.destroy()
+        value.destroy()
+    }
+}
+
+fn copy_byte_range(input: ByteString, start: i64, end: i64) -> Result[Bytes, HpackErr] {
+    let output = Bytes.owned_with_capacity(end - start) catch |_| { return Err(HpackErr.BufferError) }
+    let mut cursor = start
+    while cursor < end {
+        let byte = input.at(cursor) orelse {
+            output.destroy()
+            return Err(HpackErr.Truncated)
+        }
+        output.push_byte(byte) catch |_| {
+            output.destroy()
+            return Err(HpackErr.BufferError)
+        }
+        cursor += 1
+    }
+    return Ok(output)
+}
+
+fn field_bytes_equal(left: ByteString, right: ByteString) -> bool {
+    if left.len() != right.len() { return false }
+    let mut index = 0
+    while index < left.len() {
+        if left.at(index) != right.at(index) { return false }
+        index += 1
+    }
+    return true
+}
+
+pub struct IntegerValue {
+    pub value: i64,
+    pub next: i64,
+}

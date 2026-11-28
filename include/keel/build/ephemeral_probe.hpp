@@ -414,14 +414,14 @@ inline bool valid_projection(const EphemeralProbeSpec& spec, const ProbeCguSymbo
     const EphemeralProbeSpec& spec, std::string_view sema_json, std::span<const ProbeCguSymbol> symbols) {
     using namespace ephemeral_probe_detail;
     const auto unavailable = EphemeralProbeResolution{};
-    sema::Json root;
+    common::Json root;
     try {
-        root = sema::JsonReader(sema_json).read();
+        root = common::JsonReader(sema_json).read();
     } catch (const std::runtime_error&) {
         return unavailable;
     }
 
-    const auto* masks = std::get_if<sema::Json::Array>(&root.at("sensitive_types").value);
+    const auto* masks = std::get_if<common::Json::Array>(&root.at("sensitive_types").value);
     if (!masks) return unavailable;
     for (const auto& diag : root.at("diagnostics").items()) {
         if (diag.at("severity").text() == "error") return unavailable;

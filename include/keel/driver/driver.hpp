@@ -27,6 +27,8 @@ struct Options {
     std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
+    build::LinkageMode linkage = build::LinkageMode::Auto;
+    build::NativeLinker native_linker = build::NativeLinker::Lld;
     build::ReleaseSymbols release_symbols = build::ReleaseSymbols::None;
     int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
     bool wasm_debug = false;

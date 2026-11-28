@@ -120,12 +120,12 @@ obs::Response open_probe(obs::Client& client, const std::string& file, std::stri
     std::ifstream input(file, std::ios::binary);
     if (!input) throw std::runtime_error("cannot read observability lease plan");
     const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    const auto plan = sema::JsonReader(text).read();
+    const auto plan = common::JsonReader(text).read();
     const auto site_id = plan.at("site_id").number<std::uint32_t>();
-    const auto* rows = std::get_if<sema::Json::Array>(&plan.at("instructions").value);
+    const auto* rows = std::get_if<common::Json::Array>(&plan.at("instructions").value);
     if (!site_id || !rows || rows->empty() || rows->size() > KEEL_OBS_PRED_MAX)
         throw std::invalid_argument("lease plan requires site_id and a bounded instructions array");
-    const auto scalar = []<class T>(const sema::Json& row, std::string_view field) -> T {
+    const auto scalar = []<class T>(const common::Json& row, std::string_view field) -> T {
         if (row.at(field).source.empty()) return 0;
         return number<T>(row.at(field).source);
     };

@@ -1,0 +1,345 @@
+package conformance.s1_catch_match_resilience
+
+import std.cache.{CacheWordStorage}
+import std.err.{DomainError, ErrorDomain, PolicyErrMgr, TrapKind, isolate}
+import std.mem.{__alloc_state, __free_state}
+import std.resilience.{
+    RESILIENCE_POLICY,
+    ResiliencePolicy,
+    RetryPolicy,
+    execute_with_fallback,
+    execute_with_policy,
+    retry_when,
+}
+
+enum OrderErr {
+    Expired,
+    InsufficientBalance(i64, i64),
+}
+
+enum DbErr {
+    Timeout,
+    Deadlock,
+    InvalidQuery,
+}
+
+enum CacheErr {
+    Miss,
+    Offline,
+}
+
+enum PaymentErr {
+    ServiceUnavailable,
+    RetryableConflict,
+}
+
+impl DomainError for DbErr {
+    @no_suspend
+    pub fn error_domain(self) -> ErrorDomain {
+        return match self {
+            DbErr.InvalidQuery => ErrorDomain.Client,
+            _ => ErrorDomain.Ops,
+        }
+    }
+
+    @no_suspend
+    pub fn error_code(self) -> String {
+        return match self {
+            DbErr.Timeout => "DB_TIMEOUT",
+            DbErr.Deadlock => "DB_DEADLOCK",
+            DbErr.InvalidQuery => "DB_INVALID_QUERY",
+        }
+    }
+
+    pub fn error_message(self) -> String {
+        return self.error_code()
+    }
+}
+
+@pure @no_alloc @no_suspend
+fn is_transient_db_err(err: DbErr) -> bool {
+    return match err {
+        DbErr.Timeout | DbErr.Deadlock => true,
+        DbErr.InvalidQuery => false,
+    }
+}
+
+// 1. Member-type pattern matching on unordered error unions (`OrderErr(ord)` / `DbErr(.Timeout)`).
+@pure @no_alloc @no_suspend
+fn map_union_status(err: OrderErr | DbErr) -> i64 {
+    return match err {
+        OrderErr(ord) => match ord {
+            .Expired => 410,
+            .InsufficientBalance(_, _) => 402,
+        },
+        DbErr(.Timeout) => 504,
+        DbErr(.Deadlock) => 503,
+        DbErr(.InvalidQuery) => 400,
+    }
+}
+
+fn raw_feed_source(mode: i64) -> Result[i64, OrderErr | DbErr | CacheErr] {
+    return match mode {
+        0 => Ok(88),
+        1 => Err(CacheErr.Miss),
+        2 => Err(CacheErr.Offline),
+        3 => Err(DbErr.Timeout),
+        _ => Err(OrderErr.Expired),
+    }
+}
+
+// 2. Selective Error-Union Subtraction: `CacheErr` is completely discharged locally,
+// while `OrderErr | DbErr` automatically widens into the function's return type.
+fn load_feed_subtracting_cache(
+    mode: i64,
+    counters: CacheWordStorage,
+) -> Result[i64, OrderErr | DbErr] {
+    errdefer { counters.store(0, counters.load(0) + 10) }
+    let base = raw_feed_source(mode) catch match {
+        CacheErr(.Miss) => 10,
+        CacheErr(.Offline) => 20,
+    }
+    return Ok(base + 1)
+}
+
+// 3. Explicit boundary error translation (`resignalAs:` without implicit continuations):
+// `DbErr` is subtracted and translated to `PaymentErr`, while `OrderErr` widens unchanged.
+fn settle_ledger(mode: i64, counters: CacheWordStorage) -> Result[i64, OrderErr | PaymentErr] {
+    let feed = load_feed_subtracting_cache(mode, counters) catch match {
+        DbErr(.Timeout) => { return Err(PaymentErr.ServiceUnavailable) },
+        DbErr(_) => { return Err(PaymentErr.RetryableConflict) },
+    }
+    return Ok(feed * 10)
+}
+
+// 4. Shared repository mechanism parameterized by read-only `RESILIENCE_POLICY` in context.
+// Every retry/fallback boundary is locally visible in source and effect-checked.
+fn fetch_account_tier(
+    fail_until: i64,
+    permanent: bool,
+    counters: CacheWordStorage,
+    slot: i64,
+) -> Result[i64, DbErr] {
+    return execute_with_policy[i64, DbErr](
+        is_transient_db_err,
+        |attempt: i64| -> Result[i64, DbErr] {
+            counters.store(slot, counters.load(slot) + 1)
+            if permanent {
+                return Err(DbErr.InvalidQuery)
+            }
+            if attempt < fail_until {
+                return Err(DbErr.Timeout)
+            }
+            return Ok(900 + attempt)
+        },
+        |err: DbErr| -> Result[i64, DbErr] {
+            return match err {
+                DbErr.Timeout | DbErr.Deadlock => Ok(100),
+                DbErr.InvalidQuery => Err(err),
+            }
+        },
+    )
+}
+
+@no_alloc @no_suspend
+fn fetch_tier_no_alloc() -> Result[i64, DbErr] {
+    return execute_with_fallback[i64, DbErr](
+        is_transient_db_err,
+        77,
+        |attempt: i64| -> Result[i64, DbErr] {
+            if attempt < 2 {
+                return Err(DbErr.Timeout)
+            }
+            return Ok(500 + attempt)
+        },
+    )
+}
+
+fn check_value_fallback_classification(first_is_retryable: bool, expected: i64) -> void {
+    let calls = __alloc_state(sizeof[i64]())
+    assert_msg(calls != 0, "allocate classifier call counter")
+    defer __free_state(calls)
+    unsafe { ptr_store[i64](calls, 0, 0) }
+    let value = with (RESILIENCE_POLICY: ResiliencePolicy.degrade_immediately()) {
+        execute_with_fallback[i64, DbErr](
+            |_| -> bool {
+                let count = unsafe { ptr_load[i64](calls, 0) }
+                unsafe { ptr_store[i64](calls, 0, count + 1) }
+                return if count == 0 { first_is_retryable } else { !first_is_retryable }
+            },
+            77,
+            |_| -> Result[i64, DbErr] { return Err(DbErr.Timeout) },
+        ) catch match {
+            DbErr(.Timeout) => -1,
+            DbErr(_) => -2,
+        }
+    }
+    assert_eq(value, expected)
+    assert_eq(unsafe { ptr_load[i64](calls, 0) }, 1)
+}
+
+fn payment_checkout(
+    fail_until: i64,
+    counters: CacheWordStorage,
+    slot: i64,
+) -> Result[i64, OrderErr | PaymentErr] {
+    // Payment context: fail fast (1 attempt, no stale cache fallback), translate timeout to 503.
+    return with (RESILIENCE_POLICY: ResiliencePolicy.fail_fast()) {
+        let tier = fetch_account_tier(fail_until, false, counters, slot) catch match {
+            DbErr(.Timeout) => { return Err(PaymentErr.ServiceUnavailable) },
+            DbErr(_) => { return Err(PaymentErr.RetryableConflict) },
+        }
+        if tier < 500 {
+            return Err(OrderErr.InsufficientBalance(500, tier))
+        }
+        Ok(tier)
+    }
+}
+
+fn recommendation_feed(
+    fail_until: i64,
+    counters: CacheWordStorage,
+    slot: i64,
+) -> Result[i64, DbErr] {
+    // Recommendation context: retry transient DB errors up to 3 attempts, then degrade to cache (100).
+    return with (RESILIENCE_POLICY: ResiliencePolicy.degrade_with_retry(3, 5, 20)) {
+        fetch_account_tier(fail_until, false, counters, slot)
+    }
+}
+
+fn main() -> i64 {
+    let counters = CacheWordStorage.create(8)
+    defer counters.destroy()
+
+    // Member-type error union matching
+    assert_eq(map_union_status(OrderErr.Expired), 410)
+    assert_eq(map_union_status(OrderErr.InsufficientBalance(50, 10)), 402)
+    assert_eq(map_union_status(DbErr.Timeout), 504)
+    assert_eq(map_union_status(DbErr.Deadlock), 503)
+
+    // Exhaustive `catch match` in a non-Result function
+    let direct = raw_feed_source(2) catch match {
+        OrderErr(_) => -1,
+        DbErr(_) => -2,
+        CacheErr(.Miss) => 11,
+        CacheErr(.Offline) => 22,
+    }
+    assert_eq(direct, 22)
+
+    // Selective Error-Union Subtraction + errdefer preservation
+    assert_eq(load_feed_subtracting_cache(0, counters) catch |_| { -1 }, 89)
+    assert_eq(load_feed_subtracting_cache(1, counters) catch |_| { -1 }, 11)
+    assert_eq(load_feed_subtracting_cache(2, counters) catch |_| { -1 }, 21)
+    assert_eq(counters.load(0), 0)
+    let propagated = load_feed_subtracting_cache(3, counters) catch match {
+        OrderErr(_) => 1,
+        DbErr(.Timeout) => 504,
+        DbErr(_) => 500,
+    }
+    assert_eq(propagated, 504)
+    assert_eq(counters.load(0), 10)
+
+    // Error translation via `catch match`
+    let settled_ok = settle_ledger(1, counters) catch |_| { -1 }
+    assert_eq(settled_ok, 110)
+    let settled_timeout = settle_ledger(3, counters) catch match {
+        OrderErr(_) => 400,
+        PaymentErr(.ServiceUnavailable) => 503,
+        PaymentErr(.RetryableConflict) => 409,
+    }
+    assert_eq(settled_timeout, 503)
+
+    // Payment vs Recommendation under explicit zero-implicit-flow context policy
+    let pay_err = payment_checkout(2, counters, 1) catch match {
+        OrderErr(_) => 402,
+        PaymentErr(.ServiceUnavailable) => 503,
+        PaymentErr(.RetryableConflict) => 409,
+    }
+    assert_eq(pay_err, 503)
+    assert_eq(counters.load(1), 1)
+
+    let rec_live = recommendation_feed(2, counters, 2) catch |_| { -1 }
+    assert_eq(rec_live, 902)
+    assert_eq(counters.load(2), 3)
+
+    let rec_cached = recommendation_feed(5, counters, 3) catch |_| { -1 }
+    assert_eq(rec_cached, 100)
+    assert_eq(counters.load(3), 3)
+
+    // `@no_alloc @no_suspend @effects_of(op)` value-fallback combinator
+    let fast_fallback = with (RESILIENCE_POLICY: ResiliencePolicy.degrade_immediately()) {
+        fetch_tier_no_alloc() catch |_| { -1 }
+    }
+    assert_eq(fast_fallback, 77)
+    check_value_fallback_classification(false, -1)
+    check_value_fallback_classification(true, 77)
+
+    // Non-transient error short-circuits immediately on attempt 1
+    let perm_res = retry_when[i64, DbErr](
+        RetryPolicy.create(4, 5, 20),
+        is_transient_db_err,
+        |_| -> Result[i64, DbErr] {
+            counters.store(4, counters.load(4) + 1)
+            return Err(DbErr.InvalidQuery)
+        },
+    )
+    let perm_domain = perm_res catch |e| {
+        match e.error_domain() {
+            ErrorDomain.Client => 400,
+            _ => 500,
+        }
+    }
+    assert_eq(perm_domain, 400)
+    assert_eq(counters.load(4), 1)
+
+    // Expired deadline budget short-circuits retry loop immediately (0 retry storm)
+    let expired_val = with (
+        deadline: 1,
+        RESILIENCE_POLICY: ResiliencePolicy.retry_transient(5, 10, 50),
+    ) {
+        fetch_account_tier(5, false, counters, 5) catch |_| { -504 }
+    }
+    assert_eq(expired_val, -504)
+    assert_eq(counters.load(5), 1)
+
+    // Pure v1.0 PolicyErrMgr: 16B stack evidence frame, non-void `with` body, zero-malloc `decide`
+    let err_mgr = PolicyErrMgr.service()
+    assert_msg(err_mgr.last_trap() == "", "PolicyErrMgr starts with no trap message")
+    let isolated_status = with (err: err_mgr) {
+        match isolate(|| -> i64 {
+            assert_msg(false, "first plugin exceeded its memory quota")
+            return 200
+        }) {
+            Ok(code) => code,
+            Err(_) => 500,
+        }
+    }
+    assert_eq(isolated_status, 500)
+    assert_eq(err_mgr.trap_count(), 1)
+    let first_trap = err_mgr.last_trap()
+    assert_msg(first_trap == "first plugin exceeded its memory quota", "PolicyErrMgr snapshots trap message")
+    let recorded_kind = match err_mgr.last_trap_kind() {
+        Some(TrapKind.ExplicitPanic) => 1,
+        _ => 0,
+    }
+    assert_eq(recorded_kind, 1)
+
+    let second_status = with (err: err_mgr) {
+        match isolate(|| -> i64 {
+            assert_msg(false, "second plugin exceeded its time quota")
+            return 200
+        }) {
+            Ok(code) => code,
+            Err(_) => 500,
+        }
+    }
+    assert_eq(second_status, 500)
+    assert_eq(err_mgr.trap_count(), 2)
+    let second_trap = err_mgr.last_trap()
+    assert_msg(first_trap == "first plugin exceeded its memory quota", "later traps preserve earlier snapshots")
+    err_mgr.destroy()
+    assert_msg(second_trap == "second plugin exceeded its time quota", "snapshot survives manager destruction")
+
+    println("catch match, union subtraction, resilience policy, and PolicyErrMgr PASS")
+    return 0
+}

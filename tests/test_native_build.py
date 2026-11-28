@@ -103,7 +103,8 @@ fn main() -> i64 {{
     expected = 41 if apple else 30
     run(command, work, env)
     run([binary], work, env, expect=expected)
-    cache = root / ".keel-cache/native"
+    info = run([compiler, "cache", "info", "--project", root, "--json"], work, env)
+    cache = Path(json.loads(info.stdout)["local_cache"]) / "native"
     original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
     assert len(original) == (6 if apple else 4), original
     run(command, work, env)
@@ -179,6 +180,41 @@ test "native source on test artifact" {
     symbols = run(["nm", "-g", out / f"libnativepack.{ext}"], work, env).stdout
     assert "packaged_value" in symbols, symbols
     run([compiler, "test", root], work, env)
+
+
+def test_linux_shared_host_callback(work, env):
+    source = work / "callback.keel"
+    library = work / "libcallback.so"
+    write(source, """
+extern "c" fn host_value() -> i64
+@export fn plugin_value() -> i64 { return unsafe { host_value() } }
+""")
+    run([compiler, "build", source, "--shared", "-o", library], work, env)
+
+    host = work / "callback_host.c"
+    executable = work / "callback_host"
+    write(host, """
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t host_value(void) { return 42; }
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    void* library = dlopen(argv[1], RTLD_NOW);
+    if (!library) {
+        fputs(dlerror(), stderr);
+        return 2;
+    }
+    int64_t (*plugin_value)(void) = (int64_t (*)(void))dlsym(library, "plugin_value");
+    int success = plugin_value && plugin_value() == 42;
+    dlclose(library);
+    return success ? 0 : 3;
+}
+""")
+    run(["cc", "-rdynamic", host, "-ldl", "-o", executable], work, env)
+    run([executable, library], work, env)
 
 
 def test_generated_root(work, env):
@@ -504,6 +540,8 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    if sys.platform == "linux":
+        test_linux_shared_host_callback(work, env)
     test_generated_root(work, env)
     test_command_only_install(work, env)
     test_command_consumes_artifacts(work, env)

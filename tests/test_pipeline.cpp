@@ -17,7 +17,7 @@
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <atomic>
 #include <barrier>

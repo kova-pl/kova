@@ -1,7 +1,7 @@
 #include "keel/build/global_cache.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -133,6 +133,27 @@ void test_module_manifest(const fs::path& work) {
     const auto corrupt = build(kir, second);
     check(materialized(corrupt) && corrupt.misses == 1 && corrupt.hits == corrupt.total - 1 &&
           run(second) == 41, "same-size object corruption is detected and repaired before linking");
+
+    const auto stored_stamp = fs::last_write_time(object);
+    fs::permissions(object, fs::perms::owner_write, fs::perm_options::add);
+    std::ofstream(object, std::ios::binary | std::ios::trunc).write(corrupted.data(), corrupted.size());
+    fs::last_write_time(object, stored_stamp);
+    const auto* previous_mode = std::getenv("KEEL_CACHE_FULL_VERIFY");
+    const std::string saved_mode = previous_mode ? previous_mode : "";
+#if defined(_WIN32)
+    _putenv_s("KEEL_CACHE_FULL_VERIFY", "1");
+#else
+    setenv("KEEL_CACHE_FULL_VERIFY", "1", 1);
+#endif
+    const auto audited = build(kir, second);
+#if defined(_WIN32)
+    _putenv_s("KEEL_CACHE_FULL_VERIFY", saved_mode.c_str());
+#else
+    if (saved_mode.empty()) unsetenv("KEEL_CACHE_FULL_VERIFY");
+    else setenv("KEEL_CACHE_FULL_VERIFY", saved_mode.c_str(), 1);
+#endif
+    check(materialized(audited) && audited.misses == 1 && run(second) == 41,
+          "full verification detects corruption with an unchanged size and mtime");
 
 #if defined(__linux__)
     auto dwo = object;

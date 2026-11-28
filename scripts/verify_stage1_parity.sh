@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|v1|stage1-core|stage1-v02|s1-sound-ergo|s1-catch-match|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=s1-catch-match|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|s1-catch-match|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -93,6 +93,7 @@ cd -- "$work_dir"
 
 primary_diagnostic() {
     awk '
+        { sub(/\r$/, "") }
         /^error\[E[0-9]+\]:/ {
             if (code != "") exit
             code = substr($0, 7, index($0, "]") - 7)
@@ -113,12 +114,14 @@ primary_diagnostic() {
 verify_marked_diagnostics() {
     local source=$1 stderr=$2 code=$3
     awk -v name="${source##*/}" -v code="$code" '
+        { sub(/\r$/, "") }
         FNR == NR {
             if ($0 ~ ("// expect " code "$")) expected[FNR] = 1
             next
         }
         /^error\[E[0-9]+\]:/ { active = index($0, "error[" code "]:") == 1 }
         /^  --> / || /: error\[E[0-9]+\]:/ {
+            gsub(/\\/, "/")
             if (!match($0, /[^ \/:]+\.keel:[0-9]+:[0-9]+/)) next
             split(substr($0, RSTART, RLENGTH), span, ":")
             if (span[1] == name &&
@@ -134,6 +137,16 @@ verify_marked_diagnostics() {
             exit failed
         }
     ' "$source" "$stderr" >&2
+}
+
+# Native Windows programs may emit CRLF through the CRT. Keep the fixture and
+# output comparison line-ending agnostic there, with exact text on POSIX.
+diff_stdout() {
+    if [[ -n $suffix ]]; then
+        diff --strip-trailing-cr "$@"
+    else
+        diff "$@"
+    fi
 }
 
 total=0
@@ -169,9 +182,9 @@ verify() {
             printf '  Stage-0 primary diagnostic %s, expected %s with a source span\n' "${primary0:-missing}" "${code:-an error}" >&2
             failed=1
         fi
-    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
+    elif [[ $command == run && -n $expected_stdout ]] && ! diff_stdout -q "$expected_stdout" stage0.stdout >/dev/null; then
         printf '  Stage-0 stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
         failed=1
     fi
 
@@ -187,9 +200,9 @@ verify() {
                 failed=1
             fi
         fi
-        if ! cmp -s stage0.stdout stage1.stdout; then
+        if ! diff_stdout -q stage0.stdout stage1.stdout >/dev/null; then
             printf '  Stdout mismatch\n' >&2
-            diff -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
+            diff_stdout -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
             failed=1
         fi
     fi
@@ -257,9 +270,9 @@ verify_stage1() {
             printf '  Stage-1 primary diagnostic %s, expected %s\n' "${primary:-missing}" "$expected_code" >&2
             failed=1
         fi
-    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage1.stdout; then
+    elif [[ $command == run && -n $expected_stdout ]] && ! diff_stdout -q "$expected_stdout" stage1.stdout >/dev/null; then
         printf '  Stage-1 stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
         failed=1
     fi
 
@@ -529,7 +542,7 @@ verify_enum_dyn_trait() {
             ((total += 1))
             status=0
             "$compiler" run --opt="$optimizer" "$source" >enum_dyn.stdout 2>enum_dyn.stderr || status=$?
-            if ((status != 0)) || ! cmp -s "$expected" enum_dyn.stdout; then
+            if ((status != 0)) || ! diff_stdout -q "$expected" enum_dyn.stdout >/dev/null; then
                 printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
                 cat -- enum_dyn.stderr >&2
                 ((failures += 1))
@@ -591,8 +604,7 @@ verify_format_roundtrip() {
 verify_fmt() {
     local source label compiler
     local retired="$fixtures/neg_v1_legacy_error_union.keel"
-    for compiler in "$stage0" "$stage1"; do
-        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
+    for compiler in "$formatter"; do
         ((total += 1))
         if ! "$compiler" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
             grep -Fq 'use `Result[T, E]`' fmt.stderr; then
@@ -942,10 +954,10 @@ verify_stage1_v02_case() {
     if [[ $command == check && -n $expected ]]; then
         if ((status != 1)) || [[ $(primary_diagnostic v02.stderr) != "$expected" ]]; then failed=1; fi
     elif [[ -n $expected ]]; then
-        if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" v02.stderr; then failed=1; fi
+        if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" <(sed 's/\r$//' v02.stderr); then failed=1; fi
     elif ((status != 0)); then
         failed=1
-    elif [[ -f ${source%.keel}.stdout ]] && ! diff -u "${source%.keel}.stdout" v02.stdout; then
+    elif [[ -f ${source%.keel}.stdout ]] && ! diff_stdout -u "${source%.keel}.stdout" v02.stdout; then
         failed=1
     fi
     if ((failed)); then
@@ -1026,9 +1038,9 @@ verify_s1_sound_ergo_demo() {
     "$stage1" run "$source" >demo.stdout 2>demo.stderr || status=$?
     if ((status != 0)); then
         failed=1
-    elif ! cmp -s "${source%.keel}.stdout" demo.stdout; then
+    elif ! diff_stdout -q "${source%.keel}.stdout" demo.stdout >/dev/null; then
         printf '  Demo stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
+        diff_stdout -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
         failed=1
     fi
     if ((failed)); then
@@ -1057,7 +1069,20 @@ verify_s1_sound_ergo() {
     verify_stage1_v02_case run s1_pos_builtin_methods.keel
     verify_stage1_v02_case run s1_pos_assert_eq_eprintln.keel
     verify_stage1_v02_case run s1_pos_derive_json_wide.keel
+    verify_stage1_v02_case run s1_pos_catch_match_resilience.keel
+    verify_stage1_v02_case check s1_neg_catch_match_unhandled.keel E0846
+    verify_stage1_v02_case check s1_neg_catch_match_unreachable.keel E0847
+    verify_stage1_v02_case check s1_neg_catch_match_void_result.keel E0202
+    verify_stage1_v02_case run s1_pos_catch_match_island.keel
     verify_s1_sound_ergo_demo
+}
+
+verify_s1_catch_match() {
+    verify_stage1_v02_case run s1_pos_catch_match_resilience.keel
+    verify_stage1_v02_case check s1_neg_catch_match_unhandled.keel E0846
+    verify_stage1_v02_case check s1_neg_catch_match_unreachable.keel E0847
+    verify_stage1_v02_case check s1_neg_catch_match_void_result.keel E0202
+    verify_stage1_v02_case run s1_pos_catch_match_island.keel
 }
 
 verify_stage1_v02() {
@@ -1316,6 +1341,7 @@ case "$gate" in
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
     s1-sound-ergo) verify_s1_sound_ergo ;;
+    s1-catch-match) verify_s1_catch_match ;;
     cross-wave) verify_cross_wave ;;
     we57) verify_we57 ;;
     wf) verify_wf ;;

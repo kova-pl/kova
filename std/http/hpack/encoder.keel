@@ -1,0 +1,163 @@
+//! Stateful HPACK header block encoder.
+
+package std.http.hpack
+
+import std.bytes.{Bytes}
+
+pub struct HpackEncoder {
+    table: DynamicTable,
+    huffman: bool,
+    pending_min_size: i64,
+    pending_final_size: i64,
+}
+
+fn encoder_append(output: Bytes, part: Bytes) -> Result[void, HpackErr] {
+    output.append_bytes(part) catch |_| {
+        part.destroy()
+        return Err(HpackErr.BufferError)
+    }
+    part.destroy()
+    return Ok(void)
+}
+
+impl HpackEncoder {
+    pub fn create(max_table_size: i64, huffman: bool) -> HpackEncoder {
+        return HpackEncoder {
+            table: DynamicTable.create(max_table_size),
+            huffman: huffman,
+            pending_min_size: -1,
+            pending_final_size: -1,
+        }
+    }
+
+    pub fn use_huffman(mut self, enabled: bool) -> void {
+        self.huffman = enabled
+    }
+
+    pub fn huffman_enabled(self) -> bool {
+        return self.huffman
+    }
+
+    pub fn max_table_size(self) -> i64 { return self.table.max_size() }
+    pub fn table_limit(self) -> i64 { return self.table.limit() }
+    pub fn table_size(self) -> i64 { return self.table.size() }
+    pub fn table_len(self) -> i64 { return self.table.len() }
+
+    // RFC 7541 section 4.2 sends the smallest pending size before the final size.
+    fn queue_size_update(mut self, size: i64) -> void {
+        if self.pending_min_size < 0 || size < self.pending_min_size {
+            self.pending_min_size = size
+        }
+        self.pending_final_size = size
+    }
+
+    pub fn set_max_table_size(mut self, max_size: i64) -> Result[void, HpackErr] {
+        try self.table.set_max_size(max_size)
+        self.queue_size_update(max_size)
+        return Ok(void)
+    }
+
+    pub fn set_table_limit(mut self, limit: i64) -> Result[void, HpackErr] {
+        let previous = self.table.max_size()
+        try self.table.set_limit(limit)
+        if self.table.max_size() < previous {
+            self.queue_size_update(self.table.max_size())
+        }
+        return Ok(void)
+    }
+
+    fn write_size_updates(self, output: Bytes) -> Result[void, HpackErr] {
+        if self.pending_final_size < 0 {
+            return Ok(void)
+        }
+        if self.pending_min_size != self.pending_final_size {
+            try encoder_append(output, try encode_table_size_update(self.pending_min_size))
+        }
+        try encoder_append(output, try encode_table_size_update(self.pending_final_size))
+        return Ok(void)
+    }
+
+    fn encode_one(
+        mut self,
+        output: Bytes,
+        field: HeaderField,
+        indexing: HeaderIndexing,
+    ) -> Result[void, HpackErr] {
+        let name_index = self.table.find_name_bytes(field.name) orelse 0
+        let encoded = try encode_literal(field, name_index, indexing, self.huffman)
+        try encoder_append(output, encoded)
+        if indexing == HeaderIndexing.Incremental {
+            try self.table.add(field)
+        }
+        return Ok(void)
+    }
+
+    fn encode_indexed_or_literal(
+        mut self,
+        output: Bytes,
+        field: HeaderField,
+    ) -> Result[void, HpackErr] {
+        let index = self.table.find_exact_bytes(field.name, field.value) orelse {
+            return self.encode_one(output, field, HeaderIndexing.Incremental)
+        }
+        return encoder_append(output, try encode_indexed(index))
+    }
+
+    fn write_fields(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[void, HpackErr] {
+        for field in fields {
+            match policy {
+                Some(indexing) => try self.encode_one(output, field, indexing),
+                None => try self.encode_indexed_or_literal(output, field),
+            }
+        }
+        return Ok(void)
+    }
+
+    fn write_block(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[void, HpackErr] {
+        try self.write_size_updates(output)
+        if fields.len == 0 || (policy != None && policy != Some(HeaderIndexing.Incremental)) {
+            return self.write_fields(output, fields, policy)
+        }
+
+        // Lookups within the block see prior insertions and evictions. The live
+        // table owns its existing entries until the entire block succeeds.
+        let mut staged = self
+        staged.table = try self.table.stage()
+        staged.write_fields(output, fields, policy) catch |error| {
+            staged.table.destroy()
+            return Err(error)
+        }
+        self.table.commit(staged.table)
+        return Ok(void)
+    }
+
+    fn encode_block(mut self, fields: []HeaderField, policy: Option[HeaderIndexing])
+    -> Result[Bytes, HpackErr] {
+        let output = Bytes.with_capacity(64) catch |_| { return Err(HpackErr.BufferError) }
+        self.write_block(output, fields, policy) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+        self.pending_min_size = -1
+        self.pending_final_size = -1
+        return Ok(output)
+    }
+
+    // Encode a complete header block. Exact static or dynamic matches become
+    // indexed fields; all other fields use incremental indexing.
+    pub fn encode(mut self, fields: []HeaderField) -> Result[Bytes, HpackErr] {
+        return self.encode_block(fields, None)
+    }
+
+    // Force one literal representation class for every field in the block.
+    pub fn encode_with_policy(mut self, fields: []HeaderField, indexing: HeaderIndexing)
+    -> Result[Bytes, HpackErr] {
+        return self.encode_block(fields, Some(indexing))
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.table.destroy()
+    }
+}

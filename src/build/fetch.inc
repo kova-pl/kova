@@ -324,7 +324,7 @@ Lockfile decode_fetch_lock(const std::string& text) {
     // Every other field is still checked by the v1 codec.
     std::string validation = text;
     std::map<std::string, std::string> originals;
-    const auto json = sema::JsonReader(text).read();
+    const auto json = common::JsonReader(text).read();
     const auto& entries = json.at("packages").items();
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
         const auto& field = it->at("url");
@@ -590,11 +590,14 @@ private:
                 throw std::runtime_error("conflicting dependency selections for " + entry.name);
         }
         if (visiting_.contains(source)) throw std::runtime_error("cyclic dependency at " + source.string());
-        sources.push_back({source, alias, package.name, package});
+        const auto source_index = sources.size();
+        sources.push_back({source, alias, package.name, package, {}});
         if (added) {
             entry.dependencies = visit(source, package, nested_git, nested_git_root);
-            result.entries.push_back(std::move(entry));
+            selected->second.second.dependencies = entry.dependencies;
+            result.entries.push_back(entry);
         }
+        sources[source_index].lock_digest = blake3_hex(serialize_keel_lock({{selected->second.second}}));
         return package.version;
     }
 

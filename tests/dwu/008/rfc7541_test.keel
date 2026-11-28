@@ -1,0 +1,522 @@
+package dwu_008
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.http.hpack.{
+    DecodedHeader,
+    DynamicTable,
+    HeaderField,
+    HeaderIndexing,
+    HeaderRepresentation,
+    HpackDecoder,
+    HpackEncoder,
+    decode_integer,
+    destroy_decoded_headers,
+    encode_indexed,
+    encode_integer,
+    encode_literal,
+    header_field_size,
+    huffman_decode,
+    huffman_encode,
+    static_field,
+    static_find_exact,
+    static_find_name,
+    static_table_len,
+}
+
+fn wire_hex(bytes: Bytes) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(bytes))
+}
+
+fn expect_wire(actual: Bytes, expected: String, label: String) -> void {
+    let actual_hex = wire_hex(actual)
+    if actual_hex != expected {
+        println("FAIL " ++ label)
+        println("expected: " ++ expected)
+        println("actual:   " ++ actual_hex)
+        assert_eq(actual_hex, expected)
+    }
+}
+
+fn expect_decoded(actual: Vec[DecodedHeader], expected: []HeaderField, label: String) -> void {
+    if actual.len() != expected.len {
+        println("FAIL " ++ label ++ " field count")
+        assert_eq(actual.len(), expected.len)
+        return
+    }
+    let mut index = 0
+    while index < expected.len {
+        let got = actual.get(index) orelse {
+            println("FAIL " ++ label ++ " missing field")
+            assert_eq(0, 1)
+            return
+        }
+        let name = wire_hex(got.name)
+        let value = wire_hex(got.value)
+        let expected_name = hex_encode_bytes(expected[index].name)
+        let expected_value = hex_encode_bytes(expected[index].value)
+        if name != expected_name || value != expected_value {
+            println("FAIL " ++ label ++ " field")
+            assert_eq(name, expected_name)
+            assert_eq(value, expected_value)
+        }
+        index += 1
+    }
+}
+
+fn expect_table_size(table_size: i64, expected: i64, label: String) -> void {
+    if table_size != expected {
+        println("FAIL " ++ label ++ " table size")
+        assert_eq(table_size, expected)
+    }
+}
+
+fn encode_integer_hex(value: i64, prefix_bits: i64, prefix: i64) -> String {
+    let encoded = encode_integer(value, prefix_bits, prefix) catch |_| { return "ERR" }
+    let text = wire_hex(encoded)
+    encoded.destroy()
+    return text
+}
+
+fn check_integers() -> void {
+    assert_eq(encode_integer_hex(0, 5, 0), "00")
+    assert_eq(encode_integer_hex(30, 5, 0), "1e")
+    assert_eq(encode_integer_hex(31, 5, 0), "1f00")
+    assert_eq(encode_integer_hex(1337, 5, 0), "1f9a0a")
+    assert_eq(encode_integer_hex(42, 8, 0), "2a")
+
+    let maximum = encode_integer(9223372036854775807, 8, 0) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let view = ByteString.from_bytes(maximum)
+    let decoded_max = decode_integer(view, 0, 8) catch |_| {
+        maximum.destroy()
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(decoded_max.value, 9223372036854775807)
+    assert_eq(decoded_max.next, maximum.len())
+    maximum.destroy()
+}
+
+fn check_huffman_primitives() -> void {
+    let encoded = huffman_encode("www.example.com") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(wire_hex(encoded), "f1e3c2e5f23a6ba0ab90f4ff")
+    encoded.destroy()
+
+    let input = hex_decode("25a849e95ba97d7f") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let decoded = huffman_decode(input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let text = decoded.to_str() catch |_| {
+        decoded.destroy()
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(text, "custom-key")
+    decoded.destroy()
+}
+
+fn check_static_table() -> void {
+    assert_eq(static_table_len(), 61)
+    let first = static_field(1) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(first.name.as_text() orelse "", ":authority")
+    assert_eq(first.value.as_text() orelse "", "")
+    let last = static_field(61) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(last.name.as_text() orelse "", "www-authenticate")
+    assert_eq(static_find_exact(":method", "GET") orelse 0, 2)
+    assert_eq(static_find_name("set-cookie") orelse 0, 55)
+    assert_eq(static_find_name("missing") == None, true)
+}
+
+fn check_c2_representations() -> void {
+    let incremental_input = hex_decode(
+        "400a637573746f6d2d6b65790d637573746f6d2d686561646572") catch |_| {
+            assert_eq(0, 1)
+            return
+        }
+    let mut incremental_decoder = HpackDecoder.create(4096)
+    let incremental = incremental_decoder.decode(incremental_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(incremental.len(), 1)
+    let field = incremental.get(0) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq((field.name.to_str() catch |_| { "" }), "custom-key")
+    assert_eq((field.value.to_str() catch |_| { "" }), "custom-header")
+    assert_eq(field.representation == HeaderRepresentation.IncrementalIndexing, true)
+    expect_table_size(incremental_decoder.table_size(), 55, "C.2.1 decode")
+    destroy_decoded_headers(incremental)
+    incremental_decoder.destroy()
+
+    let encoded = encode_literal(HeaderField.new("custom-key", "custom-header"), 0,
+        HeaderIndexing.Incremental, false,
+    ) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(encoded, "400a637573746f6d2d6b65790d637573746f6d2d686561646572", "C.2.1 encode")
+    encoded.destroy()
+
+    let without_input = hex_decode("040c2f73616d706c652f70617468") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let mut without_decoder = HpackDecoder.create(4096)
+    let without = without_decoder.decode(without_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let without_field = without.get(0) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq((without_field.name.to_str() catch |_| { "" }), ":path")
+    assert_eq((without_field.value.to_str() catch |_| { "" }), "/sample/path")
+    assert_eq(without_field.representation == HeaderRepresentation.WithoutIndexing, true)
+    expect_table_size(without_decoder.table_size(), 0, "C.2.2 decode")
+    destroy_decoded_headers(without)
+    without_decoder.destroy()
+
+    let without_encoded = encode_literal(HeaderField.new(":path", "/sample/path"), 4,
+        HeaderIndexing.WithoutIndexing, false,
+    ) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(without_encoded, "040c2f73616d706c652f70617468", "C.2.2 encode")
+    without_encoded.destroy()
+
+    let never_input = hex_decode("100870617373776f726406736563726574") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let mut never_decoder = HpackDecoder.create(4096)
+    let never = never_decoder.decode(never_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let never_field = never.get(0) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq((never_field.name.to_str() catch |_| { "" }), "password")
+    assert_eq((never_field.value.to_str() catch |_| { "" }), "secret")
+    assert_eq(never_field.representation == HeaderRepresentation.NeverIndexed, true)
+    expect_table_size(never_decoder.table_size(), 0, "C.2.3 decode")
+    destroy_decoded_headers(never)
+    never_decoder.destroy()
+
+    let never_encoded = encode_literal(HeaderField.new("password", "secret"), 0,
+        HeaderIndexing.NeverIndexed, false,
+    ) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(never_encoded, "100870617373776f726406736563726574", "C.2.3 encode")
+    never_encoded.destroy()
+
+    let indexed_input = hex_decode("82") catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let mut indexed_decoder = HpackDecoder.create(4096)
+    let indexed = indexed_decoder.decode(indexed_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let indexed_field = indexed.get(0) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq((indexed_field.name.to_str() catch |_| { "" }), ":method")
+    assert_eq((indexed_field.value.to_str() catch |_| { "" }), "GET")
+    assert_eq(indexed_field.representation == HeaderRepresentation.Indexed, true)
+    expect_table_size(indexed_decoder.table_size(), 0, "C.2.4 decode")
+    destroy_decoded_headers(indexed)
+    indexed_decoder.destroy()
+
+    let indexed_encoded = encode_indexed(2) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(indexed_encoded, "82", "C.2.4 encode")
+    indexed_encoded.destroy()
+    println("C.2 PASS")
+}
+
+fn request_one() -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "http"),
+        HeaderField.new(":path", "/"),
+        HeaderField.new(":authority", "www.example.com"),
+    ]
+}
+
+fn request_two() -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "http"),
+        HeaderField.new(":path", "/"),
+        HeaderField.new(":authority", "www.example.com"),
+        HeaderField.new("cache-control", "no-cache"),
+    ]
+}
+
+fn request_three() -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":path", "/index.html"),
+        HeaderField.new(":authority", "www.example.com"),
+        HeaderField.new("custom-key", "custom-value"),
+    ]
+}
+
+fn response_one() -> []HeaderField {
+    return [
+        HeaderField.new(":status", "302"),
+        HeaderField.new("cache-control", "private"),
+        HeaderField.new("date", "Mon, 21 Oct 2013 20:13:21 GMT"),
+        HeaderField.new("location", "https://www.example.com"),
+    ]
+}
+
+fn response_two() -> []HeaderField {
+    return [
+        HeaderField.new(":status", "307"),
+        HeaderField.new("cache-control", "private"),
+        HeaderField.new("date", "Mon, 21 Oct 2013 20:13:21 GMT"),
+        HeaderField.new("location", "https://www.example.com"),
+    ]
+}
+
+fn response_three() -> []HeaderField {
+    return [
+        HeaderField.new(":status", "200"),
+        HeaderField.new("cache-control", "private"),
+        HeaderField.new("date", "Mon, 21 Oct 2013 20:13:22 GMT"),
+        HeaderField.new("location", "https://www.example.com"),
+        HeaderField.new("content-encoding", "gzip"),
+        HeaderField.new("set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"),
+    ]
+}
+
+fn check_request_sequence(huffman: bool, first_hex: String, second_hex: String,
+    third_hex: String, label: String,
+) -> void {
+    let mut encoder = HpackEncoder.create(4096, huffman)
+    let first = encoder.encode(request_one()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(first, first_hex, label ++ ".1 encode")
+    expect_table_size(encoder.table_size(), 57, label ++ ".1 encode")
+    first.destroy()
+    let second = encoder.encode(request_two()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(second, second_hex, label ++ ".2 encode")
+    expect_table_size(encoder.table_size(), 110, label ++ ".2 encode")
+    second.destroy()
+    let third = encoder.encode(request_three()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(third, third_hex, label ++ ".3 encode")
+    expect_table_size(encoder.table_size(), 164, label ++ ".3 encode")
+    third.destroy()
+    encoder.destroy()
+
+    let mut decoder = HpackDecoder.create(4096)
+    let first_input = hex_decode(first_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let first_decoded = decoder.decode(first_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(first_decoded, request_one(), label ++ ".1 decode")
+    expect_table_size(decoder.table_size(), 57, label ++ ".1 decode")
+    destroy_decoded_headers(first_decoded)
+    let second_input = hex_decode(second_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let second_decoded = decoder.decode(second_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(second_decoded, request_two(), label ++ ".2 decode")
+    expect_table_size(decoder.table_size(), 110, label ++ ".2 decode")
+    destroy_decoded_headers(second_decoded)
+    let third_input = hex_decode(third_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let third_decoded = decoder.decode(third_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(third_decoded, request_three(), label ++ ".3 decode")
+    expect_table_size(decoder.table_size(), 164, label ++ ".3 decode")
+    destroy_decoded_headers(third_decoded)
+    decoder.destroy()
+}
+
+fn check_response_sequence(huffman: bool, first_hex: String, second_hex: String,
+    third_hex: String, label: String,
+) -> void {
+    let mut encoder = HpackEncoder.create(256, huffman)
+    let first = encoder.encode(response_one()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(first, first_hex, label ++ ".1 encode")
+    expect_table_size(encoder.table_size(), 222, label ++ ".1 encode")
+    first.destroy()
+    let second = encoder.encode(response_two()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(second, second_hex, label ++ ".2 encode")
+    expect_table_size(encoder.table_size(), 222, label ++ ".2 encode")
+    second.destroy()
+    let third = encoder.encode(response_three()) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_wire(third, third_hex, label ++ ".3 encode")
+    expect_table_size(encoder.table_size(), 215, label ++ ".3 encode")
+    third.destroy()
+    encoder.destroy()
+
+    let mut decoder = HpackDecoder.create(256)
+    let first_input = hex_decode(first_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let first_decoded = decoder.decode(first_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(first_decoded, response_one(), label ++ ".1 decode")
+    expect_table_size(decoder.table_size(), 222, label ++ ".1 decode")
+    let newest = decoder.dynamic_entry(62) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(newest.name.as_text() orelse "", "location")
+    let oldest = decoder.dynamic_entry(65) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(oldest.value.as_text() orelse "", "302")
+    destroy_decoded_headers(first_decoded)
+    let second_input = hex_decode(second_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let second_decoded = decoder.decode(second_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(second_decoded, response_two(), label ++ ".2 decode")
+    expect_table_size(decoder.table_size(), 222, label ++ ".2 decode")
+    destroy_decoded_headers(second_decoded)
+    let third_input = hex_decode(third_hex) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let third_decoded = decoder.decode(third_input) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    expect_decoded(third_decoded, response_three(), label ++ ".3 decode")
+    expect_table_size(decoder.table_size(), 215, label ++ ".3 decode")
+    assert_eq(decoder.table_len(), 3)
+    let cookie = decoder.dynamic_entry(62) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(cookie.name.as_text() orelse "", "set-cookie")
+    destroy_decoded_headers(third_decoded)
+    decoder.destroy()
+}
+
+fn check_dynamic_table_units() -> void {
+    assert_eq(header_field_size(HeaderField.new("custom-key", "custom-header")), 55)
+    assert_eq(header_field_size(HeaderField.new(":authority", "www.example.com")), 57)
+
+    let mut table = DynamicTable.create(110)
+    table.add(HeaderField.new("aaaaaaaaaa", "bbbbbbbbbbbb")) catch |_| { assert_eq(0, 1) }
+    table.add(HeaderField.new("cccccccccc", "dddddddddddd")) catch |_| { assert_eq(0, 1) }
+    assert_eq(table.len(), 2)
+    let newest = table.dynamic_entry(62) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(newest.name.as_text() orelse "", "cccccccccc")
+    table.add(HeaderField.new("eeeeeeeeee", "ffffffffffff")) catch |_| { assert_eq(0, 1) }
+    assert_eq(table.len(), 2)
+    let oldest = table.dynamic_entry(63) orelse {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(oldest.name.as_text() orelse "", "cccccccccc")
+    table.destroy()
+}
+
+fn main() {
+    check_integers()
+    check_huffman_primitives()
+    check_static_table()
+    check_c2_representations()
+    check_dynamic_table_units()
+
+    check_request_sequence(false,
+        "828684410f7777772e6578616d706c652e636f6d",
+        "828684be58086e6f2d6361636865",
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+        "C.3",
+    )
+    check_request_sequence(true,
+        "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+        "828684be5886a8eb10649cbf",
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+        "C.4",
+    )
+    check_response_sequence(false,
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+        "4803333037c1c0bf",
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+        "C.5",
+    )
+    check_response_sequence(true,
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+        "4883640effc1c0bf",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+        "C.6",
+    )
+    println("RFC 7541 Appendix C vectors PASS")
+}

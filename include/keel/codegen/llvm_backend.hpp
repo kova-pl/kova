@@ -1,8 +1,9 @@
 #pragma once
 
-#include "keel/ir/ir.hpp"
+#include "keel/build/options.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace keel::build { class EphemeralProbeSpec; class PathVirtualizer; struct WasmTraceSymbols; }
+namespace keel::ir { struct IrModule; }
+namespace keel::kir { class TypePool; }
 
 namespace keel::codegen {
 
@@ -74,6 +77,20 @@ struct EphemeralProbeOptions {
     std::unordered_map<std::string, ProbeArgument> arguments;
 };
 
+using build::LinkageMode;
+
+struct NativeDependencySource {
+    std::string package;
+    std::string lock_digest;
+};
+
+struct NativeDependencyLink {
+    std::filesystem::path cache_root;
+    // Loader display path -> resolved lockfile package.
+    std::unordered_map<std::string, NativeDependencySource> sources;
+    std::unordered_set<std::string> workspace_sources;
+};
+
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
 
@@ -106,7 +123,19 @@ struct CodegenOptions {
     bool instrument_wasm_trace = false;
     std::vector<CoroFrameEvidence>* coro_frame_evidence = nullptr;
     const EphemeralProbeOptions* ephemeral_probe = nullptr;
+    LinkageMode linkage = LinkageMode::Auto;
+    std::vector<std::string> rpaths{};
+    std::string shared_install_name{};
+    bool use_mold = false;
+    bool merge_package_archives = false;
+    const NativeDependencyLink* native_dependencies = nullptr;
+    const std::unordered_set<std::string>* native_dylib_symbols = nullptr;
 };
+
+// Native KIR entry point for the self-hosted driver. Older C ABI entry points
+// retain their default options so the checked-in bootstrap seed still works.
+int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
+                        const char* libraries, bool retain_debug_object, const CodegenOptions& options);
 
 struct CodegenTimings {
     double llvm_lower_us = 0;
@@ -155,7 +184,7 @@ struct KirSourceLocationTable {
 
 // Parses a KIR module. `locations` optionally receives the `@file` / `@loc`
 // metadata emitted by Stage-1 under KEEL_KIR_LOCS=1.
-[[nodiscard]] bool deserialize_kir_module(std::string_view text, sema::TypePool& types,
+[[nodiscard]] bool deserialize_kir_module(std::string_view text, kir::TypePool& types,
                                           ir::IrModule& module, std::string& error,
                                           KirSourceLocationTable* locations = nullptr,
                                           KirModuleContracts* contracts = nullptr);
@@ -186,6 +215,9 @@ public:
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();
+    [[nodiscard]] static std::string shared_runtime_library();
+    [[nodiscard]] static std::string shared_library_suffix();
+    [[nodiscard]] static bool wants_dynamic_runtime(const CodegenOptions& opts) noexcept;
     [[nodiscard]] static int run_executable(const std::string& path, std::string& error_out);
 
     // Optimized executables link automatic crash capture when line tables
@@ -210,6 +242,17 @@ public:
                                                   const std::string& lib_path,
                                                   std::string& error_out,
                                                   const std::vector<std::string>& extra_libs = {});
+
+    [[nodiscard]] static bool link_shared_library(const std::string& obj_path,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs,
+                                                  const CodegenOptions& opts);
+    [[nodiscard]] static bool link_shared_library(const std::vector<std::string>& obj_paths,
+                                                  const std::string& lib_path,
+                                                  std::string& error_out,
+                                                  const std::vector<std::string>& extra_libs,
+                                                  const CodegenOptions& opts);
 
     [[nodiscard]] static bool link_wasm(const std::vector<std::string>& obj_paths,
                                         const std::string& out_path, std::string& error_out,

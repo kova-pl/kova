@@ -6,7 +6,7 @@ import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
-extern "c" fn memmove(dst: i64, src: String, bytes: usize) -> String
+@no_alloc @no_suspend extern "c" fn memmove(dst: i64, src: String, bytes: usize) -> String
 
 pub struct ErrReport {
     pub code: String,
@@ -39,7 +39,11 @@ impl ErrReport {
 
 // The success arm forwards the payload without assembling any context.
 @pure
-pub fn map_ctx[T](move res: Result[T, ErrReport], key: String, val: String) -> Result[T, ErrReport] {
+pub fn map_ctx[T](
+    move res: Result[T, ErrReport],
+    key: String,
+    val: String,
+) -> Result[T, ErrReport] {
     return match res {
         Ok(_) => res,
         Err(report) => Err(report.with_ctx(key, val)),
@@ -89,26 +93,42 @@ impl AnyError {
     }
 
     pub fn coded(code: String, message: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message) }) }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(
+            code,
+            message,
+        ) }) }
     }
 
     pub fn from_report(report: ErrReport) -> AnyError {
         // Preserve flattened legacy fields verbatim, including embedded commas.
         return AnyError {
-            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text) }),
+            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(
+                report.code,
+                report.message,
+                report.context_text,
+            ) }),
         }
     }
 
-    pub fn context(self, message: String) -> AnyError {
+    pub fn context (self, message: String) -> AnyError {
         return self.context_coded("ERR", message)
     }
 
     pub fn context_coded(self, code: String, message: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(self.handle.raw(), code, message) }) }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(
+            self.handle.raw(),
+            code,
+            message,
+        ) }) }
     }
 
     pub fn with_field(self, key: String, val: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(self.handle.raw(), key, val, false) }) }
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(
+            self.handle.raw(),
+            key,
+            val,
+            false,
+        ) }) }
     }
 
     pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle.raw()) } }
@@ -143,11 +163,15 @@ pub fn bail(code: String, message: String) -> AnyError {
 pub fn err_ctx[T](move res: Result[T, AnyError], message: String) -> Result[T, AnyError] {
     return match res {
         Ok(_) => res,
-        Err(error) => Err(error.context(message)),
+        Err(error) => Err(error.context (message)),
     }
 }
 
-pub fn err_field[T](move res: Result[T, AnyError], key: String, val: String) -> Result[T, AnyError] {
+pub fn err_field[T](
+    move res: Result[T, AnyError],
+    key: String,
+    val: String,
+) -> Result[T, AnyError] {
     return match res {
         Ok(_) => res,
         Err(error) => Err(error.with_field(key, val)),
@@ -250,7 +274,8 @@ impl ErrorManager for ServiceErrMgr {
         err_mgr_store(self.state.raw(), ErrMgrState {
             traps: state.traps + 1,
             last: next,
-        })
+        },
+        )
         return TrapAction.IsolateTask
     }
 
@@ -289,7 +314,8 @@ impl ErrorManager for StrictErrMgr {
         err_mgr_store(self.state.raw(), ErrMgrState {
             traps: state.traps + 1,
             last: next,
-        })
+        },
+        )
         return TrapAction.Propagate
     }
 
@@ -306,7 +332,12 @@ struct ErrMgrBridge {
     manager: dyn ErrorManager,
 }
 
-fn err_trap_dispatch(bridge_address: i64, kind: String, message: String, holding_shared_lock: i64) -> i64 {
+fn err_trap_dispatch(
+    bridge_address: i64,
+    kind: String,
+    message: String,
+    holding_shared_lock: i64,
+) -> i64 {
     let bridge = unsafe { ptr_load[ErrMgrBridge](bridge_address, 0) }
     let action = bridge.manager.on_trap(message)
     return trap_action_code(action)
@@ -324,7 +355,8 @@ pub fn __close_error_manager(bridge_address: i64) -> void {
 }
 
 pub fn __trap_dispatch(bridge_address: i64, kind: String, message: String,
-    holding_shared_lock: i64) -> i64 {
+    holding_shared_lock: i64,
+) -> i64 {
     return err_trap_dispatch(bridge_address, kind, message, holding_shared_lock)
 }
 
@@ -379,6 +411,145 @@ impl ErrorManagerV1 for StrictErrMgr {
     }
 }
 
+pub enum ErrorDomain {
+    Ops,
+    Business,
+    Security,
+    Client,
+}
+
+pub trait DomainError {
+    @no_suspend
+    pub fn error_domain(self) -> ErrorDomain
+    @no_suspend
+    pub fn error_code(self) -> String
+    pub fn error_message(self) -> String
+}
+
+@pure @no_alloc @no_suspend
+fn trap_kind_code(kind: TrapKind) -> i32 {
+    return match kind {
+        TrapKind.QuotaExceeded => 1,
+        TrapKind.BoundsOutOfRange => 2,
+        TrapKind.ArithmeticOverflow => 3,
+        TrapKind.DivByZero => 4,
+        TrapKind.PoisonedLock => 5,
+        TrapKind.ReentrantIter => 6,
+        TrapKind.IslandViolation => 7,
+        TrapKind.ExplicitPanic => 8,
+        TrapKind.RuntimeTrap => 0,
+    }
+}
+
+struct PolicyErrState {
+    traps: i64,
+    last_kind: i32,
+    isolate_tasks: bool,
+    msg_buf: i64,
+    last: String,
+}
+
+@no_alloc @no_suspend
+fn policy_err_state(address: i64) -> PolicyErrState {
+    return unsafe { ptr_load[PolicyErrState](address, 0) }
+}
+
+@no_alloc @no_suspend
+fn policy_err_store(address: i64, state: PolicyErrState) -> void {
+    unsafe { ptr_store[PolicyErrState](address, 0, state) }
+}
+
+fn new_policy_err_state(isolate_tasks: bool) -> i64 {
+    let address = __alloc_state(sizeof[PolicyErrState]())
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    let msg_buf = __alloc_state(256)
+    assert_eq(if msg_buf != 0 { 1 } else { 0 }, 1)
+    unsafe { ptr_store[u8](msg_buf, 0, 0 as u8) }
+    policy_err_store(address, PolicyErrState {
+        traps: 0,
+        last_kind: 0,
+        isolate_tasks: isolate_tasks,
+        msg_buf: msg_buf,
+        last: "",
+    },
+    )
+    return address
+}
+
+// Pure v1.0 ErrorManagerV1 without legacy `on_trap`: mounts via 16B stack
+// evidence frames (`with (err: mgr)`), keeps outer expression types transparent,
+// permits coroutine suspension in the body, and snapshots traps with zero malloc.
+pub struct PolicyErrMgr {
+    state: OpaqueHandle[PolicyErrState],
+}
+
+impl PolicyErrMgr {
+    pub fn service() -> PolicyErrMgr {
+        return PolicyErrMgr { state: OpaqueHandle[PolicyErrState].from_raw(new_policy_err_state(true)) }
+    }
+
+    pub fn strict() -> PolicyErrMgr {
+        return PolicyErrMgr { state: OpaqueHandle[PolicyErrState].from_raw(new_policy_err_state(false)) }
+    }
+
+    @no_alloc @no_suspend
+    pub fn trap_count(self) -> i64 {
+        return policy_err_state(self.state.raw()).traps
+    }
+
+    // Copies the message into a String that can outlive the manager. Long
+    // messages allocate in the current text arena.
+    @no_suspend
+    pub fn last_trap(self) -> String {
+        let message = policy_err_state(self.state.raw()).last
+        return byte_slice_raw(message, 0, unsafe { keel_str_byte_len(message) })
+    }
+
+    @no_alloc @no_suspend
+    pub fn last_trap_kind(self) -> Option[TrapKind] {
+        let state = policy_err_state(self.state.raw())
+        if state.traps <= 0 {
+            return None
+        }
+        return Some(trap_kind(state.last_kind))
+    }
+
+    pub fn destroy(self) -> void {
+        let state = policy_err_state(self.state.raw())
+        __free_state(state.msg_buf)
+        __free_state(self.state.raw())
+    }
+}
+
+impl ErrorManagerV1 for PolicyErrMgr {
+    @no_alloc @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        let state = policy_err_state(self.state.raw())
+        let raw_len = unsafe { keel_str_byte_len(info.message) }
+        let len = if raw_len > 255 { 255 } else if raw_len > 0 { raw_len } else { 0 }
+        let mut snapshot = ""
+        if len > 0 {
+            unsafe { ptr_store[u8](state.msg_buf, len, 0 as u8) }
+            snapshot = unsafe { memmove(state.msg_buf, info.message, len as usize) }
+        }
+        policy_err_store(self.state.raw(), PolicyErrState {
+            traps: state.traps + 1,
+            last_kind: trap_kind_code(info.kind),
+            isolate_tasks: state.isolate_tasks,
+            msg_buf: state.msg_buf,
+            last: snapshot,
+        },
+        )
+        if holding_shared_lock || info.holding_shared_lock {
+            return TrapDecision.PoisonAndAbort
+        }
+        if state.isolate_tasks {
+            return TrapDecision.IsolateTask
+        }
+        return TrapDecision.AbortProcess
+    }
+}
+
 // Mirrors keel_trap_info_t. Keep the numeric codes at the C ABI boundary.
 @repr(.c)
 struct NativeTrapInfo {
@@ -390,8 +561,10 @@ struct NativeTrapInfo {
 }
 
 extern "c" fn keel_rt_isolate_call(entry: i64, arg: i64,
-    decide: i64, decide_ctx: i64, result_out: i64, trap_out: i64) -> bool
+    decide: i64, decide_ctx: i64, result_out: i64, trap_out: i64,
+) -> bool
 
+@pure @no_alloc @no_suspend
 fn trap_kind(code: i32) -> TrapKind {
     return match code {
         1 => TrapKind.QuotaExceeded,
@@ -468,7 +641,7 @@ pub fn isolate[T: ModeCrossing](body: fn() -> T) -> Result[T, TrapInfo] {
     let frame = __alloc_state(sizeof[dyn IsolationBody]())
     assert_msg(frame != 0, "cannot allocate isolation frame")
     defer __free_state(frame)
-    let storage = ArenaMgr.create(65536)
+    let storage = ArenaMgr.create(256)
     defer storage.destroy()
     let call: dyn IsolationBody = new(storage) IsolationCall[T] { body: body, result: result }
     unsafe { ptr_store[dyn IsolationBody](frame, 0, call) }

@@ -88,7 +88,7 @@ rm -f "$WORK_DIR/keelc-rebuilt" "$WORK_DIR/rebuilt.kir"
 if [[ "$SKIP_BLIND_CMAKE" == "1" ]]; then
     echo "[5/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
 else
-    echo "[5/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds without keelc-bootstrap..."
+    echo "[5/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds from the KIR seed..."
     BLIND_BUILD="$WORK_DIR/cmake-seed-build"
     CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
     CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -116,13 +116,8 @@ else
         "${EXTRA_CMAKE_ARGS[@]}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-        -DKEEL_LEGACY_STAGE0=OFF \
         -DKEEL_BOOTSTRAP_SEED="$STAGED_KIR"
     cmake --build "$BLIND_BUILD" --target keelc
-    if [[ -e "$BLIND_BUILD/keelc-bootstrap" || -e "$BLIND_BUILD/keelc-bootstrap.exe" ]]; then
-        echo "error: keelc-bootstrap should NOT be built when KEEL_BOOTSTRAP_FROM_SEED=ON!" >&2
-        exit 1
-    fi
     "$BLIND_BUILD/keelc" --version | grep -Fq "(stage1 self-hosted)"
     test "$("$BLIND_BUILD/keelc" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
 fi

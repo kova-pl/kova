@@ -1,6 +1,7 @@
 #include "native_build.hpp"
 
 #include "keel/build/options.hpp"
+#include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/runtime/rt_os_crypto.h"
@@ -322,7 +323,7 @@ struct NativeBuild::State {
 NativeBuild::NativeBuild(const fs::path& root, fs::path cache, build::StepDag graph, build::BuildEvalResult result,
                          Compile compile)
     : dag(std::move(graph)), evaluation(std::move(result)), root_(fs::absolute(root).lexically_normal()),
-      cache_(cache.empty() ? root_ / ".keel-cache/native" : fs::absolute(cache)), compile_(std::move(compile)) {}
+      cache_(cache.empty() ? build::resolve_cache_zones(root_).local_cache / "native" : fs::absolute(cache)), compile_(std::move(compile)) {}
 
 NativeBuild::~NativeBuild() = default;
 
@@ -447,7 +448,7 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
     const auto host = native_host_target();
     const std::string triple = target.empty() ? host : std::string(target);
     const auto cache = project_root.empty() ? fs::absolute(global_cache) / "native"
-                                            : project_root / ".keel-cache/native";
+                                            : build::resolve_cache_zones(project_root).local_cache / "native";
     std::map<fs::path, std::set<fs::path>> dependency_sources;
     for (const auto& path : loaded_paths) {
         const auto overlay = project.overlay_sources.find(fs::path(path).make_preferred().string());
