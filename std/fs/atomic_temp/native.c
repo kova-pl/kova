@@ -57,7 +57,9 @@ struct atomic_file {
     struct cleanup_node cleanup;
     struct staging_directory staging;
     int fd;
+    int root_fd;
     int parent_fd;
+    char *parent_path;
     int64_t offset;
     dev_t stage_dev;
     ino_t stage_ino;
@@ -389,16 +391,9 @@ static int make_staging_directory(int parent, const char *destination,
 }
 
 struct split_path {
-    char *storage;
-    const char *parent;
+    char *parent;
     char name[NAME_MAX + 1];
 };
-
-static void split_path_destroy(struct split_path *path) {
-    free(path->storage);
-    path->storage = NULL;
-    path->parent = NULL;
-}
 
 static int split_destination(const char *path, int64_t length, struct split_path *out) {
     if (!path || length <= 0 || length >= PATH_MAX) return fail_status(ENAMETOOLONG);
@@ -442,18 +437,46 @@ static int split_destination(const char *path, int64_t length, struct split_path
     char *slash = strrchr(normalized, '/');
     if (slash) {
         *slash = '\0';
-        out->parent = normalized;
-        if (strlen(slash + 1) > NAME_MAX) {
-            free(normalized);
-            return fail_status(ENAMETOOLONG);
-        }
         memcpy(out->name, slash + 1, strlen(slash + 1) + 1);
+        out->parent = normalized;
     } else {
-        out->parent = ".";
         memcpy(out->name, normalized, output + 1);
+        free(normalized);
     }
-    out->storage = normalized;
     return 0;
+}
+
+static int resolve_private_parent(int root, char *path) {
+    if (verify_private_directory(root) < 0) return -1;
+    if (!path) return dup_cloexec(root);
+
+    // Check each directory before using it to resolve the next component.
+    int parent = root;
+    for (char *component = path;;) {
+        char *slash = strchr(component, '/');
+        int access = O_RDONLY;
+        if (slash) {
+            *slash = '\0';
+#if defined(__linux__)
+            access = O_PATH;
+#elif defined(__APPLE__)
+            access = O_SEARCH;
+#endif
+        }
+        int child = resolve_directory(parent, component, access);
+        int error = errno;
+        if (parent != root) close(parent);
+        if (slash) *slash = '/';
+        if (child < 0) return fail_status(error);
+        if (verify_private_directory(child) < 0) {
+            error = errno;
+            close(child);
+            return fail_status(error);
+        }
+        if (!slash) return child;
+        parent = child;
+        component = slash + 1;
+    }
 }
 
 static int atomic_file_cleanup_stage(struct atomic_file *file) {
@@ -580,6 +603,8 @@ static int atomic_file_release(struct atomic_file *file) {
     int staging_error = staging_directory_release(file->parent_fd, &file->staging);
     if (error == 0) error = staging_error;
     close_fd(&file->parent_fd);
+    close_fd(&file->root_fd);
+    free(file->parent_path);
     cleanup_retire(&file->cleanup);
     free(file);
     return error;
@@ -649,30 +674,34 @@ static int64_t atomic_file_create(int64_t root_fd, const char *destination,
     int status = split_destination(destination, length, &path);
     if (status != 0) return status;
 
-    int parent = strcmp(path.parent, ".") == 0
-        ? dup_cloexec((int)root_fd)
-        : resolve_directory((int)root_fd, path.parent, O_RDONLY);
-    split_path_destroy(&path);
-    if (parent < 0) return fail(errno);
-    if (verify_private_directory(parent) < 0) {
+    int parent = resolve_private_parent((int)root_fd, path.parent);
+    if (parent < 0) {
         int error = errno;
-        close(parent);
+        free(path.parent);
         return fail(error);
     }
 
     struct atomic_file *file = calloc(1, sizeof(*file));
     if (!file) {
         close(parent);
+        free(path.parent);
         return fail(ENOMEM);
     }
     file->fd = -1;
     file->staging.fd = -1;
+    file->root_fd = -1;
     file->parent_fd = parent;
+    file->parent_path = path.parent;
     memcpy(file->destination, path.name, strlen(path.name) + 1);
 
     int error = 0;
+    if (path.parent) {
+        file->root_fd = dup_cloexec((int)root_fd);
+        if (file->root_fd < 0) error = errno;
+    }
 #if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
-    error = __atomic_exchange_n(&force_stage_error, 0, __ATOMIC_ACQ_REL);
+    if (error == 0)
+        error = __atomic_exchange_n(&force_stage_error, 0, __ATOMIC_ACQ_REL);
 #endif
     if (error == 0)
         error = make_staging_directory(parent, file->destination, &file->staging);
@@ -699,6 +728,8 @@ static int64_t atomic_file_create(int64_t root_fd, const char *destination,
     }
     (void)staging_directory_release(parent, &file->staging);
     close(parent);
+    close_fd(&file->root_fd);
+    free(file->parent_path);
     free(file);
     return fail(error);
 }
@@ -779,10 +810,26 @@ int32_t keel_atomic_temp_file_flush(int64_t handle) {
     return keel_atomic_temp_file_sync(handle);
 }
 
+static int verify_destination_parent(struct atomic_file *file) {
+    if (!file->parent_path) return verify_private_directory(file->parent_fd);
+
+    int resolved = resolve_private_parent(file->root_fd, file->parent_path);
+    if (resolved < 0) return -1;
+    struct stat held;
+    struct stat current;
+    int error = 0;
+    if (fstat(file->parent_fd, &held) < 0 || fstat(resolved, &current) < 0)
+        error = errno;
+    else if (!same_inode(&held, &current))
+        error = ESTALE;
+    close(resolved);
+    return error == 0 ? 0 : fail_status(error);
+}
+
 static int publish_file(struct atomic_file *file) {
     int status = sync_file(file);
     if (status != 0) return status;
-    if (verify_private_directory(file->parent_fd) < 0) return fail_status(errno);
+    if (verify_destination_parent(file) < 0) return fail_status(errno);
     if (verify_private_directory(file->staging.fd) < 0) return fail_status(errno);
 
     // Resolve the source relative to the held staging directory. Replacing

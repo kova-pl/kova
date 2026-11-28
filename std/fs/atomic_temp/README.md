@@ -38,16 +38,19 @@ parent components, terminal dots, NUL bytes, empty paths, and overlong
 components are rejected. Every parent component is resolved beneath the held
 root without following symlinks or crossing a mount.
 
-An atomic destination's immediate parent and a temporary directory's root
-must be owned by the effective user and deny group and other writes. Use a
-filesystem that enforces POSIX ownership and mode bits. On macOS the parents
-must have no extended ACL entries and the volume must enforce ownership. The
-bridge checks the held directory descriptors and returns `PermissionDenied`
-for shared writable locations. To work under a shared location such as
-`/tmp`, pass a private subdirectory as the root.
+For an atomic file, the root and every directory from it through the
+destination's parent must be owned by the effective user and deny group and
+other writes. A temporary directory's root has the same requirement. Use a
+filesystem that enforces POSIX ownership and mode bits. On macOS these
+directories must have no extended ACL entries and the volume must enforce
+ownership. The bridge checks these protections before staging and returns
+`PermissionDenied` for shared writable locations. Before an atomic file
+commit it rechecks the directory chain from the held root and verifies that
+the destination parent still resolves to the held directory. To work under
+a shared location such as `/tmp`, pass a private subdirectory as the root.
 
-Keep those permissions in place while handles are live. The bridge assumes
-that processes with the same effective UID and privileged processes cooperate.
+Keep these protections in place for the lifetime of each handle. The bridge
+assumes that processes with the same effective UID and privileged processes cooperate.
 A same-UID process with filesystem access can enter a `0700` workspace or
 replace its entry during setup. Treat any untrusted process as a separate
 security principal or confine its filesystem access with an OS sandbox.

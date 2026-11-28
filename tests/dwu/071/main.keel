@@ -334,14 +334,44 @@ fn expect_temp_create_error(
 }
 
 fn check_private_namespace(root: String) -> Result[void, FsError] {
-    try fixture_mkdir(root, "shared")
+    try fixture_mkdir(root, "shared/private")
     try fixture_write(root, "shared/target.txt", "untouched")
     let shared = root ++ "/shared"
     assert_eq(unsafe { chmod(shared, 511) }, 0)
     try expect_atomic_create_error(root, "shared/target.txt", FsError.PermissionDenied)
+    try expect_atomic_create_error(root, "shared/private/target.txt", FsError.PermissionDenied)
+    try expect_atomic_create_error(shared, "private/target.txt", FsError.PermissionDenied)
     try expect_temp_create_error(shared, "temp", FsError.PermissionDenied)
-    assert_eq(try directory_entry_count(shared), 1)
+    assert_eq(try directory_entry_count(shared), 2)
+    assert_eq(try directory_entry_count(shared ++ "/private"), 0)
     assert_eq(try read_text(root, "shared/target.txt", 64), "untouched")
+    return Ok(void)
+}
+
+fn check_ancestor_change_before_commit(root: String) -> Result[void, FsError] {
+    try fixture_mkdir(root, "boundary/ancestor/parent")
+    let boundary = root ++ "/boundary"
+    let ancestor = boundary ++ "/ancestor"
+    let destination = "ancestor/parent/target.txt"
+    try fixture_write(boundary, destination, "untouched")
+
+    let mut shared = try staged_from_capability(boundary, destination)
+    defer shared.destroy()
+    try shared.write_str("new")
+    assert_eq(unsafe { chmod(ancestor, 511) }, 0)
+    expect_error(shared.commit(), FsError.PermissionDenied)
+    assert_eq(unsafe { chmod(ancestor, 448) }, 0)
+
+    let mut moved = try staged_from_capability(boundary, destination)
+    defer moved.destroy()
+    try moved.write_str("new")
+    let relocated = root ++ "/relocated"
+    assert_eq(unsafe { rename(ancestor, relocated) }, 0)
+    try fixture_mkdir(boundary, "ancestor/parent")
+    expect_error(moved.commit(), FsError.Io)
+    assert_eq(try read_text(root, "relocated/parent/target.txt", 64), "untouched")
+    assert_eq(try directory_entry_count(relocated ++ "/parent"), 1)
+    assert_eq(try directory_entry_count(ancestor ++ "/parent"), 0)
     return Ok(void)
 }
 
@@ -497,6 +527,7 @@ fn run(root: String, outside: String) -> Result[void, FsError] {
     try check_partial_write_failure(root)
     try check_stage_permission_failure(root)
     try check_private_namespace(root)
+    try check_ancestor_change_before_commit(root)
     try check_path_validation(root)
     try check_root_capability_lifetime(root)
     try check_temp_dir_teardown(root, outside)
