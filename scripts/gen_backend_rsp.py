@@ -15,12 +15,15 @@ INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGN
 LINK_OPTION_ARGS = {"-L", "-l", "-F", "-framework", "-weak_framework", "-rpath", "-Xlinker"}
 EXECUTABLE_OPTION_ARGS = {
     "-o", "--output", "-arch", "-isysroot", "-syslibroot", "-dynamic-linker",
-    "--dynamic-linker", "-install_name", "--out-implib", "-Map",
+    "--dynamic-linker", "-install_name", "--out-implib", "-Map", "-e", "--entry",
+    "-m", "--emulation", "--subsystem",
 }
 EXECUTABLE_FLAGS = {
     "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-rdynamic",
     "-headerpad_max_install_names", "-search_paths_first", "-s", "--strip-all", "--strip-debug",
+    "--export-dynamic", "-dead_strip", "-execute",
 }
+DIRECTORY_OPTIONS = {"-L", "-F", "--library-path"}
 
 
 def split_command(command):
@@ -99,9 +102,20 @@ def linker_arguments(raw, build_dir):
         elif arg == "-platform_version":
             for _ in range(3):
                 next(arguments)
-        elif arg in EXECUTABLE_FLAGS or arg.startswith(("/OUT:", "/out:", "/PDB:", "/pdb:",
-                "/IMPLIB:", "/implib:", "--output=", "--dynamic-linker=", "--out-implib=", "-Map=")):
+        elif arg in EXECUTABLE_FLAGS or arg.lower().startswith((
+            "/out:", "/pdb:", "/implib:", "/entry:", "/subsystem:", "/machine:",
+        )) or arg.startswith((
+            "--output=", "--dynamic-linker=", "--out-implib=", "-Map=", "--entry=",
+            "--emulation=", "--subsystem=",
+        )):
             continue
+        elif arg in DIRECTORY_OPTIONS:
+            yield arg
+            yield str(build_dir / next(arguments))
+        elif arg.startswith(("-L", "-F")):
+            yield arg[:2] + str(build_dir / arg[2:])
+        elif arg.startswith("--library-path="):
+            yield "--library-path=" + str(build_dir / arg.split("=", 1)[1])
         elif arg in LINK_OPTION_ARGS:
             yield arg
             yield next(arguments)
