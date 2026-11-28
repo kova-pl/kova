@@ -187,13 +187,35 @@ int64_t keel_host_open(const char* path, uint64_t flags, uint64_t mode) {
     } else {
         disposition = OPEN_EXISTING;
     }
+    const int truncate_append =
+        (flags & (KEEL_HOST_OPEN_APPEND | KEEL_HOST_OPEN_TRUNCATE)) ==
+            (KEEL_HOST_OPEN_APPEND | KEEL_HOST_OPEN_TRUNCATE) &&
+        !(flags & KEEL_HOST_OPEN_EXCLUSIVE);
+    if (truncate_append) {
+        disposition = flags & KEEL_HOST_OPEN_CREATE ? OPEN_ALWAYS : OPEN_EXISTING;
+    }
     HANDLE handle = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
-    free(wide);
     if (handle == INVALID_HANDLE_VALUE) {
         set_windows_error("open");
+        free(wide);
         return -1;
     }
+    if (truncate_append) {
+        HANDLE truncator =
+            CreateFileW(wide, GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD error = truncator == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (truncator != INVALID_HANDLE_VALUE) CloseHandle(truncator);
+        if (error != ERROR_SUCCESS) {
+            CloseHandle(handle);
+            free(wide);
+            set_windows_error_code("open", error);
+            return -1;
+        }
+    }
+    free(wide);
     if (flags & KEEL_HOST_OPEN_APPEND) {
         LARGE_INTEGER end = {0};
         if (!SetFilePointerEx(handle, end, NULL, FILE_END)) {

@@ -334,9 +334,11 @@ int main(int argc, char** argv) {
     char file[1200];
     char renamed[1200];
     char link_path[1200];
+    char append_path[1200];
     snprintf(file, sizeof(file), "%s/file.txt", root);
     snprintf(renamed, sizeof(renamed), "%s/renamed.txt", root);
     snprintf(link_path, sizeof(link_path), "%s/link.txt", root);
+    snprintf(append_path, sizeof(append_path), "%s/append.txt", root);
 
     int64_t handle = keel_host_open(file, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
                                               KEEL_HOST_OPEN_TRUNCATE,
@@ -367,6 +369,36 @@ int main(int argc, char** argv) {
     check(strcmp(rest, "llo") == 0, "read reaches the end of the content");
     check(handle >= 0 && keel_host_read(handle, rest, sizeof(rest)) == 0, "read reports EOF");
     check(handle >= 0 && keel_host_close(handle) == 0, "read handle closes");
+
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_CREATE |
+                                             KEEL_HOST_OPEN_TRUNCATE,
+                            0644);
+    check(handle >= 0 && keel_host_write(handle, "first", 5) == 5, "append test creates a file");
+    check(handle >= 0 && keel_host_close(handle) == 0, "append test closes its first handle");
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_APPEND, 0);
+    check(handle >= 0 && keel_host_write(handle, " second", 7) == 7, "append writes at EOF");
+    check(handle >= 0 && keel_host_close(handle) == 0, "append test closes its append handle");
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_READ, 0);
+    char append_contents[64] = {0};
+    check(handle >= 0 && read_all(handle, append_contents, sizeof(append_contents)) == 12,
+          "append test reads the appended file");
+    check(strcmp(append_contents, "first second") == 0, "append preserves the existing content");
+    check(handle >= 0 && keel_host_close(handle) == 0, "append test closes its read handle");
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_WRITE | KEEL_HOST_OPEN_APPEND |
+                                             KEEL_HOST_OPEN_TRUNCATE,
+                            0);
+    check(handle >= 0, "append and truncate can be combined");
+    check(handle >= 0 && keel_host_write(handle, "reset", 5) == 5,
+          "append and truncate writes to the empty file");
+    check(handle >= 0 && keel_host_close(handle) == 0,
+          "append and truncate closes its handle");
+    handle = keel_host_open(append_path, KEEL_HOST_OPEN_READ, 0);
+    memset(append_contents, 0, sizeof(append_contents));
+    check(handle >= 0 && read_all(handle, append_contents, sizeof(append_contents)) == 5,
+          "append and truncate reads back the replacement");
+    check(strcmp(append_contents, "reset") == 0, "append and truncate discards old content");
+    check(handle >= 0 && keel_host_close(handle) == 0,
+          "append and truncate closes its read handle");
 
     int64_t directory = keel_host_opendir(root);
     check(directory >= 0, "opendir opens the root");
@@ -491,6 +523,7 @@ int main(int argc, char** argv) {
 #endif
 
     remove_path(link_path);
+    remove_path(append_path);
     remove_path(renamed);
     check(keel_host_unlink(renamed) < 0, "unlink reports a missing file");
     check(keel_host_rmdir(nested) == 0, "rmdir removes the nested directory");
