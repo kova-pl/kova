@@ -391,10 +391,19 @@ class InvariantCandidateTests(unittest.TestCase):
         result, = [report["result"] for report in hunt_concurrency(capture)]
         self.assertEqual(result["status"], "witness")
         self.assertEqual(result["reason"], "close_before_send")
-        source = synthesize_channel_close_regression_test("send", "close", payload=-7)
+        witness = result["evidence"]["witness"]
+        self.assertEqual([event["id"] for event in witness["events"]], ["close", "send"])
+        source = synthesize_channel_close_regression_test(witness, payload=-7)
+        self.assertLess(source.index("channel.close()"), source.index("let sent"))
+        self.assertIn("Err(SyncErr.Closed) => 1", source)
         run = run_keel_test(source)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("[PASS] channel close preserves", run.stdout)
+        self.assertIn("[PASS] channel close witness preserves", run.stdout)
+
+    def test_channel_regression_rejects_a_non_witness_order(self):
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            synthesize_channel_close_regression_test(
+                "send", "close", witness_order=["send", "send"])
 
 
 def event(event_id, task, seq, kind, obj=None, peer=None):

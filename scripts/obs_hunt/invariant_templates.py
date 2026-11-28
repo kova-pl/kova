@@ -601,12 +601,42 @@ def synthesize_keel_regression_test(
 
 
 def synthesize_channel_close_regression_test(
-    send_event_id: str,
-    close_event_id: str,
+    send_event_id: Any,
+    close_event_id: Optional[str] = None,
     *,
+    witness_order: Optional[Sequence[str]] = None,
     payload: int = 42,
 ) -> str:
-    """Emit a runnable Keel check for the synthetic channel-close protocol."""
+    """Emit a runnable Keel check in the selected channel witness order.
+
+    ``send_event_id`` may be the witness record returned in ResultV1 evidence,
+    an ordered sequence of witness events, or the legacy send event ID. When
+    only legacy IDs are supplied, the modeled close-before-send order is used.
+    """
+    if isinstance(send_event_id, dict):
+        events = send_event_id.get("events")
+        if close_event_id is not None or not isinstance(events, list):
+            raise ValueError("channel regression witness needs an event list")
+        witness_order = [event.get("id") for event in events]
+        send_ids = [event.get("id") for event in events if event.get("kind") == "channel_send"]
+        close_ids = [event.get("id") for event in events if event.get("kind") == "channel_close"]
+        if len(send_ids) != 1 or len(close_ids) != 1:
+            raise ValueError("channel regression witness needs one send and one close")
+        send_event_id, close_event_id = send_ids[0], close_ids[0]
+    elif isinstance(send_event_id, (list, tuple)):
+        if close_event_id is not None:
+            raise ValueError("channel regression witness needs one event list")
+        events = list(send_event_id)
+        if all(isinstance(event, dict) for event in events):
+            witness_order = [event.get("id") for event in events]
+            send_ids = [event.get("id") for event in events if event.get("kind") == "channel_send"]
+            close_ids = [event.get("id") for event in events if event.get("kind") == "channel_close"]
+            if len(send_ids) != 1 or len(close_ids) != 1:
+                raise ValueError("channel regression witness needs one send and one close")
+            send_event_id, close_event_id = send_ids[0], close_ids[0]
+        else:
+            witness_order = [event for event in events if isinstance(event, str)]
+
     if (not isinstance(send_event_id, str) or not send_event_id
             or not isinstance(close_event_id, str) or not close_event_id
             or send_event_id == close_event_id):
@@ -614,27 +644,37 @@ def synthesize_channel_close_regression_test(
     if type(payload) is not int or not -(2 ** 63) <= payload < 2 ** 63:
         raise ValueError("channel regression payload must be a signed 64-bit integer")
 
+    if witness_order is None:
+        witness_order = [close_event_id, send_event_id]
+    if (not all(isinstance(event_id, str) for event_id in witness_order)
+            or len(set(witness_order)) != len(witness_order)
+            or {send_event_id, close_event_id} - set(witness_order)):
+        raise ValueError("channel witness order must contain exactly one send and one close")
+
     def comment(value):
         return value.replace("\r", " ").replace("\n", " ")
 
+    channel_order = [event_id for event_id in witness_order
+                     if event_id in {send_event_id, close_event_id}]
+    send_before_close = channel_order.index(send_event_id) < channel_order.index(close_event_id)
+    expected_send = "Ok(_) => 1, Err(_) => 0" if send_before_close else "Err(SyncErr.Closed) => 1, _ => 0"
+    operations = []
+    for event_id in channel_order:
+        if event_id == close_event_id:
+            operations.append("    channel.close()")
+        else:
+            operations.extend([
+                f"    let sent = channel.send({payload})",
+                f"    assert_eq(match sent {{ {expected_send} }}, 1)",
+            ])
+    ordering = "send-before-close" if send_before_close else "close-before-send"
     return (
         "package rfc12.channel_close_regression\n\n"
-        f"// witness: {comment(send_event_id)} -> {comment(close_event_id)}\n"
+        f"// witness: {' -> '.join(comment(event_id) for event_id in witness_order)}\n"
         "import std.sync.{Channel, SyncErr}\n\n"
-        'test "channel close preserves send-before-close ordering" {\n'
+        f'test "channel close witness preserves {ordering} ordering" {{\n'
         "    let channel = Channel.create(1)\n"
         "    defer channel.destroy()\n"
-        f"    let sent = channel.send({payload})\n"
-        "    assert_eq(match sent { Ok(_) => 1, Err(_) => 0 }, 1)\n"
-        "    channel.close()\n"
-        "    let buffered = channel.recv()\n"
-        "    assert_eq(match buffered {\n"
-        f"        Ok(value) => if value == {payload} {{ 1 }} else {{ 0 }},\n"
-        "        Err(_) => 0,\n"
-        "    }, 1)\n"
-        f"    let resend = channel.send({payload})\n"
-        "    assert_eq(match resend { Err(SyncErr.Closed) => 1, _ => 0 }, 1)\n"
-        "    let closed = channel.recv()\n"
-        "    assert_eq(match closed { Err(SyncErr.Closed) => 1, _ => 0 }, 1)\n"
+        + "\n".join(operations) + "\n"
         "}\n"
     )
