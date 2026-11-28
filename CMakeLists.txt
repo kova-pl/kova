@@ -192,7 +192,7 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             set(sources ${_keel_wasm_${pack}_sources})
             set(standalone_sources ${sources})
             if(pack STREQUAL "micro")
-                list(APPEND standalone_sources src/runtime/rt_sqlite_dyn.c)
+                list(APPEND standalone_sources x/sqlite/native/rt_sqlite_dyn.c)
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${standalone_sources})
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
@@ -214,7 +214,7 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
 
         # Let the linker pull SQLite stubs into only the chunks that call them.
         keel_compile_wasm_objects(sqlite_objects "${triple}" "${directory}/pic"
-            SOURCES src/runtime/rt_sqlite_dyn.c FLAGS ${pic_flags})
+            SOURCES x/sqlite/native/rt_sqlite_dyn.c FLAGS ${pic_flags})
         keel_add_wasm_archive("sqlite_${arch}_pic" ${sqlite_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -249,7 +249,6 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_kview_vm.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
-    src/runtime/rt_sqlite_dyn.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -588,6 +587,7 @@ if(_keel_wasm_archives)
 endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY x/ DESTINATION x)
+install(DIRECTORY include/keel/runtime DESTINATION include/keel)
 
 # Tests
 enable_testing()
@@ -871,9 +871,11 @@ keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
 keel_add_runtime_test(sqlite)
+target_sources(keelc_rt_sqlite_tests PRIVATE x/sqlite/native/rt_sqlite_dyn.c)
 set_tests_properties(keelc_rt_sqlite_tests PROPERTIES SKIP_RETURN_CODE 77)
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME keelc_x_sqlite_demo COMMAND "${_keel_public_exe}" run
+        "--global-cache-dir=${CMAKE_CURRENT_BINARY_DIR}/.keel-cache"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/x_sqlite_demo.keel")
     set_tests_properties(keelc_x_sqlite_demo PROPERTIES SKIP_RETURN_CODE 77)
 endif()
