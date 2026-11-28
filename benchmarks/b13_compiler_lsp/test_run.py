@@ -64,7 +64,7 @@ def sample_report():
                 "workspace_files": 31,
                 "workspace_sloc": 1000,
                 "target_file": "src/main.keel",
-                "definition_file": "src/pkg29/pkg29.keel",
+                "definition_file": "src/pkg29.keel",
                 "target_prefix": "p29",
                 "lsp_iterations": 10,
                 "lsp_sessions": 1,
@@ -234,6 +234,20 @@ class WorkloadGenerationTest(unittest.TestCase):
                 (first / "keel.mod").read_text(),
                 (second / "keel.mod").read_text(),
             )
+
+    def test_every_package_exposes_workspace_symbol_probes(self):
+        for index in range(3):
+            text = RUN.generate_package(index, RUN.dependencies(index))
+            probes = re.findall(r"\bfn (p\d{2}_secret_bias(?:_\d+)?)\(", text)
+            self.assertEqual(len(probes), RUN.SECRET_BIAS_SYMBOLS_PER_PACKAGE)
+            self.assertEqual(len(set(probes)), RUN.SECRET_BIAS_SYMBOLS_PER_PACKAGE)
+
+    def test_workspace_packages_are_flat_for_cold_lsp_analysis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            files, main = RUN.write_workspace(root, 7)
+            self.assertEqual(main.parent, root / "src")
+            self.assertTrue(all(path.parent == root / "src" for path in files))
 
     def test_exact_stage1_sloc_definition(self):
         with tempfile.TemporaryDirectory() as temporary:
