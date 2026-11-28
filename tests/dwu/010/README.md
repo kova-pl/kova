@@ -38,6 +38,7 @@ dwu-010 tzdb transitions PASS
 - Leap-day civil resolution, POSIX-scale conversion for synthetic v1/v4
   leap records, truncation and expiration validation, and local
   gap-boundary reporting
-- Zone links, chained links, alias lookup, and sorted alias metadata
+- Zone links, chained links, the 4,096-link limit, alias lookup, and
+  sorted alias metadata
 - Duplicate zones, malformed TZif, invalid names/versions, link cycles,
   unsupported TZif versions, and unknown-zone rejection
