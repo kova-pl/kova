@@ -27,6 +27,7 @@ pub enum TzdbErr {
     DuplicateLink,
     InvalidLink,
     InvalidFooter,
+    LimitExceeded,
     UnknownZone,
     InvalidCivilTime,
     TimeOverflow,
@@ -58,6 +59,7 @@ struct PosixSpec {
     std_offset: i64,
     std_abbreviation: String,
     has_dst: bool,
+    has_rules: bool,
     dst_offset: i64,
     dst_abbreviation: String,
     start_rule: PosixDate,
@@ -74,6 +76,7 @@ fn empty_posix_spec() -> PosixSpec {
         std_offset: 0,
         std_abbreviation: "",
         has_dst: false,
+        has_rules: false,
         dst_offset: 0,
         dst_abbreviation: "",
         start_rule: empty_posix_date(),
@@ -122,8 +125,10 @@ pub struct FoldInfo {
 
 pub struct GapInfo {
     pub transition_unix_secs: i64,
-    pub before: ResolvedLocal,
-    pub after: ResolvedLocal,
+    pub before: OffsetInfo,
+    pub after: OffsetInfo,
+    pub local_start_unix_secs: i64,
+    pub local_end_unix_secs: i64,
 }
 
 pub enum LocalResolution {
@@ -416,6 +421,470 @@ fn tzif_footer(data: Bytes, cursor: i64) -> Result[String, TzdbErr] {
     return tzdb_string(data, start, end)
 }
 
+struct ParsedName {
+    value: String,
+    next: i64,
+}
+
+struct ParsedNumber {
+    value: i64,
+    next: i64,
+}
+
+struct ParsedOffset {
+    value: i64,
+    next: i64,
+}
+
+struct ParsedDateRule {
+    value: PosixDate,
+    next: i64,
+}
+
+fn posix_char(text: String, index: i64) -> i64 {
+    if index < 0 || index >= unsafe { keel_str_byte_len(text) } {
+        return -1
+    }
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn posix_error() -> TzdbErr {
+    return TzdbErr.InvalidFooter
+}
+
+fn posix_letters_end(text: String, start: i64) -> i64 {
+    let size = unsafe { keel_str_byte_len(text) }
+    let mut index = start
+    while index < size {
+        let ch = posix_char(text, index) | 32
+        if ch < 97 || ch > 122 {
+            break
+        }
+        index += 1
+    }
+    return index
+}
+
+fn parse_posix_name(text: String, start: i64) -> Result[ParsedName, TzdbErr] {
+    if start >= unsafe { keel_str_byte_len(text) } {
+        return Err(posix_error())
+    }
+    if posix_char(text, start) == 60 {
+        let close = {
+            let mut index = start + 1
+            while index < unsafe { keel_str_byte_len(text) } && posix_char(text, index) != 62 {
+                let ch = posix_char(text, index)
+                if ch < 32 || ch > 126 {
+                    return Err(posix_error())
+                }
+                index += 1
+            }
+            index
+        }
+        if close <= start + 1 || close >= unsafe { keel_str_byte_len(text) } {
+            return Err(posix_error())
+        }
+        return Ok(ParsedName { value: byte_slice_raw(text, start + 1, close), next: close + 1 })
+    }
+    let end = posix_letters_end(text, start)
+    if end - start < 3 {
+        return Err(posix_error())
+    }
+    if end - start > 64 {
+        return Err(posix_error())
+    }
+    return Ok(ParsedName { value: byte_slice_raw(text, start, end), next: end })
+}
+
+fn parse_posix_digits(text: String, start: i64, limit: i64) -> Result[ParsedNumber, TzdbErr] {
+    let mut index = start
+    let mut value = 0
+    let mut digits = 0
+    while index < unsafe { keel_str_byte_len(text) } {
+        let ch = posix_char(text, index)
+        if ch < 48 || ch > 57 {
+            break
+        }
+        if digits >= limit {
+            return Err(posix_error())
+        }
+        value = value * 10 + ch - 48
+        digits += 1
+        index += 1
+    }
+    if digits == 0 {
+        return Err(posix_error())
+    }
+    return Ok(ParsedNumber { value: value, next: index })
+}
+
+fn parse_posix_hms(text: String, start: i64) -> Result[ParsedOffset, TzdbErr] {
+    let mut index = start
+    let mut sign = 1
+    let first = posix_char(text, index)
+    if first == 43 || first == 45 {
+        if first == 45 {
+            sign = -1
+        }
+        index += 1
+    }
+    let hour_parse = try parse_posix_digits(text, index, 3)
+    index = hour_parse.next
+    let mut hour = hour_parse.value
+    let mut minute = 0
+    let mut second = 0
+    if posix_char(text, index) == 58 {
+        let minute_parse = try parse_posix_digits(text, index + 1, 2)
+        minute = minute_parse.value
+        index = minute_parse.next
+        if minute > 59 {
+            return Err(posix_error())
+        }
+        if posix_char(text, index) == 58 {
+            let second_parse = try parse_posix_digits(text, index + 1, 2)
+            second = second_parse.value
+            index = second_parse.next
+            if second > 59 {
+                return Err(posix_error())
+            }
+        }
+    }
+    if hour > 167 {
+        return Err(posix_error())
+    }
+    let magnitude = hour * 3600 + minute * 60 + second
+    return Ok(ParsedOffset { value: sign * magnitude, next: index })
+}
+
+fn parse_posix_date(text: String, start: i64) -> Result[ParsedDateRule, TzdbErr] {
+    let mut rule = empty_posix_date()
+    let ch = posix_char(text, start)
+    let mut index = start
+    if ch == 77 {
+        let month = try parse_posix_digits(text, start + 1, 2)
+        if month.value < 1 || month.value > 12 || posix_char(text, month.next) != 46 {
+            return Err(posix_error())
+        }
+        let week = try parse_posix_digits(text, month.next + 1, 1)
+        if week.value < 1 || week.value > 5 || posix_char(text, week.next) != 46 {
+            return Err(posix_error())
+        }
+        let weekday = try parse_posix_digits(text, week.next + 1, 1)
+        if weekday.value < 0 || weekday.value > 6 {
+            return Err(posix_error())
+        }
+        rule.kind = 0
+        rule.first = month.value
+        rule.second = week.value
+        rule.third = weekday.value
+        index = weekday.next
+    } else if ch == 74 {
+        let day = try parse_posix_digits(text, start + 1, 3)
+        if day.value < 1 || day.value > 365 {
+            return Err(posix_error())
+        }
+        rule.kind = 1
+        rule.first = day.value
+        index = day.next
+    } else if ch >= 48 && ch <= 57 {
+        let day = try parse_posix_digits(text, start, 3)
+        if day.value < 0 || day.value > 365 {
+            return Err(posix_error())
+        }
+        rule.kind = 2
+        rule.first = day.value
+        index = day.next
+    } else {
+        return Err(posix_error())
+    }
+
+    if posix_char(text, index) == 47 {
+        let when = try parse_posix_hms(text, index + 1)
+        if when.value < -604800 || when.value > 604800 {
+            return Err(posix_error())
+        }
+        rule.when_secs = when.value
+        index = when.next
+        let suffix = posix_char(text, index)
+        if suffix == 119 {
+            rule.basis = 0
+            index += 1
+        } else if suffix == 115 {
+            rule.basis = 1
+            index += 1
+        } else if suffix == 117 || suffix == 103 || suffix == 122 {
+            rule.basis = 2
+            index += 1
+        } else if suffix >= 97 && suffix <= 122 {
+            return Err(posix_error())
+        }
+    }
+    return Ok(ParsedDateRule { value: rule, next: index })
+}
+
+fn parse_posix_spec(text: String) -> Result[PosixSpec, TzdbErr] {
+    if unsafe { keel_str_byte_len(text) } == 0 {
+        return Ok(empty_posix_spec())
+    }
+    let std_name = try parse_posix_name(text, 0)
+    let std_offset_west = try parse_posix_hms(text, std_name.next)
+    let mut spec = empty_posix_spec()
+    spec.present = true
+    spec.std_offset = -std_offset_west.value
+    spec.std_abbreviation = std_name.value
+    let mut index = std_offset_west.next
+    if index == unsafe { keel_str_byte_len(text) } {
+        return Ok(spec)
+    }
+    let dst_name = try parse_posix_name(text, index)
+    spec.has_dst = true
+    spec.dst_abbreviation = dst_name.value
+    index = dst_name.next
+    if index == unsafe { keel_str_byte_len(text) } {
+        spec.dst_offset = spec.std_offset + 3600
+        return Ok(spec)
+    }
+    let next = posix_char(text, index)
+    if next == 43 || next == 45 {
+        let dst_offset_west = try parse_posix_hms(text, index)
+        spec.dst_offset = -dst_offset_west.value
+        index = dst_offset_west.next
+    } else if next == 44 {
+        spec.dst_offset = spec.std_offset + 3600
+    } else {
+        return Err(posix_error())
+    }
+    if posix_char(text, index) != 44 {
+        return Err(posix_error())
+    }
+    let start_rule = try parse_posix_date(text, index + 1)
+    if posix_char(text, start_rule.next) != 44 {
+        return Err(posix_error())
+    }
+    let end_rule = try parse_posix_date(text, start_rule.next + 1)
+    if end_rule.next != unsafe { keel_str_byte_len(text) } {
+        return Err(posix_error())
+    }
+    spec.start_rule = start_rule.value
+    spec.end_rule = end_rule.value
+    spec.has_rules = true
+    return Ok(spec)
+}
+
+const TZDB_RULE_MIN_YEAR: i64 = -10000
+const TZDB_RULE_MAX_YEAR: i64 = 10000
+
+fn floor_div64(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+fn floor_mod64(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    return if remainder < 0 { remainder + divisor } else { remainder }
+}
+
+fn leap_year(year: i64) -> bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn month_days(year: i64, month: i64) -> i64 {
+    return match month {
+        2 => if leap_year(year) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year }
+    let era = floor_div64(adjusted_year, 400)
+    let year_of_era = adjusted_year - era * 400
+    let march_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+fn civil_date_from_days(days: i64) -> CivilDateTime {
+    let shifted = days + 719468
+    let era = floor_div64(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 -
+        day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    return CivilDateTime { year: year, month: month, day: day, hour: 0, minute: 0, second: 0 }
+}
+
+fn weekday_from_days(days: i64) -> i64 {
+    return floor_mod64(days + 4, 7)
+}
+
+fn civil_year_from_unix_secs(secs: i64) -> i64 {
+    return civil_date_from_days(floor_div64(secs, 86400)).year
+}
+
+fn valid_civil_time(value: CivilDateTime) -> bool {
+    if value.year < -9999 || value.year > 9999 {
+        return false
+    }
+    if value.month < 1 || value.month > 12 {
+        return false
+    }
+    if value.day < 1 || value.day > month_days(value.year, value.month) {
+        return false
+    }
+    return value.hour >= 0 && value.hour <= 23 &&
+        value.minute >= 0 && value.minute <= 59 &&
+        value.second >= 0 && value.second <= 59
+}
+
+fn civil_nominal_seconds(value: CivilDateTime) -> Result[i64, TzdbErr] {
+    if !valid_civil_time(value) {
+        return Err(TzdbErr.InvalidCivilTime)
+    }
+    let days = days_from_civil(value.year, value.month, value.day)
+    let base = days.checked_mul(86400) orelse { return Err(TzdbErr.TimeOverflow) }
+    let clock = value.hour * 3600 + value.minute * 60 + value.second
+    return match base.checked_add(clock) {
+        Some(seconds) => Ok(seconds),
+        None => Err(TzdbErr.TimeOverflow),
+    }
+}
+
+fn posix_rule_day(rule: PosixDate, year: i64) -> Result[i64, TzdbErr] {
+    if rule.kind == 0 {
+        if rule.first < 1 || rule.first > 12 || rule.second < 1 ||
+            rule.second > 5 || rule.third < 0 || rule.third > 6 {
+            return Err(TzdbErr.InvalidFooter)
+        }
+        let first_day = days_from_civil(year, rule.first, 1)
+        let first_weekday = weekday_from_days(first_day)
+        let mut day = 1 + floor_mod64(rule.third - first_weekday, 7) +
+            (rule.second - 1) * 7
+        let length = month_days(year, rule.first)
+        while day > length {
+            day -= 7
+        }
+        return Ok(first_day + day - 1)
+    }
+    if rule.kind == 1 {
+        if rule.first < 1 || rule.first > 365 {
+            return Err(TzdbErr.InvalidFooter)
+        }
+        let mut day_of_year = rule.first
+        if leap_year(year) && rule.first >= 60 {
+            day_of_year += 1
+        }
+        return Ok(days_from_civil(year, 1, 1) + day_of_year - 1)
+    }
+    if rule.first < 0 || rule.first > 365 {
+        return Err(TzdbErr.InvalidFooter)
+    }
+    return Ok(days_from_civil(year, 1, 1) + rule.first)
+}
+
+fn posix_rule_instant(spec: PosixSpec, rule: PosixDate, year: i64,
+    start: bool) -> Result[i64, TzdbErr] {
+    let day = try posix_rule_day(rule, year)
+    let base = day.checked_mul(86400) orelse { return Err(TzdbErr.TimeOverflow) }
+    let local = base.checked_add(rule.when_secs) orelse { return Err(TzdbErr.TimeOverflow) }
+    let apply_offset = if rule.basis == 2 {
+        0
+    } else if rule.basis == 1 {
+        spec.std_offset
+    } else if start {
+        spec.std_offset
+    } else {
+        spec.dst_offset
+    }
+    return match local.checked_sub(apply_offset) {
+        Some(instant) => Ok(instant),
+        None => Err(TzdbErr.TimeOverflow),
+    }
+}
+
+struct PosixTransition {
+    at_unix_secs: i64,
+    is_dst: bool,
+    before_offset: i64,
+    after_offset: i64,
+}
+
+fn less_posix_transition(left: PosixTransition, right: PosixTransition) -> bool {
+    return left.at_unix_secs < right.at_unix_secs
+}
+
+fn append_posix_year(spec: PosixSpec, year: i64,
+    output: Vec[PosixTransition]) -> Result[void, TzdbErr] {
+    let start = try posix_rule_instant(spec, spec.start_rule, year, true)
+    let end = try posix_rule_instant(spec, spec.end_rule, year, false)
+    output.push(PosixTransition {
+        at_unix_secs: start,
+        is_dst: true,
+        before_offset: spec.std_offset,
+        after_offset: spec.dst_offset,
+    })
+    output.push(PosixTransition {
+        at_unix_secs: end,
+        is_dst: false,
+        before_offset: spec.dst_offset,
+        after_offset: spec.std_offset,
+    })
+    return Ok(void)
+}
+
+fn posix_transitions(spec: PosixSpec, year: i64) -> Result[Vec[PosixTransition], TzdbErr] {
+    if year <= TZDB_RULE_MIN_YEAR || year >= TZDB_RULE_MAX_YEAR {
+        return Err(TzdbErr.TimeOverflow)
+    }
+    let output = Vec[PosixTransition].with_capacity(6)
+    errdefer output.destroy()
+    try append_posix_year(spec, year - 1, output)
+    try append_posix_year(spec, year, output)
+    try append_posix_year(spec, year + 1, output)
+    output.sort_by(less_posix_transition)
+    return Ok(output)
+}
+
+fn posix_offset_info(spec: PosixSpec, is_dst: bool) -> OffsetInfo {
+    return OffsetInfo {
+        utc_offset: if is_dst { spec.dst_offset } else { spec.std_offset },
+        is_dst: is_dst,
+        abbreviation: if is_dst { spec.dst_abbreviation } else { spec.std_abbreviation },
+    }
+}
+
+fn posix_offset_at(spec: PosixSpec, unix_secs: i64) -> Result[OffsetInfo, TzdbErr] {
+    if !spec.present {
+        return Err(TzdbErr.InvalidFooter)
+    }
+    if !spec.has_dst || !spec.has_rules {
+        return Ok(posix_offset_info(spec, false))
+    }
+    let year = civil_year_from_unix_secs(unix_secs)
+    let transitions = try posix_transitions(spec, year)
+    defer transitions.destroy()
+    let mut is_dst = false
+    let mut index = 0
+    while index < transitions.len() {
+        let transition = transitions.get(index) orelse { break }
+        if transition.at_unix_secs > unix_secs {
+            break
+        }
+        is_dst = transition.is_dst
+        index += 1
+    }
+    return Ok(posix_offset_info(spec, is_dst))
+}
+
 fn parse_tzif_data(data: Bytes) -> Result[ParsedTzif, TzdbErr] {
     if data.len() < 44 || data.len() > TZDB_MAX_TZIF_BYTES {
         return Err(TzdbErr.MalformedTzif)
@@ -446,11 +915,17 @@ fn parse_tzif_data(data: Bytes) -> Result[ParsedTzif, TzdbErr] {
 
 pub fn parse_zone(name: String, data: Bytes) -> Result[Zone, TzdbErr] {
     let parsed = try parse_tzif_data(data)
-    let posix = empty_posix_spec()
+    let transitions = parsed.transitions
+    let types = parsed.types
+    let posix = parse_posix_spec(parsed.footer) catch |error| {
+        transitions.destroy()
+        types.destroy()
+        return Err(error)
+    }
     return Ok(Zone {
         name: name,
-        transitions: parsed.transitions,
-        types: parsed.types,
+        transitions: transitions,
+        types: types,
         initial_type: 0,
         posix_tz: parsed.footer,
         posix: posix,
@@ -633,6 +1108,19 @@ fn resolve_link_target(links: HashMap[String, String], alias: String) -> Option[
     return None
 }
 
+fn destroy_zone_storage(zones: Vec[Zone]) -> void {
+    let mut index = 0
+    while index < zones.len() {
+        let zone = zones.get(index) orelse { break }
+        let transitions = zone.transitions
+        let types = zone.types
+        transitions.destroy()
+        types.destroy()
+        index += 1
+    }
+    zones.destroy()
+}
+
 pub fn compile_tzdb(version: String, inputs: Vec[TzifInput],
     links_input: Vec[ZoneLink]) -> Result[Tzdb, TzdbErr] {
     if !valid_version(version) {
@@ -642,11 +1130,11 @@ pub fn compile_tzdb(version: String, inputs: Vec[TzifInput],
         return Err(TzdbErr.EmptyDatabase)
     }
     if inputs.len() > TZDB_MAX_ZONES || links_input.len() > TZDB_MAX_LINKS {
-        return Err(TzdbErr.EmptyDatabase)
+        return Err(TzdbErr.LimitExceeded)
     }
 
     let zones = Vec[Zone].with_capacity(inputs.len())
-    errdefer { zones.destroy() }
+    errdefer { destroy_zone_storage(zones) }
     let seen = HashMap[String, bool].create()
     defer seen.destroy()
     let mut index = 0
@@ -813,6 +1301,240 @@ impl Tzdb {
         by_name.destroy()
         links.destroy()
         link_aliases.destroy()
+    }
+}
+
+fn zone_type_at(zone: Zone, index: i64) -> Result[OffsetInfo, TzdbErr] {
+    return match zone.types.get(index) {
+        Some(value) => Ok(value),
+        None => Err(TzdbErr.MalformedTzif),
+    }
+}
+
+fn zone_offset_at(zone: Zone, unix_secs: i64) -> Result[OffsetInfo, TzdbErr] {
+    let count = zone.transitions.len()
+    if count == 0 {
+        if zone.posix.present {
+            return posix_offset_at(zone.posix, unix_secs)
+        }
+        return zone_type_at(zone, zone.initial_type)
+    }
+    let first = zone.transitions.get(0) orelse { return Err(TzdbErr.MalformedTzif) }
+    if unix_secs < first.at_unix_secs {
+        return zone_type_at(zone, zone.initial_type)
+    }
+    let last = zone.transitions.get(count - 1) orelse { return Err(TzdbErr.MalformedTzif) }
+    if unix_secs > last.at_unix_secs && zone.posix.present {
+        return posix_offset_at(zone.posix, unix_secs)
+    }
+
+    let mut low = 0
+    let mut high = count - 1
+    let mut found = 0
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let transition = zone.transitions.get(middle) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        if transition.at_unix_secs <= unix_secs {
+            found = middle
+            low = middle + 1
+        } else {
+            high = middle - 1
+        }
+    }
+    let transition = zone.transitions.get(found) orelse { return Err(TzdbErr.MalformedTzif) }
+    return zone_type_at(zone, transition.type_index)
+}
+
+pub fn offset_at(db: Tzdb, zone_name: String, unix_secs: i64) -> Result[OffsetInfo, TzdbErr] {
+    let index = try db.zone_index(zone_name)
+    let zone = db.zones.get(index) orelse { return Err(TzdbErr.UnknownZone) }
+    return zone_offset_at(zone, unix_secs)
+}
+
+fn push_unique_offset(offsets: Vec[i64], value: i64) -> void {
+    let mut index = 0
+    while index < offsets.len() {
+        if offsets.get(index) == Some(value) {
+            return
+        }
+        index += 1
+    }
+    offsets.push(value)
+}
+
+fn candidate_offsets(zone: Zone) -> Vec[i64] {
+    let capacity = zone.types.len() + 2
+    let offsets = Vec[i64].with_capacity(capacity)
+    let mut index = 0
+    while index < zone.types.len() {
+        let info = zone.types.get(index) orelse { return offsets }
+        push_unique_offset(offsets, info.utc_offset)
+        index += 1
+    }
+    if zone.posix.present {
+        push_unique_offset(offsets, zone.posix.std_offset)
+        if zone.posix.has_dst {
+            push_unique_offset(offsets, zone.posix.dst_offset)
+        }
+    }
+    return offsets
+}
+
+fn gap_from_transition(at_unix_secs: i64, before: OffsetInfo, after: OffsetInfo,
+    nominal_secs: i64) -> Result[Option[GapInfo], TzdbErr] {
+    if after.utc_offset <= before.utc_offset {
+        return Ok(None)
+    }
+    let start = at_unix_secs.checked_add(before.utc_offset) orelse {
+        return Err(TzdbErr.TimeOverflow)
+    }
+    let end = at_unix_secs.checked_add(after.utc_offset) orelse {
+        return Err(TzdbErr.TimeOverflow)
+    }
+    if nominal_secs < start || nominal_secs >= end {
+        return Ok(None)
+    }
+    return Ok(Some(GapInfo {
+        transition_unix_secs: at_unix_secs,
+        before: before,
+        after: after,
+        local_start_unix_secs: start,
+        local_end_unix_secs: end,
+    }))
+}
+
+fn previous_transition_type(zone: Zone, transition_index: i64) -> Result[OffsetInfo, TzdbErr] {
+    if transition_index == 0 {
+        return zone_type_at(zone, zone.initial_type)
+    }
+    let previous = zone.transitions.get(transition_index - 1) orelse {
+        return Err(TzdbErr.MalformedTzif)
+    }
+    return zone_type_at(zone, previous.type_index)
+}
+
+fn transition_gap(zone: Zone, nominal_secs: i64) -> Result[Option[GapInfo], TzdbErr] {
+    let mut index = 0
+    while index < zone.transitions.len() {
+        let transition = zone.transitions.get(index) orelse {
+            return Err(TzdbErr.MalformedTzif)
+        }
+        let before = try previous_transition_type(zone, index)
+        let after = try zone_type_at(zone, transition.type_index)
+        if after.utc_offset > before.utc_offset {
+            match try gap_from_transition(
+                transition.at_unix_secs, before, after, nominal_secs) {
+                Some(gap) => { return Ok(Some(gap)) },
+                None => {},
+            }
+        }
+        index += 1
+    }
+    return Ok(None)
+}
+
+fn posix_offset_info_for(spec: PosixSpec, offset: i64, is_dst: bool) -> OffsetInfo {
+    return OffsetInfo {
+        utc_offset: offset,
+        is_dst: is_dst,
+        abbreviation: if is_dst { spec.dst_abbreviation } else { spec.std_abbreviation },
+    }
+}
+
+fn posix_gap(zone: Zone, year: i64, nominal_secs: i64) -> Result[Option[GapInfo], TzdbErr] {
+    if !zone.posix.present || !zone.posix.has_dst || !zone.posix.has_rules {
+        return Ok(None)
+    }
+    let transitions = try posix_transitions(zone.posix, year)
+    defer transitions.destroy()
+    let mut index = 0
+    while index < transitions.len() {
+        let transition = transitions.get(index) orelse { break }
+        if transition.after_offset > transition.before_offset {
+            let before = posix_offset_info_for(
+                zone.posix, transition.before_offset, !transition.is_dst)
+            let after = posix_offset_info_for(
+                zone.posix, transition.after_offset, transition.is_dst)
+            match try gap_from_transition(
+                transition.at_unix_secs, before, after, nominal_secs) {
+                Some(gap) => { return Ok(Some(gap)) },
+                None => {},
+            }
+        }
+        index += 1
+    }
+    return Ok(None)
+}
+
+fn resolve_local_zone(zone: Zone, civil: CivilDateTime) -> Result[LocalResolution, TzdbErr] {
+    let nominal = try civil_nominal_seconds(civil)
+    let offsets = candidate_offsets(zone)
+    defer offsets.destroy()
+    let mut count = 0
+    let mut earlier = ResolvedLocal {
+        unix_secs: 0,
+        offset: OffsetInfo { utc_offset: 0, is_dst: false, abbreviation: "" },
+    }
+    let mut later = earlier
+    let mut index = 0
+    while index < offsets.len() {
+        let offset = offsets.get(index) orelse { break }
+        let candidate = nominal.checked_sub(offset) orelse {
+            index += 1
+            continue
+        }
+        let info = try zone_offset_at(zone, candidate)
+        if info.utc_offset == offset {
+            let resolved = ResolvedLocal { unix_secs: candidate, offset: info }
+            if count == 0 {
+                earlier = resolved
+                later = resolved
+            } else {
+                if resolved.unix_secs < earlier.unix_secs {
+                    earlier = resolved
+                }
+                if resolved.unix_secs > later.unix_secs {
+                    later = resolved
+                }
+            }
+            count += 1
+        }
+        index += 1
+    }
+    if count == 1 {
+        return Ok(LocalResolution.Unique(earlier))
+    }
+    if count >= 2 {
+        return Ok(LocalResolution.Fold(FoldInfo { earlier: earlier, later: later }))
+    }
+    match try transition_gap(zone, nominal) {
+        Some(gap) => { return Ok(LocalResolution.Gap(gap)) },
+        None => {},
+    }
+    match try posix_gap(zone, civil.year, nominal) {
+        Some(gap) => { return Ok(LocalResolution.Gap(gap)) },
+        None => {},
+    }
+    return Err(TzdbErr.InvalidCivilTime)
+}
+
+pub fn resolve_local(db: Tzdb, zone_name: String,
+    civil: CivilDateTime) -> Result[LocalResolution, TzdbErr] {
+    let index = try db.zone_index(zone_name)
+    let zone = db.zones.get(index) orelse { return Err(TzdbErr.UnknownZone) }
+    return resolve_local_zone(zone, civil)
+}
+
+impl Tzdb {
+    pub fn offset_at(self, zone_name: String, unix_secs: i64) -> Result[OffsetInfo, TzdbErr] {
+        return offset_at(self, zone_name, unix_secs)
+    }
+
+    pub fn resolve_local(self, zone_name: String,
+        civil: CivilDateTime) -> Result[LocalResolution, TzdbErr] {
+        return resolve_local(self, zone_name, civil)
     }
 }
 
