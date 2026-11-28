@@ -28,6 +28,8 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -111,10 +113,14 @@ static char* narrow_utf8(const wchar_t* text, const char* context) {
     return utf8;
 }
 #else
-static void set_errno_error(const char* context) {
+static void set_errno_code(const char* context, int code) {
     char detail[256];
-    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    snprintf(detail, sizeof(detail), "%s", strerror(code));
     set_error_detail(context, detail);
+}
+
+static void set_errno_error(const char* context) {
+    set_errno_code(context, errno);
 }
 #endif
 
@@ -704,6 +710,400 @@ int64_t keel_host_rmdir(const char* path) {
         return -1;
     }
     return 0;
+#endif
+}
+
+#if defined(_WIN32)
+static int append_windows_arg(wchar_t* line, size_t* used, const wchar_t* arg) {
+    size_t at = *used;
+    if (at && at + 1 >= 32767) return -1;
+    if (at) line[at++] = L' ';
+    if (at + 2 >= 32767) return -1;
+    line[at++] = L'"';
+    size_t backslashes = 0;
+    for (; *arg; ++arg) {
+        if (*arg == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        size_t count = backslashes + (*arg == L'"' ? 1 : 0);
+        if (at + count + 4 >= 32767) return -1;
+        while (count--) line[at++] = L'\\';
+        line[at++] = *arg;
+        backslashes = 0;
+    }
+    if (at + backslashes * 2 + 4 >= 32767) return -1;
+    while (backslashes--) {
+        line[at++] = L'\\';
+        line[at++] = L'\\';
+    }
+    line[at++] = L'"';
+    line[at] = L'\0';
+    *used = at;
+    return 0;
+}
+
+static wchar_t* windows_command_line(const char* const* argv) {
+    wchar_t* line = malloc(32767 * sizeof(*line));
+    if (!line) {
+        set_error_detail("spawn", "out of memory");
+        return NULL;
+    }
+    line[0] = L'\0';
+    size_t used = 0;
+    for (size_t i = 0; argv[i]; ++i) {
+        wchar_t* arg = widen_utf8(argv[i], "spawn");
+        if (!arg || append_windows_arg(line, &used, arg) != 0) {
+            free(arg);
+            free(line);
+            if (arg) set_error_detail("spawn", "command line is too long");
+            return NULL;
+        }
+        free(arg);
+    }
+    return line;
+}
+
+static wchar_t* windows_environment(const char* const* envp) {
+    if (!envp) return NULL;
+    size_t characters = 2;
+    for (size_t i = 0; envp[i]; ++i) {
+        size_t length = strlen(envp[i]) + 1;
+        if (characters > SIZE_MAX - length) {
+            set_error_detail("spawn", "environment is too large");
+            return NULL;
+        }
+        characters += length;
+    }
+    wchar_t* block = malloc(characters * sizeof(*block));
+    if (!block) {
+        set_error_detail("spawn", "out of memory");
+        return NULL;
+    }
+    size_t used = 0;
+    for (size_t i = 0; envp[i]; ++i) {
+        int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, envp[i], -1, NULL, 0);
+        if (length < 1 ||
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, envp[i], -1, block + used,
+                                (int)(characters - used)) != length) {
+            set_error_detail("spawn", "invalid UTF-8 environment");
+            free(block);
+            return NULL;
+        }
+        used += (size_t)length;
+    }
+    block[used] = L'\0';
+    return block;
+}
+
+static int duplicate_inheritable(HANDLE source, HANDLE* out) {
+    *out = NULL;
+    if (!source || source == INVALID_HANDLE_VALUE) return -1;
+    return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), out, 0, TRUE,
+                           DUPLICATE_SAME_ACCESS)
+               ? 0
+               : -1;
+}
+#else
+static int set_fd_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static int make_pipe_cloexec(int ends[2]) {
+#if defined(__linux__)
+    if (pipe2(ends, O_CLOEXEC) != 0) return -1;
+#else
+    if (pipe(ends) != 0) return -1;
+    if (set_fd_cloexec(ends[0]) != 0 || set_fd_cloexec(ends[1]) != 0) goto fail;
+#endif
+    for (int i = 0; i < 2; ++i) {
+        if (ends[i] < 3) {
+            int moved = fcntl(ends[i], F_DUPFD_CLOEXEC, 3);
+            if (moved < 0) goto fail;
+            close(ends[i]);
+            ends[i] = moved;
+        }
+    }
+    return 0;
+fail:
+    close(ends[0]);
+    close(ends[1]);
+    ends[0] = ends[1] = -1;
+    return -1;
+}
+
+static char* find_executable(const char* name, const char* const* envp) {
+    if (strchr(name, '/')) return NULL;
+    const char* search = NULL;
+    if (envp) {
+        for (size_t i = 0; envp[i]; ++i) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) {
+                search = envp[i] + 5;
+                break;
+            }
+        }
+    } else {
+        search = getenv("PATH");
+    }
+    if (!search) search = "/usr/bin:/bin";
+    const size_t name_length = strlen(name);
+    for (const char* part = search;; ++part) {
+        const char* end = strchr(part, ':');
+        size_t directory_length = end ? (size_t)(end - part) : strlen(part);
+        size_t capacity = (directory_length ? directory_length + 1 : 0) + name_length + 1;
+        char* candidate = malloc(capacity);
+        if (!candidate) {
+            set_error_detail("spawn", "out of memory");
+            return NULL;
+        }
+        size_t at = 0;
+        if (directory_length) {
+            memcpy(candidate, part, directory_length);
+            at = directory_length;
+            candidate[at++] = '/';
+        }
+        memcpy(candidate + at, name, name_length + 1);
+        if (access(candidate, X_OK) == 0) {
+            char* resolved = realpath(candidate, NULL);
+            if (resolved) {
+                free(candidate);
+                return resolved;
+            }
+            return candidate;
+        }
+        free(candidate);
+        if (!end) break;
+        part = end;
+    }
+    return NULL;
+}
+
+typedef struct {
+    int stage;
+    int error;
+} child_failure_t;
+
+enum {
+    CHILD_FAIL_CHDIR = 1,
+    CHILD_FAIL_REDIRECT,
+    CHILD_FAIL_EXEC,
+};
+
+static void child_fail(int fd, int stage) {
+    child_failure_t failure = {stage, errno};
+    (void)write(fd, &failure, sizeof(failure));
+    _exit(127);
+}
+#endif
+
+int64_t keel_host_pipe(int64_t* read_fd, int64_t* write_fd) {
+    if (!read_fd || !write_fd) {
+        set_error_detail("pipe", "invalid output");
+        return -1;
+    }
+    *read_fd = -1;
+    *write_fd = -1;
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES attributes = {sizeof(attributes), NULL, FALSE};
+    HANDLE read_handle = NULL;
+    HANDLE write_handle = NULL;
+    if (!CreatePipe(&read_handle, &write_handle, &attributes, 0)) {
+        set_windows_error("pipe");
+        return -1;
+    }
+    int64_t read_value = (int64_t)(intptr_t)read_handle;
+    int64_t write_value = (int64_t)(intptr_t)write_handle;
+    if (read_value < 0 || write_value < 0) {
+        CloseHandle(read_handle);
+        CloseHandle(write_handle);
+        set_error_detail("pipe", "handle does not fit the shim ABI");
+        return -1;
+    }
+    *read_fd = read_value;
+    *write_fd = write_value;
+    return 0;
+#else
+    int ends[2] = {-1, -1};
+    if (make_pipe_cloexec(ends) != 0) {
+        set_errno_error("pipe");
+        return -1;
+    }
+    *read_fd = ends[0];
+    *write_fd = ends[1];
+    return 0;
+#endif
+}
+
+int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
+    if (!opts || !opts->argv || !opts->argv[0] || !*opts->argv[0]) {
+        set_error_detail("spawn", "argv is required");
+        return -1;
+    }
+    if (opts->stdin_fd < KEEL_HOST_INHERIT_FD || opts->stdout_fd < KEEL_HOST_INHERIT_FD ||
+        opts->stderr_fd < KEEL_HOST_INHERIT_FD) {
+        set_error_detail("spawn", "invalid stdio handle");
+        return -1;
+    }
+#if defined(_WIN32)
+    wchar_t* command = windows_command_line(opts->argv);
+    wchar_t* environment = command ? windows_environment(opts->envp) : NULL;
+    wchar_t* cwd = opts->cwd ? widen_utf8(opts->cwd, "spawn") : NULL;
+    HANDLE child_io[3] = {NULL, NULL, NULL};
+    const int64_t requested[3] = {opts->stdin_fd, opts->stdout_fd, opts->stderr_fd};
+    const DWORD standard_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    int64_t process = -1;
+    if (!command || (opts->envp && !environment) || (opts->cwd && !cwd)) goto done;
+    for (int i = 0; i < 3; ++i) {
+        HANDLE source = requested[i] == KEEL_HOST_INHERIT_FD ? GetStdHandle(standard_ids[i])
+                                                             : (HANDLE)(intptr_t)requested[i];
+        if (duplicate_inheritable(source, &child_io[i]) != 0) {
+            if (!source || source == INVALID_HANDLE_VALUE)
+                set_error_detail("spawn", "standard handle is unavailable");
+            else
+                set_windows_error("spawn");
+            goto done;
+        }
+    }
+    STARTUPINFOW startup = {0};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = child_io[0];
+    startup.hStdOutput = child_io[1];
+    startup.hStdError = child_io[2];
+    PROCESS_INFORMATION info;
+    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, environment,
+                        cwd, &startup, &info)) {
+        set_windows_error("spawn");
+        goto done;
+    }
+    CloseHandle(info.hThread);
+    process = (int64_t)(intptr_t)info.hProcess;
+    if (process < 0) {
+        CloseHandle(info.hProcess);
+        process = -1;
+        set_error_detail("spawn", "handle does not fit the shim ABI");
+    }
+done:
+    for (int i = 0; i < 3; ++i) {
+        if (child_io[i]) CloseHandle(child_io[i]);
+    }
+    free(command);
+    free(environment);
+    free(cwd);
+    return process;
+#else
+    char* owned_executable = NULL;
+    const char* executable = opts->argv[0];
+    if (!strchr(executable, '/')) {
+        owned_executable = find_executable(executable, opts->envp);
+        if (!owned_executable) {
+            set_error_detail("spawn", "executable not found in PATH");
+            return -1;
+        }
+        executable = owned_executable;
+    }
+    int errors[2] = {-1, -1};
+    if (make_pipe_cloexec(errors) != 0) {
+        set_errno_error("spawn");
+        free(owned_executable);
+        return -1;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        set_errno_error("spawn");
+        close(errors[0]);
+        close(errors[1]);
+        free(owned_executable);
+        return -1;
+    }
+    if (child == 0) {
+        close(errors[0]);
+        if (opts->cwd && chdir(opts->cwd) != 0) child_fail(errors[1], CHILD_FAIL_CHDIR);
+        if ((opts->stdin_fd >= 0 && dup2((int)opts->stdin_fd, STDIN_FILENO) < 0) ||
+            (opts->stdout_fd >= 0 && dup2((int)opts->stdout_fd, STDOUT_FILENO) < 0) ||
+            (opts->stderr_fd >= 0 && dup2((int)opts->stderr_fd, STDERR_FILENO) < 0)) {
+            child_fail(errors[1], CHILD_FAIL_REDIRECT);
+        }
+        if (opts->envp) {
+            execve(executable, (char* const*)opts->argv, (char* const*)opts->envp);
+        } else {
+            execv(executable, (char* const*)opts->argv);
+        }
+        child_fail(errors[1], CHILD_FAIL_EXEC);
+    }
+    close(errors[1]);
+    child_failure_t failure = {0, 0};
+    ssize_t count;
+    do {
+        count = read(errors[0], &failure, sizeof(failure));
+    } while (count < 0 && errno == EINTR);
+    close(errors[0]);
+    if (count > 0) {
+        int status;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        const char* context = failure.stage == CHILD_FAIL_CHDIR
+                                  ? "spawn cwd"
+                                  : failure.stage == CHILD_FAIL_REDIRECT ? "spawn redirect"
+                                                                         : "spawn exec";
+        set_errno_code(context, failure.error);
+        free(owned_executable);
+        return -1;
+    }
+    free(owned_executable);
+    if (count < 0) {
+        int status;
+        kill(child, SIGKILL);
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        set_errno_error("spawn");
+        return -1;
+    }
+    return (int64_t)child;
+#endif
+}
+
+int64_t keel_host_wait(int64_t process, int64_t* exit_code) {
+    if (process <= 0 || !exit_code) {
+        set_error_detail("wait", "invalid process or output");
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE handle = (HANDLE)(intptr_t)process;
+    if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0) {
+        set_windows_error("wait");
+        return -1;
+    }
+    DWORD code;
+    if (!GetExitCodeProcess(handle, &code)) {
+        set_windows_error("wait");
+        return -1;
+    }
+    if (!CloseHandle(handle)) {
+        set_windows_error("wait");
+        return -1;
+    }
+    *exit_code = (int64_t)code;
+    return 0;
+#else
+    int status;
+    pid_t child;
+    do {
+        child = waitpid((pid_t)process, &status, 0);
+    } while (child < 0 && errno == EINTR);
+    if (child < 0) {
+        set_errno_error("wait");
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        *exit_code = WEXITSTATUS(status);
+        return 0;
+    }
+    if (WIFSIGNALED(status)) {
+        *exit_code = 128 + WTERMSIG(status);
+        return 0;
+    }
+    set_error_detail("wait", "child did not terminate normally");
+    return -1;
 #endif
 }
 

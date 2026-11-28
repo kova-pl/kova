@@ -49,6 +49,26 @@ int64_t keel_host_rename(const char* from, const char* to);
 int64_t keel_host_unlink(const char* path);
 int64_t keel_host_rmdir(const char* path);
 
+#define KEEL_HOST_INHERIT_FD ((int64_t)-1)
+
+typedef struct {
+    const char* const* argv;
+    const char* const* envp;
+    const char* cwd;
+    int64_t stdin_fd;
+    int64_t stdout_fd;
+    int64_t stderr_fd;
+} keel_host_spawn_opts_t;
+
+/* Both ends are close-on-exec and caller-owned. */
+int64_t keel_host_pipe(int64_t* read_fd, int64_t* write_fd);
+/* Returns a process handle or a negative error. NULL envp/cwd inherit the
+ * parent values; each stdio field is either KEEL_HOST_INHERIT_FD or a live
+ * handle. Redirection handles remain owned by the caller. */
+int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts);
+/* Waits for and consumes the process handle. */
+int64_t keel_host_wait(int64_t process, int64_t* exit_code);
+
 /* Returns 1 when found, 0 when unset, and -1 on an error. A found value is
  * copied with its length excluding the terminator. */
 int64_t keel_host_getenv(const char* name, char* buf, uint64_t cap, uint64_t* out_len);
