@@ -7,6 +7,7 @@ import std.compress.bounded_stream.deflate_stream.{BoundedError, BoundedLimits,
     DeflateReader, DeflateWriter,
 }
 import std.encoding.{ByteString, hex_encode_bytes}
+import std.mem.{ArenaMgr}
 
 fn buffer() -> ByteBuffer {
     return match Bytes.owned_with_capacity(0) {
@@ -225,4 +226,60 @@ test "deflate trailing garbage and truncation are rejected" {
         _ => false,
     })
     truncated_reader.close()
+}
+
+test "deflate one-byte reads leave the active arena unchanged" {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let source = ByteString.from_str("read one byte at a time with an active arena")
+    let limits = BoundedLimits.new()
+    let mut writer = DeflateWriter.create(limits) catch |_| {
+        assert_msg(false, "writer create failed")
+        return
+    }
+    writer.write(source) catch |_| {
+        writer.close()
+        assert_msg(false, "writer write failed")
+        return
+    }
+    writer.finish() catch |_| {
+        writer.close()
+        assert_msg(false, "writer finish failed")
+        return
+    }
+    let before = arena.used()
+    let wire = buffer()
+    defer wire.destroy()
+    with (mem: arena) {
+        while wire.len() < writer.compressed_bytes() {
+            assert(match writer.read(wire, 1) { Ok(1) => true, _ => false })
+        }
+        assert(match writer.read(wire, 1) { Ok(0) => true, _ => false })
+    }
+    writer.close()
+    assert_eq(arena.used(), before)
+
+    let mut reader = DeflateReader.create(limits) catch |_| {
+        assert_msg(false, "reader create failed")
+        return
+    }
+    defer reader.close()
+    reader.feed(ByteString.from_bytes(wire)) catch |_| {
+        assert_msg(false, "reader feed failed")
+        return
+    }
+    reader.finish_input() catch |_| {
+        assert_msg(false, "reader finish failed")
+        return
+    }
+    let expanded = buffer()
+    defer expanded.destroy()
+    with (mem: arena) {
+        while expanded.len() < source.len() {
+            assert(match reader.read(expanded, 1) { Ok(1) => true, _ => false })
+        }
+        assert(match reader.read(expanded, 1) { Ok(0) => true, _ => false })
+    }
+    assert_eq(arena.used(), before)
+    assert_eq(bytes_hex(expanded), hex_encode_bytes(source))
 }
