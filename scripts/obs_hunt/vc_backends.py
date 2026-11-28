@@ -942,12 +942,10 @@ class SolverRun:
 
 def _as_validated_vc(
     vc: ValidatedVC | Mapping[str, Any],
-    *,
-    proof_registry: Mapping[str, Any] | None = None,
 ) -> ValidatedVC:
     if isinstance(vc, ValidatedVC):
         return vc
-    return validate_vc(vc, proof_registry=proof_registry)
+    return validate_vc(vc)
 
 
 def _validated_vc_as_dict(vc: ValidatedVC) -> dict[str, Any]:
@@ -2461,9 +2459,7 @@ def check_vc(
 
     raw_vc = _validated_vc_as_dict(vc) if isinstance(vc, ValidatedVC) else vc
     try:
-        checked = _as_validated_vc(vc, proof_registry=proof_registry)
-        if isinstance(vc, ValidatedVC):
-            _validate_shared_vc_contract(raw_vc)
+        checked = validate_vc(raw_vc, proof_registry=proof_registry)
     except VCValidationError as exc:
         return validation_error_result(
             raw_vc, exc, fallback_vc_id=fallback_vc_id

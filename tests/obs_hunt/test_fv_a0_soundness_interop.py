@@ -707,6 +707,24 @@ class FrozenFormatInteropTests(unittest.TestCase):
 
 
 class BackendContractGateTests(unittest.TestCase):
+    def test_raw_and_typed_proved_premises_require_resolution_before_solving(self):
+        raw = program_vc("consumer", [])
+        typed = vc_backends.validate_vc(raw)
+        raw["premises"].append({
+            "id": "lemma", "basis": "proved", "ref": "missing", "expr": GOAL,
+        })
+        typed = replace(typed, premises=(
+            vc_backends.Premise("lemma", "proved", "missing", typed.goal),
+        ))
+        for vc in (raw, typed):
+            with self.subTest(vc=vc), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.object(vc_backends, "discover_tools") as discover:
+                    result = vc_backends.check_vc(vc, tempdir)
+                self.assertEqual(result["status"], "error")
+                self.assertIn("unresolved", result["reason"])
+                discover.assert_not_called()
+                self.assertEqual(list(Path(tempdir).iterdir()), [])
+
     def test_program_contract_rejection_precedes_solving_and_artifact_writes(self):
         for origin in ({}, {
             "build_id": "test-build",
