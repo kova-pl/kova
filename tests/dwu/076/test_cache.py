@@ -338,6 +338,49 @@ class CacheTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_forked_commit_rollback_preserves_parent_staging(self) -> None:
+        script = dedent("""\
+            import os
+            import sys
+
+            from tools.registry.lock_trust import CacheError, ContentAddressedCache, sha256_bytes
+
+            cache = ContentAddressedCache(sys.argv[1])
+            data = b"artifact staged by the parent"
+            digest = sha256_bytes(data)
+            lock_path = cache.object_path(digest).with_suffix(".lock")
+            child_pid = None
+
+            def fork_before_open(event, args):
+                global child_pid
+                if event == "open" and args[0] in (lock_path, str(lock_path)):
+                    child_pid = os.fork()
+                    if child_pid:
+                        # Let the child finish rolling back before the parent publishes.
+                        _, status = os.waitpid(child_pid, 0)
+                        assert os.waitstatus_to_exitcode(status) == 0
+
+            sys.addaudithook(fork_before_open)
+            try:
+                with cache.atomic_writer(digest) as writer:
+                    writer.write(data)
+            except CacheError as error:
+                assert child_pid == 0 and error.code == "cache_write_error"
+                assert writer.temporary_path.is_file(), "child rollback removed parent staging"
+                os._exit(0)
+
+            assert child_pid is not None and child_pid > 0
+            assert cache.read(digest) == data
+            assert not cache.staging_files()
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root)],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
         data = b"artifact published after fork"
         digest = sha256_bytes(data)
