@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -20,6 +21,7 @@ int64_t keel_atomic_temp_root_open(const char *path, int64_t length);
 void keel_atomic_temp_root_close(int64_t fd);
 int64_t keel_atomic_temp_file_create(int64_t root, const char *name, int64_t length);
 int64_t keel_atomic_temp_file_write(int64_t handle, const uint8_t *data, int64_t count);
+int32_t keel_atomic_temp_file_commit(int64_t handle);
 int32_t keel_atomic_temp_file_abort(int64_t handle);
 int64_t keel_atomic_temp_dir_create(int64_t root, const char *prefix, int64_t length);
 int64_t keel_atomic_temp_dir_read_name(int64_t handle, uint8_t *out, int64_t capacity);
@@ -32,6 +34,50 @@ static int64_t temporary_dir;
 static pthread_t worker;
 static int worker_pipe[2];
 static const char *exit_root;
+
+static void test_staging_workspace(const char *path, int commit) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    int64_t file = keel_atomic_temp_file_create(root, "destination", 11);
+    assert(file > 0);
+    assert(keel_atomic_temp_file_write(file, (const uint8_t *)"staged", 6) == 6);
+
+    DIR *scan = opendir(path);
+    assert(scan);
+    char workspace[256] = {0};
+    for (struct dirent *entry; (entry = readdir(scan)) != NULL;) {
+        if (strncmp(entry->d_name, ".keel-atomic-", 13) != 0) continue;
+        assert(workspace[0] == '\0');
+        assert(strlen(entry->d_name) < sizeof(workspace));
+        strcpy(workspace, entry->d_name);
+    }
+    assert(closedir(scan) == 0);
+    assert(workspace[0] != '\0');
+    struct stat info;
+    assert(fstatat((int)root, workspace, &info, AT_SYMLINK_NOFOLLOW) == 0);
+    assert(S_ISDIR(info.st_mode) && (info.st_mode & 0777) == 0700);
+
+    // A rename in the outer namespace does not retarget the held directory.
+    assert(renameat((int)root, workspace, (int)root, "moved-workspace") == 0);
+    assert(mkdirat((int)root, workspace, 0700) == 0);
+    if (commit) {
+        assert(keel_atomic_temp_file_commit(file) == 0);
+        int published = openat((int)root, "destination", O_RDONLY | O_NOFOLLOW);
+        assert(published >= 0);
+        char bytes[7] = {0};
+        assert(read(published, bytes, sizeof(bytes)) == 6);
+        assert(strcmp(bytes, "staged") == 0);
+        assert(close(published) == 0);
+        assert(unlinkat((int)root, "destination", 0) == 0);
+    } else {
+        assert(keel_atomic_temp_file_abort(file) == 0);
+        assert(fstatat((int)root, "destination", &info, AT_SYMLINK_NOFOLLOW) < 0);
+        assert(errno == ENOENT);
+    }
+    assert(unlinkat((int)root, workspace, AT_REMOVEDIR) == 0);
+    assert(unlinkat((int)root, "moved-workspace", AT_REMOVEDIR) == 0);
+    keel_atomic_temp_root_close(root);
+}
 
 static void *close_after_exit_cleanup(void *argument) {
     (void)argument;
@@ -53,9 +99,6 @@ static void verify_exit_cleanup(void) {
 }
 
 static void test_exit_cleanup(const char *path) {
-    // Registered first so this runs after the bridge's exit handler.
-    exit_root = path;
-    assert(atexit(verify_exit_cleanup) == 0);
     int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
     assert(root > 0);
     staged_file = keel_atomic_temp_file_create(root, "destination", 11);
@@ -113,6 +156,11 @@ int main(int argc, char **argv) {
     }
 #endif
     assert(argc == 2);
+    // Registered first so this runs after the bridge's exit handler.
+    exit_root = argv[1];
+    assert(atexit(verify_exit_cleanup) == 0);
+    test_staging_workspace(argv[1], 1);
+    test_staging_workspace(argv[1], 0);
     test_exit_cleanup(argv[1]);
     return 0;
 }

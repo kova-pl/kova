@@ -66,20 +66,22 @@ resolved capability.
 
 ## AtomicFile
 
-`AtomicFile` creates a uniquely named sibling of the destination with
-`O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0600`. The destination directory
-entry is not touched until commit:
+`AtomicFile` creates a randomly named `0700` staging directory beside the
+destination and retains its descriptor. It creates the staged file inside
+with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0600`.
 
 1. `write` / `write_all` / `write_bytes` / `write_str` write directly to the
    staging descriptor.
 2. `flush` and `sync` both `fsync` the staging file. Writes are synchronous
    POSIX writes, so there is no process-local buffering to drain.
 3. `commit` or `persist` performs `fsync(stage)`, keeps that descriptor
-   open while atomically renaming the stage over the destination, then
-   attempts `fsync(parent directory)` and closes the descriptors.
+   open while atomically renaming the stage from the held directory over the
+   destination, then attempts to sync the staging directory, retire it, and
+   sync the destination parent.
 
-The staging entry is visible beside the destination before commit. The
-destination's bytes, type, and existence remain unchanged until the rename.
+The staging directory is visible beside the destination before commit.
+Commit and abort continue using the held directory if its name changes.
+The destination's bytes, type, and existence remain unchanged until the rename.
 An existing destination is replaced atomically; a destination directory causes
 commit to fail without replacing it. A destination that is itself a symlink is
 replaced as a directory entry; its external target is never opened or changed.
@@ -87,7 +89,7 @@ replaced as a directory entry; its external target is never opened or changed.
 ### Durability
 
 A successful commit means the staged file contents were synced before the
-rename. The parent-directory sync is attempted on POSIX but is best effort:
+rename. Directory syncs are best effort:
 filesystems that reject directory `fsync` with `EINVAL` or `ENOTSUP` do not
 make an already completed rename report failure. A hard directory-sync error
 also cannot roll back the rename and is not reported as a commit failure. On
@@ -105,10 +107,10 @@ before failing poisons the stage. Later writes, syncs, and commit return that
 error, and abort or a failed commit cleans up the stage. Start a fresh
 `AtomicFile` to retry the data.
 
-`abort`, `abort_if_uncommitted`, and `close` are idempotent and remove only the
-owned staging sibling. `close` without commit has abort semantics. Keel has no
-implicit user-defined destructor, so a linear resource must be closed,
-aborted, or destroyed explicitly:
+`abort`, `abort_if_uncommitted`, and `close` are idempotent. They remove the
+owned staging file and retire its empty workspace. `close` without commit has
+abort semantics. Keel has no implicit user-defined destructor, so a linear
+resource must be closed, aborted, or destroyed explicitly:
 
 ```keel
 let mut output = try AtomicFile.create("/srv/service", "state.bin")

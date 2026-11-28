@@ -48,8 +48,14 @@ struct cleanup_node {
     void *owner;
 };
 
+struct staging_directory {
+    int fd;
+    char name[NAME_MAX + 1];
+};
+
 struct atomic_file {
     struct cleanup_node cleanup;
+    struct staging_directory staging;
     int fd;
     int parent_fd;
     int64_t offset;
@@ -57,9 +63,10 @@ struct atomic_file {
     ino_t stage_ino;
     bool stage_present;
     int write_error;
-    char stage[NAME_MAX + 1];
     char destination[NAME_MAX + 1];
 };
+
+static const char stage_file_name[] = "file";
 
 struct temp_dir {
     struct cleanup_node cleanup;
@@ -205,6 +212,14 @@ static bool close_fd(int *fd) {
     return false;
 }
 
+static int sync_descriptor(int fd) {
+    int status;
+    do {
+        status = fsync(fd);
+    } while (status < 0 && errno == EINTR);
+    return status;
+}
+
 #if defined(__APPLE__)
 static int verify_beneath(int root, int fd, bool allow_root) {
     struct statfs root_fs;
@@ -288,6 +303,86 @@ static int resolve_directory(int root, const char *path, int access) {
     return fd;
 }
 
+static bool same_inode(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+#if defined(__linux__)
+static int chmod_path_descriptor(int fd, mode_t mode) {
+#if defined(SYS_fchmodat2)
+    if (syscall(SYS_fchmodat2, fd, "", mode, AT_EMPTY_PATH) == 0) return 0;
+    if (errno != ENOSYS && errno != EINVAL) return -1;
+#endif
+    // Older Linux kernels can address an O_PATH fd via procfs.
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    return chmod(path, mode);
+}
+#endif
+
+static int open_created_directory(int parent, const char *name) {
+    struct stat expected;
+    if (fstatat(parent, name, &expected, AT_SYMLINK_NOFOLLOW) < 0) return -1;
+    if (!S_ISDIR(expected.st_mode)) return fail_status(ENOTDIR);
+    if (expected.st_uid != geteuid() || (expected.st_mode & (S_IRWXG | S_IRWXO)))
+        return fail_status(EACCES);
+
+    int fd = resolve_directory(parent, name, O_RDONLY);
+    if (fd < 0 && errno != EACCES) return -1;
+#if defined(__linux__)
+    const bool path_only = fd < 0;
+    if (path_only) fd = resolve_directory(parent, name, O_PATH);
+#elif defined(__APPLE__)
+    // Darwin has no path-only fd for a directory masked to mode 000.
+    if (fd < 0 && fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+        fd = resolve_directory(parent, name, O_RDONLY);
+#endif
+    if (fd < 0) return -1;
+
+    struct stat actual;
+    int error = 0;
+    if (fstat(fd, &actual) < 0)
+        error = errno;
+    else if (!same_inode(&expected, &actual))
+        error = ESTALE;
+    else if (verify_private_directory(fd) < 0)
+        error = errno;
+    if (error == 0) {
+#if defined(__linux__)
+        if (path_only) {
+            int readable = chmod_path_descriptor(fd, 0700) == 0
+                ? resolve_directory(fd, ".", O_RDONLY)
+                : -1;
+            error = errno;
+            close(fd);
+            return readable >= 0 ? readable : fail_status(error);
+        }
+#endif
+        if (fchmod(fd, 0700) == 0) return fd;
+        error = errno;
+    }
+    close(fd);
+    return fail_status(error);
+}
+
+static int make_staging_directory(int parent, const char *destination,
+                                  struct staging_directory *staging) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        char suffix[33];
+        if (!random_hex(suffix, sizeof(suffix) - 1)) return errno;
+        suffix[sizeof(suffix) - 1] = '\0';
+        snprintf(staging->name, sizeof(staging->name), ".keel-atomic-%s", suffix);
+        if (destination && strcmp(staging->name, destination) == 0) continue;
+        if (mkdirat(parent, staging->name, 0700) == 0) {
+            staging->fd = open_created_directory(parent, staging->name);
+            // A failed open gives us no descriptor to authorize removal.
+            return staging->fd >= 0 ? 0 : errno;
+        }
+        if (errno != EEXIST) return errno;
+    }
+    return EEXIST;
+}
+
 struct split_path {
     char *storage;
     const char *parent;
@@ -360,14 +455,15 @@ static int atomic_file_cleanup_stage(struct atomic_file *file) {
     if (!file->stage_present) return 0;
     file->stage_present = false;
     if (verify_private_directory(file->parent_fd) < 0) return errno;
+    if (verify_private_directory(file->staging.fd) < 0) return errno;
 
     struct stat current;
-    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0)
+    if (fstatat(file->staging.fd, stage_file_name, &current, AT_SYMLINK_NOFOLLOW) < 0)
         return errno == ENOENT ? 0 : errno;
     if (!S_ISREG(current.st_mode) || current.st_dev != file->stage_dev ||
         current.st_ino != file->stage_ino)
         return 0;
-    if (unlinkat(file->parent_fd, file->stage, 0) < 0 && errno != ENOENT)
+    if (unlinkat(file->staging.fd, stage_file_name, 0) < 0 && errno != ENOENT)
         return errno;
     return 0;
 }
@@ -379,6 +475,18 @@ static int unlink_same_directory(int parent, const char *name, dev_t dev, ino_t 
     if (!S_ISDIR(current.st_mode) || current.st_dev != dev || current.st_ino != ino) return 0;
     if (unlinkat(parent, name, AT_REMOVEDIR) < 0 && errno != ENOENT) return errno;
     return 0;
+}
+
+static int staging_directory_release(int parent, struct staging_directory *staging) {
+    if (staging->fd < 0) return 0;
+    struct stat info;
+    int error;
+    if (verify_private_directory(parent) < 0 || fstat(staging->fd, &info) < 0)
+        error = errno;
+    else
+        error = unlink_same_directory(parent, staging->name, info.st_dev, info.st_ino);
+    if (!close_fd(&staging->fd) && error == 0) error = errno;
+    return error;
 }
 
 static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
@@ -464,6 +572,8 @@ static int temp_dir_cleanup(struct temp_dir *directory) {
 static int atomic_file_release(struct atomic_file *file) {
     int error = atomic_file_cleanup_stage(file);
     if (!close_fd(&file->fd) && error == 0) error = errno;
+    int staging_error = staging_directory_release(file->parent_fd, &file->staging);
+    if (error == 0) error = staging_error;
     close_fd(&file->parent_fd);
     cleanup_retire(&file->cleanup);
     free(file);
@@ -551,47 +661,38 @@ static int64_t atomic_file_create(int64_t root_fd, const char *destination,
         return fail(ENOMEM);
     }
     file->fd = -1;
+    file->staging.fd = -1;
     file->parent_fd = parent;
     memcpy(file->destination, path.name, strlen(path.name) + 1);
 
-    int error = EEXIST;
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        char suffix[33];
-        if (!random_hex(suffix, sizeof(suffix) - 1)) {
-            error = errno;
-            break;
-        }
-        suffix[sizeof(suffix) - 1] = '\0';
-        snprintf(file->stage, sizeof(file->stage), ".keel-atomic-%s", suffix);
-        if (strcmp(file->stage, file->destination) == 0) continue;
+    int error = 0;
 #if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
-        int forced_error =
-            __atomic_exchange_n(&force_stage_error, 0, __ATOMIC_ACQ_REL);
-        if (forced_error != 0) {
-            error = forced_error;
-            break;
-        }
+    error = __atomic_exchange_n(&force_stage_error, 0, __ATOMIC_ACQ_REL);
 #endif
-        file->fd = openat(parent, file->stage,
+    if (error == 0)
+        error = make_staging_directory(parent, file->destination, &file->staging);
+    if (error == 0) {
+        file->fd = openat(file->staging.fd, stage_file_name,
                           O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (file->fd >= 0) break;
-        error = errno;
-        if (error != EEXIST) break;
+        if (file->fd < 0) error = errno;
     }
 
     if (file->fd >= 0) {
         struct stat info;
-        if (fstat(file->fd, &info) == 0 && fchmod(file->fd, 0600) == 0) {
+        if (fstat(file->fd, &info) == 0) {
             file->stage_dev = info.st_dev;
             file->stage_ino = info.st_ino;
             file->stage_present = true;
-            cleanup_register(&file->cleanup, CLEANUP_ATOMIC_FILE, file);
-            return (int64_t)(intptr_t)file;
+            if (fchmod(file->fd, 0600) == 0) {
+                cleanup_register(&file->cleanup, CLEANUP_ATOMIC_FILE, file);
+                return (int64_t)(intptr_t)file;
+            }
         }
         error = errno;
-        (void)unlinkat(parent, file->stage, 0);
+        (void)atomic_file_cleanup_stage(file);
         close_fd(&file->fd);
     }
+    (void)staging_directory_release(parent, &file->staging);
     close(parent);
     free(file);
     return fail(error);
@@ -660,11 +761,7 @@ static int sync_file(struct atomic_file *file) {
         __atomic_exchange_n(&force_file_sync_error, 0, __ATOMIC_ACQ_REL);
     if (forced_error != 0) return fail_status(forced_error);
 #endif
-    int status;
-    do {
-        status = fsync(file->fd);
-    } while (status < 0 && errno == EINTR);
-    return status == 0 ? 0 : fail_status(errno);
+    return sync_descriptor(file->fd) == 0 ? 0 : fail_status(errno);
 }
 
 int32_t keel_atomic_temp_file_sync(int64_t handle) {
@@ -681,23 +778,25 @@ static int publish_file(struct atomic_file *file) {
     int status = sync_file(file);
     if (status != 0) return status;
     if (verify_private_directory(file->parent_fd) < 0) return fail_status(errno);
+    if (verify_private_directory(file->staging.fd) < 0) return fail_status(errno);
 
-    // The private parent excludes replacement by another user, and the open
-    // descriptor pins the staged inode through rename.
+    // Resolve the source relative to the held staging directory. Replacing
+    // the workspace's name in the destination parent cannot redirect it.
     struct stat current;
-    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0)
+    if (fstatat(file->staging.fd, stage_file_name, &current, AT_SYMLINK_NOFOLLOW) < 0)
         return fail_status(errno);
     if (!S_ISREG(current.st_mode) || current.st_dev != file->stage_dev ||
         current.st_ino != file->stage_ino)
         return fail_status(ESTALE);
-    if (renameat(file->parent_fd, file->stage, file->parent_fd, file->destination) < 0)
+    if (renameat(file->staging.fd, stage_file_name, file->parent_fd, file->destination) < 0)
         return fail_status(errno);
     file->stage_present = false;
 
-    // The rename is already visible and cannot be rolled back if this fails.
-    do {
-        status = fsync(file->parent_fd);
-    } while (status < 0 && errno == EINTR);
+    // The rename is visible. Sync both sides and retire the empty workspace
+    // before syncing its parent. These operations cannot roll back the rename.
+    (void)sync_descriptor(file->staging.fd);
+    (void)staging_directory_release(file->parent_fd, &file->staging);
+    (void)sync_descriptor(file->parent_fd);
     return 0;
 }
 
@@ -724,7 +823,7 @@ void keel_atomic_temp_file_destroy(int64_t handle) {
     (void)keel_atomic_temp_file_abort(handle);
 }
 
-static int open_created_directory(int parent, const char *name) {
+static int open_created_temp_directory(int parent, const char *name) {
     // At this point mkdirat has succeeded in an owner-controlled namespace.
     // Restore owner permissions before requiring a readable descriptor.
     int fd = resolve_directory(parent, name, O_RDONLY);
@@ -812,7 +911,7 @@ static int64_t temp_dir_create(int64_t root_fd, const char *prefix, int64_t leng
     else
         error = make_temp_directory(directory, prefix_copy);
     if (error == 0) {
-        directory->dir_fd = open_created_directory(directory->root_fd, directory->name);
+        directory->dir_fd = open_created_temp_directory(directory->root_fd, directory->name);
         struct stat info;
         if (directory->dir_fd >= 0 && fstat(directory->dir_fd, &info) == 0) {
             directory->dev = info.st_dev;
