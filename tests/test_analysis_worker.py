@@ -85,6 +85,7 @@ def analysis_worker():
                 raise AssertionError(stderr.read().decode(errors="replace"))
             return reply, json.loads(reply)
 
+        exchange.pid = process.pid
         try:
             yield exchange
             process.stdin.close()
@@ -231,6 +232,51 @@ extern "c" fn keel_coro_yield()
         assert shutdown == {"id": "done", "ok": True}, shutdown
 
 
+def check_unsaved_entry(root):
+    entry = root / "new.keel"
+    text = "package app\nfn main() -> i64 { return 23 }\n"
+    with analysis_worker() as send:
+        _, result = send({"id": 1, "entry": str(entry), "overlays": {str(entry): text}})
+        assert result["ok"], result
+        assert not entry.exists()
+        entry.write_text(text)
+        assert result["analysis"] == json.loads(export(entry, root / "new.json"))
+        entry.unlink()
+        _, result = send({"id": 2, "entry": str(entry)})
+        assert not result["ok"] and result["diagnostics"][0]["code"] == "E0151", result
+
+
+def check_failed_graph_cache(root):
+    root.mkdir()
+    entry = root / "main.keel"
+    entry.write_text("fn main() {}\n")
+    request = {"entry": str(entry)}
+    payload = "// " + " " * (1024 * 1024) + "\n"
+    with analysis_worker() as send:
+        _, original = send({**request, "id": "warm"})
+        assert original["ok"], original
+
+        def fail(index):
+            name = f"bad{index}"
+            (root / f"{name}.keel").write_text(f"package {name}\n" + payload + "pub fn broken(\n")
+            _, result = send({**request, "id": index,
+                              "overlays": {str(entry): f"import {name}\nfn main() {{}}\n"}})
+            assert not result["ok"] and result["diagnostics"], result
+
+        def resident_kib():
+            return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(send.pid)], timeout=10))
+
+        fail(0)
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            fail(1)
+            before = resident_kib()
+            for index in range(2, 42):
+                fail(index)
+            assert resident_kib() - before < 24 * 1024, "worker retained source buffers from failed graphs"
+        _, recovered = send({**request, "id": "recovered"})
+        assert recovered["ok"] and recovered["analysis"] == original["analysis"], recovered
+
+
 def check_warm_edit_latency(project):
     source = project / "src"
     source.mkdir(parents=True)
@@ -275,4 +321,6 @@ with TemporaryDirectory(prefix="keel-analysis-worker-") as temporary:
     root = Path(temporary).resolve()
     check_annotation_identity(root)
     check_overlay_parity(root / "parity")
+    check_unsaved_entry(root)
+    check_failed_graph_cache(root / "failed-graphs")
     check_warm_edit_latency(root / "latency")

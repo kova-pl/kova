@@ -5203,6 +5203,12 @@ struct AnalysisWorkerSources {
     std::unordered_map<std::string, CachedFile> disk;
     SourceOverlay overlays;
 
+    void retain(const std::vector<std::string>& paths) {
+        std::unordered_set<std::string> loaded;
+        for (const auto& path : paths) loaded.insert(fs::path(path).make_preferred().string());
+        std::erase_if(disk, [&](const auto& file) { return !loaded.contains(file.first); });
+    }
+
     const char* read(const std::string& path, const SourceOverlay& project_overlay) {
         // The loader falls back to disk on "". A space keeps an empty
         // overlay token-free, and the worker restores its exact source text.
@@ -5415,10 +5421,21 @@ public:
         const auto input = entry.generic_string();
         const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(project_.get()));
         std::string document;
-        const auto diagnostics = compile(input, handle, target, filter, output, document);
-        sources_.overlays.clear();
-        if (!diagnostics.empty()) {
+        const auto restore_graph = [&] {
+            sources_.retain(prior_paths);
             project_->loaded_paths = std::move(prior_paths);
+        };
+        std::string diagnostics;
+        try {
+            diagnostics = compile(input, handle, target, filter, output, document);
+        } catch (...) {
+            sources_.overlays.clear();
+            restore_graph();
+            throw;
+        }
+        sources_.overlays.clear();
+        if (!diagnostics.empty() || document.empty()) restore_graph();
+        if (!diagnostics.empty()) {
             const auto report = sema::JsonReader(diagnostics).read();
             const auto& items = report.at("diagnostics");
             std::string error = "analysis failed";
@@ -5431,11 +5448,9 @@ public:
             return failure(error, items.source);
         }
         if (document.empty()) return failure("Stage-1 produced no analysis");
-        if (!prior_paths.empty() && project_->loaded_paths != prior_paths) {
-            std::unordered_set<std::string> loaded;
-            for (const auto& path : project_->loaded_paths) loaded.insert(fs::path(path).make_preferred().string());
-            std::erase_if(sources_.disk, [&](const auto& file) { return !loaded.contains(file.first); });
-            project_.reset();
+        if (project_->loaded_paths != prior_paths) {
+            sources_.retain(project_->loaded_paths);
+            if (!prior_paths.empty()) project_.reset();
         }
 
         if (!output.empty() && !write_atomic(output, document))
