@@ -17,6 +17,8 @@ This directory validates the Kovar standard-library HPACK package in
   above the negotiated limit.
 - Decoded header-list limits for indexed, raw literal, and Huffman-coded fields.
 - Opaque octets in raw and Huffman literals, indexed fields, and indexed names.
+- Encoder allocation failures, including retrying queued size updates and
+  preserving the live dynamic table after staged evictions.
 
 `HpackDecoder.create` defaults to a 64 KiB decoded header-list limit per block.
 `HpackDecoder.create_with_header_list_limit` takes a custom limit in bytes.
