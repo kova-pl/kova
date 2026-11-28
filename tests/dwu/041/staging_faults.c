@@ -46,14 +46,18 @@ INTERPOSE(int, bind, (int fd, const struct sockaddr *address, socklen_t length))
         return -1;
     }
 #endif
+    const char *from = getenv("DWU041_RENAME_FROM");
+    const char *to = getenv("DWU041_RENAME_TO");
+    int move_parent = address->sa_family == AF_UNIX && from && to;
+    int before_bind = getenv("DWU041_RENAME_BEFORE_BIND") != NULL;
+    if (move_parent && before_bind && rename(from, to) != 0) {
+        perror("rename Unix socket parent before bind");
+        abort();
+    }
     int result = CALL_REAL(bind, fd, address, length);
-    if (result == 0 && address->sa_family == AF_UNIX) {
-        const char *from = getenv("DWU041_RENAME_FROM");
-        const char *to = getenv("DWU041_RENAME_TO");
-        if (from && to && rename(from, to) != 0) {
-            perror("rename Unix socket parent");
-            abort();
-        }
+    if (move_parent && !before_bind && result == 0 && rename(from, to) != 0) {
+        perror("rename Unix socket parent after bind");
+        abort();
     }
     return result;
 }

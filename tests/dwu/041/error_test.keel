@@ -188,7 +188,7 @@ fn test_restrictive_umask() -> Result[void, UnixError] {
     return Ok(void)
 }
 
-fn test_parent_rename() -> Result[void, UnixError] {
+fn test_parent_rename(before_bind: bool) -> Result[void, UnixError] {
     let parent = test_root() ++ "/original"
     let moved = test_root() ++ "/renamed"
     require("create parent directory", unsafe { mkdir(parent, 448) } == 0)
@@ -197,8 +197,15 @@ fn test_parent_rename() -> Result[void, UnixError] {
     let moved_address = try UnixAddr.from_path(published_path)
     require("set original parent pathname", unsafe { setenv("DWU041_RENAME_FROM", parent, 1) } == 0)
     require("set renamed parent pathname", unsafe { setenv("DWU041_RENAME_TO", moved, 1) } == 0)
+    if before_bind {
+        require(
+            "rename before native bind",
+            unsafe { setenv("DWU041_RENAME_BEFORE_BIND", "1", 1) } == 0,
+        )
+    }
     let bound = UnixListener.bind(address)
     let _cleared = unsafe { unsetenv("DWU041_RENAME_FROM") }
+    let _cleared_timing = unsafe { unsetenv("DWU041_RENAME_BEFORE_BIND") }
     let listener = try bound
     defer listener.close()
     require("local address keeps the requested path", listener.local_addr().eq(address))
@@ -281,8 +288,12 @@ fn main() {
     }
     if env_get("DWU041_FAULTS").is_some() {
         test_staging_no_space() catch |_| { assert(false) }
-        test_parent_rename() catch |error| {
-            reject("bind during parent rename", error)
+        test_parent_rename(true) catch |error| {
+            reject("parent rename before native bind", error)
+            assert(false)
+        }
+        test_parent_rename(false) catch |error| {
+            reject("parent rename after native bind", error)
             assert(false)
         }
         if unix_supports_abstract() {

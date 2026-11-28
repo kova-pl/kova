@@ -85,6 +85,10 @@ extern "c" fn memset(address: i64, byte: i32, length: i64) -> i64
 extern "c" fn keel_tcp_send_bytes(fd: i64, data: *mut u8, length: i64) -> i64
 extern "c" fn fstatat(directory: i32, path: String, status: i64, flags: i32) -> i32
 extern "c" fn fcntl(fd: i32, command: i32, argument: i32) -> i32
+extern "c" fn fork() -> i32
+extern "c" fn fchdir(directory: i32) -> i32
+extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
+extern "c" fn _exit(status: i32) -> void
 
 @cfg(target_os: "macos")
 extern "c" fn __error() -> i64
@@ -94,14 +98,6 @@ extern "c" fn __errno_location() -> i64
 extern "c" fn syscall(number: i64, directory: i64, path: String, mode: i64, flags: i64) -> i64
 @cfg(target_os: "linux")
 extern "c" fn fchmod(fd: i32, mode: u32) -> i32
-@cfg(target_os: "linux")
-extern "c" fn fork() -> i32
-@cfg(target_os: "linux")
-extern "c" fn fchdir(directory: i32) -> i32
-@cfg(target_os: "linux")
-extern "c" fn waitpid(child: i32, status: i64, options: i32) -> i32
-@cfg(target_os: "linux")
-extern "c" fn _exit(status: i32) -> void
 
 @cfg(target_os: "macos")
 fn unix_os_errno() -> i64 {
@@ -757,10 +753,7 @@ fn unix_bind_address(fd: i32, sockaddr: UnixSockaddr) -> Result[void, UnixError]
 }
 
 @cfg(target_os: "linux")
-fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
-    if path.len <= unix_path_max() {
-        return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
-    }
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     let short_path = "/proc/thread-self/fd/" ++ fmt_i64(directory as i64) ++ "/" ++ STAGED_SOCKET
     unix_bind_address(fd, try unix_sockaddr_text(short_path, 2)) catch |error| {
         if error != UnixError.NotFound && error != UnixError.PermissionDenied {
@@ -771,7 +764,6 @@ fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixE
     return Ok(void)
 }
 
-@cfg(target_os: "linux")
 fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError] {
     let address = try unix_sockaddr_text(STAGED_SOCKET, 2)
     defer { unsafe { free(address.address) } }
@@ -790,7 +782,7 @@ fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError]
     if child == 0 {
         unsafe {
             if fchdir(directory) != 0 || bind(fd, address.address, address.length as u32) != 0 {
-                _exit(ptr_load[i32](__errno_location(), 0))
+                _exit(unix_os_errno() as i32)
             }
             _exit(0)
         }
@@ -813,22 +805,20 @@ fn unix_bind_staged_relative(fd: i32, directory: i32) -> Result[void, UnixError]
 }
 
 @cfg(target_os: "macos")
-fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
-    // Darwin takes the pathname length from sun_len. The private suffix may
-    // extend beyond the public sockaddr_un.sun_path array.
-    return unix_bind_address(fd, try unix_sockaddr_text(path, 2))
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
+    return unix_bind_staged_relative(fd, directory)
 }
 
 @cfg(target_os: "windows")
-fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "wasip2")
-fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "unknown")
-fn unix_bind_staged(fd: i32, directory: i32, path: String) -> Result[void, UnixError] {
+fn unix_bind_staged(fd: i32, directory: i32) -> Result[void, UnixError] {
     return Err(UnixError.Unsupported)
 }
 
@@ -954,7 +944,7 @@ fn unix_bind_path_native(
     defer { unix_close_fd(staging) }
 
     defer { let _removed = unsafe { unlinkat(staging, STAGED_SOCKET, 0) } }
-    try unix_bind_staged(fd, staging, prefix ++ staging_name ++ "/" ++ STAGED_SOCKET)
+    try unix_bind_staged(fd, staging)
     let identity = match try unix_path_state_at(staging, STAGED_SOCKET) {
         UnixPathState.SocketEntry(entry) => entry,
         _ => { return Err(UnixError.IoFailed) },
