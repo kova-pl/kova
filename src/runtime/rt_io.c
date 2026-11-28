@@ -1129,16 +1129,9 @@ static bool reactor_valid_fd(intptr_t fd) {
 
 static void reactor_wake_waiters(reactor_wait_t* list) {
     if (!list) return;
-    /* Completion prepends to the list. Publish older expirations and earlier
-     * kernel events first, then splice each scheduler's run of ready tasks. */
-    reactor_wait_t* fifo = NULL;
-    while (list) {
-        reactor_wait_t* next = list->wake_next;
-        list->wake_next = fifo;
-        fifo = list;
-        list = next;
-    }
-    list = fifo;
+    /* Completion prepends, so the head is the oldest completion. Preserve
+     * that order: an older waiter must be published before a newer callback
+     * can run and wait on it. */
     keel_sched_wake_batch_begin();
     while (list) {
         reactor_wait_t* wait = list;
