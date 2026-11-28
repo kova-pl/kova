@@ -9,6 +9,7 @@
 #endif
 
 #include "keel/shim/host_shim.h"
+#include "keel/shim/link_timings.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -71,6 +72,53 @@ const char* keel_host_arch(void) {
 #else
     return "x86_64";
 #endif
+}
+
+const char* keel_host_configured_source_root(void) { return KEEL_SOURCE_ROOT; }
+
+const char* keel_host_configured_runtime_dir(void) { return KEEL_RT_BUILD_DIR; }
+
+const char* keel_host_configured_macos_sdk(void) {
+#ifdef KEEL_MACOS_SDK_PATH
+    return KEEL_MACOS_SDK_PATH;
+#else
+    return "";
+#endif
+}
+
+int64_t keel_host_uses_debug_crt(void) {
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static KEEL_HOST_TLS keel_link_timings_t last_link_timings;
+static KEEL_HOST_TLS int kir_materialization_requested;
+
+keel_link_timings_t* keel_host_last_link_timings(void) { return &last_link_timings; }
+
+void keel_backend_require_kir_materialization(void) { kir_materialization_requested = 1; }
+
+int keel_host_take_kir_materialization_request(void) {
+    const int requested = kir_materialization_requested;
+    kir_materialization_requested = 0;
+    return requested;
+}
+
+int64_t keel_backend_last_timing_us(int64_t which) {
+    switch (which) {
+        case 0: return last_link_timings.kir_deserialize_us;
+        case 1: return last_link_timings.llvm_lower_us;
+        case 2: return last_link_timings.llvm_codegen_us;
+        case 3: return last_link_timings.lld_link_us;
+        case 4: return last_link_timings.cgu_total;
+        case 5: return last_link_timings.cgu_hits;
+        case 6: return last_link_timings.cgu_misses;
+        case 7: return last_link_timings.kir_materialization_skipped;
+        default: return 0;
+    }
 }
 
 static KEEL_HOST_TLS int64_t stage1_pointer_width = 64;

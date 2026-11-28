@@ -95,6 +95,13 @@ int64_t keel_host_isatty(int64_t handle);
 const char* keel_host_executable_suffix(void);
 const char* keel_host_os(void);
 const char* keel_host_arch(void);
+
+/* Build defaults used by the Stage-1 installation and linker recipes. */
+const char* keel_host_configured_source_root(void);
+const char* keel_host_configured_runtime_dir(void);
+const char* keel_host_configured_macos_sdk(void);
+int64_t keel_host_uses_debug_crt(void);
+
 /* Legacy pointer-sized scalar helpers bind the target width on the compiler
  * thread. The setter returns the previous width so callers can restore it. */
 int64_t keel_host_pointer_width(void);

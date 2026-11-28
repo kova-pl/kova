@@ -1,6 +1,4 @@
 #include "llvm_compile.h"
-#include "keel/codegen/kir_backend.h"
-#include "keel/shim/link_timings.hpp"
 
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/SmallString.h>
@@ -43,8 +41,6 @@ LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(wasm)
 
 namespace {
-
-thread_local bool require_kir_materialization = false;
 
 // LLD has a process-global context. Serialize link calls made through this shim.
 std::mutex linker_mutex;
@@ -121,26 +117,6 @@ extern "C" const char* keel_llvm_executable_dir(void) {
     static const auto directory = llvm::sys::path::convert_to_slash(
         llvm::sys::path::parent_path(keel_llvm_executable_path()));
     return directory.c_str();
-}
-
-extern "C" const char* keel_llvm_configured_source_root(void) { return KEEL_SOURCE_ROOT; }
-
-extern "C" const char* keel_llvm_configured_runtime_dir(void) { return KEEL_RT_BUILD_DIR; }
-
-extern "C" const char* keel_llvm_configured_macos_sdk(void) {
-#ifdef KEEL_MACOS_SDK_PATH
-    return KEEL_MACOS_SDK_PATH;
-#else
-    return "";
-#endif
-}
-
-extern "C" int64_t keel_llvm_uses_debug_crt(void) {
-#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
-    return 1;
-#else
-    return 0;
-#endif
 }
 
 int keel::shim::compile_llvm_ir(llvm::MemoryBufferRef input, const KeelLlvmCompileConfig& cfg,
@@ -273,19 +249,6 @@ llvm::Triple describe_triple(const char* triple) {
 
 }  // namespace
 
-keel::shim::KirLinkTimings& keel::shim::last_link_timings() {
-    static thread_local KirLinkTimings timings;
-    return timings;
-}
-
-void keel_backend_require_kir_materialization() {
-    require_kir_materialization = true;
-}
-
-bool keel::shim::take_kir_materialization_request() {
-    return std::exchange(require_kir_materialization, false);
-}
-
 int64_t keel_llvm_write_archive(const char* output, int64_t count, const char* const* objects,
                                 char* error, size_t capacity) {
     copy_diagnostic(error, capacity);
@@ -305,21 +268,6 @@ int64_t keel_llvm_write_archive(const char* output, int64_t count, const char* c
         return 0;
     } catch (const std::exception& failure) {
         return fail(error, capacity, failure.what());
-    }
-}
-
-int64_t keel_backend_last_timing_us(int64_t which) {
-    const auto& timings = keel::shim::last_link_timings();
-    switch (which) {
-        case 0: return timings.kir_deserialize_us;
-        case 1: return timings.llvm_lower_us;
-        case 2: return timings.llvm_codegen_us;
-        case 3: return timings.lld_link_us;
-        case 4: return timings.cgu_total;
-        case 5: return timings.cgu_hits;
-        case 6: return timings.cgu_misses;
-        case 7: return timings.kir_materialization_skipped;
-        default: return 0;
     }
 }
 

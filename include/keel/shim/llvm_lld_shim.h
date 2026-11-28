@@ -47,14 +47,9 @@ const char* keel_llvm_describe_target(const char* triple);
 // Returns 1 when a target can run on the host and 0 otherwise.
 int64_t keel_llvm_is_host_target(const char* triple);
 
-// Borrowed strings with process lifetime. Installation layout is resolved by
-// the driver using the executable directory and the configured build paths.
+// Borrowed strings with process lifetime.
 const char* keel_llvm_executable_path(void);
 const char* keel_llvm_executable_dir(void);
-const char* keel_llvm_configured_source_root(void);
-const char* keel_llvm_configured_runtime_dir(void);
-const char* keel_llvm_configured_macos_sdk(void);
-int64_t keel_llvm_uses_debug_crt(void);
 
 /* Bridge entry for native position-independent IR using the specified host target. */
 int64_t kovar_llvm_compile_native_ll(const char* ll, const char* triple, const char* object,

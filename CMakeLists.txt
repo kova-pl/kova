@@ -538,15 +538,16 @@ add_library(keel_llvm_lld_shim STATIC src/shim/llvm_lld_shim.cpp)
 target_include_directories(keel_llvm_lld_shim PUBLIC include)
 target_include_directories(keel_llvm_lld_shim SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 target_compile_definitions(keel_llvm_lld_shim PRIVATE ${LLVM_DEFINITIONS_LIST}
-    KEEL_LLVM_COMPILE_WORKER="$<TARGET_FILE:keel-llvm-compile-worker>"
+    KEEL_LLVM_COMPILE_WORKER="$<TARGET_FILE:keel-llvm-compile-worker>")
+target_compile_definitions(keel_host_shim PRIVATE
     KEEL_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
     KEEL_RT_BUILD_DIR="$<TARGET_FILE_DIR:keel_rt>")
 if(APPLE)
     target_compile_definitions(keel_llvm_lld_shim PRIVATE
-        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}"
-        KEEL_MACOS_SDK_PATH="${_keel_macos_sdk}")
+        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}")
+    target_compile_definitions(keel_host_shim PRIVATE KEEL_MACOS_SDK_PATH="${_keel_macos_sdk}")
 elseif(WIN32)
-    target_compile_definitions(keel_llvm_lld_shim PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
+    target_compile_definitions(keel_host_shim PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
 endif()
 target_link_libraries(keel_llvm_lld_shim PRIVATE
     lldELF lldMachO lldCOFF lldWasm lldCommon ${_keel_shim_llvm_libs})
@@ -554,7 +555,7 @@ if(UNIX)
     target_link_libraries(keel_llvm_lld_shim PRIVATE Threads::Threads)
 endif()
 keel_enable_warnings(keel_llvm_lld_shim)
-target_link_libraries(keel_codegen PRIVATE keel_llvm_lld_shim)
+target_link_libraries(keel_codegen PRIVATE keel_llvm_lld_shim keel_host_shim)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp

@@ -22,7 +22,7 @@
 #include "keel/kir/template_ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
-#include "keel/shim/link_timings.hpp"
+#include "keel/shim/link_timings.h"
 #include "keel/shim/llvm_lld_shim.h"
 
 #include <llvm/ADT/APFloat.h>
@@ -10052,7 +10052,7 @@ int64_t round_us(double value) {
 }  // namespace
 
 extern "C" const char* keel_backend_last_timings_json(void) {
-    const auto& timings = keel::shim::last_link_timings();
+    const auto& timings = *keel_host_last_link_timings();
     thread_local std::string json;
     json = "{\"kir_deserialize_us\":" + std::to_string(timings.kir_deserialize_us) +
            ",\"kir_deserialize_ms\":" + std::to_string(timings.kir_deserialize_us / 1000.0) +
@@ -10074,9 +10074,9 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool wasm_debug = false,
                              CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
                              bool archive = false, const CodegenOptions* native_options = nullptr) {
-    auto& timings = keel::shim::last_link_timings();
+    auto& timings = *keel_host_last_link_timings();
     timings = {};
-    const bool require_materialization = keel::shim::take_kir_materialization_request();
+    const bool require_materialization = keel_host_take_kir_materialization_request() != 0;
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     const std::string_view kir(kir_text);
     std::string err;
