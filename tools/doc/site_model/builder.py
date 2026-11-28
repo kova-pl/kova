@@ -620,9 +620,10 @@ def _resolve_head(
 
 
 def _is_external(target: str) -> bool:
+    parsed = urlsplit(target)
     if target.startswith("//"):
         return True
-    return urlsplit(target).scheme.lower() in _EXTERNAL_SCHEMES
+    return parsed.scheme.lower() in _EXTERNAL_SCHEMES
 
 
 def _broken_link(
@@ -673,7 +674,17 @@ def _resolve_link(
             "invalid-link",
             f"{source.source_id} has an empty link target",
         )
-    if _is_external(target):
+    try:
+        external = _is_external(target)
+    except ValueError:
+        return _broken_link(
+            source,
+            link,
+            diagnostics,
+            "invalid-link",
+            f"link target {link.target!r} from {source.source_id} is not a valid URL",
+        )
+    if external:
         return ResolvedLink(
             source_id=source.source_id,
             source_page_id=source.source_page.id,

@@ -96,7 +96,9 @@ deduplicated; more than one result produces `ambiguous-link`.
 Resolved links carry both a site URL and a relative `href` from the source page.
 Their `kind` is `intra-page`, `intra-package`, or `cross-package`. Missing names
 produce `broken-link`, missing fragments produce `broken-anchor`, and empty
-targets produce `invalid-link`. External targets remain `external`.
+targets or malformed URLs produce `invalid-link`. External targets remain
+`external`, and one invalid URL does not prevent the remaining links from
+resolving.
 
 ## Search index
 

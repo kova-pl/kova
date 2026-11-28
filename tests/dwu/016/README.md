@@ -16,6 +16,7 @@ The suite verifies:
 - the reserved package `index` URL and deterministic `-2` suffixes;
 - duplicate explicit anchor resolution on a module page;
 - local, sibling-module, imported, fully-qualified, external, and broken links;
+- malformed-URL diagnostics that do not abort other link resolution;
 - unambiguous IDs when dotted package and module names share a dotted spelling;
 - independent search-index output, stable ordering, aliases, and URL uniqueness;
 - explicit diagnostics for URL, anchor, duplicate record, and broken-link
