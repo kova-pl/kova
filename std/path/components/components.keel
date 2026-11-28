@@ -1,0 +1,592 @@
+//! Pure lexical path components for Kovar.
+//!
+//! This module performs no filesystem I/O. `PathView` is a borrowed, immutable
+//! value, while `PathBuf` owns its textual representation. The byte source for
+//! compilable checks is kept as `.keel` for the current bridge compiler.
+//!
+//! `PathView` uses the same stack-value representation the language reserves
+//! for `@view` structs, but the bridge compiler currently rejects every
+//! cross-function return of an `@view` type (E0712). Keeping it as a plain
+//! immutable value preserves the no-I/O contract and remains usable from all
+//! path queries today; no borrowed source is ever mutated or retained.
+
+package std.path.components
+
+import std.internal.rt
+
+pub enum PathStyle {
+    Posix,
+    Windows,
+}
+
+// Windows path prefixes follow the Rust Path prefix taxonomy. Prefix text uses
+// canonical backslash separators, while input parsing accepts both separators.
+pub enum Prefix {
+    Disk(u8),
+    UNC(String, String),
+    VerbatimDisk(u8),
+    VerbatimUNC(String, String),
+    DeviceNS(String),
+    Verbatim(String),
+}
+
+pub enum Component {
+    Prefix(Prefix),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(String),
+}
+
+pub struct PathView {
+    text: String,
+    style: PathStyle,
+}
+
+pub struct PathBuf {
+    text: String,
+    style: PathStyle,
+}
+
+struct PrefixScan {
+    prefix: Option[Prefix],
+    end: i64,
+    rooted: bool,
+}
+
+fn no_prefix() -> PrefixScan {
+    return PrefixScan { prefix: None, end: 0, rooted: false }
+}
+
+fn text_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn text_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn text_slice(text: String, start: i64, end: i64) -> String {
+    let size = text_len(text)
+    if start < 0 || end > size || start >= end {
+        return ""
+    }
+    return unsafe { keel_str_slice_cstr(text, start, end) }
+}
+
+fn is_ascii_alpha(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fn ascii_upper(ch: i64) -> i64 {
+    return if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+}
+
+fn ascii_lower(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn is_sep(ch: i64, style: PathStyle) -> bool {
+    return ch == 47 || (style == PathStyle.Windows && ch == 92)
+}
+
+fn separator(style: PathStyle) -> i64 {
+    return if style == PathStyle.Windows { 92 } else { 47 }
+}
+
+fn token_end(text: String, start: i64, size: i64, style: PathStyle) -> i64 {
+    let mut end = start
+    while end < size && !is_sep(text_byte(text, end), style) {
+        end += 1
+    }
+    return end
+}
+
+fn ascii_eq_ci(ch: i64, expected: i64) -> bool {
+    return ch >= 0 && ascii_lower(ch) == ascii_lower(expected)
+}
+
+fn text_eq_ci(left: String, right: String) -> bool {
+    let size = text_len(left)
+    if size != text_len(right) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if ascii_lower(text_byte(left, index)) != ascii_lower(text_byte(right, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn parse_verbatim_prefix(text: String, size: i64) -> PrefixScan {
+    // Caller guarantees at least "\\?\".
+    let start = 4
+    if start + 3 <= size &&
+    ascii_eq_ci(text_byte(text, start), 85) &&
+    ascii_eq_ci(text_byte(text, start + 1), 78) &&
+    ascii_eq_ci(text_byte(text, start + 2), 67) &&
+    start + 3 < size &&
+    is_sep(text_byte(text, start + 3), PathStyle.Windows) {
+        let server_start = start + 4
+        let server_end = token_end(text, server_start, size, PathStyle.Windows)
+        if server_end < size && server_end > server_start {
+            let share_start = server_end + 1
+            let share_end = token_end(text, share_start, size, PathStyle.Windows)
+            if share_end > share_start {
+                return PrefixScan {
+                    prefix: Some(Prefix.VerbatimUNC(
+                        text_slice(text, server_start, server_end),
+                        text_slice(text, share_start, share_end),
+                    )),
+                    end: share_end,
+                    rooted: true,
+                }
+            }
+        }
+        let end = token_end(text, start, size, PathStyle.Windows)
+        return PrefixScan {
+            prefix: Some(Prefix.Verbatim(text_slice(text, start, end))),
+            end: end,
+            rooted: false,
+        }
+    }
+    if start + 1 < size &&
+    is_ascii_alpha(text_byte(text, start)) &&
+    text_byte(text, start + 1) == 58 {
+        return PrefixScan {
+            prefix: Some(Prefix.VerbatimDisk(ascii_upper(text_byte(text, start)) as u8)),
+            end: start + 2,
+            rooted: false,
+        }
+    }
+    let end = token_end(text, start, size, PathStyle.Windows)
+    return PrefixScan {
+        prefix: Some(Prefix.Verbatim(text_slice(text, start, end))),
+        end: end,
+        rooted: false,
+    }
+}
+
+fn parse_windows_prefix(text: String, size: i64) -> PrefixScan {
+    if size < 2 ||
+    !is_sep(text_byte(text, 0), PathStyle.Windows) ||
+    !is_sep(text_byte(text, 1), PathStyle.Windows) {
+        if size >= 2 &&
+        is_ascii_alpha(text_byte(text, 0)) &&
+        text_byte(text, 1) == 58 {
+            return PrefixScan {
+                prefix: Some(Prefix.Disk(ascii_upper(text_byte(text, 0)) as u8)),
+                end: 2,
+                rooted: false,
+            }
+        }
+        return no_prefix()
+    }
+
+    let verbatim = size >= 4 &&
+    text_byte(text, 2) == 63 &&
+    is_sep(text_byte(text, 3), PathStyle.Windows)
+    if verbatim {
+        return parse_verbatim_prefix(text, size)
+    }
+
+    let device = size >= 4 &&
+    text_byte(text, 2) == 46 &&
+    is_sep(text_byte(text, 3), PathStyle.Windows)
+    if device {
+        let start = 4
+        let end = token_end(text, start, size, PathStyle.Windows)
+        return PrefixScan {
+            prefix: Some(Prefix.DeviceNS(text_slice(text, start, end))),
+            end: end,
+            rooted: false,
+        }
+    }
+
+    let server_start = 2
+    let server_end = token_end(text, server_start, size, PathStyle.Windows)
+    if server_end < size && server_end > server_start {
+        let share_start = server_end + 1
+        let share_end = token_end(text, share_start, size, PathStyle.Windows)
+        if share_end > share_start {
+            return PrefixScan {
+                prefix: Some(Prefix.UNC(
+                    text_slice(text, server_start, server_end),
+                    text_slice(text, share_start, share_end),
+                )),
+                end: share_end,
+                rooted: true,
+            }
+        }
+    }
+    return no_prefix()
+}
+
+fn scan_prefix(text: String, style: PathStyle) -> PrefixScan {
+    if style == PathStyle.Windows {
+        return parse_windows_prefix(text, text_len(text))
+    }
+    return no_prefix()
+}
+
+pub struct Components {
+    text: String,
+    style: PathStyle,
+    pos: i64,
+    prefix: Option[Prefix],
+    prefix_emitted: bool,
+    prefix_rooted: bool,
+    root_emitted: bool,
+    started: bool,
+    done: bool,
+}
+
+impl Components {
+    // Components are consumed in path order. A rooted UNC prefix contributes
+    // Prefix followed by RootDir even when the source omits a trailing slash.
+    pub fn next(mut self) -> Option[Component] {
+        if self.done {
+            return None
+        }
+        if !self.prefix_emitted {
+            self.prefix_emitted = true
+            let current = self.prefix
+            self.prefix = None
+            match current {
+                Some(prefix) => {
+                    self.started = false
+                    return Some(Component.Prefix(prefix))
+                },
+                None => {},
+            }
+        }
+
+        if !self.root_emitted {
+            self.root_emitted = true
+            if self.prefix_rooted {
+                self.started = true
+                return Some(Component.RootDir)
+            }
+            let size = text_len(self.text)
+            if self.pos < size && is_sep(text_byte(self.text, self.pos), self.style) {
+                while self.pos < size && is_sep(text_byte(self.text, self.pos), self.style) {
+                    self.pos += 1
+                }
+                self.started = true
+                return Some(Component.RootDir)
+            }
+        }
+
+        let size = text_len(self.text)
+        while true {
+            while self.pos < size && is_sep(text_byte(self.text, self.pos), self.style) {
+                self.pos += 1
+            }
+            if self.pos >= size {
+                self.done = true
+                return None
+            }
+            let start = self.pos
+            let end = token_end(self.text, start, size, self.style)
+            self.pos = end
+            let value = text_slice(self.text, start, end)
+            if value == "." {
+                if !self.started {
+                    self.started = true
+                    return Some(Component.CurDir)
+                }
+                continue
+            }
+            self.started = true
+            if value == ".." {
+                return Some(Component.ParentDir)
+            }
+            return Some(Component.Normal(value))
+        }
+        return None
+    }
+
+}
+
+struct PathWriter {
+    buffer: i64,
+    style: PathStyle,
+    has_prefix: bool,
+    has_root: bool,
+    has_body: bool,
+}
+
+impl PathWriter {
+    fn create(style: PathStyle) -> PathWriter {
+        return PathWriter {
+            buffer: unsafe { keel_buf_new() },
+            style: style,
+            has_prefix: false,
+            has_root: false,
+            has_body: false,
+        }
+    }
+
+    fn push_byte(self, value: i64) -> void {
+        unsafe { keel_buf_push_byte(self.buffer, value) }
+    }
+
+    fn push_text(self, value: String) -> void {
+        unsafe { keel_buf_push_str(self.buffer, value) }
+    }
+
+    fn set_prefix(mut self, value: Prefix) -> void {
+        self.has_prefix = true
+        self.push_text(value.text())
+    }
+
+    fn set_root(mut self) -> void {
+        if !self.has_root {
+            self.has_root = true
+            self.push_byte(separator(self.style))
+        }
+    }
+
+    fn push_body(mut self, value: String) -> void {
+        if self.has_body {
+            self.push_byte(separator(self.style))
+        }
+        self.has_body = true
+        self.push_text(value)
+    }
+
+    fn finish(self) -> String {
+        let result = unsafe { keel_buf_as_str(self.buffer) } ++ ""
+        unsafe { keel_buf_free(self.buffer) }
+        return result
+    }
+}
+
+impl Prefix {
+    pub fn text(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        match self {
+            Prefix.Disk(letter) => {
+                unsafe { keel_buf_push_byte(buffer, letter as i64) }
+                unsafe { keel_buf_push_byte(buffer, 58) }
+            },
+            Prefix.UNC(server, share) => {
+                unsafe { keel_buf_push_str(buffer, "\\\\") }
+                unsafe { keel_buf_push_str(buffer, server) }
+                unsafe { keel_buf_push_byte(buffer, 92) }
+                unsafe { keel_buf_push_str(buffer, share) }
+            },
+            Prefix.VerbatimDisk(letter) => {
+                unsafe { keel_buf_push_str(buffer, "\\\\?\\") }
+                unsafe { keel_buf_push_byte(buffer, letter as i64) }
+                unsafe { keel_buf_push_byte(buffer, 58) }
+            },
+            Prefix.VerbatimUNC(server, share) => {
+                unsafe { keel_buf_push_str(buffer, "\\\\?\\UNC\\") }
+                unsafe { keel_buf_push_str(buffer, server) }
+                unsafe { keel_buf_push_byte(buffer, 92) }
+                unsafe { keel_buf_push_str(buffer, share) }
+            },
+            Prefix.DeviceNS(name) => {
+                unsafe { keel_buf_push_str(buffer, "\\\\.\\") }
+                unsafe { keel_buf_push_str(buffer, name) }
+            },
+            Prefix.Verbatim(name) => {
+                unsafe { keel_buf_push_str(buffer, "\\\\?\\") }
+                unsafe { keel_buf_push_str(buffer, name) }
+            },
+        }
+        let result = unsafe { keel_buf_as_str(buffer) } ++ ""
+        unsafe { keel_buf_free(buffer) }
+        return result
+    }
+
+    pub fn same(self, other: Prefix) -> bool {
+        return match self {
+            Prefix.Disk(left) => match other {
+                Prefix.Disk(right) => ascii_lower(left as i64) == ascii_lower(right as i64),
+                _ => false,
+            },
+            Prefix.UNC(left_server, left_share) => match other {
+                Prefix.UNC(right_server, right_share) =>
+                text_eq_ci(left_server, right_server) && text_eq_ci(left_share, right_share),
+                _ => false,
+            },
+            Prefix.VerbatimDisk(left) => match other {
+                Prefix.VerbatimDisk(right) =>
+                ascii_lower(left as i64) == ascii_lower(right as i64),
+                _ => false,
+            },
+            Prefix.VerbatimUNC(left_server, left_share) => match other {
+                Prefix.VerbatimUNC(right_server, right_share) =>
+                text_eq_ci(left_server, right_server) && text_eq_ci(left_share, right_share),
+                _ => false,
+            },
+            Prefix.DeviceNS(left) => match other {
+                Prefix.DeviceNS(right) => text_eq_ci(left, right),
+                _ => false,
+            },
+            Prefix.Verbatim(left) => match other {
+                Prefix.Verbatim(right) => text_eq_ci(left, right),
+                _ => false,
+            },
+        }
+    }
+}
+
+impl Component {
+    pub fn same(self, other: Component, style: PathStyle) -> bool {
+        return match self {
+            Component.Prefix(left) => match other {
+                Component.Prefix(right) => left.same(right),
+                _ => false,
+            },
+            Component.RootDir => match other {
+                Component.RootDir => true,
+                _ => false,
+            },
+            Component.CurDir => match other {
+                Component.CurDir => true,
+                _ => false,
+            },
+            Component.ParentDir => match other {
+                Component.ParentDir => true,
+                _ => false,
+            },
+            Component.Normal(left) => match other {
+                Component.Normal(right) => {
+                    if style == PathStyle.Windows {
+                        text_eq_ci(left, right)
+                    } else {
+                        left == right
+                    }
+                },
+                _ => false,
+            },
+        }
+    }
+
+    pub fn label(self) -> String {
+        return match self {
+            Component.Prefix(value) => "Prefix(" ++ value.text() ++ ")",
+            Component.RootDir => "RootDir",
+            Component.CurDir => "CurDir",
+            Component.ParentDir => "ParentDir",
+            Component.Normal(value) => "Normal(" ++ value ++ ")",
+        }
+    }
+}
+
+impl PathView {
+    pub fn posix(text: String) -> PathView {
+        return PathView { text: text, style: PathStyle.Posix }
+    }
+
+    pub fn windows(text: String) -> PathView {
+        return PathView { text: text, style: PathStyle.Windows }
+    }
+
+    pub fn new(text: String) -> PathView {
+        return PathView.posix(text)
+    }
+
+    pub fn with_style(text: String, style: PathStyle) -> PathView {
+        return PathView { text: text, style: style }
+    }
+
+    pub fn as_str(self) -> String {
+        return self.text
+    }
+
+    pub fn style(self) -> PathStyle {
+        return self.style
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.text == ""
+    }
+
+    pub fn has_nul(self) -> bool {
+        let size = text_len(self.text)
+        let mut index = 0
+        while index < size {
+            if text_byte(self.text, index) == 0 {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn components(self) -> Components {
+        let scan = scan_prefix(self.text, self.style)
+        return Components {
+            text: self.text,
+            style: self.style,
+            pos: scan.end,
+            prefix: scan.prefix,
+            prefix_emitted: false,
+            prefix_rooted: scan.rooted,
+            root_emitted: false,
+            started: false,
+            done: false,
+        }
+    }
+}
+
+impl PathBuf {
+    pub fn posix(text: String) -> PathBuf {
+        return PathBuf { text: text, style: PathStyle.Posix }
+    }
+
+    pub fn windows(text: String) -> PathBuf {
+        return PathBuf { text: text, style: PathStyle.Windows }
+    }
+
+    pub fn new(text: String) -> PathBuf {
+        return PathBuf.posix(text)
+    }
+
+    pub fn with_style(text: String, style: PathStyle) -> PathBuf {
+        return PathBuf { text: text, style: style }
+    }
+
+    pub fn from_view(value: PathView) -> PathBuf {
+        return PathBuf { text: value.text, style: value.style }
+    }
+
+    pub fn as_view(self) -> PathView {
+        return PathView { text: self.text, style: self.style }
+    }
+
+    pub fn as_str(self) -> String {
+        return self.text
+    }
+
+    pub fn into_string(self) -> String {
+        return self.text
+    }
+
+    pub fn style(self) -> PathStyle {
+        return self.style
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.text == ""
+    }
+
+    pub fn components(self) -> Components {
+        return self.as_view().components()
+    }
+}
+
+pub fn path_posix(text: String) -> PathView {
+    return PathView.posix(text)
+}
+
+pub fn path_windows(text: String) -> PathView {
+    return PathView.windows(text)
+}
