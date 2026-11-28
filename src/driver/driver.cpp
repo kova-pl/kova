@@ -3373,15 +3373,18 @@ bool copy_frontend_input(int64_t fields) {
     if (session.mode == 1) return keel_svec_push(fields, session.base.kir.c_str()) >= 0;
     if (session.mode == 2) {
         const auto& patch = session.patches[session.next_patch];
-        return keel_svec_push(fields, patch.absolute.c_str()) >= 0 &&
-            keel_svec_push(fields, patch.package->name.c_str()) >= 0;
+        if (keel_svec_push(fields, patch.absolute.c_str()) < 0 ||
+            keel_svec_push(fields, patch.package->name.c_str()) < 0) return false;
+        for (const auto& name : session.base.shadowed_builtins) {
+            if (keel_svec_push(fields, name.c_str()) < 0) return false;
+        }
     }
     return true;
 }
 
 }  // namespace
 
-// fields holds the whole KIR on a hit, or the file and package for a patch.
+// fields holds the whole KIR on a hit, or the file, package and shadowed builtins for a patch.
 extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields) {
     if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
     if (copy_frontend_input(fields)) return frontend_session->mode;
