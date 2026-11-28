@@ -27,6 +27,7 @@ struct BuildFetchState {
     native_names: i64,
     native_owners: i64,
     identities: i64,
+    versions: i64,
     roots: i64,
     records: i64,
 }
@@ -395,7 +396,7 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             if !str_eq(hash, "") && !str_eq(entry.hash, hash) { return "manifest digest mismatch for " ++ alias }
             if state.tidy && str_eq(entry.root, "") {
                 let pin = build_fetch_pin(state, name, entry.url, min_version)
-                let pin_error = build_tidy_keep_pin(state, pin)
+                let pin_error = build_tidy_keep_pin(state, pin, depth + 1)
                 if !str_eq(pin_error, "") { return pin_error }
                 build_sorted_insert(deps, build_bmeta_quote(alias) ++ ":" ++ build_bmeta_quote(entry.version))
                 j += 1
@@ -415,9 +416,12 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let found = build_string_index(state.identities, key)
             if build_string_index(state.active, entry.root) >= 0 { return "cyclic dependency at " ++ entry.root }
             if found >= 0 {
-                if !str_eq(svec_get(state.roots, found), entry.root) { return "conflicting dependency selections for " ++ name }
+                if !str_eq(svec_get(state.roots, found), entry.root) || !str_eq(svec_get(state.versions, found), version) {
+                    return "conflicting dependency selections for " ++ name
+                }
             } else {
                 let _key = svec_push(state.identities, key)
+                let _version = svec_push(state.versions, version)
                 let _root = svec_push(state.roots, entry.root)
                 let child_deps = svec_new()
                 let next_git_root = if str_eq(git, "") { git_root } else { entry.root }
@@ -479,7 +483,7 @@ fn build_fetch(root: String, zones: BuildCacheZones, policy: BuildFetchPolicy) -
     let cache = if global { zones.hot_exec }
         else { build_normal_path(build_path(canonical, if str_eq(override, "") { ".kovar-cache" } else { override })) }
     let state = BuildFetchState { root: canonical, cache: cache, global: global, policy: policy, tidy: false, prior: prior,
-        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), roots: svec_new(), records: svec_new() }
+        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), versions: svec_new(), roots: svec_new(), records: svec_new() }
     let error = build_fetch_visit(state, canonical, "", manifest, svec_new(), 0)
     if !str_eq(error, "") || !build_fetch_enabled(policy) { return error }
     let next = build_render_lock(state.records)
@@ -625,31 +629,120 @@ fn build_tidy(directory: String, check_only: bool) -> BuildTidyResult {
     return build_tidy_commit(root, candidate, original, next, added, removed, unresolved, check_only)
 }
 
-fn build_tidy_keep_pin(state: BuildFetchState, pin: i64) -> String {
+fn build_tidy_pin_root(state: BuildFetchState, pin: i64) -> String {
+    let d = state.prior.data
+    let name = build_field_text(d, pin, "name")
+    let version = build_fetch_version(d, pin)
+    let revision = build_field_text(d, pin, "rev")
+    let hash = build_integrity_hash(build_field_text(d, pin, "hash"))
+    let url = build_field_text(d, pin, "url")
+    let candidates = svec_new()
+    if str_starts_with(url, "path:") {
+        let _path = svec_push(candidates, build_normal_path(build_path(state.root, build_tail(url, 5))))
+    }
+    let override = build_env("KOVAR_CACHE_DIR")
+    let roots = svec_new()
+    let _local = svec_push(roots, state.cache)
+    let _bridge = svec_push(roots, build_path(state.root, ".keel-cache"))
+    if !str_eq(override, "") { let _override = svec_push(roots, build_path(state.root, override)) }
+    let global = build_global_cache(build_native_os(), build_env("TMPDIR"))
+    if !str_eq(hash, "") && !str_eq(global, "") {
+        let digest = build_tail(hash, 7)
+        let _global = svec_push(candidates, build_path(global, "p/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest))
+    }
+    let mut i = 0
+    while i < svec_len(roots) {
+        let root = svec_get(roots, i)
+        if build_commit_id(revision) {
+            let _git = svec_push(candidates, build_path(root, name ++ "-" ++ str_slice(revision, 0, 12)))
+        }
+        let _version = svec_push(candidates, build_path(root, name ++ "-" ++ version))
+        let _name = svec_push(candidates, build_path(root, name))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(candidates) {
+        let candidate = svec_get(candidates, i)
+        if build_package_real(candidate) {
+            let manifest = build_read_manifest(candidate, "mod")
+            let actual = build_field_text(manifest.data, manifest.root, "version")
+            if str_eq(manifest.error, "") && str_eq(build_field_text(manifest.data, manifest.root, "name"), name) &&
+                str_eq(if str_eq(actual, "") { "0.1.0" } else { actual }, version) {
+                return candidate
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn build_tidy_edge_package(manifest: BuildDocument, alias: String) -> String {
+    let data = manifest.data
+    let groups = build_strings("deps build_deps dev_deps", 32)
+    let mut name = ""
+    let mut i = 0
+    while i < svec_len(groups) {
+        let group = build_field(data, manifest.root, svec_get(groups, i))
+        let dep = build_field(data, group, alias)
+        if dep != 0 {
+            let package_name = build_field_text(data, dep, "package")
+            let canonical = if str_eq(package_name, "") { alias } else { package_name }
+            if !str_eq(name, "") && !str_eq(name, canonical) { return "" }
+            name = canonical
+        }
+        i += 1
+    }
+    if str_eq(name, "") {
+        let legacy = build_children(data, build_field(data, manifest.root, "dependencies"))
+        i = 0
+        while legacy != 0 && i < ivec_len(legacy) {
+            if str_eq(build_value(data, ivec_get(legacy, i)), alias) { return alias }
+            i += 1
+        }
+    }
+    return name
+}
+
+fn build_tidy_keep_pin(state: BuildFetchState, pin: i64, depth: i64) -> String {
     if pin <= 0 { return "tidy cannot resolve an unpinned dependency" }
+    if depth > 128 { return "tidy dependency graph exceeds depth limit" }
     let d = state.prior.data
     let name = build_field_text(d, pin, "name")
     let version = build_fetch_version(d, pin)
     let key = name ++ "@" ++ build_compat_family(version)
-    if build_string_index(state.identities, key) >= 0 { return "" }
+    let existing = build_string_index(state.identities, key)
+    if existing >= 0 {
+        if !str_eq(svec_get(state.versions, existing), version) { return "conflicting dependency selections for " ++ name }
+        return ""
+    }
     let _key = svec_push(state.identities, key)
+    let _version = svec_push(state.versions, version)
     let _root = svec_push(state.roots, "")
     build_sorted_insert(state.records, build_canonical_json(d, pin))
-    let all = build_children(d, build_field(d, state.prior.root, "packages"))
     let children = build_children(d, build_field(d, pin, "deps"))
+    if children == 0 || ivec_len(children) == 0 { return "" }
+
+    let checkout = build_tidy_pin_root(state, pin)
+    let manifest = if str_eq(checkout, "") { state.prior } else { build_read_manifest(checkout, "mod") }
+    if !str_eq(manifest.error, "") { return manifest.error }
+    let all = build_children(d, build_field(d, state.prior.root, "packages"))
     let mut i = 0
-    while children != 0 && i < ivec_len(children) {
-        let dependency = ivec_get(children, i)
+    while i < ivec_len(children) {
+        let edge = ivec_get(children, i)
+        let alias = build_label(d, edge)
+        let canonical = if str_eq(checkout, "") { alias } else { build_tidy_edge_package(manifest, alias) }
+        let selected = build_value(d, edge)
+        let mut dep = 0
         let mut j = 0
         while j < ivec_len(all) {
             let candidate = ivec_get(all, j)
-            if str_eq(build_field_text(d, candidate, "name"), build_label(d, dependency)) &&
-                str_eq(build_fetch_version(d, candidate), build_value(d, dependency)) {
-                let error = build_tidy_keep_pin(state, candidate)
-                if !str_eq(error, "") { return error }
-            }
+            if str_eq(build_field_text(d, candidate, "name"), canonical) &&
+                str_eq(build_fetch_version(d, candidate), selected) { dep = candidate; break }
             j += 1
         }
+        if dep == 0 { return "tidy cannot resolve " ++ name ++ " dependency " ++ alias ++ "@" ++ selected }
+        let error = build_tidy_keep_pin(state, dep, depth + 1)
+        if !str_eq(error, "") { return error }
         i += 1
     }
     return ""
@@ -698,7 +791,7 @@ fn build_tidy_commit(root: String, candidate: BuildDocument, original: String, n
     let cache = build_path(root, ".kovar-cache")
     let state = BuildFetchState { root: root, cache: cache, global: false,
         policy: BuildFetchPolicy { offline: true, cold_start: false, update: false }, tidy: true, prior: prior,
-        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), roots: svec_new(), records: svec_new() }
+        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(), versions: svec_new(), roots: svec_new(), records: svec_new() }
     if str_eq(error, "") { error = build_fetch_visit(state, root, "", candidate, svec_new(), 0) }
     let lock_text = build_render_lock(state.records)
     if str_eq(error, "") { error = build_lock_validate(build_parse_data(lock_text, "kovar.lock", true), true) }
