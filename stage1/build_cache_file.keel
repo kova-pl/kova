@@ -19,6 +19,48 @@ extern "c" fn keel_host_readdir_next(dir: i64, data: *mut u8, capacity: u64, len
 extern "c" fn keel_host_closedir(dir: i64) -> i64
 extern "c" fn keel_crypto_random_bytes(data: *mut u8, length: u64) -> i32
 
+// The shim supports replacing rename but does not expose a sync or a
+// no-replace operation. Its file handle is a POSIX fd or a Windows HANDLE.
+extern "c" fn fsync(file: i32) -> i32
+extern "c" fn link(source: String, destination: String) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn FlushFileBuffers(file: i64) -> i32
+
+@cfg(target_os: "windows")
+extern "c" fn CreateHardLinkW(destination: *u8, source: *u8, attributes: *u8) -> i32
+
+@cfg(target_os: "linux")
+fn build_sync_file(file: i64) -> bool { return unsafe { fsync(file as i32) } == 0 }
+
+@cfg(target_os: "macos")
+fn build_sync_file(file: i64) -> bool { return unsafe { fsync(file as i32) } == 0 }
+
+@cfg(target_os: "windows")
+fn build_sync_file(file: i64) -> bool { return unsafe { FlushFileBuffers(file) } != 0 }
+
+@cfg(target_os: "linux")
+fn build_link_file(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "macos")
+fn build_link_file(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "windows")
+fn build_link_file(source: String, destination: String) -> bool {
+    let from = build_wide_path(source)
+    let to = build_wide_path(destination)
+    let ok = from != 0 && to != 0 && unsafe {
+        CreateHardLinkW(keel_bytes_data(to) as *u8, keel_bytes_data(from) as *u8, 0 as *u8)
+    } != 0
+    build_bytes_drop(from)
+    build_bytes_drop(to)
+    return ok
+}
+
 const BUILD_IO_BLOCK: i64 = 4194304
 
 struct BuildFileStat {
@@ -165,29 +207,21 @@ fn build_cache_temp_discard(temp: BuildCacheTemp) {
 
 fn build_cache_commit(temp: BuildCacheTemp, destination: String, immutable: bool) -> String {
     if !str_eq(temp.error, "") { return temp.error }
+    let synced = build_sync_file(temp.file)
+    let closed = unsafe { keel_host_close(temp.file) } == 0
     let mut error = ""
-    if unsafe { keel_host_close(temp.file) } != 0 {
+    if !synced {
+        error = "cannot sync " ++ temp.path
+    } else if !closed {
         error = build_host_error("cannot close " ++ temp.path)
     } else if immutable {
-        // Use an exclusive publication lock. Readers only see the final rename.
-        let lock = destination ++ ".publish.tmp"
-        let guard = unsafe { keel_host_open(lock, 38, 384) }
-        if guard < 0 {
-            error = build_host_error("cannot acquire publication lock " ++ lock)
-        } else {
-            let info = build_file_stat(destination)
-            if info.kind != 0 {
-                error = "immutable cache output already exists: " ++ destination
-            } else if unsafe { keel_host_rename(temp.path, destination) } != 0 {
-                error = build_host_error("cannot publish " ++ destination)
-            }
-            let _close = unsafe { keel_host_close(guard) }
-            let _remove = unsafe { keel_host_unlink(lock) }
+        if !build_link_file(temp.path, destination) {
+            error = "cannot publish immutable cache output " ++ destination
         }
     } else if unsafe { keel_host_rename(temp.path, destination) } != 0 {
         error = build_host_error("cannot publish " ++ destination)
     }
-    if !str_eq(error, "") { let _remove = unsafe { keel_host_unlink(temp.path) } }
+    if immutable || !str_eq(error, "") { let _remove = unsafe { keel_host_unlink(temp.path) } }
     return error
 }
 
@@ -200,6 +234,24 @@ fn build_publish_bytes(destination: String, data: i64, immutable: bool, mode: u6
         return error
     }
     return build_cache_commit(temp, destination, immutable)
+}
+
+fn build_cas_matches(path: String, digest: String, size: i64) -> bool {
+    let before = build_file_stat(path)
+    if before.kind != 1 || before.size != size { return false }
+    let data = build_read_file(path, size)
+    if data == 0 { return false }
+    let verified = build_bytes_len(data) == size && str_eq(build_blake3(data), digest)
+    build_bytes_drop(data)
+    let after = build_file_stat(path)
+    return verified && before.kind == after.kind && before.size == after.size &&
+        before.mtime == after.mtime && before.ctime == after.ctime
+}
+
+fn build_publish_cas(destination: String, data: i64, digest: String) -> String {
+    let error = build_publish_bytes(destination, data, true, 292)
+    if !str_eq(error, "") && build_cas_matches(destination, digest, build_bytes_len(data)) { return "" }
+    return error
 }
 
 fn build_publish_text(destination: String, content: String, immutable: bool) -> String {

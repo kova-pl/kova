@@ -309,7 +309,7 @@ fn build_restore_action(step: BuildStep, zones: BuildCacheZones, key: String) ->
             data = build_base_lookup(packs, build_relative(zones.hot_exec, source))
             if data == 0 { return "" }
             let valid = str_eq(build_blake3(data), digest)
-            let staged = if valid { build_publish_bytes(source, data, true, 292) } else { "digest mismatch" }
+            let staged = if valid { build_publish_cas(source, data, digest) } else { "digest mismatch" }
             build_bytes_drop(data)
             if !str_eq(staged, "") { return "" }
         } else {
@@ -338,24 +338,23 @@ fn build_restore_action(step: BuildStep, zones: BuildCacheZones, key: String) ->
 fn build_save_action(step: BuildStep, zones: BuildCacheZones, key: String, cacheable: bool) -> BuildWorkspaceHash {
     let out = buf_new()
     buf_push_str(out, "kovar.action.outputs.v1\n")
+    let mut published = cacheable
     let mut i = 0
     while i < svec_len(step.outputs) {
         let output = build_path(step.cwd, svec_get(step.outputs, i))
         let data = build_read_file(output, BUILD_CACHE_MAX_FILE)
         if data == 0 { return BuildWorkspaceHash { digest: "", error: "missing build artifact " ++ output } }
         let digest = build_blake3(data)
-        if cacheable {
+        if published {
             let destination = build_cas_path(zones.hot_exec, digest)
-            if build_file_stat(destination).kind == 0 {
-                let _error = build_publish_bytes(destination, data, true, 292)
-            }
+            published = str_eq(build_publish_cas(destination, data, digest), "")
         }
         build_bytes_drop(data)
         buf_push_str(out, digest ++ "\n")
         i += 1
     }
     let record = buf_as_str(out)
-    if cacheable {
+    if published {
         let _published = build_publish_text(build_action_path(zones.hot_exec, key), record, false)
     }
     return BuildWorkspaceHash { digest: build_blake3_text(record), error: "" }
