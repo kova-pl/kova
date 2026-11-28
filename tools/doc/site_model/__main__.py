@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 from .builder import build_site_from_mapping
 from .model import InvalidSiteInput, SiteModelError
@@ -43,14 +43,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _read_document(path: Path | None) -> dict:
+def _read_document(path: Path | None) -> dict[str, Any]:
     text = sys.stdin.read() if path is None else path.read_text(encoding="utf-8")
     try:
         document = json.loads(text)
     except json.JSONDecodeError as error:
         raise InvalidSiteInput(f"invalid JSON input: {error}") from error
+    if isinstance(document, list):
+        document = {"packages": document}
     if not isinstance(document, dict):
-        raise InvalidSiteInput("site document must be a JSON object")
+        raise InvalidSiteInput(
+            "site document must be a JSON object or package list"
+        )
     return document
 
 

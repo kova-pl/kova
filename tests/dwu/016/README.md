@@ -25,6 +25,7 @@ The suite verifies:
 - byte-identical full-model and search-index serialization for reversed and
   shuffled package/module/symbol/link/import orders;
 - byte-identical CLI output across process hash seeds;
+- top-level JSON package-list input;
 - deterministic structural-duplicate handling and strict-mode failures.
 
 The fixtures are under `fixtures/`, and the expected canonical bytes are under

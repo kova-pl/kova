@@ -150,6 +150,8 @@ The input document is either a package list or an object with `site_name` and
 }
 ```
 
+The CLI also accepts a top-level JSON array of packages.
+
 Build from stdin or a file:
 
 ```bash
