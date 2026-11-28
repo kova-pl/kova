@@ -3049,6 +3049,7 @@ thread_local std::string host_project_error;
 struct FrontendCachePackage {
     std::string name;
     std::vector<std::string> files;
+    std::string imports;
     std::string bmeta_digest;
     std::string semantic_fingerprint;
     std::vector<std::string> functions;
@@ -3091,6 +3092,7 @@ struct FrontendCacheSession {
     bool base_valid = false;
     bool cacheable = true;
     std::vector<FrontendCachePackage> pending_packages;
+    std::unordered_map<std::string, std::string> imports_by_source;
     int mode = 0;  // 0 = miss, 1 = whole-KIR hit, 2 = one-package patch
     std::string changed_file;
     std::string changed_absolute;
@@ -3799,7 +3801,9 @@ std::string render_frontend_manifest(const FrontendCacheEntry& entry) {
             first_file = false;
             render_json_string(out, file);
         }
-        out += "],\"bmeta\":";
+        out += "],\"imports\":";
+        render_json_string(out, package.imports);
+        out += ",\"bmeta\":";
         render_json_string(out, package.bmeta_digest);
         out += ",\"semantic\":";
         render_json_string(out, package.semantic_fingerprint);
@@ -3841,6 +3845,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
             FrontendCachePackage package;
             package.name = item.at("name").text();
             package.files = json_strings(item.at("files"));
+            package.imports = item.at("imports").text();
             package.bmeta_digest = item.at("bmeta").text();
             package.semantic_fingerprint = item.at("semantic").text();
             package.functions = json_strings(item.at("functions"));
@@ -4824,6 +4829,10 @@ bool store_frontend_package(const char* name, const char* files_json,
         return false;
     }
     package.has_main = has_main != 0;
+    if (package.files.size() == 1) {
+        const auto imports = frontend_session->imports_by_source.find(package.files.front());
+        if (imports != frontend_session->imports_by_source.end()) package.imports = imports->second;
+    }
     const auto fingerprint = build::blake3_hex(body);
     std::string envelope = "{\"version\":1,\"fingerprint\":";
     render_json_string(envelope, fingerprint);
@@ -4918,6 +4927,13 @@ bool patch_frontend_session(std::string_view kir, std::string_view bmeta_json) {
         return false;
     }
     const std::string changed_package_name = package->name;
+    const auto imports = session.imports_by_source.find(session.changed_file);
+    if (package->files.size() != 1 || imports == session.imports_by_source.end() ||
+        imports->second != package->imports) {
+        frontend_debug("patch: changed package imports changed, rebuilding");
+        ++session.invalidations;
+        return false;
+    }
 
     build::HostBmeta updated;
     std::string error;
@@ -5185,10 +5201,24 @@ extern "C" const char* keel_host_frontend_bmeta(const char* path) {
     const auto* package = package_for_file(frontend_session->base, relative);
     if (!package) return result.c_str();
     // `main` must stay a definition, so its package is recompiled from source.
-    if (package->has_main) return result.c_str();
+    if (package->has_main || package->files.size() != 1) return result.c_str();
     if (!read_frontend_bmeta(frontend_session->root, package->bmeta_digest, result))
         result.clear();
     return result.c_str();
+}
+
+extern "C" const char* keel_host_frontend_imports(const char* path) {
+    if (!frontend_session || frontend_session->mode != 2) return "";
+    const auto* package = package_for_file(frontend_session->base,
+                                           source_path_relative(*frontend_session, path));
+    return package ? package->imports.c_str() : "";
+}
+
+extern "C" void keel_host_frontend_record_imports(const char* path, const char* imports) {
+    if (!frontend_session || !frontend_session->cacheable) return;
+    auto& session = *frontend_session;
+    if (const auto source = session.source_ids.find(path); source != session.source_ids.end())
+        session.imports_by_source.insert_or_assign(source->second, imports);
 }
 
 extern "C" int64_t keel_host_frontend_store(const char* kir) {
