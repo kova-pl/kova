@@ -1,0 +1,307 @@
+//! DWU 043 differential model test for BTreeMap mutation and ordered queries.
+
+package dwu.w3_043
+
+import std.collections.{Vec}
+import std.collections.btree.{BTreeMap, BTreeEntryView}
+import std.fmt.{fmt_i64}
+
+fn reference_lower_bound(keys: Vec[i64], key: i64) -> i64 {
+    let mut low = 0
+    let mut high = keys.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if keys.index_get(middle) < key {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    return low
+}
+
+fn reference_vec_insert(mut values: Vec[i64], index: i64, value: i64) -> void {
+    let count = values.len()
+    if index >= count {
+        values.push(value)
+        return
+    }
+    values.push(values.index_get(count - 1))
+    let mut cursor = count - 1
+    while cursor > index {
+        values.index_set(cursor, values.index_get(cursor - 1))
+        cursor -= 1
+    }
+    values.index_set(index, value)
+}
+
+fn reference_insert(mut keys: Vec[i64], mut values: Vec[i64], key: i64, value: i64) -> Option[i64] {
+    let position = reference_lower_bound(keys, key)
+    if position < keys.len() && keys.index_get(position) == key {
+        let previous = values.index_get(position)
+        values.index_set(position, value)
+        return Some(previous)
+    }
+    reference_vec_insert(keys, position, key)
+    reference_vec_insert(values, position, value)
+    return None
+}
+
+fn reference_remove(mut keys: Vec[i64], mut values: Vec[i64], key: i64) -> Option[i64] {
+    let position = reference_lower_bound(keys, key)
+    if position >= keys.len() || keys.index_get(position) != key {
+        return None
+    }
+    let previous = values.index_get(position)
+    let _ = keys.remove(position)
+    let _ = values.remove(position)
+    return Some(previous)
+}
+
+fn assert_option_i64(actual: Option[i64], expected: Option[i64], message: String) -> void {
+    match actual {
+        Some(value) => {
+            match expected {
+                Some(want) => assert_msg(value == want, message),
+                None => assert_msg(false, message),
+            }
+        },
+        None => {
+            match expected {
+                Some(_) => assert_msg(false, message),
+                None => {},
+            }
+        },
+    }
+}
+
+fn option_text(value: Option[i64]) -> String {
+    return match value {
+        Some(number) => fmt_i64(number),
+        None => "none",
+    }
+}
+
+fn option_matches(actual: Option[i64], expected: Option[i64]) -> bool {
+    return match actual {
+        Some(value) => match expected {
+            Some(want) => value == want,
+            None => false,
+        },
+        None => match expected {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn check_map(map: BTreeMap[i64, i64], keys: Vec[i64], values: Vec[i64]) -> void {
+    assert_msg(map.validate(), "BTreeMap invariants after mutation")
+    assert_eq(map.len(), keys.len())
+    assert_eq(map.is_empty(), keys.len() == 0)
+    let entries = map.entries()
+    assert_eq(entries.len(), keys.len())
+    let mut index = 0
+    while index < keys.len() {
+        let entry = entries.index_get(index)
+        assert_eq(entry.key, keys.index_get(index))
+        assert_eq(entry.value, values.index_get(index))
+        assert_msg(map.contains(entry.key), "model key must be present")
+        assert_option_i64(map.get(entry.key), Some(entry.value), "model lookup")
+        index += 1
+    }
+    entries.destroy()
+    assert_option_i64(map.first_key(), if keys.len() == 0 { None } else { Some(keys.index_get(0)) },
+        "first key")
+    assert_option_i64(map.last_key(), if keys.len() == 0 { None } else { Some(keys.index_get(keys.len() - 1)) },
+        "last key")
+}
+
+fn model_first_ge(keys: Vec[i64], key: i64) -> Option[i64] {
+    let position = reference_lower_bound(keys, key)
+    if position < keys.len() {
+        return Some(keys.index_get(position))
+    }
+    return None
+}
+
+fn model_first_gt(keys: Vec[i64], key: i64) -> Option[i64] {
+    let mut position = reference_lower_bound(keys, key)
+    while position < keys.len() && keys.index_get(position) == key {
+        position += 1
+    }
+    if position < keys.len() {
+        return Some(keys.index_get(position))
+    }
+    return None
+}
+
+fn model_last_le(keys: Vec[i64], key: i64) -> Option[i64] {
+    let position = reference_lower_bound(keys, key)
+    if position < keys.len() && keys.index_get(position) == key {
+        return Some(key)
+    }
+    if position > 0 {
+        return Some(keys.index_get(position - 1))
+    }
+    return None
+}
+
+fn model_last_lt(keys: Vec[i64], key: i64) -> Option[i64] {
+    let position = reference_lower_bound(keys, key)
+    if position > 0 {
+        return Some(keys.index_get(position - 1))
+    }
+    return None
+}
+
+fn entry_key(entry: Option[BTreeEntryView[i64, i64]]) -> Option[i64] {
+    return match entry {
+        Some(value) => Some(value.key),
+        None => None,
+    }
+}
+
+fn check_queries(map: BTreeMap[i64, i64], keys: Vec[i64]) -> void {
+    let mut probe = 0
+    while probe <= 260 {
+        let first_ge = entry_key(map.first_ge(probe))
+        let expect_ge = model_first_ge(keys, probe)
+        let first_gt = entry_key(map.first_gt(probe))
+        let expect_gt = model_first_gt(keys, probe)
+        let last_le = entry_key(map.last_le(probe))
+        let expect_le = model_last_le(keys, probe)
+        let last_lt = entry_key(map.last_lt(probe))
+        let expect_lt = model_last_lt(keys, probe)
+        if !option_matches(first_ge, expect_ge) {
+            eprintln("first_ge probe=" ++ fmt_i64(probe) ++ " actual=" ++ option_text(first_ge) ++
+                " expected=" ++ option_text(expect_ge))
+        }
+        if !option_matches(first_gt, expect_gt) {
+            eprintln("first_gt probe=" ++ fmt_i64(probe) ++ " actual=" ++ option_text(first_gt) ++
+                " expected=" ++ option_text(expect_gt))
+        }
+        if !option_matches(last_le, expect_le) {
+            eprintln("last_le probe=" ++ fmt_i64(probe) ++ " actual=" ++ option_text(last_le) ++
+                " expected=" ++ option_text(expect_le))
+        }
+        if !option_matches(last_lt, expect_lt) {
+            eprintln("last_lt probe=" ++ fmt_i64(probe) ++ " actual=" ++ option_text(last_lt) ++
+                " expected=" ++ option_text(expect_lt))
+        }
+        assert_option_i64(first_ge, expect_ge, "first_ge")
+        assert_option_i64(first_gt, expect_gt, "first_gt")
+        assert_option_i64(last_le, expect_le, "last_le")
+        assert_option_i64(last_lt, expect_lt, "last_lt")
+        probe += 1
+    }
+}
+
+fn check_range(map: BTreeMap[i64, i64], keys: Vec[i64], values: Vec[i64],
+               start: i64, end: i64) -> void {
+    let ranged = map.range(start, end)
+    let mut expected_count = 0
+    let mut index = 0
+    while index < keys.len() {
+        let key = keys.index_get(index)
+        if key >= start && key < end {
+            let entry = ranged.index_get(expected_count)
+            assert_eq(entry.key, key)
+            assert_eq(entry.value, values.index_get(index))
+            expected_count += 1
+        }
+        index += 1
+    }
+    assert_eq(ranged.len(), expected_count)
+    ranged.destroy()
+
+    let inclusive = map.range_inclusive(start, end)
+    expected_count = 0
+    index = 0
+    while index < keys.len() {
+        let key = keys.index_get(index)
+        if key >= start && key <= end {
+            let entry = inclusive.index_get(expected_count)
+            assert_eq(entry.key, key)
+            assert_eq(entry.value, values.index_get(index))
+            expected_count += 1
+        }
+        index += 1
+    }
+    assert_eq(inclusive.len(), expected_count)
+    inclusive.destroy()
+}
+
+pub fn main() -> i64 {
+    let mut map = BTreeMap[i64, i64].with_capacity(32)
+    let mut keys = Vec[i64].with_capacity(257)
+    let mut values = Vec[i64].with_capacity(257)
+    let mut seed: i64 = 1
+    let mut step: i64 = 0
+
+    while step < 6000 {
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        let key = (seed / 65536) % 257
+        let value = step * 3 - key
+        let operation = (seed / 11) % 100
+        if operation < 55 {
+            let actual = map.insert(key, value)
+            let expected = reference_insert(keys, values, key, value)
+            assert_option_i64(actual, expected, "insert result")
+        } else if operation < 82 {
+            let actual = map.remove(key)
+            let expected = reference_remove(keys, values, key)
+            if !option_matches(actual, expected) {
+                eprintln("remove mismatch step=" ++ fmt_i64(step) ++
+                    " key=" ++ fmt_i64(key) ++
+                    " actual=" ++ option_text(actual) ++
+                    " expected=" ++ option_text(expected))
+            }
+            assert_option_i64(actual, expected, "remove result")
+        } else {
+            let actual = map.get(key)
+            let position = reference_lower_bound(keys, key)
+            let expected: Option[i64] = if position < keys.len() && keys.index_get(position) == key {
+                Some(values.index_get(position))
+            } else {
+                None
+            }
+            assert_option_i64(actual, expected, "lookup result")
+        }
+        if step % 13 == 0 {
+            check_map(map, keys, values)
+        }
+        step += 1
+    }
+
+    check_map(map, keys, values)
+    check_queries(map, keys)
+    check_range(map, keys, values, 0, 257)
+    check_range(map, keys, values, 39, 211)
+    check_range(map, keys, values, 128, 128)
+    check_range(map, keys, values, 200, 40)
+    assert_option_i64(entry_key(map.min()), map.first_key(), "min")
+    assert_option_i64(entry_key(map.max()), map.last_key(), "max")
+
+    let mut stable_index = 0
+    while stable_index < map.len() {
+        let entry = map.iter_get(stable_index)
+        assert_eq(entry.key, keys.index_get(stable_index))
+        assert_eq(entry.value, values.index_get(stable_index))
+        stable_index += 1
+    }
+
+    map.clear()
+    assert_eq(map.len(), 0)
+    assert_eq(map.validate(), true)
+    assert_option_i64(map.get(keys.index_get(0)), None, "clear removes keys")
+    assert_eq(map.insert(9, 90) orelse -1, -1)
+    assert_eq(map.get(9) orelse -1, 90)
+    assert_eq(map.validate(), true)
+
+    map.dispose()
+    keys.destroy()
+    values.destroy()
+    println("dwu/043 map model PASS")
+    return 0
+}
