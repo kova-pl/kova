@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,8 +16,8 @@ else:
     WIRE_TEST, FIXTURES = map(Path, sys.argv[2:])
 
 
-def compile_source(*args, expected=0, env=None):
-    result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env)
+def compile_source(*args, expected=0, env=None, compiler=COMPILER):
+    result = subprocess.run([compiler, *args], capture_output=True, text=True, env=env)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 
@@ -81,6 +82,22 @@ def check_basic(temp):
 def check_base_controls(temp):
     fixture = FIXTURES / "ui_base_controls.keel"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    checkout = temp / "checkout"
+    ui = checkout / "x/ui"
+    shutil.copytree(FIXTURES.parents[1] / "x/ui", ui)
+    entry = checkout / fixture.name
+    shutil.copy2(fixture, entry)
+    compiler = COMPILER
+    if (compiler.parent.parent / "std").is_dir():
+        # Exercise ancestor resolution even when the compiler has an installed root.
+        compiler = temp / "bin" / compiler.name
+        compiler.parent.mkdir()
+        shutil.copy2(COMPILER, compiler)
+    snapshot = json.loads(compile_source("check", entry, "--emit-sema-json", compiler=compiler))
+    imports = {decl["path"]: Path(decl["resolved_path"]) for decl in snapshot["files"][0]["import_decls"]}
+    assert imports["x.ui"] == ui.resolve() / "ui.keel", imports
+    assert imports["x.ui.base"] == ui.resolve() / "base.keel", imports
 
     source = temp / "base.keel"
     source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
