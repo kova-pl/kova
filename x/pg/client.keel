@@ -108,22 +108,18 @@ impl PgConn {
     }
 
     fn exchange(self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
-        let response = self.query_response(out, mode) catch |error| {
+        let mut reader = PgResponse.start(self)
+        let rows = reader.query_result(out, mode) catch |error| {
             self.on_error(error)
             return Err(error)
         }
-        return Ok(response)
-    }
-
-    fn query_response(self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
-        try self.wire.write_all(out)
-        let mut reader = PgResponse.start(self)
-        let rows = reader.result_set(mode) catch |error| {
-            try reader.recover(error)
-            return Err(error)
-        }
         if mode != PgQueryMode.Simple {
-            reader.ready() catch |error| {
+            let sync_error = reader.sync_ready() catch |error| {
+                rows.destroy()
+                self.on_error(error)
+                return Err(error)
+            }
+            if let Some(error) = sync_error {
                 rows.destroy()
                 return Err(error)
             }

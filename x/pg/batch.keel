@@ -68,6 +68,7 @@ pub enum PgBatchItem {
 
 // Items are ordered like the queued commands. A server error rejects its
 // item and skips all later items through Sync. The owner destroys all rows.
+// An error at Sync rejects the entire send_batch call.
 pub struct PgBatchResults {
     items: Vec[PgBatchItem],
 }
@@ -95,9 +96,13 @@ impl PgClient {
             return Err(error)
         } }
         if count > 0 {
-            conn.batch_exchange(batch, results, count) catch |error| {
+            let sync_error = conn.batch_exchange(batch, results, count) catch |error| {
                 results.destroy()
                 conn.on_error(error)
+                return Err(error)
+            }
+            if let Some(error) = sync_error {
+                results.destroy()
                 return Err(error)
             }
         }
@@ -106,7 +111,7 @@ impl PgClient {
 }
 
 impl PgConn {
-    fn batch_exchange(self, batch: PgBatch, results: PgBatchResults, count: i64) -> Result[void, PgError] {
+    fn batch_exchange(self, batch: PgBatch, results: PgBatchResults, count: i64) -> Result[Option[PgError], PgError] {
         let out = batch.frames.slice_owned(4, batch.frames.len()) catch |_| { return Err(pg_memory()) }
         defer out.destroy()
         try pg_empty_message(out, 83)
@@ -126,11 +131,11 @@ impl PgConn {
                     results.items.push(PgBatchItem.Skipped)
                     index += 1
                 }
-                return Ok(void)
+                return Ok(None)
             }
             results.items.push(PgBatchItem.Rows(rows))
             index += 1
         }
-        return reader.ready()
+        return reader.sync_ready()
     }
 }

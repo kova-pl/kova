@@ -7,6 +7,7 @@ import wire
 import session
 import storage
 import rows
+import std.bytes.{ByteBuffer}
 
 enum PgQueryMode { Simple, Extended, Prepared }
 
@@ -62,9 +63,42 @@ impl PgResponse {
         return self.conn.update_ready(message.body)
     }
 
+    // A server error at Sync can follow successful command results. Keep
+    // that diagnostic even if the connection fails while reaching ReadyForQuery.
+    fn sync_ready(mut self) -> Result[Option[PgError], PgError] {
+        let message = try self.message()
+        defer message.body.destroy()
+        if message.tag == 69 {
+            let error = try pg_fields(message.body)
+            self.drain_ready() catch |_| { self.conn.disconnect(false) }
+            return Ok(Some(error))
+        }
+        if message.tag != 90 { return Err(pg_protocol("expected PostgreSQL ReadyForQuery")) }
+        try self.conn.update_ready(message.body)
+        return Ok(None)
+    }
+
+    fn drain_ready(mut self) -> Result[void, PgError] {
+        while true {
+            let message = try self.message()
+            defer message.body.destroy()
+            if message.tag == 90 { return self.conn.update_ready(message.body) }
+        }
+        return Err(pg_protocol("missing PostgreSQL ReadyForQuery"))
+    }
+
     fn recover(mut self, error: PgError) -> Result[void, PgError] {
         if error.kind != PgErrorKind.Server || error.is_connection_lost() { return Err(error) }
         return self.ready()
+    }
+
+    fn query_result(mut self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
+        try self.conn.wire.write_all(out)
+        let rows = self.result_set(mode) catch |error| {
+            try self.recover(error)
+            return Err(error)
+        }
+        return Ok(rows)
     }
 
     fn result_set(mut self, mode: PgQueryMode) -> Result[PgRows, PgError] {

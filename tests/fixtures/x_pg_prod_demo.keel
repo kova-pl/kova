@@ -18,6 +18,7 @@ extern "c" fn fcntl(fd: i32, op: i32) -> i32
 
 const PREPARED_SQL: String = "SELECT $5::bytea WHERE $1::bool AND $2::bigint <> $3::float8 AND $4::text <> '' AND $6::json IS NOT NULL AND $7::text IS NULL"
 const COPY_INPUT: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+const DEFERRED_INSERT: String = "INSERT INTO children VALUES (99)"
 fn require(condition: bool, message: String) -> void { assert_msg(condition, message) }
 
 fn buf(text: String) -> ByteBuffer {
@@ -252,6 +253,19 @@ fn reject(out: ByteBuffer, code: String) -> void {
     frame(out, 69, body)
 }
 
+fn deferred_sync_peer(peer: TcpStream, send_ready: bool) -> Result[void, NetErr] {
+    try batch_query(peer, DEFERRED_INSERT, None)
+    try expect(peer, 83, buf(""))
+    let out = buf("")
+    frame(out, 49, buf("")); frame(out, 50, buf("")); frame(out, 110, buf(""))
+    command(out, "INSERT 0 1")
+    reject(out, "23503")
+    if send_ready { frame(out, 90, buf("I")) }
+    try send(peer, out)
+    if send_ready { return complete(peer, "SELECT 1", "SELECT 1", "I") }
+    return Ok(void)
+}
+
 fn async_peer(peer: TcpStream) -> Result[void, NetErr] {
     try expect_sql(peer, "LISTEN \"a\"\"b\"")
     let out = buf("")
@@ -298,6 +312,11 @@ fn script(peer: TcpStream, plan: i64) -> Result[void, NetErr] {
         return Ok(void)
     }
     try startup(peer)
+    if plan == 4 {
+        try deferred_sync_peer(peer, true)
+        try deferred_sync_peer(peer, true)
+        return deferred_sync_peer(peer, false)
+    }
     if plan == 1 {
         try prepared_peer(peer)
         try batch_peer(peer)
@@ -428,6 +447,44 @@ fn check_batch(client: PgClient, invalid: Vec[Option[String]]) -> Result[void, P
     require(match result.get(1) { Some(PgBatchItem.Rejected(error)) => error.sqlstate == "22P02", _ => false }, "batch actual server error")
     require(match result.get(2) { Some(PgBatchItem.Skipped) => true, _ => false }, "batch skipped after error")
     require(client.is_open() && client.transaction_status() == PgTxStatus.Idle, "batch synchronization")
+    return Ok(void)
+}
+
+fn check_deferred_sync(port: i64) -> Result[void, PgError] {
+    let client = try PgClient.connect("127.0.0.1", port, config())
+    defer { client.close() catch |_| {} }
+    let batch = try PgBatch.create()
+    defer batch.destroy()
+    try batch.queue(DEFERRED_INSERT)
+    match client.send_batch(batch) {
+        Err(error) => {
+            require(error.kind == PgErrorKind.Server && error.sqlstate == "23503" && error.message == "rejected",
+                "batch returns deferred server error")
+        },
+        Ok(results) => {
+            results.destroy()
+            assert_msg(false, "batch with deferred constraint failure succeeded")
+        },
+    }
+    require(client.is_open() && client.transaction_status() == PgTxStatus.Idle, "batch drained ReadyForQuery")
+    try client.ping()
+
+    let params = Vec[Option[String]].create()
+    defer params.destroy()
+    for exchange in 0..2 {
+        let rows = client.query_params(DEFERRED_INSERT, params) catch |error| {
+            require(error.kind == PgErrorKind.Server && error.sqlstate == "23503" && error.message == "rejected",
+                "extended query returns original deferred server error")
+            require(client.is_open() == (exchange == 0), "extended query closes only when ReadyForQuery is missing")
+            if exchange == 0 {
+                require(client.transaction_status() == PgTxStatus.Idle, "extended query drained ReadyForQuery")
+                try client.ping()
+            }
+            continue
+        }
+        rows.destroy()
+        assert_msg(false, "extended query with deferred constraint failure succeeded")
+    }
     return Ok(void)
 }
 
@@ -568,6 +625,11 @@ fn main() -> i64 {
     signal(plans, 1)
     let stale = exercise(listener.port, values) catch |error| { println(error.message); assert(false); return 1 }
     require(receive(done) == 1, "complete scripted protocol")
+    let sync_audit = Audit.snapshot()
+    signal(plans, 4)
+    check_deferred_sync(listener.port) catch |error| { println(error.message); assert(false); return 1 }
+    require(receive(done) == 1, "complete deferred Sync exchanges")
+    sync_audit.unchanged()
     let cancel_audit = Audit.snapshot()
     signal(plans, 3)
     cancel_query("127.0.0.1", listener.port, PgBackendKey { process_id: 42, secret_key: 0xff102030 }) catch |e| { println(e.message); assert(false) }
