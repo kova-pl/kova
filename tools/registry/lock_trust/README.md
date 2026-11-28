@@ -143,7 +143,9 @@ normalized to UTC.
 Downloads and imports write to `<root>/.staging/.fetch-*.part` first. A commit
 flushes and re-hashes the staging file itself, checks that it still matches the
 writer's stream, and atomically renames it with `os.replace`. The committed
-object is verified again and rolled back if publication changed it. A mismatch,
+object is verified again and rolled back if publication changed it. Writers
+hold an exclusive lock on a persistent `sha256/<hex>.lock` file through
+publication, verification, and rollback. A mismatch,
 exception, or interrupted fetch removes only the staging file and cannot expose
 partial bytes at the committed content address. Committed objects are verified
 again on every read and replay.
