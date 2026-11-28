@@ -63,11 +63,12 @@ def package(
     build: tuple[Dependency, ...] = (),
     yanked: bool = False,
     yanked_reason: str | None = None,
+    digit: str = "a",
 ) -> PackageRecord:
     return PackageRecord(
         name=name,
         version=version,
-        source=source(name, version),
+        source=source(name, version, digit=digit),
         dependencies=Dependencies(normal=normal, dev=dev, build=build),
         yanked=yanked,
         yanked_reason=yanked_reason,
@@ -86,7 +87,7 @@ def ecosystem_snapshot() -> Snapshot:
             "app",
             "1.0.0",
             normal=(
-                dependency("left", "^1"),
+                dependency("left", "*"),
                 dependency("right", "^1"),
             ),
         ),
@@ -174,7 +175,7 @@ def cycle_backtracking_snapshot() -> Snapshot:
         package(
             "cycle_root",
             "1.0.0",
-            normal=(dependency("cycle_a", "^1"),),
+            normal=(dependency("cycle_a", "*"),),
         ),
         package(
             "cycle_a",

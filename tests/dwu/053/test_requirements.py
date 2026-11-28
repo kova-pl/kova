@@ -31,6 +31,23 @@ class RequirementMatchingTests(unittest.TestCase):
         )
         self.assertFalse(requirement_matches("1.2.3", "1.2.4"))
 
+    def test_explicit_build_applies_to_every_comparator(self) -> None:
+        vectors = (
+            (">=1.2.3+linux", "1.2.4+linux", True),
+            (">=1.2.3+linux", "1.2.4+windows", False),
+            ("^1.2.3+linux", "1.3.0+linux", True),
+            ("^1.2.3+linux", "1.3.0+windows", False),
+            ("~1.2.3+linux", "1.2.9+windows", False),
+            ("<2.0.0+linux", "1.9.9+windows", False),
+            ("<=1.2.3+linux", "1.2.3+linux", True),
+        )
+        for requirement, version, expected in vectors:
+            with self.subTest(requirement=requirement, version=version):
+                self.assertEqual(
+                    requirement_matches(requirement, version),
+                    expected,
+                )
+
     def test_partial_and_wildcard_ranges(self) -> None:
         vectors = (
             ("1", "1.9.9", True),

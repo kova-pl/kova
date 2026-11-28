@@ -48,18 +48,22 @@ class Incompatibility:
         return not self.causes
 
     def _render_lines(self, depth: int) -> list[str]:
-        prefix = "  " * depth
-        lines = [prefix + self.message]
-        detail_prefix = "  " * (depth + 1)
-        for detail in self.details:
-            lines.append(f"{detail_prefix}- {detail}")
-        for cause in self.causes:
-            lines.extend(cause._render_lines(depth + 1))
+        lines: list[str] = []
+        stack: list[tuple[Incompatibility, int]] = [(self, depth)]
+        while stack:
+            node, node_depth = stack.pop()
+            prefix = "  " * node_depth
+            lines.append(prefix + node.message)
+            detail_prefix = "  " * (node_depth + 1)
+            for detail in node.details:
+                lines.append(f"{detail_prefix}- {detail}")
+            for cause in reversed(node.causes):
+                stack.append((cause, node_depth + 1))
         return lines
 
-    def to_mapping(self) -> dict[str, Any]:
+    def _mapping_shell(self) -> dict[str, Any]:
         return {
-            "causes": [cause.to_mapping() for cause in self.causes],
+            "causes": [],
             "code": self.code,
             "details": list(self.details),
             "kind": self.kind,
@@ -67,11 +71,27 @@ class Incompatibility:
             "terms": [term.to_mapping() for term in self.terms],
         }
 
+    def to_mapping(self) -> dict[str, Any]:
+        root = self._mapping_shell()
+        stack: list[tuple[Incompatibility, dict[str, Any]]] = [(self, root)]
+        while stack:
+            node, target = stack.pop()
+            causes: list[dict[str, Any]] = []
+            for cause in node.causes:
+                child = cause._mapping_shell()
+                causes.append(child)
+                stack.append((cause, child))
+            target["causes"] = causes
+        return root
+
 
 def _walk(node: Incompatibility) -> tuple[Incompatibility, ...]:
-    values: list[Incompatibility] = [node]
-    for cause in node.causes:
-        values.extend(_walk(cause))
+    values: list[Incompatibility] = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        values.append(current)
+        stack.extend(reversed(current.causes))
     return tuple(values)
 
 

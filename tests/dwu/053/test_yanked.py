@@ -72,6 +72,31 @@ class YankedVersionTests(unittest.TestCase):
         )
         self.assertEqual(stable_preferred["tool"], "1.5.0")
 
+    def test_two_item_tuple_is_an_allowance_collection(self) -> None:
+        snapshot = support.snapshot(
+            support.package(
+                "alpha",
+                "1.0.0",
+                yanked=True,
+                yanked_reason="superseded",
+            ),
+            support.package(
+                "beta",
+                "2.0.0",
+                yanked=True,
+                yanked_reason="superseded",
+            ),
+        )
+        resolution = solve(
+            snapshot,
+            {"alpha": "=1.0.0", "beta": "=2.0.0"},
+            allow_yanked=("alpha", "beta"),
+        )
+        self.assertEqual(
+            resolution.to_mapping(),
+            {"alpha": "1.0.0", "beta": "2.0.0"},
+        )
+
     def test_yanked_lock_falls_back_when_incompatible(self) -> None:
         resolution = solve(
             support.yanked_snapshot(),

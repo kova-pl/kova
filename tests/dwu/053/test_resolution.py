@@ -9,6 +9,8 @@ from tools.registry.index_format import VersionRequirement
 from tools.registry.solver import (
     PackageRequest,
     Resolution,
+    Selection,
+    UnsatisfiableError,
     solve,
 )
 
@@ -37,6 +39,91 @@ class ResolutionTests(unittest.TestCase):
             {"shared": "^1"},
         )
         self.assertEqual(resolution.to_mapping(), {"shared": "1.5.0"})
+
+    def test_unrelated_decisions_do_not_exhaust_search_budget(self) -> None:
+        packages = [
+            support.package(
+                "a",
+                "2.0.0",
+                normal=(support.dependency("z", "^2"),),
+            ),
+            support.package(
+                "a",
+                "1.0.0",
+                normal=(support.dependency("z", "^1"),),
+            ),
+            support.package("z", "1.0.0"),
+        ]
+        for version in ("2.0.0", "2.1.0", "2.2.0"):
+            packages.append(
+                support.package(
+                    "z",
+                    version,
+                    normal=(support.dependency("ghost", "*"),),
+                )
+            )
+        requirements = {"a": "*"}
+        for index in range(16):
+            name = f"root{index:02d}"
+            requirements[name] = "*"
+            packages.extend(
+                (
+                    support.package(name, "1.0.0"),
+                    support.package(name, "2.0.0"),
+                )
+            )
+
+        resolution = solve(
+            support.snapshot(*packages),
+            requirements,
+            max_steps=200,
+        )
+        self.assertEqual(resolution["a"], "1.0.0")
+        self.assertEqual(resolution["z"], "1.0.0")
+        for index in range(16):
+            self.assertEqual(resolution[f"root{index:02d}"], "2.0.0")
+
+    def test_long_single_version_chain_resolves_iteratively(self) -> None:
+        length = 1_100
+        packages = []
+        for index in range(length):
+            name = f"chain{index:04d}"
+            dependencies = ()
+            if index + 1 < length:
+                dependencies = (
+                    support.dependency(f"chain{index + 1:04d}", "*"),
+                )
+            packages.append(support.package(name, "1.0.0", normal=dependencies))
+
+        resolution = solve(
+            support.snapshot(*packages),
+            {"chain0000": "*"},
+            allow_cycles=True,
+        )
+        self.assertEqual(len(resolution), length)
+        self.assertEqual(resolution["chain1099"], "1.0.0")
+
+    def test_typed_exact_roots_preserve_build_identity(self) -> None:
+        exact = support.package("artifact", "1.2.3", digit="a")
+        other = support.package("artifact", "1.2.3+other", digit="b")
+        snapshot = support.snapshot(exact, other)
+
+        for root in (exact, Selection(record=exact)):
+            with self.subTest(root=type(root).__name__):
+                resolution = solve(snapshot, root)
+                self.assertEqual(resolution["artifact"], "1.2.3")
+                self.assertEqual(
+                    resolution.selection("artifact").source.artifact_digest,
+                    exact.source.artifact_digest,
+                )
+
+    def test_explicit_build_comparator_rejects_other_build_metadata(self) -> None:
+        snapshot = support.snapshot(
+            support.package("artifact", "1.2.3+windows")
+        )
+        with self.assertRaises(UnsatisfiableError) as raised:
+            solve(snapshot, {"artifact": ">=1.2.3+linux"})
+        self.assertEqual(raised.exception.code, "unsatisfiable")
 
     def test_pinned_version_is_a_hard_constraint(self) -> None:
         resolution = solve(
@@ -103,6 +190,20 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(first, fourth)
         self.assertEqual(first, fifth)
         self.assertEqual(first, sixth)
+
+    def test_two_item_tuple_entries_are_not_one_name_value_pair(self) -> None:
+        snapshot = support.snapshot(
+            support.package("alpha", "1.0.0"),
+            support.package("beta", "1.0.0"),
+        )
+        resolution = solve(
+            snapshot,
+            ("alpha@^1", "beta@^1"),
+        )
+        self.assertEqual(
+            resolution.to_mapping(),
+            {"alpha": "1.0.0", "beta": "1.0.0"},
+        )
 
     def test_dev_and_build_groups_are_opt_in(self) -> None:
         snapshot = support.snapshot(
