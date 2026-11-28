@@ -596,6 +596,12 @@ class Solver:
             requirement = value
             features = ()
         elif isinstance(value, Mapping):
+            if any(not isinstance(key, str) for key in value):
+                raise InvalidRequestError(
+                    "requirement field names must be strings",
+                    path=f"requirements.{name}",
+                    code="invalid_request",
+                )
             allowed = {"requirement", "version", "features"}
             unknown = sorted(set(value) - allowed)
             if unknown:
