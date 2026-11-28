@@ -64,7 +64,8 @@ typedef struct {
 int64_t keel_host_pipe(int64_t* read_fd, int64_t* write_fd);
 /* Returns a process handle or a negative error. NULL envp/cwd inherit the
  * parent values; each stdio field is either KEEL_HOST_INHERIT_FD or a live
- * handle. Redirection handles remain owned by the caller. */
+ * handle. On Windows, an inherited standard handle that is absent remains
+ * absent in the child. Redirection handles remain owned by the caller. */
 int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts);
 /* Waits for and consumes the process handle. */
 int64_t keel_host_wait(int64_t process, int64_t* exit_code);

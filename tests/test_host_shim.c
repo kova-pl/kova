@@ -14,6 +14,13 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <windows.h>
 #include <process.h>
 #define TEST_GETPID _getpid
 #else
@@ -237,6 +244,35 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     check(keel_host_unlink(probe_path) == 0, "PATH test removes its executable link");
     check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
 }
+#else
+static void test_absent_inherited_stdin(const char* executable) {
+    HANDLE previous_stdin = GetStdHandle(STD_INPUT_HANDLE);
+    int64_t pipe_read = -1;
+    int64_t pipe_write = -1;
+    check(SetStdHandle(STD_INPUT_HANDLE, NULL) != 0,
+          "absent-stdin test removes the parent standard handle");
+    check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "absent-stdin test creates a pipe");
+    const char* args[] = {executable, "--host-shim-child", "stdin-absent", NULL};
+    keel_host_spawn_opts_t options = {
+        args, NULL, NULL, KEEL_HOST_INHERIT_FD, pipe_write, KEEL_HOST_INHERIT_FD,
+    };
+    int64_t process = pipe_write >= 0 ? keel_host_spawn(&options) : -1;
+    check(SetStdHandle(STD_INPUT_HANDLE, previous_stdin) != 0,
+          "absent-stdin test restores the parent standard handle");
+
+    if (pipe_write >= 0) check(keel_host_close(pipe_write) == 0, "absent-stdin test closes its writer");
+    char output[4096] = {0};
+    int64_t output_length =
+        process >= 0 && pipe_read >= 0 ? read_all(pipe_read, output, sizeof(output)) : -1;
+    if (pipe_read >= 0) check(keel_host_close(pipe_read) == 0, "absent-stdin test closes its reader");
+    int64_t exit_code = -1;
+    check(process >= 0, "spawn preserves an absent inherited stdin");
+    check(process >= 0 && keel_host_wait(process, &exit_code) == 0,
+          "absent-stdin test reaps the child");
+    check(exit_code == 0, "absent-stdin child exits successfully");
+    check(output_length >= 0 && contains(output, "arg=stdin-absent\n"),
+          "absent-stdin child still receives its stdout pipe");
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -363,7 +399,15 @@ int main(int argc, char** argv) {
     pipe_read = pipe_write = -1;
     check(keel_host_pipe(&pipe_read, &pipe_write) == 0, "spawn pipe is created");
     const char* child_args[] = {
-        argv[0], "--host-shim-child", "alpha beta", "", "quote\"slash\\", NULL,
+        argv[0],
+        "--host-shim-child",
+        "alpha beta",
+        "",
+        "quote\"slash\\",
+        "one\\\"quote",
+        "two\\\\\"quote",
+        "tail\\\\",
+        NULL,
     };
     const char* child_env[] = {"KEEL_HOST_SHIM_CHILD_ENV=child value", NULL};
     keel_host_spawn_opts_t options = {
@@ -382,6 +426,11 @@ int main(int argc, char** argv) {
     check(contains(output, "arg=alpha beta\n"), "spawn preserves an argument with spaces");
     check(contains(output, "arg=\n"), "spawn preserves an empty argument");
     check(contains(output, "arg=quote\"slash\\\n"), "spawn preserves quotes and backslashes");
+    check(contains(output, "arg=one\\\"quote\n"),
+          "spawn preserves one backslash before an embedded quote");
+    check(contains(output, "arg=two\\\\\"quote\n"),
+          "spawn preserves multiple backslashes before an embedded quote");
+    check(contains(output, "arg=tail\\\\\n"), "spawn preserves trailing backslashes");
     check(contains(output, "env=child value\n"), "spawn forwards an explicit environment");
     char cwd_line[1200];
     snprintf(cwd_line, sizeof(cwd_line), "cwd=%s\n", resolved);
@@ -390,6 +439,8 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
     test_crossed_stdio_redirect(test_executable);
     test_relative_path_from_cwd(test_executable, resolved);
+#else
+    test_absent_inherited_stdin(test_executable);
 #endif
 
     check(keel_host_isatty(keel_host_stdin_fd()) >= 0, "isatty accepts stdin");

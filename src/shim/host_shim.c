@@ -22,6 +22,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #include <direct.h>
 #include <io.h>
@@ -767,7 +770,7 @@ static int append_windows_arg(wchar_t* line, size_t* used, const wchar_t* arg) {
             ++backslashes;
             continue;
         }
-        size_t count = backslashes + (*arg == L'"' ? 1 : 0);
+        size_t count = *arg == L'"' ? backslashes * 2 + 1 : backslashes;
         if (at + count + 4 >= 32767) return -1;
         while (count--) line[at++] = L'\\';
         line[at++] = *arg;
@@ -1081,30 +1084,64 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
     wchar_t* environment = command ? windows_environment(opts->envp) : NULL;
     wchar_t* cwd = opts->cwd ? widen_utf8(opts->cwd, "spawn") : NULL;
     HANDLE child_io[3] = {NULL, NULL, NULL};
+    HANDLE inherited_handles[3] = {NULL, NULL, NULL};
+    DWORD inherited_count = 0;
     const int64_t requested[3] = {opts->stdin_fd, opts->stdout_fd, opts->stderr_fd};
     const DWORD standard_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    LPPROC_THREAD_ATTRIBUTE_LIST attribute_list = NULL;
+    int attribute_list_initialized = 0;
     int64_t process = -1;
     if (!command || (opts->envp && !environment) || (opts->cwd && !cwd)) goto done;
     for (int i = 0; i < 3; ++i) {
-        HANDLE source = requested[i] == KEEL_HOST_INHERIT_FD ? GetStdHandle(standard_ids[i])
-                                                             : (HANDLE)(intptr_t)requested[i];
+        int inherited = requested[i] == KEEL_HOST_INHERIT_FD;
+        HANDLE source =
+            inherited ? GetStdHandle(standard_ids[i]) : (HANDLE)(intptr_t)requested[i];
+        if (inherited && (!source || source == INVALID_HANDLE_VALUE)) continue;
         if (duplicate_inheritable(source, &child_io[i]) != 0) {
-            if (!source || source == INVALID_HANDLE_VALUE)
+            if (!source || source == INVALID_HANDLE_VALUE) {
                 set_error_detail("spawn", "standard handle is unavailable");
-            else
+            } else {
                 set_windows_error("spawn");
+            }
             goto done;
         }
+        inherited_handles[inherited_count++] = child_io[i];
     }
-    STARTUPINFOW startup = {0};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = child_io[0];
-    startup.hStdOutput = child_io[1];
-    startup.hStdError = child_io[2];
+    STARTUPINFOEXW startup;
+    memset(&startup, 0, sizeof(startup));
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = child_io[0];
+    startup.StartupInfo.hStdOutput = child_io[1];
+    startup.StartupInfo.hStdError = child_io[2];
+    DWORD creation_flags = CREATE_UNICODE_ENVIRONMENT;
+    BOOL inherit_handles = FALSE;
+    if (inherited_count > 0) {
+        SIZE_T attribute_size = 0;
+        (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size);
+        attribute_list = malloc(attribute_size);
+        if (!attribute_list) {
+            set_error_detail("spawn", "out of memory");
+            goto done;
+        }
+        if (!InitializeProcThreadAttributeList(attribute_list, 1, 0, &attribute_size)) {
+            set_windows_error("spawn");
+            goto done;
+        }
+        attribute_list_initialized = 1;
+        if (!UpdateProcThreadAttribute(attribute_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       inherited_handles,
+                                       (SIZE_T)inherited_count * sizeof(HANDLE), NULL, NULL)) {
+            set_windows_error("spawn");
+            goto done;
+        }
+        startup.lpAttributeList = attribute_list;
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+        inherit_handles = TRUE;
+    }
     PROCESS_INFORMATION info;
-    if (!CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, environment,
-                        cwd, &startup, &info)) {
+    if (!CreateProcessW(NULL, command, NULL, NULL, inherit_handles, creation_flags, environment,
+                        cwd, &startup.StartupInfo, &info)) {
         set_windows_error("spawn");
         goto done;
     }
@@ -1116,6 +1153,12 @@ int64_t keel_host_spawn(const keel_host_spawn_opts_t* opts) {
         set_error_detail("spawn", "handle does not fit the shim ABI");
     }
 done:
+    if (attribute_list_initialized) {
+        DeleteProcThreadAttributeList(attribute_list);
+    }
+    if (attribute_list) {
+        free(attribute_list);
+    }
     for (int i = 0; i < 3; ++i) {
         if (child_io[i]) CloseHandle(child_io[i]);
     }
