@@ -16,7 +16,6 @@ extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
 extern "c" fn unsetenv(name: String) -> i32
 extern "c" fn umask(mode: u32) -> u32
 extern "c" fn access(path: String, mode: i32) -> i32
-extern "c" fn unlink(path: String) -> i32
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
@@ -203,16 +202,22 @@ fn test_parent_rename(before_bind: bool) -> Result[void, UnixError] {
             unsafe { setenv("DWU041_RENAME_BEFORE_BIND", "1", 1) } == 0,
         )
     }
-    let bound = UnixListener.bind(address)
+    let bound = UnixListener.bind_cleanup(address)
     let _cleared = unsafe { unsetenv("DWU041_RENAME_FROM") }
     let _cleared_timing = unsafe { unsetenv("DWU041_RENAME_BEFORE_BIND") }
     let listener = try bound
-    defer listener.close()
     require("local address keeps the requested path", listener.local_addr().eq(address))
-    let client = try UnixStream.connect(moved_address)
+    let client = UnixStream.connect(moved_address) catch |error| {
+        listener.close()
+        return Err(error)
+    }
     client.close()
-    require("remove published socket from moved directory", unsafe { unlink(published_path) } == 0)
-    require("moved directory has no staging artifacts", unsafe { rmdir(moved) } == 0)
+    listener.close()
+    require(
+        "cleanup removes the published socket from the moved directory",
+        unsafe { access(published_path, 0) } != 0,
+    )
+    require("moved directory is empty after listener close", unsafe { rmdir(moved) } == 0)
     return Ok(void)
 }
 

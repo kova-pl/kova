@@ -651,14 +651,20 @@ fn unix_path_state_at(directory: i32, path: String) -> Result[UnixPathState, Uni
     return Ok(UnixPathState.SocketEntry(identity))
 }
 
-fn unix_unlink_matching(path: String, identity: UnixPathId) {
-    let state = unix_path_state(path) catch |_| {
+struct UnixPathCleanup {
+    parent: i32,
+    basename: String,
+    identity: UnixPathId,
+}
+
+fn unix_unlink_matching(cleanup: UnixPathCleanup) {
+    let state = unix_path_state_at(cleanup.parent, cleanup.basename) catch |_| {
         return
     }
     match state {
         UnixPathState.SocketEntry(current) => {
-            if unix_path_id_eq(current, identity) {
-                let _removed = unix_os_unlink(path)
+            if unix_path_id_eq(current, cleanup.identity) {
+                let _removed = unsafe { unlinkat(cleanup.parent, cleanup.basename, 0) }
             }
         },
         UnixPathState.Missing => {},
@@ -919,8 +925,9 @@ fn unix_open_staging(parent: i32, name: String, flags: i32) -> Result[i32, UnixE
 fn unix_bind_path_native(
     fd: i32,
     path: String,
+    unlink_on_close: bool,
     flags: UnixDirectoryFlags,
-) -> Result[UnixPathId, UnixError] {
+) -> Result[Option[UnixPathCleanup], UnixError] {
     let mut parent_len = path.len
     while parent_len > 0 && unsafe { keel_str_byte_at(path, parent_len - 1) } != 47 {
         parent_len -= 1
@@ -932,7 +939,27 @@ fn unix_bind_path_native(
     if parent < 0 {
         return Err(unix_last_error())
     }
-    defer { unix_close_fd(parent) }
+    let identity = unix_publish_path(fd, parent, destination, flags) catch |error| {
+        unix_close_fd(parent)
+        return Err(error)
+    }
+    if unlink_on_close {
+        return Ok(Some(UnixPathCleanup {
+            parent: parent,
+            basename: destination,
+            identity: identity,
+        }))
+    }
+    unix_close_fd(parent)
+    return Ok(None)
+}
+
+fn unix_publish_path(
+    fd: i32,
+    parent: i32,
+    destination: String,
+    flags: UnixDirectoryFlags,
+) -> Result[UnixPathId, UnixError] {
     match try unix_path_state_at(parent, destination) {
         UnixPathState.Missing => {},
         _ => { return Err(UnixError.AddrInUse) },
@@ -962,8 +989,12 @@ fn unix_bind_path_native(
 }
 
 @cfg(target_os: "macos")
-fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
-    return unix_bind_path_native(fd, path, UnixDirectoryFlags {
+fn unix_bind_path(
+    fd: i32,
+    path: String,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
+    return unix_bind_path_native(fd, path, unlink_on_close, UnixDirectoryFlags {
         cwd: AT_FDCWD,
         open: DIRECTORY_OPEN_FLAGS,
         nofollow: O_NOFOLLOW_FLAG,
@@ -972,8 +1003,12 @@ fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
     )
 }
 @cfg(target_os: "linux")
-fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
-    return unix_bind_path_native(fd, path, UnixDirectoryFlags {
+fn unix_bind_path(
+    fd: i32,
+    path: String,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
+    return unix_bind_path_native(fd, path, unlink_on_close, UnixDirectoryFlags {
         cwd: AT_FDCWD,
         open: DIRECTORY_OPEN_FLAGS,
         nofollow: O_NOFOLLOW_FLAG,
@@ -982,15 +1017,27 @@ fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
     )
 }
 @cfg(target_os: "windows")
-fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+fn unix_bind_path(
+    fd: i32,
+    path: String,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "wasip2")
-fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+fn unix_bind_path(
+    fd: i32,
+    path: String,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
     return Err(UnixError.Unsupported)
 }
 @cfg(target_os: "unknown")
-fn unix_bind_path(fd: i32, path: String) -> Result[UnixPathId, UnixError] {
+fn unix_bind_path(
+    fd: i32,
+    path: String,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
     return Err(UnixError.Unsupported)
 }
 
@@ -1001,9 +1048,13 @@ fn unix_start_listening(fd: i32) -> Result[void, UnixError] {
     return Ok(void)
 }
 
-fn unix_bind_listener(fd: i32, addr: UnixAddr) -> Result[Option[UnixPathId], UnixError] {
+fn unix_bind_listener(
+    fd: i32,
+    addr: UnixAddr,
+    unlink_on_close: bool,
+) -> Result[Option[UnixPathCleanup], UnixError] {
     match addr.as_path() {
-        Some(path) => { return Ok(Some(try unix_bind_path(fd, path))) },
+        Some(path) => { return unix_bind_path(fd, path, unlink_on_close) },
         None => {},
     }
     try unix_bind_address(fd, try unix_sockaddr_build(addr))
@@ -1052,7 +1103,7 @@ pub struct UnixListener {
     fd: i32,
     addr: UnixAddr,
     unlink_on_close: bool,
-    path_id: Option[UnixPathId],
+    path_cleanup: Option[UnixPathCleanup],
 }
 
 impl UnixListener {
@@ -1135,7 +1186,7 @@ impl UnixListener {
         if fd < 0 {
             return Err(unix_last_error())
         }
-        let path_id = unix_bind_listener(fd, addr) catch |error| {
+        let path_cleanup = unix_bind_listener(fd, addr, unlink_on_close) catch |error| {
             unix_close_fd(fd)
             return Err(error)
         }
@@ -1143,7 +1194,7 @@ impl UnixListener {
             fd: fd,
             addr: addr,
             unlink_on_close: unlink_on_close,
-            path_id: path_id,
+            path_cleanup: path_cleanup,
         })
     }
 
@@ -1180,21 +1231,12 @@ impl UnixListener {
     }
 
     fn destroy(self) {
-        if self.unlink_on_close {
-            match self.path_id {
-                Some(identity) => {
-                    if self.addr.is_path() {
-                        let path = match self.addr.as_path() {
-                            Some(value) => value,
-                            None => "",
-                        }
-                        if path != "" {
-                            unix_unlink_matching(path, identity)
-                        }
-                    }
-                },
-                None => {},
-            }
+        match self.path_cleanup {
+            Some(cleanup) => {
+                unix_unlink_matching(cleanup)
+                unix_close_fd(cleanup.parent)
+            },
+            None => {},
         }
         unix_close_fd(self.fd)
     }
