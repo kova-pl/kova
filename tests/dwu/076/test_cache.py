@@ -281,6 +281,63 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.cache.read(digest), data)
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_nested_fork_after_publication_open_audit_hook(self) -> None:
+        # Audit hooks are permanent, so install the hook in a fresh interpreter.
+        script = dedent("""\
+            import errno
+            from io import FileIO
+            import os
+            from pathlib import Path
+            import sys
+
+            from tools.registry.lock_trust import CacheError, cache
+
+            target = Path(sys.argv[1])
+            lock_path = target.with_suffix(".lock")
+            owner_pid = os.getpid()
+            child_pid = None
+
+            def fork_before_open(event, args):
+                global child_pid
+                if event == "open" and args[0] in (lock_path, str(lock_path)):
+                    child_pid = os.fork()
+
+            class ForkAfterOpen(FileIO):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    if child_pid == 0:
+                        fd = self.fileno()
+                        nested_pid = os.fork()
+                        if nested_pid == 0:
+                            try:
+                                os.fstat(fd)
+                            except OSError as error:
+                                os._exit(0 if error.errno == errno.EBADF else 2)
+                            os._exit(1)
+                        _, status = os.waitpid(nested_pid, 0)
+                        assert os.waitstatus_to_exitcode(status) == 0, "nested child inherited the descriptor"
+
+            sys.addaudithook(fork_before_open)
+            cache.FileIO = ForkAfterOpen
+            try:
+                with cache._publication_lock(target):
+                    assert os.getpid() == owner_pid
+            except CacheError as error:
+                assert child_pid == 0 and error.code == "cache_write_error"
+                os._exit(0)
+
+            assert child_pid is not None and child_pid > 0
+            _, status = os.waitpid(child_pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root)],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
         data = b"artifact published after fork"
         digest = sha256_bytes(data)

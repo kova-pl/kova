@@ -36,12 +36,16 @@ _publication_files_guard = RLock()
 def _close_inherited_publication_files() -> None:
     global _publication_files_guard
 
-    for handle in _publication_files:
+    for handle in _publication_files.copy():
+        # An open audit hook can fork before FileIO receives its descriptor.
+        # Keep that registration until the initializer's caller cleans it up.
+        if handle.closed:
+            continue
         try:
             handle.close()
         except OSError:
             pass
-    _publication_files.clear()
+        _publication_files.discard(handle)
     _publication_files_guard = RLock()
 
 
