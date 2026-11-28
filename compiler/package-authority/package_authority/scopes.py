@@ -1,6 +1,7 @@
 """Parsing and set relations for normalized authority atoms."""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from ipaddress import IPv4Address, ip_address, ip_network
 import re
 from typing import Iterable
@@ -137,11 +138,15 @@ def boundary_set(value, where):
 
 
 def port_number(value, where):
-    if isinstance(value, bool) or not isinstance(value, int):
+    if not (
+        (isinstance(value, int) and not isinstance(value, bool))
+        or (isinstance(value, float) and value.is_integer())
+        or (isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value())
+    ):
         fail(where, "must be an integer")
     if not 1 <= value <= 65535:
         fail(where, "must be in [1, 65535]")
-    return value
+    return int(value)
 
 
 def _path(value, where, concrete):

@@ -1,12 +1,15 @@
 """File readers for authority JSON and the kovar.mod Keel literal subset."""
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
 
 from .graph import Manifest, PackageGraph
 from .scopes import AuthorityError, fail
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def _unique_object(pairs):
@@ -22,13 +25,31 @@ def _nonfinite(_):
     raise AuthorityError("JSON numbers must be finite")
 
 
+def _validate_json_strings(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_json_strings(key)
+            _validate_json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json_strings(item)
+    elif isinstance(value, str) and _SURROGATE.search(value):
+        raise AuthorityError("string contains an unpaired Unicode surrogate")
+
+
 def _json(text, source):
     try:
-        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_nonfinite)
+        value = json.loads(
+            text, object_pairs_hook=_unique_object, parse_float=Decimal, parse_constant=_nonfinite,
+        )
+        _validate_json_strings(value)
     except json.JSONDecodeError as error:
         fail(f"{source}:{error.lineno}:{error.colno}", error.msg)
+    except InvalidOperation:
+        fail(source, "JSON number is out of range")
     except (ValueError, RecursionError) as error:
         fail(source, str(error))
+    return value
 
 
 def load_json(path: str | Path):
@@ -95,6 +116,8 @@ class _Literal:
             result = json.loads(self.token)
         except json.JSONDecodeError:
             self._error("invalid string escape")
+        if _SURROGATE.search(result):
+            self._error("string contains an unpaired Unicode surrogate")
         self._take()
         return result
 

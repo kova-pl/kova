@@ -435,11 +435,11 @@ class CeilingTests(unittest.TestCase):
 
 
 class StandaloneTests(unittest.TestCase):
-    def run_cli(self, directory, *args, seed="1"):
+    def run_cli(self, directory, *args, seed="1", text=True):
         return subprocess.run(
             [sys.executable, "-B", str(directory), *map(str, args)],
-            env={**os.environ, "PYTHONHASHSEED": seed},
-            capture_output=True, text=True, check=False,
+            env={**os.environ, "PYTHONHASHSEED": seed, "PYTHONIOENCODING": "utf-8:surrogateescape"},
+            capture_output=True, text=text, check=False,
         )
 
     def test_real_literal_and_json_manifests_produce_identical_audits(self):
@@ -529,6 +529,82 @@ class StandaloneTests(unittest.TestCase):
             result = self.run_cli(COMPILER, "audit", "--graph", write("version.json", raw))
             self.assertEqual((result.returncode, result.stdout), (2, ""))
             self.assertEqual(json.loads(result.stderr)["code"], "dependency_version_mismatch")
+
+    def test_cli_normalizes_exactly_integral_json_ports(self):
+        with TemporaryDirectory() as temp:
+            root, host, operation = [Path(temp) / name for name in ("kovar.mod", "grant.json", "request.json")]
+            boundary = "native_ui"
+            scopes = {"net": [{"actions": ["connect"], "hosts": ["example.test"], "ports": ["PORT"]}]}
+            inputs = {
+                root: manifest("probe", scopes),
+                host: grant(scopes),
+                operation: request("probe", boundary, "net", "connect", type="host", host="example.test", port="PORT"),
+            }
+            commands = (
+                ("authorize", "--manifest", root, "--grant", host, "--request", operation),
+                ("check", "--manifest", root, "--grant", host, "--boundary", boundary),
+            )
+            expected = None
+            for literal in ("443", "443.0", "4.43e2"):
+                with self.subTest(port=literal):
+                    for path, data in inputs.items():
+                        path.write_text(json.dumps(data).replace('"PORT"', literal), encoding="utf-8")
+                    records = []
+                    for args in commands:
+                        result = self.run_cli(COMPILER, *args)
+                        self.assertEqual((result.returncode, result.stderr), (0, ""))
+                        records.append(result.stdout)
+                    if expected is None:
+                        expected = records
+                    self.assertEqual(records, expected)
+                    decision = json.loads(records[0])
+                    self.assertIs(type(decision["capability"]["resource"]["port"]), int)
+                    self.assertIs(type(decision["audit_event"]["capability"]["resource"]["port"]), int)
+
+            for literal in ("443.5", "443.0000000000000000001", "0.0", "65536.0", "true", '"443"'):
+                with self.subTest(port=literal):
+                    operation.write_text(json.dumps(inputs[operation]).replace('"PORT"', literal), encoding="utf-8")
+                    result = self.run_cli(COMPILER, *commands[0])
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertEqual(json.loads(result.stderr)["code"], "invalid_authority_input")
+
+    def test_cli_rejects_lone_surrogates_in_decoded_strings(self):
+        with TemporaryDirectory() as temp:
+            root, host, operation = [Path(temp) / name for name in ("kovar.mod", "grant.json", "request.json")]
+            character = "\U0001f642"
+            path = f"/workspace/{character}"
+            valid_manifest = (
+                '.{ schema: "kovar.mod/v1", name: "probe", version: ' + json.dumps("1" + character)
+                + ', capabilities: [.fs], requires: .{ fs: [.{ actions: [.read], paths: ["/workspace/**"] }] } }'
+            )
+            op = request("probe", "native_ui", "fs", "read", type="path", path=path)
+            valid_request = json.dumps(op)
+            scopes = {"fs": [{"actions": ["read"], "paths": ["/workspace/**"]}]}
+            host.write_text(json.dumps(grant(scopes)), encoding="utf-8")
+            args = ("authorize", "--manifest", root, "--grant", host, "--request", operation)
+
+            root.write_text(valid_manifest, encoding="utf-8")
+            operation.write_text(valid_request, encoding="utf-8")
+            result = self.run_cli(COMPILER, *args, text=False)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+            decision = json.loads(result.stdout.decode("utf-8"))
+            self.assertEqual(decision["capability"]["resource"]["path"], path)
+            self.assertEqual(decision["audit_event"]["capability"]["resource"]["path"], path)
+
+            for target, original, invalid in (
+                (operation, valid_request, valid_request.replace(r"\ud83d\ude42", r"\udc80")),
+                (operation, valid_request, valid_request.replace(r"\ud83d\ude42", r"\ud800")),
+                (operation, valid_request, valid_request.replace('"path":', r'"path\udc80":')),
+                (root, valid_manifest, valid_manifest.replace(r"\ud83d\ude42", r"\udc80")),
+            ):
+                with self.subTest(file=target.name, invalid=invalid):
+                    target.write_text(invalid, encoding="utf-8")
+                    result = self.run_cli(COMPILER, *args, text=False)
+                    self.assertEqual((result.returncode, result.stdout), (2, b""))
+                    error = json.loads(result.stderr.decode("utf-8"))
+                    self.assertEqual(error["code"], "invalid_authority_input")
+                    self.assertIn("unpaired Unicode surrogate", error["message"])
+                    target.write_text(original, encoding="utf-8")
 
     def test_literal_parser_rejects_ambiguous_or_invalid_values(self):
         valid = '.{ schema: "kovar.mod/v1", name: "app", version: "1", capabilities: [], requires: .{} }'
