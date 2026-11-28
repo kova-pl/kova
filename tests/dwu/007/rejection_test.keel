@@ -69,6 +69,19 @@ fn regular_header(path: String, size: i64) -> TarHeader {
     }
 }
 
+fn link_header(path: String, target: String, kind: TarType) -> TarHeader {
+    return TarHeader {
+        path: path,
+        link_path: target,
+        kind: kind,
+        size: 0,
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    }
+}
+
 fn first_error(archive: ByteBuffer) -> Option[TarErr] {
     let mut reader = TarReader.create(archive)
     return match reader.next() {
@@ -238,6 +251,95 @@ fn test_invalid_headers() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn pax_override_archive(record: String, header: TarHeader) -> Result[ByteBuffer, TarErr] {
+    let archive = try new_buffer()
+    let payload = try text_bytes(record)
+    defer payload.destroy()
+    try append_header(archive, TarHeader {
+        path: "PaxHeaders/entry",
+        link_path: "",
+        kind: TarType.PaxExtended,
+        size: payload.len(),
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+    },
+    )
+    try append(archive, payload)
+    try append_padding(archive, payload.len())
+    try append_header(archive, header)
+    try append_end(archive)
+    return Ok(archive)
+}
+
+fn test_unsafe_paths() -> Result[void, TarErr] {
+    let parent = try new_buffer()
+    defer parent.destroy()
+    try append_header(parent, regular_header("../escape", 0))
+    try append_end(parent)
+    expect_error(parent, TarErr.InvalidPath, "parent-directory entry path is rejected")
+
+    let nested_parent = try new_buffer()
+    defer nested_parent.destroy()
+    try append_header(nested_parent, regular_header("safe/../escape", 0))
+    try append_end(nested_parent)
+    expect_error(nested_parent, TarErr.InvalidPath, "nested parent-directory path is rejected")
+
+    let absolute = try new_buffer()
+    defer absolute.destroy()
+    try append_header(absolute, regular_header("/absolute", 0))
+    try append_end(absolute)
+    expect_error(absolute, TarErr.InvalidPath, "absolute entry path is rejected")
+
+    let pax_path = try pax_override_archive(
+        try pax_record("path", "../escape"),
+        regular_header("safe.txt", 0),
+    )
+    defer pax_path.destroy()
+    expect_error(pax_path, TarErr.InvalidPath, "PAX path traversal is rejected after resolution")
+
+    let escaping_link = try new_buffer()
+    defer escaping_link.destroy()
+    try append_header(escaping_link, link_header("links/out", "../../escape", TarType.Symlink))
+    try append_end(escaping_link)
+    expect_error(escaping_link, TarErr.InvalidPath, "escaping symlink target is rejected")
+
+    let absolute_link = try new_buffer()
+    defer absolute_link.destroy()
+    try append_header(absolute_link, link_header("links/out", "/absolute", TarType.Symlink))
+    try append_end(absolute_link)
+    expect_error(absolute_link, TarErr.InvalidPath, "absolute symlink target is rejected")
+
+    let hard_parent = try new_buffer()
+    defer hard_parent.destroy()
+    try append_header(hard_parent, link_header("hard", "../escape", TarType.HardLink))
+    try append_end(hard_parent)
+    expect_error(hard_parent, TarErr.InvalidPath, "parent-directory hardlink target is rejected")
+
+    let pax_link = try pax_override_archive(
+        try pax_record("linkpath", "../../escape"),
+        link_header("links/out", "safe", TarType.Symlink),
+    )
+    defer pax_link.destroy()
+    expect_error(pax_link, TarErr.InvalidPath, "PAX linkpath traversal is rejected after resolution")
+
+    let confined = try new_buffer()
+    defer confined.destroy()
+    try append_header(confined, link_header("links/in", "../file", TarType.Symlink))
+    try append_end(confined)
+    let mut reader = TarReader.create(confined)
+    let next = try reader.next()
+    let entry = next orelse {
+        require(false, "missing confined symlink entry")
+        return Ok(void)
+    }
+    require(entry.link_path == "../file", "non-escaping parent link target is accepted")
+    entry.destroy()
+    require(match try reader.next() { None => true, _ => false }, "confined symlink EOF")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_eof_rules() {
         Ok(_) => true,
@@ -259,7 +361,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth, "rejection test failed")
+    let sixth = match test_unsafe_paths() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth, "rejection test failed")
     println("dwu w1-007 rejection PASS")
     return 0
 }

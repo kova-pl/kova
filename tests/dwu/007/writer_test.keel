@@ -246,6 +246,80 @@ fn test_failed_add_is_atomic() -> Result[void, TarErr] {
     return Ok(void)
 }
 
+fn test_path_rejections() -> Result[void, TarErr] {
+    let mut writer = try TarWriter.create()
+    defer writer.destroy()
+    let parent_data = try bytes_of("")
+    let parent = try TarEntry.regular("../escape", parent_data)
+    let parent_rejected = match writer.add(parent) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    parent.destroy()
+    require(parent_rejected, "writer rejects parent-directory entry paths")
+
+    let absolute_data = try bytes_of("")
+    let absolute = try TarEntry.regular("/absolute", absolute_data)
+    let absolute_rejected = match writer.add(absolute) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    absolute.destroy()
+    require(absolute_rejected, "writer rejects absolute entry paths")
+
+    let long_escape = repeat("long-segment/", 30) ++ "../escape"
+    let long_data = try bytes_of("")
+    let long = try TarEntry.regular(long_escape, long_data)
+    let long_rejected = match writer.add(long) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    long.destroy()
+    require(long_rejected, "writer rejects traversal in PAX-length paths")
+
+    let escaping = try TarEntry.symlink("links/out", "../../escape")
+    let escaping_rejected = match writer.add(escaping) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    escaping.destroy()
+    require(escaping_rejected, "writer rejects escaping symlink targets")
+
+    let absolute_link = try TarEntry.symlink("links/out", "/absolute")
+    let absolute_link_rejected = match writer.add(absolute_link) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    absolute_link.destroy()
+    require(absolute_link_rejected, "writer rejects absolute symlink targets")
+
+    let hard_parent = try TarEntry.hard_link("hard", "../escape")
+    let hard_rejected = match writer.add(hard_parent) {
+        Err(TarErr.InvalidPath) => true,
+        _ => false,
+    }
+    hard_parent.destroy()
+    require(hard_rejected, "writer rejects parent-directory hardlink targets")
+
+    let confined = try TarEntry.symlink("links/in", "../file")
+    try writer.add(confined)
+    confined.destroy()
+    let archive = try writer.finish()
+    defer archive.destroy()
+    let mut reader = TarReader.create(archive)
+    let first = try reader.next()
+    let entry = first orelse {
+        require(false, "missing confined symlink after path rejections")
+        return Ok(void)
+    }
+    require(entry.path == "links/in" && entry.link_path == "../file",
+        "writer accepts non-escaping parent link targets",
+    )
+    entry.destroy()
+    require(match try reader.next() { None => true, _ => false }, "path rejection EOF")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let first = match test_ustar_roundtrip() {
         Ok(_) => true,
@@ -271,7 +345,11 @@ fn main() -> i64 {
         Ok(_) => true,
         Err(_) => false,
     }
-    require(first && second && third && fourth && fifth && sixth, "writer test failed")
+    let seventh = match test_path_rejections() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    require(first && second && third && fourth && fifth && sixth && seventh, "writer test failed")
     println("dwu w1-007 writer PASS")
     return 0
 }
