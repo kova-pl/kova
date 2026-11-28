@@ -2,6 +2,7 @@
 
 package std.sync.broadcast
 
+import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{CoMutex, Completion, SyncErr}
@@ -16,8 +17,59 @@ struct CancelShieldState {
     depth: u32,
 }
 
+@cfg(target_os: "linux")
 @no_suspend extern "c" fn keel_task_shield_state() -> CancelShieldState
+@cfg(target_os: "linux")
 @no_suspend extern "c" fn keel_task_restore_shield(state: CancelShieldState) -> void
+@cfg(target_os: "macos")
+@no_suspend extern "c" fn keel_task_shield_state() -> CancelShieldState
+@cfg(target_os: "macos")
+@no_suspend extern "c" fn keel_task_restore_shield(state: CancelShieldState) -> void
+
+// Windows x64 passes this C struct through a hidden return pointer and an indirect argument.
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_suspend extern "c" fn keel_task_shield_state(out: *mut CancelShieldState) -> void
+@cfg(target_os: "windows", target_arch: "x86_64")
+@no_suspend extern "c" fn keel_task_restore_shield(state: *mut CancelShieldState) -> void
+
+@cfg(target_os: "linux")
+fn lock_broadcast_gate(gate: CoMutex) -> void {
+    let previous = unsafe { keel_task_shield_state() }
+    unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
+    defer { unsafe { keel_task_restore_shield(previous) } }
+    gate.lock()
+}
+
+@cfg(target_os: "macos")
+fn lock_broadcast_gate(gate: CoMutex) -> void {
+    let previous = unsafe { keel_task_shield_state() }
+    unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
+    defer { unsafe { keel_task_restore_shield(previous) } }
+    gate.lock()
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+fn lock_broadcast_gate(gate: CoMutex) -> void {
+    let scratch = ByteBuffer.owned_with_capacity(sizeof[CancelShieldState]()) catch |_| {
+        assert_msg(false, "cannot allocate broadcast shield state")
+        return
+    }
+    defer scratch.destroy()
+    let state = unsafe { scratch.as_mut_ptr() as *mut CancelShieldState }
+    unsafe { keel_task_shield_state(state) }
+    let previous = unsafe { *state }
+    unsafe {
+        *state = CancelShieldState { deadline_ns: 0, depth: 1 }
+        keel_task_restore_shield(state)
+    }
+    defer {
+        unsafe {
+            *state = previous
+            keel_task_restore_shield(state)
+        }
+    }
+    gate.lock()
+}
 
 pub enum BroadcastErr {
     Closed,
@@ -103,10 +155,7 @@ impl[T] Broadcast[T] {
     fn lock_gate(self) -> void {
         // Bookkeeping must finish even when cancellation or a shield deadline
         // interrupts a receive. Mask both only for the mutex acquisition.
-        let previous = unsafe { keel_task_shield_state() }
-        unsafe { keel_task_restore_shield(CancelShieldState { deadline_ns: 0, depth: 1 }) }
-        defer { unsafe { keel_task_restore_shield(previous) } }
-        self.gate.lock()
+        lock_broadcast_gate(self.gate)
     }
 
     pub fn len(self) -> i64 {
