@@ -4,9 +4,7 @@
 #include "ui_check.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
-#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -164,6 +162,11 @@ PropertyWrite write(PropertyId id, Literal value) {
 
 bool none(Term term) {
     return term.op() == "wrap" && term.at(1).text() == "none";
+}
+
+Term payload(Term wrap) {
+    // Callable option types expand to a prefix atom and a separate signature.
+    return wrap.size() >= 4 ? wrap.at(wrap.size() - 1) : Term{};
 }
 
 class Lowerer {
@@ -449,7 +452,7 @@ private:
             const bool desktop = std::string_view(bag.name) == "desktop";
             const auto id = desktop ? PropertyId::WindowDrag : PropertyId::Backdrop;
             const auto* schema = property_schema(id);
-            const auto value = option.at(3);
+            const auto value = payload(option);
             const auto literal = scalar(resolve(field(value, schema->name)), schema->codec_id);
             if (!literal || (bag.unsupported && number(field(value, bag.unsupported)) != bag.expected))
                 fail(node.source_span, "platform bag `" + std::string(bag.name) + "`");
@@ -566,10 +569,10 @@ private:
     void property(ViewNode& node, Term props, std::string_view name, PropertyId id, bool optional = false) {
         auto value = resolve(field(props, name));
         if ((optional && !value) || none(value)) return;
-        if (value.op() == "wrap") value = resolve(value.at(3));
+        if (value.op() == "wrap") value = resolve(payload(value));
         const auto* schema = property_schema(id);
         if (auto literal = scalar(value, schema->codec_id)) {
-            if (name != "alt" || !literal->text.empty()) node.props.push_back(write(id, std::move(*literal)));
+            node.props.push_back(write(id, std::move(*literal)));
             return;
         }
         ReactiveBinding binding{id, schema->dirty_tier, {}};
@@ -581,7 +584,7 @@ private:
     void event(ViewNode& node, Term props, std::string_view name, uint32_t id) {
         const auto option = resolve(field(props, name));
         if (!option || none(option)) return;
-        const auto callback = resolve(option.at(3));
+        const auto callback = resolve(payload(option));
         const auto target = callback.at(2).text();
         const auto& function = analysis_.function(target);
         if ((callback.op() != "CLOSURE" && callback.op() != "FN_ADDR")
