@@ -6,7 +6,7 @@ const { LspClient } = require('./lsp_client');
 
 let client;
 
-const selector = { language: 'keel', scheme: 'file' };
+const selector = { language: 'kovar', scheme: 'file' };
 const position = (point) => new vscode.Position(point.line, point.character);
 const range = (span) => new vscode.Range(position(span.start), position(span.end));
 const documentId = (document) => ({ uri: document.uri.toString() });
@@ -26,7 +26,7 @@ function diagnostic(item) {
     const result = new vscode.Diagnostic(range(item.range), item.message,
         item.severity ? item.severity - 1 : vscode.DiagnosticSeverity.Error);
     result.code = item.code;
-    result.source = item.source ?? 'keelc';
+    result.source = item.source ?? 'kovar';
     return result;
 }
 
@@ -299,16 +299,16 @@ async function start(context) {
     if (client) return;
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
     const cwd = folder?.scheme === 'file' ? folder.fsPath : undefined;
-    const configured = vscode.workspace.getConfiguration('keel', folder).get('keelcPath', 'keelc');
+    const configured = vscode.workspace.getConfiguration('kovar', folder).get('kovarPath', 'kovar');
     if (typeof configured !== 'string' || configured.trim().length === 0) {
-        void vscode.window.showErrorMessage('Keel: keel.keelcPath must name a keelc executable.');
+        void vscode.window.showErrorMessage('Kovar: kovar.kovarPath must name a kovar executable.');
         return;
     }
     const setting = configured.trim();
     const executable = setting.includes('/') || setting.includes('\\')
         ? path.resolve(cwd ?? process.cwd(), setting) : setting;
-    const output = vscode.window.createOutputChannel('Keel');
-    const diagnostics = vscode.languages.createDiagnosticCollection('keel');
+    const output = vscode.window.createOutputChannel('Kovar');
+    const diagnostics = vscode.languages.createDiagnosticCollection('kovar');
     context.subscriptions.push(output, diagnostics);
 
     const connection = new LspClient(executable, { cwd });
@@ -317,11 +317,11 @@ async function start(context) {
     connection.on('stderr', (message) => output.append(message));
     connection.on('failure', (error) => {
         diagnostics.clear();
-        output.appendLine(`Keel language server stopped: ${error.message}`);
+        output.appendLine(`Kovar language server stopped: ${error.message}`);
         if (client === connection) client = undefined;
         if (ready && !connection.stopping) {
             void vscode.window.showWarningMessage(
-                'Keel language server stopped unexpectedly.', 'Show Output'
+                'Kovar language server stopped unexpectedly.', 'Show Output'
             ).then((choice) => { if (choice) output.show(); });
         }
     });
@@ -376,7 +376,7 @@ async function start(context) {
         if (client === connection) client = undefined;
         output.appendLine(`Could not initialize ${executable}: ${error.message}`);
         void connection.stop();
-        void vscode.window.showWarningMessage('Keel could not start its language server.', 'Show Output')
+        void vscode.window.showWarningMessage('Kovar could not start its language server.', 'Show Output')
             .then((choice) => { if (choice) output.show(); });
         return;
     }
