@@ -131,6 +131,10 @@ def take_argument(arguments, flag, source):
 def audit_response(rsp, build_dir):
     # Collect all search paths first because linkers may apply -L to earlier -l flags.
     search_dirs = []
+    if sys.platform == "win32":
+        for directory in os.environ.get("LIB", "").split(";"):
+            if directory:
+                search_dirs.extend(input_paths(directory, rsp, build_dir))
     libraries = []
     inputs = []
     arguments = iter(expand_response(rsp, build_dir))
