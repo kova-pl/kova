@@ -1008,6 +1008,7 @@ void test_workspace_hash_index() {
     const auto local = tmp.path / "local";
     const auto source = tmp.path / "src/lib.keel";
     write_file(source, "package lib\npub fn answer() -> i64 { 42 }\n");
+    fs::last_write_time(source, fs::file_time_type::clock::now() - std::chrono::seconds(10));
     WorkspaceHashIndex index = WorkspaceHashIndex::for_local_cache(local);
     std::string error;
     const auto first = index.hash_file(source, error);
@@ -1017,8 +1018,8 @@ void test_workspace_hash_index() {
     check(second == first && index.hits() == 1 && index.full_reads() == 1,
           "unchanged file hits the stat index without a read");
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     write_file(source, "package lib\npub fn answer() -> i64 { 43 }\n");
+    fs::last_write_time(source, fs::file_time_type::clock::now() - std::chrono::seconds(5));
     const auto third = index.hash_file(source, error);
     check(third && *third != *first && index.full_reads() == 2,
           "same-size content edit invalidates via mtime");

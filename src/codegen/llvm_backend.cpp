@@ -8946,13 +8946,20 @@ public:
                 error = "cannot create CGU cache shard `" + parent.string() + "`: " + ec.message();
                 return {};
             }
-            const auto model = final_path.string() + ".tmp.%%%%%%";
-            int fd = -1;
-            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, temp)) {
-                error = "cannot create CGU temp file: " + result.message();
+            try {
+                const auto path = final_path.string() + "." + build::cache_random_suffix() + ".tmp";
+                int fd = -1;
+                if (const auto result = llvm::sys::fs::openFileForWrite(
+                        path, fd, llvm::sys::fs::CD_CreateNew)) {
+                    error = "cannot create CGU temp file: " + result.message();
+                    return {};
+                }
+                llvm::sys::fs::closeFile(fd);
+                return fs::path(path);
+            } catch (const std::exception& failure) {
+                error = failure.what();
                 return {};
             }
-            llvm::sys::fs::closeFile(fd);
         } else if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
             error = "cannot create CGU scratch object: " + result.message();
             return {};
@@ -8991,28 +8998,22 @@ private:
 
     static bool publish_file(const std::filesystem::path& temp, const std::filesystem::path& path,
                              std::string& error) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
-                        fs::perm_options::replace, ec);
-        if (ec) {
-            error = "cannot seal CGU file: " + ec.message();
+        try {
+            const auto buffer = llvm::MemoryBuffer::getFile(temp.string(), false, false);
+            if (!buffer) {
+                error = "cannot read CGU temporary file: " + buffer.getError().message();
+                return false;
+            }
+            // A CGU path is keyed by compilation inputs. Atomic replacement
+            // allows repair after a corrupt artifact, while open readers retain
+            // their previous inode.
+            build::publish_cache_file(path, (*buffer)->getBuffer(), false);
+        } catch (const std::exception& failure) {
+            error = failure.what();
             return false;
         }
-        fs::rename(temp, path, ec);
-#ifdef _WIN32
-        // Windows cannot replace a read-only file. The per-key writer lock
-        // serializes repairs of corrupt entries.
-        if (ec) {
-            std::error_code ignored;
-            fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
-            fs::rename(temp, path, ec);
-        }
-#endif
-        if (ec) {
-            error = "cannot publish CGU file: " + ec.message();
-            return false;
-        }
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
         return true;
     }
 

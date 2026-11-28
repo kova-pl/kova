@@ -13,6 +13,31 @@
 
 namespace keel::build {
 
+// A same-filesystem, exclusively reserved temporary file. Commit flushes data
+// before publication. Immutable commits return false if another writer won.
+class CacheTempFile {
+public:
+    explicit CacheTempFile(const std::filesystem::path& destination);
+    ~CacheTempFile();
+    CacheTempFile(const CacheTempFile&) = delete;
+    CacheTempFile& operator=(const CacheTempFile&) = delete;
+
+    void write(std::string_view bytes);
+    bool commit(const std::filesystem::path& destination, bool immutable);
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
+[[nodiscard]] std::string cache_random_suffix();
+void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true);
+
 struct CachedActionResult;
 struct WasmChunk;
 
@@ -150,6 +175,7 @@ public:
 
     [[nodiscard]] uint64_t hits() const noexcept;
     [[nodiscard]] uint64_t full_reads() const noexcept;
+    [[nodiscard]] uint64_t stat_count() const noexcept;
     [[nodiscard]] bool load(std::string& error);
     [[nodiscard]] bool save(std::string& error) const;
     [[nodiscard]] const std::filesystem::path& index_path() const noexcept { return index_path_; }
@@ -166,6 +192,10 @@ private:
     std::map<FileStatKey, Entry> entries_;
     mutable uint64_t hits_ = 0;
     mutable uint64_t full_reads_ = 0;
+    mutable uint64_t stat_count_ = 0;
+
+    [[nodiscard]] std::optional<FileStatKey> stat_file(const std::filesystem::path& file,
+                                                       std::string& error) const;
 };
 
 // RAII cross-process exclusive lock. POSIX uses flock(LOCK_EX); Windows uses LockFileEx.
@@ -181,6 +211,7 @@ public:
 
     [[nodiscard]] bool owns_lock() const noexcept { return locked_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    [[nodiscard]] bool degraded() const noexcept { return degraded_; }
     void unlock();
 
 private:
@@ -191,6 +222,7 @@ private:
 #endif
     std::filesystem::path path_;
     bool locked_ = false;
+    bool degraded_ = false;
 };
 
 struct CacheDirSizes {
