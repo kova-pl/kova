@@ -307,7 +307,7 @@ fn build_base_packs(zones: BuildCacheZones) -> i64 {
     while i < svec_len(zones.bases) {
         let path = svec_get(zones.bases, i)
         let kind = build_file_stat(path).kind
-        if kind == 1 && build_ends(path, ".kpk") { let _pack = svec_push(packs, path) }
+        if kind == 1 { let _pack = svec_push(packs, path) }
         if kind == 2 {
             let listing = build_read_directory(path)
             let mut j = 0
@@ -332,4 +332,73 @@ fn build_base_lookup(packs: i64, name: String) -> i64 {
         i += 1
     }
     return 0
+}
+
+
+struct BuildBaseCgu {
+    object: i64,
+    debug: i64,
+    digests: i64,
+    index: i64,
+}
+
+fn build_read_cgu_index(name: String, text: String, split_dwarf: bool) -> i64 {
+    let rows = build_strings(text, 10)
+    let count = if split_dwarf { 2 } else { 1 }
+    if !build_ends(text, "\n") || (svec_len(rows) != count + 1 && svec_len(rows) != count * 2 + 1) {
+        return 0
+    }
+    if str_len(text) < 65 || str_len(svec_get(rows, 0)) != 64 ||
+        !str_eq(svec_get(rows, 0), build_blake3_text(name ++ build_tail(text, 65))) { return 0 }
+    let mut i = 1
+    while i < svec_len(rows) {
+        let digest = svec_get(rows, i)
+        if !build_hex_digest(digest, 64) || !str_eq(digest, build_lower(digest)) { return 0 }
+        i += 1
+    }
+    return rows
+}
+
+fn build_base_cgu(packs: i64, object_path: String, split_dwarf: bool) -> BuildBaseCgu {
+    let index_path = object_path ++ ".digests"
+    let parent = build_parent(index_path)
+    let filename = if str_eq(parent, "") { index_path } else { build_tail(index_path, str_len(parent) + 1) }
+    let mut i = 0
+    while i < svec_len(packs) {
+        let pack = build_open_pack(svec_get(packs, i))
+        let record = build_pack_find(pack, index_path, true)
+        if record != 0 {
+            let text = build_byte_text(record, 0, build_bytes_len(record))
+            let digests = build_read_cgu_index(filename, text, split_dwarf)
+            if digests != 0 {
+                let object = build_pack_find(pack, object_path, true)
+                let debug = if split_dwarf { build_pack_find(pack, object_path ++ ".dwo", true) } else { 0 }
+                if object != 0 && build_bytes_len(object) > 0 && str_eq(build_blake3(object), svec_get(digests, 1)) &&
+                    (!split_dwarf || (debug != 0 && str_eq(build_blake3(debug), svec_get(digests, 2)))) {
+                    build_close_pack(pack)
+                    return BuildBaseCgu { object: object, debug: debug, digests: digests, index: record }
+                }
+                build_bytes_drop(object)
+                build_bytes_drop(debug)
+            }
+            build_bytes_drop(record)
+        }
+        build_close_pack(pack)
+        i += 1
+    }
+    return BuildBaseCgu { object: 0, debug: 0, digests: 0, index: 0 }
+}
+
+fn build_hydrate_cgu(zones: BuildCacheZones, relative: String, split_dwarf: bool) -> String {
+    if !build_shareable_path(relative) || !build_ends(relative, ".o") { return "invalid CGU cache path" }
+    let entry = build_base_cgu(build_base_packs(zones), relative, split_dwarf)
+    if entry.object == 0 { return "CGU absent from verified base packs" }
+    let path = build_path(zones.hot_exec, relative)
+    let mut error = build_publish_bytes(path, entry.object, false, 420)
+    if str_eq(error, "") && split_dwarf { error = build_publish_bytes(path ++ ".dwo", entry.debug, false, 420) }
+    if str_eq(error, "") { error = build_publish_bytes(path ++ ".digests", entry.index, false, 420) }
+    build_bytes_drop(entry.object)
+    build_bytes_drop(entry.debug)
+    build_bytes_drop(entry.index)
+    return error
 }
