@@ -21,11 +21,13 @@ let file = try fs.open(
 
 `SimFs.create(seed)` starts with a writable capability rooted at `.` and an
 empty directory. `create_with_caps` selects a different `FsCapabilities`
-value. Every backend has an issuer ID; handles contain the issuer in their
-upper bits and a backend-local slot in their lower 32 bits. A handle from one
-backend is rejected by another with `FsError.InvalidHandle`. Use
-`create_with_issuer(seed, caps, issuer)` when a test needs two backends with
-the same seed but distinct handle namespaces.
+value. Every backend has an allocation-backed issuer ID independent of its
+seed; handles contain the issuer in their upper bits and a backend-local slot
+in their lower 16 bits. A handle from one backend is rejected by another with
+`FsError.InvalidHandle`, even when both seeds and slot numbers match.
+`crash_and_replay` allocates a fresh issuer for every recovered backend. Use
+`create_with_issuer(seed, caps, issuer)` only when a test needs an explicit
+handle namespace.
 
 The PRNG is SplitMix64 seeded from `create`'s seed. `next_random_u64` exposes
 the reproducible sequence. Filesystem operations themselves do not consume

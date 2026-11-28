@@ -22,13 +22,15 @@ import std.fs.capability.{
     ReadDir,
     ReadDirBuilder,
 }
+import std.mem.{__alloc_state, __free_state}
 import std.path.components.{Component, PathStyle, PathView}
 import std.text.scan.{byte_at, byte_len}
 
 pub const SECTOR_BYTES: i64 = 4096
 pub const ALL_4K_SECTORS: u64 = 18446744073709551615
 
-const HANDLE_STRIDE: i64 = 1 << 32
+const HANDLE_STRIDE: i64 = 1 << 16
+const MAX_ISSUER: i64 = (1 << 46) - 1
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
 
@@ -85,6 +87,11 @@ struct SimClock {
     crashed: bool,
 }
 
+struct SimIdentity {
+    issuer: i64,
+    word: i64,
+}
+
 struct SimNode {
     id: i64,
     path: String,
@@ -132,6 +139,7 @@ struct SimPendingMeta {
 
 pub struct SimFs {
     issuer: i64,
+    identity: i64,
     caps: FsCapabilities,
     clock: Vec[SimClock],
     nodes: Vec[SimNode],
@@ -164,12 +172,17 @@ fn sim_mix64(mixed: u64) -> u64 {
     return value ^ (value >> 31)
 }
 
-fn sim_seed_issuer(seed: u64) -> i64 {
-    let value = (seed & 1073741823) as i64
-    if value == 0 {
-        return 1
+fn sim_allocate_identity() -> Result[SimIdentity, FsError] {
+    let word = __alloc_state(8)
+    if word == 0 {
+        return Err(FsError.LimitExceeded)
     }
-    return value
+    let issuer = (word >> 4) as i64
+    if issuer <= 0 || issuer > MAX_ISSUER {
+        __free_state(word)
+        return Err(FsError.LimitExceeded)
+    }
+    return Ok(SimIdentity { issuer: issuer, word: word })
 }
 
 fn sim_clock(fs: SimFs) -> SimClock {
@@ -389,11 +402,11 @@ fn sim_restore_node(saved: SimNode) -> Result[SimNode, FsError] {
 }
 
 pub fn create(seed: u64) -> Result[SimFs, FsError] {
-    return SimFs.create_with_issuer(seed, FsCapabilities.read_write(), sim_seed_issuer(seed))
+    return SimFs.create_unique(seed, FsCapabilities.read_write())
 }
 
 pub fn create_with_caps(seed: u64, caps: FsCapabilities) -> Result[SimFs, FsError] {
-    return SimFs.create_with_issuer(seed, caps, sim_seed_issuer(seed))
+    return SimFs.create_unique(seed, caps)
 }
 
 pub fn create_with_issuer(
@@ -428,39 +441,21 @@ impl SimFs {
         caps: FsCapabilities,
         issuer: i64,
     ) -> Result[SimFs, FsError] {
-        if issuer <= 0 || issuer > 2147483647 {
+        if issuer <= 0 || issuer > MAX_ISSUER {
             return Err(FsError.InvalidOptions)
         }
-        let nodes = Vec[SimNode].create()
-        let root = match sim_node_new(1, ".", FileKind.Directory) {
-            Ok(value) => value,
+        return sim_create(seed, caps, issuer, 0)
+    }
+
+    fn create_unique(seed: u64, caps: FsCapabilities) -> Result[SimFs, FsError] {
+        let identity = try sim_allocate_identity()
+        return match sim_create(seed, caps, identity.issuer, identity.word) {
+            Ok(value) => Ok(value),
             Err(error) => {
-                nodes.destroy()
-                return Err(error)
+                __free_state(identity.word)
+                Err(error)
             },
         }
-        nodes.push(root)
-        let clock = Vec[SimClock].create()
-        clock.push(SimClock {
-            seed: seed,
-            step: 0,
-            rng_state: seed,
-            next_node_id: 2,
-            next_tx: 1,
-            crashed: false,
-        })
-        return Ok(SimFs {
-            issuer: issuer,
-            caps: caps,
-            clock: clock,
-            nodes: nodes,
-            file_handles: Vec[SimFileHandle].create(),
-            dir_handles: Vec[SimDirHandle].create(),
-            pending_writes: Vec[SimPendingWrite].create(),
-            pending_meta: Vec[SimPendingMeta].create(),
-            faults: Vec[SimFaultRule].create(),
-            log: Vec[SimOpRecord].create(),
-        })
     }
 
     pub fn seed(self) -> u64 {
@@ -578,7 +573,7 @@ impl SimFs {
         if crash_step < 0 || crash_step > source_clock.step {
             return Err(FsError.InvalidOptions)
         }
-        let mut recovered = try SimFs.create_with_issuer(seed, self.caps, self.issuer + 1)
+        let mut recovered = try SimFs.create_unique(seed, self.caps)
         let mut index = 0
         while index < self.nodes.len() {
             let node = match self.nodes.get(index) {
@@ -690,6 +685,7 @@ impl SimFs {
 
     pub fn destroy(self) -> void {
         let SimFs {
+            identity: identity,
             clock: clock,
             nodes: nodes,
             file_handles: file_handles,
@@ -724,7 +720,49 @@ impl SimFs {
         log.destroy()
         clock.destroy()
         nodes.destroy()
+        if identity != 0 {
+            __free_state(identity)
+        }
     }
+}
+
+fn sim_create(
+    seed: u64,
+    caps: FsCapabilities,
+    issuer: i64,
+    identity: i64,
+) -> Result[SimFs, FsError] {
+    let nodes = Vec[SimNode].create()
+    let root = match sim_node_new(1, ".", FileKind.Directory) {
+        Ok(value) => value,
+        Err(error) => {
+            nodes.destroy()
+            return Err(error)
+        },
+    }
+    nodes.push(root)
+    let clock = Vec[SimClock].create()
+    clock.push(SimClock {
+        seed: seed,
+        step: 0,
+        rng_state: seed,
+        next_node_id: 2,
+        next_tx: 1,
+        crashed: false,
+    })
+    return Ok(SimFs {
+        issuer: issuer,
+        identity: identity,
+        caps: caps,
+        clock: clock,
+        nodes: nodes,
+        file_handles: Vec[SimFileHandle].create(),
+        dir_handles: Vec[SimDirHandle].create(),
+        pending_writes: Vec[SimPendingWrite].create(),
+        pending_meta: Vec[SimPendingMeta].create(),
+        faults: Vec[SimFaultRule].create(),
+        log: Vec[SimOpRecord].create(),
+    })
 }
 
 fn sim_hash_i64(hash: u64, value: i64) -> u64 {
