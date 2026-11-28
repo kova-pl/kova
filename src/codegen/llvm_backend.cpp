@@ -6,6 +6,7 @@
 #include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/step_dag.hpp"
+#include "keel/build/cache_storage.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
@@ -112,11 +113,11 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace {
-std::string g_keel_cgu_cache_override;
+
 }
 
 extern "C" void keel_backend_set_global_cache_dir(const char* path) {
-    g_keel_cgu_cache_override = path ? path : "";
+    keel::build::set_cli_hot_cache(path ? path : "");
 }
 
 namespace keel::codegen {
@@ -9267,6 +9268,7 @@ std::string kir_codegen_fingerprint(const CodegenOptions& opts) {
     }
     material += "symbols=" + std::to_string(static_cast<int>(opts.release_symbols)) + "\n";
     material += "wasm-debug=" + std::to_string(opts.wasm_debug) + "\n";
+    if (build::current_cache_zones().low_io()) material += "low-io=1\n";
     for (const char* name : {"KEEL_SANITIZE_MEM", "KEEL_SANITIZE_QUARANTINE"}) {
         const char* value = std::getenv(name);
         if (value) material += std::string(name) + "=" + kir_cache_digest(value) + "\n";
@@ -9561,18 +9563,28 @@ bool cgu_split_dwarf(const CodegenOptions& opts) {
 #endif
 }
 
-std::filesystem::path cgu_cache_root(bool enabled) {
-    if (!enabled || kir_compiler_digest().empty()) return {};
-    if (!g_keel_cgu_cache_override.empty()) return g_keel_cgu_cache_override;
-    if (const char* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache) return cache;
-    return build::resolve_global_cache_root();
+// The checksummed index records the version of each artifact observed by the
+// publisher. Legacy digest-only sidecars remain usable with full verification.
+std::string cgu_stat_digest(const std::filesystem::path& path) {
+    llvm::sys::fs::file_status status;
+    if (llvm::sys::fs::status(path.string(), status) || !llvm::sys::fs::is_regular_file(status)) return {};
+    return kir_cache_digest(std::to_string(status.getSize()) + ":" +
+        std::to_string(status.getLastModificationTime().time_since_epoch().count()));
 }
 
 class CguObjectCache {
 public:
     CguObjectCache(const CodegenOptions& opts, bool shardable)
-        : layout_(cgu_cache_root(shardable && opts.enable_cgu_cache)),
-          split_dwarf_(enabled() && cgu_split_dwarf(opts)) {}
+        : zones_(build::current_cache_zones()),
+          layout_(shardable && opts.enable_cgu_cache && !kir_compiler_digest().empty()
+                      ? zones_.hot_exec : std::filesystem::path{}),
+          split_dwarf_(enabled() && !zones_.low_io() && cgu_split_dwarf(opts)),
+          full_verify_(std::getenv("KEEL_CACHE_FULL_VERIFY") &&
+                       std::string_view(std::getenv("KEEL_CACHE_FULL_VERIFY")) == "1") {}
+
+    [[nodiscard]] std::filesystem::path lock_path(std::string_view key) const {
+        return build::cache_lock_path(layout_.lock_path(key), zones_.scratch);
+    }
 
     [[nodiscard]] bool enabled() const noexcept { return !layout_.root().empty(); }
     [[nodiscard]] bool split_dwarf() const noexcept { return split_dwarf_; }
@@ -9587,38 +9599,57 @@ public:
     [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
         if (!enabled()) return std::nullopt;
         const auto path = layout_.cgu_object_path(key);
-        const auto digests = build::read_cgu_cache_index(digest_path_for(key));
-        if (digests.size() != (split_dwarf_ ? 2u : 1u) || cache_file_digest(path) != digests[0])
-            return std::nullopt;
-        if (split_dwarf_ && cache_file_digest(dwo_path_for(key), /*allow_empty=*/true) != digests[1])
-            return std::nullopt;
+        const auto index = digest_path_for(key);
+        const auto digests = build::read_cgu_cache_index(index);
+        const size_t count = split_dwarf_ ? 2 : 1;
+        if (digests.size() != count && digests.size() != 2 * count) return lookup_base(key);
+        const bool indexed = digests.size() == 2 * count;
+        bool refresh = !indexed;
+        const auto dwo = dwo_path_for(key);
+        std::string metadata[2];
+        const auto valid = [&](const auto& artifact, size_t i, bool allow_empty) {
+            metadata[i] = cgu_stat_digest(artifact);
+            if (metadata[i].empty()) return false;
+            const bool matches = indexed && metadata[i] == digests[count + i];
+            if (!full_verify_ && matches) return true;
+            if (cache_file_digest(artifact, allow_empty) != digests[i] ||
+                cgu_stat_digest(artifact) != metadata[i]) return false;
+            refresh |= !matches;
+            return true;
+        };
+        if (!valid(path, 0, false) || (split_dwarf_ && !valid(dwo, 1, true)))
+            return lookup_base(key);
+        if (refresh) {
+            // Pulling a bundle or copying an older cache changes file metadata.
+            // Recheck content once, then reuse the normalized local metadata.
+            std::vector<std::string> updated(digests.begin(), digests.begin() + count);
+            updated.insert(updated.end(), metadata, metadata + count);
+            build::write_cgu_cache_index(index, updated);
+        }
         return path;
     }
 
     [[nodiscard]] std::filesystem::path make_temp_path(const std::filesystem::path& final_path,
                                                         std::string& error) const {
         namespace fs = std::filesystem;
-        llvm::SmallString<256> temp;
-        if (enabled()) {
-            const auto parent = final_path.parent_path();
-            std::error_code ec;
-            fs::create_directories(parent, ec);
-            if (ec) {
-                error = "cannot create CGU cache shard `" + parent.string() + "`: " + ec.message();
-                return {};
-            }
-            const auto model = final_path.string() + ".tmp.%%%%%%";
+        try {
+            const auto parent = enabled() ? final_path.parent_path() : zones_.scratch;
+            build::ensure_cache_directory(parent);
+            const auto name = enabled() ? final_path.filename().string() : "keel-cgu.o";
+            const auto path = parent / (name + "." + build::cache_random_suffix() +
+                                        (enabled() ? ".tmp" : ".tmp.o"));
             int fd = -1;
-            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, temp)) {
+            if (const auto result = llvm::sys::fs::openFileForWrite(
+                    path.string(), fd, llvm::sys::fs::CD_CreateNew)) {
                 error = "cannot create CGU temp file: " + result.message();
                 return {};
             }
             llvm::sys::fs::closeFile(fd);
-        } else if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
-            error = "cannot create CGU scratch object: " + result.message();
+            return path;
+        } catch (const std::exception& failure) {
+            error = failure.what();
             return {};
         }
-        return fs::path(std::string(temp));
     }
 
     [[nodiscard]] bool publish(const std::filesystem::path& object, const std::filesystem::path& dwo,
@@ -9635,15 +9666,40 @@ public:
             error = "cannot verify newly compiled CGU artifacts";
             return false;
         }
-        if (!publish_file(object, final_path, error) ||
-            (split_dwarf_ && !publish_file(dwo, dwo_path_for(key), error))) {
+        std::string object_stat, dwo_stat;
+        if (!publish_file(object, final_path, object_stat, error) ||
+            (split_dwarf_ && !publish_file(dwo, dwo_path_for(key), dwo_stat, error))) {
             return false;
         }
+        digests.push_back(std::move(object_stat));
+        if (split_dwarf_) digests.push_back(std::move(dwo_stat));
         build::write_cgu_cache_index(digest_path_for(key), digests);
         return true;
     }
 
 private:
+    [[nodiscard]] std::optional<std::filesystem::path> lookup_base(const std::string& key) const {
+        const auto object = layout_.cgu_object_path(key);
+        try {
+            auto base = build::find_base_cgu(object.lexically_relative(layout_.root()), split_dwarf_,
+                                             zones_.read_only_base_dirs);
+            if (!base) return std::nullopt;
+            const auto hydrate = [&](const auto& path, std::string_view bytes) {
+                build::CacheTempFile temp(path);
+                temp.write(bytes);
+                base->digests.push_back(cgu_stat_digest(temp.path()));
+                temp.commit(path, false);
+                build::cache_io_stats().sequential_bytes += bytes.size();
+            };
+            hydrate(object, base->object);
+            if (base->dwo) hydrate(dwo_path_for(key), *base->dwo);
+            build::write_cgu_cache_index(digest_path_for(key), base->digests);
+            return object;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     [[nodiscard]] std::filesystem::path digest_path_for(std::string_view key) const {
         auto path = layout_.cgu_object_path(key);
         path += ".digests";
@@ -9651,34 +9707,24 @@ private:
     }
 
     static bool publish_file(const std::filesystem::path& temp, const std::filesystem::path& path,
-                             std::string& error) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
-                        fs::perm_options::replace, ec);
-        if (ec) {
-            error = "cannot seal CGU file: " + ec.message();
+                             std::string& stat, std::string& error) {
+        try {
+            build::sync_cache_file(temp);
+            stat = cgu_stat_digest(temp);
+            // CGUs are keyed by compilation inputs. Atomic replacement
+            // supports repair without invalidating readers of the old inode.
+            build::install_cache_file(temp, path, false);
+            return true;
+        } catch (const std::exception& failure) {
+            error = failure.what();
             return false;
         }
-        fs::rename(temp, path, ec);
-#ifdef _WIN32
-        // Windows cannot replace a read-only file. The per-key writer lock
-        // serializes repairs of corrupt entries.
-        if (ec) {
-            std::error_code ignored;
-            fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
-            fs::rename(temp, path, ec);
-        }
-#endif
-        if (ec) {
-            error = "cannot publish CGU file: " + ec.message();
-            return false;
-        }
-        return true;
     }
 
+    build::CacheZones zones_;
     build::GlobalCacheLayout layout_;
     bool split_dwarf_;
+    bool full_verify_;
 };
 
 struct CguBuildResult {
@@ -9760,7 +9806,7 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                 std::optional<build::SingleflightLock> lock;
                 if (cache.enabled()) {
                     try {
-                        lock.emplace(cache.layout().lock_path(key));
+                        lock.emplace(cache.lock_path(key));
                     } catch (const std::exception& failure) {
                         std::lock_guard guard(error_mutex);
                         if (result.error.empty()) result.error = failure.what();
@@ -9996,17 +10042,61 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.release_symbols = release_symbols;
     const bool wasm = normalized_target(target_triple).isWasm();
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
+    const auto zones = build::current_cache_zones();
+#if defined(__APPLE__) || defined(__linux__)
+    const auto libraries = zones.hot_exec / "lib";
+    std::error_code lib_error;
+    if (!wasm && !archive && std::filesystem::is_directory(libraries, lib_error)) {
+#ifdef __APPLE__
+        extra_libs.push_back("-Wl,-rpath," + libraries.string());
+#else
+        extra_libs.push_back("--rpath=" + libraries.string());
+#endif
+    }
+#endif
     const auto link = [&](const std::vector<std::string>& objects) {
+        namespace fs = std::filesystem;
         const int64_t start = monotonic_now_ns();
-        auto members = archive ? objects : std::vector<std::string>{};
-        if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
-        const bool ok = archive ? LlvmBackend::archive_objects(members, out_exe_path, err)
-            : wasm ? LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs)
-            : shared_library
-            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs, opts)
-            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs, opts);
-        g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
-        return ok;
+        struct Scratch {
+            fs::path path;
+            ~Scratch() {
+                std::error_code ignored;
+                if (!path.empty()) fs::remove_all(path, ignored);
+            }
+        } scratch;
+        try {
+            const auto output = fs::absolute(out_exe_path).lexically_normal();
+            const auto relative = output.lexically_relative(zones.scratch);
+            const bool transient = !relative.empty() && *relative.begin() != "..";
+            if (!transient) scratch.path = build::create_cache_scratch_directory(zones.scratch, "link-");
+            const auto staged = transient ? output : scratch.path / output.filename();
+            const auto name = staged.string();
+            auto members = archive ? objects : std::vector<std::string>{};
+            if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
+            const bool ok = archive ? LlvmBackend::archive_objects(members, name, err)
+                : wasm ? LlvmBackend::link_wasm(objects, name, err, opts, extra_libs)
+                : shared_library ? LlvmBackend::link_shared_library(objects, name, err, extra_libs, opts)
+                : LlvmBackend::link_executable(objects, name, err, extra_libs, opts);
+            g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
+            if (!ok) return false;
+            if (!transient) {
+                auto& bytes = build::cache_io_stats().sequential_bytes;
+                bytes += build::deliver_cache_file(staged, output);
+                // Keep link-generated sidecars beside the delivered artifact.
+                for (const auto& item : fs::directory_iterator(scratch.path)) {
+                    if (item.path() == staged) continue;
+                    const auto destination = output.parent_path() / item.path().filename();
+                    if (item.is_regular_file()) bytes += build::deliver_cache_file(item.path(), destination);
+                    else if (item.is_directory())
+                        fs::copy(item.path(), destination, fs::copy_options::recursive |
+                                 fs::copy_options::overwrite_existing);
+                }
+            }
+            return true;
+        } catch (const std::exception& failure) {
+            err = failure.what();
+            return false;
+        }
     };
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
@@ -10163,15 +10253,21 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     } else if (retain_debug_obj != 0 && opt_level == 0) {
         // Debug symbols in Mach-O objects record the absolute N_OSO path.
         // Persisting the object keeps LLDB source mapping valid after link.
-        obj_path = std::string(out_exe_path) + ".o";
+        const auto artifact = build::blake3_hex(
+            std::filesystem::absolute(out_exe_path).generic_string());
+        const auto directory = zones.local_cache / "obj" / artifact.substr(0, 16);
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error) return 3;
+        obj_path = (directory / (std::filesystem::path(out_exe_path).filename().string() + ".o")).string();
         retain_object = true;
     } else {
-        llvm::SmallString<128> temp;
-        if (const auto error = llvm::sys::fs::createTemporaryFile("keel-kir", "o", temp)) {
-            fprintf(stderr, "error creating scratch object: %s\n", error.message().c_str());
+        const auto temp = cache.make_temp_path(zones.scratch / "keel-kir.o", err);
+        if (temp.empty()) {
+            fprintf(stderr, "error creating scratch object: %s\n", err.c_str());
             return 3;
         }
-        obj_path = std::string(temp);
+        obj_path = temp.string();
     }
     const auto remove_scratch = [&] {
         if (!retain_object) {

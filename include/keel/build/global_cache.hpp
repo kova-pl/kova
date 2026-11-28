@@ -7,11 +7,51 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace keel::build {
+
+// A same-filesystem, exclusively reserved temporary file. Commit flushes data
+// before publication. Immutable commits return false if another writer won.
+class CacheTempFile {
+public:
+    explicit CacheTempFile(const std::filesystem::path& destination);
+    ~CacheTempFile();
+    CacheTempFile(const CacheTempFile&) = delete;
+    CacheTempFile& operator=(const CacheTempFile&) = delete;
+
+    void write(std::string_view bytes);
+    bool reflink_from(const std::filesystem::path& source);
+    bool commit(const std::filesystem::path& destination, bool immutable,
+                std::filesystem::perms mode = std::filesystem::perms::unknown);
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
+// Install already-flushed data staged on the destination filesystem.
+bool install_cache_file(const std::filesystem::path& staged, const std::filesystem::path& destination,
+                        bool immutable);
+void sync_cache_file(const std::filesystem::path& path);
+// Flush directory entries from the given directory up through its ancestors.
+void sync_cache_directory_chain(const std::filesystem::path& path);
+void ensure_cache_directory(const std::filesystem::path& path);
+[[nodiscard]] std::string cache_random_suffix();
+void publish_cache_file(const std::filesystem::path& path, std::string_view bytes, bool immutable = true,
+                        std::filesystem::perms mode = std::filesystem::perms::unknown);
+
+// Deliver a completed artifact with atomic visibility and return its logical size.
+[[nodiscard]] uint64_t deliver_cache_file(const std::filesystem::path& source,
+                                          const std::filesystem::path& destination);
 
 struct CachedActionResult;
 struct WasmChunk;
@@ -64,6 +104,8 @@ private:
 
 // Small, checksummed indexes for module CGU keys and per-CGU artifact digests.
 // Missing or invalid indexes are cache misses. Publication is atomic.
+[[nodiscard]] std::vector<std::string> parse_cgu_cache_index(std::string_view filename,
+                                                              std::string_view bytes);
 [[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
 
@@ -73,6 +115,60 @@ using NativeDylibBuilder = std::function<bool(const std::filesystem::path&, std:
 [[nodiscard]] bool cache_native_dylib(const GlobalCacheLayout& layout, std::string_view key,
                                       std::string_view suffix, const NativeDylibBuilder& link,
                                       std::filesystem::path& library, std::string& error);
+
+enum class ZoneStorageFormat { LooseMmap, ImmutablePack, StreamBundle, VirtualRoTree };
+enum class IoProfile { Auto, LocalNvme, NetworkLowIo, OverlaySandbox, HddSequential };
+
+struct CacheZones {
+    std::filesystem::path workspace, scratch, hot_exec, cold_shared, local_cache;
+    std::filesystem::path overlay_upperdir;
+    std::vector<std::filesystem::path> read_only_base_dirs;
+    std::string workspace_id;
+    IoProfile profile = IoProfile::Auto;
+
+    [[nodiscard]] bool low_io() const noexcept {
+        return profile == IoProfile::NetworkLowIo || profile == IoProfile::OverlaySandbox ||
+               profile == IoProfile::HddSequential;
+    }
+};
+
+struct CacheIoStats {
+    uint64_t source_files_read = 0, stat_count = 0, sequential_bytes = 0;
+};
+
+[[nodiscard]] std::optional<IoProfile> parse_io_profile(std::string_view value);
+[[nodiscard]] std::string_view io_profile_name(IoProfile profile);
+[[nodiscard]] std::string_view storage_format_name(ZoneStorageFormat format);
+[[nodiscard]] CacheZones resolve_cache_zones(
+    const std::filesystem::path& workspace, std::optional<IoProfile> profile = {},
+    std::optional<std::filesystem::path> global = {}, std::optional<std::filesystem::path> local = {});
+void set_cli_io_profile(IoProfile profile);
+void set_cli_hot_cache(const std::filesystem::path& path);
+void set_cache_workspace(const std::filesystem::path& workspace);
+[[nodiscard]] CacheZones current_cache_zones();
+[[nodiscard]] CacheIoStats& cache_io_stats();
+[[nodiscard]] std::optional<std::string> read_workspace_source(
+    const std::filesystem::path& file, std::string& error);
+[[nodiscard]] std::filesystem::path create_cache_scratch_directory(
+    const std::filesystem::path& root, std::string_view prefix);
+[[nodiscard]] std::filesystem::path cache_lock_path(const std::filesystem::path& fallback,
+                                                     const std::filesystem::path& scratch);
+[[nodiscard]] std::string cache_zones_json(const CacheZones& zones, const CacheIoStats& stats = {});
+
+// Snapshot each queried directory once. Confirm misses with the filesystem
+// when case-sensitive matching is uncertain. Callers still resolve symlinks.
+class WorkspaceDirectoryIndex {
+public:
+    [[nodiscard]] bool may_contain(const std::filesystem::path& path);
+
+private:
+    struct Listing {
+        std::set<std::filesystem::path> names;
+        bool complete = false;
+        bool exact = false;
+    };
+    std::map<std::filesystem::path, Listing> directories_;
+};
 
 struct CacheRoots {
     std::filesystem::path global;
@@ -85,7 +181,7 @@ struct CacheRoots {
 [[nodiscard]] std::filesystem::path resolve_global_cache_root(
     std::optional<std::filesystem::path> override = std::nullopt);
 
-// Precedence: explicit override > KEEL_LOCAL_CACHE_DIR > <project>/.keel-cache.
+// Precedence: explicit override > KEEL_LOCAL_CACHE_DIR > workspace-specific scratch.
 [[nodiscard]] std::filesystem::path resolve_local_cache_root(
     const std::filesystem::path& project,
     std::optional<std::filesystem::path> override = std::nullopt);
@@ -134,11 +230,12 @@ struct FileStatKey {
     uint64_t inode = 0;
     uint64_t size = 0;
     uint64_t mtime_ns = 0;
+    uint64_t ctime_ns = 0; // Zero when inode change time is unavailable.
 
     auto operator<=>(const FileStatKey&) const = default;
 };
 
-// Persistent `(device, inode, size, mtime_ns) -> blake3` index. A hit avoids the
+// Persistent `(device, inode, size, mtime_ns, ctime_ns) -> blake3` index. A hit avoids the
 // full-file BLAKE3 read while still handing genuine content hashes to ActionKey.
 class WorkspaceHashIndex {
 public:
@@ -157,6 +254,7 @@ public:
 
     [[nodiscard]] uint64_t hits() const noexcept;
     [[nodiscard]] uint64_t full_reads() const noexcept;
+    [[nodiscard]] uint64_t stat_count() const noexcept;
     [[nodiscard]] bool load(std::string& error);
     [[nodiscard]] bool save(std::string& error) const;
     [[nodiscard]] const std::filesystem::path& index_path() const noexcept { return index_path_; }
@@ -173,6 +271,11 @@ private:
     std::map<FileStatKey, Entry> entries_;
     mutable uint64_t hits_ = 0;
     mutable uint64_t full_reads_ = 0;
+    mutable uint64_t stat_count_ = 0;
+    mutable uint64_t revision_ = 0, saved_revision_ = 0;
+
+    [[nodiscard]] std::optional<FileStatKey> stat_file(const std::filesystem::path& file,
+                                                       std::string& error) const;
 };
 
 // RAII cross-process exclusive lock. POSIX uses flock(LOCK_EX); Windows uses LockFileEx.
@@ -188,6 +291,7 @@ public:
 
     [[nodiscard]] bool owns_lock() const noexcept { return locked_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+    [[nodiscard]] bool degraded() const noexcept { return degraded_; }
     void unlock();
 
 private:
@@ -198,6 +302,7 @@ private:
 #endif
     std::filesystem::path path_;
     bool locked_ = false;
+    bool degraded_ = false;
 };
 
 struct CacheDirSizes {

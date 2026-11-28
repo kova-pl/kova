@@ -1171,9 +1171,7 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
         if (!dry_run) {
             // Every writer for this project uses the same lock, including
             // writers with different cache overrides.
-            const GlobalCacheLayout cache(root / ".keel-cache");
-            const auto key = blake3_hex("wasm-split-apply\n" + root.generic_string());
-            lock.emplace(cache.lock_path(key));
+            lock.emplace(root / ".keel-cache" / "wasm-split-apply.lock");
             if (!lock->owns_lock()) invalid("cannot acquire WASM split application lock");
         }
     } catch (const std::exception& error) {

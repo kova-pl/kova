@@ -338,10 +338,10 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
                    argument == "--release" || argument == "--self-link" ||
                    argument == "-O0" || argument == "-O2" || argument == "-O3" ||
                    argument.starts_with("--opt=") || argument.starts_with("--target=") ||
-                   argument.starts_with("--link-lib=") || argument.starts_with("--seed=") ||
+                   argument.starts_with("--io-profile=") || argument.starts_with("--link-lib=") || argument.starts_with("--seed=") ||
                    (argument.starts_with("-D") && argument.size() > 2)) {
             passthrough.emplace_back(argument);
-        } else if (argument == "-o" && i + 1 < argc) {
+        } else if ((argument == "-o" || argument == "--io-profile") && i + 1 < argc) {
             passthrough.emplace_back(argument);
             passthrough.emplace_back(argv[++i] ? argv[i] : "");
         } else if (argument == "--help" || argument == "-h") {

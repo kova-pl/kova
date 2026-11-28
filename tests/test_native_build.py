@@ -103,7 +103,8 @@ fn main() -> i64 {{
     expected = 41 if apple else 30
     run(command, work, env)
     run([binary], work, env, expect=expected)
-    cache = root / ".keel-cache/native"
+    info = run([compiler, "cache", "info", "--project", root, "--json"], work, env)
+    cache = Path(json.loads(info.stdout)["local_cache"]) / "native"
     original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
     assert len(original) == (6 if apple else 4), original
     run(command, work, env)

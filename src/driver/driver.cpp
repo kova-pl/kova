@@ -21,6 +21,8 @@
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
+#include "keel/build/virtual_workspace.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -64,7 +66,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <random>
 #include <ranges>
 #include <set>
 #include <sstream>
@@ -192,7 +193,8 @@ bool check_uses_host_tool(int argc, char** argv) {
             argument.starts_with("--watch-cycles=") || argument == "..." ||
             argument.ends_with("/..."))
             watch_or_all = true;
-        if (argument == "-o" || argument == "--format") {
+        if (argument == "-o" || argument == "--format" || argument == "--io-profile" ||
+            argument == "--global-cache-dir") {
             ++i;
             continue;
         }
@@ -373,7 +375,7 @@ void print_usage(std::ostream& out) {
         << "                [--ack <finding_id> --reason \"...\"] [--ack-all --reason \"...\"]\n"
         << "                [--update-baseline] [--show-acked]\n"
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
-        << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
+        << "  keelc cache   [info|gc|verify|clean|seal|push|pull] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
@@ -767,10 +769,11 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
             std::cout << build_options.render_help();
             return {};
         }
-        fs::create_directories(root / ".keel-cache");
-        write_interop_output((root / ".keel-cache/build_cfg.keel").string(), format_generated_source(
+        const auto local_cache = build::resolve_cache_zones(root).local_cache;
+        fs::create_directories(local_cache);
+        write_interop_output((local_cache / "build_cfg.keel").string(), format_generated_source(
             "build_cfg.keel", build_options.emit_build_cfg_keel()));
-        write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
+        write_interop_output((local_cache / "graph.key").string(), evaluation.graph_key.to_hex() + "\n");
         if (evaluation.entry_step != build::kInvalidStep) {
             const auto& artifact = script.dag.steps()[evaluation.entry_step];
             entry.input = {script.source(artifact.id).generic_string(), artifact.id};
@@ -1081,7 +1084,16 @@ int run_cli(int argc, char** argv) {
     }
     for (int i = start_i; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--syntax-only") {
+        if (arg == "--io-profile" || arg.starts_with("--io-profile=")) {
+            const auto value = arg.starts_with("--io-profile=") ? arg.substr(13)
+                : i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{};
+            const auto profile = build::parse_io_profile(value);
+            if (!profile) {
+                std::cerr << "error: invalid --io-profile\n";
+                return 2;
+            }
+            build::set_cli_io_profile(*profile);
+        } else if (arg == "--syntax-only") {
             opts.syntax_only = true;
         } else if (arg == "--format=json" || arg == "--json") {
             opts.json_diag = true;
@@ -1308,15 +1320,7 @@ std::string wasm_import_package(const SourceImports& source, const ImportDecl& i
 namespace host_detail {
 
 ScratchDirectory::ScratchDirectory(const fs::path& parent, std::string_view prefix) {
-    std::random_device random;
-    for (int i = 0; i < 16; ++i) {
-        auto candidate = parent / (std::string(prefix) + std::to_string(random()));
-        if (fs::create_directory(candidate)) {
-            path = std::move(candidate);
-            return;
-        }
-    }
-    throw std::runtime_error("cannot create temporary directory under " + parent.string());
+    path = build::create_cache_scratch_directory(parent, prefix);
 }
 
 ScratchDirectory::~ScratchDirectory() {
@@ -1982,7 +1986,7 @@ int run_wasm_cli(int argc, char** argv) {
         for (auto& [_, package] : standard) inputs.push_back(std::move(package));
         const auto plan = build::WasmChunkPlanner::plan({}, base.abi, build::opt_min_size, std::move(inputs));
         build::WasmStaticManifest manifest{target, base.abi, base_url, {}};
-        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-base-");
+        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-base-");
         emit_wasm_chunks(plan, output, output, [&](const auto& chunk, auto& bytes, auto& error) {
             return link_wasm_base_chunk(base, plan, chunk, scratch, bytes, error);
         }, false, &manifest);
@@ -2069,6 +2073,9 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
                  const NativeProject* native, build::StepId selected, bool finish_script) {
+    const auto input_directory = opts.input_path.empty() ? fs::current_path() : fs::absolute(opts.input_path);
+    build::set_cache_workspace(!project.root.empty() ? fs::path(project.root) :
+        fs::is_directory(input_directory) ? input_directory : input_directory.parent_path());
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
@@ -2359,7 +2366,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
             auto plan = plan_wasm_chunks(prog, sema_res, base, opts, &trace, root);
             populate_trace_layout(trace, plan.chunks);
             if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
-                const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
+                const ScratchDirectory baseline(build::current_cache_zones().scratch, "keel-wasm-trace-layout-");
                 build_wasm_chunks(plan, ir_mod, sema_res, baseline.path, root, base, opts);
                 measure_trace_layout(trace, plan.chunks, baseline.path);
             }
@@ -2420,7 +2427,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
     std::optional<ScratchDirectory> scratch;
     if (launch) {
         try {
-            scratch.emplace(fs::current_path(), ".keel-run-");
+            scratch.emplace(build::current_cache_zones().scratch, "keel-run-");
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -2434,7 +2441,7 @@ int execute_impl(const Options& opts, const SourceOverlay* overlay,
             const NativeProject empty_project;
             const auto inputs = resolve_native_inputs(project.root, native ? *native : empty_project,
                 prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
-                build::resolve_global_cache_root(), selected);
+                build::current_cache_zones().hot_exec, selected);
             if (eff.static_library) archive_members = inputs.objects;
             else {
                 eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());
@@ -2533,6 +2540,7 @@ struct HostProject {
     SourceOverlay overlay;
     NativeProject native;
     std::vector<std::string> loaded_paths;
+    build::WorkspaceDirectoryIndex source_directories;
     std::string native_link_args;
     int64_t library_output = 0;
     std::optional<WasmSplitBuild> wasm_split;
@@ -2591,6 +2599,7 @@ struct FrontendCacheSession {
     HostProject* project = nullptr;
     std::filesystem::path root;
     std::filesystem::path local_root;
+    std::unique_ptr<build::VirtualWorkspaceTree> hashes;
     std::string options_key;
     std::string compiler_fingerprint;
     std::string all_key;
@@ -2598,7 +2607,7 @@ struct FrontendCacheSession {
     std::vector<std::filesystem::path> absolute_files;
     std::unordered_map<std::string, std::string> source_ids;
     std::unordered_map<std::string, std::string> source_paths;
-    std::unordered_set<std::string> fingerprinted_sources;
+    std::unordered_map<std::string, std::string> fingerprinted_sources;
     FrontendCacheEntry base;
     bool base_valid = false;
     bool cacheable = true;
@@ -2641,26 +2650,8 @@ namespace {
 
 std::optional<std::string> hash_file_contents(const std::filesystem::path& path,
                                               std::string& error) {
-    constexpr uint64_t kLimit = 512ull * 1024 * 1024;
-    std::error_code status_error;
-    const auto size = std::filesystem::file_size(path, status_error);
-    if (status_error || size > kLimit) {
-        error = "cannot size frontend source " + path.string();
-        return std::nullopt;
-    }
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        error = "cannot open frontend source " + path.string();
-        return std::nullopt;
-    }
-    std::string bytes(static_cast<size_t>(size), '\0');
-    if (!bytes.empty()) input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if ((!bytes.empty() && static_cast<size_t>(input.gcount()) != bytes.size()) ||
-        input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
-        error = "cannot read frontend source " + path.string();
-        return std::nullopt;
-    }
-    return build::blake3_hex(bytes);
+    build::WorkspaceHashIndex index({});
+    return index.hash_file(path, error);
 }
 
 bool set_process_env(const char* key, const char* value) {
@@ -2826,7 +2817,7 @@ int run_test_json(int argc, char** argv) {
     bool output_truncated = false;
     bool evidence_truncated = false;
     try {
-        ScratchDirectory scratch(fs::temp_directory_path(), "keel-test-json-");
+        ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-test-json-");
         const auto stdout_path = (scratch.path / "stdout").string();
         const auto ids_path = (scratch.path / "build-ids").string();
         const auto evidence_path = (scratch.path / "evidence.jsonl").string();
@@ -3056,7 +3047,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
         const auto fingerprint = hash_file_contents(fixture, hash_error);
         if (!fingerprint) throw std::runtime_error(hash_error);
         result.fixture_digest = *fingerprint;
-        ScratchDirectory scratch(fs::temp_directory_path(), "keel-bench-");
+        ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-bench-");
         const auto program = (scratch.path / program_name).string();
         const auto counters = (scratch.path / "counters.json").string();
         const auto compile_output = (scratch.path / "compile.out").string();
@@ -3202,66 +3193,13 @@ int run_profile(const Options& opts, const std::string& compiler) {
 
 namespace host_detail {
 
-static uint64_t current_process_id() {
-#if defined(_WIN32)
-    return static_cast<uint64_t>(GetCurrentProcessId());
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
-}
-
-static std::string random_hex_suffix() {
-    static thread_local std::mt19937_64 generator([] {
-        std::random_device device;
-        return std::mt19937_64{device() ^ static_cast<uint64_t>(current_process_id())};
-    }());
-    static std::atomic<uint64_t> counter{0};
-    const auto sequence = counter.fetch_add(1, std::memory_order_relaxed);
-    std::ostringstream out;
-    out << std::hex << generator() << generator() << sequence;
-    return out.str();
-}
-
 bool write_atomic(const std::filesystem::path& path, std::string_view bytes) {
-    std::error_code error;
-    if (std::filesystem::is_regular_file(path, error) &&
-        std::filesystem::file_size(path, error) == bytes.size()) {
-        const auto existing = read_binary_file(path, bytes.size());
-        if (existing == bytes) return true;
-    }
-    error.clear();
-    if (!path.parent_path().empty()) {
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error) return false;
-    }
-    const auto temporary = path.string() + ".tmp." +
-        std::to_string(current_process_id()) + "." + random_hex_suffix();
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) return false;
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output.good()) {
-            output.close();
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
-        output.close();
-        if (!output) {
-            std::filesystem::remove(temporary, error);
-            return false;
-        }
-    }
-#if defined(_WIN32)
-    std::filesystem::remove(path, error);
-    error.clear();
-#endif
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        std::filesystem::remove(temporary, error);
+    try {
+        build::publish_cache_file(path, bytes, false);
+        return true;
+    } catch (const std::exception&) {
         return false;
     }
-    return true;
 }
 
 }  // namespace host_detail
@@ -3408,9 +3346,7 @@ bool parse_frontend_manifest(std::string_view bytes, FrontendCacheEntry& entry, 
 }
 
 std::filesystem::path frontend_root() {
-    if (const auto* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache)
-        return std::filesystem::path(cache).lexically_normal();
-    return build::resolve_global_cache_root();
+    return build::current_cache_zones().hot_exec;
 }
 
 std::filesystem::path frontend_entry_path(const std::filesystem::path& root,
@@ -3426,13 +3362,22 @@ std::filesystem::path frontend_blob_path(const std::filesystem::path& root,
         (std::string(digest) + std::string(extension));
 }
 
+std::string read_frontend_cache_file(const fs::path& root, const fs::path& path, uint64_t limit) {
+    auto bytes = read_binary_file(path, limit);
+    if (bytes.empty()) {
+        const auto base = build::find_base_cache_entry(path.lexically_relative(root).generic_string());
+        if (base && base->size() <= limit) bytes.assign(*base);
+    }
+    return bytes;
+}
+
 bool load_frontend_entry(const std::filesystem::path& root, const std::string& key,
                          FrontendCacheEntry& entry) {
     std::string error;
-    const auto manifest = read_binary_file(frontend_entry_path(root, key), 128ull * 1024 * 1024);
+    const auto manifest = read_frontend_cache_file(root, frontend_entry_path(root, key), 128ull * 1024 * 1024);
     if (manifest.empty() || !parse_frontend_manifest(manifest, entry, error)) return false;
     if (entry.key != key || entry.kir_digest.size() != 64) return false;
-    entry.kir = read_binary_file(
+    entry.kir = read_frontend_cache_file(root,
         frontend_blob_path(root, "kir", entry.kir_digest, ".kir"), 512ull * 1024 * 1024);
     return !entry.kir.empty() && build::blake3_hex(entry.kir) == entry.kir_digest;
 }
@@ -3605,9 +3550,9 @@ std::string fingerprint_frontend_inputs(FrontendCacheSession& session) {
                                bool bundled) {
         for (const auto& [label, digest] : tree.links) entries.emplace_back(prefix + label, digest);
         for (const auto& source : tree.files) {
-            const auto digest = hash_file_contents(source.absolute, error);
+            const auto digest = session.hashes->hash_file(source.absolute, error);
             if (!digest) return false;
-            session.fingerprinted_sources.insert(source.absolute.generic_string());
+            session.fingerprinted_sources.emplace(source.absolute.generic_string(), *digest);
             if (bundled || source.aliased) {
                 entries.emplace_back(prefix + source.relative, *digest);
                 record_source(source.absolute.generic_string(), prefix + source.relative);
@@ -4161,7 +4106,7 @@ bool read_frontend_bmeta(const std::filesystem::path& root, std::string_view dig
                          std::string& json) {
     if (digest.size() != 64) return false;
     const auto bytes =
-        read_binary_file(frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
+        read_frontend_cache_file(root, frontend_blob_path(root, "bmeta", digest, ".bmeta"), 64ull * 1024 * 1024);
     if (bytes.empty() || build::blake3_hex(bytes) != digest) return false;
     build::HostBmeta meta;
     std::string error;
@@ -4239,7 +4184,10 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     auto session = std::make_unique<FrontendCacheSession>();
     session->project = project;
     session->root = frontend_root();
-    session->local_root = std::filesystem::path(project->root) / ".keel-cache";
+    session->local_root = build::current_cache_zones().local_cache;
+    session->hashes = std::make_unique<build::VirtualWorkspaceTree>(build::current_cache_zones());
+    std::string index_error;
+    (void)session->hashes->index().load(index_error);
     session->options_key = std::string(options_key);
     const auto started = std::chrono::steady_clock::now();
     const auto open_ms = [&](const char* label) {
@@ -4254,6 +4202,10 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     open_ms("compiler");
 
     const auto dependency = fingerprint_frontend_inputs(*session);
+    auto& io = build::cache_io_stats();
+    io.source_files_read += session->hashes->index().full_reads();
+    io.stat_count += session->hashes->stat_count();
+    (void)session->hashes->index().save(index_error);
     if (dependency.empty()) return false;
     session->options_key += "\ndeps=" + dependency;
     open_ms("hash-sources");
@@ -4552,7 +4504,14 @@ namespace {
 thread_local std::optional<build::BuildTimingsReport> build_timings;
 }
 
+extern "C" const char* keel_host_cache_io_json() {
+    thread_local std::string json;
+    json = build::cache_zones_json(build::current_cache_zones(), build::cache_io_stats());
+    return json.c_str();
+}
+
 extern "C" void keel_host_begin_build_timings() {
+    build::cache_io_stats() = {};
     build_timings.emplace();
 }
 
@@ -4581,6 +4540,7 @@ extern "C" int64_t keel_host_finish_build_timings(const char* chrome, int64_t fo
     report.record_phase(BuildPhase::LlvmCodegen, codegen);
     report.record_phase(BuildPhase::LldLink, link);
     report.record_cgus(hits, misses);
+    report.record_cache_io(build::current_cache_zones(), build::cache_io_stats());
     report.finish_at(wall);
     if (format == 1) std::cerr << report.to_human();
     if (format == 2) std::cout << report.to_json();
@@ -4929,6 +4889,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
             root = root.parent_path();
         }
         if (root.empty() && directory) throw std::runtime_error("no keel.mod found");
+        build::set_cache_workspace(root.empty() ? path.parent_path() : root);
         auto& manifest = project->native.manifest;
         if (!root.empty()) project->overlay = load_project_overlay(root, manifest, &project->native);
         project->root = root.generic_string();
@@ -5344,64 +5305,106 @@ extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
 }
 
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
-    if (!handle) return "";
+    if (!candidate || !*candidate) return "";
     thread_local std::string path;
+    thread_local build::WorkspaceDirectoryIndex bundled;
+    auto& index = handle ? host_project(handle).source_directories : bundled;
     std::error_code error;
-    auto absolute = fs::weakly_canonical(candidate, error);
+    auto input = fs::absolute(candidate, error).lexically_normal();
     if (error) return "";
-    const auto& project = host_project(handle);
-    const auto key = absolute.make_preferred().string();
-    if (!project.overlay.contains(key) &&
-        (!project.analysis_sources || !project.analysis_sources->overlays.contains(key))) return "";
+    if (handle) {
+        const auto& project = host_project(handle);
+        if (!project.root.empty() && input.parent_path() == fs::path(project.root) / ".keel-cache")
+            input = build::current_cache_zones().local_cache / input.filename();
+        const auto key = input.make_preferred().string();
+        if (project.overlay.contains(key) ||
+            (project.analysis_sources && project.analysis_sources->overlays.contains(key))) {
+            path = input.generic_string();
+            return path.c_str();
+        }
+    }
+    if (!index.may_contain(input)) return "";
+    ++build::cache_io_stats().stat_count;
+    if (!fs::is_regular_file(input, error)) return "";
+    const auto absolute = fs::canonical(input, error);
+    if (error) return "";
     path = absolute.generic_string();
     return path.c_str();
 }
 
+extern "C" int64_t keel_host_set_io_profile(const char* value) {
+    const auto profile = build::parse_io_profile(value ? value : "");
+    if (!profile) return 1;
+    build::set_cli_io_profile(*profile);
+    return 0;
+}
+
+extern "C" const char* keel_host_cache_scratch() {
+    try {
+        thread_local std::string path;
+        path = build::create_cache_scratch_directory(build::current_cache_zones().scratch,
+                                                     "keel-stage1-").generic_string();
+        return path.c_str();
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return "";
+    }
+}
+
+namespace {
+thread_local bool source_read_failed;
+}
+
+extern "C" int64_t keel_host_source_read_failed() { return source_read_failed ? 1 : 0; }
+
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
-    if (!path) return "";
+    source_read_failed = false;
+    if (!path) {
+        source_read_failed = true;
+        return "";
+    }
     auto* project = handle ? &host_project(handle) : nullptr;
     const auto key = fs::path(path).make_preferred().string();
     if (project && project->analysis_sources && project->analysis_sources->overlays.contains(key))
         return project->analysis_sources->read(key, project->overlay);
-    if (frontend_session && frontend_session->cacheable && path) {
+    if (project) {
+        const auto found = project->overlay.find(key);
+        if (found != project->overlay.end()) return found->second.c_str();
+    }
+    thread_local std::string result;
+    std::string error;
+    auto bytes = build::read_workspace_source(path, error);
+    if (!bytes) {
+        source_read_failed = true;
+        if (frontend_session) frontend_session->cacheable = false;
+        return "";
+    }
+    if (frontend_session && frontend_session->cacheable) {
         // Relative imports from a resolved link can reach files outside the
         // walked trees. Only publish entries whose source reads were covered.
         std::string resolved(path);
 #if defined(_WIN32)
-        // Stage-1's realpath uses _fullpath on Windows, which preserves links.
-        std::error_code error;
-        const auto canonical = fs::canonical(path, error).generic_string();
-        if (!error) resolved = canonical;
+        std::error_code canonical_error;
+        const auto canonical = fs::canonical(path, canonical_error);
+        if (!canonical_error) resolved = canonical.generic_string();
 #endif
-        if (!frontend_session->fingerprinted_sources.contains(resolved) &&
-            !frontend_session->project->overlay.contains(fs::path(path).make_preferred().string())) {
-            frontend_debug("source outside frontend fingerprint; disabling cache storage");
+        const auto found = frontend_session->fingerprinted_sources.find(resolved);
+        if (found == frontend_session->fingerprinted_sources.end() || build::blake3_hex(*bytes) != found->second) {
+            frontend_debug("source changed or was outside the frontend fingerprint");
             frontend_session->cacheable = false;
         }
     }
-    if (path && fs::path(path).extension() == ".bmeta") {
-        // The loader supplies the resolved absolute path even when its
-        // diagnostics use a path relative to the program entry.
-        thread_local std::string metadata;
-        constexpr uint64_t metadata_limit = 64ull * 1024 * 1024;
+    if (fs::path(path).extension() == ".bmeta") {
         const auto asset_path = fs::path(path).replace_extension(".comptime");
-        const auto asset = read_binary_file(asset_path, metadata_limit);
-        if (!asset.empty()) {
-            metadata = read_binary_file(path, metadata_limit);
-            std::string_view header(metadata);
-            if (header.ends_with('\n')) header.remove_suffix(1);
-            if (header.ends_with('\r')) header.remove_suffix(1);
-            const auto prefix = build::blake3_hex(header) + "\n";
-            if (asset.starts_with(prefix)) metadata = asset.substr(prefix.size());
-            return metadata.c_str();
-        }
+        const auto asset = read_binary_file(asset_path, 64ull * 1024 * 1024);
+        std::string_view header(*bytes);
+        if (header.ends_with('\n')) header.remove_suffix(1);
+        if (header.ends_with('\r')) header.remove_suffix(1);
+        const auto prefix = build::blake3_hex(header) + "\n";
+        if (asset.starts_with(prefix)) bytes = asset.substr(prefix.size());
     }
-    if (!project) return "";
-    const auto& overlay = project->overlay;
-    if (project->analysis_sources)
-        return project->analysis_sources->read(key, overlay);
-    const auto found = overlay.find(key);
-    return found == overlay.end() ? "" : found->second.c_str();
+    result = std::move(*bytes);
+    return result.c_str();
 }
 
 extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t source) {

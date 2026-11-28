@@ -538,7 +538,11 @@ keel_enable_warnings(keel_codegen)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
-    src/build/bmeta_bin.cpp)
+    src/build/bmeta_bin.cpp src/build/cache_file.cpp src/build/cache_zones.cpp
+    src/build/cache_storage.cpp src/build/cache_bundle.cpp src/build/virtual_workspace.cpp)
+if(WIN32)
+    target_link_libraries(keel_build PRIVATE bcrypt)
+endif()
 target_include_directories(keel_build PUBLIC include)
 target_link_libraries(keel_build PUBLIC keel_common)
 if(KEEL_LEGACY_STAGE0)
@@ -611,7 +615,10 @@ file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
-    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
+    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+    "KEEL_SCRATCH_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-scratch"
+    "KEEL_LOCAL_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-local"
+    "KEEL_HOT_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-hot")
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
@@ -672,7 +679,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+        COMMAND ${_keel_stage1_bootstrap_env}
                 "$<TARGET_FILE:keelc-seed-boot>"
                 "${KEEL_BOOTSTRAP_SEED}"
                 "${_keel_seed_exe}"
@@ -1023,6 +1030,30 @@ target_link_libraries(keelc_global_cache_tests PRIVATE keel_codegen)
 keel_enable_warnings(keelc_global_cache_tests)
 keel_apply_rpath(keelc_global_cache_tests)
 add_test(NAME keelc_global_cache_tests COMMAND keelc_global_cache_tests)
+
+add_executable(keelc_cache_storage_v2_tests tests/test_cache_storage_v2.cpp)
+target_link_libraries(keelc_cache_storage_v2_tests PRIVATE keel_build)
+if(TARGET Threads::Threads)
+    target_link_libraries(keelc_cache_storage_v2_tests PRIVATE Threads::Threads)
+endif()
+add_dependencies(keelc_cache_storage_v2_tests keelc)
+keel_enable_warnings(keelc_cache_storage_v2_tests)
+add_test(NAME keelc_cache_storage_v2_tests
+    COMMAND keelc_cache_storage_v2_tests "${_keel_public_exe}")
+set_tests_properties(keelc_cache_storage_v2_tests PROPERTIES TIMEOUT 180)
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cache-test-tmp")
+set(_keel_cache_test_env "KEEL_SCRATCH_DIR=${CMAKE_CURRENT_BINARY_DIR}/cache-test-scratch"
+    "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}/cache-test-tmp"
+    "TMP=${CMAKE_CURRENT_BINARY_DIR}/cache-test-tmp"
+    "TEMP=${CMAKE_CURRENT_BINARY_DIR}/cache-test-tmp")
+set_tests_properties(keelc_cache_storage_v2_tests keelc_build_system_tests
+    PROPERTIES ENVIRONMENT "${_keel_cache_test_env}")
+set_tests_properties(keelc_cgu_codegen_tests keelc_global_cache_tests
+    PROPERTIES ENVIRONMENT "${_keel_cache_test_env};KEEL_IO_PROFILE=local-nvme")
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_tests_properties(keelc_build_system_native PROPERTIES ENVIRONMENT "${_keel_cache_test_env}")
+endif()
 
 add_executable(keelc_dwarf_debug_tests tests/test_dwarf_debug.cpp)
 target_link_libraries(keelc_dwarf_debug_tests PRIVATE keel_codegen)

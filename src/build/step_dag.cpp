@@ -1,6 +1,8 @@
 #include "keel/build/step_dag.hpp"
 
 #include "keel/build/global_cache.hpp"
+#include "keel/build/cache_storage.hpp"
+#include "keel/build/virtual_workspace.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -9,7 +11,6 @@
 #include "build_script.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -1180,9 +1181,9 @@ constexpr std::string_view kRecordHeaderV2 = "keel.action.v2";
 constexpr std::string_view kRecordHeaderV3 = "keel.action.v3";
 constexpr std::string_view kEarlyRecordHeader = "keel.early.v1";
 constexpr std::string_view kUsedSymbolsMarker = "@used-symbols";
-constexpr std::string_view kStatIndexHeader = "stat-index.v1";
+constexpr auto kRecordMode = fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read;
+constexpr std::string_view kStatIndexHeader = "stat-index.v2";
 constexpr std::string_view kStepDagSnapshot = "step_dag.v1";
-std::atomic<uint64_t> g_temp_counter{0};
 
 bool valid_digest(std::string_view key) {
     return key.size() == 64 && key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
@@ -1251,28 +1252,38 @@ bool load_cache_file(const fs::path& path, size_t limit, std::string& out) {
     return true;
 }
 
-bool read_cas(const GlobalCacheLayout& layout, std::string_view digest, std::string& out) {
-    if (!valid_digest(digest)) return false;
-    std::string bytes;
-    if (!load_cache_file(layout.cas_path(digest), kCasBlobLimit, bytes) || blake3_hex(bytes) != digest) {
-        return false;
+bool load_cache_or_base(const fs::path& path, size_t limit, std::string& out) {
+    if (load_cache_file(path, limit, out)) return true;
+    // Cache records and artifacts use a three-component shard path.
+    const auto entry = path.parent_path().parent_path().filename() / path.parent_path().filename() /
+                       path.filename();
+    if (const auto bytes = find_base_cache_entry(entry.generic_string()); bytes && bytes->size() <= limit) {
+        out.assign(*bytes);
+        return true;
     }
-    out = std::move(bytes);
-    return true;
+    return false;
 }
 
-void set_read_only(const fs::path& path) {
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES ||
-        !SetFileAttributesW(path.c_str(), attributes | FILE_ATTRIBUTE_READONLY)) {
-        throw std::runtime_error("cannot seal cache file " + path.string());
+bool read_cas(const GlobalCacheLayout& layout, std::string_view digest, std::string& out) {
+    if (!valid_digest(digest)) return false;
+    const auto path = layout.cas_path(digest);
+    try {
+        const MappedCacheFile mapping(path);
+        const auto bytes = mapping.bytes();
+        if (bytes.size() <= kCasBlobLimit && blake3_hex(bytes) == digest) {
+            out.assign(bytes);
+            return true;
+        }
+    } catch (const std::exception&) {
+        // Continue with the read-only cache tiers.
     }
-#else
-    if (::chmod(path.c_str(), 0444) != 0) {
-        throw std::runtime_error("cannot seal cache file " + path.string());
+    const auto relative = path.lexically_relative(layout.root()).generic_string();
+    if (const auto bytes = find_base_cache_entry(relative);
+        bytes && bytes->size() <= kCasBlobLimit && blake3_hex(*bytes) == digest) {
+        out.assign(*bytes);
+        return true;
     }
-#endif
+    return false;
 }
 
 void make_writable(const fs::path& path) noexcept {
@@ -1288,72 +1299,16 @@ void make_writable(const fs::path& path) noexcept {
     (void)ignored;
 }
 
-uint64_t process_id() {
-#ifdef _WIN32
-    return static_cast<uint64_t>(_getpid());
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
-}
-
-// Write to a unique same-directory temp file, seal it read-only, then atomically
-// rename it into place. Any failure removes the temp file.
-void publish_cache_file(const fs::path& path, std::string_view bytes) {
-    std::error_code error;
-    fs::create_directories(path.parent_path(), error);
-    if (error) throw std::runtime_error("cannot create cache directory " + path.parent_path().string());
-
-    const auto temp = path.parent_path() /
-        (path.filename().string() + "." + std::to_string(process_id()) + "." +
-         std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
-    try {
-        {
-            std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-            output.flush();
-            if (!output) throw std::runtime_error("cannot write " + temp.string());
-        }
-        set_read_only(temp);
-        fs::rename(temp, path, error);
-        if (error) {
-            std::error_code ignored;
-            make_writable(path);
-            fs::remove(path, ignored);
-            error.clear();
-            fs::rename(temp, path, error);
-            if (error) throw std::runtime_error("cannot publish " + path.string());
-        }
-    } catch (...) {
-        std::error_code ignored;
-        fs::remove(temp, ignored);
-        throw;
-    }
-}
-
-std::string read_whole_file(const fs::path& path, std::string& error) {
-    std::error_code status_error;
-    if (!fs::is_regular_file(fs::symlink_status(path, status_error)) || status_error) {
-        error = "not a regular file: " + path.string();
-        return {};
-    }
-    const auto size = fs::file_size(path, status_error);
-    if (status_error || size > std::numeric_limits<size_t>::max()) {
-        error = "cannot stat file: " + path.string();
+std::string read_source_bytes(const fs::path& path, uint64_t size, std::string& error) {
+    if (size > 512ull * 1024 * 1024) {
+        error = "source file too large: " + path.string();
         return {};
     }
     std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        error = "cannot open file: " + path.string();
-        return {};
-    }
     std::string bytes(static_cast<size_t>(size), '\0');
-    if (!bytes.empty() &&
-        !input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
-        error = "cannot read file: " + path.string();
-        return {};
-    }
-    if (input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
-        error = "unstable file read: " + path.string();
+    if (!input || (!bytes.empty() && !input.read(bytes.data(), static_cast<std::streamsize>(size))) ||
+        input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
+        error = "cannot read source file: " + path.string();
         return {};
     }
     return bytes;
@@ -1366,14 +1321,23 @@ bool stat_file_key(const fs::path& file, FileStatKey& key, std::string& error) {
         error = "cannot stat " + file.string();
         return false;
     }
+    if (!(info.st_mode & _S_IFREG) || (info.st_mode & _S_IFMT) != _S_IFREG) {
+        error = "not a regular file: " + file.string();
+        return false;
+    }
     key.device = static_cast<uint64_t>(info.st_dev);
     key.inode = static_cast<uint64_t>(info.st_ino);
     key.size = static_cast<uint64_t>(info.st_size);
     key.mtime_ns = static_cast<uint64_t>(info.st_mtime) * 1'000'000'000ull;
+    // The CRT's st_ctime describes creation time on Windows.
 #else
     struct stat info {};
     if (::stat(file.c_str(), &info) != 0) {
         error = "cannot stat " + file.string();
+        return false;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        error = "not a regular file: " + file.string();
         return false;
     }
     key.device = static_cast<uint64_t>(info.st_dev);
@@ -1382,12 +1346,24 @@ bool stat_file_key(const fs::path& file, FileStatKey& key, std::string& error) {
 #if defined(__APPLE__)
     key.mtime_ns = static_cast<uint64_t>(info.st_mtimespec.tv_sec) * 1'000'000'000ull +
                    static_cast<uint64_t>(info.st_mtimespec.tv_nsec);
+    key.ctime_ns = static_cast<uint64_t>(info.st_ctimespec.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_ctimespec.tv_nsec);
 #else
     key.mtime_ns = static_cast<uint64_t>(info.st_mtim.tv_sec) * 1'000'000'000ull +
                    static_cast<uint64_t>(info.st_mtim.tv_nsec);
+    key.ctime_ns = static_cast<uint64_t>(info.st_ctim.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_ctim.tv_nsec);
 #endif
 #endif
     return true;
+}
+
+bool settled_stat_key(const FileStatKey& key) {
+    using namespace std::chrono;
+    const auto cutoff = duration_cast<nanoseconds>(system_clock::now().time_since_epoch() -
+                                                   seconds(3)).count();
+    return cutoff > 0 && key.ctime_ns != 0 &&
+           std::max(key.mtime_ns, key.ctime_ns) < static_cast<uint64_t>(cutoff);
 }
 
 bool stat_size_matches(const fs::path& path, std::optional<uint64_t> expected, std::string& error) {
@@ -1407,29 +1383,12 @@ bool stat_size_matches(const fs::path& path, std::optional<uint64_t> expected, s
 }
 
 bool write_atomic_file(const fs::path& path, std::string_view bytes) {
-    std::error_code error;
-    fs::create_directories(path.parent_path(), error);
-    if (error) return false;
-    const auto temp = path.parent_path() /
-        (path.filename().string() + "." + std::to_string(process_id()) + "." +
-         std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
-    {
-        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output) {
-            std::error_code ignored;
-            fs::remove(temp, ignored);
-            return false;
-        }
-    }
-    fs::rename(temp, path, error);
-    if (error) {
-        std::error_code ignored;
-        fs::remove(temp, ignored);
+    try {
+        publish_cache_file(path, bytes, false);
+        return true;
+    } catch (const std::exception&) {
         return false;
     }
-    return true;
 }
 
 void remove_file_safe(const fs::path& path) {
@@ -1463,7 +1422,7 @@ bool declared_outputs(const BuildStep& step, const CachedActionResult& result) {
 
 bool load_action(const fs::path& path, CachedActionResult& result) {
     std::string record;
-    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    if (!load_cache_or_base(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
     std::istringstream input(std::move(record));
     std::string line;
     if (!std::getline(input, line)) return false;
@@ -1625,7 +1584,7 @@ std::string render_early_record(const std::string& previous_action_key,
 bool parse_early_record(const fs::path& path, std::string& previous_action_key,
                         std::map<std::string, HostBmeta>& upstreams) {
     std::string record;
-    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    if (!load_cache_or_base(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
     std::istringstream input(std::move(record));
     std::string line;
     if (!std::getline(input, line) || line != kEarlyRecordHeader) return false;
@@ -1849,10 +1808,10 @@ bool ActionCache::try_early_cutoff(const BuildStep& step, const ActionSpec& spec
     // the early index forward so later runs hit the exact record directly.
     CachedActionResult result = prior;
     try {
-        publish_cache_file(action_path, render_action_record(result));
+        publish_cache_file(action_path, render_action_record(result), false, kRecordMode);
         publish_cache_file(
             early_path,
-            render_early_record(action_path.filename().string(), spec.upstreams));
+            render_early_record(action_path.filename().string(), spec.upstreams), false, kRecordMode);
     } catch (const std::exception&) {
         return false;
     }
@@ -2001,7 +1960,7 @@ bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
     std::optional<SingleflightLock> flight;
     if (cacheable) {
         try {
-            flight.emplace(layout.lock_path(key));
+            flight.emplace(cache_lock_path(layout.lock_path(key), current_cache_zones().scratch));
         } catch (const std::exception& error) {
             err = "cannot acquire cache lock for `" + step.name + "`: " + error.what();
             lock.lock();
@@ -2074,15 +2033,17 @@ bool ActionCache::run_keyed(const BuildStep& step, const ActionSpec& spec,
 
         lock.lock();
         const auto save_blob = [&](const std::string& digest, std::string_view bytes) {
-            std::string previous;
-            if (!read_cas(layout, digest, previous)) publish_cache_file(layout.cas_path(digest), bytes);
+            const auto path = layout.cas_path(digest);
+            std::string existing;
+            if (load_cache_file(path, bytes.size(), existing) && existing == bytes) return;
+            publish_cache_file(path, bytes, false, kRecordMode);
         };
         for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
         if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
         if (cacheable) {
-            publish_cache_file(action, record);
+            publish_cache_file(action, record, false, kRecordMode);
             if (!spec.upstreams.empty())
-                publish_cache_file(early, render_early_record(key, spec.upstreams));
+                publish_cache_file(early, render_early_record(key, spec.upstreams), false, kRecordMode);
         }
         out = std::move(result);
         return true;
@@ -2198,22 +2159,27 @@ std::filesystem::path GlobalCacheLayout::kir_manifest_path(std::string_view key)
     return root_ / "cas" / shard_slot(key) / ("kir-" + std::string(key) + ".cgu");
 }
 
-std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
+std::vector<std::string> parse_cgu_cache_index(std::string_view filename, std::string_view bytes) {
     constexpr size_t row_size = 65;  // 64 hex digits and a newline
-    std::string bytes;
-    if (!load_cache_file(path, kActionRecordLimit, bytes) ||
+    if (bytes.size() > kActionRecordLimit ||
         bytes.size() < 2 * row_size || bytes.size() % row_size != 0 ||
         bytes[64] != '\n' ||
-        bytes.compare(0, 64, blake3_hex(path.filename().string() + bytes.substr(row_size))) != 0) {
+        bytes.substr(0, 64) != blake3_hex(std::string(filename).append(bytes.substr(row_size)))) {
         return {};
     }
     std::vector<std::string> digests;
     for (size_t offset = row_size; offset < bytes.size(); offset += row_size) {
-        const auto digest = std::string_view(bytes).substr(offset, 64);
+        const auto digest = bytes.substr(offset, 64);
         if (!valid_digest(digest) || bytes[offset + 64] != '\n') return {};
         digests.emplace_back(digest);
     }
     return digests;
+}
+
+std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
+    std::string bytes;
+    if (!load_cache_or_base(path, kActionRecordLimit, bytes)) return {};
+    return parse_cgu_cache_index(path.filename().string(), bytes);
 }
 
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests) {
@@ -2270,8 +2236,7 @@ bool cache_native_dylib(const GlobalCacheLayout& layout, std::string_view key, s
         SingleflightLock flight(layout.lock_path(key));
         if (ready(library)) return true;
         const auto staging = directory.parent_path() /
-            (std::string(key) + "." + std::to_string(process_id()) + "." +
-             std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
+            (std::string(key) + "." + cache_random_suffix() + ".tmp");
         fs::create_directories(directory.parent_path());
         if (!fs::create_directory(staging)) throw std::runtime_error("cannot stage merged native library");
         struct RemoveStaging {
@@ -2316,7 +2281,7 @@ std::filesystem::path resolve_local_cache_root(const std::filesystem::path& proj
                                                std::optional<std::filesystem::path> override) {
     if (override) return override->lexically_normal();
     if (const auto* env = env_value("KEEL_LOCAL_CACHE_DIR")) return fs::path(env).lexically_normal();
-    return (project / ".keel-cache").lexically_normal();
+    return resolve_cache_zones(project).local_cache;
 }
 
 bool global_package_cache_enabled() {
@@ -2434,6 +2399,25 @@ std::string devirtualize_path(std::string_view path, const PathVirtualizer& virt
     return virtualizer.devirtualize(path);
 }
 
+std::optional<std::string> read_workspace_source(const fs::path& file, std::string& error) {
+    auto& stats = cache_io_stats();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        error.clear();
+        FileStatKey before, after;
+        ++stats.stat_count;
+        if (!stat_file_key(file, before, error)) return std::nullopt;
+        ++stats.source_files_read;
+        auto bytes = read_source_bytes(file, before.size, error);
+        std::string stat_error;
+        ++stats.stat_count;
+        if (!stat_file_key(file, after, stat_error) || before != after) continue;
+        if (!error.empty()) return std::nullopt;
+        return bytes;
+    }
+    error = "source changed while reading: " + file.string();
+    return std::nullopt;
+}
+
 WorkspaceHashIndex::WorkspaceHashIndex(std::filesystem::path index_path)
     : index_path_(std::move(index_path)) {}
 
@@ -2444,6 +2428,7 @@ WorkspaceHashIndex WorkspaceHashIndex::for_local_cache(const std::filesystem::pa
 void WorkspaceHashIndex::clear() {
     std::lock_guard lock(mutex_);
     entries_.clear();
+    ++revision_;
 }
 
 uint64_t WorkspaceHashIndex::hits() const noexcept {
@@ -2456,40 +2441,70 @@ uint64_t WorkspaceHashIndex::full_reads() const noexcept {
     return full_reads_;
 }
 
-std::optional<std::string> WorkspaceHashIndex::lookup(const std::filesystem::path& file) const {
-    std::string error;
+uint64_t WorkspaceHashIndex::stat_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    return stat_count_;
+}
+
+std::optional<FileStatKey> WorkspaceHashIndex::stat_file(const fs::path& file, std::string& error) const {
+    {
+        std::lock_guard lock(mutex_);
+        ++stat_count_;
+    }
     FileStatKey key;
     if (!stat_file_key(file, key, error)) return std::nullopt;
+    return key;
+}
+
+std::optional<std::string> WorkspaceHashIndex::lookup(const std::filesystem::path& file) const {
+    std::string error;
+    const auto key = stat_file(file, error);
+    if (!key || !settled_stat_key(*key)) return std::nullopt;
     std::lock_guard lock(mutex_);
-    const auto found = entries_.find(key);
-    if (found == entries_.end() || found->second.path != normalize_cache_path(file.string())) {
+    const auto found = entries_.find(*key);
+    if (found == entries_.end() || found->second.path != normalize_cache_path(file.string()))
         return std::nullopt;
-    }
     return found->second.digest;
 }
 
 std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::path& file,
                                                          std::string& error) {
-    error.clear();
-    FileStatKey key;
-    if (!stat_file_key(file, key, error)) return std::nullopt;
-    {
-        std::lock_guard lock(mutex_);
-        const auto found = entries_.find(key);
-        if (found != entries_.end()) {
-            ++hits_;
-            return found->second.digest;
+    const auto path = normalize_cache_path(file.string());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        error.clear();
+        const auto before = stat_file(file, error);
+        if (!before) return std::nullopt;
+        {
+            std::lock_guard lock(mutex_);
+            const auto found = entries_.find(*before);
+            if (settled_stat_key(*before) && found != entries_.end() &&
+                found->second.path == path) {
+                ++hits_;
+                return found->second.digest;
+            }
+            ++full_reads_;
         }
+        const auto bytes = read_source_bytes(file, before->size, error);
+        std::string stat_error;
+        auto after = stat_file(file, stat_error);
+        if (const auto* forced = env_value("KEEL_TEST_FORCE_TORN_READ");
+            attempt == 0 && forced && std::string_view(forced) == "1" && after)
+            after->ctime_ns ^= 1;
+        if (after != before) continue;
+        if (!error.empty()) return std::nullopt;
+        auto digest = blake3_hex(bytes);
+        if (before->ctime_ns != 0) {
+            std::lock_guard lock(mutex_);
+            const auto found = entries_.find(*before);
+            if (found == entries_.end() || found->second.path != path || found->second.digest != digest) {
+                entries_.insert_or_assign(*before, Entry{*before, digest, path});
+                ++revision_;
+            }
+        }
+        return digest;
     }
-    const auto bytes = read_whole_file(file, error);
-    if (!error.empty()) return std::nullopt;
-    auto digest = blake3_hex(bytes);
-    {
-        std::lock_guard lock(mutex_);
-        ++full_reads_;
-        entries_[key] = {key, digest, normalize_cache_path(file.string())};
-    }
-    return digest;
+    error = "source changed while hashing: " + file.string();
+    return std::nullopt;
 }
 
 std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::path& file) {
@@ -2507,9 +2522,10 @@ std::string WorkspaceHashIndex::hash_file_or_throw(const std::filesystem::path& 
 void WorkspaceHashIndex::remember(const std::filesystem::path& file, std::string digest) {
     FileStatKey key;
     std::string error;
-    if (!stat_file_key(file, key, error)) return;
+    if (!stat_file_key(file, key, error) || key.ctime_ns == 0) return;
     std::lock_guard lock(mutex_);
     entries_[key] = {key, std::move(digest), normalize_cache_path(file.string())};
+    ++revision_;
 }
 
 bool WorkspaceHashIndex::load(std::string& error) {
@@ -2533,7 +2549,8 @@ bool WorkspaceHashIndex::load(std::string& error) {
         Entry entry;
         std::string digest;
         if (!(fields >> entry.key.device >> entry.key.inode >> entry.key.size >> entry.key.mtime_ns >>
-              digest >> std::ws) || !valid_digest(digest)) {
+              entry.key.ctime_ns >> digest >> std::ws) || entry.key.ctime_ns == 0 ||
+            !valid_digest(digest)) {
             error = "invalid stat index entry";
             return false;
         }
@@ -2544,6 +2561,7 @@ bool WorkspaceHashIndex::load(std::string& error) {
     {
         std::lock_guard lock(mutex_);
         entries_ = std::move(entries);
+        saved_revision_ = ++revision_;
     }
     return true;
 }
@@ -2552,44 +2570,79 @@ bool WorkspaceHashIndex::save(std::string& error) const {
     error.clear();
     std::ostringstream output;
     output << kStatIndexHeader << '\n';
+    uint64_t snapshot;
     {
         std::lock_guard lock(mutex_);
+        if (saved_revision_ == revision_) return true;
+        snapshot = revision_;
         for (const auto& [key, entry] : entries_) {
             output << key.device << ' ' << key.inode << ' ' << key.size << ' ' << key.mtime_ns << ' '
-                   << entry.digest << ' ' << entry.path << '\n';
+                   << key.ctime_ns << ' ' << entry.digest << ' ' << entry.path << '\n';
         }
     }
+    // Serialize saves so an older snapshot cannot overtake a newer one.
+    std::lock_guard lock(mutex_);
+    if (snapshot != revision_ || snapshot == saved_revision_) return true;
     if (!write_atomic_file(index_path_, output.str())) {
         error = "cannot write " + index_path_.string();
         return false;
     }
+    saved_revision_ = snapshot;
     return true;
 }
 
 SingleflightLock::SingleflightLock(std::filesystem::path lock_path)
     : path_(std::move(lock_path)) {
+    if (const auto* forced = env_value("KEEL_TEST_FORCE_ENOLCK"); forced && std::string_view(forced) == "1") {
+        degraded_ = true;
+        return;
+    }
+    const auto unavailable = [](const std::error_code& error) {
+        return error == std::errc::no_lock_available || error == std::errc::operation_not_supported ||
+            error == std::errc::function_not_supported || error == std::errc::read_only_file_system;
+    };
     std::error_code error;
-    fs::create_directories(path_.parent_path(), error);
-    if (error) throw std::runtime_error("cannot create lock directory " + path_.parent_path().string());
+    try {
+        ensure_cache_directory(path_.parent_path());
+    } catch (const fs::filesystem_error& failure) {
+        if (unavailable(failure.code())) { degraded_ = true; return; }
+        throw;
+    }
 #ifdef _WIN32
+    const auto unsupported_lock = [](DWORD failure) {
+        return failure == ERROR_NOT_SUPPORTED || failure == ERROR_INVALID_FUNCTION ||
+               failure == ERROR_CALL_NOT_IMPLEMENTED || failure == ERROR_WRITE_PROTECT ||
+               failure == ERROR_NO_SYSTEM_RESOURCES;
+    };
     handle_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open lock " + path_.string());
+    if (handle_ == INVALID_HANDLE_VALUE) {
+        handle_ = nullptr;
+        if (unsupported_lock(GetLastError())) { degraded_ = true; return; }
+        throw std::runtime_error("cannot open lock " + path_.string());
+    }
     OVERLAPPED overlapped{};
     if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+        const auto failure = GetLastError();
         CloseHandle(handle_);
         handle_ = nullptr;
+        if (unsupported_lock(failure)) { degraded_ = true; return; }
         throw std::runtime_error("cannot acquire lock " + path_.string());
     }
 #else
     fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd_ < 0) throw std::runtime_error("cannot open lock " + path_.string());
+    if (fd_ < 0) {
+        error = {errno, std::generic_category()};
+        if (unavailable(error)) { degraded_ = true; return; }
+        throw fs::filesystem_error("open cache lock", path_, error);
+    }
     while (::flock(fd_, LOCK_EX) != 0) {
         if (errno == EINTR) continue;
-        const auto saved = errno;
+        error = {errno, std::generic_category()};
         ::close(fd_);
         fd_ = -1;
-        throw std::runtime_error("cannot acquire lock " + path_.string() + ": " + std::strerror(saved));
+        if (unavailable(error)) { degraded_ = true; return; }
+        throw fs::filesystem_error("acquire cache lock", path_, error);
     }
 #endif
     locked_ = true;
@@ -2607,6 +2660,7 @@ SingleflightLock::SingleflightLock(SingleflightLock&& other) noexcept
     fd_ = std::exchange(other.fd_, -1);
 #endif
     locked_ = std::exchange(other.locked_, false);
+    degraded_ = std::exchange(other.degraded_, false);
 }
 
 SingleflightLock& SingleflightLock::operator=(SingleflightLock&& other) noexcept {
@@ -2619,6 +2673,7 @@ SingleflightLock& SingleflightLock::operator=(SingleflightLock&& other) noexcept
     fd_ = std::exchange(other.fd_, -1);
 #endif
     locked_ = std::exchange(other.locked_, false);
+    degraded_ = std::exchange(other.degraded_, false);
     return *this;
 }
 
@@ -2762,7 +2817,12 @@ bool verify_cas(const std::filesystem::path& global_root, const CachedActionResu
             }
             return true;
         }
-        return stat_size_matches(layout.cas_path(digest), size, error);
+        const auto path = layout.cas_path(digest);
+        if (stat_size_matches(path, size, error)) return true;
+        std::string bytes;
+        if (!read_cas(layout, digest, bytes) || (size && bytes.size() != *size)) return false;
+        error.clear();
+        return true;
     };
     if (result.public_bmeta && !check(*result.public_bmeta, result.public_bmeta_size)) return false;
     for (const auto& [name, digest] : result.artifacts) {
@@ -2867,9 +2927,12 @@ namespace {
 struct CacheCliArguments {
     std::string command;
     bool json = false;
+    fs::path output;
+    CacheRef ref;
     std::optional<fs::path> global;
     std::optional<fs::path> local;
     fs::path project{"."};
+    std::optional<IoProfile> profile;
     std::optional<uint64_t> max_size;
     std::optional<uint64_t> max_age;
 };
@@ -2897,7 +2960,8 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
         const std::string_view arg(argv[i]);
         if (arg == "cache") continue;
         std::string value;
-        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean") {
+        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean" || arg == "seal" ||
+            arg == "push" || arg == "pull") {
             if (!out.command.empty() && out.command != arg) {
                 error = "conflicting cache subcommands";
                 return false;
@@ -2914,6 +2978,18 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
             out.local = fs::path(value);
         } else if (take_value(arg, "--project", i, argc, argv, value)) {
             out.project = fs::path(value);
+        } else if (take_value(arg, "--io-profile", i, argc, argv, value)) {
+            out.profile = parse_io_profile(value);
+            if (!out.profile) {
+                error = "invalid --io-profile";
+                return false;
+            }
+        } else if (take_value(arg, "--workspace", i, argc, argv, value)) {
+            out.ref.workspace = value;
+        } else if (take_value(arg, "--branch", i, argc, argv, value)) {
+            out.ref.branch = value;
+        } else if (take_value(arg, "--client", i, argc, argv, value)) {
+            out.ref.client = value;
         } else if (take_value(arg, "--max-size", i, argc, argv, value)) {
             out.max_size = parse_human_size(value);
             if (!out.max_size) {
@@ -2926,6 +3002,8 @@ bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string&
                 error = "invalid --max-age";
                 return false;
             }
+        } else if (out.command == "seal" && out.output.empty() && !arg.empty() && arg.front() != '-') {
+            out.output = fs::path(arg);
         } else if (!arg.empty() && arg.front() == '-') {
             error = "unknown cache option " + std::string(arg);
             return false;
@@ -2944,8 +3022,65 @@ int run_cache_cli(int argc, char** argv) {
         std::cerr << "keelc cache: " << error << '\n';
         return 2;
     }
-    const auto roots = resolve_cache_roots(args.project, args.global, args.local);
+    const auto zones = resolve_cache_zones(args.project, args.profile, args.global, args.local);
+    auto roots = resolve_cache_roots(args.project, args.global, zones.local_cache);
+    if (zones.hot_exec != roots.global) roots.global_source = "hot_exec";
+    roots.global = zones.hot_exec;
+    roots.local = zones.local_cache;
     const GlobalCacheLayout layout(roots.global);
+
+    if (args.command == "seal") {
+        if (args.output.empty()) {
+            std::cerr << "usage: keelc cache seal <out.kpk>\n";
+            return 2;
+        }
+        try {
+            seal_cache_pack(zones, args.output);
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << "keelc cache: " << failure.what() << '\n';
+            return 1;
+        }
+    }
+
+    if (args.command == "push" || args.command == "pull" ||
+        (args.command == "gc" && !zones.cold_shared.empty())) {
+        try {
+            if (args.command == "gc") {
+                const auto removed = gc_cache_bundles(zones.cold_shared, args.max_age.value_or(3600));
+                std::cout << "removed " << removed << " unreferenced cache bundles\n";
+                return 0;
+            }
+            if (args.ref.workspace.empty()) {
+                std::string manifest_text;
+                Manifest manifest;
+                if (load_cache_file(zones.workspace / "keel.mod", kActionRecordLimit, manifest_text) &&
+                    parse_keel_mod(manifest_text, manifest, error) && !manifest.name.empty())
+                    args.ref.workspace = blake3_hex(manifest.name);
+                else args.ref.workspace = zones.workspace_id;
+            }
+            if (args.ref.branch.empty()) args.ref.branch = workspace_git_branch(zones.workspace);
+            if (args.command == "push") {
+                if (args.ref.client.empty()) {
+                    const auto slot = zones.local_cache / "archive-client";
+                    if (!load_cache_file(slot, 32, args.ref.client)) {
+                        publish_cache_file(slot, cache_random_suffix());
+                        if (!load_cache_file(slot, 32, args.ref.client))
+                            throw std::runtime_error("cannot load cache client ID");
+                    }
+                }
+                const auto id = push_cache_bundle(zones, args.ref);
+                std::cout << id << '\n';
+            } else {
+                const auto bytes = pull_cache_bundle(zones, args.ref);
+                std::cout << "pulled " << bytes << " bytes\n";
+            }
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << "keelc cache: " << failure.what() << '\n';
+            return 1;
+        }
+    }
 
     if (args.command == "info") {
         const auto info = inspect_global_cache(roots.global, roots.local);
@@ -2961,7 +3096,8 @@ int run_cache_cli(int argc, char** argv) {
                       << ",\"runtime_bytes\":" << info.runtime_bytes
                       << ",\"cas_count\":" << info.cas_count
                       << ",\"ac_count\":" << info.ac_count
-                      << ",\"pkg_count\":" << info.package_count << "}\n";
+                      << ",\"pkg_count\":" << info.package_count
+                      << ",\"cache_io\":" << cache_zones_json(zones) << "}\n";
         } else {
             std::cout << "global cache: " << info.global_root << " (" << human_bytes(info.total_bytes) << ")\n"
                       << "local cache:  " << info.local_root << " (" << human_bytes(info.local_bytes) << ")\n"

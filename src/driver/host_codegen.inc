@@ -85,8 +85,9 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
                       const fs::path& project_root,
                       const build::WasmChunkCompiler& compile, bool app_only,
                       build::WasmStaticManifest* manifest) {
-    build::ActionCache global(build::resolve_global_cache_root());
-    build::ActionCache local(build::resolve_local_cache_root(project_root) / "wasm");
+    const auto zones = build::resolve_cache_zones(project_root);
+    build::ActionCache global(zones.hot_exec);
+    build::ActionCache local(zones.local_cache / "wasm");
     const bool trace = std::getenv("KEEL_DEBUG_WASM_CACHE") != nullptr;
     for (const auto& package : plan.materialized_order()) {
         const auto& chunk = plan.chunks.at(package);
@@ -262,7 +263,7 @@ void build_wasm_trace(const ir::IrModule& program, build::WasmTraceSymbols& symb
     const auto output = opts.output_specified ? fs::path(opts.output_path) : fs::path("a.wasm");
     const auto trace_library = codegen::wasm_runtime_pack(opts.target_triple, "trace", false);
     if (trace_library.empty()) throw std::runtime_error("WASM trace runtime archive is unavailable");
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-trace-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-trace-");
     const auto object = (scratch.path / "trace.o").string();
     const auto baseline = (scratch.path / "baseline.wasm").string();
     auto libraries = opts.extra_libs;
@@ -360,7 +361,7 @@ std::unordered_map<std::string, std::string> prepare_wasm_chunk_abi(
 void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
                         const WasmChunkSymbols& symbols, const fs::path& destination, const fs::path& root,
                         const WasmBaseInputs& base, const Options& opts, codegen::KirModuleContracts effects = {}) {
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-wasm-");
     const auto lazy_modules = prepare_wasm_chunk_abi(plan, program, symbols, effects);
     emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
                                                   std::string& bytes, std::string& error) {
@@ -535,7 +536,7 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
     if (opts.wasm_trace) {
         populate_trace_layout(trace, plan);
         if (opts.target_triple == wasm32_target_triple && opts.extra_libs.empty()) {
-            const ScratchDirectory baseline(fs::temp_directory_path(), "keel-wasm-trace-layout-");
+            const ScratchDirectory baseline(build::current_cache_zones().scratch, "keel-wasm-trace-layout-");
             build_wasm_program(plan, program, symbols, baseline.path, trace_root, base, opts, effects);
             measure_trace_layout(trace, plan, baseline.path);
         }
@@ -751,7 +752,7 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
     std::string error;
     if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
         throw std::runtime_error(error);
-    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-observed-");
+    const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-observed-");
     const auto object = *keep_object ? std::string(keep_object) : (scratch.path / "program.o").string();
     auto link = self_link ? codegen::LlvmBackend::bootstrap_link_libraries() : std::vector<std::string>{};
     std::istringstream requested(libraries);
@@ -833,7 +834,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
             return 1;
         }
 
-        const ScratchDirectory scratch(fs::temp_directory_path(), "keel-probe-");
+        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-probe-");
         const auto object = (scratch.path / "probe.o").string();
         const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
         const auto hits_path = (scratch.path / "hits").string();
