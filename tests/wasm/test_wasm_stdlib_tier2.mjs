@@ -85,9 +85,11 @@ function compareMath(wasm, name, args, expected) {
   }
   assert.ok(Number.isFinite(actual), `${label}: expected ${expected}, got ${actual}`)
   const ulps = orderedBits(actual) - orderedBits(expected)
-  assert.ok(ulps >= -8n && ulps <= 8n, `${label}: ${ulps} ULP for ${actual} vs ${expected}`)
-  if (Math.abs(expected) >= 2 ** -1022) {
-    assert.ok(Math.abs((actual - expected) / expected) <= 1e-12, label)
+  const normal = Math.abs(expected) >= 2 ** -1022
+  const maxUlps = normal ? 5n : 1n
+  assert.ok(ulps >= -maxUlps && ulps <= maxUlps, `${label}: ${ulps} ULP for ${actual} vs ${expected}`)
+  if (normal) {
+    assert.ok(Math.abs((actual - expected) / expected) <= 1e-15, label)
   }
 }
 
@@ -114,10 +116,28 @@ function verifyMath(wasm) {
   assert.equal(floatBits(wasm.hypot(Number.MAX_VALUE, 0)), 0x7fefffffffffffffn)
   assert.equal(floatBits(wasm.hypot(Infinity, NaN)), 0x7ff0000000000000n)
 
+  // MPFR references rounded to binary64, including both sides of the
+  // trigonometric reduction cutoff and the exponential range boundaries.
+  for (const [name, args, bits] of [
+    ["sin", [Number.MAX_VALUE], 0x3f7452fc98b34e97n],
+    ["cos", [524287.99999999994], 0x3fef8c1986cbbf43n],
+    ["cos", [524288], 0x3fef8c1986ca67fan],
+    ["tan", [468032.31861845823], 0x3ff83407428a39a6n],
+    ["exp", [709.782712893384], 0x7fefffffffffff2an],
+    ["exp", [-745.1332191019411], 1n],
+    ["exp2", [-1074.5], 1n],
+    ["exp2", [-1075], 0n],
+    ["log", [1 + 2 ** -52], 0x3cafffffffffffffn],
+    ["pow", [1 + 2 ** -52, 2 ** 60], 0x57041c7a8814be19n],
+    ["atan2", [-0.6868115030801452, 1.5330380438130304], 0xbfdaf4dc8e0a6d62n],
+  ]) {
+    compareMath(wasm, name, args, fromBits(bits))
+  }
+
   const unary = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan,
     asin: Math.asin, acos: Math.acos, atan: Math.atan,
-    exp: Math.exp, log: Math.log, log2: Math.log2, log10: Math.log10,
+    exp: Math.exp, exp2: x => 2 ** x, log: Math.log, log2: Math.log2, log10: Math.log10,
     sqrt: Math.sqrt, floor: Math.floor, ceil: Math.ceil, round: roundAway,
     trunc: Math.trunc, fabs: Math.abs, cbrt: Math.cbrt,
     sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
@@ -127,7 +147,7 @@ function verifyMath(wasm) {
   const inputs = [
     NaN, Infinity, -Infinity, 0, -0, Number.MIN_VALUE, -Number.MIN_VALUE,
     2 ** -1022, -(2 ** -1022), Number.MAX_VALUE, -Number.MAX_VALUE,
-    -746, -745, -710, -709, 709, 710, 711,
+    -1075, -1074, -1022, -746, -745, -710, -709, 709, 710, 711, 1023, 1024,
     -1, 1, -2, 2, -0.5, 0.5, -1.5, 1.5, 2 ** 52 - 0.5,
     ...[1, 0.5, Math.PI / 4, Math.PI / 2, Math.PI, 1e20, 1e100, 1e300].flatMap(x => {
       const bits = floatBits(x)
@@ -173,6 +193,71 @@ function verifyMath(wasm) {
       compareMath(wasm, name, [exponential], Math[name](exponential))
     }
     compareMath(wasm, "pow", [base, exponent], Math.pow(base, exponent))
+  }
+}
+
+const nativeMath = [
+  ["sqrt", "sqrt", [[[81], 9], [[-0], -0], [[-1], NaN]]],
+  ["fabs", "abs", [[[-3.5], 3.5], [[-0], 0]]],
+  ["floor", "floor", [[[-1.5], -2], [[-0], -0]]],
+  ["ceil", "ceil", [[[1.5], 2], [[-0.5], -0]]],
+  ["trunc", "trunc", [[[-1.5], -1], [[-0.5], -0]]],
+  ["round", "floor", [[[-2.5], -3], [[-0.25], -0], [[Infinity], Infinity]]],
+  ["roundeven", "nearest", [[[2.5], 2], [[-3.5], -4], [[-0.5], -0]]],
+  ["nearbyint", "nearest", [[[2.5], 2], [[-0.5], -0]]],
+  ["rint", "nearest", [[[2.5], 2], [[-0.5], -0]]],
+  ["copysign", "copysign", [[[2, -0], -2], [[-0, 1], 0]]],
+  ["fminimum", "min", [[[1, -2], -2], [[0, -0], -0], [[NaN, 1], NaN]]],
+  ["fmaximum", "max", [[[1, -2], 1], [[-0, 0], 0], [[1, NaN], NaN]]],
+  ["fmin", "min", [[[0, -0], -0], [[NaN, 1], 1], [[1, NaN], 1]]],
+  ["fmax", "max", [[[-0, 0], 0], [[NaN, 1], 1], [[1, NaN], 1]]],
+]
+
+async function verifyNativeMath(work, compiler, targets, objdump) {
+  const source = join(work, "native-math.keel")
+  const standard = [
+    "import std.math.{abs_f64, min_f64, max_f64}",
+    '@export(symbol: "std_abs") fn std_abs(x: f64) -> f64 { return abs_f64(x) }',
+    '@export(symbol: "std_min") fn std_min(x: f64, y: f64) -> f64 { return min_f64(x, y) }',
+    '@export(symbol: "std_max") fn std_max(x: f64, y: f64) -> f64 { return max_f64(x, y) }',
+  ]
+  const widths = ["f32", "f64"]
+  const ops = widths.flatMap(type => nativeMath.flatMap(([base, , cases]) => {
+    const [args] = cases[0]
+    const name = type === "f32" ? base + "f" : base
+    const symbol = `${base}_${type}`
+    const params = ["x", "y"].slice(0, args.length)
+    const signature = params.map(param => `${param}: ${type}`).join(", ")
+    return [
+      `extern "c" fn ${name}(${signature}) -> ${type}`,
+      `@export(symbol: "${symbol}") fn ${symbol}(${signature}) -> ${type} {`,
+      `    return unsafe { ${name}(${params.join(", ")}) }`,
+      "}",
+    ]
+  }))
+  await writeFile(source, [...standard, ...ops, ""].join("\n"))
+  for (const target of targets) {
+    const wasmPath = join(work, `native-math-${target}.wasm`)
+    run(compiler, ["build", source, `--target=${target}`, "--wasm-chunks=single", "-O0", "-o", wasmPath], work)
+    const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+    const {stdout} = run(objdump, ["-d", wasmPath], work)
+    for (const type of widths) {
+      for (const [name, opcode, cases] of nativeMath) {
+        for (const [args, expected] of cases) {
+          assert.equal(exports[`${name}_${type}`](...args), expected, `${target} ${name}_${type}`)
+        }
+        assert.match(stdout, new RegExp(`\\b${type}\\.${opcode}\\b`), target)
+      }
+    }
+    assert.equal(exports.std_abs(-0), 0)
+    assert.equal(exports.std_min(0, -0), -0)
+    assert.equal(exports.std_max(-0, 0), 0)
+    assert.equal(exports.std_min(NaN, 1), NaN)
+    assert.equal(exports.std_max(1, NaN), NaN)
+    const firstNaN = fromBits(0x7ff8000000000042n)
+    const secondNaN = fromBits(0xfff8000000000001n)
+    assert.equal(floatBits(exports.std_min(firstNaN, secondNaN)), floatBits(firstNaN))
+    assert.equal(floatBits(exports.std_max(1, secondNaN)), floatBits(secondNaN))
   }
 }
 
@@ -402,6 +487,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const lldConfig = cacheValue(cache, "LLD_DIR")
   const linker = process.env.KEEL_WASM_LD ?? tool("wasm-ld", lldConfig && resolve(lldConfig, "../../../bin"))
   const strip = process.env.KEEL_LLVM_STRIP ?? tool("llvm-strip", dirname(clang))
+  const objdump = tool("llvm-objdump", dirname(clang))
   const mathObject = join(work, "rt_wasm_math.o")
   const wasmFlags = [`--target=${wasmTarget}`, "-std=c11", "-ffreestanding", "-fno-builtin", "-Oz",
     "-Wall", "-Wextra", "-Werror", "-pedantic", "-ffunction-sections", "-fdata-sections"]
@@ -442,6 +528,11 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const compilers = [[stage1, "Stage-1"]]
   if (bootstrappedFromSource) compilers.unshift([stage0, "Stage-0"])
   for (const [compiler, label] of compilers) {
+    await t.test(`${label} native f32 and f64 math instructions`, async () => {
+      const targets = [wasmTarget, wasiTarget]
+      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a"))) targets.push("wasm64-unknown-unknown")
+      await verifyNativeMath(work, compiler, targets, objdump)
+    })
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       await writeFile(join(fixtures, "pure.keel"), pureFixture)
