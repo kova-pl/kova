@@ -130,7 +130,10 @@ class StdioFrameReader:
                 raise FrameError("malformed stdio header")
             name, value = header.split(b":", 1)
             if name.strip().lower() == b"content-length":
-                lengths.append(value.strip().decode("ascii", "strict"))
+                try:
+                    lengths.append(value.strip().decode("ascii", "strict"))
+                except UnicodeDecodeError as error:
+                    raise FrameError("invalid Content-Length header") from error
         if len(lengths) != 1:
             raise FrameError("expected exactly one Content-Length header")
         try:
@@ -227,6 +230,7 @@ class McpServer:
         self.rpc_lock = threading.Lock()
         self.rpc_to_query_request: dict[tuple[str, Any], str] = {}
         self.unknown_tool_counter = 0
+        self.initialize_received = False
         self.initialized = False
         self.closed = False
         self.shutdown_complete = False
@@ -381,15 +385,26 @@ class McpServer:
 
         try:
             if method == "initialize":
-                self.initialized = True
                 if not has_id:
                     return None
+                self.initialize_received = True
                 return self._success(request_id, self._initialize_result(params))
             if method == "notifications/initialized":
-                self.initialized = True
+                if self.initialize_received:
+                    self.initialized = True
+                else:
+                    self._log(
+                        "ignoring notifications/initialized before initialize"
+                    )
                 return self._success(request_id, {}) if has_id else None
             if method == "ping":
                 return self._success(request_id, {}) if has_id else None
+            if method in {"tools/list", "tools/call"} and not self.initialized:
+                if not has_id:
+                    if method == "tools/call":
+                        self._log("ignoring tools/call without a JSON-RPC id")
+                    return None
+                raise JsonRpcFault(-32002, "Server not initialized")
             if method == "tools/list":
                 if not has_id:
                     return None
@@ -549,35 +564,76 @@ class McpServer:
     def _handle_cancelled_notification(self, params: dict[str, Any]) -> None:
         explicit_target = params.get("target_request_id")
         request_id = params.get("requestId")
-        if explicit_target is not None:
-            target = explicit_target
-        elif request_id is not None:
-            mapped: str | None = None
+        if explicit_target is None and request_id is None:
+            self._log("notifications/cancelled is missing requestId")
+            return
+
+        token = None
+        for key in (
+            "target_cancellation_token",
+            "cancellationToken",
+            "cancellation_token",
+        ):
+            value = params.get(key)
+            if value is not None:
+                token = value
+                break
+        if token is not None and not isinstance(token, str):
+            self._log("notifications/cancelled has an invalid cancellation token")
+            return
+        if (
+            isinstance(token, str)
+            and _CANCELLATION_TOKEN_RE.fullmatch(token) is None
+        ):
+            self._log("notifications/cancelled has an invalid cancellation token")
+            return
+
+        mapped = None
+        if request_id is not None:
             key = _rpc_key(request_id)
             if key is not None:
                 with self.rpc_lock:
                     mapped = self.rpc_to_query_request.get(key)
-            target = mapped if mapped is not None else request_id
+
+        if explicit_target is not None:
+            target = explicit_target
+            allow_tokenless = False
+        elif mapped is not None:
+            target = mapped
+            allow_tokenless = True
+        elif (
+            isinstance(request_id, str)
+            and _REQUEST_ID_RE.fullmatch(request_id) is not None
+            and token is not None
+        ):
+            target = request_id
+            allow_tokenless = False
         else:
-            self._log("notifications/cancelled is missing requestId")
+            self._log(
+                "notifications/cancelled requires a live JSON-RPC mapping "
+                "or an authenticated compiler-query request id"
+            )
             return
+
         if not isinstance(target, str) or not target:
             self._log("notifications/cancelled has an invalid request id")
             return
-
-        token = (
-            params.get("target_cancellation_token")
-            or params.get("cancellationToken")
-            or params.get("cancellation_token")
-        )
-        if token is not None and not isinstance(token, str):
-            self._log("notifications/cancelled has an invalid cancellation token")
+        if not allow_tokenless and token is None:
+            self._log(
+                "notifications/cancelled requires a cancellation token for "
+                "compiler-query request ids"
+            )
             return
         mode = params.get("mode", "preemptive")
         if mode not in {"cooperative", "preemptive"}:
             self._log("notifications/cancelled has an invalid mode")
             mode = "preemptive"
-        self.engine.notify_cancelled(target, token, mode)
+        self.engine.notify_cancelled(
+            target,
+            token,
+            mode,
+            allow_tokenless=allow_tokenless,
+        )
 
     # -- transport loop ----------------------------------------------------
 

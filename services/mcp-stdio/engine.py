@@ -38,6 +38,9 @@ CANCELLABLE_OPERATIONS = frozenset(
     {"open_snapshot", "update_overlay", "check", "hover_or_symbols", "run_test"}
 )
 MAX_SNAPSHOT_FILES = 100000
+MAX_OVERLAY_MUTATIONS = 4096
+MAX_QUERY_SYMBOLS = 1000
+MAX_TEST_TIMEOUT_MS = 600000
 SEVERITY_RANK = {"error": 0, "warning": 1, "note": 2, "help": 3}
 
 ERROR_MESSAGES = {
@@ -234,6 +237,23 @@ def validate_path(path: str) -> None:
 def _json_equal(left: Any, right: Any) -> bool:
     if isinstance(left, bool) or isinstance(right, bool):
         return type(left) is type(right) and left == right
+    return left == right
+
+
+def _json_identical(left: Any, right: Any) -> bool:
+    """Compare decoded JSON values without Python's bool/int coercion."""
+
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_identical(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_identical(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        )
     return left == right
 
 
@@ -587,6 +607,12 @@ class CompilerQueryEngine:
         self.contract_dir = contract_dir
         schema = load_json(contract_dir / "schema" / "compiler-query.v1.schema.json")
         self.schema = schema
+        revision_limit = schema["$defs"]["revision"]["maximum"]
+        require(
+            isinstance(revision_limit, int) and not isinstance(revision_limit, bool),
+            "contract revision limit is invalid",
+        )
+        self.max_revision = revision_limit
         self.validator = SchemaValidator(schema)
         self.corpus = load_corpus(contract_dir, self.validator)
         self.cancel_window_ms = max(0, cancel_window_ms)
@@ -610,7 +636,10 @@ class CompilerQueryEngine:
             request_id = request.get("request_id") if isinstance(request, dict) else None
             if isinstance(request_id, str) and request_id in self.requests:
                 existing = self.requests[request_id]
-                if existing.request == request and existing.result is not None:
+                if (
+                    _json_identical(existing.request, request)
+                    and existing.result is not None
+                ):
                     return SubmitOutcome(None, copy.deepcopy(existing.result))
                 return SubmitOutcome(
                     None,
@@ -651,6 +680,22 @@ class CompilerQueryEngine:
                 record.result = copy.deepcopy(result)
                 return result
             record.state = "running"
+
+        if record.op == "check":
+            result = self._execute_checked(request, record)
+            with self.lock:
+                if record.state == "cancelled":
+                    result = self._cancelled_result(request)
+                else:
+                    record.state = "completed"
+                record.result = copy.deepcopy(result)
+                return result
+
+        with self.lock:
+            if record.state == "cancelled":
+                result = self._cancelled_result(request)
+                record.result = copy.deepcopy(result)
+                return result
             result = self._execute_checked(request, record)
             if record.state != "cancelled":
                 record.state = "completed"
@@ -682,6 +727,8 @@ class CompilerQueryEngine:
         target_request_id: str,
         target_cancellation_token: str | None,
         mode: str,
+        *,
+        allow_tokenless: bool = False,
     ) -> str:
         """Apply one cancellation transition and return the acknowledgement."""
 
@@ -689,10 +736,13 @@ class CompilerQueryEngine:
             target = self.requests.get(target_request_id)
             if target is None:
                 return "not_found"
-            if (
-                target_cancellation_token is not None
-                and target.cancellation_token != target_cancellation_token
-            ):
+            if target_cancellation_token is None:
+                if not allow_tokenless:
+                    raise EngineError(
+                        "E_CANCEL_TOKEN_MISMATCH",
+                        details={"target_request_id": target_request_id},
+                    )
+            elif target.cancellation_token != target_cancellation_token:
                 raise EngineError(
                     "E_CANCEL_TOKEN_MISMATCH",
                     details={"target_request_id": target_request_id},
@@ -711,11 +761,18 @@ class CompilerQueryEngine:
         target_request_id: str,
         target_cancellation_token: str | None,
         mode: str,
+        *,
+        allow_tokenless: bool = False,
     ) -> str | None:
         """Best-effort cancellation from a JSON-RPC notification."""
 
         try:
-            ack = self.cancel(target_request_id, target_cancellation_token, mode)
+            ack = self.cancel(
+                target_request_id,
+                target_cancellation_token,
+                mode,
+                allow_tokenless=allow_tokenless,
+            )
         except EngineError as error:
             self.logger(
                 f"cancellation notification rejected: {error.code} "
@@ -745,6 +802,13 @@ class CompilerQueryEngine:
             if operation in {"check", "diagnostics"}
             else None
         )
+        if (
+            isinstance(request, dict)
+            and operation not in OPERATION_SET
+            and code != "E_UNKNOWN_OP"
+        ):
+            request = copy.deepcopy(request)
+            request["op"] = "cancel"
         return base_result(
             request,
             status="error",
@@ -826,6 +890,13 @@ class CompilerQueryEngine:
         operation = request["op"]
         if operation not in OPERATION_SET:
             return self._error(request, "E_UNKNOWN_OP", details=None)
+        limit_violation = self._request_limit_violation(request)
+        if limit_violation is not None:
+            return self._error(
+                request,
+                "E_LIMIT_EXCEEDED",
+                details=limit_violation,
+            )
         try:
             self.validator.validate_def(request, "request_envelope")
         except ValidationError:
@@ -853,6 +924,59 @@ class CompilerQueryEngine:
 
     # -- snapshot helpers --------------------------------------------------
 
+    @staticmethod
+    def _request_limit_violation(request: dict[str, Any]) -> dict[str, Any] | None:
+        payload = request.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        operation = request.get("op")
+        if operation == "open_snapshot":
+            sources = payload.get("sources")
+            if isinstance(sources, list) and len(sources) > MAX_SNAPSHOT_FILES:
+                return {
+                    "resource": "snapshot_files",
+                    "limit": MAX_SNAPSHOT_FILES,
+                    "actual": len(sources),
+                }
+        elif operation == "update_overlay":
+            mutations = payload.get("mutations")
+            if (
+                isinstance(mutations, list)
+                and len(mutations) > MAX_OVERLAY_MUTATIONS
+            ):
+                return {
+                    "resource": "overlay_mutations",
+                    "limit": MAX_OVERLAY_MUTATIONS,
+                    "actual": len(mutations),
+                }
+        elif operation == "hover_or_symbols":
+            query = payload.get("query")
+            if isinstance(query, dict) and query.get("kind") == "symbols":
+                limit = query.get("limit")
+                if (
+                    isinstance(limit, int)
+                    and not isinstance(limit, bool)
+                    and limit > MAX_QUERY_SYMBOLS
+                ):
+                    return {
+                        "resource": "query_symbols",
+                        "limit": MAX_QUERY_SYMBOLS,
+                        "actual": limit,
+                    }
+        elif operation == "run_test":
+            timeout_ms = payload.get("timeout_ms")
+            if (
+                isinstance(timeout_ms, int)
+                and not isinstance(timeout_ms, bool)
+                and timeout_ms > MAX_TEST_TIMEOUT_MS
+            ):
+                return {
+                    "resource": "test_timeout_ms",
+                    "limit": MAX_TEST_TIMEOUT_MS,
+                    "actual": timeout_ms,
+                }
+        return None
+
     def _install_snapshot(
         self,
         snapshot: dict[str, Any],
@@ -879,6 +1003,24 @@ class CompilerQueryEngine:
         files: dict[str, str],
         dependencies: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if revision > self.max_revision:
+            raise EngineError(
+                "E_LIMIT_EXCEEDED",
+                details={
+                    "resource": "revision",
+                    "limit": self.max_revision,
+                    "actual": revision,
+                },
+            )
+        if overlay_revision > self.max_revision:
+            raise EngineError(
+                "E_LIMIT_EXCEEDED",
+                details={
+                    "resource": "overlay_revision",
+                    "limit": self.max_revision,
+                    "actual": overlay_revision,
+                },
+            )
         normalized_options = {
             "profile": options["profile"],
             "features": sorted(options["features"]),
@@ -1014,8 +1156,19 @@ class CompilerQueryEngine:
         snapshot: dict[str, Any],
         mode: str = "full",
     ) -> list[dict[str, Any]]:
+        return self._diagnostics_for_files(
+            snapshot,
+            self.snapshot_texts[snapshot["snapshot_id"]],
+            mode,
+        )
+
+    def _diagnostics_for_files(
+        self,
+        snapshot: dict[str, Any],
+        files: dict[str, str],
+        mode: str,
+    ) -> list[dict[str, Any]]:
         require(mode in CHECK_MODES, f"invalid check mode {mode!r}")
-        files = self.snapshot_texts[snapshot["snapshot_id"]]
         diagnostics: list[dict[str, Any]] = []
         for file in sorted(files):
             variant = self._variant_for_text(files[file])
@@ -1211,8 +1364,17 @@ class CompilerQueryEngine:
         record: OperationRecord,
     ) -> dict[str, Any]:
         payload = request["payload"]
-        snapshot = self._snapshot_for(payload)
-        diagnostics = self.diagnostics_for(snapshot, payload["mode"])
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            snapshot = copy.deepcopy(self._snapshot_for(payload))
+            files = dict(self.snapshot_texts[snapshot["snapshot_id"]])
+
+        diagnostics = self._diagnostics_for_files(
+            snapshot,
+            files,
+            payload["mode"],
+        )
         summary = severity_summary(diagnostics)
         digest = semantic_digest(
             snapshot["target"],
@@ -1220,33 +1382,39 @@ class CompilerQueryEngine:
             diagnostics,
             summary,
         )
-        published = False
-        record.state = "publishing"
-        if payload["publish"]:
-            if (
-                self.published_revision is None
-                or snapshot["revision"] >= self.published_revision
-            ):
-                published = True
-                self.published[snapshot["snapshot_id"]] = {
-                    "diagnostics": copy.deepcopy(diagnostics),
-                    "summary": copy.deepcopy(summary),
+        with self.lock:
+            if record.state == "cancelled":
+                return self._cancelled_result(request)
+            record.state = "publishing"
+            published = False
+            if payload["publish"]:
+                if (
+                    self.published_revision is None
+                    or snapshot["revision"] >= self.published_revision
+                ):
+                    published = True
+                    self.published[snapshot["snapshot_id"]] = {
+                        "diagnostics": copy.deepcopy(diagnostics),
+                        "summary": copy.deepcopy(summary),
+                        "semantic_digest": digest,
+                        "revision": snapshot["revision"],
+                    }
+                    self.published_revision = snapshot["revision"]
+                    self.published_snapshot_id = snapshot["snapshot_id"]
+            record.state = "completed"
+            result = self._ok(
+                request,
+                {
+                    "diagnostics": diagnostics,
+                    "summary": summary,
+                    "published": published,
                     "semantic_digest": digest,
-                    "revision": snapshot["revision"],
-                }
-                self.published_revision = snapshot["revision"]
-                self.published_snapshot_id = snapshot["snapshot_id"]
-        return self._ok(
-            request,
-            {
-                "diagnostics": diagnostics,
-                "summary": summary,
-                "published": published,
-                "semantic_digest": digest,
-            },
-            snapshot=snapshot,
-            published_revision=self.published_revision,
-        )
+                },
+                snapshot=snapshot,
+                published_revision=self.published_revision,
+            )
+            record.result = copy.deepcopy(result)
+            return result
 
     def _diagnostics(
         self,
@@ -1429,6 +1597,7 @@ class CompilerQueryEngine:
                 },
             )
         outcome = outcomes[variant_name]
+        timed_out = outcome.get("duration_ms", 0) > payload["timeout_ms"]
         diagnostics = []
         for template in outcome.get("diagnostics", []):
             diagnostic_file = template.get("file", "src/main.kova")
@@ -1450,15 +1619,27 @@ class CompilerQueryEngine:
             request,
             {
                 "test_id": test_id,
-                "outcome": outcome["outcome"],
+                "outcome": "timed_out" if timed_out else outcome["outcome"],
                 "seed": payload["seed"],
                 "attempts": 1,
-                "exit_code": outcome.get("exit_code"),
-                "duration_ms": outcome.get("duration_ms", 0),
-                "stdout": outcome.get("stdout", ""),
-                "stderr": outcome.get("stderr", ""),
-                "stdout_truncated": bool(outcome.get("stdout_truncated", False)),
-                "stderr_truncated": bool(outcome.get("stderr_truncated", False)),
+                "exit_code": None if timed_out else outcome.get("exit_code"),
+                "duration_ms": (
+                    payload["timeout_ms"]
+                    if timed_out
+                    else outcome.get("duration_ms", 0)
+                ),
+                "stdout": "" if timed_out else outcome.get("stdout", ""),
+                "stderr": "" if timed_out else outcome.get("stderr", ""),
+                "stdout_truncated": (
+                    False
+                    if timed_out
+                    else bool(outcome.get("stdout_truncated", False))
+                ),
+                "stderr_truncated": (
+                    False
+                    if timed_out
+                    else bool(outcome.get("stderr_truncated", False))
+                ),
                 "diagnostics": diagnostics,
                 "replay": {"seed": payload["seed"]},
             },

@@ -37,7 +37,21 @@ def _load_reference():
     return module
 
 
+def _load_engine():
+    spec = importlib.util.spec_from_file_location(
+        "keel_mcp_engine_under_test",
+        ROOT / "services" / "mcp-stdio" / "engine.py",
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load mcp-stdio engine.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 reference = _load_reference()
+engine_module = _load_engine()
 VALIDATOR = reference.SchemaValidator(reference.load_json(SCHEMA_PATH))
 TOOL_MANIFEST = reference.load_json(TOOLS_PATH)
 
@@ -577,6 +591,28 @@ def test_catalog_matches_contract_and_initializes() -> None:
 
 
 @test
+def test_initialization_gates_tool_dispatch() -> None:
+    client = start_client()
+    try:
+        preinit_request = base_open_request("req:preinit-open", 0x601)
+        preinit_call = client.request_async(
+            "tools/call",
+            {"name": "open_snapshot", "arguments": preinit_request},
+        )
+        expect_jsonrpc_error(client.wait_id(preinit_call), -32002)
+
+        preinit_list = client.request_async("tools/list", {})
+        expect_jsonrpc_error(client.wait_id(preinit_list), -32002)
+
+        client.initialize()
+        opened = client.call_tool("open_snapshot", preinit_request)
+        assert opened["status"] == "ok"
+        assert opened["revision"] == 41
+    finally:
+        finish(client)
+
+
+@test
 def test_all_seven_tools_end_to_end() -> None:
     scenario = SCENARIOS["seven_op_happy_path"]
     calls = scenario["steps"][:8]
@@ -667,6 +703,72 @@ def test_cancellation_and_publication_linearization() -> None:
         opened = client.call_tool("open_snapshot", base_open_request())
         snapshot_id = opened["snapshot_id"]
         assert opened["revision"] == 41
+
+        def assert_notification_cannot_bypass_token(
+            query_id: str,
+            token_number: int,
+            notification: dict[str, Any],
+            cancel_id: str,
+        ) -> None:
+            check = request(
+                "check",
+                query_id,
+                token_number,
+                {
+                    "snapshot_id": snapshot_id,
+                    "revision": 41,
+                    "mode": "full",
+                    "publish": True,
+                },
+            )
+            rpc_id = client.request_async(
+                "tools/call",
+                {"name": "check", "arguments": check},
+            )
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": notification,
+                }
+            )
+            cancel_call = request(
+                "cancel",
+                cancel_id,
+                token_number + 1,
+                {
+                    "target_request_id": query_id,
+                    "target_cancellation_token": token(token_number),
+                    "mode": "preemptive",
+                },
+            )
+            cancel_result = client.call_tool("cancel", cancel_call)
+            assert cancel_result["payload"]["state"] == "cancelled"
+            target_result = client.wait_id(rpc_id)["result"]
+            validate_result(target_result)
+            assert target_result["error"]["code"] == "E_CANCELLED"
+
+        assert_notification_cannot_bypass_token(
+            "req:notify-missing-token",
+            0x120,
+            {"target_request_id": "req:notify-missing-token"},
+            "req:cancel-missing-token",
+        )
+        assert_notification_cannot_bypass_token(
+            "req:notify-empty-token",
+            0x122,
+            {
+                "target_request_id": "req:notify-empty-token",
+                "target_cancellation_token": "",
+            },
+            "req:cancel-empty-token",
+        )
+        assert_notification_cannot_bypass_token(
+            "req:notify-direct-id",
+            0x124,
+            {"requestId": "req:notify-direct-id"},
+            "req:cancel-direct-id",
+        )
 
         # MCP-standard notification uses the JSON-RPC request id.
         cancelled_check = request(
@@ -985,6 +1087,79 @@ def test_cancellation_and_publication_linearization() -> None:
 
 
 @test
+def test_cancellation_wins_during_check_computation() -> None:
+    class SlowCheckEngine(engine_module.CompilerQueryEngine):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.check_started = threading.Event()
+            self.check_release = threading.Event()
+
+        def _diagnostics_for_files(
+            self,
+            snapshot: dict[str, Any],
+            files: dict[str, str],
+            mode: str,
+        ) -> list[dict[str, Any]]:
+            self.check_started.set()
+            if not self.check_release.wait(5):
+                raise RuntimeError("test did not release slow check")
+            return super()._diagnostics_for_files(snapshot, files, mode)
+
+    engine = SlowCheckEngine(CONTRACT, cancel_window_ms=0)
+    opened = engine.run_tool_call(
+        base_open_request("req:race-open", 0x130),
+        delay_ms=0,
+    )
+    assert opened["status"] == "ok"
+
+    check = request(
+        "check",
+        "req:race-check",
+        0x131,
+        {
+            "snapshot_id": opened["snapshot_id"],
+            "revision": 41,
+            "mode": "full",
+            "publish": True,
+        },
+    )
+    submitted = engine.submit(check)
+    assert submitted.record is not None
+    outcomes: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+
+    def run_check() -> None:
+        try:
+            outcomes.append(engine.run(submitted.record, delay_ms=0))
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run_check, name="slow-check", daemon=True)
+    thread.start()
+    try:
+        assert engine.check_started.wait(3)
+        acknowledgement = engine.cancel(
+            check["request_id"],
+            check["cancellation_token"],
+            "preemptive",
+        )
+        assert acknowledgement == "cancelled"
+    finally:
+        engine.check_release.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(outcomes) == 1
+    result = outcomes[0]
+    validate_result(result)
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "E_CANCELLED"
+    assert engine.published_revision is None
+    assert engine.state()["head_snapshot_id"] == opened["snapshot_id"]
+
+
+@test
 def test_protocol_errors_framing_and_clean_stdout() -> None:
     client = start_client()
     try:
@@ -1029,6 +1204,11 @@ def test_protocol_errors_framing_and_clean_stdout() -> None:
         expect_jsonrpc_error(client.wait_any_response(), -32700)
         ping_after_bad_frame = client.request("ping", {})
         assert ping_after_bad_frame["result"] == {}
+
+        client.send_raw(b"Content-Length: \xff\r\n\r\n")
+        expect_jsonrpc_error(client.wait_any_response(), -32700)
+        ping_after_non_ascii_header = client.request("ping", {})
+        assert ping_after_non_ascii_header["result"] == {}
 
         first_open = base_open_request("req:duplicate-open", 0x201)
         first_result = client.call_tool("open_snapshot", first_open)
@@ -1140,6 +1320,102 @@ def test_protocol_errors_framing_and_clean_stdout() -> None:
 
 
 @test
+def test_limits_replay_types_and_unknown_duplicate_errors() -> None:
+    client = start_client()
+    try:
+        client.initialize()
+        opened = client.call_tool(
+            "open_snapshot",
+            base_open_request("req:limit-open", 0x207),
+        )
+        snapshot_id = opened["snapshot_id"]
+
+        oversized_overlay = request(
+            "update_overlay",
+            "req:limit-overlay",
+            0x208,
+            {
+                "snapshot_id": snapshot_id,
+                "expected_revision": 41,
+                "mutations": [
+                    {"path": f"src/limit_{index}.kova", "delete": True}
+                    for index in range(4097)
+                ],
+            },
+        )
+        oversized_result = client.call_tool(
+            "update_overlay",
+            oversized_overlay,
+        )
+        assert oversized_result["status"] == "error"
+        assert oversized_result["error"]["code"] == "E_LIMIT_EXCEEDED"
+        assert oversized_result["error"]["details"]["resource"] == (
+            "overlay_mutations"
+        )
+
+        valid_overlay = request(
+            "update_overlay",
+            "req:limit-valid-overlay",
+            0x209,
+            {
+                "snapshot_id": snapshot_id,
+                "expected_revision": 41,
+                "mutations": [
+                    {
+                        "path": "src/limit_ok.kova",
+                        "text": "",
+                        "text_sha256": reference.text_digest(""),
+                    }
+                ],
+            },
+        )
+        valid_result = client.call_tool("update_overlay", valid_overlay)
+        assert valid_result["status"] == "ok"
+        assert valid_result["revision"] == 42
+
+        replay_check = request(
+            "check",
+            "req:replay-type-check",
+            0x20A,
+            {
+                "snapshot_id": valid_result["snapshot_id"],
+                "revision": 42,
+                "mode": "full",
+                "publish": True,
+            },
+        )
+        replay_result = client.call_tool("check", replay_check)
+        assert replay_result["status"] == "ok"
+
+        changed_payload = deepcopy(replay_check)
+        changed_payload["payload"]["publish"] = 1
+        duplicate_replay = client.call_tool("check", changed_payload)
+        assert duplicate_replay["status"] == "error"
+        assert duplicate_replay["error"]["code"] == "E_DUPLICATE_REQUEST"
+
+        unknown_arguments = {
+            "request_id": "req:unknown-tool-duplicate",
+            "cancellation_token": token(0x20B),
+        }
+        unknown_result = client.call_tool("frobnicate_mcp", unknown_arguments)
+        assert unknown_result["status"] == "error"
+        assert unknown_result["error"]["code"] == "E_UNKNOWN_OP"
+        assert unknown_result["op"] == "frobnicate_mcp"
+
+        changed_token = deepcopy(unknown_arguments)
+        changed_token["cancellation_token"] = token(0x20C)
+        duplicate_unknown = client.call_tool(
+            "frobnicate_mcp",
+            changed_token,
+        )
+        assert duplicate_unknown["status"] == "error"
+        assert duplicate_unknown["error"]["code"] == "E_DUPLICATE_REQUEST"
+        assert duplicate_unknown["op"] in reference.OPS
+    finally:
+        finish(client)
+
+
+@test
 def test_clean_eof_drains_in_flight_work() -> None:
     client = start_client(cancel_window_ms=200)
     try:
@@ -1237,6 +1513,74 @@ def test_snapshot_monotonic_reopen_and_overlay_chain() -> None:
 
 
 @test
+def test_revision_overflow_does_not_commit_a_new_head() -> None:
+    max_revision = VALIDATOR.root["$defs"]["revision"]["maximum"]
+    client = start_client()
+    try:
+        client.initialize()
+        opened = client.call_tool(
+            "open_snapshot",
+            base_open_request(
+                "req:overflow-open",
+                0x407,
+                workspace_revision=max_revision,
+            ),
+        )
+        assert opened["revision"] == max_revision
+
+        reopened = client.call_tool(
+            "open_snapshot",
+            base_open_request(
+                "req:overflow-reopen",
+                0x408,
+                workspace_revision=max_revision,
+            ),
+        )
+        assert reopened["status"] == "error"
+        assert reopened["error"]["code"] == "E_LIMIT_EXCEEDED"
+        assert reopened["error"]["details"]["resource"] == "revision"
+
+        overlay = request(
+            "update_overlay",
+            "req:overflow-overlay",
+            0x409,
+            {
+                "snapshot_id": opened["snapshot_id"],
+                "expected_revision": max_revision,
+                "mutations": [
+                    {
+                        "path": "src/overflow.kova",
+                        "text": "",
+                        "text_sha256": reference.text_digest(""),
+                    }
+                ],
+            },
+        )
+        overlay_result = client.call_tool("update_overlay", overlay)
+        assert overlay_result["status"] == "error"
+        assert overlay_result["error"]["code"] == "E_LIMIT_EXCEEDED"
+        assert overlay_result["error"]["details"]["resource"] == "revision"
+
+        check = request(
+            "check",
+            "req:overflow-check",
+            0x40A,
+            {
+                "snapshot_id": opened["snapshot_id"],
+                "revision": max_revision,
+                "mode": "full",
+                "publish": True,
+            },
+        )
+        check_result = client.call_tool("check", check)
+        assert check_result["status"] == "ok"
+        assert check_result["revision"] == max_revision
+        assert check_result["published_revision"] == max_revision
+    finally:
+        finish(client)
+
+
+@test
 def test_run_test_is_pinned_to_snapshot_inventory() -> None:
     client = start_client()
     try:
@@ -1245,6 +1589,25 @@ def test_run_test_is_pinned_to_snapshot_inventory() -> None:
             "open_snapshot",
             base_open_request("req:pinned-open", 0x501),
         )
+        timed_out = request(
+            "run_test",
+            "req:pinned-timeout",
+            0x507,
+            {
+                "snapshot_id": opened["snapshot_id"],
+                "revision": 41,
+                "test_id": "tests/math_test.kova::adds",
+                "seed": 9,
+                "timeout_ms": 1,
+            },
+        )
+        timed_out_result = client.call_tool("run_test", timed_out)
+        assert timed_out_result["status"] == "ok"
+        assert timed_out_result["payload"]["outcome"] == "timed_out"
+        assert timed_out_result["payload"]["duration_ms"] == 1
+        assert timed_out_result["payload"]["exit_code"] is None
+        assert timed_out_result["payload"]["stdout"] == ""
+
         failing = request(
             "run_test",
             "req:pinned-fail",
