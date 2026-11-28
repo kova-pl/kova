@@ -56,6 +56,13 @@ VERDICT_EXIT_CODES = {
     "error": 3,
 }
 
+VERDICT_PRECEDENCE = {
+    3: 3,
+    1: 2,
+    2: 1,
+    0: 0,
+}
+
 
 class ContractValidationError(ValueError):
     """Raised when a record does not satisfy the frozen RFC-0012 contract."""
@@ -89,6 +96,18 @@ class BatchVerdict:
             "failures": list(self.failures),
             "expected_ok": self.expected_ok,
         }
+
+
+def merge_exit_codes(current: int, candidate: int) -> int:
+    """Merge batch exit codes using the frozen ``3 > 1 > 2 > 0`` order."""
+
+    if current not in VERDICT_PRECEDENCE or candidate not in VERDICT_PRECEDENCE:
+        raise VerdictAggregationError(
+            f"unknown exit code in precedence merge: {current!r}, {candidate!r}"
+        )
+    if VERDICT_PRECEDENCE[candidate] > VERDICT_PRECEDENCE[current]:
+        return candidate
+    return current
 
 
 def _fail(path: str, message: str) -> None:
@@ -1098,16 +1117,16 @@ def validate_record(record: Mapping[str, Any], *, kind: str | None = None) -> No
     record = _require_object(record, "record")
     if kind is not None:
         normalized = kind.lower().replace("_", "").replace("-", "")
-        if normalized == "tracev1":
+        if normalized in {"trace", "tracev1"}:
             validate_trace_v1(record)
             return
-        if normalized == "vcv1":
+        if normalized in {"vc", "vcv1"}:
             validate_vc_v1(record)
             return
-        if normalized == "resultv1":
+        if normalized in {"result", "resultv1"}:
             validate_result_v1(record)
             return
-        if normalized == "proofartifactv1":
+        if normalized in {"proofartifact", "artifact", "proofartifactv1"}:
             validate_proof_artifact(record)
             return
         _fail("kind", f"unknown record kind {kind!r}")
@@ -1420,26 +1439,26 @@ def aggregate_verdicts(
             validate_result_v1(raw)
         except ContractValidationError as exc:
             failures.append(f"result[{index}] is invalid: {exc}")
-            exit_code = max(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 3)
             continue
         vc_id = raw["vc_id"]
         if vc_id in statuses:
             failures.append(f"duplicate result for VC {vc_id!r}")
-            exit_code = max(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 3)
             continue
         status = raw["status"]
         normalized_results.append(raw)
         statuses[vc_id] = status
-        exit_code = max(exit_code, VERDICT_EXIT_CODES[status])
+        exit_code = merge_exit_codes(exit_code, VERDICT_EXIT_CODES[status])
         if _has_smt_error_evidence(raw):
             failures.append(f"VC {vc_id!r} has SMT/tool error evidence")
-            exit_code = max(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 3)
         if fail_on_unknown and status in {"unknown", "unsupported"}:
             failures.append(f"VC {vc_id!r} has non-conclusive status {status!r}")
 
     normalized_expected = _normalize_expected(expected, list(statuses))
     expectation_asserted = normalized_expected is not None or expected_vc_ids is not None
-    expected_ok = True
+    expected_ok = expectation_asserted
     if normalized_expected is not None:
         expected_ids = set(normalized_expected)
         actual_ids = set(statuses)
@@ -1461,7 +1480,7 @@ def aggregate_verdicts(
             for vc_id, allowed in normalized_expected.items()
         )
         if not expected_ok:
-            exit_code = max(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 3)
 
     if expected_vc_ids is not None:
         wanted = set(expected_vc_ids)
@@ -1474,7 +1493,7 @@ def aggregate_verdicts(
             failures.append(f"unexpected VC id(s): {', '.join(unexpected)}")
         if missing or unexpected:
             expected_ok = False
-            exit_code = max(exit_code, 3)
+            exit_code = merge_exit_codes(exit_code, 3)
 
     if not raw_results and not require_nonempty:
         ok = True
@@ -1548,6 +1567,7 @@ __all__ = [
     "SCHEMA_PATH",
     "TRACE_STATUSES",
     "VERDICT_EXIT_CODES",
+    "VERDICT_PRECEDENCE",
     "VerdictAggregationError",
     "VerdictAssertionError",
     "aggregate_results",
@@ -1563,6 +1583,7 @@ __all__ = [
     "is_valid_record",
     "load_contract_schema",
     "make_minimization_provenance",
+    "merge_exit_codes",
     "probe_solver_identity",
     "source_map_for_vc",
     "typecheck_expression",
