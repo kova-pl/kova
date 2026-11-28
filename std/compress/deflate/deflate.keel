@@ -253,6 +253,31 @@ fn fixed_distance_encoder() -> Result[HuffmanEncoder, DeflateErr] {
     return build_huffman_encoder(fixed_distance_lengths(), 32)
 }
 
+fn code_length_order(index: i64) -> i64 {
+    return match index {
+        0 => 16,
+        1 => 17,
+        2 => 18,
+        3 => 0,
+        4 => 8,
+        5 => 7,
+        6 => 9,
+        7 => 6,
+        8 => 10,
+        9 => 5,
+        10 => 11,
+        11 => 4,
+        12 => 12,
+        13 => 3,
+        14 => 13,
+        15 => 2,
+        16 => 14,
+        17 => 1,
+        18 => 15,
+        _ => -1,
+    }
+}
+
 struct BitReader {
     input: ByteString,
     next_byte: i64,
@@ -324,6 +349,12 @@ impl BitReader {
         }
         return Err(DeflateErr.InvalidCode)
     }
+}
+
+struct DynamicTrees {
+    reader: BitReader,
+    literal: HuffmanDecoder,
+    distance: HuffmanDecoder,
 }
 
 struct BitWriter {
@@ -647,6 +678,114 @@ pub fn encode_fixed_hex(data: String) -> Result[String, DeflateErr] {
     return Ok(hex_encode_bytes(ByteString.from_bytes(output)))
 }
 
+fn dynamic_literal_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol <= 285 {
+        if symbol <= 1 {
+            lengths[symbol] = 7
+        } else if symbol <= 143 {
+            lengths[symbol] = 8
+        } else if symbol <= 255 {
+            lengths[symbol] = 9
+        } else if symbol <= 279 {
+            lengths[symbol] = 7
+        } else {
+            lengths[symbol] = 8
+        }
+        symbol += 1
+    }
+    return lengths
+}
+
+fn dynamic_distance_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 30 {
+        lengths[symbol] = if symbol < 2 { 4 } else { 5 }
+        symbol += 1
+    }
+    return lengths
+}
+
+fn dynamic_code_length_lengths() -> [288]i64 {
+    let mut lengths: [288]i64 = [0; 288]
+    let mut symbol = 0
+    while symbol < 16 {
+        lengths[symbol] = 4
+        symbol += 1
+    }
+    return lengths
+}
+
+fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+    let literal_lengths = dynamic_literal_lengths()
+    let distance_lengths = dynamic_distance_lengths()
+    let code_lengths = dynamic_code_length_lengths()
+    let literal = try build_huffman_encoder(literal_lengths, 286)
+    let distance = try build_huffman_encoder(distance_lengths, 30)
+    let code_tree = try build_huffman_encoder(code_lengths, 19)
+    let mut writer = BitWriter.create(output)
+    try writer.write_bits(1, 1)
+    try writer.write_bits(2, 2)
+    try writer.write_bits(29, 5)
+    try writer.write_bits(29, 5)
+    try writer.write_bits(15, 4)
+
+    let mut index = 0
+    while index < 19 {
+        let symbol = code_length_order(index)
+        if symbol < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        try writer.write_bits(code_lengths[symbol] as u64, 3)
+        index += 1
+    }
+    index = 0
+    while index < 286 {
+        try writer.write_huffman(code_tree, literal_lengths[index])
+        index += 1
+    }
+    index = 0
+    while index < 30 {
+        try writer.write_huffman(code_tree, distance_lengths[index])
+        index += 1
+    }
+    writer = try encode_lz_tokens(writer, input, literal, distance)
+    return writer.finish()
+}
+
+pub fn encode_dynamic(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    let output = Bytes.with_capacity(0) catch |_| { return Err(DeflateErr.AllocationFailed) }
+    match encode_dynamic_impl(input, output) {
+        Ok(_) => { return Ok(output) },
+        Err(error) => {
+            output.destroy()
+            return Err(error)
+        },
+    }
+}
+
+pub fn encode_dynamic_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode_dynamic(ByteString.from_str(data))
+    defer output.destroy()
+    return Ok(hex_encode_bytes(ByteString.from_bytes(output)))
+}
+
+// Choose fixed blocks for small payloads and dynamic blocks otherwise.
+pub fn encode(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+    if input.len() < 512 {
+        return encode_fixed(input)
+    }
+    return encode_dynamic(input)
+}
+
+pub fn encode_hex(data: String) -> Result[String, DeflateErr] {
+    let output = try encode(ByteString.from_str(data))
+    defer output.destroy()
+    return Ok(hex_encode_bytes(ByteString.from_bytes(output)))
+}
+
 fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, count: i64,
     final: bool,
 ) -> Result[BitWriter, DeflateErr] {
@@ -733,6 +872,98 @@ fn inflate_stored(mut reader: BitReader, output: ByteBuffer, max_output: i64)
     return Ok(reader)
 }
 
+fn inflate_dynamic(reader: BitReader) -> Result[DynamicTrees, DeflateErr] {
+    let mut input = reader
+    let literal_count_raw = try input.read_bits(5)
+    if literal_count_raw > 29 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let literal_count = literal_count_raw as i64 + 257
+    let distance_count = (try input.read_bits(5)) as i64 + 1
+    if distance_count > 30 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let code_length_count = (try input.read_bits(4)) as i64 + 4
+
+    let mut code_lengths: [288]i64 = [0; 288]
+    let mut index = 0
+    while index < code_length_count {
+        let slot = code_length_order(index)
+        if slot < 0 {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+        code_lengths[slot] = (try input.read_bits(3)) as i64
+        index += 1
+    }
+    let code_tree = try build_huffman_decoder(code_lengths, 19, false, false)
+
+    let total = literal_count + distance_count
+    let mut lengths: [320]i64 = [0; 320]
+    let mut previous = 0
+    index = 0
+    while index < total {
+        let symbol = match input.decode_symbol(code_tree) {
+            Ok(value) => value,
+            Err(DeflateErr.InvalidCode) => { return Err(DeflateErr.InvalidHuffmanTree) },
+            Err(error) => { return Err(error) },
+        }
+        if symbol <= 15 {
+            lengths[index] = symbol
+            previous = symbol
+            index += 1
+        } else if symbol == 16 {
+            if index == 0 {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            let repeat = (try input.read_bits(2)) as i64 + 3
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            let mut copied = 0
+            while copied < repeat {
+                lengths[index] = previous
+                index += 1
+                copied += 1
+            }
+        } else if symbol == 17 {
+            let repeat = (try input.read_bits(3)) as i64 + 3
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            previous = 0
+            index += repeat
+        } else if symbol == 18 {
+            let repeat = (try input.read_bits(7)) as i64 + 11
+            if repeat > total - index {
+                return Err(DeflateErr.InvalidHuffmanTree)
+            }
+            previous = 0
+            index += repeat
+        } else {
+            return Err(DeflateErr.InvalidHuffmanTree)
+        }
+    }
+
+    let mut literal_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < literal_count {
+        literal_lengths[index] = lengths[index]
+        index += 1
+    }
+    if literal_lengths[256] == 0 {
+        return Err(DeflateErr.InvalidHuffmanTree)
+    }
+    let mut distance_lengths: [288]i64 = [0; 288]
+    index = 0
+    while index < distance_count {
+        distance_lengths[index] = lengths[literal_count + index]
+        index += 1
+    }
+    let literal = try build_huffman_decoder(literal_lengths, literal_count, false, false)
+    let distance = try build_huffman_decoder(distance_lengths, distance_count, true, true)
+    return Ok(DynamicTrees { reader: input, literal: literal, distance: distance })
+}
+
 fn inflate_compressed(reader: BitReader, output: ByteBuffer, literal: HuffmanDecoder,
     distance: HuffmanDecoder, max_output: i64,
 ) -> Result[BitReader, DeflateErr] {
@@ -791,6 +1022,10 @@ fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
             let literal = try fixed_literal_decoder()
             let distance = try fixed_distance_decoder()
             input = try inflate_compressed(input, output, literal, distance, max_output)
+        } else if block_type == 2 {
+            let trees = try inflate_dynamic(input)
+            input = try inflate_compressed(trees.reader, output, trees.literal, trees.distance,
+                max_output)
         } else if block_type == 3 {
             return Err(DeflateErr.ReservedBlockType)
         } else {
