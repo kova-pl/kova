@@ -174,6 +174,37 @@ class BindingContentTests(support.ToolTestCase):
             "wasi:cli/stdout@0.2.0#get-stdout",
         )
 
+    def test_filesystem_bindings_match_wasi_0_2_0(self) -> None:
+        slug = "wasi-cli-command-0.2.0"
+        functions = {item["id"]: item for item in self.handles(slug)["functions"]}
+        header = self.files[f"{slug}/bindings.h"].decode("utf-8")
+        imports = self.files[f"{slug}/imports.keel"].decode("utf-8")
+        types = "keel_wit_wasi_filesystem_types_0_2_0"
+
+        preopens = functions["wasi:filesystem@0.2.0/preopens#get-directories"]
+        self.assertEqual(preopens["wit_result"], "list<tuple<descriptor, string>>")
+        self.assertIn(
+            "fn get_directories() -> [](WasiFilesystemTypesDescriptorOwn, String)",
+            imports,
+        )
+        self.assertIn(f"    {types}_descriptor_own _0;\n    keel_wit_string _1;", header)
+
+        open_at = functions["wasi:filesystem@0.2.0/types#[method]descriptor.open-at"]
+        self.assertEqual(open_at["wit_result"], "result<descriptor, error-code>")
+        self.assertIn(
+            f'{open_at["c_symbol"]}({types}_descriptor_borrow p0_self, '
+            f"{types}_path_flags p1_path_flags, const keel_wit_string *p2_path, "
+            f"{types}_open_flags p3_open_flags, {types}_descriptor_flags p4_flags, "
+            f"{types}_descriptor_own *out_ok, {types}_error_code *out_err);",
+            header,
+        )
+        self.assertIn(
+            f'{open_at["c_symbol"]}(p0_self: u32, p1_path_flags: u32, '
+            "p2_path: *mut u8, p3_open_flags: u32, p4_flags: u32, "
+            "out_ok: *mut u8, out_err: *mut u8) -> i32",
+            imports,
+        )
+
     def test_proxy_world_generates_http_resource_bindings(self) -> None:
         document = self.handles("wasi-http-proxy-0.2.0")
         resources = {item["id"] for item in document["resources"]}
