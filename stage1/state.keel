@@ -1804,6 +1804,29 @@ fn type_contains_string(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 5, ivec_new())
 }
 
+const TYPE_NON_INLINE_STORAGE: i64 = 7
+
+// By-value records can wrap native arena storage in scalar ABI words. Check
+// nominal handles before following the actual fields, including private ones.
+fn type_has_non_inline_storage(st: CompilerState, ty: i64, kind: i64) -> bool {
+    if ty < first_aggregate_type() {
+        return !(is_numeric_type(ty) || ty == TY_BOOL || ty == TY_CHAR ||
+            ty == TY_VOID || ty == TY_OPTION_I64)
+    }
+    if is_struct_type(st, ty) {
+        let decl = ivec_get(aggregate_entry(st, ty), 0)
+        // Header-only metadata may stand in for omitted private field types.
+        if source_has_extension(svec_get(st.tok_files, decl), ".bmeta") &&
+            find_member_name(member_names(st, ty), "__bmeta_private") >= 0 { return true }
+        return is_view_struct(st, ty) || is_arena_manager(st, ty) || frontend_collection_type(st, ty) ||
+            declaration_in_package(st, ty, "std.bytes", "Bytes") ||
+            declaration_in_package(st, ty, "std.internal.opaque", "OpaqueHandle") ||
+            declaration_in_package(st, ty, "std.internal.rt", "ManagedRef")
+    }
+    return kind != AGG_ENUM && kind != AGG_OPTION && kind != AGG_RESULT &&
+        kind != AGG_ERROR_UNION && kind != AGG_ARRAY && kind != AGG_TUPLE
+}
+
 // Visit by-value components once. A reference does not carry the
 // ownership or equality restrictions of its pointee.
 fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool {
@@ -1812,6 +1835,7 @@ fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool
         return true
     }
     let tag: i64 = aggregate_kind(st, ty)
+    if property == TYPE_NON_INLINE_STORAGE && type_has_non_inline_storage(st, ty, tag) { return true }
     if (property == 3 || property == 6) && tag == 12 && !c_function_pointer(st, ty) { return true }
     if property == 2 && tag >= 1 && tag <= 3 && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 4) {
         return true
