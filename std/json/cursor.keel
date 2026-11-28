@@ -270,7 +270,7 @@ impl JsonCursor {
         return (1 as u64) << ((self.state[0].depth - 1) as u64)
     }
 
-    fn value_start(self) -> i64 {
+    fn value_start_offset(self) -> i64 {
         if self.state[0].depth > 0 && (self.state[0].pending & self.container_bit()) == 0 {
             return JSON_CURSOR_SYNTAX
         }
@@ -287,7 +287,7 @@ impl JsonCursor {
     }
 
     fn expect_container_start(self, object: bool) -> Result[void, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         if self.peek_byte() != (if object { 123 } else { 91 }) {
             return Err(JsonDecodeErr.TypeMismatch)
@@ -374,7 +374,7 @@ impl JsonCursor {
     }
 
     pub fn read_string(self) -> Result[String, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         if self.peek_byte() != 34 { return Err(JsonDecodeErr.TypeMismatch) }
         let decoded = json_decode_string(self.input, self.source, start)
@@ -383,7 +383,7 @@ impl JsonCursor {
         return Ok(decoded.value)
     }
 
-    fn scan_number(self, start: i64) -> JsonCursorNumber {
+    fn scan_number_token(self, start: i64) -> JsonCursorNumber {
         let ch = self.input.byte(start)
         if ch != 45 && !is_digit(ch) {
             return JsonCursorNumber { end: JSON_CURSOR_TYPE, integer: false }
@@ -395,8 +395,21 @@ impl JsonCursor {
         return JsonCursorNumber { end: number.end, integer: number.integer }
     }
 
+    // Compiler-generated unsigned decoders use these Result interfaces.
+    fn value_start(self) -> Result[i64, JsonDecodeErr] {
+        let start = self.value_start_offset()
+        if start < 0 { return Err(json_cursor_error(start)) }
+        return Ok(start)
+    }
+
+    fn scan_number(self, start: i64) -> Result[JsonNumber, JsonDecodeErr] {
+        let number = self.scan_number_token(start)
+        if number.end < 0 { return Err(json_cursor_error(number.end)) }
+        return Ok(JsonNumber { end: number.end, integer: number.integer, error: "" })
+    }
+
     pub fn read_i64(self) -> Result[i64, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         let digit = if self.input.byte(start) == 45 { start + 1 } else { start }
         let integer = json_integer_prefix(self.input, start, self.input.size)
@@ -408,15 +421,15 @@ impl JsonCursor {
         }
         // Keep the general number grammar and its diagnostics for decimals,
         // exponents, overflow and malformed tokens.
-        let number = self.scan_number(start)
+        let number = self.scan_number_token(start)
         if number.end < 0 { return Err(json_cursor_error(number.end)) }
         return Err(if number.integer { JsonDecodeErr.InvalidNumber } else { JsonDecodeErr.TypeMismatch })
     }
 
     pub fn read_f64(self) -> Result[f64, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
-        let number = self.scan_number(start)
+        let number = self.scan_number_token(start)
         if number.end < 0 { return Err(json_cursor_error(number.end)) }
         let buffer = unsafe { keel_buf_new() }
         json_builder_require(buffer != 0, "out of memory decoding JSON number")
@@ -437,7 +450,7 @@ impl JsonCursor {
     }
 
     pub fn read_bool(self) -> Result[bool, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         let ch = self.peek_byte()
         if ch != 116 && ch != 102 { return Err(JsonDecodeErr.TypeMismatch) }
@@ -449,7 +462,7 @@ impl JsonCursor {
     }
 
     pub fn read_null(self) -> Result[void, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         if self.peek_byte() != 110 { return Err(JsonDecodeErr.TypeMismatch) }
         let end = json_scan_literal(self.input, start, "null")
@@ -464,7 +477,7 @@ impl JsonCursor {
     }
 
     pub fn skip_value(self) -> Result[void, JsonDecodeErr] {
-        let start = self.value_start()
+        let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
         let ch = self.peek_byte()
         if ch == 123 {
@@ -492,7 +505,7 @@ impl JsonCursor {
             if end < 0 { return Err(json_cursor_error(end)) }
             self.did_read(end)
         } else if ch == 45 || is_digit(ch) {
-            let number = self.scan_number(start)
+            let number = self.scan_number_token(start)
             if number.end < 0 { return Err(json_cursor_error(number.end)) }
             self.did_read(number.end)
         } else if ch == 116 || ch == 102 {
