@@ -24,10 +24,10 @@ fn site_assets() -> Result[EmbedFs, std.fs.capability.FsError] {
 }
 ```
 
-Builder form:
+Builder form with automatic cleanup when adding an entry fails.
 
 ```kova
-let mut builder = EmbedFs.builder()
+using let mut builder = EmbedFs.builder()
 try builder.add_file("config/default.toml", "mode = \"safe\"")
 try builder.add_dir("public/empty")
 let fs = try builder.build()
@@ -39,6 +39,8 @@ Missing parent directories are created implicitly. A file cannot also be an
 ancestor of another entry.
 
 `EmbedFs.from_assets` is an alias for `EmbedFs.from_entries`.
+`EmbedFsBuilder` is move-only. `build` consumes it on success or error.
+Call `destroy` to abandon a builder before building.
 
 ## Read-Only Contract
 
@@ -46,6 +48,7 @@ Capability discovery returns `FsCapabilities.read_only()`:
 
 - Files can be opened read-only, read positionally with `read_at`, metadata
   can be queried, and directories can be opened and iterated.
+- `read_at` copies the requested bytes into an owned buffer, including NUL bytes.
 - Every write-open mode returns `FsError.ReadOnly`.
 - `write_at`, `create_dir`, `remove_file`, `remove_dir`, and `rename` return
   `FsError.ReadOnly`.
@@ -53,9 +56,12 @@ Capability discovery returns `FsCapabilities.read_only()`:
   I/O.
 
 File and directory handles are opaque, issuer-bound tokens. Passing a handle
-from one `EmbedFs` to another returns `FsError.InvalidHandle`. Closing a handle
-is idempotent; later reads, syncs, or directory snapshots return
-`FsError.Closed`.
+to a different `EmbedFs`, including a replacement backend, returns
+`FsError.InvalidHandle`. Closing a handle releases its table slot and is
+idempotent. Later reads, syncs, or directory snapshots return `FsError.Closed`.
+Construction and opening return `FsError.LimitExceeded` if the available issuer
+or handle serial range is exhausted. Issuers use the runtime's shared arena
+generation sequence and must fit in the token's 31-bit issuer field.
 
 ## Paths and Confinement
 
@@ -75,6 +81,6 @@ truncating. Closing a snapshot releases its entries and is idempotent.
 
 ## Ownership
 
-`EmbedFs.destroy` releases the backend's node table, handle tables, and issuer
-identity. Destroy open handles before the backend; handles do not retain a
-host path or extend backend lifetime.
+`EmbedFs.destroy` releases the backend's node and handle tables. Close handles
+before destroying their backend. Handles do not extend backend lifetime.
+Use a backend serially or synchronize concurrent access to it.
