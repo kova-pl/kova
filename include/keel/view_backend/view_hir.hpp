@@ -47,6 +47,7 @@ enum class PropertyId : uint16_t {
     Flex = 19, Direction = 20, Align = 21, Justify = 22, Font = 23,
     FontSize = 24, BorderWidth = 25, WhenBranch = 26, Items = 27,
     DynamicChildren = 28, WindowDrag = 29, Backdrop = 30,
+    Src = 31, Placeholder = 32,
 };
 
 struct PropertySchema {

@@ -99,6 +99,7 @@ void apply_style(Style& s, PropertyId property, const Literal& v) {
     case FontSize: s.font_size = f; break;
     case BorderWidth: s.border_width = f; break;
     case WindowDrag: s.window_drag = u != 0; break;
+    case Src: case Placeholder: break;
     default: throw std::invalid_argument("HIR structural properties use child bindings");
     }
 }
