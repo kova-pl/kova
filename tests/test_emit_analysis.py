@@ -536,6 +536,33 @@ pub fn checked(value: i64) -> i64 { return value + 1 }
 pub fn no_alloc_only(value: i64) -> i64 { return value }
 
 @pure @no_alloc @no_suspend
+pub fn foreign_wrapper(value: i32) -> i32 { return unsafe { abs(value) } }
+
+@pure @no_alloc @no_suspend
+pub fn transitive_foreign(value: i32) -> i32 { return foreign_wrapper(value) }
+
+@pure @no_alloc @no_suspend
+pub fn helper_one(value: i64) -> i64 { return value + 1 }
+
+@pure @no_alloc @no_suspend
+pub fn helper_two(value: i64) -> i64 { return helper_one(helper_one(value)) }
+
+@pure @no_alloc @no_suspend
+pub fn helper_three(value: i64) -> i64 { return helper_two(value) + 1 }
+
+@pure @no_alloc @no_suspend
+pub fn recursion_even(value: i64) -> i64 {
+    if value == 0 { return 0 }
+    return recursion_odd(value - 1)
+}
+
+@pure @no_alloc @no_suspend
+pub fn recursion_odd(value: i64) -> i64 {
+    if value == 0 { return 1 }
+    return recursion_even(value - 1)
+}
+
+@pure @no_alloc @no_suspend
 pub fn identity[T](value: T) -> T { return value }
 """)
     source = temp / "proof_entry.keel"
@@ -569,6 +596,10 @@ fn use_external(value: i32) -> i32 { return unsafe { abs(value) } }
         assert_proofs(function, all_effects, all_effects)
     for function in (external, open_generic):
         assert_proofs(function, all_effects, set())
+    for name in ("foreign_wrapper", "transitive_foreign"):
+        assert_proofs(functions[f"samples.proof_defs.{name}"], all_effects, set())
+    for name in ("helper_one", "helper_two", "helper_three", "recursion_even", "recursion_odd"):
+        assert_proofs(functions[f"samples.proof_defs.{name}"], all_effects, all_effects)
     assert_proofs(functions["samples.proof_entry.use_checked"], set(), set())
     assert_proofs(functions["samples.proof_defs.no_alloc_only"], {"no_alloc"}, {"no_alloc"})
 
