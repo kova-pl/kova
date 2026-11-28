@@ -689,7 +689,8 @@ class CacheV2Tests(unittest.TestCase):
                             self.assertEqual(timings["cache_io"]["source_files_read"], bundled_reads + 1, timings)
                 self.assertFalse(list(hot.rglob("*.tmp")), "shared hot cache retained staging files")
                 self.assertFalse(list((self.root / f"shared-{tier}-scratch").rglob("*.lock")))
-                self.assert_warm_build(self.build(self.root / "warm-program", project=trees[0], env=env))
+                verify_env = {**env, **self.settings(CACHE_FULL_VERIFY=1)}
+                self.assert_warm_build(self.build(self.root / "warm-program", project=trees[0], env=verify_env))
                 self.assert_program(self.root / "warm-program", "cache-wt")
 
         indexes = {
