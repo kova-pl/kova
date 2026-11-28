@@ -1,0 +1,684 @@
+package keelc_stage1
+
+import std.collections
+import kir_canonical
+
+const KIR_CGU_KEY_VERSION: i64 = 1
+
+struct KirCgu {
+    index: i64,
+    partitions: i64,
+    definitions: Vec[SymbolId],
+}
+
+struct KirCguOption {
+    name: String,
+    value: String,
+}
+
+struct KirDebugSource {
+    path: String,
+    checksum: String,
+}
+
+struct KirCguConfig {
+    toolchain: String,
+    pipeline: String,
+    // All object-affecting settings, including features, relocation,
+    // optimization, instrumentation, and the effective coroutine mode.
+    options: Vec[KirCguOption],
+    debug_format: String = "",
+    source_root: String = "",
+    compilation_directory: String = "",
+    sources: Vec[KirDebugSource],
+}
+
+struct KirImportedBody {
+    symbol: SymbolId,
+    abi_fingerprint: String,
+    body_fingerprint: String,
+}
+
+struct KirReferences {
+    types: Vec[TypeId],
+    symbols: Vec[SymbolId],
+    seen_types: HashMap[String, i64],
+    seen_symbols: HashMap[String, i64],
+}
+
+fn kir_references() -> KirReferences {
+    return KirReferences {
+        types: Vec[TypeId].new(), symbols: Vec[SymbolId].new(),
+        seen_types: HashMap[String, i64].new(), seen_symbols: HashMap[String, i64].new(),
+    }
+}
+
+fn kir_ref_symbol(refs: KirReferences, symbol: SymbolId) {
+    if symbol.namespace == 0 { return }
+    let key = kir_symbol_key(symbol)
+    if refs.seen_symbols.contains(key) { return }
+    let _visited = refs.seen_symbols.insert(key, 1)
+    refs.symbols.push(symbol)
+}
+
+fn kir_ref_type(mod: KirModule, refs: KirReferences, id: TypeId) {
+    if str_eq(id.key, "") || refs.seen_types.contains(id.key) { return }
+    let _visited = refs.seen_types.insert(id.key, 1)
+    refs.types.push(id)
+    let ty = kir_get_type(mod.types, id)
+    kir_ref_symbol(refs, ty.symbol)
+    kir_ref_type(mod, refs, ty.representation)
+    kir_ref_types(mod, refs, ty.args)
+    kir_ref_fields(mod, refs, ty.fields)
+    let mut i = 0
+    while i < ty.variants.len() {
+        kir_ref_fields(mod, refs, ty.variants.index_get(i).fields)
+        i += 1
+    }
+}
+
+fn kir_ref_types(mod: KirModule, refs: KirReferences, ids: Vec[TypeId]) {
+    let mut i = 0
+    while i < ids.len() {
+        kir_ref_type(mod, refs, ids.index_get(i))
+        i += 1
+    }
+}
+
+fn kir_ref_fields(mod: KirModule, refs: KirReferences, fields: Vec[KirField]) {
+    let mut i = 0
+    while i < fields.len() {
+        kir_ref_type(mod, refs, fields.index_get(i).ty)
+        i += 1
+    }
+}
+
+fn kir_ref_signature(mod: KirModule, refs: KirReferences, sig: KirSignature) {
+    kir_ref_type(mod, refs, sig.result)
+    kir_ref_types(mod, refs, sig.params)
+    kir_ref_types(mod, refs, sig.abi.result.pieces)
+    let mut i = 0
+    while i < sig.abi.params.len() {
+        kir_ref_types(mod, refs, sig.abi.params.index_get(i).pieces)
+        i += 1
+    }
+}
+
+fn kir_ref_decl(mod: KirModule, refs: KirReferences, decl: KirDecl) {
+    if decl.kind == KIR_DECL_GLOBAL || decl.kind == KIR_DECL_TYPE {
+        kir_ref_type(mod, refs, decl.ty)
+    } else if kir_callable(decl) {
+        kir_ref_signature(mod, refs, decl.signature)
+    } else {
+        let mut i = 0
+        while i < decl.methods.len() {
+            kir_ref_signature(mod, refs, decl.methods.index_get(i).signature)
+            i += 1
+        }
+    }
+}
+
+fn kir_ref_operands(mod: KirModule, refs: KirReferences, args: Vec[KirOperand]) {
+    let mut i = 0
+    while i < args.len() {
+        kir_ref_type(mod, refs, args.index_get(i).ty)
+        i += 1
+    }
+}
+
+fn kir_ref_body(mod: KirModule, refs: KirReferences, cfg: KirCfg) {
+    let mut i = 0
+    while i < cfg.values.len() {
+        kir_ref_type(mod, refs, cfg.values.index_get(i).ty)
+        i += 1
+    }
+    i = 0
+    while i < cfg.cleanups.len() {
+        let action = cfg.cleanups.index_get(i)
+        kir_ref_symbol(refs, action.callee)
+        kir_ref_operands(mod, refs, action.captures)
+        i += 1
+    }
+    i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        let mut j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            kir_ref_symbol(refs, inst.symbol)
+            kir_ref_type(mod, refs, inst.subject)
+            kir_ref_operands(mod, refs, inst.operands)
+            j += 1
+        }
+        kir_ref_type(mod, refs, block.term.value.ty)
+        j = 0
+        while j < kir_edge_count(block.term) {
+            kir_ref_operands(mod, refs, kir_edge_at(block.term, j).arguments)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn kir_ref_definition(program: KirProgram, refs: KirReferences, decl: KirDecl) {
+    let mod = program.module
+    kir_ref_decl(mod, refs, decl)
+    if decl.kind == KIR_DECL_GLOBAL { kir_ref_symbol(refs, decl.bridge_address) }
+    if decl.kind != KIR_DECL_FUNCTION { return }
+    let cfg = program.bodies.index_get(kir_body_slot(program, decl.symbol)).cfg
+    kir_ref_body(mod, refs, cfg)
+    let mut i = 0
+    while i < decl.catches.len() {
+        kir_ref_type(mod, refs, decl.catches.index_get(i).union_type)
+        i += 1
+    }
+}
+
+// Follow ABI references transitively. A dyn-trait parameter can introduce
+// method signature types that are absent from the function's own ABI.
+fn kir_ref_abi_closure(mod: KirModule, refs: KirReferences) {
+    let mut i = 0
+    while i < refs.symbols.len() {
+        let slot = kir_decl_slot(mod, refs.symbols.index_get(i))
+        kir_ref_decl(mod, refs, mod.declarations.index_get(slot))
+        i += 1
+    }
+}
+
+fn kir_symbol_order(symbols: Vec[SymbolId]) -> Vec[i64] {
+    let keys = Vec[String].with_capacity(symbols.len())
+    let mut i = 0
+    while i < symbols.len() {
+        keys.push(kir_symbol_key(symbols.index_get(i)))
+        i += 1
+    }
+    return kir_key_order(keys)
+}
+
+fn kir_is_definition(decl: KirDecl) -> bool {
+    return decl.kind == KIR_DECL_FUNCTION ||
+        (decl.kind == KIR_DECL_GLOBAL && decl.linkage != KIR_LINK_EXTERNAL)
+}
+
+// Keep internal-linkage definitions in the same unit as all users. The
+// component root is always the least stable symbol identity in the group.
+fn kir_cgu_root(parents: Vec[i64], id: i64) -> i64 {
+    let mut root = id
+    while parents.index_get(root) != root {
+        root = parents.index_get(root)
+    }
+    let mut cursor = id
+    while parents.index_get(cursor) != root {
+        let next = parents.index_get(cursor)
+        let _compressed = parents.set(cursor, root)
+        cursor = next
+    }
+    return root
+}
+
+fn kir_cgu_union(parents: Vec[i64], left: i64, right: i64) {
+    let a = kir_cgu_root(parents, left)
+    let b = kir_cgu_root(parents, right)
+    if a != b {
+        let child = if a < b { b } else { a }
+        let parent = if a < b { a } else { b }
+        let _merged = parents.set(child, parent)
+    }
+}
+
+fn kir_hex_digit(byte: i64) -> i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    return -1
+}
+
+fn kir_cgu_bucket(symbol: SymbolId, partitions: i64) -> i64 {
+    let key = kir_symbol_key(symbol)
+    let mut hash: u64 = 14695981039346656037
+    let mut i = 0
+    while i < str_len(key) {
+        hash = (hash ^ (str_at(key, i) as u64)).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return (hash % (partitions as u64)) as i64
+}
+
+fn kir_partition_cgus(verified: KirVerified, requested: i64) -> Result[Vec[KirCgu], String] {
+    if requested <= 0 { return Err("CGU partition count must be positive") }
+    let program = verified.program
+    let mod = program.module
+    let order = kir_decl_order(mod)
+    let definitions = Vec[KirDecl].new()
+    let ordinal = kir_fill_i64(mod.declarations.len(), -1)
+    let parents = Vec[i64].new()
+    let mut i = 0
+    while i < order.len() {
+        let slot = order.index_get(i)
+        let decl = mod.declarations.index_get(slot)
+        if kir_is_definition(decl) {
+            let _assigned = ordinal.set(slot, definitions.len())
+            parents.push(definitions.len())
+            definitions.push(decl)
+        }
+        i += 1
+    }
+    let partitions = if requested < definitions.len() { requested } else { definitions.len() }
+    let units = Vec[KirCgu].new()
+    i = 0
+    while i < partitions {
+        units.push(KirCgu { index: i, partitions: partitions, definitions: Vec[SymbolId].new() })
+        i += 1
+    }
+    i = 0
+    while i < definitions.len() {
+        let refs = kir_references()
+        kir_ref_definition(program, refs, definitions.index_get(i))
+        let mut j = 0
+        while j < refs.symbols.len() {
+            let slot = kir_decl_slot(mod, refs.symbols.index_get(j))
+            let target = ordinal.index_get(slot)
+            if target >= 0 && mod.declarations.index_get(slot).linkage == KIR_LINK_LOCAL {
+                kir_cgu_union(parents, i, target)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let buckets = kir_fill_i64(definitions.len(), -1)
+    i = 0
+    while i < definitions.len() {
+        let root = kir_cgu_root(parents, i)
+        let mut bucket = buckets.index_get(root)
+        if bucket < 0 {
+            bucket = kir_cgu_bucket(definitions.index_get(root).symbol, partitions)
+            let _chosen = buckets.set(root, bucket)
+        }
+        units.index_get(bucket).definitions.push(definitions.index_get(i).symbol)
+        i += 1
+    }
+    let nonempty = Vec[KirCgu].new()
+    i = 0
+    while i < units.len() {
+        let unit = units.index_get(i)
+        if unit.definitions.len() > 0 { nonempty.push(unit) }
+        i += 1
+    }
+    return Ok(nonempty)
+}
+
+fn kir_digest_valid(value: String) -> bool {
+    if str_len(value) != 64 { return false }
+    let mut i = 0
+    while i < 64 {
+        if kir_hex_digit(str_at(value, i)) < 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+// The same SHA-256 round schedule as std.crypto, applied directly to the
+// encoder's byte vector so the Bridge needs no additional foreign ABI.
+fn kir_sha256_constant(round: i64) -> u32 {
+    return match round {
+        0 => 0x428a2f98,
+        1 => 0x71374491,
+        2 => 0xb5c0fbcf,
+        3 => 0xe9b5dba5,
+        4 => 0x3956c25b,
+        5 => 0x59f111f1,
+        6 => 0x923f82a4,
+        7 => 0xab1c5ed5,
+        8 => 0xd807aa98,
+        9 => 0x12835b01,
+        10 => 0x243185be,
+        11 => 0x550c7dc3,
+        12 => 0x72be5d74,
+        13 => 0x80deb1fe,
+        14 => 0x9bdc06a7,
+        15 => 0xc19bf174,
+        16 => 0xe49b69c1,
+        17 => 0xefbe4786,
+        18 => 0x0fc19dc6,
+        19 => 0x240ca1cc,
+        20 => 0x2de92c6f,
+        21 => 0x4a7484aa,
+        22 => 0x5cb0a9dc,
+        23 => 0x76f988da,
+        24 => 0x983e5152,
+        25 => 0xa831c66d,
+        26 => 0xb00327c8,
+        27 => 0xbf597fc7,
+        28 => 0xc6e00bf3,
+        29 => 0xd5a79147,
+        30 => 0x06ca6351,
+        31 => 0x14292967,
+        32 => 0x27b70a85,
+        33 => 0x2e1b2138,
+        34 => 0x4d2c6dfc,
+        35 => 0x53380d13,
+        36 => 0x650a7354,
+        37 => 0x766a0abb,
+        38 => 0x81c2c92e,
+        39 => 0x92722c85,
+        40 => 0xa2bfe8a1,
+        41 => 0xa81a664b,
+        42 => 0xc24b8b70,
+        43 => 0xc76c51a3,
+        44 => 0xd192e819,
+        45 => 0xd6990624,
+        46 => 0xf40e3585,
+        47 => 0x106aa070,
+        48 => 0x19a4c116,
+        49 => 0x1e376c08,
+        50 => 0x2748774c,
+        51 => 0x34b0bcb5,
+        52 => 0x391c0cb3,
+        53 => 0x4ed8aa4a,
+        54 => 0x5b9cca4f,
+        55 => 0x682e6ff3,
+        56 => 0x748f82ee,
+        57 => 0x78a5636f,
+        58 => 0x84c87814,
+        59 => 0x8cc70208,
+        60 => 0x90befffa,
+        61 => 0xa4506ceb,
+        62 => 0xbef9a3f7,
+        _ => 0xc67178f2,
+    }
+}
+
+fn kir_rotr(value: u32, bits: u32) -> u32 {
+    return (value >> bits) | (value << (32 - bits))
+}
+
+fn kir_sha256_block(state: Vec[u32], schedule: Vec[u32]) {
+    let mut a = state.index_get(0)
+    let mut b = state.index_get(1)
+    let mut c = state.index_get(2)
+    let mut d = state.index_get(3)
+    let mut e = state.index_get(4)
+    let mut f = state.index_get(5)
+    let mut g = state.index_get(6)
+    let mut h = state.index_get(7)
+    let mut i = 0
+    while i < 64 {
+        let slot = i % 16
+        let mut word = schedule.index_get(slot)
+        if i >= 16 {
+            let x = schedule.index_get((slot + 1) % 16)
+            let y = schedule.index_get((slot + 14) % 16)
+            let small0 = kir_rotr(x, 7) ^ kir_rotr(x, 18) ^ (x >> 3)
+            let small1 = kir_rotr(y, 17) ^ kir_rotr(y, 19) ^ (y >> 10)
+            word = word.wrapping_add(small0).wrapping_add(schedule.index_get((slot + 9) % 16)).wrapping_add(small1)
+            let _updated = schedule.set(slot, word)
+        }
+        let large1 = kir_rotr(e, 6) ^ kir_rotr(e, 11) ^ kir_rotr(e, 25)
+        let choose = (e & f) ^ (~e & g)
+        let first = h.wrapping_add(large1).wrapping_add(choose).wrapping_add(kir_sha256_constant(i)).wrapping_add(word)
+        let large0 = kir_rotr(a, 2) ^ kir_rotr(a, 13) ^ kir_rotr(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let second = large0.wrapping_add(majority)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(first)
+        d = c
+        c = b
+        b = a
+        a = first.wrapping_add(second)
+        i += 1
+    }
+    let _a = state.set(0, state.index_get(0).wrapping_add(a))
+    let _b = state.set(1, state.index_get(1).wrapping_add(b))
+    let _c = state.set(2, state.index_get(2).wrapping_add(c))
+    let _d = state.set(3, state.index_get(3).wrapping_add(d))
+    let _e = state.set(4, state.index_get(4).wrapping_add(e))
+    let _f = state.set(5, state.index_get(5).wrapping_add(f))
+    let _g = state.set(6, state.index_get(6).wrapping_add(g))
+    let _h = state.set(7, state.index_get(7).wrapping_add(h))
+}
+
+fn kir_hash_binary(encoded: Vec[u8]) -> String {
+    let state = Vec[u32].with_capacity(8)
+    state.push(0x6a09e667)
+    state.push(0xbb67ae85)
+    state.push(0x3c6ef372)
+    state.push(0xa54ff53a)
+    state.push(0x510e527f)
+    state.push(0x9b05688c)
+    state.push(0x1f83d9ab)
+    state.push(0x5be0cd19)
+    let schedule = Vec[u32].with_capacity(16)
+    let mut i = 0
+    while i < 16 {
+        schedule.push(0)
+        i += 1
+    }
+    let length = encoded.len()
+    let bits = (length as u64) << 3
+    let blocks = length / 64 + (if length % 64 < 56 { 1 } else { 2 })
+    let mut block = 0
+    while block < blocks {
+        i = 0
+        while i < 16 {
+            let mut word: u32 = 0
+            let mut j = 0
+            while j < 4 {
+                let byte_index = i * 4 + j
+                let offset = block * 64 + byte_index
+                let byte = if offset < length { encoded.index_get(offset) }
+                    else if offset == length { 128 as u8 }
+                    else if block + 1 == blocks && byte_index >= 56 {
+                        (bits >> (((63 - byte_index) * 8) as u64)) as u8
+                    } else { 0 as u8 }
+                word = (word << 8) | (byte as u32)
+                j += 1
+            }
+            let _loaded = schedule.set(i, word)
+            i += 1
+        }
+        kir_sha256_block(state, schedule)
+        block += 1
+    }
+    let out = buf_new()
+    i = 0
+    while i < state.len() {
+        let word = state.index_get(i)
+        let mut shift = 28
+        while shift >= 0 {
+            let digit = ((word >> (shift as u32)) & 15) as i64
+            buf_push_byte(out, if digit < 10 { digit + 48 } else { digit + 87 })
+            shift -= 4
+        }
+        i += 1
+    }
+    state.destroy()
+    schedule.destroy()
+    return buf_as_str(out)
+}
+
+fn kir_enc_ref_abis(enc: KirEncoder, mod: KirModule, refs: KirReferences) {
+    kir_ref_abi_closure(mod, refs)
+    kir_enc_types(enc, mod.types, refs.types)
+    let order = kir_symbol_order(refs.symbols)
+    kir_enc_count(enc, order.len())
+    let mut i = 0
+    while i < order.len() {
+        let symbol = refs.symbols.index_get(order.index_get(i))
+        kir_enc_decl_abi(enc, mod.declarations.index_get(kir_decl_slot(mod, symbol)))
+        i += 1
+    }
+}
+
+fn kir_abi_fingerprint(verified: KirVerified, symbol: SymbolId) -> Result[String, String] {
+    let mod = verified.program.module
+    if kir_decl_slot(mod, symbol) < 0 { return Err("unknown Kovar IR ABI symbol") }
+    let refs = kir_references()
+    kir_ref_symbol(refs, symbol)
+    let enc = kir_encoder(false, "")
+    kir_enc_header(enc, "kovar_kir_abi")
+    kir_enc_target(enc, mod.target)
+    kir_enc_symbol(enc, symbol)
+    kir_enc_ref_abis(enc, mod, refs)
+    let digest = kir_hash_binary(enc.bytes)
+    enc.bytes.destroy()
+    return Ok(digest)
+}
+
+// A producer records this fingerprint only for a body actually imported by
+// the unit's optimization pipeline. Its ABI closure covers helper signatures
+// and layouts used inside the imported body.
+fn kir_imported_body(verified: KirVerified, symbol: SymbolId, debug: bool, root: String) -> Result[KirImportedBody, String] {
+    let program = verified.program
+    let mod = program.module
+    let slot = kir_decl_slot(mod, symbol)
+    if slot < 0 || mod.declarations.index_get(slot).kind != KIR_DECL_FUNCTION {
+        return Err("unknown Kovar IR body for import")
+    }
+    let abi = try kir_abi_fingerprint(verified, symbol)
+    let decl = mod.declarations.index_get(slot)
+    let refs = kir_references()
+    kir_ref_definition(program, refs, decl)
+    let enc = kir_encoder(debug, root)
+    kir_enc_header(enc, "kovar_kir_import")
+    kir_enc_target(enc, mod.target)
+    kir_enc_definition(enc, program, decl)
+    kir_enc_ref_abis(enc, mod, refs)
+    let digest = kir_hash_binary(enc.bytes)
+    enc.bytes.destroy()
+    return Ok(KirImportedBody { symbol: symbol, abi_fingerprint: abi, body_fingerprint: digest })
+}
+
+fn kir_enc_cgu_options(enc: KirEncoder, options: Vec[KirCguOption]) -> bool {
+    let keys = Vec[String].with_capacity(options.len())
+    let mut i = 0
+    while i < options.len() {
+        keys.push(options.index_get(i).name)
+        i += 1
+    }
+    let order = kir_key_order(keys)
+    kir_enc_count(enc, order.len())
+    i = 0
+    let mut previous = ""
+    while i < order.len() {
+        let option = options.index_get(order.index_get(i))
+        if str_eq(option.name, "") || str_eq(option.name, previous) { return false }
+        kir_enc_string(enc, option.name)
+        kir_enc_string(enc, option.value)
+        previous = option.name
+        i += 1
+    }
+    return true
+}
+
+fn kir_enc_debug_sources(enc: KirEncoder, config: KirCguConfig) -> bool {
+    if !enc.debug { return true }
+    kir_enc_string(enc, kir_debug_path(config.compilation_directory, enc.source_root))
+    let keys = Vec[String].with_capacity(config.sources.len())
+    let mut i = 0
+    while i < config.sources.len() {
+        keys.push(kir_debug_path(config.sources.index_get(i).path, enc.source_root))
+        i += 1
+    }
+    let order = kir_key_order(keys)
+    kir_enc_count(enc, order.len())
+    i = 0
+    let mut previous = ""
+    while i < order.len() {
+        let index = order.index_get(i)
+        let path = keys.index_get(index)
+        let checksum = config.sources.index_get(index).checksum
+        if str_eq(path, "") || str_eq(path, previous) || !kir_digest_valid(checksum) { return false }
+        kir_enc_string(enc, path)
+        kir_enc_string(enc, checksum)
+        previous = path
+        i += 1
+    }
+    return true
+}
+
+fn kir_enc_imports(enc: KirEncoder, imports: Vec[KirImportedBody]) -> bool {
+    let symbols = Vec[SymbolId].with_capacity(imports.len())
+    let mut i = 0
+    while i < imports.len() {
+        symbols.push(imports.index_get(i).symbol)
+        i += 1
+    }
+    let order = kir_symbol_order(symbols)
+    kir_enc_count(enc, order.len())
+    i = 0
+    let mut previous = SymbolId {}
+    while i < order.len() {
+        let entry = imports.index_get(order.index_get(i))
+        if !kir_symbol_valid(entry.symbol) || entry.symbol.namespace != KIR_SYMBOL_VALUE ||
+            kir_symbol_eq(previous, entry.symbol) || !kir_digest_valid(entry.abi_fingerprint) ||
+            !kir_digest_valid(entry.body_fingerprint) { return false }
+        kir_enc_symbol(enc, entry.symbol)
+        kir_enc_string(enc, entry.abi_fingerprint)
+        kir_enc_string(enc, entry.body_fingerprint)
+        previous = entry.symbol
+        i += 1
+    }
+    return true
+}
+
+fn kir_enc_unit(enc: KirEncoder, program: KirProgram, unit: KirCgu) -> bool {
+    let mod = program.module
+    let refs = kir_references()
+    let order = kir_symbol_order(unit.definitions)
+    let owned = HashMap[String, i64].new()
+    kir_enc_count(enc, order.len())
+    let mut i = 0
+    while i < order.len() {
+        let symbol = unit.definitions.index_get(order.index_get(i))
+        let slot = kir_decl_slot(mod, symbol)
+        let key = kir_symbol_key(symbol)
+        if slot < 0 || owned.contains(key) || !kir_is_definition(mod.declarations.index_get(slot)) { return false }
+        let _recorded = owned.insert(key, 1)
+        let decl = mod.declarations.index_get(slot)
+        kir_enc_definition(enc, program, decl)
+        kir_ref_definition(program, refs, decl)
+        i += 1
+    }
+    i = 0
+    while i < refs.symbols.len() {
+        let symbol = refs.symbols.index_get(i)
+        let decl = mod.declarations.index_get(kir_decl_slot(mod, symbol))
+        if kir_is_definition(decl) && decl.linkage == KIR_LINK_LOCAL &&
+            !owned.contains(kir_symbol_key(symbol)) { return false }
+        i += 1
+    }
+    kir_enc_ref_abis(enc, mod, refs)
+    return true
+}
+
+// SHA-256 over the versioned typed encoding, including the complete ABI
+// closure and import manifest. The caller supplies the effective options
+// after defaults and target feature selection have been resolved.
+fn kir_cgu_cache_key(verified: KirVerified, unit: KirCgu, config: KirCguConfig,
+    imports: Vec[KirImportedBody]) -> Result[String, String] {
+    if unit.index < 0 || unit.index >= unit.partitions || unit.definitions.len() == 0 ||
+        str_eq(config.toolchain, "") || str_eq(config.pipeline, "") {
+        return Err("invalid Kovar IR CGU or toolchain configuration")
+    }
+    let program = verified.program
+    let mod = program.module
+    let enc = kir_encoder(!str_eq(config.debug_format, ""), config.source_root)
+    kir_enc_header(enc, "kovar_cgu_key")
+    kir_enc_count(enc, KIR_CGU_KEY_VERSION)
+    kir_enc_string(enc, mod.package_name)
+    kir_enc_target(enc, mod.target)
+    kir_enc_count(enc, unit.index)
+    kir_enc_count(enc, unit.partitions)
+    kir_enc_string(enc, config.toolchain)
+    kir_enc_string(enc, config.pipeline)
+    kir_enc_string(enc, config.debug_format)
+    if !kir_enc_cgu_options(enc, config.options) || !kir_enc_debug_sources(enc, config) ||
+        !kir_enc_imports(enc, imports) || !kir_enc_unit(enc, program, unit) {
+        enc.bytes.destroy()
+        return Err("invalid CGU definitions, artifact options, debug inputs, or body imports")
+    }
+    let key = kir_hash_binary(enc.bytes)
+    enc.bytes.destroy()
+    return Ok(key)
+}
