@@ -252,6 +252,7 @@ class VCSchemaTests(unittest.TestCase):
             ],
             goal=goal,
         )
+        consumer["premises"].append({**dependency["premises"][0], "id": "guard"})
         checked = validate_vc(consumer, proof_registry=registry)
         self.assertEqual(checked.premises[0].ref, "proof_bound")
 
@@ -577,6 +578,7 @@ class Z3BackendTests(unittest.TestCase):
             ],
             goal=["le", ["v", "i"], ["v", "len"]],
         )
+        vc["origin"]["complete"] = True
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "no_witness_within_bound")
         self.assertEqual(result_exit_code(result["status"]), 0)
@@ -597,6 +599,7 @@ class Z3BackendTests(unittest.TestCase):
             ],
             goal=["lt", ["v", "i"], ["int", "0"]],
         )
+        vc["origin"]["complete"] = True
         result, _ = self.check(vc)
         self.assertEqual(result["status"], "witness")
         self.assertEqual(result_exit_code(result["status"]), 1)
