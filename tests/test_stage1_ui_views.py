@@ -3,8 +3,12 @@ import os
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.request import urlopen
 
 
 COMPILER = Path(sys.argv[1]).resolve()
@@ -401,6 +405,53 @@ import x.ui
     assert read_units() == {"page": before["page"]}
 
 
+def check_bare_view_refresh(temp):
+    project = temp / "bare-view-refresh"
+    project.mkdir()
+    source = project / "main.keel"
+    before = """import x.ui.{view, Text, TextProps, UiNode, Rx}
+
+@view fn page() -> UiNode {
+    return Text(TextProps { text: Rx.const("bare view before") })
+}
+"""
+    source.write_text(before)
+    with subprocess.Popen([COMPILER, "ui", "dev", project, "--agent-stream"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        line = Queue()
+        reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
+        reader.start()
+        try:
+            ready = json.loads(line.get(timeout=30))
+            assert ready["event"] == "dev_ready", ready
+            url = f"http://127.0.0.1:{ready['port']}/"
+
+            def html():
+                with urlopen(url, timeout=3) as response:
+                    return response.read()
+
+            assert b"bare view before" in html()
+            edited = source.with_suffix(".new")
+            edited.write_text(before.replace("bare view before", "bare view after"))
+            edited.replace(source)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if b"bare view after" in html():
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("bare view body edit did not publish a Fast Refresh patch")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+            reader.join(timeout=5)
+
+
 def check_independent_preview_state(temp):
     project = temp / "independent-state"
     project.mkdir()
@@ -523,6 +574,7 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_call_spans(temp)
     check_diagnostics()
     check_child_contract(temp)
+    check_bare_view_refresh(temp)
     check_independent_preview_state(temp)
     check_reactive_fields(temp)
     check_each(temp)

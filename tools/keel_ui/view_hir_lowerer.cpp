@@ -863,6 +863,8 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;
+            if (annotation(function, "x.ui.view")->at("name").text() == "view")
+                result.bare_view_functions.emplace_back(function.at("file").text(), function.at("name").text());
             InitialViewValues values;
             auto unit = Lowerer(analysis, function, result.diagnostics, values).lower();
             if (!values.fields.empty()) result.initial_values.emplace(unit.view_id, std::move(values));

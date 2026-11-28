@@ -179,7 +179,9 @@ char closing_delimiter(std::string_view token) {
     return 0;
 }
 
-SourceShape source_shape(std::string_view source) {
+using ViewNames = WorkspaceWatcher::ResolvedViews::mapped_type;
+
+SourceShape source_shape(std::string_view source, const ViewNames& resolved_views) {
     const auto tokens = tokenize(source);
     const auto count = tokens.size();
     std::vector<size_t> ends(count, count);
@@ -208,6 +210,7 @@ SourceShape source_shape(std::string_view source) {
         }
         const auto start = i;
         bool view = false;
+        bool bare_view = false;
         bool pure = false;
         bool ordinary = true;
         while (at(i) == "@" || at(i) == "pub" || at(i) == "comptime") {
@@ -220,13 +223,16 @@ SourceShape source_shape(std::string_view source) {
                 at(first + 2) == "ui" && at(first + 4) == "view";
             view |= ui_view;
             const auto annotation = i == first + 1 ? at(first) : std::string_view{};
+            bare_view |= annotation == "view";
             pure |= annotation == "pure";
-            ordinary &= ui_view || annotation == "pure" || annotation == "no_alloc" || annotation == "no_suspend";
+            ordinary &= ui_view || annotation == "view" || annotation == "pure" ||
+                annotation == "no_alloc" || annotation == "no_suspend";
             if (at(i) == "(") i = next(i);
             while (at(i) == ";") ++i;
         }
         const auto keyword = at(i);
         const auto name = at(i + 1);
+        const bool is_view = view || (bare_view && resolved_views.contains(name));
         size_t body = i;
         while (body < count && at(body) != "{" && at(body) != ";") body = next(body);
         const bool has_body = at(body) == "{";
@@ -271,7 +277,7 @@ SourceShape source_shape(std::string_view source) {
                 throw std::runtime_error("duplicate struct");
         }
 
-        if (has_body && keyword == "fn" && ordinary && (view || (pure && style))) {
+        if (has_body && keyword == "fn" && ordinary && (is_view || (!bare_view && pure && style))) {
             if (!shape.views.emplace(name, Tokens(tokens.begin() + body + 1, tokens.begin() + end - 1)).second)
                 throw std::runtime_error("duplicate view or style function");
             shape.logic.insert(shape.logic.end(), tokens.begin() + start, tokens.begin() + body + 1);
@@ -284,11 +290,15 @@ SourceShape source_shape(std::string_view source) {
     return shape;
 }
 
-void classify_source(WorkspaceEdit& edit, std::string_view previous) {
+void classify_source(WorkspaceEdit& edit, std::string_view previous,
+                     const WorkspaceWatcher::ResolvedViews& resolved) {
     edit.kind = WorkspaceEditKind::Logic;
     try {
-        const auto before = source_shape(previous);
-        const auto after = source_shape(edit.contents ? std::string_view(*edit.contents) : std::string_view{});
+        static const ViewNames none;
+        const auto found = resolved.find(edit.path);
+        const auto& views = found == resolved.end() ? none : found->second;
+        const auto before = source_shape(previous, views);
+        const auto after = source_shape(edit.contents ? std::string_view(*edit.contents) : std::string_view{}, views);
         if (before.layouts != after.layouts) {
             edit.kind = WorkspaceEditKind::StateLayout;
         } else if (before.logic == after.logic) {
@@ -332,6 +342,7 @@ struct WorkspaceWatcher::Impl {
 
     fs::path workspace;
     std::map<fs::path, DevCompileTarget> packages;
+    ResolvedViews resolved_views;
     std::map<fs::path, File> accepted;
     std::map<fs::path, File> observed;
     std::vector<WorkspaceEdit> edits;
@@ -365,6 +376,10 @@ WorkspaceWatcher::WorkspaceWatcher(fs::path workspace, std::vector<DevPackageRoo
 WorkspaceWatcher::~WorkspaceWatcher() = default;
 WorkspaceWatcher::WorkspaceWatcher(WorkspaceWatcher&&) noexcept = default;
 WorkspaceWatcher& WorkspaceWatcher::operator=(WorkspaceWatcher&&) noexcept = default;
+
+void WorkspaceWatcher::set_resolved_views(ResolvedViews views) {
+    impl_->resolved_views = std::move(views);
+}
 
 const std::vector<WorkspaceEdit>& WorkspaceWatcher::scan() {
     auto& state = *impl_;
@@ -400,14 +415,14 @@ const std::vector<WorkspaceEdit>& WorkspaceWatcher::scan() {
         WorkspaceEdit edit{relative, target, WorkspaceEditKind::ViewHir, *contents, {}};
         if (!hir) {
             classify_source(edit, previous != state.accepted.end() ?
-                                      std::string_view(*previous->second.contents) : std::string_view{});
+                std::string_view(*previous->second.contents) : std::string_view{}, state.resolved_views);
         }
         state.edits.push_back(std::move(edit));
     }
     for (const auto& [path, file] : state.accepted) {
         if (state.observed.contains(path)) continue;
         WorkspaceEdit edit{path, *file.target, WorkspaceEditKind::ViewHir, std::nullopt, {}};
-        if (!is_hir(path)) classify_source(edit, *file.contents);
+        if (!is_hir(path)) classify_source(edit, *file.contents, state.resolved_views);
         state.edits.push_back(std::move(edit));
     }
     std::ranges::sort(state.edits, {}, &WorkspaceEdit::path);

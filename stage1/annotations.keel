@@ -315,6 +315,19 @@ fn parse_decl_prefix(st: CompilerState) -> i64 {
     return parse_annotation_prefix(st, "")
 }
 
+fn annotation_import_package(st: CompilerState, name: String, pos: i64) -> String {
+    let module = token_package(st, pos)
+    let mut i = 0
+    while i < ivec_len(st.annotation_import_modules) {
+        if ivec_get(st.annotation_import_modules, i) == module &&
+            str_eq(svec_get(st.annotation_import_names, i), name) {
+            return svec_get(st.annotation_import_packages, i)
+        }
+        i += 1
+    }
+    return ""
+}
+
 fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
     let mut flags: i64 = 0
     if consume_kw(st, "pub") { flags = 16 }
@@ -344,7 +357,8 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
-        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
+            str_eq(annotation_import_package(st, name, pos), "") {
             report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
         }
         i += 1
@@ -369,6 +383,14 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+            let imported = annotation_import_package(st, name, pos)
+            if read_state_cell(st.annotation_name_pass) == 0 {
+                validate_schema_application(st, records, i, subject, target, imported)
+            }
+            i += 1
+            continue
+        }
         let intrinsic: i64 = annotation_flag(name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
@@ -383,7 +405,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
             // checked by its producer. Its schema need not be imported here.
             let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
             if read_state_cell(st.annotation_name_pass) == 0 && !metadata_marker {
-                validate_schema_application(st, records, i, subject, target)
+                validate_schema_application(st, records, i, subject, target, "")
             }
         } else if annotation_conflict(st, records, i, name) {
             report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" ++ name ++ "`")
@@ -440,7 +462,8 @@ fn skip_inactive_declaration(st: CompilerState) {
     }
 }
 
-fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String) {
+fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String,
+                               imported: String) {
     let entry: i64 = ivec_get(records, index)
     let pos: i64 = ivec_get(entry, 0)
     let name: String = annotation_name(entry)
@@ -452,7 +475,9 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
     let flags: i64 = ivec_get(aggregate_entry(st, ty), 7)
     let visible: bool = has_decl_flag(flags, 16) ||
         same_package(st, token_package(st, subject), token_package(st, declaration))
-    let qualified: bool = qualifier < 0 || str_eq(str_slice(name, 0, qualifier), package_name(st, declaration))
+    let pkg = package_name(st, declaration)
+    let qualified: bool = if !str_eq(imported, "") { str_eq(imported, pkg) }
+        else { qualifier < 0 || str_eq(str_slice(name, 0, qualifier), pkg) }
     if ty < 0 || schema == 0 || !visible || !qualified {
         if str_eq(name, "unroll") || str_eq(name, "simd") || str_eq(name, "prefetch") ||
             str_eq(name, "multiversion") {
@@ -472,7 +497,7 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
         let full_name: String = package_name(st, declaration) ++ "." ++ bare
         while i < index {
             let other: String = annotation_name(ivec_get(records, i))
-            if (str_eq(other, bare) && str_eq(annotation_targets(other), "")) ||
+            if (str_eq(other, bare) && (str_eq(annotation_targets(other), "") || !str_eq(imported, ""))) ||
                 str_eq(other, full_name) {
                 report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
                 return

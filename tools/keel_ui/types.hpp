@@ -37,6 +37,7 @@ struct InitialViewValues {
 struct LowerResult {
     std::vector<view_backend::ViewHirUnit> views;
     std::map<uint64_t, InitialViewValues> initial_values;
+    std::vector<std::pair<std::string, std::string>> bare_view_functions; // Analysis file and function name.
     std::string view_hir_jsonl;
     StateCatalogResult state_catalog;
     std::vector<Diagnostic> diagnostics;

@@ -7,8 +7,10 @@
 #include <compare>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -43,11 +45,14 @@ struct WorkspaceEdit {
 // Leave a failed scan unaccepted to retry it.
 class WorkspaceWatcher {
 public:
+    using ResolvedViews = std::map<std::filesystem::path, std::set<std::string, std::less<>>>;
     WorkspaceWatcher(std::filesystem::path workspace, std::vector<DevPackageRoot> packages);
     ~WorkspaceWatcher();
     WorkspaceWatcher(WorkspaceWatcher&&) noexcept;
     WorkspaceWatcher& operator=(WorkspaceWatcher&&) noexcept;
 
+    // Paths are workspace-relative. Identities come from the accepted analysis.
+    void set_resolved_views(ResolvedViews views);
     [[nodiscard]] const std::vector<WorkspaceEdit>& scan();
     void accept() noexcept;
 

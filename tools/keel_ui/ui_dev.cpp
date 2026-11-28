@@ -37,7 +37,9 @@ struct SignalHandlers {
 std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const std::set<fs::path>& entries,
                                           const fs::path& analysis, const dev::DevCompileTarget& target,
                                           const SourceOverlays& overlays = {},
-                                          const std::vector<fs::path>& changed = {}) {
+                                          const std::vector<fs::path>& changed = {},
+                                          dev::WorkspaceWatcher::ResolvedViews* resolved = nullptr,
+                                          const fs::path& workspace = {}) {
     std::map<uint64_t, dev::DevViewInput> views;
     for (const auto& entry : entries) {
         const auto checked = worker.check(entry, analysis, preview_filter, overlays, changed);
@@ -50,6 +52,14 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
             for (const auto& diagnostic : lowered.diagnostics)
                 message += "\n" + diagnostic.code + ": " + diagnostic.message;
             throw std::runtime_error(message);
+        }
+        if (resolved && !lowered.bare_view_functions.empty()) {
+            const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
+            for (auto& [file, name] : lowered.bare_view_functions) {
+                if (file.empty()) continue;
+                const auto path = fs::weakly_canonical(directory / file).lexically_relative(workspace);
+                if (!path.empty()) (*resolved)[path].insert(std::move(name));
+            }
         }
         for (auto& unit : lowered.views) {
             const auto id = unit.view_id;
@@ -121,8 +131,10 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
     }
 
     KeelcAnalysisWorker worker(client);
+    dev::WorkspaceWatcher::ResolvedViews resolved;
     const auto initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
-                                             : lower_views(worker, entries, analysis, target);
+        : lower_views(worker, entries, analysis, target, {}, {}, &resolved, workspace);
+    watcher.set_resolved_views(std::move(resolved));
 
     using dev::JsonValue;
     dev::AgentStreamSink stream(1);
