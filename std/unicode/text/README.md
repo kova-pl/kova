@@ -30,8 +30,8 @@ assert_eq(second.cluster.end, 4)
 
 `graphemes(text)` validates UTF-8 and returns a `GraphemeIter` whose `next()`
 returns a `GraphemePart`: one byte-offset cluster plus the cursor for the next
-call. Exhaustion returns `None`. The cursor is O(1) in retained storage and
-the whole input is visited once.
+call. Exhaustion returns `None`. After UTF-8 validation, the cursor retains
+only offsets and cluster-local state; it does not build a code-point buffer.
 
 The segmenter implements UAX #29 extended grapheme clusters, including:
 
