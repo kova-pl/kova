@@ -315,6 +315,55 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
     return Ok(void)
 }
 
+fn check_header_list_limit() -> Result[void, HpackErr] {
+    let mut indexed = HpackDecoder.create_with_header_list_limit(4096, 84)
+    let exact = try indexed.decode(block_from_hex("8282"))
+    assert_eq(exact.len(), 2)
+    exact.destroy()
+    match indexed.decode(block_from_hex("828282")) {
+        Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
+        Ok(headers) => {
+            headers.destroy()
+            assert_eq(0, 1)
+        },
+    }
+    indexed.destroy()
+
+    let mut literals = HpackDecoder.create_with_header_list_limit(4096, 35)
+    let too_large: []String = ["40046162636400", "40016103626364", "4001618300000f", "4200"]
+    for wire in too_large {
+        match literals.decode(block_from_hex(wire)) {
+            Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
+            Ok(headers) => {
+                headers.destroy()
+                assert_eq(0, 1)
+            },
+        }
+        assert_eq(literals.table_len(), 0)
+    }
+    let literal = try literals.decode(block_from_hex("400161026263"))
+    assert_eq(literal.len(), 1)
+    literal.destroy()
+    let dynamic = try literals.decode(block_from_hex("be"))
+    assert_eq(dynamic.len(), 1)
+    dynamic.destroy()
+    literals.destroy()
+
+    let mut huffman = HpackDecoder.create_with_header_list_limit(4096, 37)
+    let decoded = try huffman.decode(block_from_hex("4001618300000f"))
+    let field = decoded.get(0) orelse { return Err(HpackErr.InvalidIndex) }
+    assert_eq(field.value, "0000")
+    decoded.destroy()
+    huffman.destroy()
+
+    let mut zero = HpackDecoder.create_with_header_list_limit(4096, 0)
+    let update_only = try zero.decode(block_from_hex("20"))
+    assert_eq(update_only.len(), 0)
+    update_only.destroy()
+    zero.destroy()
+    return Ok(void)
+}
+
 fn main() {
     check_integer_rejections()
     check_huffman_rejections()
@@ -323,5 +372,6 @@ fn main() {
     check_wrapped_eviction()
     check_encoder_size_updates() catch |_| { assert_eq(0, 1) }
     check_decoder_size_updates() catch |_| { assert_eq(0, 1) }
+    check_header_list_limit() catch |_| { assert_eq(0, 1) }
     println("invalid-encoding corpus PASS")
 }

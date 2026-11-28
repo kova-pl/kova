@@ -15,6 +15,10 @@ This directory validates the Kovar standard-library HPACK package in
   negotiated-max enforcement.
 - Invalid indices, truncated blocks, post-field size updates, and size updates
   above the negotiated limit.
+- Decoded header-list limits for indexed, raw literal, and Huffman-coded fields.
+
+`HpackDecoder.create` defaults to a 64 KiB decoded header-list limit per block.
+`HpackDecoder.create_with_header_list_limit` takes a custom limit in bytes.
 
 ## Run
 

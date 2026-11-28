@@ -109,13 +109,26 @@ pub fn huffman_encode(input: String) -> Result[Bytes, HpackErr] {
 }
 
 pub fn huffman_decode(input: ByteString) -> Result[Bytes, HpackErr] {
+    return huffman_decode_range(input, 0, input.len(), 9223372036854775807)
+}
+
+fn huffman_decode_range(input: ByteString, start: i64, end: i64, max_len: i64)
+-> Result[Bytes, HpackErr] {
     let codes = huffman_codes()
     let lengths = huffman_lengths()
-    let output = Bytes.with_capacity(input.len()) catch |_| { return Err(HpackErr.BufferError) }
+    let encoded_len = end - start
+    // The shortest code is five bits, so the output never grows past this allocation.
+    let bits = encoded_len.checked_mul(8)
+    let max_symbols = match bits {
+        Some(count) => count / 5,
+        None => max_len,
+    }
+    let capacity = if max_symbols < max_len { max_symbols } else { max_len }
+    let output = Bytes.with_capacity(capacity) catch |_| { return Err(HpackErr.BufferError) }
     let mut code = 0
     let mut code_len = 0
-    let mut offset = 0
-    while offset < input.len() {
+    let mut offset = start
+    while offset < end {
         let byte = (input.at(offset) orelse {
             output.destroy()
             return Err(HpackErr.Truncated)
@@ -144,6 +157,10 @@ pub fn huffman_decode(input: ByteString) -> Result[Bytes, HpackErr] {
                 return Err(HpackErr.InvalidHuffman)
             }
             if found >= 0 {
+                if output.len() == max_len {
+                    output.destroy()
+                    return Err(HpackErr.HeaderListTooLarge)
+                }
                 huffman_push(output, found) catch |error| {
                     output.destroy()
                     return Err(error)

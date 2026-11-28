@@ -5,6 +5,9 @@ package std.http.hpack
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
+import std.text.{byte_len}
+
+pub const DEFAULT_MAX_HEADER_LIST_SIZE: i64 = 65536
 
 struct DecodedString {
     text: String,
@@ -19,13 +22,22 @@ struct DecodedLiteral {
 pub struct HpackDecoder {
     table: DynamicTable,
     required_update_max: i64,
+    max_header_list_size: i64,
 }
 
 impl HpackDecoder {
     pub fn create(max_table_size: i64) -> HpackDecoder {
+        return HpackDecoder.create_with_header_list_limit(max_table_size, DEFAULT_MAX_HEADER_LIST_SIZE)
+    }
+
+    // The per-block limit counts 32 bytes plus the name and value bytes of each field.
+    pub fn create_with_header_list_limit(max_table_size: i64, max_header_list_size: i64)
+    -> HpackDecoder {
+        assert_msg(max_header_list_size >= 0, "HPACK header list limit must be non-negative")
         return HpackDecoder {
             table: DynamicTable.create(max_table_size),
             required_update_max: -1,
+            max_header_list_size: max_header_list_size,
         }
     }
 
@@ -47,74 +59,119 @@ impl HpackDecoder {
         return Ok(void)
     }
 
-    fn decode_string(mut self, block: ByteString, offset: i64) -> Result[DecodedString, HpackErr] {
-        if offset < 0 || offset >= block.len() {
-            return Err(HpackErr.Truncated)
-        }
+    fn decode_string(self, block: ByteString, offset: i64, max_len: i64)
+    -> Result[DecodedString, HpackErr] {
         let first = (block.at(offset) orelse { return Err(HpackErr.Truncated) }) as i64
-        let encoded = decode_integer(block, offset, 7) catch |error| { return Err(error) }
+        let encoded = try decode_integer(block, offset, 7)
         if encoded.value > block.len() - encoded.next {
             return Err(HpackErr.Truncated)
         }
 
-        let raw = Bytes.with_capacity(encoded.value) catch |_| { return Err(HpackErr.BufferError) }
-        let mut cursor = encoded.next
         let end = encoded.next + encoded.value
-        while cursor < end {
-            let byte = block.at(cursor) orelse {
-                raw.destroy()
-                return Err(HpackErr.Truncated)
+        let bytes = if (first & 128) != 0 {
+            try huffman_decode_range(block, encoded.next, end, max_len)
+        } else {
+            if encoded.value > max_len {
+                return Err(HpackErr.HeaderListTooLarge)
             }
-            raw.push_byte(byte) catch |_| {
-                raw.destroy()
-                return Err(HpackErr.BufferError)
+            let raw = Bytes.with_capacity(encoded.value) catch |_| { return Err(HpackErr.BufferError) }
+            let mut cursor = encoded.next
+            while cursor < end {
+                let byte = block.at(cursor) orelse {
+                    raw.destroy()
+                    return Err(HpackErr.Truncated)
+                }
+                raw.push_byte(byte) catch |_| {
+                    raw.destroy()
+                    return Err(HpackErr.BufferError)
+                }
+                cursor += 1
             }
-            cursor += 1
+            raw
         }
-
-        if (first & 128) != 0 {
-            let view = ByteString.from_bytes(raw)
-            let decoded = huffman_decode(view) catch |error| {
-                raw.destroy()
-                return Err(error)
-            }
-            raw.destroy()
-            let text = decoded.to_str() catch |_| {
-                decoded.destroy()
-                return Err(HpackErr.InvalidFieldText)
-            }
-            decoded.destroy()
-            return Ok(DecodedString { text: text, next: end })
-        }
-        let text = raw.to_str() catch |_| {
-            raw.destroy()
-            return Err(HpackErr.InvalidFieldText)
-        }
-        raw.destroy()
+        defer { bytes.destroy() }
+        let text = bytes.to_str() catch |_| { return Err(HpackErr.InvalidFieldText) }
         return Ok(DecodedString { text: text, next: end })
     }
 
-    fn decode_literal(mut self, block: ByteString, offset: i64, prefix_bits: i64)
+    fn decode_literal(self, block: ByteString, offset: i64, prefix_bits: i64, remaining: i64)
     -> Result[DecodedLiteral, HpackErr] {
-        let name_index = decode_integer(
-            block,
-            offset,
-            prefix_bits,
-        ) catch |error| { return Err(error) }
+        let name_index = try decode_integer(block, offset, prefix_bits)
         let mut cursor = name_index.next
         let name = if name_index.value == 0 {
-            let literal = self.decode_string(block, cursor) catch |error| { return Err(error) }
+            let literal = try self.decode_string(block, cursor, remaining)
             cursor = literal.next
             literal.text
         } else {
             let resolved = self.table.header(name_index.value) orelse { return Err(HpackErr.InvalidIndex) }
             resolved.name
         }
-        let value = self.decode_string(block, cursor) catch |error| { return Err(error) }
+        let name_size = byte_len(name)
+        if name_size > remaining {
+            return Err(HpackErr.HeaderListTooLarge)
+        }
+        let value = try self.decode_string(block, cursor, remaining - name_size)
         return Ok(DecodedLiteral {
             field: HeaderField { name: name, value: value.text },
             next: value.next,
         })
+    }
+
+    fn decode_fields(mut self, block: ByteString, output: Vec[DecodedHeader]) -> Result[void, HpackErr] {
+        let mut offset = 0
+        let mut remaining = self.max_header_list_size
+        while offset < block.len() {
+            let first = (block.at(offset) orelse { return Err(HpackErr.Truncated) }) as i64
+            if (first & 224) == 32 {
+                if !output.is_empty() {
+                    return Err(HpackErr.InvalidTableSizeUpdate)
+                }
+                let update = try decode_integer(block, offset, 5)
+                if self.required_update_max >= 0 && update.value > self.required_update_max {
+                    return Err(HpackErr.InvalidTableSizeUpdate)
+                }
+                try self.table.set_max_size(update.value)
+                self.required_update_max = -1
+                offset = update.next
+                continue
+            }
+
+            if remaining < 32 {
+                return Err(HpackErr.HeaderListTooLarge)
+            }
+            let mut representation = HeaderRepresentation.Indexed
+            let field = if (first & 128) != 0 {
+                let index = try decode_integer(block, offset, 7)
+                offset = index.next
+                self.table.header(index.value) orelse { return Err(HpackErr.InvalidIndex) }
+            } else {
+                let prefix_bits = if (first & 64) != 0 {
+                    representation = HeaderRepresentation.IncrementalIndexing
+                    6
+                } else {
+                    representation = if (first & 16) != 0 {
+                        HeaderRepresentation.NeverIndexed
+                    } else {
+                        HeaderRepresentation.WithoutIndexing
+                    }
+                    4
+                }
+                let literal = try self.decode_literal(block, offset, prefix_bits, remaining - 32)
+                offset = literal.next
+                literal.field
+            }
+
+            let size = header_field_size(field)
+            if size > remaining {
+                return Err(HpackErr.HeaderListTooLarge)
+            }
+            remaining -= size
+            output.push(DecodedHeader { name: field.name, value: field.value, representation: representation })
+            if representation == HeaderRepresentation.IncrementalIndexing {
+                self.table.add(field)
+            }
+        }
+        return Ok(void)
     }
 
     // Decode one complete header block. Dynamic table size updates are accepted
@@ -127,83 +184,9 @@ impl HpackDecoder {
             }
         }
         let output = Vec[DecodedHeader].create()
-        let mut offset = 0
-        let mut saw_header = false
-        while offset < block.len() {
-            let first = (block.at(offset) orelse {
-                output.destroy()
-                return Err(HpackErr.Truncated)
-            }) as i64
-            if (first & 128) != 0 {
-                let index = decode_integer(block, offset, 7) catch |error| {
-                    output.destroy()
-                    return Err(error)
-                }
-                if index.value == 0 {
-                    output.destroy()
-                    return Err(HpackErr.InvalidIndex)
-                }
-                let field = self.table.header(index.value) orelse {
-                    output.destroy()
-                    return Err(HpackErr.InvalidIndex)
-                }
-                output.push(DecodedHeader {
-                    name: field.name,
-                    value: field.value,
-                    representation: HeaderRepresentation.Indexed,
-                })
-                offset = index.next
-                saw_header = true
-            } else if (first & 64) != 0 {
-                let literal = self.decode_literal(block, offset, 6) catch |error| {
-                    output.destroy()
-                    return Err(error)
-                }
-                output.push(DecodedHeader {
-                    name: literal.field.name,
-                    value: literal.field.value,
-                    representation: HeaderRepresentation.IncrementalIndexing,
-                })
-                self.table.add(literal.field)
-                offset = literal.next
-                saw_header = true
-            } else if (first & 32) != 0 {
-                if saw_header {
-                    output.destroy()
-                    return Err(HpackErr.InvalidTableSizeUpdate)
-                }
-                let update = decode_integer(block, offset, 5) catch |error| {
-                    output.destroy()
-                    return Err(error)
-                }
-                if self.required_update_max >= 0 && update.value > self.required_update_max {
-                    output.destroy()
-                    return Err(HpackErr.InvalidTableSizeUpdate)
-                }
-                self.table.set_max_size(update.value) catch |error| {
-                    output.destroy()
-                    return Err(error)
-                }
-                self.required_update_max = -1
-                offset = update.next
-            } else {
-                let representation = if (first & 16) != 0 {
-                    HeaderRepresentation.NeverIndexed
-                } else {
-                    HeaderRepresentation.WithoutIndexing
-                }
-                let literal = self.decode_literal(block, offset, 4) catch |error| {
-                    output.destroy()
-                    return Err(error)
-                }
-                output.push(DecodedHeader {
-                    name: literal.field.name,
-                    value: literal.field.value,
-                    representation: representation,
-                })
-                offset = literal.next
-                saw_header = true
-            }
+        self.decode_fields(block, output) catch |error| {
+            output.destroy()
+            return Err(error)
         }
         return Ok(output)
     }
