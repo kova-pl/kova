@@ -3,8 +3,11 @@
 package std.sync.broadcast
 
 import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{monotonic_now_ns}
+
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
 
 pub enum BroadcastErr {
     Closed,
@@ -25,7 +28,7 @@ pub type Sender[T] = Broadcast[T]
 
 fn state_head_word() -> i64 { return 0 }
 fn state_closed_word() -> i64 { return 1 }
-fn state_refs_word() -> i64 { return 2 }
+fn state_generation_word() -> i64 { return 2 }
 
 fn normalize_capacity(capacity: i64) -> i64 {
     return if capacity < 1 { 1 } else { capacity }
@@ -35,7 +38,7 @@ fn make_state() -> Vec[i64] {
     let state = Vec[i64].with_capacity(3)
     state.push(0)
     state.push(0)
-    state.push(1)
+    state.push(0)
     return state
 }
 
@@ -51,29 +54,35 @@ fn broadcast_wait_error(error: SyncErr) -> BroadcastErr {
 struct SubscriberSlot {
     wake: Completion,
     cursor: i64,
+    generation: i64,
     active: i64,
     waiting: i64,
 }
 
-// The owner contributes one reference and each subscription holds another
-// through retirement, including while a registered receive finishes.
+// The owner and each subscription hold references until teardown. Receives
+// take their own reference before queueing for the gate.
 pub struct Broadcast[T] {
     gate: CoMutex,
     ring: Vec[T],
     state: Vec[i64],
     subscribers: Vec[SubscriberSlot],
     free: Vec[i64],
+    refs: i64,
 }
 
 impl[T] Broadcast[T] {
     pub fn create(capacity: i64) -> Broadcast[T] {
         let width = normalize_capacity(capacity)
+        let refs = __alloc_state(sizeof[i64]())
+        assert_msg(refs != 0, "cannot allocate broadcast reference count")
+        unsafe { ptr_store[i64](refs, 0, 1) }
         return Broadcast[T] {
             gate: CoMutex.create(),
             ring: Vec[T].with_capacity(width),
             state: make_state(),
             subscribers: Vec[SubscriberSlot].create(),
             free: Vec[i64].create(),
+            refs: refs,
         }
     }
 
@@ -174,34 +183,29 @@ impl[T] Broadcast[T] {
 
     pub fn subscribe(self) -> Receiver[T] {
         self.gate.lock()
-        let refs = self.state.index_get(state_refs_word())
-        let _ = self.state.set(state_refs_word(), refs + 1)
-        let cursor = self.state.index_get(state_head_word())
-        let wake = Completion.create()
+        self.retain()
+        let generation = self.state.index_get(state_generation_word()) + 1
+        let _ = self.state.set(state_generation_word(), generation)
+        let slot = SubscriberSlot {
+            wake: Completion.create(),
+            cursor: self.state.index_get(state_head_word()),
+            generation: generation,
+            active: 1,
+            waiting: 0,
+        }
         let mut index = -1
         match self.free.pop() {
             Some(reused) => {
                 index = reused
-                let _ = self.subscribers.set(index, SubscriberSlot {
-                    wake: wake,
-                    cursor: cursor,
-                    active: 1,
-                    waiting: 0,
-                },
-                )
+                let _ = self.subscribers.set(index, slot)
             },
             None => {
                 index = self.subscribers.len()
-                self.subscribers.push(SubscriberSlot {
-                    wake: wake,
-                    cursor: cursor,
-                    active: 1,
-                    waiting: 0,
-                })
+                self.subscribers.push(slot)
             },
         }
         self.gate.unlock()
-        return Receiver[T] { broadcast: self, index: index }
+        return Receiver[T] { broadcast: self, index: index, generation: generation }
     }
 
     pub fn clone(self) -> Receiver[T] {
@@ -210,6 +214,18 @@ impl[T] Broadcast[T] {
 
     pub fn receiver(self) -> Receiver[T] {
         return self.subscribe()
+    }
+
+    fn retain(self) -> void {
+        // KEEL_MEM_RELAXED: the caller already has access to live storage.
+        let _ = unsafe { keel_atomic_i64_fetch_add(self.refs, 1, 0) }
+    }
+
+    fn release(self) -> void {
+        // KEEL_MEM_ACQ_REL: the last release observes the other users' writes.
+        if unsafe { keel_atomic_i64_fetch_add(self.refs, -1, 3) } == 1 {
+            self.release_storage()
+        }
     }
 
     fn release_storage(self) -> void {
@@ -231,23 +247,21 @@ impl[T] Broadcast[T] {
         ring.destroy()
         state.destroy()
         gate.destroy()
+        __free_state(self.refs)
     }
 
     pub fn destroy(self) -> void {
         self.gate.lock()
         self.close_locked()
-        let refs = self.state.index_get(state_refs_word()) - 1
-        let _ = self.state.set(state_refs_word(), refs)
         self.gate.unlock()
-        if refs == 0 {
-            self.release_storage()
-        }
+        self.release()
     }
 }
 
 pub struct Receiver[T] {
     broadcast: Broadcast[T],
     index: i64,
+    generation: i64,
 }
 
 impl[T] Receiver[T] {
@@ -260,20 +274,18 @@ impl[T] Receiver[T] {
     }
 
     // Retire a destroyed slot after its registered receive has left the wait.
-    fn retire_locked(self, slot: SubscriberSlot) -> bool {
+    fn retire_locked(self, slot: SubscriberSlot) -> void {
         let mut retired = slot
         retired.waiting = 0
         self.store_slot(retired)
         retired.wake.destroy()
         self.broadcast.free.push(self.index)
-        let refs = self.broadcast.state.index_get(state_refs_word()) - 1
-        let _ = self.broadcast.state.set(state_refs_word(), refs)
-        return refs == 0
     }
 
     fn take_locked(self) -> Result[T, BroadcastErr] {
         let mut slot = self.slot()
-        if slot.active != 1 {
+        // A receive delayed at entry can find its slot reused by a subscriber.
+        if slot.active != 1 || slot.generation != self.generation {
             return Err(BroadcastErr.Closed)
         }
         let head = self.broadcast.state.index_get(state_head_word())
@@ -298,8 +310,11 @@ impl[T] Receiver[T] {
     }
 
     pub fn try_recv(self) -> Result[T, BroadcastErr] {
-        self.broadcast.gate.lock()
-        defer self.broadcast.gate.unlock()
+        let broadcast = self.broadcast
+        broadcast.retain()
+        defer broadcast.release()
+        broadcast.gate.lock()
+        defer broadcast.gate.unlock()
         return self.take_locked()
     }
 
@@ -311,11 +326,14 @@ impl[T] Receiver[T] {
         return now + bounded * 1000000
     }
 
-    fn recv_until(self, deadline_ns: i64, timed: bool) -> Result[T, BroadcastErr] {
+    fn recv_with_timeout(self, timeout_ms: i64, timed: bool) -> Result[T, BroadcastErr] {
         let broadcast = self.broadcast
+        broadcast.retain()
+        defer broadcast.release()
+        let deadline_ns = if timed { Receiver[T].timeout_deadline(timeout_ms) } else { 0 }
         broadcast.gate.lock()
         let current = self.slot()
-        if current.active == 1 && current.waiting != 0 {
+        if current.active == 1 && current.generation == self.generation && current.waiting != 0 {
             broadcast.gate.unlock()
             return Err(BroadcastErr.Busy)
         }
@@ -350,11 +368,9 @@ impl[T] Receiver[T] {
             broadcast.gate.lock()
             slot = self.slot()
             if slot.active == -1 {
-                let release = self.retire_locked(slot)
+                self.retire_locked(slot)
                 broadcast.gate.unlock()
-                if release {
-                    broadcast.release_storage()
-                }
+                broadcast.release()
                 return Err(BroadcastErr.Closed)
             }
             wake.destroy()
@@ -368,13 +384,13 @@ impl[T] Receiver[T] {
     // One blocking receive may be registered per subscription. Overlapping
     // calls to recv or recv_timeout return Busy while that wait is active.
     pub fn recv(self) -> Result[T, BroadcastErr] {
-        return self.recv_until(0, false)
+        return self.recv_with_timeout(0, false)
     }
 
     // Negative timeouts expire immediately. A ready message still wins over
     // an ambiguous timeout boundary.
     pub fn recv_timeout(self, timeout_ms: i64) -> Result[T, BroadcastErr] {
-        return self.recv_until(Receiver[T].timeout_deadline(timeout_ms), true)
+        return self.recv_with_timeout(timeout_ms, true)
     }
 
     pub fn is_waiting(self) -> bool {
@@ -424,12 +440,13 @@ impl[T] Receiver[T] {
                 self.store_slot(slot)
                 slot.wake.complete()
             } else {
-                release = self.retire_locked(slot)
+                self.retire_locked(slot)
+                release = true
             }
         }
         broadcast.gate.unlock()
         if release {
-            broadcast.release_storage()
+            broadcast.release()
         }
     }
 }

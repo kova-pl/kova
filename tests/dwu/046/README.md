@@ -7,6 +7,7 @@ The acceptance suite covers:
 - tail-positioned `subscribe`, `Broadcast.clone`, and `Receiver.clone`;
 - close/drain ordering and closed wakeups for parked receivers;
 - receiver close and destroy during a wait, including owner teardown before the receiver resumes;
+- last-receiver destroy ahead of a receive queued for the mutex after owner teardown;
 - `Busy` for overlapping blocking receives on one subscription and reuse after the first completes;
 - owner teardown while receivers still drain buffered values;
 - `recv_timeout` expiry, ready-value precedence, and timeout wakeup;

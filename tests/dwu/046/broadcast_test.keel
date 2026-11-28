@@ -1,11 +1,11 @@
 //! DWU 046 acceptance tests for the bounded std.sync.broadcast channel.
 
-package dwu.w3_046
+package std.sync.broadcast
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
-import std.sync.{ChannelOf, Mutex}
+import std.sync.{ChannelOf, Completion, Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.testing.{TestDomain}
 
@@ -351,6 +351,57 @@ fn test_receiver_destroy_wakes_wait() -> void {
     require("destroy wakes receive after owner teardown", closed.get())
 }
 
+fn test_receiver_destroy_with_queued_recv() -> void {
+    let channel = Broadcast[i64].create(1)
+    let receiver = channel.subscribe()
+    let gate = channel.gate
+    channel.destroy()
+
+    let destroying = Completion.create()
+    defer destroying.destroy()
+    let queued = Completion.create()
+    defer queued.destroy()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+
+    // A single worker parks destroy first, then recv, while we hold the gate.
+    // The marker runs after both tasks have had a chance to reach the gate.
+    gate.lock()
+    match scope.spawn(move || {
+        destroying.complete()
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver destroy spawn", false) },
+    }
+    match destroying.wait_until(deadline) {
+        Ok(_) => {},
+        Err(_) => { require("last receiver destroy starts", false) },
+    }
+    match scope.spawn(move || {
+        match receiver.recv() {
+            Err(BroadcastErr.Closed) => {},
+            _ => { require("queued receive observes receiver destruction", false) },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver spawn", false) },
+    }
+    match scope.spawn(move || { queued.complete() }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver marker spawn", false) },
+    }
+    match queued.wait_until(deadline) {
+        Ok(_) => {},
+        Err(_) => { require("destroy and receive queue behind the gate", false) },
+    }
+    gate.unlock()
+    require("queued receive scope join", scope.join() == 0)
+}
+
 fn test_overlapping_blocking_receives() -> void {
     let channel = Broadcast[i64].create(2)
     defer channel.destroy()
@@ -666,6 +717,7 @@ fn main() -> i64 {
     test_timeout_wakeup()
     test_receiver_close_wakes_wait()
     test_receiver_destroy_wakes_wait()
+    test_receiver_destroy_with_queued_recv()
     test_overlapping_blocking_receives()
     test_owner_destroy_before_receiver()
     test_close_wakes_after_drain()
