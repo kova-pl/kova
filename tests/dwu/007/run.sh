@@ -6,10 +6,13 @@ cd "$root"
 
 if [[ -n "${KEELC:-}" ]]; then
   compiler="$KEELC"
-elif [[ -x /Users/jihuayu/code/keel/build/keelc ]]; then
-  compiler=/Users/jihuayu/code/keel/build/keelc
-else
+elif [[ -x "$root/build/keelc" ]]; then
+  compiler="$root/build/keelc"
+elif command -v keelc >/dev/null 2>&1; then
   compiler="$(command -v keelc)"
+else
+  echo "error: keelc not found; set KEELC or build $root/build/keelc" >&2
+  exit 1
 fi
 
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/dwu-w1-007.XXXXXX")"
