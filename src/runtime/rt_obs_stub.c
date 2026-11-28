@@ -17,6 +17,7 @@
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -32,6 +33,17 @@
 #define OBS_LIKELY(condition) __builtin_expect(!!(condition), 1)
 #else
 #define OBS_LIKELY(condition) (condition)
+#endif
+
+#if !defined(_WIN32)
+#if defined(__APPLE__)
+#define OBS_MAP_ANON MAP_ANON
+#define OBS_RING_RELEASE MADV_FREE_REUSABLE
+#define OBS_RING_REUSE MADV_FREE_REUSE
+#else
+#define OBS_MAP_ANON MAP_ANONYMOUS
+#define OBS_RING_RELEASE MADV_DONTNEED
+#endif
 #endif
 
 _Static_assert(sizeof(keel_obs_wire_hdr_t) == 32, "wire header layout");
@@ -174,6 +186,8 @@ struct keel_obs_stub {
     uint32_t projection;
     keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
     obs_key_t keys[KEEL_OBS_MAX_LEASE_KEYS];
+    size_t ring_bytes;
+    bool rings_live;
     keel_obs_event_rec_t *rings;
     obs_worker_t *workers;
 #if !defined(_WIN32)
@@ -226,12 +240,25 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
     const size_t slice = sizeof(obs_worker_t) + cap * sizeof(keel_obs_event_rec_t);
     if (workers > (pool - overhead) / slice)
         return NULL;
+    const size_t ring_bytes =
+        ((size_t)workers * cap * sizeof(keel_obs_event_rec_t) + 4095) & ~(size_t)4095;
     /* Worker publication flags must remain valid between leases. */
     keel_obs_stub_t *stub = calloc(1, overhead + workers * sizeof(obs_worker_t));
     if (!stub)
         return NULL;
 
     stub->config = *config;
+    stub->ring_bytes = ring_bytes;
+#if !defined(_WIN32)
+    /* Reserve the ring budget once without touching pages. Admission only
+     * faults in already-reserved pages and reclaim releases them with madvise. */
+    stub->rings = mmap(NULL, stub->ring_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | OBS_MAP_ANON, -1, 0);
+    if (stub->rings == MAP_FAILED) {
+        free(stub);
+        return NULL;
+    }
+#endif
 #if !defined(_WIN32)
     stub->listener = -1;
     stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
@@ -259,8 +286,14 @@ void keel_obs_destroy(keel_obs_stub_t *stub) {
         unlink(stub->socket_path);
     }
 #endif
-    if (stub)
+    if (stub) {
+#if !defined(_WIN32)
+        if (stub->rings)
+            munmap(stub->rings, stub->ring_bytes);
+#else
         free(stub->rings);
+#endif
+    }
     free(stub);
 }
 
@@ -280,9 +313,14 @@ static bool workers_quiescent(const keel_obs_stub_t *stub) {
 }
 
 static void reclaim_retired_rings(keel_obs_stub_t *stub) {
-    if (stub->rings && !atomic_load(&stub->active_site) && workers_quiescent(stub)) {
+    if (stub->rings_live && !atomic_load(&stub->active_site) && workers_quiescent(stub)) {
+#if !defined(_WIN32)
+        madvise(stub->rings, stub->ring_bytes, OBS_RING_RELEASE);
+#else
         free(stub->rings);
         stub->rings = NULL;
+#endif
+        stub->rings_live = false;
     }
 }
 
@@ -436,15 +474,18 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
     if (!workers_quiescent(stub))
         return KEEL_OBS_UNAVAILABLE;
 
-    if (!stub->rings) {
-        const size_t bytes = (size_t)stub->config.worker_count * stub->config.ring_capacity *
-                             sizeof(keel_obs_event_rec_t);
-        stub->rings = malloc(bytes);
+    if (!stub->rings_live) {
+#if defined(_WIN32)
+        stub->rings = malloc(stub->ring_bytes);
         if (!stub->rings)
             return KEEL_OBS_UNAVAILABLE;
+#elif defined(__APPLE__)
+        madvise(stub->rings, stub->ring_bytes, OBS_RING_REUSE);
+#endif
         /* Fault in the pages on the controller before workers publish events. */
-        for (size_t i = 0; i < bytes; i += 4096)
+        for (size_t i = 0; i < stub->ring_bytes; i += 4096)
             ((volatile unsigned char *)stub->rings)[i] = 0;
+        stub->rings_live = true;
     }
 
     for (uint32_t i = 0; i < stub->config.worker_count; ++i) {

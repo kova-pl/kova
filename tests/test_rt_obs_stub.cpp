@@ -13,14 +13,7 @@
 #include <vector>
 
 #ifdef __APPLE__
-#ifndef __has_feature
-#define __has_feature(feature) 0
-#endif
-#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
-#include <sanitizer/allocator_interface.h>
-#else
-#include <malloc/malloc.h>
-#endif
+#include <mach/mach.h>
 #endif
 
 #ifndef _WIN32
@@ -45,6 +38,30 @@ constexpr auto open_prefix = offsetof(keel_obs_open_req_t, plan);
 constexpr auto page_prefix = offsetof(keel_obs_page_t, records);
 constexpr std::uint32_t site = KEEL_OBS_TASK_PARK;
 constexpr std::int64_t sentinel = 0x436172644e756d21;
+
+#if defined(__APPLE__) || defined(__linux__)
+std::size_t resident_memory_bytes() {
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return static_cast<std::size_t>(info.phys_footprint);
+#else
+    std::FILE *file = std::fopen("/proc/self/statm", "r");
+    if (!file)
+        return 0;
+    unsigned long total = 0, resident = 0;
+    const int matched = std::fscanf(file, "%lu %lu", &total, &resident);
+    std::fclose(file);
+    if (matched != 2)
+        return 0;
+    return static_cast<std::size_t>(resident) *
+           static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+#endif
+
 constexpr std::array<keel_obs_pred_insn_t, 2> predicate{{
     {KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 0, 0},
     {KEEL_OBS_PRED_RET, 0, 0, 0, 0, 0},
@@ -569,34 +586,30 @@ void in_flight_plan_reuse() {
     CHECK(page.body.page.records[0].entity_id == 444);
 }
 
-#ifdef __APPLE__
-void lazy_ring_allocation() {
-    auto heap_bytes = [] {
-#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
-        return __sanitizer_get_current_allocated_bytes();
-#else
-        malloc_statistics_t stats{};
-        malloc_zone_statistics(nullptr, &stats);
-        return stats.size_in_use;
-#endif
-    };
+#if defined(__APPLE__) || defined(__linux__)
+void ring_reservation_and_release() {
     Clock clock;
     auto cfg = config_for(clock);
     cfg.worker_count = 32;
     cfg.ring_capacity = 2048;
-    constexpr std::size_t slack = 512 * 1024;
+    constexpr std::size_t slack = 1024 * 1024;
     const auto ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
 
-    const auto before = heap_bytes();
+    const auto before = resident_memory_bytes();
     auto stub = init(cfg);
-    const auto idle = heap_bytes();
+    const auto idle = resident_memory_bytes();
     CHECK(idle <= before + slack);
 
     const auto lease = open(stub, cfg, 63);
-    CHECK(heap_bytes() >= idle + ring_bytes);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
     auto close = close_request(cfg, lease.lease_id);
     CHECK(close.call(stub) == KEEL_OBS_OK);
-    CHECK(heap_bytes() <= idle + slack);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    clock.advance(cfg.budget_window_ns);
+    const auto reused = open(stub, cfg, 64);
+    CHECK(reused.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
 }
 #endif
 
@@ -803,8 +816,8 @@ int main() {
         {"bounded idempotency history", finite_idempotency_history},
         {"150,000 concurrent SPSC attempts", concurrent_ring},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
-#ifdef __APPLE__
-        {"ring allocation and release at lease boundaries", lazy_ring_allocation},
+#if defined(__APPLE__) || defined(__linux__)
+        {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},
 #endif
 #ifndef _WIN32
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
