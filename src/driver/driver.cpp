@@ -11,6 +11,7 @@
 #include "lint_tool.hpp"
 #include "lsp.hpp"
 #include "semantic_tooling.hpp"
+#include "tool_dispatch.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/build/tidy.hpp"
@@ -374,6 +375,7 @@ void print_usage(std::ostream& out) {
         << "  keelc obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n"
         << "  keelc dev <dir> [--port <p>] [--agent-stream] [--once]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
+        << "  keelc <tool> [args...]  (runs keel-<tool> beside keelc, in KEEL_TOOL_PATH, or in PATH)\n"
         << "Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].\n"
         << "Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.\n"
         << "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --opt=0/2/3/s/z.\n"
@@ -879,6 +881,9 @@ int run_cli(int argc, char** argv) {
     else if (sub == "inspect") opts.command = Options::Command::Inspect;
     else if (sub == "lsp") opts.command = Options::Command::Lsp;
     else {
+        if (const auto status =
+                dispatch_external_tool(sub, dispatch_executable_path(argc, argv), argc, argv))
+            return *status;
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
         return 2;
@@ -4858,10 +4863,6 @@ void prepare_stage1_cli() {
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
-    constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug", "obs", "profile", "dev",
-    };
-    if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {
         if (command == "check" && !has_cli_option(argc, argv, "--ci-governance"))
             return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
