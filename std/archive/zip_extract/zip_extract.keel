@@ -14,7 +14,7 @@
 
 package std.archive.zip_extract
 
-import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.compress.bounded_stream.deflate_stream.{
     BoundedError,
@@ -22,7 +22,8 @@ import std.compress.bounded_stream.deflate_stream.{
     DeflateReader,
     MAX_WINDOW_BYTES,
 }
-import std.fs.capability.{FileKind, Fs, FsError, Metadata, OpenOptions}
+import std.encoding.{ByteString}
+import std.fs.capability.{File, FileKind, Fs, FsError, OpenOptions}
 import std.internal.rt.{byte_slice_raw, keel_str_byte_at, keel_str_byte_len}
 import std.path.components.{PathView}
 
@@ -158,6 +159,40 @@ struct ZipPath {
     is_dir: bool,
 }
 
+struct ZipEntry {
+    name: String,
+    flags: i64,
+    method: i64,
+    crc: i64,
+    compressed_size: i64,
+    uncompressed_size: i64,
+    local_offset: i64,
+    is_dir: bool,
+    data: Option[ByteBuffer],
+}
+
+struct ZipLocalInfo {
+    data_start: i64,
+    data_end: i64,
+}
+
+struct ZipRange {
+    local_offset: i64,
+    data_start: i64,
+    data_end: i64,
+}
+
+struct ZipSortEntry {
+    path: String,
+    index: i64,
+    is_dir: bool,
+}
+
+struct ZipDecoded {
+    data: ByteBuffer,
+    range: ZipRange,
+}
+
 fn zip_text_len(text: String) -> i64 {
     return unsafe { keel_str_byte_len(text) }
 }
@@ -210,7 +245,7 @@ fn zip_forbidden_segment_byte(value: i64) -> bool {
     value < 32 || value == 127
 }
 
-fn zip_path_slice(input: ByteBuffer, start: i64, end: i64) -> Result[ZipPath, ExtractError] {
+fn zip_path_slice(input: ByteBuffer, start: i64, end: i64) -> Result[String, ExtractError] {
     let name = input.slice(start, end) catch |_| {
         return Err(ExtractError.AllocationFailed)
     }
@@ -219,7 +254,7 @@ fn zip_path_slice(input: ByteBuffer, start: i64, end: i64) -> Result[ZipPath, Ex
         return Err(ExtractError.InvalidEntryName)
     }
     name.destroy()
-    return Ok(ZipPath { path: text, depth: 0, is_dir: false })
+    return Ok(text)
 }
 
 fn zip_validate_path(
@@ -255,6 +290,9 @@ fn zip_validate_path(
             return Err(ExtractError.InvalidEntryName)
         }
         if value == 92 {
+            return Err(ExtractError.UnsafePath)
+        }
+        if value == 58 {
             return Err(ExtractError.UnsafePath)
         }
         if zip_forbidden_segment_byte(value) {
@@ -300,7 +338,7 @@ fn zip_validate_path(
 
     let path = try zip_path_slice(input, start, effective_end)
     return Ok(ZipPath {
-        path: path.path,
+        path: path,
         depth: depth,
         is_dir: is_dir,
     })
@@ -314,4 +352,921 @@ fn zip_byte(input: ByteBuffer, offset: i64) -> i64 {
         Some(value) => value as i64,
         None => -1,
     }
+}
+
+fn zip_require(input: ByteBuffer, offset: i64, width: i64) -> Result[void, ExtractError] {
+    if offset < 0 || width < 0 || offset > input.len() - width {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    return Ok(void)
+}
+
+fn zip_u16(input: ByteBuffer, offset: i64) -> Result[i64, ExtractError] {
+    try zip_require(input, offset, 2)
+    return Ok(zip_byte(input, offset) |
+        (zip_byte(input, offset + 1) << 8))
+}
+
+fn zip_u32(input: ByteBuffer, offset: i64) -> Result[i64, ExtractError] {
+    try zip_require(input, offset, 4)
+    return Ok(zip_byte(input, offset) |
+        (zip_byte(input, offset + 1) << 8) |
+        (zip_byte(input, offset + 2) << 16) |
+        (zip_byte(input, offset + 3) << 24))
+}
+
+fn zip_slice(input: ByteBuffer, start: i64, length: i64) -> Result[ByteBuffer, ExtractError] {
+    if start < 0 || length < 0 || start > input.len() || length > input.len() - start {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    let data = input.slice(start, start + length) catch |_| {
+        return Err(ExtractError.AllocationFailed)
+    }
+    return Ok(data)
+}
+
+fn zip_empty_buffer() -> Result[ByteBuffer, ExtractError] {
+    let data = Bytes.owned_with_capacity(0) catch |_| {
+        return Err(ExtractError.AllocationFailed)
+    }
+    return Ok(data)
+}
+
+fn zip_crc32_update(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32
+    let mut bit = 0
+    while bit < 8 {
+        let low = crc & 1
+        crc >>= 1
+        if low != 0 {
+            crc ^= 0xedb88320
+        }
+        bit += 1
+    }
+    return crc
+}
+
+fn zip_crc32(data: ByteBuffer) -> i64 {
+    let mut crc: u32 = 0xffffffff
+    let mut index = 0
+    while index < data.len() {
+        let byte = match data.at(index) {
+            Some(value) => value,
+            None => 0 as u8,
+        }
+        crc = zip_crc32_update(crc, byte)
+        index += 1
+    }
+    return (crc ^ 0xffffffff) as i64
+}
+
+fn zip_text_equal(left: String, right: String) -> bool {
+    let size = zip_text_len(left)
+    if size != zip_text_len(right) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if zip_text_byte(left, index) != zip_text_byte(right, index) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn zip_destroy_entries(entries: Vec[ZipEntry]) -> void {
+    let mut index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        match entry.data {
+            Some(data) => data.destroy(),
+            None => {},
+        }
+        index += 1
+    }
+    entries.destroy()
+}
+
+fn zip_fail_entries(
+    entries: Vec[ZipEntry],
+    error: ExtractError,
+) -> Result[Vec[ZipEntry], ExtractError] {
+    zip_destroy_entries(entries)
+    return Err(error)
+}
+
+fn zip_find_eocd(input: ByteBuffer) -> Result[i64, ExtractError] {
+    let size = input.len()
+    if size < ZIP_EOCD_BYTES {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    let maximum_back = ZIP_EOCD_BYTES + ZIP_MAX_COMMENT_BYTES
+    let mut minimum = 0
+    if size > maximum_back {
+        minimum = size - maximum_back
+    }
+    let mut offset = size - ZIP_EOCD_BYTES
+    while offset >= minimum {
+        let signature = zip_byte(input, offset) |
+        (zip_byte(input, offset + 1) << 8) |
+        (zip_byte(input, offset + 2) << 16) |
+        (zip_byte(input, offset + 3) << 24)
+        if signature == ZIP_EOCD_SIGNATURE {
+            let comment = zip_byte(input, offset + 20) |
+            (zip_byte(input, offset + 21) << 8)
+            if offset + ZIP_EOCD_BYTES + comment == size {
+                return Ok(offset)
+            }
+        }
+        if offset == 0 {
+            break
+        }
+        offset -= 1
+    }
+    return Err(ExtractError.InvalidArchive)
+}
+
+fn zip_check_extra(
+    input: ByteBuffer,
+    start: i64,
+    length: i64,
+) -> Result[void, ExtractError] {
+    let end = start + length
+    let mut cursor = start
+    while cursor < end {
+        if end - cursor < 4 {
+            return Err(ExtractError.InvalidArchive)
+        }
+        let identifier = try zip_u16(input, cursor)
+        let field_length = try zip_u16(input, cursor + 2)
+        if field_length > end - (cursor + 4) {
+            return Err(ExtractError.InvalidArchive)
+        }
+        if identifier == 0x0001 {
+            return Err(ExtractError.Zip64Unsupported)
+        }
+        // ASi Unix extra fields can carry a hard-link target after the mode
+        // and ownership words. ZIP has no need for links during extraction.
+        if identifier == 0x756e && field_length > 6 {
+            return Err(ExtractError.UnsafeEntryType)
+        }
+        cursor += 4 + field_length
+    }
+    return Ok(void)
+}
+
+fn zip_entry_is_directory(
+    external_attributes: i64,
+    path: ZipPath,
+) -> Result[bool, ExtractError] {
+    let mode = (external_attributes >> 16) & 0xffff
+    let unix_type = mode & ZIP_UNIX_TYPE_MASK
+    let dos_attributes = external_attributes & 0xffff
+    if (dos_attributes & ZIP_DOS_DEVICE) != 0 ||
+    (dos_attributes & ZIP_DOS_REPARSE) != 0 ||
+    (dos_attributes & ZIP_DOS_ENCRYPTED) != 0 {
+        return Err(ExtractError.UnsafeEntryType)
+    }
+    if unix_type != 0 {
+        if unix_type == ZIP_UNIX_DIRECTORY {
+            return Ok(true)
+        }
+        if unix_type != ZIP_UNIX_REGULAR {
+            return Err(ExtractError.UnsafeEntryType)
+        }
+        if path.is_dir || (dos_attributes & ZIP_DOS_DIRECTORY) != 0 {
+            return Err(ExtractError.InvalidEntryName)
+        }
+        return Ok(false)
+    }
+    if path.is_dir || (dos_attributes & ZIP_DOS_DIRECTORY) != 0 {
+        return Ok(true)
+    }
+    return Ok(false)
+}
+
+fn zip_parse_central(
+    input: ByteBuffer,
+    cd_offset: i64,
+    cd_end: i64,
+    total_entries: i64,
+    limits: ExtractLimits,
+) -> Result[Vec[ZipEntry], ExtractError] {
+    let entries = match Vec[ZipEntry].try_owned_with_capacity(0) {
+        Some(value) => value,
+        None => { return Err(ExtractError.AllocationFailed) },
+    }
+    let mut cursor = cd_offset
+    let mut decoded_entries = 0
+    while decoded_entries < total_entries {
+        if cursor < cd_offset || cursor > cd_end - ZIP_CENTRAL_BYTES {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let signature = zip_byte(input, cursor) |
+        (zip_byte(input, cursor + 1) << 8) |
+        (zip_byte(input, cursor + 2) << 16) |
+        (zip_byte(input, cursor + 3) << 24)
+        if signature != ZIP_CENTRAL_SIGNATURE {
+            return zip_fail_entries(entries, ExtractError.InvalidArchive)
+        }
+        let flags = zip_u16(input, cursor + 8) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let method = zip_u16(input, cursor + 10) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let crc = zip_u32(input, cursor + 16) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let compressed_size = zip_u32(input, cursor + 20) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let uncompressed_size = zip_u32(input, cursor + 24) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let name_length = zip_u16(input, cursor + 28) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let extra_length = zip_u16(input, cursor + 30) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let comment_length = zip_u16(input, cursor + 32) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let disk_start = zip_u16(input, cursor + 34) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let external_attributes = zip_u32(input, cursor + 38) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let local_offset = zip_u32(input, cursor + 42) catch |_| {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        let record_length = ZIP_CENTRAL_BYTES + name_length + extra_length + comment_length
+        if record_length < ZIP_CENTRAL_BYTES || cursor > cd_end - record_length {
+            return zip_fail_entries(entries, ExtractError.TruncatedArchive)
+        }
+        if (flags & ZIP_FLAG_ALLOWED) != flags {
+            return zip_fail_entries(entries, ExtractError.UnsupportedFlags)
+        }
+        if method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATE {
+            return zip_fail_entries(entries, ExtractError.UnsupportedCompression)
+        }
+        if disk_start != 0 {
+            return zip_fail_entries(entries, ExtractError.MultiDiskUnsupported)
+        }
+        if compressed_size == 0xffffffff ||
+        uncompressed_size == 0xffffffff ||
+        local_offset == 0xffffffff {
+            return zip_fail_entries(entries, ExtractError.Zip64Unsupported)
+        }
+        if uncompressed_size > limits.max_entry_uncompressed_bytes {
+            return zip_fail_entries(entries, ExtractError.EntrySizeLimitExceeded)
+        }
+        let name_start = cursor + ZIP_CENTRAL_BYTES
+        let name_end = name_start + name_length
+        let path = zip_validate_path(input, name_start, name_end, limits) catch |error| {
+            return zip_fail_entries(entries, error)
+        }
+        zip_check_extra(input, name_end, extra_length) catch |error| {
+            return zip_fail_entries(entries, error)
+        }
+        let is_dir = zip_entry_is_directory(external_attributes, path) catch |error| {
+            return zip_fail_entries(entries, error)
+        }
+        if is_dir && (compressed_size != 0 || uncompressed_size != 0 || crc != 0) {
+            return zip_fail_entries(entries, ExtractError.InvalidArchive)
+        }
+        if entries.len() == entries.capacity() && !entries.try_reserve(entries.len() + 1) {
+            return zip_fail_entries(entries, ExtractError.AllocationFailed)
+        }
+        entries.push(ZipEntry {
+            name: path.path,
+            flags: flags,
+            method: method,
+            crc: crc,
+            compressed_size: compressed_size,
+            uncompressed_size: uncompressed_size,
+            local_offset: local_offset,
+            is_dir: is_dir,
+            data: None,
+        })
+        cursor += record_length
+        decoded_entries += 1
+    }
+    if cursor != cd_end {
+        return zip_fail_entries(entries, ExtractError.InvalidArchive)
+    }
+    return Ok(entries)
+}
+
+fn zip_validate_local(
+    input: ByteBuffer,
+    entry: ZipEntry,
+    cd_offset: i64,
+) -> Result[ZipLocalInfo, ExtractError] {
+    let local_offset = entry.local_offset
+    if local_offset < 0 || local_offset > cd_offset - ZIP_LOCAL_BYTES {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    let signature = zip_byte(input, local_offset) |
+    (zip_byte(input, local_offset + 1) << 8) |
+    (zip_byte(input, local_offset + 2) << 16) |
+    (zip_byte(input, local_offset + 3) << 24)
+    if signature != ZIP_LOCAL_SIGNATURE {
+        return Err(ExtractError.InvalidArchive)
+    }
+    let flags = try zip_u16(input, local_offset + 6)
+    let method = try zip_u16(input, local_offset + 8)
+    let crc = try zip_u32(input, local_offset + 14)
+    let compressed_size = try zip_u32(input, local_offset + 18)
+    let uncompressed_size = try zip_u32(input, local_offset + 22)
+    let name_length = try zip_u16(input, local_offset + 26)
+    let extra_length = try zip_u16(input, local_offset + 28)
+    if flags != entry.flags ||
+    method != entry.method ||
+    crc != entry.crc ||
+    compressed_size != entry.compressed_size ||
+    uncompressed_size != entry.uncompressed_size {
+        return Err(ExtractError.HeaderMismatch)
+    }
+    let name_start = local_offset + ZIP_LOCAL_BYTES
+    let expected_length = zip_text_len(entry.name)
+    if name_length != expected_length {
+        return Err(ExtractError.HeaderMismatch)
+    }
+    let mut name_index = 0
+    while name_index < name_length {
+        if zip_byte(input, name_start + name_index) != zip_text_byte(entry.name, name_index) {
+            return Err(ExtractError.HeaderMismatch)
+        }
+        name_index += 1
+    }
+    let extra_start = name_start + name_length
+    try zip_check_extra(input, extra_start, extra_length)
+    let data_start = extra_start + extra_length
+    if data_start > cd_offset || entry.compressed_size > cd_offset - data_start {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    return Ok(ZipLocalInfo {
+        data_start: data_start,
+        data_end: data_start + entry.compressed_size,
+    })
+}
+
+fn zip_ratio_room(compressed_size: i64, ratio: i64) -> i64 {
+    if compressed_size <= 0 {
+        return 0
+    }
+    if compressed_size > 9223372036854775807 / ratio {
+        return 9223372036854775807
+    }
+    return compressed_size * ratio
+}
+
+fn zip_expansion_error(
+    entry_room: i64,
+    total_room: i64,
+    ratio_room: i64,
+) -> ExtractError {
+    let size_room = if entry_room < total_room { entry_room } else { total_room }
+    if ratio_room < size_room {
+        return ExtractError.CompressionRatioExceeded
+    }
+    if total_room < entry_room {
+        return ExtractError.TotalSizeLimitExceeded
+    }
+    return ExtractError.EntrySizeLimitExceeded
+}
+
+fn zip_map_bounded(
+    error: BoundedError,
+    entry_room: i64,
+    total_room: i64,
+    ratio_room: i64,
+) -> ExtractError {
+    return match error {
+        BoundedError.ExpandedLimitExceeded =>
+        zip_expansion_error(entry_room, total_room, ratio_room),
+        BoundedError.ExpansionRatioExceeded => ExtractError.CompressionRatioExceeded,
+        BoundedError.Crc32Mismatch => ExtractError.ChecksumMismatch,
+        BoundedError.AllocationFailed => ExtractError.AllocationFailed,
+        _ => ExtractError.DecompressionFailed,
+    }
+}
+
+fn zip_decode_deflate(
+    input: ByteBuffer,
+    entry: ZipEntry,
+    local: ZipLocalInfo,
+    limits: ExtractLimits,
+    total_so_far: i64,
+) -> Result[ByteBuffer, ExtractError] {
+    let total_room = limits.max_total_uncompressed_bytes - total_so_far
+    if total_room < 0 {
+        return Err(ExtractError.TotalSizeLimitExceeded)
+    }
+    let size_room = if limits.max_entry_uncompressed_bytes < total_room {
+        limits.max_entry_uncompressed_bytes
+    } else {
+        total_room
+    }
+    let ratio_room = zip_ratio_room(entry.compressed_size, limits.max_compression_ratio)
+    let mut bounded = BoundedLimits.new()
+    bounded.max_compressed_bytes = entry.compressed_size
+    bounded.max_expanded_bytes = size_room
+    bounded.max_window_bytes = MAX_WINDOW_BYTES
+    bounded.max_chunk_bytes = 0
+    bounded.max_expansion_ratio = limits.max_compression_ratio
+    bounded.max_members = 1
+    bounded.max_header_bytes = 10
+    let mut reader = DeflateReader.create(bounded) catch |error| {
+        return Err(zip_map_bounded(error, limits.max_entry_uncompressed_bytes,
+            total_room, ratio_room,
+        ))
+    }
+    let mut offset = local.data_start
+    while offset < local.data_end {
+        let remaining = local.data_end - offset
+        let count = if remaining < 65536 { remaining } else { 65536 }
+        let chunk = zip_slice(input, offset, count) catch |error| {
+            reader.close()
+            return Err(error)
+        }
+        let fed = reader.feed(ByteString.from_bytes(chunk))
+        chunk.destroy()
+        match fed {
+            Ok(_) => {},
+            Err(error) => {
+                reader.close()
+                return Err(zip_map_bounded(error, limits.max_entry_uncompressed_bytes,
+                    total_room, ratio_room,
+                ))
+            },
+        }
+        offset += count
+    }
+    match reader.finish_input() {
+        Ok(_) => {},
+        Err(error) => {
+            let mapped = zip_map_bounded(error, limits.max_entry_uncompressed_bytes,
+                total_room, ratio_room,
+            )
+            reader.close()
+            return Err(mapped)
+        },
+    }
+    let expanded = reader.expanded_bytes()
+    if expanded != entry.uncompressed_size {
+        reader.close()
+        return Err(ExtractError.HeaderMismatch)
+    }
+    let output = zip_empty_buffer() catch |error| {
+        reader.close()
+        return Err(error)
+    }
+    while true {
+        match reader.read(output, 65536) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(error) => {
+                output.destroy()
+                reader.close()
+                return Err(zip_map_bounded(error, limits.max_entry_uncompressed_bytes,
+                    total_room, ratio_room,
+                ))
+            },
+        }
+    }
+    reader.close()
+    if output.len() != expanded {
+        output.destroy()
+        return Err(ExtractError.DecompressionFailed)
+    }
+    if zip_crc32(output) != entry.crc {
+        output.destroy()
+        return Err(ExtractError.ChecksumMismatch)
+    }
+    return Ok(output)
+}
+
+fn zip_decode_entry(
+    input: ByteBuffer,
+    entry: ZipEntry,
+    local: ZipLocalInfo,
+    limits: ExtractLimits,
+    total_so_far: i64,
+) -> Result[ZipDecoded, ExtractError] {
+    let range = ZipRange {
+        local_offset: entry.local_offset,
+        data_start: local.data_start,
+        data_end: local.data_end,
+    }
+    if entry.is_dir {
+        let empty = try zip_empty_buffer()
+        return Ok(ZipDecoded { data: empty, range: range })
+    }
+    let total_room = limits.max_total_uncompressed_bytes - total_so_far
+    if total_room < 0 {
+        return Err(ExtractError.TotalSizeLimitExceeded)
+    }
+    if entry.method == ZIP_METHOD_STORED {
+        if entry.compressed_size != entry.uncompressed_size {
+            return Err(ExtractError.HeaderMismatch)
+        }
+        if entry.uncompressed_size > limits.max_entry_uncompressed_bytes {
+            return Err(ExtractError.EntrySizeLimitExceeded)
+        }
+        if entry.uncompressed_size > total_room {
+            return Err(ExtractError.TotalSizeLimitExceeded)
+        }
+        let data = try zip_slice(input, local.data_start, entry.compressed_size)
+        if zip_crc32(data) != entry.crc {
+            data.destroy()
+            return Err(ExtractError.ChecksumMismatch)
+        }
+        return Ok(ZipDecoded { data: data, range: range })
+    }
+    if entry.method == ZIP_METHOD_DEFLATE {
+        let data = try zip_decode_deflate(input, entry, local, limits, total_so_far)
+        return Ok(ZipDecoded { data: data, range: range })
+    }
+    return Err(ExtractError.UnsupportedCompression)
+}
+
+fn zip_sort_entry_less(left: ZipSortEntry, right: ZipSortEntry) -> bool {
+    if zip_text_equal(left.path, right.path) {
+        return left.index < right.index
+    }
+    return zip_text_less(left.path, right.path)
+}
+
+fn zip_lower_bound(entries: Vec[ZipSortEntry], target: String) -> i64 {
+    let mut low = 0
+    let mut high = entries.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let entry = entries.iter_get(middle)
+        if zip_text_less(entry.path, target) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    return low
+}
+
+fn zip_check_conflicts(
+    entries: Vec[ZipEntry],
+    policy: OverwritePolicy,
+) -> Result[void, ExtractError] {
+    let sorted = match Vec[ZipSortEntry].try_owned_with_capacity(0) {
+        Some(value) => value,
+        None => { return Err(ExtractError.AllocationFailed) },
+    }
+    defer sorted.destroy()
+    let mut index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        if sorted.len() == sorted.capacity() && !sorted.try_reserve(sorted.len() + 1) {
+            return Err(ExtractError.AllocationFailed)
+        }
+        sorted.push(ZipSortEntry {
+            path: entry.name,
+            index: index,
+            is_dir: entry.is_dir,
+        })
+        index += 1
+    }
+    sorted.sort_by(zip_sort_entry_less)
+
+    index = 0
+    while index < sorted.len() {
+        let current = sorted.iter_get(index)
+        if index + 1 < sorted.len() {
+            let next = sorted.iter_get(index + 1)
+            if zip_text_equal(current.path, next.path) {
+                if current.is_dir || next.is_dir {
+                    return Err(ExtractError.DuplicateEntry)
+                }
+                if policy == OverwritePolicy.ForbidOverwrite {
+                    return Err(ExtractError.DuplicateEntry)
+                }
+            }
+        }
+
+        let path_length = zip_text_len(current.path)
+        let mut slash = 0
+        while slash < path_length {
+            if zip_text_byte(current.path, slash) == 47 {
+                let ancestor = byte_slice_raw(current.path, 0, slash)
+                let position = zip_lower_bound(sorted, ancestor)
+                if position < sorted.len() {
+                    let candidate = sorted.iter_get(position)
+                    if zip_text_equal(candidate.path, ancestor) && !candidate.is_dir {
+                        return Err(ExtractError.EntryConflict)
+                    }
+                }
+            }
+            slash += 1
+        }
+        if !current.is_dir {
+            let descendant_prefix = current.path ++ "/"
+            let position = zip_lower_bound(sorted, descendant_prefix)
+            if position < sorted.len() {
+                let candidate = sorted.iter_get(position)
+                if zip_text_prefix(current.path, candidate.path) {
+                    return Err(ExtractError.EntryConflict)
+                }
+            }
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn zip_range_less(left: ZipRange, right: ZipRange) -> bool {
+    return left.local_offset < right.local_offset
+}
+
+fn zip_check_ranges(ranges: Vec[ZipRange]) -> Result[void, ExtractError] {
+    ranges.sort_by(zip_range_less)
+    let mut index = 1
+    while index < ranges.len() {
+        let previous = ranges.iter_get(index - 1)
+        let current = ranges.iter_get(index)
+        if current.local_offset < previous.data_end ||
+        current.local_offset == previous.local_offset {
+            return Err(ExtractError.InvalidArchive)
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn zip_map_fs(error: FsError) -> ExtractError {
+    return match error {
+        FsError.AlreadyExists => ExtractError.AlreadyExists,
+        FsError.SymlinkEscape => ExtractError.UnsafeEntryType,
+        FsError.PathEscape => ExtractError.UnsafePath,
+        FsError.InvalidPath => ExtractError.UnsafePath,
+        FsError.Unsupported => ExtractError.DestinationUnsupported,
+        _ => ExtractError.DestinationIo,
+    }
+}
+
+fn zip_metadata(
+    fs: dyn Fs,
+    path: String,
+) -> Result[Option[FileKind], ExtractError] {
+    return match fs.metadata(PathView.posix(path), false) {
+        Ok(metadata) => Ok(Some(metadata.kind)),
+        Err(FsError.NotFound) => Ok(None),
+        Err(error) => Err(zip_map_fs(error)),
+    }
+}
+
+fn zip_check_ancestors(fs: dyn Fs, path: String) -> Result[void, ExtractError] {
+    let size = zip_text_len(path)
+    let mut index = 0
+    while index < size {
+        if zip_text_byte(path, index) == 47 {
+            let ancestor = byte_slice_raw(path, 0, index)
+            match try zip_metadata(fs, ancestor) {
+                Some(FileKind.Directory) => {},
+                Some(FileKind.Symlink) => { return Err(ExtractError.UnsafeEntryType) },
+                Some(_) => { return Err(ExtractError.EntryConflict) },
+                None => { return Ok(void) },
+            }
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn zip_preflight_entry(
+    fs: dyn Fs,
+    entry: ZipEntry,
+    policy: OverwritePolicy,
+) -> Result[void, ExtractError] {
+    let existing = try zip_metadata(fs, entry.name)
+    match existing {
+        Some(kind) => {
+            if kind == FileKind.Symlink {
+                return Err(ExtractError.UnsafeEntryType)
+            }
+            if entry.is_dir {
+                if kind != FileKind.Directory {
+                    return Err(ExtractError.EntryConflict)
+                }
+            } else if kind == FileKind.File {
+                if policy == OverwritePolicy.ForbidOverwrite {
+                    return Err(ExtractError.AlreadyExists)
+                }
+            } else {
+                return Err(ExtractError.AlreadyExists)
+            }
+        },
+        None => {},
+    }
+    return zip_check_ancestors(fs, entry.name)
+}
+
+fn zip_create_directory(fs: dyn Fs, path: String) -> Result[void, ExtractError] {
+    match fs.create_dir(PathView.posix(path)) {
+        Ok(_) => { return Ok(void) },
+        Err(FsError.AlreadyExists) => {
+            match try zip_metadata(fs, path) {
+                Some(FileKind.Directory) => { return Ok(void) },
+                Some(FileKind.Symlink) => { return Err(ExtractError.UnsafeEntryType) },
+                Some(_) => { return Err(ExtractError.EntryConflict) },
+                None => { return Err(ExtractError.DestinationIo) },
+            }
+        },
+        Err(error) => { return Err(zip_map_fs(error)) },
+    }
+}
+
+fn zip_ensure_parent_dirs(fs: dyn Fs, path: String) -> Result[void, ExtractError] {
+    let size = zip_text_len(path)
+    let mut index = 0
+    while index < size {
+        if zip_text_byte(path, index) == 47 {
+            let ancestor = byte_slice_raw(path, 0, index)
+            match try zip_metadata(fs, ancestor) {
+                Some(FileKind.Directory) => {},
+                Some(FileKind.Symlink) => { return Err(ExtractError.UnsafeEntryType) },
+                Some(_) => { return Err(ExtractError.EntryConflict) },
+                None => { try zip_create_directory(fs, ancestor) },
+            }
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn zip_open_destination(
+    fs: dyn Fs,
+    path: String,
+    policy: OverwritePolicy,
+) -> Result[File, ExtractError] {
+    match fs.open(PathView.posix(path), OpenOptions.create_new()) {
+        Ok(file) => { return Ok(file) },
+        Err(FsError.AlreadyExists) => {
+            if policy == OverwritePolicy.ForbidOverwrite {
+                return Err(ExtractError.AlreadyExists)
+            }
+            let options = OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                exclusive: false,
+                truncate: true,
+                append: false,
+                follow_symlinks: false,
+            }
+            return match fs.open(PathView.posix(path), options) {
+                Ok(file) => Ok(file),
+                Err(error) => Err(zip_map_fs(error)),
+            }
+        },
+        Err(error) => { return Err(zip_map_fs(error)) },
+    }
+}
+
+fn zip_write_entry(
+    fs: dyn Fs,
+    entry: ZipEntry,
+    policy: OverwritePolicy,
+) -> Result[void, ExtractError] {
+    let data = match entry.data {
+        Some(value) => value,
+        None => { return Err(ExtractError.InvalidArchive) },
+    }
+    let file = try zip_open_destination(fs, entry.name, policy)
+    defer fs.close_file(file) catch |_| {}
+    let written = match fs.write_at(file, 0, data) {
+        Ok(value) => value,
+        Err(error) => { return Err(zip_map_fs(error)) },
+    }
+    if written != data.len() {
+        return Err(ExtractError.DestinationIo)
+    }
+    return match fs.sync_file(file) {
+        Ok(_) => Ok(void),
+        Err(error) => Err(zip_map_fs(error)),
+    }
+}
+
+pub fn extract(
+    fs: dyn Fs,
+    archive: ByteBuffer,
+    limits: ExtractLimits,
+) -> Result[ExtractReport, ExtractError] {
+    try limits.validate()
+    let eocd = try zip_find_eocd(archive)
+    let disk_number = try zip_u16(archive, eocd + 4)
+    let cd_disk = try zip_u16(archive, eocd + 6)
+    let entries_on_disk = try zip_u16(archive, eocd + 8)
+    let total_entries = try zip_u16(archive, eocd + 10)
+    let cd_size = try zip_u32(archive, eocd + 12)
+    let cd_offset = try zip_u32(archive, eocd + 16)
+    if disk_number == 0xffff ||
+    cd_disk == 0xffff ||
+    entries_on_disk == 0xffff ||
+    total_entries == 0xffff ||
+    cd_size == 0xffffffff ||
+    cd_offset == 0xffffffff {
+        return Err(ExtractError.Zip64Unsupported)
+    }
+    if disk_number != 0 || cd_disk != 0 || entries_on_disk != total_entries {
+        return Err(ExtractError.MultiDiskUnsupported)
+    }
+    if total_entries > limits.max_entries {
+        return Err(ExtractError.EntryLimitExceeded)
+    }
+    if cd_offset > eocd || cd_size > eocd - cd_offset {
+        return Err(ExtractError.TruncatedArchive)
+    }
+    if cd_offset + cd_size != eocd {
+        return Err(ExtractError.InvalidArchive)
+    }
+    let cd_end = cd_offset + cd_size
+    let entries = try zip_parse_central(archive, cd_offset, cd_end, total_entries, limits)
+    defer zip_destroy_entries(entries)
+    try zip_check_conflicts(entries, limits.overwrite_policy)
+
+    let ranges = match Vec[ZipRange].try_owned_with_capacity(0) {
+        Some(value) => value,
+        None => { return Err(ExtractError.AllocationFailed) },
+    }
+    defer ranges.destroy()
+    let mut total_bytes = 0
+    let mut index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        let local = try zip_validate_local(archive, entry, cd_offset)
+        if ranges.len() == ranges.capacity() && !ranges.try_reserve(ranges.len() + 1) {
+            return Err(ExtractError.AllocationFailed)
+        }
+        ranges.push(ZipRange {
+            local_offset: entry.local_offset,
+            data_start: local.data_start,
+            data_end: local.data_end,
+        })
+        let decoded = try zip_decode_entry(archive, entry, local, limits, total_bytes)
+        total_bytes += decoded.data.len()
+        let updated = ZipEntry {
+            name: entry.name,
+            flags: entry.flags,
+            method: entry.method,
+            crc: entry.crc,
+            compressed_size: entry.compressed_size,
+            uncompressed_size: entry.uncompressed_size,
+            local_offset: entry.local_offset,
+            is_dir: entry.is_dir,
+            data: Some(decoded.data),
+        }
+        if !entries.set(index, updated) {
+            return Err(ExtractError.InvalidArchive)
+        }
+        index += 1
+    }
+    try zip_check_ranges(ranges)
+
+    index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        try zip_preflight_entry(fs, entry, limits.overwrite_policy)
+        index += 1
+    }
+
+    let mut files = 0
+    let mut directories = 0
+    index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        try zip_ensure_parent_dirs(fs, entry.name)
+        if entry.is_dir {
+            try zip_create_directory(fs, entry.name)
+            directories += 1
+        }
+        index += 1
+    }
+    index = 0
+    while index < entries.len() {
+        let entry = entries.iter_get(index)
+        if !entry.is_dir {
+            try zip_write_entry(fs, entry, limits.overwrite_policy)
+            files += 1
+        }
+        index += 1
+    }
+    return Ok(ExtractReport {
+        entries: entries.len(),
+        files: files,
+        directories: directories,
+        uncompressed_bytes: total_bytes,
+    })
 }
