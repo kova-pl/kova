@@ -70,9 +70,11 @@ other unsupported ECMA-262 constructs are reported as
 ## Bounds and Cycles
 
 Evaluation is bounded by input bytes, JSON nesting depth, reference depth,
-total schema visits, and diagnostic count. `ValidationLimits` can lower these
-limits. Re-entering the same `(schema node, instance node)` pair without
-instance progress is reported as `SchemaError.CycleDetected`; recursive
+validation steps, and diagnostic count. `ValidationLimits` can lower these
+limits. The step budget covers schema visits, `uniqueItems` comparisons, and
+long-coefficient `multipleOf` arithmetic. Exhausting the budget returns
+`SchemaError.LimitExceeded`. Re-entering the same `(schema node, instance node)`
+pair without instance progress returns `SchemaError.CycleDetected`. Recursive
 schemas that descend into child instances remain valid.
 
 All containers and reports have explicit `destroy()` methods. Destroy copied

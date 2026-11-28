@@ -332,57 +332,71 @@ fn destroy_nodes(nodes: Vec[SchemaJsonNode]) -> void {
 }
 
 fn json_equal(left_doc: JsonDocument, left: i64, right_doc: JsonDocument, right: i64,
-    depth: i64,
-) -> bool {
-    if depth >= JSON_SCHEMA_MAX_DEPTH {
-        return false
+    depth: i64, budget: Option[ValidationContext],
+) -> Result[bool, SchemaError] {
+    if let Some(ctx) = budget {
+        try charge_validation_steps(ctx, 1)
     }
-    let a = left_doc.node(left) orelse { return false }
-    let b = right_doc.node(right) orelse { return false }
+    if depth >= JSON_SCHEMA_MAX_DEPTH {
+        return Ok(false)
+    }
+    let a = left_doc.node(left) orelse { return Ok(false) }
+    let b = right_doc.node(right) orelse { return Ok(false) }
     if a.kind != b.kind {
-        return false
+        return Ok(false)
     }
     if a.kind == VALUE_NULL {
-        return true
+        return Ok(true)
     }
     if a.kind == VALUE_BOOL {
-        return a.flag == b.flag
+        return Ok(a.flag == b.flag)
     }
     if a.kind == VALUE_NUMBER {
-        return compare_numbers(a.number, b.number) == 0
+        if let Some(ctx) = budget {
+            let bytes = byte_len(a.number.digits) + byte_len(a.number.order.prefix)
+            try charge_validation_steps(ctx, bytes / 32)
+        }
+        return Ok(compare_numbers(a.number, b.number) == 0)
     }
     if a.kind == VALUE_STRING {
-        return a.text == b.text
+        if let Some(ctx) = budget {
+            try charge_validation_steps(ctx, byte_len(a.text) / 32)
+        }
+        return Ok(a.text == b.text)
     }
     if a.kind == VALUE_ARRAY {
         if a.children.len() != b.children.len() {
-            return false
+            return Ok(false)
         }
         let mut index = 0
         while index < a.children.len() {
-            let left_child = a.children.get(index) orelse { return false }
-            let right_child = b.children.get(index) orelse { return false }
-            if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1) {
-                return false
+            let left_child = a.children.get(index) orelse { return Ok(false) }
+            let right_child = b.children.get(index) orelse { return Ok(false) }
+            if !try json_equal(left_doc, left_child, right_doc, right_child, depth + 1, budget) {
+                return Ok(false)
             }
             index += 1
         }
-        return true
+        return Ok(true)
     }
     if a.keys.len() != b.keys.len() {
-        return false
+        return Ok(false)
     }
     let mut index = 0
     while index < a.keys.len() {
-        let key = a.keys.get(index) orelse { return false }
-        let left_child = a.children.get(index) orelse { return false }
-        let right_child = right_doc.object_member(right, key) orelse { return false }
-        if !json_equal(left_doc, left_child, right_doc, right_child, depth + 1) {
-            return false
+        let key = a.keys.get(index) orelse { return Ok(false) }
+        let left_child = a.children.get(index) orelse { return Ok(false) }
+        if let Some(ctx) = budget {
+            let lookup_work = b.keys.len() * (1 + byte_len(key) / 32)
+            try charge_validation_steps(ctx, lookup_work)
+        }
+        let right_child = right_doc.object_member(right, key) orelse { return Ok(false) }
+        if !try json_equal(left_doc, left_child, right_doc, right_child, depth + 1, budget) {
+            return Ok(false)
         }
         index += 1
     }
-    return true
+    return Ok(true)
 }
 
 fn pointer_escape(token: String) -> String {
