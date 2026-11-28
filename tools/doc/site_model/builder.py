@@ -596,7 +596,8 @@ def _resolve_head(
 
     if "." not in head:
         local = context.local_symbols.get(head, ())
-        targets.extend(_Target(symbol=item) for item in local)
+        if local:
+            return _unique_targets(_Target(symbol=item) for item in local)
 
     sibling_name = f"{source.package.name}.{head}"
     targets.extend(_lookup_name(sibling_name, indexes))

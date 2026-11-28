@@ -90,8 +90,10 @@ Module imports are explicit aliases:
 ```
 
 Resolution order is direct IDs and names, local symbols, names qualified by the
-source package, then the longest matching import alias. Every match is
-deduplicated; more than one result produces `ambiguous-link`.
+source package, then the longest matching import alias. A bare local symbol
+returns before a same-named sibling module is considered. Every match is
+deduplicated; more than one result within the selected scope produces
+`ambiguous-link`.
 
 Resolved links carry both a site URL and a relative `href` from the source page.
 Their `kind` is `intra-page`, `intra-package`, or `cross-package`. Missing names

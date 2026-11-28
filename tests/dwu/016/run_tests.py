@@ -25,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.doc.site_model import (  # noqa: E402
     InvalidSiteInput,
+    Link,
     Module,
     Package,
     SiteModelError,
@@ -584,6 +585,46 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(
             tuple(item.code for item in model.errors),
             ("invalid-link",),
+        )
+
+    def test_local_symbol_takes_precedence_over_sibling_module(self) -> None:
+        model = build_site(
+            (
+                Package(
+                    "kovar.local",
+                    modules=(
+                        Module(
+                            "main",
+                            symbols=(
+                                Symbol(
+                                    "Status",
+                                    "enum",
+                                    links=(Link("Status"),),
+                                ),
+                            ),
+                        ),
+                        Module("Status", symbols=(Symbol("Page", "fn"),)),
+                    ),
+                ),
+            )
+        )
+        status = next(
+            symbol
+            for symbol in model.symbols
+            if symbol.canonical_name == "kovar.local.main.Status"
+        )
+        link = next(
+            link
+            for link in model.links
+            if link.source_id == status.id and link.target == "Status"
+        )
+        self.assertEqual(link.status, "resolved")
+        self.assertEqual(link.kind, "intra-page")
+        self.assertEqual(link.page_id, "package:kovar.local/module:main")
+        self.assertEqual(link.anchor, "enum.Status")
+        self.assertNotIn(
+            "ambiguous-link",
+            {item.code for item in model.diagnostics},
         )
 
     def test_canonical_serialization_and_input_validation(self) -> None:
