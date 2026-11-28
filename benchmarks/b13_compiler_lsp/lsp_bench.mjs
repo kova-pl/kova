@@ -342,9 +342,13 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
         assert.equal(initialized.capabilities?.hoverProvider, true);
 
         const workspaceStarted = performance.now();
-        const symbols = await client.request('workspace/symbol', {query: 'p00'}, timeoutMs);
+        const symbols = await client.request('workspace/symbol', {query: 'secret_bias'}, timeoutMs);
         const workspaceSymbolMs = performance.now() - workspaceStarted;
         assert.ok(Array.isArray(symbols) && symbols.length > 0, 'workspace/symbol returned no symbols');
+        assert.ok(
+            symbols.every((symbol) => typeof symbol.name === 'string' && symbol.name.includes('secret_bias')),
+            `workspace/symbol returned symbols that do not match the query: ${JSON.stringify(symbols.map((symbol) => symbol.name))}`,
+        );
         const startupMs = performance.now() - started;
 
         const openStarted = performance.now();

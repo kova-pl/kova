@@ -48,6 +48,12 @@ directory using the layered/diamond dependency graph from
 `scripts/bench_incremental_monorepo.py`. Full mode creates 500 packages;
 `--smoke` creates 30.
 
+Package modules are written directly under `src/` so the cold
+`workspace/symbol` scan can analyze each file without project-loader
+resolution. Each package exposes ten `secret_bias` symbols so the scan
+reaches the server's 300-result cap after at most 30 files, before the
+500-package workspace exhausts the Stage-1 analyzer's 64 MiB arena.
+
 `lsp_bench.mjs` is a self-contained Node.js stdio client with no npm
 dependencies. It mirrors the JSON-RPC framing used by
 `editors/vscode/test_lsp_stdio.mjs`, starts one persistent `keelc lsp` process

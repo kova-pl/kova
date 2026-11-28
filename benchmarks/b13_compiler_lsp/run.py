@@ -33,6 +33,7 @@ FULL_PACKAGES = 500
 SMOKE_PACKAGES = 30
 FULL_LSP_ITERATIONS = 50
 SMOKE_LSP_ITERATIONS = 10
+SECRET_BIAS_SYMBOLS_PER_PACKAGE = 10
 FULL_STAGE1_ENTRY = ROOT / "stage1" / "keelc_s1.keel"
 SMOKE_STAGE1_ENTRY = ROOT / "stage1" / "tests" / "struct_handle_mutation.keel"
 
@@ -348,6 +349,11 @@ def generate_package(index: int, deps: list[int]) -> str:
         "    return 3",
         "}",
         "",
+    ]
+    for probe in range(1, SECRET_BIAS_SYMBOLS_PER_PACKAGE):
+        lines.append(f"pub fn {n}_secret_bias_{probe}() -> i64 {{ return {probe} }}")
+    lines += [
+        "",
         f"pub fn {n}_make(total: i64) -> S{index:02d}State {{",
         f"    return S{index:02d}State {{ total: total, count: 1 }}",
         "}",
@@ -449,9 +455,7 @@ def write_workspace(root: Path, package_count: int) -> tuple[list[Path], Path]:
     main.write_text(generate_main(package_count), encoding="utf-8")
     files: list[Path] = []
     for index in range(package_count):
-        directory = source / package_name(index)
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / f"{package_name(index)}.keel"
+        target = source / f"{package_name(index)}.keel"
         target.write_text(generate_package(index, dependencies(index)), encoding="utf-8")
         files.append(target)
     return files, main
