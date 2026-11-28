@@ -32,7 +32,6 @@
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
-#include <llvm/Object/ObjectFile.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -5113,36 +5112,11 @@ static std::string native_runtime_archive(const char* built_path, const char* in
     return built_path;
 }
 
-static bool references_ed25519(const std::string& path) {
-    auto object = llvm::object::ObjectFile::createObjectFile(path);
-    if (!object) {
-        // LLD will diagnose invalid or unreadable inputs.
-        llvm::consumeError(object.takeError());
-        return false;
-    }
-    for (const auto& symbol : object->getBinary()->symbols()) {
-        auto flags = symbol.getFlags();
-        if (!flags) {
-            llvm::consumeError(flags.takeError());
-            continue;
-        }
-        if (!(*flags & llvm::object::SymbolRef::SF_Undefined)) continue;
-        auto name = symbol.getName();
-        if (!name) {
-            llvm::consumeError(name.takeError());
-            continue;
-        }
-        if (name->starts_with("keel_ed25519_") || name->starts_with("_keel_ed25519_")) return true;
-    }
-    return false;
-}
-
-static std::vector<std::string> native_runtime_libraries(const std::vector<std::string>& objects) {
-    std::vector<std::string> libraries{native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a")};
-    if (std::ranges::any_of(objects, references_ed25519)) {
-        libraries.push_back(native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a"));
-    }
-    return libraries;
+static std::vector<std::string> native_runtime_libraries() {
+    // These follow user libraries so LLD can extract crypto members for
+    // references introduced by those libraries as well as by Keel objects.
+    return {native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a"),
+            native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
 }
 
 static std::string find_wasm_archive(std::string_view name) {
@@ -5308,7 +5282,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries(obj_paths);
+    const auto runtime = native_runtime_libraries();
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
     std::string compact_runtime;
@@ -5516,7 +5490,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries(obj_paths);
+    const auto runtime = native_runtime_libraries();
     const std::string basename = std::filesystem::path(lib_path).filename().string();
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
