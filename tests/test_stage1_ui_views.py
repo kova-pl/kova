@@ -270,6 +270,7 @@ def check_diagnostics():
         "suspend": ("E_UI_SUSPENDING_VIEW", 4, 5, "`@view` function cannot call suspendable function `wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", 2, 12, "`@view` function cannot contain an unsafe block"),
         "while": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a while loop"),
+        "write_ctx_alias": ("E_UI_VIEW_SUBSET", 5, 19, "`@view` function cannot contain a write to external mutable state"),
     }
     for name, expected in cases.items():
         diagnostics = json.loads(compile_source(
