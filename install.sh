@@ -86,9 +86,26 @@ archive="$name.tar.gz"
 base="https://github.com/$repo/releases/download/$version"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kovar-install.XXXXXX")
 stage=
+backup=
+journal=
+merge_active=0
+merge_no_clobber=0
 cleanup() {
+    status=$?
+    set +e
+    trap - EXIT INT TERM
+    if [ "$merge_active" = 1 ]; then
+        if ! rollback_merge; then
+            echo "error: failed to roll back the partial installation" >&2
+            [ -z "$backup" ] || echo "  backup retained at $backup" >&2
+            [ "$status" -ne 0 ] || status=1
+            backup=
+        fi
+    fi
     rm -rf "$tmp"
     [ -z "$stage" ] || rm -rf "$stage"
+    [ -z "$backup" ] || rm -rf "$backup"
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -146,6 +163,9 @@ tar -xzf "$tmp/$archive" -C "$tmp"
 
 mkdir -p "$prefix"
 stage=$(mktemp -d "$prefix/.kovar-install.XXXXXX")
+backup=$(mktemp -d "$prefix/.kovar-rollback.XXXXXX")
+journal="$backup/journal"
+: > "$journal"
 install -d "$stage/bin" "$stage/lib"
 install -m 755 "$tmp/$name/bin/kovar" "$stage/bin/kovar"
 for companion in kovar-ui kovar-obsd kovar-seed-boot; do
@@ -170,13 +190,45 @@ done
 
 # Earlier installers also marked shared prefixes. Merge the payload even when
 # a marker exists, and leave every directory and unlisted path in place.
+record_operation() {
+    printf '%s\t%s\n' "$1" "$2" >> "$journal"
+}
+
+rollback_merge() {
+    while IFS="$(printf '\t')" read -r operation relative; do
+        [ "$operation" = new ] || continue
+        [ -z "$relative" ] || rm -rf "$prefix/$relative" || return 1
+    done < "$journal"
+    while IFS="$(printf '\t')" read -r operation relative; do
+        [ "$operation" = replace ] || continue
+        [ -n "$relative" ] || continue
+        saved="$backup/files/$relative"
+        if [ -e "$saved" ] || [ -L "$saved" ]; then
+            target="$prefix/$relative"
+            case "$relative" in
+                */*) mkdir -p "$prefix/${relative%/*}" || return 1 ;;
+            esac
+            rm -rf "$target" || return 1
+            mv "$saved" "$target" || return 1
+        fi
+    done < "$journal"
+}
+
 merge_entry() {
     if [ -d "$1" ] && [ ! -L "$1" ]; then
         if [ -L "$2" ]; then
             echo "error: refusing to merge into symlink '$2'" >&2
             return 1
         fi
-        mkdir -p "$2"
+        if [ -e "$2" ] && [ ! -d "$2" ]; then
+            echo "error: refusing to merge into non-directory '$2'" >&2
+            return 1
+        fi
+        if [ ! -d "$2" ]; then
+            relative=${2#"$prefix"/}
+            record_operation new "$relative"
+            mkdir "$2" || return 1
+        fi
         for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
             [ -e "$child" ] || [ -L "$child" ] || continue
             merge_entry "$child" "$2/${child##*/}"
@@ -185,10 +237,25 @@ merge_entry() {
         echo "error: refusing to replace directory '$2'" >&2
         return 1
     else
-        mv -f "$1" "$2"
+        if [ "$merge_no_clobber" = 1 ] && { [ -e "$2" ] || [ -L "$2" ]; }; then
+            return 0
+        fi
+        relative=${2#"$prefix"/}
+        if [ -e "$2" ] || [ -L "$2" ]; then
+            record_operation replace "$relative"
+            case "$relative" in
+                */*) mkdir -p "$backup/files/${relative%/*}" ;;
+                *) mkdir -p "$backup/files" ;;
+            esac
+            mv "$2" "$backup/files/$relative" || return 1
+        else
+            record_operation new "$relative"
+        fi
+        mv -f "$1" "$2" || return 1
     fi
 }
 
+merge_active=1
 for entry in lib std x bootstrap include bin; do
     [ -d "$stage/$entry" ] || continue
     merge_entry "$stage/$entry" "$prefix/$entry"
@@ -196,10 +263,13 @@ done
 # A shared prefix may already have its own top-level README.
 if [ -f "$tmp/$name/README.md" ] && [ ! -e "$prefix/README.md" ] && [ ! -L "$prefix/README.md" ]; then
     cp "$tmp/$name/README.md" "$stage/README.md"
-    mv -n "$stage/README.md" "$prefix/README.md"
+    merge_no_clobber=1
+    merge_entry "$stage/README.md" "$prefix/README.md"
+    merge_no_clobber=0
 fi
 printf 'version=%s\nplatform=%s\n' "$version_number" "$platform" > "$stage/.kovar-install"
 merge_entry "$stage/.kovar-install" "$prefix/.kovar-install"
+merge_active=0
 
 for packages in std x; do
     [ -d "$prefix/$packages" ] || continue
