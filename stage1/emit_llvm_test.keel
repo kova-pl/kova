@@ -115,8 +115,38 @@ test "verified Bridge bodies retain scalar call and overflow semantics" {
     assert_eq(contains(emitted.ir, "call i64 @\"keel_fn_twice\""), true)
     assert_eq(contains(emitted.ir, "llvm.sadd.with.overflow.i64"), true)
 
-    if let Some(_unsupported) = bridge_verify_kir(source ++ "STRUCT Unsupported field:i64\n", target) {
+    if let Some(_unsupported) = bridge_verify_kir(source ++ "ENUM Unsupported\n", target) {
         assert_msg(false, "expected the unsupported module to stay on the Bridge")
+    }
+}
+
+test "verified Bridge records preserve declaration order, evaluation order and spread" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nSTRUCT Outer nested:struct:Pair unused:i64\nSTRUCT Pair left:i64 right:i64\n" ++
+        "EXT right i64\nEXT left i64\nFN main i64\n" ++
+        "LET pair struct:Pair (struct Pair right=(call right) left=(call left))\n" ++
+        "LET outer struct:Outer (struct Outer nested=(struct_spread Pair (var pair) right=(scalar i64 42)))\n" ++
+        "RET (field (field (var outer) nested 0) right 1)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified record bodies")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "insertvalue"), true)
+    assert_eq(contains(emitted.ir, "extractvalue"), true)
+    assert_eq(contains(emitted.ir, ", i64 zeroinitializer, 1"), true)
+    let right = find_byte_offset(emitted.ir, "call i64 @\"right\"()", 0) orelse { -1 }
+    let left = find_byte_offset(emitted.ir, "call i64 @\"left\"()", 0) orelse { -1 }
+    assert_eq(right >= 0 && left > right, true)
+
+    if let Some(_invalid) = bridge_verify_kir(source ++ "ATTR struct Pair repr packed\n", target) {
+        assert_msg(false, "expected a layout attribute to require its own lowering")
+    }
+    if let Some(_invalid) = bridge_verify_kir(source ++ "STRUCT Cycle self:struct:Cycle\n", target) {
+        assert_msg(false, "expected verification to reject an inline record cycle")
     }
 }
 
