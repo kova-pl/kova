@@ -7,6 +7,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -870,7 +871,21 @@ void test_reactor_async_watch() {
     require(readable.done.try_acquire_for(2s) && readable.result == KEEL_IO_OK &&
                 readable.calls.load() == 1,
             "async watch did not report readiness exactly once");
+    AsyncWatch still_readable;
+    require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &still_readable) == KEEL_IO_OK &&
+                still_readable.done.try_acquire_for(2s) && still_readable.result == KEEL_IO_OK &&
+                still_readable.calls.load() == 1,
+            "rearming a watch failed to observe unread data");
     read_payload(pair.reader);
+#if defined(__APPLE__)
+    AsyncWatch invalid;
+    require(keel_reactor_watch_fd_async(reactor, INT_MAX, KEEL_REACTOR_READ, 0,
+                                       async_watch_cb, &invalid) == KEEL_IO_OK &&
+                invalid.done.try_acquire_for(2s) && invalid.result == KEEL_IO_CLOSED &&
+                invalid.calls.load() == 1,
+            "kqueue did not deliver the failed registration to its waiter");
+#endif
 
     AsyncWatch timeout;
     require(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ,
