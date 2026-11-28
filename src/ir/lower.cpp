@@ -1058,16 +1058,4 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
         node.kind);
 }
 
-void dump_ir(const IrModule& mod, std::ostream& out) {
-    out << "module " << (mod.package_name.empty() ? "<anon>" : mod.package_name) << "\n";
-    for (const auto& fn : mod.functions) {
-        out << "fn " << fn.name << "(";
-        for (size_t i = 0; i < fn.params.size(); ++i) {
-            if (i > 0) out << ", ";
-            out << fn.params[i].name << ": " << mod.types->to_string(fn.params[i].type);
-        }
-        out << ") -> " << mod.types->to_string(fn.ret_type) << " { /* " << fn.body.size() << " stmts */ }\n";
-    }
-}
-
 }  // namespace keel::ir
