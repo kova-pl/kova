@@ -15,6 +15,11 @@ pub struct GzipHeader {
     pub comment: ByteString,
     // Populated by the parser; the writer recomputes FHCRC from the header.
     pub header_crc: u16,
+    // Own the copies produced by read_header. Headers assembled by callers do
+    // not own their optional fields.
+    extra_storage: Option[ByteBuffer],
+    name_storage: Option[ByteBuffer],
+    comment_storage: Option[ByteBuffer],
 }
 
 impl GzipHeader {
@@ -28,6 +33,26 @@ impl GzipHeader {
             name: ByteString.from_str(""),
             comment: ByteString.from_str(""),
             header_crc: 0,
+            extra_storage: None,
+            name_storage: None,
+            comment_storage: None,
+        }
+    }
+
+    // Destroy optional-field allocations returned by read_header. Call once
+    // after every copy of the parsed header is no longer in use.
+    pub fn destroy(self) -> void {
+        match self.extra_storage {
+            Some(storage) => storage.destroy(),
+            None => {},
+        }
+        match self.name_storage {
+            Some(storage) => storage.destroy(),
+            None => {},
+        }
+        match self.comment_storage {
+            Some(storage) => storage.destroy(),
+            None => {},
         }
     }
 }
@@ -37,9 +62,37 @@ pub struct GzipHeaderRead {
     pub next_offset: i64,
 }
 
-struct FieldRead {
-    value: ByteString,
+impl GzipHeaderRead {
+    // Release storage owned by the parsed header.
+    pub fn destroy(self) -> void {
+        self.header.destroy()
+    }
+}
+
+struct FieldSpan {
+    start: i64,
+    end: i64,
     next: i64,
+}
+
+struct FieldCopy {
+    value: ByteString,
+    owner: ByteBuffer,
+}
+
+struct HeaderScan {
+    flags: u8,
+    mtime: u32,
+    xfl: u8,
+    os: u8,
+    header_crc: u16,
+    next_offset: i64,
+    extra_start: i64,
+    extra_end: i64,
+    name_start: i64,
+    name_end: i64,
+    comment_start: i64,
+    comment_end: i64,
 }
 
 fn limits_valid(limits: GzipLimits) -> bool {
@@ -113,9 +166,9 @@ pub fn crc32_bytes(input: ByteString) -> u32 {
     return crc32_range(input, 0, input.len())
 }
 
-fn copy_field(input: ByteString, start: i64, end: i64) -> Result[ByteString, GzipError] {
+fn copy_field(input: ByteString, start: i64, end: i64) -> Result[FieldCopy, GzipError] {
     let count = end - start
-    let buffer = Bytes.with_capacity(count) catch |_| { return Err(GzipError.AllocationFailed) }
+    let buffer = Bytes.owned_with_capacity(count) catch |_| { return Err(GzipError.AllocationFailed) }
     let mut offset = start
     while offset < end {
         buffer.push_byte(input_byte(input, offset)) catch |_| {
@@ -124,7 +177,10 @@ fn copy_field(input: ByteString, start: i64, end: i64) -> Result[ByteString, Gzi
         }
         offset += 1
     }
-    return Ok(ByteString.from_bytes(buffer))
+    return Ok(FieldCopy {
+        value: ByteString.from_bytes(buffer),
+        owner: buffer,
+    })
 }
 
 fn read_optional(
@@ -133,16 +189,19 @@ fn read_optional(
     mut offset: i64,
     field_limit: i64,
     header_limit: i64,
-) -> Result[FieldRead, GzipError] {
+) -> Result[FieldSpan, GzipError] {
     let field_start = offset
     while available(input, offset) > 0 {
         if input_byte(input, offset) == 0 {
-            let value = try copy_field(input, field_start, offset)
             let next = offset + 1
             if next - start > header_limit {
                 return Err(GzipError.HeaderLimitExceeded)
             }
-            return Ok(FieldRead { value: value, next: next })
+            return Ok(FieldSpan {
+                start: field_start,
+                end: offset,
+                next: next,
+            })
         }
         offset += 1
         if offset - field_start > field_limit || offset - start > header_limit {
@@ -267,12 +326,12 @@ pub fn write_header(header: GzipHeader, limits: GzipLimits) -> Result[ByteBuffer
     return Ok(output)
 }
 
-// Parse one header at a caller-selected byte offset and return the payload start.
-pub fn read_header(
+// Validate one header and record optional-field spans without copying them.
+fn scan_header(
     input: ByteString,
     start: i64,
     limits: GzipLimits,
-) -> Result[GzipHeaderRead, GzipError] {
+) -> Result[HeaderScan, GzipError] {
     if !limits_valid(limits) {
         return Err(GzipError.InvalidLimit)
     }
@@ -307,9 +366,12 @@ pub fn read_header(
     let xfl = input_byte(input, start + 8)
     let os = input_byte(input, start + 9)
     let mut cursor = start + 10
-    let mut extra = ByteString.from_str("")
-    let mut name = ByteString.from_str("")
-    let mut comment = ByteString.from_str("")
+    let mut extra_start = 0
+    let mut extra_end = 0
+    let mut name_start = 0
+    let mut name_end = 0
+    let mut comment_start = 0
+    let mut comment_end = 0
 
     if (flags & FEXTRA) != 0 {
         try require_bytes(input, cursor, 2)
@@ -322,8 +384,9 @@ pub fn read_header(
         if cursor + extra_len - start > limits.max_header_bytes {
             return Err(GzipError.HeaderLimitExceeded)
         }
-        extra = try copy_field(input, cursor, cursor + extra_len)
-        cursor += extra_len
+        extra_start = cursor
+        extra_end = cursor + extra_len
+        cursor = extra_end
     }
     if (flags & FNAME) != 0 {
         let field = try read_optional(
@@ -333,7 +396,8 @@ pub fn read_header(
             limits.max_name_bytes,
             limits.max_header_bytes,
         )
-        name = field.value
+        name_start = field.start
+        name_end = field.end
         cursor = field.next
     }
     if (flags & FCOMMENT) != 0 {
@@ -344,7 +408,8 @@ pub fn read_header(
             limits.max_comment_bytes,
             limits.max_header_bytes,
         )
-        comment = field.value
+        comment_start = field.start
+        comment_end = field.end
         cursor = field.next
     }
 
@@ -361,17 +426,70 @@ pub fn read_header(
     if cursor - start > limits.max_header_bytes {
         return Err(GzipError.HeaderLimitExceeded)
     }
-    return Ok(GzipHeaderRead {
-        header: GzipHeader {
-            flags: flags,
-            mtime: mtime,
-            xfl: xfl,
-            os: os,
-            extra: extra,
-            name: name,
-            comment: comment,
-            header_crc: header_crc,
-        },
+    return Ok(HeaderScan {
+        flags: flags,
+        mtime: mtime,
+        xfl: xfl,
+        os: os,
+        header_crc: header_crc,
         next_offset: cursor,
+        extra_start: extra_start,
+        extra_end: extra_end,
+        name_start: name_start,
+        name_end: name_end,
+        comment_start: comment_start,
+        comment_end: comment_end,
+    })
+}
+
+// Parse one header at a caller-selected byte offset and return the payload start.
+// The returned header owns copies of any optional fields and must be destroyed.
+pub fn read_header(
+    input: ByteString,
+    start: i64,
+    limits: GzipLimits,
+) -> Result[GzipHeaderRead, GzipError] {
+    let scan = try scan_header(input, start, limits)
+    let mut header = GzipHeader {
+        flags: scan.flags,
+        mtime: scan.mtime,
+        xfl: scan.xfl,
+        os: scan.os,
+        extra: ByteString.from_str(""),
+        name: ByteString.from_str(""),
+        comment: ByteString.from_str(""),
+        header_crc: scan.header_crc,
+        extra_storage: None,
+        name_storage: None,
+        comment_storage: None,
+    }
+
+    if (scan.flags & FEXTRA) != 0 && scan.extra_end > scan.extra_start {
+        let field = copy_field(input, scan.extra_start, scan.extra_end) catch |error| {
+            header.destroy()
+            return Err(error)
+        }
+        header.extra = field.value
+        header.extra_storage = Some(field.owner)
+    }
+    if (scan.flags & FNAME) != 0 && scan.name_end > scan.name_start {
+        let field = copy_field(input, scan.name_start, scan.name_end) catch |error| {
+            header.destroy()
+            return Err(error)
+        }
+        header.name = field.value
+        header.name_storage = Some(field.owner)
+    }
+    if (scan.flags & FCOMMENT) != 0 && scan.comment_end > scan.comment_start {
+        let field = copy_field(input, scan.comment_start, scan.comment_end) catch |error| {
+            header.destroy()
+            return Err(error)
+        }
+        header.comment = field.value
+        header.comment_storage = Some(field.owner)
+    }
+    return Ok(GzipHeaderRead {
+        header: header,
+        next_offset: scan.next_offset,
     })
 }

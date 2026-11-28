@@ -8,7 +8,9 @@ current bootstrap toolchain.
 
 - `GzipHeader`, `GzipHeaderRead`, and `GzipLimits` describe a bounded member
   header and its parse limits.
-- `read_header` parses one header at a caller-selected byte offset.
+- `read_header` parses one header at a caller-selected byte offset. Its result
+  owns copies of optional header fields; call `destroy()` on the returned
+  `GzipHeaderRead` (or its `header`) once all header copies are out of use.
 - `write_header` serializes a header and recomputes `FHCRC` when requested.
 - `encode_stored` emits one member with a CRC32 and `ISIZE` trailer.
 - `decode` validates every concatenated member and returns their combined
