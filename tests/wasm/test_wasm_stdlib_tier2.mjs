@@ -196,69 +196,93 @@ function verifyMath(wasm) {
   }
 }
 
-const nativeMath = [
-  ["sqrt", "sqrt", [[[81], 9], [[-0], -0], [[-1], NaN]]],
-  ["fabs", "abs", [[[-3.5], 3.5], [[-0], 0]]],
-  ["floor", "floor", [[[-1.5], -2], [[-0], -0]]],
-  ["ceil", "ceil", [[[1.5], 2], [[-0.5], -0]]],
-  ["trunc", "trunc", [[[-1.5], -1], [[-0.5], -0]]],
-  ["round", "floor", [[[-2.5], -3], [[-0.25], -0], [[Infinity], Infinity]]],
-  ["roundeven", "nearest", [[[2.5], 2], [[-3.5], -4], [[-0.5], -0]]],
-  ["nearbyint", "nearest", [[[2.5], 2], [[-0.5], -0]]],
-  ["rint", "nearest", [[[2.5], 2], [[-0.5], -0]]],
-  ["copysign", "copysign", [[[2, -0], -2], [[-0, 1], 0]]],
-  ["fminimum", "min", [[[1, -2], -2], [[0, -0], -0], [[NaN, 1], NaN]]],
-  ["fmaximum", "max", [[[1, -2], 1], [[-0, 0], 0], [[1, NaN], NaN]]],
-  ["fmin", "min", [[[0, -0], -0], [[NaN, 1], 1], [[1, NaN], 1]]],
-  ["fmax", "max", [[[-0, 0], 0], [[NaN, 1], 1], [[1, NaN], 1]]],
-]
-
 async function verifyNativeMath(work, compiler, targets, objdump) {
   const source = join(work, "native-math.keel")
-  const standard = [
-    "import std.math.{abs_f64, min_f64, max_f64}",
-    '@export(symbol: "std_abs") fn std_abs(x: f64) -> f64 { return abs_f64(x) }',
-    '@export(symbol: "std_min") fn std_min(x: f64, y: f64) -> f64 { return min_f64(x, y) }',
-    '@export(symbol: "std_max") fn std_max(x: f64, y: f64) -> f64 { return max_f64(x, y) }',
+  const nativeMath = [
+    ["native_sqrt", "sqrt", "f64.sqrt", [[[81], 9], [[-0], -0], [[-1], NaN]]],
+    ["native_floor", "floor", "f64.floor", [[[-1.5], -2], [[-0], -0]]],
+    ["native_ceil", "ceil", "f64.ceil", [[[1.5], 2], [[-0.5], -0]]],
+    ["native_round", "round", "f64.copysign",
+      [[[-2.5], -3], [[-0.25], -0], [[Infinity], Infinity]]],
+    ["native_abs", "abs_f64", "f64.abs", [[[-3.5], 3.5], [[-0], 0]]],
+    ["native_min", "min_f64", "f64.min", [[[1, -2], -2], [[0, -0], -0], [[NaN, 1], NaN]]],
+    ["native_max", "max_f64", "f64.max", [[[1, -2], 1], [[-0, 0], 0], [[1, NaN], NaN]]],
   ]
-  const widths = ["f32", "f64"]
-  const ops = widths.flatMap(type => nativeMath.flatMap(([base, , cases]) => {
+  const ops = nativeMath.flatMap(([symbol, fn, , cases]) => {
     const [args] = cases[0]
-    const name = type === "f32" ? base + "f" : base
-    const symbol = `${base}_${type}`
     const params = ["x", "y"].slice(0, args.length)
-    const signature = params.map(param => `${param}: ${type}`).join(", ")
+    const signature = params.map(param => `${param}: f64`).join(", ")
     return [
-      `extern "c" fn ${name}(${signature}) -> ${type}`,
-      `@export(symbol: "${symbol}") fn ${symbol}(${signature}) -> ${type} {`,
-      `    return unsafe { ${name}(${params.join(", ")}) }`,
+      `@export(symbol: "${symbol}") fn ${symbol}(${signature}) -> f64 {`,
+      `    return unsafe { ${fn}(${params.join(", ")}) }`,
       "}",
     ]
-  }))
-  await writeFile(source, [...standard, ...ops, ""].join("\n"))
+  })
+  await writeFile(source, [
+    "import std.math.{sqrt, floor, ceil, round, abs_f64, min_f64, max_f64}",
+    ...ops,
+    "",
+  ].join("\n"))
   for (const target of targets) {
     const wasmPath = join(work, `native-math-${target}.wasm`)
     run(compiler, ["build", source, `--target=${target}`, "--wasm-chunks=single", "-O0", "-o", wasmPath], work)
     const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
     const {stdout} = run(objdump, ["-d", wasmPath], work)
-    for (const type of widths) {
-      for (const [name, opcode, cases] of nativeMath) {
-        for (const [args, expected] of cases) {
-          assert.equal(exports[`${name}_${type}`](...args), expected, `${target} ${name}_${type}`)
-        }
-        assert.match(stdout, new RegExp(`\\b${type}\\.${opcode}\\b`), target)
+    for (const [symbol, , opcode, cases] of nativeMath) {
+      for (const [args, expected] of cases) {
+        assert.equal(exports[symbol](...args), expected, `${target} ${symbol}`)
       }
+      assert.match(stdout, new RegExp(`\\b${opcode}\\b`), target)
     }
-    assert.equal(exports.std_abs(-0), 0)
-    assert.equal(exports.std_min(0, -0), -0)
-    assert.equal(exports.std_max(-0, 0), 0)
-    assert.equal(exports.std_min(NaN, 1), NaN)
-    assert.equal(exports.std_max(1, NaN), NaN)
     const firstNaN = fromBits(0x7ff8000000000042n)
     const secondNaN = fromBits(0xfff8000000000001n)
-    assert.equal(floatBits(exports.std_min(firstNaN, secondNaN)), floatBits(firstNaN))
-    assert.equal(floatBits(exports.std_max(1, secondNaN)), floatBits(secondNaN))
+    assert.equal(floatBits(exports.native_min(firstNaN, secondNaN)), floatBits(firstNaN))
+    assert.equal(floatBits(exports.native_max(1, secondNaN)), floatBits(secondNaN))
   }
+}
+
+async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags) {
+  const object = join(work, "linked-math.o")
+  const source = join(work, "linked-math.keel")
+  const wasmPath = join(work, "linked-math.wasm")
+  await writeFile(join(work, "linked-math.c"), `
+static int calls;
+float sqrtf(float value) {
+    calls += 1;
+    return value + 1000.0f;
+}
+int linked_sqrtf_calls(void) { return calls; }
+`)
+  await writeFile(source, `
+import std.math.{sqrt}
+
+extern "c" fn sqrtf(value: f32) -> f32
+extern "c" fn linked_sqrtf_calls() -> i32
+
+@export(symbol: "linked_sqrtf") fn linked_sqrtf(value: f32) -> f32 {
+    return unsafe { sqrtf(value) }
+}
+@export(symbol: "linked_calls") fn linked_calls() -> i32 {
+    return unsafe { linked_sqrtf_calls() }
+}
+@export(symbol: "native_sqrt") fn native_sqrt(value: f64) -> f64 {
+    return unsafe { sqrt(value) }
+}
+`)
+  run(clang, [...wasmFlags, "-c", join(work, "linked-math.c"), "-o", object], work)
+  run(compiler, ["build", source, `--target=${wasmTarget}`, "--wasm-chunks=single", "-O0",
+    `--link-lib=${object}`, "--link-lib=--export=linked_sqrtf_calls", "-o", wasmPath], work)
+  const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+  assert.equal(exports.linked_sqrtf(81), 1081)
+  assert.equal(exports.linked_calls(), 1)
+  assert.equal(exports.native_sqrt(81), 9)
+  const {stdout} = run(objdump, ["-d", wasmPath], work)
+  assert.match(stdout, /\bf64\.sqrt\b/, wasmTarget)
+  assert.doesNotMatch(stdout, /\bf32\.sqrt\b/, wasmTarget)
+}
+
+function memory64Probe() {
+  return Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
 }
 
 async function instantiateWasi(module) {
@@ -528,10 +552,13 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const compilers = [[stage1, "Stage-1"]]
   if (bootstrappedFromSource) compilers.unshift([stage0, "Stage-0"])
   for (const [compiler, label] of compilers) {
-    await t.test(`${label} native f32 and f64 math instructions`, async () => {
+    await t.test(`${label} native f64 math instructions`, async () => {
       const targets = [wasmTarget, wasiTarget]
       if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a"))) targets.push("wasm64-unknown-unknown")
       await verifyNativeMath(work, compiler, targets, objdump)
+    })
+    await t.test(`${label} linked math FFI stays on the linker path`, async () => {
+      await verifyLinkedMath(work, compiler, clang, objdump, wasmFlags)
     })
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))

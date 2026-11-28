@@ -403,6 +403,7 @@ private:
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_set<llvm::Function*> wasm_math_intrinsics_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
@@ -1460,7 +1461,8 @@ private:
     }
 
     llvm::Value* emit_wasm_math(llvm::Function* callee, llvm::ArrayRef<llvm::Value*> args) {
-        if (!callee->isDeclaration() || !llvm_mod_->getTargetTriple().isWasm()) return nullptr;
+        if (!callee->isDeclaration() || !llvm_mod_->getTargetTriple().isWasm() ||
+            !wasm_math_intrinsics_.contains(callee)) return nullptr;
         auto* type = callee->getReturnType();
         if (!type->isFloatTy() && !type->isDoubleTy()) return nullptr;
         if (args.size() != callee->arg_size() ||
@@ -1708,6 +1710,7 @@ private:
             if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
+            if (fn.wasm_math_intrinsic) wasm_math_intrinsics_.insert(lfn);
             if (contracts_) {
                 if (const auto effect = contracts_->may_suspend.find(fn.name); effect != contracts_->may_suspend.end()) {
                     if (effect->second) lfn->addFnAttr(kMaySuspend, fn.name);
@@ -6564,6 +6567,9 @@ private:
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
+            } else if (attribute == "wasm_math_intrinsic") {
+                if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
+                fn.wasm_math_intrinsic = true;
             } else if (attribute == "export") {
                 auto symbol = line.quoted();
                 if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern || fn.borrow_mut_self ||
@@ -8535,6 +8541,7 @@ ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool de
     copy.ret_type = source.ret_type;
     copy.is_extern = declaration;
     copy.from_metadata = source.from_metadata;
+    copy.wasm_math_intrinsic = source.wasm_math_intrinsic;
     copy.export_symbol = declaration ? std::string{} : source.export_symbol;
     copy.inline_mode = source.inline_mode;
     copy.cold = source.cold;
