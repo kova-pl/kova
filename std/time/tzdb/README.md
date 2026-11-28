@@ -1,0 +1,45 @@
+# std.time.tzdb
+
+Kovar's versioned IANA transition model. The package is deliberately
+host-agnostic: callers provide immutable TZif bytes and an explicit tzdb
+release identifier. No system timezone discovery or host `TZ` mutation
+occurs.
+
+## Compilation
+
+`TzifInput` binds a canonical zone name to a raw TZif file. `ZoneLink`
+adds an IANA alias. `compile_tzdb(version, inputs, links)` validates both
+32-bit and 64-bit TZif headers, leap-record extents, transition ordering,
+type indices, abbreviations, and the newline-delimited POSIX footer.
+
+Zones and links are canonicalized before hashing, so input order does not
+affect either digest. `source_digest` covers the versioned raw inputs;
+`digest` covers the normalized model (zone names, types, transitions, and
+resolved link aliases).
+
+## Lookup
+
+The primary APIs are available both as methods and free functions:
+
+- `offset_at(zone, unix_secs)` returns the UTC offset, DST flag, and
+  abbreviation active at an instant.
+- `resolve_local(zone, civil_dt)` returns `Unique`, `Gap`, or `Fold`.
+  A gap includes the missing local interval and the transition instant.
+  A fold returns both valid instants as `earlier` and `later`.
+
+Historical transitions use the 64-bit TZif table. Instants after the last
+stored transition use the parsed POSIX footer, including `M`, `J`, and
+day-of-year rules, explicit transition times, and UTC/standard/wall bases.
+Civil resolution accepts years `-9999..9999`; the POSIX evaluator accepts
+rule-based years through `10000`.
+
+`Tzdb`, `Zone.transitions`, and `Zone.types` are shared handles. Destroy
+only the owning `Tzdb` once, after all lookups are complete.
+
+## Validation
+
+Malformed TZif data is rejected as `MalformedTzif`, unsupported format
+versions as `UnsupportedTzifVersion`, malformed footer rules as
+`InvalidFooter`, and unknown names as `UnknownZone`. Duplicate zones,
+aliases, alias cycles, invalid names, and dangling links are compile-time
+errors, not lookup-time surprises.
