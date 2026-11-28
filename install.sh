@@ -86,19 +86,13 @@ archive="$name.tar.gz"
 base="https://github.com/$repo/releases/download/$version"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kovar-install.XXXXXX")
 stage=
-backup=
 cleanup() {
     rm -rf "$tmp"
     [ -z "$stage" ] || rm -rf "$stage"
-    if [ -n "$backup" ]; then
-        if [ -e "$prefix" ] || [ -L "$prefix" ]; then
-            rm -rf "$backup"
-        else
-            [ ! -e "$backup" ] || mv "$backup" "$prefix"
-        fi
-    fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fetch() {
     if command -v curl >/dev/null 2>&1; then
@@ -150,9 +144,8 @@ tar -xzf "$tmp/$archive" -C "$tmp"
     exit 1
 }
 
-prefix_parent=$(dirname "$prefix")
-install -d "$prefix_parent"
-stage=$(mktemp -d "$prefix_parent/.kovar-install.XXXXXX")
+mkdir -p "$prefix"
+stage=$(mktemp -d "$prefix/.kovar-install.XXXXXX")
 install -d "$stage/bin" "$stage/lib"
 install -m 755 "$tmp/$name/bin/kovar" "$stage/bin/kovar"
 for companion in kovar-ui kovar-obsd kovar-seed-boot; do
@@ -173,44 +166,40 @@ for packages in std x; do
     [ -d "$tmp/$name/$packages" ] || continue
     cp -R "$tmp/$name/$packages" "$stage/$packages"
 done
-for asset in include README.md; do
-    [ -e "$tmp/$name/$asset" ] || continue
-    cp -R "$tmp/$name/$asset" "$stage/"
-done
-printf 'version=%s\nplatform=%s\n' "$version_number" "$platform" > "$stage/.kovar-install"
+[ ! -d "$tmp/$name/include" ] || cp -R "$tmp/$name/include" "$stage/"
 
-marker="$prefix/.kovar-install"
-if [ -e "$prefix" ] && [ ! -f "$marker" ]; then
-    for entry in bin lib std x bootstrap include README.md; do
-        [ -e "$stage/$entry" ] || continue
-        target="$prefix/$entry"
-        if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-            mv "$stage/$entry" "$target"
-        elif [ -d "$target" ] && [ -d "$stage/$entry" ]; then
-            cp -R "$stage/$entry/." "$target/"
-        else
-            cp -R "$stage/$entry" "$target"
+# Earlier installers also marked shared prefixes. Merge the payload even when
+# a marker exists, and leave every directory and unlisted path in place.
+merge_entry() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        if [ -L "$2" ]; then
+            echo "error: refusing to merge into symlink '$2'" >&2
+            return 1
         fi
-    done
-    mv "$stage/.kovar-install" "$marker"
-else
-    backup="${prefix}.previous.$$"
-    if [ -e "$backup" ] || [ -L "$backup" ]; then
-        echo "error: stale backup '$backup' exists" >&2
-        backup=
-        exit 1
+        mkdir -p "$2"
+        for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ -e "$child" ] || [ -L "$child" ] || continue
+            merge_entry "$child" "$2/${child##*/}"
+        done
+    elif [ -d "$2" ]; then
+        echo "error: refusing to replace directory '$2'" >&2
+        return 1
+    else
+        mv -f "$1" "$2"
     fi
-    if [ -e "$prefix" ] || [ -L "$prefix" ]; then
-        mv "$prefix" "$backup"
-    fi
-    if ! mv "$stage" "$prefix"; then
-        [ ! -e "$backup" ] || mv "$backup" "$prefix"
-        echo "error: failed to activate the staged installation" >&2
-        exit 1
-    fi
-    [ ! -e "$backup" ] || rm -rf "$backup"
-    backup=
+}
+
+for entry in lib std x bootstrap include bin; do
+    [ -d "$stage/$entry" ] || continue
+    merge_entry "$stage/$entry" "$prefix/$entry"
+done
+# A shared prefix may already have its own top-level README.
+if [ -f "$tmp/$name/README.md" ] && [ ! -e "$prefix/README.md" ] && [ ! -L "$prefix/README.md" ]; then
+    cp "$tmp/$name/README.md" "$stage/README.md"
+    mv -n "$stage/README.md" "$prefix/README.md"
 fi
+printf 'version=%s\nplatform=%s\n' "$version_number" "$platform" > "$stage/.kovar-install"
+merge_entry "$stage/.kovar-install" "$prefix/.kovar-install"
 
 for packages in std x; do
     [ -d "$prefix/$packages" ] || continue
