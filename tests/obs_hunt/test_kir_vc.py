@@ -353,6 +353,20 @@ class KirVCTest(unittest.TestCase):
                                          if premise["basis"] == "path"])
                 self.verdict(postcondition, "proved")
 
+    def test_grouped_index_spans_follow_kir_occurrences(self):
+        for evidence, output in [("live", self.live_output), ("capture", self.captured_output)]:
+            with self.subTest(evidence=evidence):
+                guarded, unguarded = sorted(
+                    self.vcs(output, "index_grouped", "index.bounds"),
+                    key=lambda vc: vc["origin"]["source"]["offset"],
+                )
+                source = SOURCE.read_bytes()
+                for vc, spelling in ((guarded, b"data[i]"), (unguarded, b"data[(i)]")):
+                    span = vc["origin"]["source"]
+                    self.assertEqual(source[span["offset"]:span["end_offset"]], spelling)
+                self.verdict(guarded, "proved")
+                self.verdict(unguarded, "countermodel", equal("data_len", 0), equal("i", 0))
+
     def test_missing_ownership_and_defer_evidence(self):
         changed = copy.deepcopy(self.captured)
         owned = next(s for s in changed["structs"] if s["link_name"] == "OwnedTicket")

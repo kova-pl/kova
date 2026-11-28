@@ -1,8 +1,8 @@
 """Lower a conservative subset of keel.analysis.v1 KIR to RFC-0012 program VCs.
 
 The producer exports KIR atoms and function/call spans. For inline operations,
-we recover the exact spelling inside the compiler's function span and require
-an unambiguous match against source bytes authenticated by the report.
+we recover the exact spelling inside the compiler's function span by matching
+source occurrences to the corresponding KIR occurrence paths.
 
 Contract comments immediately above a function use ``// @requires``,
 ``// @ensures`` and ``// @invariant`` followed by a Boolean expression.
@@ -314,6 +314,10 @@ def _atom_pattern(term):
             raise MissingFact("kir.operation.span")
 
 
+def _grouped_atom_pattern(term):
+    return rb"(?:\(\s*)*" + _atom_pattern(term) + rb"(?:\s*\))*"
+
+
 def _premise(basis, ref, expr):
     return {"basis": basis, "ref": ref, "expr": expr}
 
@@ -430,15 +434,24 @@ class _Function:
             "source": span,
         }
 
-    def find_span(self, pattern):
+    def find_span(self, pattern, *, term=None, path=None):
         span = self.function.get("span")
         if not span or span["source_id"] != self.file["id"]:
             raise MissingFact("analysis.functions.span")
         first, last = span["offset"], span["end_offset"]
         hits = list(re.finditer(pattern, _mask_source(self.source[first:last])))
-        if len(hits) != 1:
-            raise MissingFact("kir.operation.span")
-        return _span(self.source, self.file, first + hits[0].start(), first + hits[0].end())
+        if term is None:
+            if path is not None or len(hits) != 1:
+                raise MissingFact("kir.operation.span")
+            hit = hits[0]
+        else:
+            if path is None:
+                raise MissingFact("kir.operation.span")
+            occurrences = [at for node, at in _terms(self.function.get("kir_body")) if node == term]
+            if len(hits) != len(occurrences) or path not in occurrences:
+                raise MissingFact("kir.operation.span")
+            hit = hits[occurrences.index(path)]
+        return _span(self.source, self.file, first + hit.start(), first + hit.end())
 
     def source_for_term(self, term, path):
         body = self.function.get("kir_body")
@@ -500,9 +513,9 @@ class _Function:
                         for n, index in enumerate(indices, 2)]
             if any(operand.type_ref != "i64" or operand.expr is None for operand in operands):
                 raise MissingFact("kir.slice.index.type_ref.i64")
-            pattern = (_atom_pattern(base_term) + rb"\s*\[\s*" +
-                       rb"\s*\.\.\s*".join(map(_atom_pattern, indices)) + rb"\s*\]")
-            span = self.find_span(pattern)
+            pattern = (_grouped_atom_pattern(base_term) + rb"\s*\[\s*" +
+                       rb"\s*\.\.\s*".join(map(_grouped_atom_pattern, indices)) + rb"\s*\]")
+            span = self.find_span(pattern, term=term, path=path)
             if op == "SLICE_BYTE":
                 index, = operands
                 check = in_bounds(index.expr, base.expr)
