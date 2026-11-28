@@ -63,6 +63,9 @@ to produce one result. Disposing an adapter disposes its inputs, and adapters
 that finish early (`take`, `take_while`, `zip`) dispose inputs they can no
 longer reach.
 
+Call `dispose()` if you stop consuming an iterator before exhaustion. Terminal
+consumers handle this automatically, including their short-circuit paths.
+
 ## Terminal consumers
 
 - `fold(input, init, combine)`
@@ -88,7 +91,14 @@ let mut values = map[i64, i64, SliceIter[i64]](
     |value| { return value * 10 },
 )
 assert_eq(values.next() orelse 0, 10)
+values.dispose()
 ```
 
 See `iterator_contract.kova` for the reference surface and
 `tests/dwu/004/**` for executable fixtures.
+
+## Tests
+
+Run `tests/dwu/004/run_tests.sh` to check and execute every DWU 004 fixture.
+The runner uses an explicit `KEELC` override first, then `./build/keelc`, then
+`keelc` from `PATH`. It exits immediately when no compiler can be resolved.
