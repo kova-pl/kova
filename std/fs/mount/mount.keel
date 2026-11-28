@@ -525,58 +525,6 @@ impl MountFs {
         }
     }
 
-    fn issue_file(self, mount_index: i64, file: File) -> Result[File, FsError] {
-        if file.token() < 0 {
-            let entry = try self.mount_entry(mount_index)
-            try entry.backend.close_file(file)
-            return Err(FsError.InvalidHandle)
-        }
-        let id = try self.next_file_id_value()
-        if id >= MOUNT_HANDLE_LIMIT {
-            return Err(FsError.LimitExceeded)
-        }
-        if !self.file_handles.try_reserve(self.file_handles.len() + 1) {
-            return Err(FsError.LimitExceeded)
-        }
-        self.file_handles.push(RoutedFile {
-            id: id,
-            mount_index: mount_index,
-            file: file,
-        })
-        let _ = self.next_file_id.set(0, id + 1)
-        return Ok(File.from_token(- (self.issuer * MOUNT_HANDLE_STRIDE + id)))
-    }
-
-    fn issue_dir(
-        self,
-        mount_index: i64,
-        dir: Dir,
-        path: String,
-    ) -> Result[Dir, FsError] {
-        if dir.token() < 0 {
-            let entry = try self.mount_entry(mount_index)
-            try entry.backend.close_dir(dir)
-            return Err(FsError.InvalidHandle)
-        }
-        let id = try self.next_dir_id_value()
-        if id >= MOUNT_HANDLE_LIMIT {
-            return Err(FsError.LimitExceeded)
-        }
-        if !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
-            return Err(FsError.LimitExceeded)
-        }
-        self.dir_handles.push(RoutedDir {
-            id: id,
-            mount_index: mount_index,
-            dir: dir,
-            path: path,
-        })
-        let _ = self.next_dir_id.set(0, id + 1)
-        return Ok(Dir.from_token(
-            - (self.issuer * MOUNT_HANDLE_STRIDE + MOUNT_HANDLE_MIDPOINT + id - 1),
-        ))
-    }
-
     fn merged_snapshot(
         self,
         directory: RoutedDir,
@@ -688,26 +636,41 @@ impl Fs for MountFs {
         if entry.read_only && options.needs_write() {
             return Err(FsError.ReadOnly)
         }
-        let next_file_id = try self.next_file_id_value()
-        if next_file_id >= MOUNT_HANDLE_LIMIT ||
+        let id = try self.next_file_id_value()
+        if id >= MOUNT_HANDLE_LIMIT ||
         !self.file_handles.try_reserve(self.file_handles.len() + 1) {
             return Err(FsError.LimitExceeded)
         }
         let file = try entry.backend.open(PathView.posix(route.relative), options)
-        return self.issue_file(route.mount_index, file)
+        self.file_handles.push(RoutedFile {
+            id: id,
+            mount_index: route.mount_index,
+            file: file,
+        })
+        let _ = self.next_file_id.set(0, id + 1)
+        return Ok(File.from_token(- (self.issuer * MOUNT_HANDLE_STRIDE + id)))
     }
 
     pub fn open_dir(self, path: PathView) -> Result[Dir, FsError] {
         let normalized = try mount_normalize(path)
         let route = try self.route(normalized)
         let entry = try self.mount_entry(route.mount_index)
-        let next_dir_id = try self.next_dir_id_value()
-        if next_dir_id >= MOUNT_HANDLE_LIMIT ||
+        let id = try self.next_dir_id_value()
+        if id >= MOUNT_HANDLE_LIMIT ||
         !self.dir_handles.try_reserve(self.dir_handles.len() + 1) {
             return Err(FsError.LimitExceeded)
         }
         let dir = try entry.backend.open_dir(PathView.posix(route.relative))
-        return self.issue_dir(route.mount_index, dir, normalized)
+        self.dir_handles.push(RoutedDir {
+            id: id,
+            mount_index: route.mount_index,
+            dir: dir,
+            path: normalized,
+        })
+        let _ = self.next_dir_id.set(0, id + 1)
+        return Ok(Dir.from_token(
+            - (self.issuer * MOUNT_HANDLE_STRIDE + MOUNT_HANDLE_MIDPOINT + id - 1),
+        ))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError] {
