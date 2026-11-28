@@ -10,8 +10,9 @@ from io import FileIO
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
-from threading import RLock
+from threading import RLock, local
 from typing import Any
 
 from ..index_format import normalize_sha256
@@ -31,6 +32,87 @@ _OBJECT_NAME_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CHUNK_SIZE = 1024 * 1024
 _publication_files: set[FileIO] = set()
 _publication_files_guard = RLock()
+_staging_creation = local()
+
+
+@dataclass(slots=True)
+class _StagingCreation:
+    prefix: str
+    pid: int
+    path: str | None = None
+    at_fork: tuple[int, tuple[int, int] | None] | None = None
+
+    def snapshot_before_fork(self) -> None:
+        if self.path is None or self.at_fork is not None:
+            return
+        # Sample while the forking process is still inside mkstemp. The parent
+        # could resume and open a previously absent path as soon as fork returns.
+        try:
+            stat = os.lstat(self.path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            # Preserve the parent's claim if the path cannot be inspected.
+            identity = None
+        else:
+            identity = (stat.st_dev, stat.st_ino)
+        self.at_fork = (self.pid, identity)
+
+
+def _remember_staging_candidate(event: str, args: tuple[Any, ...]) -> None:
+    if event != "tempfile.mkstemp" or not args or not isinstance(args[0], str):
+        return
+    active = getattr(_staging_creation, "active", ())
+    if not active:
+        return
+    creation = active[-1]
+    if os.path.basename(args[0]).startswith(creation.prefix):
+        creation.path = args[0]
+        creation.at_fork = None
+
+
+def _snapshot_staging_before_fork() -> None:
+    for creation in getattr(_staging_creation, "active", ()):
+        creation.snapshot_before_fork()
+
+
+def _resume_staging_after_fork() -> None:
+    pid = os.getpid()
+    for creation in getattr(_staging_creation, "active", ()):
+        # Pending opens will run in the child. An inherited descriptor retains
+        # the PID in its matching snapshot.
+        creation.pid = pid
+
+
+def _create_staging_file(directory: Path) -> tuple[int, str, int]:
+    # A per-call prefix scopes the audit event to this mkstemp, even if an
+    # audit hook creates another temporary file in the same directory.
+    creation = _StagingCreation(prefix=f".fetch-{os.urandom(8).hex()}-", pid=os.getpid())
+    active = getattr(_staging_creation, "active", None)
+    if active is None:
+        active = _staging_creation.active = []
+    active.append(creation)
+    try:
+        descriptor, path = tempfile.mkstemp(
+            prefix=creation.prefix, suffix=".part", dir=directory,
+        )
+    finally:
+        active.pop()
+
+    owner_pid = creation.pid
+    if creation.at_fork is not None:
+        fork_pid, identity = creation.at_fork
+        if fork_pid != owner_pid:
+            # An exclusive open may retry, or a colliding file may have been
+            # removed before the open. Bind the snapshot to the returned inode.
+            try:
+                stat = os.fstat(descriptor)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            if identity is None or identity == (stat.st_dev, stat.st_ino):
+                owner_pid = fork_pid
+    return descriptor, path, owner_pid
 
 
 def _close_inherited_publication_files() -> None:
@@ -50,6 +132,11 @@ def _close_inherited_publication_files() -> None:
 
 
 if hasattr(os, "register_at_fork"):
+    sys.addaudithook(_remember_staging_candidate)
+    os.register_at_fork(
+        before=_snapshot_staging_before_fork,
+        after_in_child=_resume_staging_after_fork,
+    )
     # Keep descriptor updates atomic with fork. The guard is reentrant so
     # other before-fork callbacks can publish on the forking thread.
     os.register_at_fork(
@@ -224,13 +311,7 @@ class AtomicCacheWriter:
                 expected_digest,
                 path="expected_digest",
             )
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=".fetch-",
-            suffix=".part",
-            dir=cache.staging_dir,
-        )
-        # An open audit hook can fork before mkstemp creates the staging file.
-        self._owner_pid = os.getpid()
+        descriptor, temporary, self._owner_pid = _create_staging_file(cache.staging_dir)
         self._temporary = Path(temporary)
         self._handle = os.fdopen(descriptor, "wb")
         self._hasher = hashlib.sha256()

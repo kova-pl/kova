@@ -430,6 +430,58 @@ class CacheTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_fork_after_staging_open_preserves_parent_staging(self) -> None:
+        # Audit hooks are permanent, so install the hook in a fresh interpreter.
+        script = dedent("""\
+            import os
+            import sys
+            from unittest.mock import patch
+
+            from tools.registry.lock_trust import ContentAddressedCache, sha256_bytes
+
+            cache = ContentAddressedCache(sys.argv[1])
+            data = b"artifact opened by the parent"
+            digest = sha256_bytes(data)
+            open_file = os.open
+            child_pid = None
+
+            def open_and_audit(path, flags, *args, **kwargs):
+                fd = open_file(path, flags, *args, **kwargs)
+                if flags & os.O_EXCL and str(path).endswith(".part"):
+                    # Inject an audit event before mkstemp receives the open descriptor.
+                    sys.audit("test.staging_opened", path)
+                return fd
+
+            def fork_after_open(event, args):
+                global child_pid
+                if event == "test.staging_opened":
+                    assert os.path.isfile(args[0])
+                    child_pid = os.fork()
+
+            sys.addaudithook(fork_after_open)
+            with patch.object(os, "open", open_and_audit):
+                writer = cache.atomic_writer(digest)
+            if child_pid == 0:
+                writer.abort()
+                assert writer.temporary_path.is_file(), "child abort removed parent staging"
+                os._exit(0)
+
+            assert child_pid is not None and child_pid > 0
+            _, status = os.waitpid(child_pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+            writer.write(data)
+            assert writer.commit().digest == digest
+            assert cache.read(digest) == data
+            assert not cache.staging_files()
+        """)
+        subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.cache.root)],
+            cwd=support.REPO_ROOT,
+            check=True,
+            timeout=5,
+        )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
     def test_forked_child_can_publish_after_parent_releases_lock(self) -> None:
         data = b"artifact published after fork"
         digest = sha256_bytes(data)
