@@ -310,11 +310,9 @@ private:
     static std::string resolve_path(std::string_view root, std::string_view file) {
         fs::path path{std::string(file)};
         if (!path.is_absolute() && !root.empty()) path = fs::path(std::string(root)) / path;
-        auto generic = path.lexically_normal().generic_string();
-#if defined(_WIN32)
-        if (generic.size() > 2 && generic[1] == ':' && generic[0] != '/') generic.insert(generic.begin(), '/');
-#endif
-        return generic;
+        // Match the filesystem paths used by path_for. Only uri_for adds
+        // the leading slash required by file URIs for Windows drive paths.
+        return path.lexically_normal().generic_string();
     }
 
     static std::string compute_root(std::string_view entry, const Stage1Snapshot& snapshot) {
