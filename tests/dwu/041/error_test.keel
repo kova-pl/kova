@@ -12,6 +12,8 @@ extern "c" fn rmdir(path: String) -> i32
 extern "c" fn geteuid() -> i32
 extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
 extern "c" fn unsetenv(name: String) -> i32
+extern "c" fn umask(mode: u32) -> u32
+extern "c" fn access(path: String, mode: i32) -> i32
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
@@ -168,6 +170,21 @@ fn test_staging_no_space() -> Result[void, UnixError] {
     return Ok(void)
 }
 
+fn test_restrictive_umask() -> Result[void, UnixError] {
+    let addr = try test_addr("umask")
+    let path = addr.as_path() orelse { return Err(UnixError.InvalidAddr) }
+    // 0177 removes owner search permission from mkdir's mode and all execute
+    // permissions from the socket's mode.
+    let previous_mask = unsafe { umask(127) }
+    let listener = UnixListener.bind_cleanup(addr)
+    let restored_mask = unsafe { umask(previous_mask) }
+    require("bind preserves the caller's umask", restored_mask == 127)
+    let bound = try listener
+    defer bound.close()
+    require("socket execute bits are masked", unsafe { access(path, 1) } != 0)
+    return Ok(void)
+}
+
 fn test_permission_denied() -> Result[void, UnixError] {
     if unsafe { geteuid() } == 0 {
         return Ok(void)
@@ -205,6 +222,10 @@ fn main() {
     test_stale_socket() catch |_| { assert(false) }
     test_invalid_addresses()
     test_permission_denied() catch |_| { assert(false) }
+    test_restrictive_umask() catch |error| {
+        reject("restrictive umask bind", error)
+        assert(false)
+    }
     if env_get("DWU041_FAULTS").is_some() {
         test_staging_no_space() catch |_| { assert(false) }
     }
