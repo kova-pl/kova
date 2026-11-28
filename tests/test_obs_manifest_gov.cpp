@@ -1,4 +1,5 @@
 #include "keel/build/lint_tool.hpp"
+#include "keel/common/sha256.hpp"
 #include "keel/driver/stage1_bridge.hpp"
 
 #include <array>
@@ -168,7 +169,7 @@ void test_governance() {
     };
     std::array trap_paths{TrapHandlerPath{"decide", "IsolateTask", true, {"kind", "message", "pcs"}}};
     const auto fixture = [](std::string_view output, int timeouts, bool cancelled, bool clean) {
-        return "{\"semantic_output_sha256\":\"" + keel::sema::content_hash(output) +
+        return "{\"semantic_output_sha256\":\"" + keel::common::sha256_hex(output) +
             "\",\"expected_error_buckets\":{\"timeout\":" + std::to_string(timeouts) +
             "},\"cancel_delivery_verified\":" + (cancelled ? "true" : "false") +
             ",\"test_domain_audit_clean\":" + (clean ? "true" : "false") + "}";
@@ -194,7 +195,7 @@ void test_governance() {
     for (const auto& change : artifacts) {
         const auto scope = change.path.ends_with(".bmeta") ? change.path + ":app::hot" : change.path;
         acks.push_back({"review-" + std::to_string(acks.size()), "Human reviewer", "Reviewed regression",
-                        scope, input.now_epoch + 10, keel::sema::content_hash(input.diff), false});
+                        scope, input.now_epoch + 10, keel::common::sha256_hex(input.diff), false});
     }
     input.trusted_human_acks = acks;
     input.ack_all = true;
@@ -204,12 +205,12 @@ void test_governance() {
     check(count("E1901") == 4 && count("E1904") == 1);
     acks[0].ack_all = false;
     acks[0].expires_epoch = input.now_epoch;
-    acks[1].diff_sha256 = keel::sema::content_hash("another diff");
+    acks[1].diff_sha256 = keel::common::sha256_hex("another diff");
     acks[2].reason = " \t\n";
     acks[3].scope = "app.bmeta:app::*";
     check(count("E1901") == 3 && count("E1904") == 1);
     acks[0].expires_epoch++;
-    acks[1].diff_sha256 = keel::sema::content_hash(input.diff);
+    acks[1].diff_sha256 = keel::common::sha256_hex(input.diff);
     acks[2].reason = "Reviewed regression";
     acks[3].scope = "app.bmeta:app::hot";
     check(count("E1901") == 0 && count("E1904") == 0);

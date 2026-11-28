@@ -3,9 +3,9 @@
 #if KEEL_TEST_LEGACY_STAGE0
 #include "keel/driver/driver.hpp"
 #include "keel/driver/query_session.hpp"
+#include "keel/sema/query_engine.hpp"
 #endif
 #include "keel/common/json.hpp"
-#include "keel/sema/query_engine.hpp"
 
 #include <llvm/Support/Program.h>
 
@@ -375,6 +375,7 @@ pub trait Contract { type Item }
         require(fs::is_regular_file(default_library),
                 "build --shared must use the platform default library name");
 
+#if KEEL_TEST_LEGACY_STAGE0
         const auto stage0_library = fixtures.path /
 #if defined(_WIN32)
             "keel_demo_stage0.dll";
@@ -392,6 +393,7 @@ pub trait Contract { type Item }
         const auto stage0_declarations = read(stage0_header);
         require(stage0_declarations.find("int64_t keel_fib_runtime(int64_t n);") != std::string::npos,
                 "the C++ driver shared header is missing keel_fib_runtime");
+#endif
 
         const auto shared_declarations = read(shared_header);
         for (const auto declaration : {
@@ -1123,7 +1125,6 @@ fn check() -> i64 {
             errors.out.find("\"file\": \"" + dependency.string() + "\", \"line\": 3, \"col\": 22") != std::string::npos,
             "inspect must locate diagnostics in the imported file: " + errors.out);
 }
-#endif
 
 void test_query_engine() {
     using Engine = keel::sema::QueryEngine<std::string>;
@@ -1189,7 +1190,6 @@ void test_query_engine() {
             "overlapping subscribers must share one computation");
 }
 
-#if KEEL_TEST_LEGACY_STAGE0
 void test_semantic_query_session(const FixtureDirectory& fixtures) {
     keel::driver::SemanticQuerySession session;
     const auto producer = fixtures.write("meta_producer.keel", "package cache_dep\npub fn version() -> i64 { 1 }\n");
@@ -1254,8 +1254,8 @@ int main(int argc, char** argv) {
         const FixtureDirectory fixtures;
         require(argc == 2, "expected the public keelc path from CTest");
         test_public_cli(fixtures, argv[1]);
-        test_query_engine();
 #if KEEL_TEST_LEGACY_STAGE0
+        test_query_engine();
         test_project_cli(fixtures);
         test_lsp(fixtures);
         test_cli_optimization(fixtures);
