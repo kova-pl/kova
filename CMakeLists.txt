@@ -821,10 +821,10 @@ add_test(NAME keelc_governance_cli_tests COMMAND keelc_governance_cli_tests "${_
 
 add_executable(keelc_tool_dispatch_tests tests/test_tool_dispatch.cpp)
 target_include_directories(keelc_tool_dispatch_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/driver")
-add_dependencies(keelc_tool_dispatch_tests keelc)
+add_dependencies(keelc_tool_dispatch_tests keelc keelc-bootstrap)
 keel_enable_warnings(keelc_tool_dispatch_tests)
 add_test(NAME keelc_tool_dispatch_tests
-         COMMAND keelc_tool_dispatch_tests "${_keel_public_exe}")
+         COMMAND keelc_tool_dispatch_tests "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>")
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
 
 foreach(suite IN ITEMS wasm_split obs_manifest_gov ephemeral_probe obs_client_cursor)

@@ -276,9 +276,34 @@ void test_identifier_validation() {
           "derive generic executable name");
 }
 
+void test_windows_argument_quoting() {
+    using keel::driver::tool_dispatch_detail::quote_windows_argument;
+    struct Case {
+        std::string_view input;
+        std::string_view expected;
+    };
+    const Case cases[] = {
+        {"", "\"\""},
+        {"plain", "plain"},
+        {"two words", "\"two words\""},
+        {"tab\targ", "\"tab\targ\""},
+        {"quote\"arg", "\"quote\\\"arg\""},
+        {"trailing\\", "trailing\\"},
+        {"trailing space\\", "\"trailing space\\\\\""},
+        {"back\\\"quote", "\"back\\\\\\\"quote\""},
+        {"C:\\Program Files\\keel\\", "\"C:\\Program Files\\keel\\\\\""},
+    };
+    for (const auto& item : cases) {
+        const auto quoted = quote_windows_argument(item.input);
+        check(quoted == item.expected,
+              "quote Windows argument '" + std::string(item.input) + "': got '" + quoted +
+                  "', expected '" + std::string(item.expected) + "'");
+    }
+}
+
 void test_tool_path_discovery(const fs::path& compiler) {
     TempDirectory temp("env");
-    const auto tools = temp.path() / "tools";
+    const auto tools = temp.path() / "tool dir";
     const auto mock = copy_executable(self_executable, tools / mock_tool_filename("demo"));
     ScopedEnvironment tool_path("KEEL_TOOL_PATH");
     tool_path.set(tools.string());
@@ -360,6 +385,63 @@ void test_path_discovery(const fs::path& compiler) {
     check(record.arguments == std::vector<std::string>{"from-path"}, "forward PATH arguments");
 }
 
+void test_path_directory_with_semicolon(const fs::path& compiler) {
+#if defined(_WIN32)
+    (void)compiler;
+#else
+    TempDirectory temp("path-semicolon");
+    const auto tools = temp.path() / "vendor;stable" / "bin";
+    const auto mock = copy_executable(self_executable, tools / mock_tool_filename("demo"));
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.unset();
+    ScopedEnvironment path("PATH");
+    const char* existing_path = std::getenv("PATH");
+    path.set(tools.string() + ":" + (existing_path ? existing_path : ""));
+    MockEnvironment mock_environment(temp.path() / "record.txt", 29);
+
+    const auto result = run_command(compiler, {"demo", "semicolon"});
+    check(result.status == 29, "find a PATH tool in a directory containing ';': " + result.err);
+    const auto record = read_mock_record(temp.path() / "record.txt");
+    check_same_path(record.argv0, mock, "never split a POSIX PATH entry on ';'");
+    check(record.arguments == std::vector<std::string>{"semicolon"},
+          "forward arguments from a ';' PATH directory");
+#endif
+}
+
+void test_symlink_parent_execution(const fs::path& compiler) {
+#if defined(_WIN32)
+    (void)compiler;
+#else
+    TempDirectory temp("symlink");
+    const auto base = temp.path();
+    const auto resolved_dir = base / "real";
+    const auto lexical_decoy = base / mock_tool_filename("demo");
+    const auto resolved_mock =
+        copy_executable(self_executable, resolved_dir / mock_tool_filename("demo"));
+    copy_executable(self_executable, lexical_decoy);
+
+    std::error_code error;
+    const auto link_target = resolved_dir / "jump";
+    fs::create_directories(link_target, error);
+    check(!error, "create symlink target: " + error.message());
+    const auto link = base / "link";
+    fs::create_directory_symlink(link_target, link, error);
+    check(!error, "create directory symlink: " + error.message());
+
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.set((link / "..").string());
+    MockEnvironment mock_environment(base / "record.txt", 37);
+
+    const auto result = run_command(compiler, {"demo", "symlink-parent"});
+    check(result.status == 37, "execute the checked symlink/.. tool: " + result.err);
+    const auto record = read_mock_record(base / "record.txt");
+    check_same_path(record.argv0, resolved_mock,
+                    "execute the resolved symlink/.. candidate, not the lexical path");
+    check(record.arguments == std::vector<std::string>{"symlink-parent"},
+          "forward arguments through a symlink/.. search directory");
+#endif
+}
+
 void test_missing_tool(const fs::path& compiler) {
     TempDirectory temp("missing");
     const auto empty = temp.path() / "empty";
@@ -420,21 +502,45 @@ void test_unknown_flag_compatibility(const fs::path& compiler) {
     check(!fs::exists(temp.path() / "record.txt"), "unknown flags never launch external tools");
 }
 
+void test_bare_help(const fs::path& compiler) {
+    TempDirectory temp("help");
+    const auto tools = temp.path() / "tools";
+    copy_executable(self_executable, tools / mock_tool_filename("help"));
+    ScopedEnvironment tool_path("KEEL_TOOL_PATH");
+    tool_path.set(tools.string());
+    ScopedEnvironment path("PATH");
+    path.set(tools.string());
+    MockEnvironment mock_environment(temp.path() / "record.txt", 41);
+
+    const auto result = run_command(compiler, {"help"});
+    check(result.status == 0, "bare help is a builtin command: " + result.err);
+    check(result.out.find("Usage") != std::string::npos,
+          "bare help prints usage: " + result.out);
+    check(!fs::exists(temp.path() / "record.txt"), "bare help never launches keel-help");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (std::getenv("KEEL_TOOL_DISPATCH_ACTIVE")) return run_mock(argc, argv);
-    check(argc == 2, "tool dispatch test requires the compiler path");
+    check(argc == 2 || argc == 3,
+          "tool dispatch test requires the compiler path and optional Stage-0 path");
     self_executable = fs::absolute(argv[0]);
     const auto compiler = fs::absolute(argv[1]);
+    const fs::path stage0_compiler = argc == 3 ? fs::absolute(argv[2]) : fs::path();
 
     test_identifier_validation();
+    test_windows_argument_quoting();
     test_tool_path_discovery(compiler);
     test_tool_path_lists(compiler);
     test_sibling_discovery(compiler);
     test_path_discovery(compiler);
+    test_path_directory_with_semicolon(compiler);
+    test_symlink_parent_execution(compiler);
     test_missing_tool(compiler);
     test_unsafe_names_are_rejected(compiler);
     test_unknown_flag_compatibility(compiler);
+    test_bare_help(compiler);
+    if (!stage0_compiler.empty()) test_bare_help(stage0_compiler);
     std::cout << "tool dispatch tests passed\n";
 }
