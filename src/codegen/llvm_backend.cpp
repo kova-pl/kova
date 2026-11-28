@@ -1639,6 +1639,10 @@ private:
                 {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
+        } else if (fn.name == "keel_bytes_to_str" && text_result &&
+                   kir_type->getNumParams() == 1 && kir_type->getParamType(0) == i64_ty()) {
+            // Construct the String directly, avoiding an owning C string temporary.
+            builder_.CreateRet(string_result("keel_bytes_to_text_value", {adapter->getArg(0)}));
         } else {
             llvm::SmallVector<llvm::Value*> args, scratch;
             for (auto& arg : adapter->args()) {
@@ -2783,6 +2787,15 @@ private:
 
     llvm::Value* emit_typed_storage(const ir::IrCall& call, kir::SemTypeId result) {
         const auto& layout = llvm_mod_->getDataLayout();
+        if (call.callee == "$kir.storage.stack") {
+            // Each call site reinitializes its own slot before borrowing it.
+            // The caller consumes writeback before the site can execute again.
+            auto* value = emit_expr(*call.args.front());
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            auto* slot = create_entry_alloca(value->getType(), "stack.slot");
+            builder_.CreateStore(value, slot);
+            return builder_.CreatePtrToInt(slot, i64_ty());
+        }
         if (call.callee == "$kir.storage.align" || call.callee == "$kir.storage.alloc") {
             auto* subject = llvm_type(std::get<ir::IrSizeOf>(call.args[0]->kind).subject);
             const auto alignment = layout.getABITypeAlign(subject);
@@ -7585,10 +7598,15 @@ private:
     }
 
     ir::IrExprPtr typed_storage(const std::string& head, KirLine& line, const Scope& scope) {
-        const auto type = parse_ty(line);
-        require_value(type, line);
         const auto i64 = tp_.i64_type();
         std::vector<ir::IrExprPtr> args;
+        if (head == "STACK_SLOT") {
+            args.push_back(parse_expr(line, scope));
+            require_value(args.back()->type, line);
+            return expr(i64, ir::IrCall{"$kir.storage.stack", std::move(args)});
+        }
+        const auto type = parse_ty(line);
+        require_value(type, line);
         if (head == "ALIGNOF" || head == "TYPED_ALLOC") {
             // An unevaluated layout operand carries the type through the shared IR.
             args.push_back(expr(i64, ir::IrSizeOf{type}));
@@ -7896,7 +7914,8 @@ private:
             for (const auto& item : items) check_type(element, item->type, line);
             return expr(type, ir::IrSliceLit{std::move(items)});
         }
-        if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE")) {
+        if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "STACK_SLOT" ||
+                         head == "PTR_LOAD" || head == "PTR_STORE")) {
             return typed_storage(head, line, scope);
         }
         if (!legacy_ && (head == "CLOSURE" || head == "FN_ADDR")) return callable_address(head, line, scope);

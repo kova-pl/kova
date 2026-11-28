@@ -1,0 +1,84 @@
+package fixtures.std_bytes_value
+
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.mem.{ArenaMgr}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+fn exercise() -> Result[void, BytesErr] {
+    assert_eq(sizeof[ByteBuffer](), 24)
+    let baseline = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let attempts = unsafe { keel_rt_audit_alloc_total() }
+    let buffer = try Bytes.owned_with_capacity(1)
+    let alias = buffer
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, attempts + 1)
+    assert_msg(buffer.is_empty() && !buffer.is_arena_backed(), "empty owned Bytes")
+
+    try buffer.push_byte(107)
+    try alias.reserve(23)
+    assert_eq(buffer.capacity(), 24)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, attempts + 1)
+    let storage = alias.as_mut_ptr()
+    unsafe { *storage = 108 }
+    alias.set_len(24)
+    try alias.set(23, 33)
+    assert_eq(buffer.len(), 24)
+    assert_eq((buffer.at(23) orelse 0) as i64, 33)
+    assert_eq((buffer.at(22) orelse 1) as i64, 0)
+    assert_msg(buffer.at(-1).is_none() && buffer.at(24).is_none(), "checked inline indexing")
+
+    try alias.append_bytes(buffer)
+    assert_eq(buffer.len(), 48)
+    assert_msg(buffer.capacity() >= 48, "self-append promotes inline bytes")
+    assert_eq((buffer.at(24) orelse 0) as i64, 108)
+    assert_eq((buffer.at(47) orelse 0) as i64, 33)
+    buffer.destroy()
+
+    let original = try Bytes.owned_from_str("héllø")
+    let first = try original.slice_owned(0, 3)
+    let text = try first.to_str()
+    try first.set(0, 72)
+    first.destroy()
+    assert_msg(text == "hé" && (try original.to_slice_str()) == "héllø", "independent UTF-8 conversions")
+    let partial = try original.slice(1, 2)
+    let invalid = match partial.to_str() { Err(BytesErr.InvalidText) => true, _ => false }
+    assert_msg(invalid, "reject a truncated UTF-8 character")
+    partial.destroy()
+    original.clear()
+    assert_msg((try original.to_str()) == "", "empty text is valid")
+    original.destroy()
+
+    let long = "a UTF-8 string that exceeds inline storage: héllø"
+    let external = try Bytes.owned_from_str(long)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let exhausted = match external.to_str() { Err(BytesErr.OutOfMemory) => true, _ => false }
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(exhausted, "report allocation failure during long conversion")
+    let copied = try external.to_str()
+    external.destroy()
+    assert_msg(copied == long, "external text survives buffer destruction")
+
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena) {
+        let source = try Bytes.from_str("arena")
+        let relocated = try source.evacuate()
+        try source.set(0, 65)
+        assert_msg(relocated.is_arena_backed() && (try relocated.to_str()) == "arena", "explicit evacuation copies")
+        assert_eq((relocated.at(0) orelse 0) as i64, 97)
+        relocated.destroy()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, baseline)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    return Ok(void)
+}
+
+test "24-byte Bytes descriptor and shared inline storage" {
+    let passed = match exercise() { Ok(_) => true, Err(_) => false }
+    assert_msg(passed, "Bytes operations succeeded")
+}

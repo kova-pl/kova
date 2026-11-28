@@ -169,7 +169,11 @@
                 emit_trap_branch(builder_.CreateIsNull(source), "invalid source byte buffer");
                 auto* copy = island_runtime("keel_bytes_evacuate", i64_ty(), {source});
                 emit_trap_branch(builder_.CreateIsNull(copy), "byte buffer evacuation allocation failed");
-                return builder_.CreateInsertValue(value, copy, {0});
+                auto* result = builder_.CreateInsertValue(value, copy, {0});
+                result = builder_.CreateInsertValue(result,
+                    island_runtime("keel_bytes_inline_address", i64_ty(), {copy}), {1});
+                return builder_.CreateInsertValue(result,
+                    island_runtime("keel_bytes_owner", i64_ty(), {copy}), {2});
             }
             if (tp_.heap_collection(type)) {
                 if (structure->generic_name == "Vec")

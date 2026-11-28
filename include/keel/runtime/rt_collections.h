@@ -31,6 +31,10 @@ int64_t keel_bytes_from_str_owned(const char* text);
 void keel_bytes_destroy(int64_t handle);
 int64_t keel_bytes_len(int64_t handle);
 int64_t keel_bytes_capacity(int64_t handle);
+/* Stable components of the Keel Bytes value. The inline address is usable
+ * only while the shared header has no external data and capacity is nonzero. */
+int64_t keel_bytes_inline_address(int64_t handle);
+int64_t keel_bytes_owner(int64_t handle);
 char* keel_bytes_data(int64_t handle);
 /* For a fresh receive buffer after its prefix has been initialized by I/O. */
 void keel_bytes_commit(int64_t handle, int64_t length);

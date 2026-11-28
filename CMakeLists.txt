@@ -774,6 +774,8 @@ add_test(NAME keelc_emit_analysis_tests
 add_test(NAME keelc_analysis_worker
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
             "${_keel_public_exe}")
+add_test(NAME keelc_stage1_mut_writeback COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/v1_p0_s0_mvs.keel" --sanitize=mem)
 
 add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
@@ -781,6 +783,10 @@ keel_enable_warnings(keelc_ed25519_tests)
 add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
+add_test(NAME keelc_std_bytes_value COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_bytes_value.keel" --sanitize=mem)
+add_test(NAME keelc_std_bytes_evacuate COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/v1_p0_s0_evacuate.keel" --sanitize=mem)
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
