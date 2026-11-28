@@ -678,15 +678,21 @@ void init_project(const Options& options) {
     }
 }
 
-struct ProjectEntry {
+struct ProjectInput {
     std::string source;
+    build::StepId step = build::kInvalidStep;
+};
+
+struct ProjectEntry {
+    ProjectInput input;
     std::string library_file;
     bool shared = false;
 };
 
-void evaluate_project_build(const Options& options, const fs::path& root, const build::Manifest& mod,
-                            build::StepDag& dag, build::BuildOptions& build_options,
-                            build::BuildEvalResult& evaluation) {
+void evaluate_project_build(const Options& options, const fs::path& root, NativeProject& native,
+                            build::BuildOptions& build_options) {
+    build::StepDag dag;
+    build::BuildEvalResult evaluation;
     std::string error;
     const auto target = options.target_triple.empty() ? native_host_target() : options.target_triple;
     const build::BuildEvalDomain domain{target, native_host_target(),
@@ -694,38 +700,33 @@ void evaluate_project_build(const Options& options, const fs::path& root, const 
     std::ifstream input(root / "build.keel");
     std::ostringstream source;
     source << input.rdbuf();
-    if (!input || !domain.evaluate(source.str(), mod, dag, build_options, evaluation, error))
+    if (!input || !domain.evaluate(source.str(), native.manifest, dag, build_options, evaluation, error))
         throw std::runtime_error(error.empty() ? "cannot read build.keel" : error);
+    native.script = std::make_unique<NativeBuild>(root, fs::path{}, std::move(dag), std::move(evaluation));
 }
 
-struct ProjectInput {
-    std::string source;
-    build::StepId step = build::kInvalidStep;
-};
-
 std::vector<ProjectInput> script_test_inputs(const Options& options, const fs::path& root,
-                                             const build::Manifest& mod) {
+                                             NativeProject& native) {
     if (!fs::is_regular_file(root / "build.keel")) return {};
-    build::StepDag dag;
     build::BuildOptions build_options;
-    build::BuildEvalResult evaluation;
-    evaluate_project_build(options, root, mod, dag, build_options, evaluation);
+    evaluate_project_build(options, root, native, build_options);
+    auto& script = *native.script;
     std::vector<ProjectInput> tests;
-    for (const auto& step : dag.steps()) {
+    for (const auto& step : script.dag.steps()) {
         if (step.kind == build::StepKind::CompileTest)
-            tests.push_back({(root / step.inputs.front().rel_path).generic_string(), step.id});
+            tests.push_back({script.source(step.id).generic_string(), step.id});
     }
     return tests;
 }
 
 ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
-                                   const build::Manifest& mod, const build::DefaultStepDag& layout) {
+                                   NativeProject& native, const build::DefaultStepDag& layout) {
     ProjectEntry entry;
     if (fs::exists(root / "build.keel") && !options.eject_build) {
-        build::StepDag dag;
         build::BuildOptions build_options;
-        build::BuildEvalResult evaluation;
-        evaluate_project_build(options, root, mod, dag, build_options, evaluation);
+        evaluate_project_build(options, root, native, build_options);
+        auto& script = *native.script;
+        const auto& evaluation = script.evaluation;
         if (options.build_help) {
             std::cout << build_options.render_help();
             return {};
@@ -735,25 +736,25 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
             SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
         write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
         if (evaluation.entry_step != build::kInvalidStep) {
-            const auto& artifact = dag.steps()[evaluation.entry_step];
-            entry.source = (root / evaluation.entry_source).string();
+            const auto& artifact = script.dag.steps()[evaluation.entry_step];
+            entry.input = {script.source(artifact.id).generic_string(), artifact.id};
             if (artifact.kind == build::StepKind::CompileLib && !options.target_triple.starts_with("wasm")) {
                 entry.library_file = "lib" + fs::path(artifact.output_path).filename().string();
                 entry.shared = artifact.shared_library;
             }
         } else if (evaluation.default_target != build::kInvalidStep) {
-            if (options.command == Options::Command::Build) run_build_commands(root, dag, evaluation.default_target);
+            if (options.command == Options::Command::Build) script.run_commands(evaluation.default_target);
             return {};
         }
     } else {
         if (options.eject_build) {
             write_interop_output((root / "build.keel").string(), Formatter::insert_return_arrows(
-                SourceFile("build.keel", build::eject_build_keel(mod, layout))));
+                SourceFile("build.keel", build::eject_build_keel(native.manifest, layout))));
             return {};
         }
-        entry.source = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+        entry.input.source = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
     }
-    if (entry.source.empty()) throw std::runtime_error("project has no entry source");
+    if (entry.input.source.empty()) throw std::runtime_error("project has no entry source");
     return entry;
 }
 
@@ -776,7 +777,7 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     fs::current_path(root);
     const auto layout = build::synthesize_default_dag(".", mod);
     if (options.command == Options::Command::Test) {
-        auto tests = script_test_inputs(options, ".", mod);
+        auto tests = script_test_inputs(options, ".", native);
         if (tests.empty()) {
             for (const auto& test : layout.test_files) tests.push_back({test});
         }
@@ -789,8 +790,8 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
         }
         return result;
     }
-    const auto entry = resolve_project_entry(options, ".", mod, layout);
-    options.input_path = entry.source;
+    const auto entry = resolve_project_entry(options, ".", native, layout);
+    options.input_path = entry.input.source;
     if (options.input_path.empty()) return 0;
     if (options.command == Options::Command::Build && !options.shared_library && !entry.library_file.empty()) {
         options.shared_library = entry.shared;
@@ -811,7 +812,7 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
         else options.output_path += ".exe";
 #endif
     }
-    return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native);
+    return execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, entry.input.step);
 }
 
 }  // namespace
@@ -2921,7 +2922,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     std::vector<std::string> archive_members;
     if (!is_wasm) {
         try {
-            const auto inputs = resolve_native_inputs(project.root, native ? *native : NativeProject{},
+            const NativeProject empty_project;
+            const auto inputs = resolve_native_inputs(project.root, native ? *native : empty_project,
                 prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
                 build::resolve_global_cache_root(), selected);
             if (eff.static_library) archive_members = inputs.objects;
@@ -5320,7 +5322,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
             const auto layout = build::synthesize_default_dag(root.string(), manifest);
             ProjectEntry selected;
             if (action == "test") {
-                project->inputs = script_test_inputs(options, root, manifest);
+                project->inputs = script_test_inputs(options, root, project->native);
                 if (project->inputs.empty()) {
                     const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
                     if (!entry.empty()) project->inputs.push_back({fs::path(entry).generic_string()});
@@ -5328,8 +5330,8 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
                 }
                 if (project->inputs.empty()) throw std::runtime_error("no project test sources found");
             } else {
-                selected = resolve_project_entry(options, root, manifest, layout);
-                if (!selected.source.empty()) project->inputs.push_back({fs::path(selected.source).generic_string()});
+                selected = resolve_project_entry(options, root, project->native, layout);
+                if (!selected.input.source.empty()) project->inputs.push_back(std::move(selected.input));
             }
             if (action == "build" && !project->inputs.empty()) {
                 if (selected.library_file.empty()) {

@@ -180,6 +180,34 @@ test "native source on test artifact" {
     run([compiler, "test", root], work, env)
 
 
+def test_generated_root(work, env):
+    root = work / "generated_root"
+    write(root / "keel.mod", '.{ name: "generated_root", capabilities: [.proc], }\n')
+    write(root / "build.keel", f"""
+pub fn build(mut b: Build) -> void {{
+    let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
+    let source = generator.add_output_file("main.keel")
+    let native = generator.add_output_file("value.c")
+    let app = b.add_exe("app", source)
+    app.add_c_source_files([native], [])
+}}
+""")
+    write(root / "generate.py", '''
+from pathlib import Path
+import sys
+with Path("invocations.txt").open("a") as invocations:
+    invocations.write("generate\\n")
+Path(sys.argv[1]).write_text(\'''extern "c" fn generated_value() -> i32
+fn main() -> i64 { return unsafe { generated_value() } as i64 }
+\''')
+Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
+''')
+    binary = root / "generated_app"
+    run([compiler, "build", root, "-o", binary], work, env)
+    run([binary], work, env, expect=17)
+    assert (root / "invocations.txt").read_text() == "generate\n"
+
+
 def test_command_only_install(work, env):
     root = work / "command_install"
     write(root / "keel.mod", '.{ name: "command_install", capabilities: [.proc], }\n')
@@ -262,6 +290,7 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    test_generated_root(work, env)
     test_command_only_install(work, env)
     test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)
