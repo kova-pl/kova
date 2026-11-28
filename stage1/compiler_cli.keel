@@ -28,6 +28,7 @@ import analysis_export
 import syntax
 import fmt_layout
 import bridge_link
+import compiler_timings
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
@@ -56,10 +57,6 @@ extern "c" fn keel_host_frontend_store_package(name: String, files: String, func
 extern "c" fn keel_host_frontend_patch(kir: String, bmeta: String) -> i64
 extern "c" fn keel_host_frontend_disable_patch()
 extern "c" fn keel_host_frontend_stat(name: String) -> String
-extern "c" fn keel_host_begin_build_timings()
-extern "c" fn keel_host_build_timing_span(phase: i64, start_ns: i64, elapsed_ns: i64)
-extern "c" fn keel_host_finish_build_timings(chrome: String, format: i64, wall: i64,
-    deserialize: i64, lower: i64, codegen: i64, link: i64, hits: i64, misses: i64) -> i64
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -75,16 +72,16 @@ fn timing_mark(timings: i64, index: i64) {
     let previous: i64 = ivec_get(timings, 0)
     ivec_set(timings, index, ivec_get(timings, index) + (now - previous) / 1000)
     ivec_set(timings, 0, now)
-    unsafe { keel_host_build_timing_span(index, previous - ivec_get(timings, 11), now - previous) }
+    compiler_timing_span(timings, index, previous - ivec_get(timings, 11), now - previous)
 }
 
 fn backend_timing_span(timings: i64, start: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
-    unsafe { keel_host_build_timing_span(6, start - ivec_get(timings, 11), now - start) }
+    compiler_timing_span(timings, 6, start - ivec_get(timings, 11), now - start)
     ivec_set(timings, 0, now)
 }
 
-fn timings_new() -> i64 {
+fn timings_new(record_spans: bool) -> i64 {
     let timings: i64 = ivec_new()
     let mut i: i64 = 0
     while i < 16 {
@@ -94,6 +91,7 @@ fn timings_new() -> i64 {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
     ivec_set(timings, 0, now)
     ivec_set(timings, 11, now)
+    let _spans = ivec_push(timings, if record_spans { ivec_new() } else { 0 })
     return timings
 }
 
@@ -1249,8 +1247,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     }
     let mut timings: i64 = 0
     if opts.timings {
-        if str_eq(command, "build") { unsafe { keel_host_begin_build_timings() } }
-        timings = timings_new()
+        timings = timings_new(command == "build" && (opts.timings_json || opts.timings_chrome != ""))
     }
     let project: i64 = unsafe {
         keel_host_resolve_project(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions))
@@ -1301,9 +1298,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
         if str_eq(command, "build") {
             let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
-            let timing_status: i64 = unsafe { keel_host_finish_build_timings(opts.timings_chrome, format,
-                ivec_get(timings, 10), ivec_get(timings, 6), ivec_get(timings, 7), ivec_get(timings, 8),
-                ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14)) }
+            let timing_status = finish_build_timings(timings, opts.timings_chrome, format)
             if format == 0 { print_timings(timings, true) }
             if result == 0 { result = timing_status }
         } else { print_timings(timings, opts.json_diagnostics) }

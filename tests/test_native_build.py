@@ -24,6 +24,26 @@ def run(args, cwd, env, expect=0):
     return result
 
 
+def test_compiler_timings(work, env):
+    source = work / "timed.keel"
+    trace = work / "timings" / "trace.json"
+    write(source, 'fn main() { println("timed") }\n')
+    result = run([compiler, "build", source, "-o", work / "timed.exe", "--timings",
+                  "--json", f"--timings-chrome={trace}"], work, env)
+    report = json.loads(result.stdout)
+    assert report["schema"] == "keel.build-timings.v1", report
+    assert report["cgu_total"] == report["cgu_hits"] + report["cgu_misses"], report
+    spans = report["spans"]
+    assert spans[0]["cat"] == "project" and spans[-1]["cat"] == "backend", spans
+    for phase in ("parse", "sema"):
+        assert report[f"{phase}_us"] == sum(span["dur_us"] for span in spans if span["cat"] == phase)
+    events = json.loads(trace.read_text(encoding="utf-8"))["traceEvents"]
+    assert events[0]["dur"] == report["total_wall_us"] and events[0]["tid"] == 0, events
+    assert [(event["name"], event["ts"], event["dur"]) for event in events[1:]] == [
+        (span["name"], span["ts_us"], span["dur_us"]) for span in spans
+    ]
+
+
 def test_native_project(work, env):
     root = work / "project"
     root.mkdir()
@@ -537,6 +557,7 @@ pub fn {name}_value() -> i64 {{ return 1 }}
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
+    test_compiler_timings(work, env)
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)

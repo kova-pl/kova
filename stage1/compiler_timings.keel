@@ -1,0 +1,105 @@
+package keelc_stage1
+
+import build_cache_file
+
+const COMPILER_TIMING_SPANS: i64 = 16
+
+fn compiler_timing_span(timings: i64, phase: i64, start_ns: i64, elapsed_ns: i64) {
+    let spans = ivec_get(timings, COMPILER_TIMING_SPANS)
+    if spans == 0 { return }
+    let _phase = ivec_push(spans, phase)
+    let _start = ivec_push(spans, start_ns / 1000)
+    let _elapsed = ivec_push(spans, elapsed_ns / 1000)
+}
+
+fn compiler_timing_spans(timings: i64, chrome: bool) -> String {
+    let out = buf_new()
+    if chrome {
+        buf_push_str(out, "{\"name\":\"keelc build\",\"cat\":\"build\",\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":0,\"dur\":" ++
+            timing_value(timings, 10) ++ "}")
+    }
+    let names = build_strings("resolve|load and lex|parse and collect|comptime|sema and KIR emission|compile and link", 124)
+    let categories = build_strings("project parse parse sema sema backend", 32)
+    let spans = ivec_get(timings, COMPILER_TIMING_SPANS)
+    let mut i = 0
+    while i < ivec_len(spans) {
+        let phase = ivec_get(spans, i) - 1
+        let time = i64_text(ivec_get(spans, i + 1))
+        let elapsed = i64_text(ivec_get(spans, i + 2))
+        if i > 0 || chrome { buf_push_byte(out, 44) }
+        buf_push_str(out, "{\"name\":" ++ build_quote(svec_get(names, phase)) ++
+            ",\"cat\":" ++ build_quote(svec_get(categories, phase)))
+        if chrome {
+            buf_push_str(out, ",\"ph\":\"X\",\"pid\":1,\"tid\":1,\"ts\":" ++ time ++ ",\"dur\":" ++ elapsed ++ "}")
+        } else {
+            buf_push_str(out, ",\"ts_us\":" ++ time ++ ",\"dur_us\":" ++ elapsed ++ ",\"thread_id\":1}")
+        }
+        i += 3
+    }
+    return buf_as_str(out)
+}
+
+fn compiler_timing_phase_us(timings: i64, index: i64) -> String {
+    if index == 0 { return i64_text(ivec_get(timings, 2) + ivec_get(timings, 3)) }
+    if index == 1 { return i64_text(ivec_get(timings, 4) + ivec_get(timings, 5)) }
+    if index < 4 { return "0" }
+    return timing_value(timings, index + 2)
+}
+
+fn compiler_timing_hit_pct(hits: i64, total: i64, scale: i64) -> String {
+    let fraction = if total == 0 { 0.0 } else { (hits as f64) / (total as f64) }
+    let scaled = (fraction * 100.0 * (scale as f64) + 0.5) as i64
+    return i64_text(scaled / scale) ++ "." ++ build_tail(i64_text(scale + scaled % scale), 1)
+}
+
+fn compiler_timing_column(text: String, width: i64, left: bool) -> String {
+    let pad = "                      "
+    let padding = str_slice(pad, 0, width - str_len(text))
+    return if left { text ++ padding } else { padding ++ text }
+}
+
+fn finish_build_timings(timings: i64, chrome: String, format: i64) -> i64 {
+    let names = build_strings("parse sema hir ir_lower kir_deserialize llvm_lower llvm_codegen lld_link", 32)
+    let hits = ivec_get(timings, 13)
+    let misses = ivec_get(timings, 14)
+    let total = hits + misses
+    let wall = timing_value(timings, 10)
+    let out = buf_new()
+    if format == 1 {
+        buf_push_str(out, compiler_timing_column("Compiler phase", 22, true) ++ "   Time (us)\n")
+    } else if format == 2 {
+        buf_push_str(out, "{\"schema\":\"keel.build-timings.v1\"")
+    }
+    let mut i = 0
+    while format != 0 && i < svec_len(names) {
+        let name = svec_get(names, i)
+        let time = compiler_timing_phase_us(timings, i)
+        if format == 1 {
+            buf_push_str(out, compiler_timing_column(name, 22, true) ++ compiler_timing_column(time, 12, false) ++ "\n")
+        } else {
+            buf_push_str(out, ",\"" ++ name ++ "_us\":" ++ time)
+        }
+        i += 1
+    }
+    if format == 1 {
+        buf_push_str(out, compiler_timing_column("Total wall", 22, true) ++ compiler_timing_column(wall, 12, false) ++
+            "\nCGU cache  " ++ i64_text(hits) ++ "/" ++ i64_text(total) ++ " hits  |  " ++ i64_text(misses) ++
+            " misses  |  " ++ compiler_timing_hit_pct(hits, total, 10) ++ "% hit")
+        unsafe { keel_eprintln(buf_as_str(out)) }
+    } else if format == 2 {
+        buf_push_str(out, ",\"total_wall_us\":" ++ wall ++ ",\"cgu_total\":" ++ i64_text(total) ++
+            ",\"cgu_hits\":" ++ i64_text(hits) ++ ",\"cgu_misses\":" ++ i64_text(misses) ++
+            ",\"cache_hit_pct\":" ++ compiler_timing_hit_pct(hits, total, 10000000000000) ++
+            ",\"spans\":[" ++ compiler_timing_spans(timings, false) ++ "],\"cache_io\":" ++
+            unsafe { keel_host_cache_io_json() } ++ "}")
+        println(buf_as_str(out))
+    }
+    if chrome != "" {
+        let trace = "{\"displayTimeUnit\":\"ms\",\"traceEvents\":[" ++ compiler_timing_spans(timings, true) ++ "]}\n"
+        if build_publish_text(chrome, trace, false) != "" {
+            cli_error("cannot write build timings trace `" ++ chrome ++ "`")
+            return 1
+        }
+    }
+    return 0
+}
