@@ -412,11 +412,13 @@ bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carri
 typedef struct keel_stack keel_stack_t;
 #if defined(__cplusplus)
 typedef std::atomic<size_t> keel_stack_counter_t;
-typedef std::atomic<keel_exec_rec_t*> keel_exec_cache_t;
 #else
 typedef _Atomic size_t keel_stack_counter_t;
-typedef _Atomic(keel_exec_rec_t*) keel_exec_cache_t;
 #endif
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_exec_rec_t* head;
+} keel_exec_cache_t;
 #define KEEL_EXEC_CACHE_CAPACITY 16
 
 typedef struct keel_stack_pool {
@@ -513,7 +515,9 @@ void keel_sched_wake_batch_end(void);
 keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool,
                                         keel_exec_cache_t* cache);
 /* Called after terminal dispatch has returned to the scheduler. Cache access is
- * carrier-local, except that idle-stack reclaim may atomically detach the list. */
+ * carrier-local, except that idle-stack reclaim may detach the list. */
+bool keel_exec_cache_init(keel_exec_cache_t* cache);
+void keel_exec_cache_destroy(keel_exec_cache_t* cache);
 void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache);
 size_t keel_exec_cache_clear(keel_exec_cache_t* cache);
 /* Spawn path for freeze mode: no stack is acquired until the first dispatch. */

@@ -108,7 +108,7 @@ keel_spawn_err_t keel_task_mgr_spawn(keel_task_mgr_t* mgr, keel_coro_fn_t fn, vo
 void keel_task_mgr_run_all(keel_task_mgr_t* mgr) {
     if (!mgr || mgr->active_tasks == 0 || find_drain(mgr)) return;
     legacy_drain_t drain = {.mgr = mgr, .parent = current_drain};
-    atomic_init(&drain.fibers, NULL);
+    if (!keel_exec_cache_init(&drain.fibers)) abort();
     if (!keel_os_mutex_init(&drain.gate)) abort();
     if (!keel_os_cond_init(&drain.changed)) abort();
     keel_machine_ctx_t scheduler = {0};
@@ -141,6 +141,7 @@ void keel_task_mgr_run_all(keel_task_mgr_t* mgr) {
     }
     keel_os_mutex_unlock(&drain.gate);
     keel_exec_cache_clear(&drain.fibers);
+    keel_exec_cache_destroy(&drain.fibers);
     if (mgr->stack_pool) {
         keel_stack_pool_destroy(mgr->stack_pool);
         free(mgr->stack_pool);

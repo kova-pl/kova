@@ -847,18 +847,30 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     return rec;
 }
 
+bool keel_exec_cache_init(keel_exec_cache_t* cache) {
+    cache->head = NULL;
+    return keel_os_mutex_init(&cache->gate);
+}
+
+void keel_exec_cache_destroy(keel_exec_cache_t* cache) {
+    keel_os_mutex_destroy(&cache->gate);
+}
+
 keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool,
                                         keel_exec_cache_t* cache) {
     keel_exec_rec_t* recycled = NULL;
     if (cache && keel_stack_can_cache_locally(pool)) {
-        recycled = atomic_exchange_explicit(cache, NULL, memory_order_acquire);
+        keel_os_mutex_lock(&cache->gate);
+        recycled = cache->head;
         if (recycled) {
-            atomic_store_explicit(cache, recycled->cache_next, memory_order_release);
+            cache->head = recycled->cache_next;
             if (pool) {
                 atomic_fetch_sub_explicit(&pool->carrier_cached, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&pool->carrier_reused, 1, memory_order_relaxed);
             }
         }
+        keel_os_mutex_unlock(&cache->gate);
+        if (recycled) recycled->cache_next = NULL;
     }
     keel_stack_t* stack = recycled ? recycled->stack : keel_stack_acquire(pool);
     if (!stack) return NULL;
@@ -962,23 +974,29 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
         keel_exec_dispose(rec);
         return;
     }
-    keel_exec_rec_t* head = atomic_exchange_explicit(cache, NULL, memory_order_acquire);
-    if (head && head->cache_depth == KEEL_EXEC_CACHE_CAPACITY) {
-        atomic_store_explicit(cache, head, memory_order_release);
-        keel_exec_dispose(rec);
-        return;
+    bool full;
+    keel_os_mutex_lock(&cache->gate);
+    keel_exec_rec_t* head = cache->head;
+    full = head && head->cache_depth == KEEL_EXEC_CACHE_CAPACITY;
+    if (!full) {
+        rec->cache_next = head;
+        rec->cache_depth = head ? head->cache_depth + 1 : 1;
+        if (rec->pool) atomic_fetch_add_explicit(&rec->pool->carrier_cached, 1, memory_order_relaxed);
+        cache->head = rec;
     }
-    rec->cache_next = head;
-    rec->cache_depth = head ? head->cache_depth + 1 : 1;
-    if (rec->pool) atomic_fetch_add_explicit(&rec->pool->carrier_cached, 1, memory_order_relaxed);
-    atomic_store_explicit(cache, rec, memory_order_release);
+    keel_os_mutex_unlock(&cache->gate);
+    if (full) keel_exec_dispose(rec);
 }
 
 size_t keel_exec_cache_clear(keel_exec_cache_t* cache) {
-    keel_exec_rec_t* rec = atomic_exchange_explicit(cache, NULL, memory_order_acquire);
+    keel_os_mutex_lock(&cache->gate);
+    keel_exec_rec_t* rec = cache->head;
+    cache->head = NULL;
+    keel_os_mutex_unlock(&cache->gate);
     size_t count = 0;
     while (rec) {
         keel_exec_rec_t* next = rec->cache_next;
+        rec->cache_next = NULL;
         if (rec->pool) atomic_fetch_sub_explicit(&rec->pool->carrier_cached, 1, memory_order_relaxed);
         keel_stack_release_uncached(rec->pool, rec->stack);
         keel_exec_release(rec);

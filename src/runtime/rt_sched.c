@@ -560,7 +560,6 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!ready_queue_init(&sched->local_frozen)) goto fail_injection;
     if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
     atomic_init(&sched->work_epoch, 0);
-    atomic_init(&sched->local_fibers, NULL);
     atomic_init(&sched->sleeping_workers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->deadline_count, 0);
@@ -577,6 +576,10 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
         if (!errno && !*end && parsed < SIZE_MAX) watermark = (size_t)parsed;
     }
     if (!keel_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
+    if (!keel_exec_cache_init(&sched->local_fibers)) {
+        keel_stack_pool_destroy(&sched->stacks);
+        goto fail_local_waiting;
+    }
     /* Slab slots share a mapping and are reclaimed together when idle.
      * Freeze needs its own fixed-VA guarded stack. With regular stacks,
      * freezing and below-SP reclaim apply to shared and private stacks. */
@@ -626,6 +629,7 @@ static void ready_sched_destroy(ready_sched_t* sched) {
         sched->local_shared_stack = NULL;
     }
     keel_exec_cache_clear(&sched->local_fibers);
+    keel_exec_cache_destroy(&sched->local_fibers);
     keel_stack_pool_destroy(&sched->stacks);
     keel_os_mutex_destroy(&sched->local_waiting.gate);
     keel_os_mutex_destroy(&sched->local_frozen.gate);
@@ -1288,21 +1292,27 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         worker->sched = sched;
         worker->index = initialized;
         atomic_init(&worker->run_next, NULL);
-        atomic_init(&worker->fibers, NULL);
-        if (!ready_queue_init(&worker->deque)) goto fail;
+        if (!keel_exec_cache_init(&worker->fibers)) goto fail;
+        if (!ready_queue_init(&worker->deque)) {
+            keel_exec_cache_destroy(&worker->fibers);
+            goto fail;
+        }
         if (!ready_queue_init(&worker->frozen_ready)) {
             keel_os_mutex_destroy(&worker->deque.gate);
+            keel_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
         if (!ready_queue_init(&worker->waiting)) {
             keel_os_mutex_destroy(&worker->frozen_ready.gate);
             keel_os_mutex_destroy(&worker->deque.gate);
+            keel_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
         if (!obs_init(&worker->obs, sched, (uint32_t)initialized)) {
             keel_os_mutex_destroy(&worker->waiting.gate);
             keel_os_mutex_destroy(&worker->frozen_ready.gate);
             keel_os_mutex_destroy(&worker->deque.gate);
+            keel_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
     }
@@ -1321,7 +1331,9 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
 fail:
     if (started) workers_stop(sched, started);
     for (size_t i = 0; i < initialized; ++i) {
+        keel_exec_cache_clear(&sched->workers[i].fibers);
         obs_destroy(&sched->workers[i].obs);
+        keel_exec_cache_destroy(&sched->workers[i].fibers);
         keel_os_mutex_destroy(&sched->workers[i].deque.gate);
         keel_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
         keel_os_mutex_destroy(&sched->workers[i].waiting.gate);
@@ -1351,7 +1363,9 @@ void keel_ws_sched_destroy(keel_ws_sched_t* sched) {
     if (!keel_ws_sched_wait_idle(sched, 0)) abort();
     workers_stop(&sched->ready, sched->ready.num_workers);
     for (size_t i = 0; i < sched->ready.num_workers; ++i) {
+        keel_exec_cache_clear(&sched->ready.workers[i].fibers);
         obs_destroy(&sched->ready.workers[i].obs);
+        keel_exec_cache_destroy(&sched->ready.workers[i].fibers);
         if (sched->ready.workers[i].shared_stack) {
             keel_stack_release(&sched->ready.stacks, sched->ready.workers[i].shared_stack);
             sched->ready.workers[i].shared_stack = NULL;

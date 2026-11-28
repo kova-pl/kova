@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cfenv>
 #include <chrono>
 #include <cstdio>
@@ -482,6 +483,69 @@ void test_recycled_fiber_lifetime() {
     keel_local_sched_destroy(local);
     keel_waker_wake(second.stale);
     keel_waker_release(second.stale);
+}
+
+struct ReclaimRace {
+    explicit ReclaimRace(keel_ws_sched_t* scheduler) : sched(scheduler), phase(2) {}
+
+    keel_ws_sched_t* sched;
+    std::barrier<> phase;
+    std::binary_semaphore spawned{0};
+    std::binary_semaphore child_release{0};
+    std::binary_semaphore finish{0};
+};
+
+void reclaim_child(void* arg) {
+    auto& race = *static_cast<ReclaimRace*>(arg);
+    require(race.child_release.try_acquire_for(10s), "reclaim child did not finish");
+}
+
+void reclaim_spawner(void* arg) {
+    auto& race = *static_cast<ReclaimRace*>(arg);
+    race.phase.arrive_and_wait();
+    require(keel_ws_sched_spawn(race.sched, reclaim_child, &race) == KEEL_SPAWN_OK,
+            "reclaim spawner could not publish its child");
+    race.spawned.release();
+    require(race.finish.try_acquire_for(10s), "reclaim spawner did not finish");
+}
+
+void finish_immediately(void*) {}
+
+void test_concurrent_idle_stack_reclaim() {
+    if (!keel_stack_can_cache_locally(nullptr)) return;
+    auto* sched = keel_ws_sched_create(1, 0);
+    require(sched, "could not create reclaim scheduler");
+    ReclaimRace race{sched};
+    constexpr unsigned rounds = 256;
+    for (unsigned round = 0; round < rounds; ++round) {
+        const size_t warm = KEEL_EXEC_CACHE_CAPACITY - (round ? 2 : 0);
+        for (size_t i = 0; i < warm; ++i) {
+            require(keel_ws_sched_spawn(sched, finish_immediately, nullptr) == KEEL_SPAWN_OK,
+                    "could not warm the carrier fiber cache");
+        }
+        require(keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 10 * second_ns),
+                "carrier fiber cache warmup did not drain");
+        require(keel_ws_sched_stack_stats(sched).cached_stacks == KEEL_EXEC_CACHE_CAPACITY,
+                "carrier fiber cache did not retain exactly its warm leases");
+
+        require(keel_ws_sched_spawn(sched, reclaim_spawner, &race) == KEEL_SPAWN_OK,
+                "could not spawn reclaim racer");
+        race.phase.arrive_and_wait();
+        (void)keel_ws_sched_reclaim_idle_stacks(sched);
+        require(race.spawned.try_acquire_for(10s), "reclaim racer did not publish its child");
+        require(keel_ws_sched_stack_stats(sched).cached_stacks == 0,
+                "idle reclaim missed a carrier fiber cache lease");
+
+        race.child_release.release();
+        race.finish.release();
+        require(keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 10 * second_ns),
+                "reclaim racer did not drain");
+    }
+    const auto idle = keel_ws_sched_stack_stats(sched);
+    require(keel_ws_sched_reclaim_idle_stacks(sched) == idle.cached_stacks &&
+                keel_ws_sched_stack_stats(sched).cached_stacks == 0,
+            "final idle reclaim missed cached carrier leases");
+    keel_ws_sched_destroy(sched);
 }
 
 void acquire(std::binary_semaphore& semaphore, const char* message) {
@@ -2262,6 +2326,7 @@ int main() {
     test_deadline_not_starved_by_yield();
     test_recycled_stack_fp_state();
     test_recycled_fiber_lifetime();
+    test_concurrent_idle_stack_reclaim();
     test_park_stress();
     test_work_stealing_and_stack_churn();
     test_isolate_migrates_after_park();
