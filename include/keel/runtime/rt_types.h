@@ -115,8 +115,10 @@ void keel_buf_push_str(int64_t h, const char* s);
 void keel_buf_push_text_slice(int64_t h, const char* text, int64_t start, int64_t end);
 /* The address is valid until the next buffer write or free. */
 int64_t keel_buf_data_address(int64_t h);
-/* Ensure writable room for bytes beyond the current length. */
-int64_t keel_buf_reserve_address(int64_t h, int64_t bytes);
+/* Reserve aligned caller storage immediately before the buffer handle.
+ * Free with the same prefix size. */
+int64_t keel_buf_new_with_prefix(int64_t bytes);
+void keel_buf_free_with_prefix(int64_t h, int64_t bytes);
 void keel_buf_reset(int64_t h);
 /* Consume validated UTF-8 bytes and store the String value in buffer storage.
  * The returned address is valid until the next write or free. */

@@ -332,30 +332,41 @@ KEEL_LEGACY_TEXT_ABI int64_t keel_str_eq_cstr(const char* a, const char* b) {
     return strcmp(a, b) == 0 ? 1 : 0;
 }
 
-KEEL_WASM_ABI int64_t keel_buf_new(void) {
+static int64_t keel_buf_create(size_t prefix) {
     void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
     keel_c_strbuf_t* b;
+    size_t header_size = prefix + sizeof(*b);
     if (arena) {
         const size_t cap = 512;
-        b = keel_mem_scoped_alloc(arena, sizeof(*b) + cap, 16);
-        if (!b) {
+        char* storage = keel_mem_scoped_alloc(arena, header_size + cap, 16);
+        if (!storage) {
             keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating scoped string buffer"));
             return 0;
         }
+        b = (keel_c_strbuf_t*)(storage + prefix);
         *b = (keel_c_strbuf_t){.data = (char*)(b + 1), .cap = cap, .arena = arena};
     } else {
-        b = keel_rt_audit_calloc(sizeof(*b));
-        if (!b) return 0;
+        char* storage = keel_rt_audit_calloc(header_size);
+        if (!storage) return 0;
+        b = (keel_c_strbuf_t*)(storage + prefix);
         b->cap = 64;
         b->data = keel_rt_audit_malloc(b->cap);
         if (!b->data) {
-            keel_rt_audit_free(b, sizeof(*b));
+            keel_rt_audit_free(storage, header_size);
             return 0;
         }
         keel_rt_audit_change_handles(1);
     }
     b->data[0] = '\0';
     return (int64_t)(uintptr_t)b;
+}
+
+KEEL_WASM_ABI int64_t keel_buf_new(void) { return keel_buf_create(0); }
+
+KEEL_WASM_ABI int64_t keel_buf_new_with_prefix(int64_t bytes) {
+    if (bytes < 0 || bytes % _Alignof(keel_str_t) != 0 ||
+        (uint64_t)bytes > SIZE_MAX - sizeof(keel_c_strbuf_t) - 512) return 0;
+    return keel_buf_create((size_t)bytes);
 }
 
 static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
@@ -420,12 +431,6 @@ KEEL_WASM_ABI void keel_buf_push_text_slice(int64_t h, const char* text, int64_t
 KEEL_WASM_ABI int64_t keel_buf_data_address(int64_t h) {
     const keel_c_strbuf_t* b = (const keel_c_strbuf_t*)(intptr_t)h;
     return b ? (int64_t)(uintptr_t)b->data : 0;
-}
-
-KEEL_WASM_ABI int64_t keel_buf_reserve_address(int64_t h, int64_t bytes) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b || bytes < 0 || (uint64_t)bytes > SIZE_MAX || !keel_buf_ensure(b, (size_t)bytes)) return 0;
-    return (int64_t)(uintptr_t)(b->data + b->len);
 }
 
 KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
@@ -603,13 +608,15 @@ const char* keel_buf_take_str(int64_t h) {
 }
 #endif
 
-KEEL_WASM_ABI void keel_buf_free(int64_t h) {
+KEEL_WASM_ABI void keel_buf_free_with_prefix(int64_t h, int64_t bytes) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b || b->arena) return;
     keel_rt_audit_free(b->data, b->cap);
-    keel_rt_audit_free(b, sizeof(*b));
+    keel_rt_audit_free((char*)b - (size_t)bytes, sizeof(*b) + (size_t)bytes);
     keel_rt_audit_change_handles(-1);
 }
+
+KEEL_WASM_ABI void keel_buf_free(int64_t h) { keel_buf_free_with_prefix(h, 0); }
 
 
 KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_byte(int64_t h, int64_t ch) {

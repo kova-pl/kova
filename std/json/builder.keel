@@ -60,7 +60,8 @@ fn json_builder_require(condition: bool, message: String) -> void {
 }
 
 @pure extern "c" fn keel_buf_data_address(h: i64) -> i64
-@pure extern "c" fn keel_buf_reserve_address(h: i64, bytes: i64) -> i64
+@pure extern "c" fn keel_buf_new_with_prefix(bytes: i64) -> i64
+@pure extern "c" fn keel_buf_free_with_prefix(h: i64, bytes: i64) -> void
 @pure extern "c" fn keel_buf_reset(h: i64) -> void
 @pure extern "c" fn keel_buf_push_json_quoted(h: i64, value_address: i64, key: bool) -> void
 @pure extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
@@ -98,7 +99,6 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
 // the builder aliases its storage. Close it once after the last write.
 pub struct JsonBuilder {
     buf: i64,
-    state_buffer: i64,
     state_address: OpaqueHandle[JsonBuilderState],
     legacy: bool,
 }
@@ -111,23 +111,26 @@ struct JsonBuilderState {
     nonempty: u64,
 }
 
+fn json_builder_state_size() -> i64 {
+    return sizeof[JsonBuilderState]() + sizeof[String]()
+}
+
 impl JsonBuilder {
     pub fn create() -> JsonBuilder {
         return JsonBuilder.create_mode(false)
     }
 
     fn create_mode(legacy: bool) -> JsonBuilder {
-        let buffer = unsafe { keel_buf_new() }
-        let state_buffer = unsafe { keel_buf_new() }
-        json_builder_require(buffer != 0 && state_buffer != 0, "out of memory creating JSON builder")
-        let address = unsafe { keel_buf_reserve_address(state_buffer, sizeof[JsonBuilderState]() + sizeof[String]()) }
-        json_builder_require(address != 0, "out of memory creating JSON builder state")
-        // This buffer holds the state followed by one String
-        // value. The native writer borrows that slot only during the append.
+        let bytes = json_builder_state_size()
+        let buffer = unsafe { keel_buf_new_with_prefix(bytes) }
+        json_builder_require(buffer != 0, "out of memory creating JSON builder")
+        // The prefix holds the state followed by one String value. The
+        // writer borrows that slot only during the append.
+        let address = buffer - bytes
         unsafe { ptr_store[JsonBuilderState](address, 0, JsonBuilderState { depth: -1, objects: 0, nonempty: 0 }) }
         if legacy { unsafe { keel_buf_push_byte(buffer, 123) } }
         return JsonBuilder {
-            buf: buffer, state_buffer: state_buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(address),
+            buf: buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(address),
             legacy: legacy,
         }
     }
@@ -308,12 +311,8 @@ impl JsonBuilder {
 
     pub fn close(mut self) -> void {
         if self.buf != 0 {
-            unsafe { keel_buf_free(self.buf) }
+            unsafe { keel_buf_free_with_prefix(self.buf, json_builder_state_size()) }
             self.buf = 0
-        }
-        if self.state_buffer != 0 {
-            unsafe { keel_buf_free(self.state_buffer) }
-            self.state_buffer = 0
         }
         self.state_address = OpaqueHandle[JsonBuilderState].from_raw(0)
     }
