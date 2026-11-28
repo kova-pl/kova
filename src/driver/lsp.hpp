@@ -114,6 +114,7 @@ private:
 
     struct WorkspaceIndex {
         std::uint64_t revision = 0;
+        std::vector<std::string> files;
         std::vector<WorkspaceSymbolEntry> symbols;
         std::map<std::string, std::shared_ptr<Text>> sources;
         std::map<std::string, WorkspaceFileState> disk_files;
@@ -1895,7 +1896,8 @@ private:
         return WorkspaceFileState{size, modified};
     }
 
-    static bool workspace_index_current(const WorkspaceIndex& index) {
+    bool workspace_index_current(const WorkspaceIndex& index) const {
+        if (workspace_files() != index.files) return false;
         for (const auto& [path, expected] : index.disk_files) {
             const auto current = workspace_file_state(path);
             if (!current || *current != expected) return false;
@@ -1909,9 +1911,10 @@ private:
             return *workspace_index_;
         WorkspaceIndex index;
         index.revision = revision_;
+        index.files = workspace_files();
         std::size_t source_bytes = 0;
         std::size_t token_count = 0;
-        for (const auto& path : workspace_files()) {
+        for (const auto& path : index.files) {
             if (index.symbols.size() >= max_workspace_symbols ||
                 source_bytes >= max_workspace_source_bytes ||
                 token_count >= max_workspace_tokens)
