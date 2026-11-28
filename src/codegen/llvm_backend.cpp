@@ -5,6 +5,7 @@
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/step_dag.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
@@ -274,12 +275,14 @@ public:
                 const KirSourceLocationTable* locations = nullptr,
                 std::string split_dwarf_file = {},
                 bool line_tables = false,
-                const build::PathVirtualizer* path_virtualizer = nullptr)
+                const build::PathVirtualizer* path_virtualizer = nullptr,
+                const std::unordered_set<std::string>* native_dylib_symbols = nullptr)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
           shard_count_(shard_count), locations_(locations), contracts_(contracts),
-          line_tables_(line_tables), path_virtualizer_(path_virtualizer) {
+          line_tables_(line_tables), path_virtualizer_(path_virtualizer),
+          native_dylib_symbols_(native_dylib_symbols) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -384,6 +387,7 @@ private:
     const KirModuleContracts* contracts_;
     bool line_tables_;
     const build::PathVirtualizer* path_virtualizer_;
+    const std::unordered_set<std::string>* native_dylib_symbols_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -1760,7 +1764,11 @@ private:
             const bool shared_runtime_entry = shared_library_ && fn.name == "keel_vthread_entry";
             const bool external = function_is_external(fn);
             const bool chunk_export = wasm_chunk() && wasm_chunk()->exports.contains(fn.name);
-            const bool internal = internalize_ && !external && !chunk_export &&
+            const bool native_export = native_dylib_symbols_ && native_dylib_symbols_->contains(fn.name);
+            // A native package archive also exposes hidden definitions to the
+            // other archives in the same merged image.
+            const bool native_package = native_dylib_symbols_ && shared_library_;
+            const bool internal = internalize_ && !external && !chunk_export && !native_package &&
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
             const bool has_borrowed_params = std::ranges::any_of(borrowed, [](auto type) {
@@ -1782,7 +1790,7 @@ private:
                 if (tp_.is_heap_ref(fn.params[i].type))
                     lfn->addParamAttr(static_cast<unsigned>(i), llvm::Attribute::NonNull);
             }
-            const bool hide_definition = !internal && !chunk_export && (shared_library_
+            const bool hide_definition = !internal && !chunk_export && !native_export && (shared_library_
                 ? !external
                 : shard_count_ > 1 && fn.export_symbol.empty() && (!external || fn.from_metadata));
             if (hide_definition) {
@@ -1790,6 +1798,8 @@ private:
                 // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
             }
+            if (native_package && native_export && !external && llvm_mod_->getTargetTriple().isOSWindows())
+                lfn->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
             if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
@@ -4941,7 +4951,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
-                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
+                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer,
+                             opts.native_dylib_symbols).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
@@ -5146,7 +5157,8 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (*level == llvm::OptimizationLevel::O0 && !normalized_target(opts.target_triple).isWasm()) {
+    if (*level == llvm::OptimizationLevel::O0 && !normalized_target(opts.target_triple).isWasm() &&
+        !(opts.shared_library && opts.native_dylib_symbols)) {
         split = split_dwarf_file.empty() ? (obj_path + ".dwo") : split_dwarf_file;
         split_out = split_dwarf_output.empty() ? split : split_dwarf_output;
     }
@@ -5381,9 +5393,13 @@ bool validate_dynamic_inputs(const std::vector<std::string>& inputs, std::string
         // Also reject copied/renamed archives by their defined runtime ABI.
         bool contains_runtime = false;
         if (!runtime_name) {
+            llvm::file_magic magic;
+            if (llvm::identify_magic(input, magic) || magic != llvm::file_magic::archive) continue;
             const auto buffer = llvm::MemoryBuffer::getFile(input, false, false);
-            if (!buffer) continue;
-            if (llvm::identify_magic((*buffer)->getBuffer()) != llvm::file_magic::archive) continue;
+            if (!buffer) {
+                error = "cannot inspect dynamic link archive: " + input;
+                return false;
+            }
             auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
             if (!archive) {
                 error = llvm::toString(archive.takeError());
@@ -9156,6 +9172,11 @@ std::string kir_codegen_fingerprint(const CodegenOptions& opts) {
     material += "verify=" + std::to_string(opts.verify_llvm) + "\n";
     material += "coro=" + std::string(coro_mode_name(effective_coro_mode(opts.coro_mode))) + "\n";
     material += "shared=" + std::to_string(opts.shared_library) + "\n";
+    if (opts.native_dylib_symbols) {
+        std::vector<std::string_view> symbols(opts.native_dylib_symbols->begin(), opts.native_dylib_symbols->end());
+        std::ranges::sort(symbols);
+        for (const auto symbol : symbols) material += "native-symbol=" + std::string(symbol) + "\n";
+    }
     material += "symbols=" + std::to_string(static_cast<int>(opts.release_symbols)) + "\n";
     material += "wasm-debug=" + std::to_string(opts.wasm_debug) + "\n";
     for (const char* name : {"KEEL_SANITIZE_MEM", "KEEL_SANITIZE_QUARANTINE"}) {
@@ -9163,6 +9184,236 @@ std::string kir_codegen_fingerprint(const CodegenOptions& opts) {
         if (value) material += std::string(name) + "=" + kir_cache_digest(value) + "\n";
     }
     return kir_cache_digest(material);
+}
+
+struct NativePackageGroup {
+    std::string name;
+    std::vector<size_t> definitions;
+    std::unordered_set<std::string> vtables;
+    std::string archive_key;
+};
+
+struct NativeDependencyPartition {
+    std::map<std::string, NativePackageGroup> packages;
+    std::unordered_set<std::string> exports;
+    std::unordered_set<std::string> workspace_vtables;
+    std::vector<std::string> owners;
+};
+
+NativeDependencyPartition partition_native_dependencies(const ir::IrModule& module, const KirModuleSource& source,
+                                                         const NativeDependencyLink& inputs,
+                                                         bool has_native_inputs) {
+    NativeDependencyPartition partition;
+    const auto count = module.functions.size();
+    partition.owners.resize(count);
+    std::unordered_map<std::string, size_t> definitions;
+    std::unordered_set<std::string> foreign_symbols;
+    std::unordered_map<std::string, const ir::IrVtable*> vtables;
+    for (const auto& vt : module.vtables) vtables.emplace(vt.trait_name + "::" + vt.concrete_struct, &vt);
+
+    std::vector<size_t> work;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& fn = module.functions[i];
+        if (fn.is_extern) {
+            if (!fn.from_metadata && !fn.name.starts_with("keel_")) foreign_symbols.insert(fn.name);
+            continue;
+        }
+        definitions.emplace(fn.name, i);
+        if (!fn.export_symbol.empty()) definitions.emplace(fn.export_symbol, i);
+        const auto loc = source.locations.functions.find(fn.name);
+        if (loc == source.locations.functions.end() || fn.name == "main" || fn.name == "keel_vthread_entry") continue;
+        const auto file = inputs.sources.find(loc->second.file);
+        if (file == inputs.sources.end()) continue;
+        const auto& owner = file->second.lock_digest;
+        partition.owners[i] = owner;
+        partition.packages[owner].name = file->second.package;
+        work.push_back(i);
+    }
+    if (work.empty()) return partition;
+
+    std::vector<ir::FunctionReferences> references(count);
+    std::vector<bool> requires_native_input(count);
+    std::vector<std::vector<size_t>> callees(count), callers(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& fn = module.functions[i];
+        if (fn.is_extern) continue;
+        auto& refs = references[i];
+        refs = ir::function_references(fn);
+        for (const auto& name : refs.vtables) {
+            const auto vt = vtables.find(name);
+            if (vt != vtables.end()) refs.symbols.insert(vt->second->method_fns.begin(), vt->second->method_fns.end());
+        }
+        for (const auto& name : refs.symbols) {
+            const auto target = definitions.find(name);
+            if (target == definitions.end()) {
+                // These declarations may resolve to workspace-owned C/C++
+                // objects or libraries. Keep that binding in the executable.
+                if (has_native_inputs && foreign_symbols.contains(name)) requires_native_input[i] = true;
+                continue;
+            }
+            callees[i].push_back(target->second);
+            callers[target->second].push_back(i);
+        }
+    }
+
+    // Standard libraries and compiler-generated helpers used by a package
+    // travel with the merged image. Application code remains in the CGUs.
+    const std::string support = "@support";
+    for (size_t next = 0; next < work.size(); ++next) {
+        for (const auto callee : callees[work[next]]) {
+            if (!partition.owners[callee].empty() || requires_native_input[callee]) continue;
+            const auto& fn = module.functions[callee];
+            const auto loc = source.locations.functions.find(fn.name);
+            const bool bundled = loc == source.locations.functions.end() || loc->second.file.empty() ||
+                (loc->second.file.starts_with("../") && !inputs.workspace_sources.contains(loc->second.file)) ||
+                loc->second.file.starts_with("<");
+            if (fn.name == "main" || fn.name == "keel_vthread_entry" || !bundled) continue;
+            partition.owners[callee] = support;
+            work.push_back(callee);
+        }
+    }
+
+    // A specialization that directly calls application code belongs in L2,
+    // along with any package functions that need it. L1 has no upward imports.
+    std::vector<size_t> workspace;
+    for (size_t i = 0; i < count; ++i) {
+        if (requires_native_input[i]) partition.owners[i].clear();
+        if (partition.owners[i].empty()) workspace.push_back(i);
+    }
+    for (size_t next = 0; next < workspace.size(); ++next) {
+        for (const auto caller : callers[workspace[next]]) {
+            if (partition.owners[caller].empty()) continue;
+            partition.owners[caller].clear();
+            workspace.push_back(caller);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& owner = partition.owners[i];
+        const auto& refs = references[i];
+        if (owner.empty()) {
+            partition.workspace_vtables.insert(refs.vtables.begin(), refs.vtables.end());
+            for (const auto callee : callees[i])
+                if (!partition.owners[callee].empty()) partition.exports.insert(module.functions[callee].name);
+            continue;
+        }
+        auto& package = partition.packages[owner];
+        package.definitions.push_back(i);
+        package.vtables.insert(refs.vtables.begin(), refs.vtables.end());
+        const auto& name = module.functions[i].name;
+        const auto loc = source.locations.functions.find(name);
+        if (owner != support && loc != source.locations.functions.end() && loc->second.is_pub)
+            partition.exports.insert(name);
+    }
+    if (const auto found = partition.packages.find(support); found != partition.packages.end())
+        found->second.name = "keel.native_support";
+    std::erase_if(partition.packages, [](const auto& entry) { return entry.second.definitions.empty(); });
+    return partition;
+}
+
+void keep_native_vtables(ir::IrModule& module, const std::unordered_set<std::string>& tables) {
+    std::erase_if(module.vtables, [&](const auto& vt) {
+        return !tables.contains(vt.trait_name + "::" + vt.concrete_struct);
+    });
+}
+
+bool prepare_native_dependencies(ir::IrModule& module, const KirModuleSource& source,
+                                 CodegenOptions& opts, NativeDependencyPartition& partition,
+                                 std::vector<std::string>& libraries, std::string& error) {
+    namespace fs = std::filesystem;
+    const auto& inputs = *opts.native_dependencies;
+    partition = partition_native_dependencies(module, source, inputs, !libraries.empty());
+    if (partition.packages.empty()) return true;
+
+    auto package_opts = opts;
+    package_opts.shared_library = true;
+    package_opts.native_dylib_symbols = &partition.exports;
+    // Archive keys include the exported ABI and declarations used to lower
+    // cross-package calls. Full aggregate layouts are conservative inputs.
+    const auto abi = kir_codegen_fingerprint(package_opts) + "\n" + normalize_kir_key_text(source.global_text);
+    auto merge_key = "keel-native-deps-v1\n" + cache_file_digest(LlvmBackend::shared_runtime_library()) + "\n";
+    std::vector<std::string> signatures;
+    for (const auto& fn : module.functions) {
+        if (fn.name != "main") signatures.push_back(function_abi_signature(fn, *module.types));
+    }
+    std::ranges::sort(signatures);
+    for (auto& [pin, package] : partition.packages) {
+        std::string material = abi + "\n" + pin + "\n";
+        for (const auto index : package.definitions) {
+            const auto& fn = module.functions[index];
+            material += function_abi_signature(fn, *module.types) + "\n" + source.function_text.at(fn.name) + "\n";
+            if (const auto loc = source.locations.functions.find(fn.name); loc != source.locations.functions.end())
+                material += loc->second.file + ":" + std::to_string(loc->second.first.line) + "\n";
+        }
+        // Call and declaration ABI can change independently of the body text.
+        for (const auto& signature : signatures) material += signature + "\n";
+        package.archive_key = kir_cache_digest(material);
+        merge_key += pin + " " + package.archive_key + "\n";
+    }
+
+    const build::GlobalCacheLayout layout(inputs.cache_root);
+    build::ActionCache cache(inputs.cache_root);
+    const auto link = [&](const fs::path& library, std::string& failure) {
+        std::vector<std::string> archives;
+        const auto scratch = library.parent_path();
+        for (const auto& [pin, package] : partition.packages) {
+            const auto compile = [&](build::ActionOutputs& outputs, std::string& message) {
+                CguShard shard;
+                std::vector<int> assignment(module.functions.size(), -1);
+                for (auto index : package.definitions) assignment[index] = 0;
+                materialize_cgu_shard(module, assignment, shard);
+                keep_native_vtables(shard.module, package.vtables);
+                const auto object = (scratch / "package.o").string();
+                const auto archive = (scratch / "package.a").string();
+                LlvmBackend backend;
+                if (!backend.compile_object(shard.module, object, message, package_opts, &source.locations) ||
+                    !LlvmBackend::archive_objects({object}, archive, message)) return false;
+                const auto bytes = llvm::MemoryBuffer::getFile(archive, false, false);
+                if (!bytes) {
+                    message = "cannot read PIC archive: " + bytes.getError().message();
+                    return false;
+                }
+                build::HostBmeta bmeta{.pkg_name = package.name, .semantic_fingerprint = {},
+                    .link_fingerprint = {}, .symbols = {}, .json_payload = {}};
+                for (auto index : package.definitions) {
+                    const auto& fn = module.functions[index];
+                    if (partition.exports.contains(fn.name))
+                        bmeta.symbols.push_back(build::make_exported_symbol(build::ExportKind::Function, fn.name,
+                            function_abi_signature(fn, *module.types), false, false));
+                }
+                outputs.artifacts.emplace("package.a", (*bytes)->getBuffer().str());
+                outputs.public_bmeta = build::encode_bmeta_bin(
+                    build::finalize_bmeta(std::move(bmeta), kir_cache_digest((*bytes)->getBuffer())));
+                std::error_code ignored;
+                fs::remove(object, ignored);
+                fs::remove(archive, ignored);
+                return true;
+            };
+            build::CachedActionResult artifact;
+            if (!cache.run_native_package(package.archive_key, compile, artifact, failure)) return false;
+            archives.push_back(layout.cas_path(artifact.artifacts.at("package.a")).string());
+        }
+        package_opts.merge_package_archives = true;
+        return LlvmBackend::link_shared_library(archives, library.string(), failure, {}, package_opts);
+    };
+
+    fs::path library;
+    if (!build::cache_native_dylib(layout, kir_cache_digest(merge_key), LlvmBackend::shared_library_suffix(),
+                                  link, library, error)) return false;
+#if defined(_WIN32)
+    library.replace_extension(".lib");
+#endif
+    libraries.push_back(library.string());
+    opts.native_dylib_symbols = &partition.exports;
+    for (size_t i = 0; i < module.functions.size(); ++i) {
+        if (partition.owners[i].empty()) continue;
+        // Keep the original Keel calling convention and symbol spelling.
+        auto& fn = module.functions[i];
+        fn.body.clear();
+        fn.is_extern = true;
+        fn.from_metadata = true;
+    }
+    keep_native_vtables(module, partition.workspace_vtables);
+    return true;
 }
 
 bool cgu_split_dwarf(const CodegenOptions& opts) {
@@ -9644,10 +9895,11 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     const bool shardable = opt_level == 0 && !keep_object && !stackless_enabled &&
         (!shared_library || requested_cgu >= 2) && !cgu_explicitly_disabled;
     const CguObjectCache cache(opts, shardable);
-    const auto fingerprint = cache.enabled() ? kir_codegen_fingerprint(opts) : std::string{};
+    std::string fingerprint = cache.enabled() ? kir_codegen_fingerprint(opts) : std::string{};
+    const bool partition_dependencies = opts.native_dependencies && !LlvmBackend::shared_runtime_library().empty();
 
     std::filesystem::path manifest;
-    if (cache.enabled() && !require_materialization) {
+    if (cache.enabled() && !require_materialization && !partition_dependencies) {
         // The raw KIR includes source locations and the entry point. Libraries
         // and other linker inputs are resolved afresh by the caller above.
         const auto key = kir_cache_digest("keel-kir-module-v1\n" + fingerprint + "\n" +
@@ -9681,7 +9933,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     try {
         pending.emplace(kir, tp, mod, &source);
         pending->parse_declarations();
-        if (!cache.enabled() || require_materialization || !pending->can_defer_bodies()) {
+        if (!cache.enabled() || require_materialization || partition_dependencies || !pending->can_defer_bodies()) {
             pending->parse_bodies();
             pending.reset();
         }
@@ -9691,6 +9943,15 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
     g_last_kir_link_timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
     opts.contracts = &source.contracts;
+
+    NativeDependencyPartition partition;
+    if (partition_dependencies) {
+        if (!prepare_native_dependencies(mod, source, opts, partition, extra_libs, err)) {
+            fprintf(stderr, "kir native dependency link error: %s\n", err.c_str());
+            return 4;
+        }
+        if (cache.enabled()) fingerprint = kir_codegen_fingerprint(opts);
+    }
 
     int shard_count = 0;
     if (shardable) {

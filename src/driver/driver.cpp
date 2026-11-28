@@ -607,7 +607,10 @@ SourceOverlay dependency_overlay(const fs::path& project,
         overlay.emplace(alias, std::move(text).str());
     };
     for (const auto& dep : dependencies) {
-        if (native) native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+        if (native) {
+            native->dependency_manifests.try_emplace(dep.root, dep.manifest);
+            native->dependency_lock_digests.try_emplace(dep.root, dep.lock_digest);
+        }
         const auto source = dep.root / "src";
         if (fs::is_directory(source)) {
             for (const auto& file : fs::recursive_directory_iterator(source)) {
@@ -5139,20 +5142,49 @@ extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path)
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
 }
 
+extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
+    return handle != 0 && !host_project(handle).native.dependency_lock_digests.empty();
+}
+
 extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output, const char* object,
                                              int64_t opt, int64_t self_link, const char* libraries,
                                              int64_t verify_llvm, int64_t retain, int64_t shared,
                                              int64_t line_tables, int64_t release, const char* linkage,
-                                             const char* linker) {
+                                             const char* linker, int64_t handle, int64_t index,
+                                             const char* global_cache) {
     const auto mode = build::parse_linkage_mode(linkage);
     const auto selected = build::parse_native_linker(linker);
     if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
-    const codegen::CodegenOptions options{
+    codegen::CodegenOptions options{
         .release_opt = release != 0, .opt_level = static_cast<int>(opt), .verify_llvm = verify_llvm != 0,
         .shared_library = shared != 0,
         .release_symbols = line_tables && (opt == 2 || opt == 3)
             ? codegen::CodegenOptions::ReleaseSymbols::LineTables : codegen::CodegenOptions::ReleaseSymbols::None,
         .linkage = *mode, .use_mold = *selected == build::NativeLinker::Mold};
+    codegen::NativeDependencyLink dependencies;
+    if (handle && !shared && !self_link && codegen::LlvmBackend::wants_dynamic_runtime(options)) {
+        const auto& project = host_project(handle);
+        const auto entry_dir = fs::weakly_canonical(project.inputs.at(static_cast<size_t>(index)).source).parent_path();
+        dependencies.cache_root = fs::absolute(*global_cache ? fs::path(global_cache) : frontend_root());
+        for (const auto& [mounted, paths] : project.native.overlay_sources) {
+            const auto& root = paths.first;
+            const auto digest = project.native.dependency_lock_digests.find(root);
+            if (digest == project.native.dependency_lock_digests.end() || digest->second.empty()) continue;
+            const auto display = fs::path(mounted).lexically_relative(entry_dir).generic_string();
+            const auto& manifest = project.native.dependency_manifests.at(root);
+            dependencies.sources.emplace(display, codegen::NativeDependencySource{manifest.name, digest->second});
+        }
+        if (!dependencies.sources.empty()) {
+            for (const auto& loaded : project.loaded_paths) {
+                const auto path = fs::path(loaded);
+                const auto relative = path.lexically_relative(project.root);
+                if (relative.empty() || *relative.begin() == "..") continue;
+                auto display = path.lexically_relative(entry_dir).generic_string();
+                if (!dependencies.sources.contains(display)) dependencies.workspace_sources.insert(std::move(display));
+            }
+            options.native_dependencies = &dependencies;
+        }
+    }
     return codegen::link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
 }
 

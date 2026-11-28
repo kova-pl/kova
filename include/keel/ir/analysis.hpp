@@ -62,6 +62,12 @@ struct CleanupCaptures {
 };
 [[nodiscard]] CleanupCaptures analyze_cleanup_captures(const IrExpr& body);
 
+struct FunctionReferences {
+    std::unordered_set<std::string> symbols;
+    std::unordered_set<std::string> vtables;
+};
+[[nodiscard]] FunctionReferences function_references(const IrFunction& fn);
+
 class TirAnalyzer {
 public:
     explicit TirAnalyzer(DiagEngine& diag) : diag_(diag) {}

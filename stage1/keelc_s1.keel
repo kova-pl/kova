@@ -870,11 +870,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
 }
 
 fn backend_build(kir: String, output: String, keep_obj: String, opts: CliOptions, self_link: bool,
-                 libraries: String, retain_debug_obj: i64, shared: bool) -> i64 {
+                 libraries: String, retain_debug_obj: i64, shared: bool, project: i64, index: i64) -> i64 {
     let rc: i64 = unsafe {
         keel_host_link_native_kir(kir, output, keep_obj, opts.opt_level, flag(self_link), libraries,
             flag(opts.verify_llvm), retain_debug_obj, flag(shared), flag(str_eq(opts.release_symbols, "line-tables")),
-            flag(opts.release), opts.linkage, opts.linker)
+            flag(opts.release), opts.linkage, opts.linker, project, index, opts.global_cache_dir)
     }
     if rc != 0 {
         cli_error("backend compile failed")
@@ -910,7 +910,9 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         return 2
     }
     unsafe { keel_host_reset_loaded_sources(project) }
-    if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
+    let native_deps = !wasm_target(opts.target) && !opts.release && opts.opt_level == 0 &&
+        !str_eq(opts.linkage, "static") && unsafe { keel_host_has_native_dependencies(project) } != 0
+    if native_deps || (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
         str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
     }
@@ -1003,7 +1005,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
-            backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, shared)
+            backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, shared, project, index)
         }
         if timings != 0 { backend_timing_span(timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
@@ -1018,7 +1020,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
     if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
-    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, false)
+    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, false, project, index)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
         let cwd: String = unsafe { keel_host_project_cwd(project) }

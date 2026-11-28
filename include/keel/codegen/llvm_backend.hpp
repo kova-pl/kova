@@ -4,6 +4,7 @@
 #include "keel/ir/ir.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -77,6 +78,18 @@ struct EphemeralProbeOptions {
 
 using build::LinkageMode;
 
+struct NativeDependencySource {
+    std::string package;
+    std::string lock_digest;
+};
+
+struct NativeDependencyLink {
+    std::filesystem::path cache_root;
+    // Loader display path -> resolved lockfile package.
+    std::unordered_map<std::string, NativeDependencySource> sources;
+    std::unordered_set<std::string> workspace_sources;
+};
+
 struct CodegenOptions {
     enum class ReleaseSymbols { None, LineTables };
 
@@ -114,6 +127,8 @@ struct CodegenOptions {
     std::string shared_install_name{};
     bool use_mold = false;
     bool merge_package_archives = false;
+    const NativeDependencyLink* native_dependencies = nullptr;
+    const std::unordered_set<std::string>* native_dylib_symbols = nullptr;
 };
 
 // Native KIR entry point for the self-hosted driver. Older C ABI entry points

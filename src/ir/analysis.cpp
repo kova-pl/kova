@@ -268,6 +268,23 @@ CleanupCaptures analyze_cleanup_captures(const IrExpr& body) {
     return std::move(visitor.captures);
 }
 
+FunctionReferences function_references(const IrFunction& fn) {
+    struct Visitor final : TirVisitor {
+        FunctionReferences refs;
+        void expression(const IrExpr& expr) override {
+            if (const auto* call = std::get_if<IrCall>(&expr.kind)) refs.symbols.insert(call->callee);
+            if (const auto* addr = std::get_if<IrFnAddr>(&expr.kind)) refs.symbols.insert(addr->target);
+            if (const auto* spawn = std::get_if<IrSpawnClosure>(&expr.kind)) refs.symbols.insert(spawn->target);
+            if (const auto* isolate = std::get_if<IrIsolate>(&expr.kind)) refs.symbols.insert(isolate->target);
+            if (const auto* dyn = std::get_if<IrMakeDyn>(&expr.kind))
+                refs.vtables.insert(dyn->trait_name + "::" + dyn->concrete_struct);
+            TirVisitor::expression(expr);
+        }
+    } visitor;
+    visitor.stmts(fn.body);
+    return std::move(visitor.refs);
+}
+
 TirLastUses analyze_last_uses(const IrFunction& fn) {
     return LastUseVisitor().analyze(fn);
 }
