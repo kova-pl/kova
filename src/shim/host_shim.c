@@ -1046,7 +1046,9 @@ static char* find_executable(const char* name, const char* const* envp, const ch
             set_error_detail("spawn", "out of memory");
             return NULL;
         }
-        if (access(candidate, X_OK) == 0) {
+        struct stat status;
+        if (stat(candidate, &status) == 0 && S_ISREG(status.st_mode) &&
+            access(candidate, X_OK) == 0) {
             char* resolved = realpath(candidate, NULL);
             if (resolved) {
                 free(candidate);

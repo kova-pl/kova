@@ -270,8 +270,10 @@ static void test_crossed_stdio_redirect(const char* executable) {
 static void test_relative_path_from_cwd(const char* executable, const char* root) {
     char bin_dir[1200];
     char probe_path[1200];
+    char shadow_path[1200];
     snprintf(bin_dir, sizeof(bin_dir), "%s/path-bin", root);
-    snprintf(probe_path, sizeof(probe_path), "%s/keel-host-shim-path-child", bin_dir);
+    snprintf(probe_path, sizeof(probe_path), "%s/path-bin/keel-host-shim-path-child", root);
+    snprintf(shadow_path, sizeof(shadow_path), "%s/keel-host-shim-path-child", root);
     check(keel_host_mkdir_p(bin_dir) == 0, "PATH test creates a child-relative bin directory");
     int linked = symlink(executable, probe_path) == 0;
     check(linked, "PATH test links the child executable");
@@ -279,6 +281,7 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
         (void)keel_host_rmdir(bin_dir);
         return;
     }
+    check(keel_host_mkdir_p(shadow_path) == 0, "PATH test creates a directory matching the name");
 
     int64_t pipe_read = -1;
     int64_t pipe_write = -1;
@@ -286,7 +289,7 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     const char* args[] = {
         "keel-host-shim-path-child", "--host-shim-child", "from-relative-path", NULL,
     };
-    const char* environment[] = {"PATH=path-bin", NULL};
+    const char* environment[] = {"PATH=.:path-bin", NULL};
     keel_host_spawn_opts_t options = {
         args, environment, root, KEEL_HOST_INHERIT_FD, pipe_write, KEEL_HOST_INHERIT_FD,
     };
@@ -301,8 +304,9 @@ static void test_relative_path_from_cwd(const char* executable, const char* root
     check(process >= 0 && keel_host_wait(process, &exit_code) == 0, "PATH test reaps the child");
     check(exit_code == 0, "PATH test child exits successfully");
     check(output_length >= 0 && contains(output, "arg=from-relative-path\n"),
-          "PATH test finds the executable from the requested cwd");
+          "PATH test skips the directory and finds the executable from the requested cwd");
 
+    check(keel_host_rmdir(shadow_path) == 0, "PATH test removes its shadow directory");
     check(keel_host_unlink(probe_path) == 0, "PATH test removes its executable link");
     check(keel_host_rmdir(bin_dir) == 0, "PATH test removes its bin directory");
 }
