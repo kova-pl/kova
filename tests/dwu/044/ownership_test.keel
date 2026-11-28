@@ -1,0 +1,148 @@
+//! Exact release accounting: every displaced entry is released once.
+
+package dwu.w3_044
+
+import std.collections.lru.{Evacuable, LruCache, LruEntry}
+import std.collections.{Vec}
+
+struct Tracker {
+    count: Vec[i64],
+    order: Vec[i64],
+}
+
+impl Tracker {
+    fn create() -> Tracker {
+        let count = Vec[i64].with_capacity(1)
+        count.push(0)
+        return Tracker { count: count, order: Vec[i64].with_capacity(8) }
+    }
+
+    fn record(mut self, id: i64) -> void {
+        self.count.index_set(0, self.count.index_get(0) + 1)
+        self.order.push(id)
+    }
+
+    fn releases(self) -> i64 {
+        return self.count.index_get(0)
+    }
+
+    fn len(self) -> i64 {
+        return self.order.len()
+    }
+
+    fn at(self, index: i64) -> i64 {
+        return self.order.index_get(index)
+    }
+
+    fn destroy(self) -> void {
+        let count = self.count
+        let order = self.order
+        count.destroy()
+        order.destroy()
+    }
+}
+
+struct Tracked {
+    id: i64,
+    tracker: Tracker,
+}
+
+impl Tracked {
+    fn create(id: i64, tracker: Tracker) -> Tracked {
+        return Tracked { id: id, tracker: tracker }
+    }
+
+    fn release(mut self) -> void {
+        self.tracker.record(self.id)
+    }
+}
+
+impl Evacuable for Tracked {
+    fn evacuate_for_cache(self) -> Tracked {
+        return self
+    }
+}
+
+fn release_pair(key: i64, mut value: Tracked) -> void {
+    value.release()
+}
+
+fn main() -> i64 {
+    let tracker = Tracker.create()
+    let mut cache = LruCache[i64, Tracked].with_capacity(2)
+    let _ = cache.put_evacuated(1, Tracked.create(1, tracker))
+    let _ = cache.put_with(2, Tracked.create(2, tracker), release_pair)
+    assert_eq(tracker.releases(), 0)
+
+    let _ = cache.put_with(1, Tracked.create(11, tracker), release_pair)
+    assert_eq(tracker.releases(), 1)
+    assert_eq(tracker.at(0), 1)
+
+    let _ = cache.put_with(3, Tracked.create(3, tracker), release_pair)
+    assert_eq(tracker.releases(), 2)
+    assert_eq(tracker.at(1), 2)
+
+    let _ = cache.get(1)
+    let _ = cache.put_with(4, Tracked.create(4, tracker), release_pair)
+    assert_eq(tracker.releases(), 3)
+    assert_eq(tracker.at(2), 3)
+
+    assert(cache.remove_with(4, release_pair))
+    assert_eq(tracker.releases(), 4)
+    assert_eq(tracker.at(3), 4)
+
+    cache.clear_with(release_pair)
+    assert_eq(tracker.releases(), 5)
+    assert_eq(tracker.at(4), 11)
+    assert_eq(tracker.len(), 5)
+    assert(cache.is_empty())
+    cache.destroy()
+    tracker.destroy()
+
+    let drain_tracker = Tracker.create()
+    let mut drain_cache = LruCache[i64, Tracked].with_capacity(3)
+    let _ = drain_cache.put_with(5, Tracked.create(5, drain_tracker), release_pair)
+    let _ = drain_cache.put_with(6, Tracked.create(6, drain_tracker), release_pair)
+    let _ = drain_cache.put_with(7, Tracked.create(7, drain_tracker), release_pair)
+    let drained = drain_cache.drain()
+    assert_eq(drained.len(), 3)
+    assert_eq(drain_tracker.releases(), 0)
+    let mut index = 0
+    while index < drained.len() {
+        let mut entry = drained.index_get(index)
+        entry.value.release()
+        index += 1
+    }
+    assert_eq(drain_tracker.releases(), 3)
+    assert_eq(drain_tracker.at(0), 7)
+    assert_eq(drain_tracker.at(1), 6)
+    assert_eq(drain_tracker.at(2), 5)
+    drained.destroy()
+    drain_cache.destroy()
+    drain_tracker.destroy()
+
+    let destroy_tracker = Tracker.create()
+    let mut destroy_cache = LruCache[i64, Tracked].with_capacity(1)
+    let _ = destroy_cache.put_with(8, Tracked.create(8, destroy_tracker), release_pair)
+    let _ = destroy_cache.put_with(9, Tracked.create(9, destroy_tracker), release_pair)
+    assert_eq(destroy_tracker.releases(), 1)
+    destroy_cache.destroy_with(release_pair)
+    assert_eq(destroy_tracker.releases(), 2)
+    assert_eq(destroy_tracker.at(0), 8)
+    assert_eq(destroy_tracker.at(1), 9)
+    destroy_tracker.destroy()
+
+    let zero_tracker = Tracker.create()
+    let mut zero_cache = LruCache[i64, Tracked].with_capacity(0)
+    assert(zero_cache.put_with(10, Tracked.create(10, zero_tracker), release_pair))
+    assert_eq(zero_tracker.releases(), 1)
+    assert_eq(zero_tracker.at(0), 10)
+    assert_eq(zero_cache.len(), 0)
+    assert(!zero_cache.remove_with(10, release_pair))
+    assert_eq(zero_tracker.releases(), 1)
+    zero_cache.destroy()
+    zero_tracker.destroy()
+
+    println("dwu/044 ownership PASS")
+    return 0
+}

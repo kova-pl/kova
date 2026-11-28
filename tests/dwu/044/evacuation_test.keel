@@ -1,0 +1,67 @@
+//! Modal safety: cache storage, scratch evacuation, and arena-owned handles.
+
+package dwu.w3_044
+
+import std.collections.lru.{LruCache}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, MutIsland}
+
+fn main() -> i64 {
+    let mut heap_cache = LruCache[String, String].with_capacity(2)
+    assert(!heap_cache.is_arena_backed())
+
+    let scratch = MutIsland[i64].create(65536, 1)
+    let stable_text = scratch.with_mut(|root: ref mut i64| -> String {
+        let text = "scratch value " ++ "with owned payload"
+        let copied = scratch.evacuate(text)
+        return copied
+    })
+    scratch.destroy()
+    let _ = heap_cache.put_evacuated("key", stable_text)
+    assert_eq(heap_cache.get("key") orelse "", "scratch value with owned payload")
+
+    let values_scratch = MutIsland[i64].create(65536, 1)
+    let stable_values = values_scratch.with_mut(|root: ref mut i64| -> Vec[String] {
+        let source = Vec[String].with_capacity(2)
+        source.push("scratch " ++ "one")
+        source.push("scratch " ++ "two")
+        let copied = values_scratch.evacuate(source)
+        return copied
+    })
+    values_scratch.destroy()
+    let mut values_cache = LruCache[String, Vec[String]].with_capacity(1)
+    let _ = values_cache.put_evacuated("values", stable_values)
+    match values_cache.get("values") {
+        Some(stored) => {
+            assert_eq(stored.len(), 2)
+            assert_eq(stored.index_get(0), "scratch one")
+            assert_eq(stored.index_get(1), "scratch two")
+        },
+        None => { assert_eq(0, 1) },
+    }
+    values_cache.destroy()
+    heap_cache.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    with (mem: arena) {
+        let mut scoped = LruCache[i64, String].with_capacity(2)
+        assert(scoped.is_arena_backed())
+        let _ = scoped.put(1, "arena " ++ "value")
+        assert_eq(scoped.get(1) orelse "", "arena value")
+        assert_eq(scoped.len(), 1)
+    }
+    arena.destroy()
+
+    let island = MutIsland[i64].create(65536, 1)
+    island.with_mut(|root: ref mut i64| -> i64 {
+        let mut cache = LruCache[i64, i64].with_capacity(2)
+        assert(cache.is_arena_backed())
+        let _ = cache.put(7, 70)
+        assert_eq(cache.get(7) orelse 0, 70)
+        return 0
+    })
+    island.destroy()
+
+    println("dwu/044 evacuation PASS")
+    return 0
+}
