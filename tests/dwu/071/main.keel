@@ -13,11 +13,15 @@ import std.path.components.{PathView}
 extern "c" fn keel_atomic_temp_live_handles() -> i64
 extern "c" fn keel_atomic_temp_test_fail_next_mkdir() -> void
 extern "c" fn keel_atomic_temp_test_fail_next_stage(error: i32) -> void
+extern "c" fn keel_atomic_temp_test_fail_partial_write(error: i32) -> void
 extern "c" fn keel_atomic_temp_test_fail_next_file_sync(error: i32) -> void
 extern "c" fn dwu071_root_entry_count(root: String) -> i64
 extern "c" fn dwu071_mkdir_all(root: String, relative: String) -> i32
 extern "c" fn dwu071_write_file(root: String, relative: String, text: String) -> i32
 extern "c" fn dwu071_mode(root: String, relative: String) -> i32
+extern "c" fn dwu071_set_umask(mask: u32) -> u32
+extern "c" fn chmod(path: String, mode: u32) -> i32
+extern "c" fn rename(from: String, to: String) -> i32
 extern "c" fn symlink(target: String, link_path: String) -> i32
 extern "c" fn rmdir(path: String) -> i32
 
@@ -299,29 +303,60 @@ fn check_stage_permission_failure(root: String) -> Result[void, FsError] {
     return Ok(void)
 }
 
-fn check_path_validation(root: String) -> Result[void, FsError] {
+fn check_partial_write_failure(root: String) -> Result[void, FsError] {
+    try fixture_write(root, "partial.txt", "previous-bytes")
     let before = try root_entry_count(root)
-    let escaped = AtomicFile.create(root, "../escape.txt") catch |error| {
-        assert_eq(error, FsError.PathEscape)
+    let mut file = try AtomicFile.create(root, "partial.txt")
+    defer file.destroy()
+    try file.write_str("initial-stage-data")
+    unsafe { keel_atomic_temp_test_fail_partial_write(28) }
+    expect_error(file.write_str("partial-write"), FsError.LimitExceeded)
+    expect_error(file.write_str("x"), FsError.LimitExceeded)
+    expect_error(file.commit(), FsError.LimitExceeded)
+    assert_eq(file.is_open(), false)
+    assert_eq(try read_text(root, "partial.txt", 64), "previous-bytes")
+    assert_eq(try root_entry_count(root), before)
+    return Ok(void)
+}
+
+fn expect_temp_create_error(
+    root: String,
+    prefix: String,
+    expected: FsError,
+) -> Result[void, FsError] {
+    let unexpected = TempDir.create_with_prefix(root, prefix) catch |error| {
+        assert_eq(error, expected)
         return Ok(void)
     }
-    escaped.destroy()
-    assert_msg(false, "accepted a parent path")
+    unexpected.destroy()
+    assert_msg(false, "temporary directory creation unexpectedly succeeded")
+    return Err(FsError.Io)
+}
+
+fn check_private_namespace(root: String) -> Result[void, FsError] {
+    try fixture_mkdir(root, "shared")
+    try fixture_write(root, "shared/target.txt", "untouched")
+    let shared = root ++ "/shared"
+    assert_eq(unsafe { chmod(shared, 511) }, 0)
+    try expect_atomic_create_error(root, "shared/target.txt", FsError.PermissionDenied)
+    try expect_temp_create_error(shared, "temp", FsError.PermissionDenied)
+    assert_eq(try directory_entry_count(shared), 1)
+    assert_eq(try read_text(root, "shared/target.txt", 64), "untouched")
+    return Ok(void)
+}
+
+fn check_path_validation(root: String) -> Result[void, FsError] {
+    try fixture_write(root, "terminal-dot.txt", "untouched")
+    let before = try root_entry_count(root)
+    try expect_atomic_create_error(root, "../escape.txt", FsError.PathEscape)
+    try expect_atomic_create_error(root, "terminal-dot.txt/.", FsError.InvalidPath)
+    try expect_atomic_create_error(root, ".", FsError.InvalidPath)
     let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let long_name = chunk ++ chunk ++ chunk ++ chunk
-    let overlong = AtomicFile.create(root, long_name) catch |error| {
-        assert_eq(error, FsError.InvalidPath)
-        return Ok(void)
-    }
-    overlong.destroy()
-    assert_msg(false, "accepted an overlong component")
-    let bad_prefix = TempDir.create_with_prefix(root, "bad/prefix") catch |error| {
-        assert_eq(error, FsError.InvalidOptions)
-        return Ok(void)
-    }
-    bad_prefix.destroy()
-    assert_msg(false, "accepted a path separator in a temp prefix")
+    try expect_atomic_create_error(root, long_name, FsError.InvalidPath)
+    try expect_temp_create_error(root, "bad/prefix", FsError.InvalidOptions)
     assert_eq(try root_entry_count(root), before)
+    assert_eq(try read_text(root, "terminal-dot.txt", 64), "untouched")
     return Ok(void)
 }
 
@@ -407,6 +442,36 @@ fn check_temp_dir_uniqueness_and_enoent(root: String) -> Result[void, FsError] {
     return Ok(void)
 }
 
+fn check_temp_dir_restrictive_umask(root: String) -> Result[void, FsError] {
+    let before = try root_entry_count(root)
+    let old_mask = unsafe { dwu071_set_umask(511) }
+    let created = TempDir.create(root)
+    let _ = unsafe { dwu071_set_umask(old_mask) }
+
+    let mut directory = try created
+    defer directory.destroy()
+    let name = directory.path()
+    assert_eq(unsafe { dwu071_mode(root, name) }, 448)
+    try fixture_write(root, name ++ "/data.txt", "removable")
+    try directory.close()
+    assert_eq(try root_entry_count(root), before)
+    return Ok(void)
+}
+
+fn check_temp_dir_replaced(root: String) -> Result[void, FsError] {
+    let mut directory = try TempDir.create(root)
+    defer directory.destroy()
+    let name = directory.path()
+    try fixture_write(root, name ++ "/original.txt", "original")
+    assert_eq(unsafe { rename(root ++ "/" ++ name, root ++ "/moved-temp") }, 0)
+    try fixture_mkdir(root, name)
+    try fixture_write(root, name ++ "/replacement.txt", "replacement")
+    try directory.close()
+    assert_eq(try read_text(root, "moved-temp/original.txt", 64), "original")
+    assert_eq(try read_text(root, name ++ "/replacement.txt", 64), "replacement")
+    return Ok(void)
+}
+
 fn check_temp_dir_oom_cleanup(root: String) -> Result[void, FsError] {
     let before = try root_entry_count(root)
     let quota = QuotaArenaMgr.create(0)
@@ -429,13 +494,17 @@ fn run(root: String, outside: String) -> Result[void, FsError] {
     try check_atomic_confinement(root, outside)
     try check_abort_close_and_drop(root)
     try check_commit_failure(root)
+    try check_partial_write_failure(root)
     try check_stage_permission_failure(root)
+    try check_private_namespace(root)
     try check_path_validation(root)
     try check_root_capability_lifetime(root)
     try check_temp_dir_teardown(root, outside)
     try check_temp_dir_keep(root)
     try check_temp_dir_uniqueness_and_enoent(root)
     try check_temp_dir_oom_cleanup(root)
+    try check_temp_dir_restrictive_umask(root)
+    try check_temp_dir_replaced(root)
     assert_eq(unsafe { keel_atomic_temp_live_handles() }, 0)
     return Ok(void)
 }

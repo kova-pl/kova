@@ -19,6 +19,7 @@
 #include <sys/random.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
+#include <sys/acl.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #endif
@@ -43,8 +44,7 @@ enum cleanup_kind {
 
 struct cleanup_node {
     struct cleanup_node *next;
-    int kind;
-    bool registered;
+    enum cleanup_kind kind;
     void *owner;
 };
 
@@ -56,7 +56,7 @@ struct atomic_file {
     dev_t stage_dev;
     ino_t stage_ino;
     bool stage_present;
-    bool committed;
+    int write_error;
     char stage[NAME_MAX + 1];
     char destination[NAME_MAX + 1];
 };
@@ -72,7 +72,10 @@ struct temp_dir {
 };
 
 static pthread_mutex_t cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cleanup_idle = PTHREAD_COND_INITIALIZER;
 static struct cleanup_node *cleanup_head;
+static bool cleanup_exiting;
+static unsigned active_operations;
 static bool cleanup_atexit_registered;
 static int64_t live_handles;
 
@@ -82,6 +85,11 @@ static void cleanup_all_at_exit(void);
 static int force_mkdir_collision;
 static int force_stage_error;
 static int force_file_sync_error;
+static int force_partial_write_error;
+
+void keel_atomic_temp_test_fail_partial_write(int32_t error) {
+    __atomic_store_n(&force_partial_write_error, error, __ATOMIC_RELEASE);
+}
 
 void keel_atomic_temp_test_fail_next_mkdir(void) {
     __atomic_store_n(&force_mkdir_collision, 1, __ATOMIC_RELEASE);
@@ -143,45 +151,51 @@ static bool random_hex(char *out, size_t digits) {
     return true;
 }
 
-static void cleanup_register(struct cleanup_node *node, int kind, void *owner) {
+// Normal exit may run on a different thread from a live resource's owner.
+// Admit operations before touching handles and drain them before exit cleanup.
+static int begin_operation(void) {
+    pthread_mutex_lock(&cleanup_lock);
+    int error = 0;
+    if (cleanup_exiting) {
+        error = EBADF;
+    } else if (!cleanup_atexit_registered) {
+        if (atexit(cleanup_all_at_exit) != 0)
+            error = ENOMEM;
+        else
+            cleanup_atexit_registered = true;
+    }
+    if (error == 0) ++active_operations;
+    pthread_mutex_unlock(&cleanup_lock);
+    return error;
+}
+
+static int64_t end_operation(int64_t result) {
+    pthread_mutex_lock(&cleanup_lock);
+    if (--active_operations == 0 && cleanup_exiting)
+        pthread_cond_signal(&cleanup_idle);
+    pthread_mutex_unlock(&cleanup_lock);
+    return result;
+}
+
+static void cleanup_register(struct cleanup_node *node, enum cleanup_kind kind,
+                             void *owner) {
     pthread_mutex_lock(&cleanup_lock);
     node->kind = kind;
     node->owner = owner;
-    node->registered = true;
     node->next = cleanup_head;
     cleanup_head = node;
     ++live_handles;
-    if (!cleanup_atexit_registered) {
-        // Best effort: normal process exit cleans live staging entries and
-        // temporary directories. Fatal signals cannot run this handler.
-        if (atexit(cleanup_all_at_exit) == 0) {
-            cleanup_atexit_registered = true;
-        }
-    }
-    pthread_mutex_unlock(&cleanup_lock);
-}
-
-static void cleanup_unregister(struct cleanup_node *node) {
-    pthread_mutex_lock(&cleanup_lock);
-    if (node->registered) {
-        struct cleanup_node **cursor = &cleanup_head;
-        while (*cursor && *cursor != node) cursor = &(*cursor)->next;
-        if (*cursor == node) *cursor = node->next;
-        node->registered = false;
-        node->next = NULL;
-    }
     pthread_mutex_unlock(&cleanup_lock);
 }
 
 static void cleanup_retire(struct cleanup_node *node) {
-    cleanup_unregister(node);
     pthread_mutex_lock(&cleanup_lock);
+    struct cleanup_node **cursor = &cleanup_head;
+    while (*cursor != node) cursor = &(*cursor)->next;
+    *cursor = node->next;
     --live_handles;
     pthread_mutex_unlock(&cleanup_lock);
 }
-
-static void atomic_file_release(struct atomic_file *file);
-static int temp_dir_release(struct temp_dir *directory);
 
 static bool close_fd(int *fd) {
     if (*fd < 0) return true;
@@ -213,12 +227,39 @@ static int verify_beneath(int root, int fd, bool allow_root) {
 }
 #endif
 
-static int resolve_dir(int root, const char *path) {
+// Name-based mutation is safe only while other principals cannot replace
+// entries. A Darwin ACL can grant rights beyond the POSIX mode, including
+// inherited rights on newly created entries.
+static int verify_private_directory(int fd) {
+    struct stat info;
+    if (fstat(fd, &info) < 0) return -1;
+    if (info.st_uid != geteuid() || (info.st_mode & (S_IWGRP | S_IWOTH)))
+        return fail_status(EACCES);
+#if defined(__APPLE__)
+    struct statfs filesystem;
+    if (fstatfs(fd, &filesystem) < 0) return -1;
+    if (filesystem.f_flags & MNT_IGNORE_OWNERSHIP) return fail_status(EACCES);
+    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (acl) {
+        acl_entry_t entry;
+        int status = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+        int error = errno;
+        acl_free(acl);
+        if (status < 0 && error != EINVAL) return fail_status(error);
+        if (status == 0) return fail_status(EACCES);
+    } else if (errno != ENOENT && errno != ENOTSUP) {
+        return -1;
+    }
+#endif
+    return 0;
+}
+
+static int resolve_directory(int root, const char *path, int access) {
     int fd = -1;
     do {
 #if defined(__linux__)
         const struct open_how how = {
-            .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            .flags = (uint64_t)(access | O_DIRECTORY | O_CLOEXEC),
             .mode = 0,
             .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
         };
@@ -226,12 +267,13 @@ static int resolve_dir(int root, const char *path) {
         if (fd < 0 && (errno == ENOSYS || errno == EINVAL)) return fail_status(ENOTSUP);
 #elif defined(__APPLE__)
         fd = openat(root, path,
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH |
+                    access | O_DIRECTORY | O_CLOEXEC | O_RESOLVE_BENEATH |
                         O_NOFOLLOW_ANY,
                     0);
 #else
         (void)root;
         (void)path;
+        (void)access;
         return fail_status(ENOTSUP);
 #endif
     } while (fd < 0 && errno == EINTR);
@@ -274,7 +316,11 @@ static int split_destination(const char *path, int64_t length, struct split_path
         size_t start = input;
         while (input < (size_t)length && path[input] != '/') ++input;
         size_t component = input - start;
-        if (component == 1 && path[start] == '.') continue;
+        if (component == 1 && path[start] == '.') {
+            if (input < (size_t)length) continue;
+            free(normalized);
+            return fail_status(KEEL_ATOMIC_ERR_INVALID_PATH);
+        }
         if (component == 2 && path[start] == '.' && path[start + 1] == '.') {
             free(normalized);
             return fail_status(KEEL_ATOMIC_ERR_PATH_ESCAPE);
@@ -311,23 +357,19 @@ static int split_destination(const char *path, int64_t length, struct split_path
 }
 
 static int atomic_file_cleanup_stage(struct atomic_file *file) {
-    int error = 0;
-    if (!close_fd(&file->fd)) error = errno;
-    if (!file->stage_present) return error;
+    if (!file->stage_present) return 0;
     file->stage_present = false;
+    if (verify_private_directory(file->parent_fd) < 0) return errno;
 
     struct stat current;
-    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0) {
-        if (errno == ENOENT) return error;
-        return error ? error : errno;
-    }
-    // Do not unlink a replacement entry that no longer names our staged inode.
+    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0)
+        return errno == ENOENT ? 0 : errno;
     if (!S_ISREG(current.st_mode) || current.st_dev != file->stage_dev ||
         current.st_ino != file->stage_ino)
-        return error;
+        return 0;
     if (unlinkat(file->parent_fd, file->stage, 0) < 0 && errno != ENOENT)
-        return error ? error : errno;
-    return error;
+        return errno;
+    return 0;
 }
 
 static int unlink_same_directory(int parent, const char *name, dev_t dev, ino_t ino) {
@@ -339,18 +381,15 @@ static int unlink_same_directory(int parent, const char *name, dev_t dev, ino_t 
     return 0;
 }
 
-static int unlink_same_entry(int parent, const char *name, dev_t dev, ino_t ino) {
-    struct stat current;
-    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) < 0)
-        return errno == ENOENT ? 0 : errno;
-    if (current.st_dev != dev || current.st_ino != ino) return 0;
-    if (unlinkat(parent, name, 0) < 0 && errno != ENOENT) return errno;
-    return 0;
-}
-
 static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
     if (depth > 256) return ELOOP;
-    int scan = dup_cloexec(fd);
+    if (verify_private_directory(fd) < 0) return errno;
+    // Start a fresh directory scan on the pinned inode. A duplicated
+    // descriptor can retain a stale directory view on overlay filesystems.
+    int scan;
+    do {
+        scan = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    } while (scan < 0 && errno == EINTR);
     if (scan < 0) return errno;
     DIR *stream = fdopendir(scan);
     if (!stream) {
@@ -381,30 +420,23 @@ static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
         }
 
         if (S_ISDIR(info.st_mode)) {
-            int child = openat(fd, entry->d_name,
-                               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            int child = resolve_directory(fd, entry->d_name, O_RDONLY);
             if (child < 0) {
-                if (errno == ENOENT) continue;
-                if ((errno == ELOOP || errno == ENOTDIR) &&
-                    unlinkat(fd, entry->d_name, 0) == 0)
-                    continue;
-                if (first_error == 0) first_error = errno;
+                if (errno != ENOENT && first_error == 0) first_error = errno;
                 continue;
             }
             struct stat child_info;
-            if (fstat(child, &child_info) < 0) {
-                if (first_error == 0) first_error = errno;
-                close(child);
-                continue;
-            }
-            int status = remove_directory_contents(child, depth + 1, root_dev);
+            int status;
+            if (fstat(child, &child_info) < 0)
+                status = errno;
+            else if (child_info.st_dev != info.st_dev || child_info.st_ino != info.st_ino)
+                status = ESTALE;
+            else
+                status = remove_directory_contents(child, depth + 1, root_dev);
+            if (status == 0)
+                status = unlink_same_directory(fd, entry->d_name, info.st_dev, info.st_ino);
             close(child);
             if (status != 0 && first_error == 0) first_error = status;
-            if (status == 0) {
-                int remove_status = unlink_same_directory(
-                    fd, entry->d_name, child_info.st_dev, child_info.st_ino);
-                if (remove_status != 0 && first_error == 0) first_error = remove_status;
-            }
         } else if (unlinkat(fd, entry->d_name, 0) < 0 && errno != ENOENT &&
                    first_error == 0) {
             first_error = errno;
@@ -415,31 +447,30 @@ static int remove_directory_contents(int fd, int depth, dev_t root_dev) {
 }
 
 static int temp_dir_cleanup(struct temp_dir *directory) {
-    int error = 0;
-    if (directory->dir_fd >= 0) {
-        error = remove_directory_contents(directory->dir_fd, 0, directory->dev);
-        close_fd(&directory->dir_fd);
-    }
-    if (directory->root_fd >= 0) {
-        int remove_error = unlink_same_directory(
-            directory->root_fd, directory->name, directory->dev, directory->ino);
-        if (error == 0) error = remove_error;
-        close_fd(&directory->root_fd);
-    }
-    return error;
+    if (verify_private_directory(directory->root_fd) < 0) return errno;
+    struct stat current;
+    if (fstatat(directory->root_fd, directory->name, &current, AT_SYMLINK_NOFOLLOW) < 0)
+        return errno == ENOENT ? 0 : errno;
+    if (!S_ISDIR(current.st_mode) || current.st_dev != directory->dev ||
+        current.st_ino != directory->ino)
+        return 0;
+
+    int error = remove_directory_contents(directory->dir_fd, 0, directory->dev);
+    if (error != 0) return error;
+    return unlink_same_directory(directory->root_fd, directory->name,
+                                 directory->dev, directory->ino);
 }
 
-static void atomic_file_release(struct atomic_file *file) {
-    if (!file) return;
-    if (!file->committed) (void)atomic_file_cleanup_stage(file);
-    close_fd(&file->fd);
+static int atomic_file_release(struct atomic_file *file) {
+    int error = atomic_file_cleanup_stage(file);
+    if (!close_fd(&file->fd) && error == 0) error = errno;
     close_fd(&file->parent_fd);
     cleanup_retire(&file->cleanup);
     free(file);
+    return error;
 }
 
 static int temp_dir_release(struct temp_dir *directory) {
-    if (!directory) return 0;
     int error = directory->kept ? 0 : temp_dir_cleanup(directory);
     close_fd(&directory->dir_fd);
     close_fd(&directory->root_fd);
@@ -450,23 +481,19 @@ static int temp_dir_release(struct temp_dir *directory) {
 
 static void cleanup_all_at_exit(void) {
     pthread_mutex_lock(&cleanup_lock);
-    struct cleanup_node *node = cleanup_head;
-    struct cleanup_node *cursor = cleanup_head;
-    cleanup_head = NULL;
-    while (cursor) {
-        cursor->registered = false;
-        cursor = cursor->next;
-    }
+    cleanup_exiting = true;
+    while (active_operations != 0)
+        pthread_cond_wait(&cleanup_idle, &cleanup_lock);
     pthread_mutex_unlock(&cleanup_lock);
 
-    while (node) {
-        struct cleanup_node *next = node->next;
-        node->registered = false;
+    // No operation can enter once shutdown begins. Release also removes the
+    // node from the registry.
+    while (cleanup_head) {
+        struct cleanup_node *node = cleanup_head;
         if (node->kind == CLEANUP_ATOMIC_FILE)
-            atomic_file_release((struct atomic_file *)node->owner);
-        else if (node->kind == CLEANUP_TEMP_DIR)
-            (void)temp_dir_release((struct temp_dir *)node->owner);
-        node = next;
+            (void)atomic_file_release(node->owner);
+        else
+            (void)temp_dir_release(node->owner);
     }
 }
 
@@ -500,46 +527,39 @@ void keel_atomic_temp_root_close(int64_t fd) {
     if (fd >= 0) close((int)fd);
 }
 
-int64_t keel_atomic_temp_file_create(int64_t root_fd, const char *destination,
-                                    int64_t length) {
+static int64_t atomic_file_create(int64_t root_fd, const char *destination,
+                                  int64_t length) {
     if (root_fd < 0) return fail(EBADF);
     struct split_path path = {0};
     int status = split_destination(destination, length, &path);
     if (status != 0) return status;
 
-    int root = dup_cloexec((int)root_fd);
-    if (root < 0) {
-        split_path_destroy(&path);
-        return fail(errno);
-    }
-    int parent = strcmp(path.parent, ".") == 0 ? dup_cloexec(root)
-                                               : resolve_dir(root, path.parent);
-    int resolve_error = errno;
-    close(root);
-    if (parent < 0) {
-        split_path_destroy(&path);
-        return fail(resolve_error);
+    int parent = strcmp(path.parent, ".") == 0
+        ? dup_cloexec((int)root_fd)
+        : resolve_directory((int)root_fd, path.parent, O_RDONLY);
+    split_path_destroy(&path);
+    if (parent < 0) return fail(errno);
+    if (verify_private_directory(parent) < 0) {
+        int error = errno;
+        close(parent);
+        return fail(error);
     }
 
     struct atomic_file *file = calloc(1, sizeof(*file));
     if (!file) {
         close(parent);
-        split_path_destroy(&path);
         return fail(ENOMEM);
     }
     file->fd = -1;
     file->parent_fd = parent;
     memcpy(file->destination, path.name, strlen(path.name) + 1);
 
-    int stage_fd = -1;
+    int error = EEXIST;
     for (int attempt = 0; attempt < 64; ++attempt) {
         char suffix[33];
         if (!random_hex(suffix, sizeof(suffix) - 1)) {
-            int error = errno ? errno : EIO;
-            close(parent);
-            free(file);
-            split_path_destroy(&path);
-            return fail(error);
+            error = errno;
+            break;
         }
         suffix[sizeof(suffix) - 1] = '\0';
         snprintf(file->stage, sizeof(file->stage), ".keel-atomic-%s", suffix);
@@ -548,90 +568,93 @@ int64_t keel_atomic_temp_file_create(int64_t root_fd, const char *destination,
         int forced_error =
             __atomic_exchange_n(&force_stage_error, 0, __ATOMIC_ACQ_REL);
         if (forced_error != 0) {
-            close(parent);
-            free(file);
-            split_path_destroy(&path);
-            return fail(forced_error);
+            error = forced_error;
+            break;
         }
 #endif
-        stage_fd = openat(parent, file->stage,
+        file->fd = openat(parent, file->stage,
                           O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (stage_fd >= 0) break;
-        if (errno != EEXIST) {
-            int error = errno;
-            close(parent);
-            free(file);
-            split_path_destroy(&path);
-            return fail(error);
-        }
-    }
-    split_path_destroy(&path);
-    if (stage_fd < 0) {
-        close(parent);
-        free(file);
-        return fail(EEXIST);
+        if (file->fd >= 0) break;
+        error = errno;
+        if (error != EEXIST) break;
     }
 
-    if (fchmod(stage_fd, 0600) < 0) {
-        int error = errno;
-        struct stat failed;
-        if (fstat(stage_fd, &failed) == 0)
-            (void)unlink_same_entry(parent, file->stage, failed.st_dev, failed.st_ino);
-        close(stage_fd);
-        close(parent);
-        free(file);
-        return fail(error);
+    if (file->fd >= 0) {
+        struct stat info;
+        if (fstat(file->fd, &info) == 0 && fchmod(file->fd, 0600) == 0) {
+            file->stage_dev = info.st_dev;
+            file->stage_ino = info.st_ino;
+            file->stage_present = true;
+            cleanup_register(&file->cleanup, CLEANUP_ATOMIC_FILE, file);
+            return (int64_t)(intptr_t)file;
+        }
+        error = errno;
+        (void)unlinkat(parent, file->stage, 0);
+        close_fd(&file->fd);
     }
-    struct stat info;
-    if (fstat(stage_fd, &info) < 0) {
-        int error = errno;
-        close(stage_fd);
-        close(parent);
-        free(file);
-        return fail(error);
-    }
-    if (!S_ISREG(info.st_mode)) {
-        (void)unlink_same_entry(parent, file->stage, info.st_dev, info.st_ino);
-        close(stage_fd);
-        close(parent);
-        free(file);
-        return fail(EIO);
-    }
-    file->fd = stage_fd;
-    file->stage_present = true;
-    file->stage_dev = info.st_dev;
-    file->stage_ino = info.st_ino;
-    cleanup_register(&file->cleanup, CLEANUP_ATOMIC_FILE, file);
-    return (int64_t)(intptr_t)file;
+    close(parent);
+    free(file);
+    return fail(error);
 }
 
-int64_t keel_atomic_temp_file_write(int64_t handle, const uint8_t *data,
-                                    int64_t count) {
-    struct atomic_file *file = (struct atomic_file *)(intptr_t)handle;
-    if (!file || file->fd < 0 || file->committed) return fail(EBADF);
-    if (count < 0) return fail(EINVAL);
-    if (!data && count != 0) return fail(EINVAL);
+int64_t keel_atomic_temp_file_create(int64_t root_fd, const char *destination,
+                                    int64_t length) {
+    int error = begin_operation();
+    if (error != 0) return fail(error);
+    return end_operation(atomic_file_create(root_fd, destination, length));
+}
+
+static int64_t atomic_file_write(struct atomic_file *file, const uint8_t *data,
+                                 int64_t count) {
+    if (!file) return fail(EBADF);
+    if (file->write_error != 0) return fail(file->write_error);
+    if (count < 0 || (!data && count != 0)) return fail(EINVAL);
     if (count > INT64_MAX - file->offset) return fail(EFBIG);
 
+#if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
+    int forced_error = 0;
+    if (count > 3)
+        forced_error = __atomic_exchange_n(&force_partial_write_error, 0, __ATOMIC_ACQ_REL);
+#endif
     int64_t written = 0;
     while (written < count) {
         size_t chunk = (size_t)((count - written) > (1 << 30) ? (1 << 30)
                                                                : (count - written));
-        ssize_t result = pwrite(file->fd, data + written, chunk,
-                                (off_t)(file->offset + written));
-        if (result < 0) {
-            if (errno == EINTR) continue;
-            return fail(errno);
+        ssize_t result;
+#if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
+        if (forced_error != 0 && written == 0) chunk = 3;
+        if (forced_error != 0 && written != 0) {
+            errno = forced_error;
+            result = -1;
+        } else
+#endif
+        {
+            result = pwrite(file->fd, data + written, chunk, (off_t)(file->offset + written));
         }
-        if (result == 0) return fail(EIO);
-        written += result;
+        if (result > 0) {
+            written += result;
+            continue;
+        }
+        if (result < 0 && errno == EINTR) continue;
+        int error = result == 0 ? EIO : errno;
+        if (written != 0) file->write_error = error;
+        return fail(error);
     }
     file->offset += written;
     return written;
 }
 
+int64_t keel_atomic_temp_file_write(int64_t handle, const uint8_t *data,
+                                    int64_t count) {
+    int error = begin_operation();
+    if (error != 0) return fail(error);
+    return end_operation(atomic_file_write((struct atomic_file *)(intptr_t)handle,
+                                           data, count));
+}
+
 static int sync_file(struct atomic_file *file) {
-    if (!file || file->fd < 0 || file->committed) return fail_status(EBADF);
+    if (!file) return fail_status(EBADF);
+    if (file->write_error != 0) return fail_status(file->write_error);
 #if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
     int forced_error =
         __atomic_exchange_n(&force_file_sync_error, 0, __ATOMIC_ACQ_REL);
@@ -644,85 +667,127 @@ static int sync_file(struct atomic_file *file) {
     return status == 0 ? 0 : fail_status(errno);
 }
 
-int32_t keel_atomic_temp_file_flush(int64_t handle) {
-    return sync_file((struct atomic_file *)(intptr_t)handle);
-}
-
 int32_t keel_atomic_temp_file_sync(int64_t handle) {
-    return sync_file((struct atomic_file *)(intptr_t)handle);
+    int error = begin_operation();
+    if (error != 0) return fail_status(error);
+    return (int32_t)end_operation(sync_file((struct atomic_file *)(intptr_t)handle));
 }
 
-int32_t keel_atomic_temp_file_commit(int64_t handle) {
-    struct atomic_file *file = (struct atomic_file *)(intptr_t)handle;
-    if (!file) return fail_status(EBADF);
-    if (file->committed) {
-        cleanup_retire(&file->cleanup);
-        free(file);
-        return 0;
-    }
-    if (file->fd < 0) {
-        atomic_file_release(file);
-        return fail_status(EBADF);
-    }
+int32_t keel_atomic_temp_file_flush(int64_t handle) {
+    return keel_atomic_temp_file_sync(handle);
+}
 
+static int publish_file(struct atomic_file *file) {
     int status = sync_file(file);
-    if (status != 0) {
-        int error = -status;
-        atomic_file_release(file);
-        return fail_status(error);
-    }
+    if (status != 0) return status;
+    if (verify_private_directory(file->parent_fd) < 0) return fail_status(errno);
 
+    // The private parent excludes replacement by another user, and the open
+    // descriptor pins the staged inode through rename.
     struct stat current;
-    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0) {
-        int error = errno;
-        atomic_file_release(file);
-        return fail_status(error);
-    }
+    if (fstatat(file->parent_fd, file->stage, &current, AT_SYMLINK_NOFOLLOW) < 0)
+        return fail_status(errno);
     if (!S_ISREG(current.st_mode) || current.st_dev != file->stage_dev ||
-        current.st_ino != file->stage_ino) {
-        atomic_file_release(file);
+        current.st_ino != file->stage_ino)
         return fail_status(ESTALE);
-    }
-
-    if (!close_fd(&file->fd)) {
-        int error = errno;
-        atomic_file_release(file);
-        return fail_status(error);
-    }
-    if (renameat(file->parent_fd, file->stage, file->parent_fd,
-                 file->destination) < 0) {
-        int error = errno;
-        atomic_file_release(file);
-        return fail_status(error);
-    }
+    if (renameat(file->parent_fd, file->stage, file->parent_fd, file->destination) < 0)
+        return fail_status(errno);
     file->stage_present = false;
-    file->committed = true;
 
-    // The rename is already visible. Directory fsync is best effort because
-    // several supported filesystems reject it with EINVAL/ENOTSUP. A hard
-    // failure here cannot roll back the rename and is intentionally not
-    // reported as a commit failure.
-    (void)fsync(file->parent_fd);
-    close_fd(&file->parent_fd);
-    cleanup_retire(&file->cleanup);
-    free(file);
+    // The rename is already visible and cannot be rolled back if this fails.
+    do {
+        status = fsync(file->parent_fd);
+    } while (status < 0 && errno == EINTR);
     return 0;
 }
 
-int32_t keel_atomic_temp_file_abort(int64_t handle) {
+int32_t keel_atomic_temp_file_commit(int64_t handle) {
+    int error = begin_operation();
+    if (error != 0) return fail_status(error);
     struct atomic_file *file = (struct atomic_file *)(intptr_t)handle;
-    if (!file) return 0;
-    int error = file->committed ? 0 : atomic_file_cleanup_stage(file);
-    atomic_file_release(file);
-    return error == 0 ? 0 : fail_status(error);
+    int status = publish_file(file);
+    if (file) (void)atomic_file_release(file);
+    if (status != 0) errno = -status;
+    return (int32_t)end_operation(status);
+}
+
+int32_t keel_atomic_temp_file_abort(int64_t handle) {
+    if (handle == 0) return 0;
+    int error = begin_operation();
+    if (error == EBADF) return 0;
+    if (error != 0) return fail_status(error);
+    error = atomic_file_release((struct atomic_file *)(intptr_t)handle);
+    return (int32_t)end_operation(error == 0 ? 0 : fail_status(error));
 }
 
 void keel_atomic_temp_file_destroy(int64_t handle) {
-    atomic_file_release((struct atomic_file *)(intptr_t)handle);
+    (void)keel_atomic_temp_file_abort(handle);
 }
 
-int64_t keel_atomic_temp_dir_create(int64_t root_fd, const char *prefix,
-                                    int64_t length) {
+static int open_created_directory(int parent, const char *name) {
+    // At this point mkdirat has succeeded in an owner-controlled namespace.
+    // Restore owner permissions before requiring a readable descriptor.
+    int fd = resolve_directory(parent, name, O_RDONLY);
+    if (fd >= 0) {
+        if (fchmod(fd, 0700) == 0) return fd;
+        int error = errno;
+        close(fd);
+        return fail_status(error);
+    }
+    if (errno != EACCES) return -1;
+#if defined(__linux__)
+    int pin = resolve_directory(parent, name, O_PATH);
+    if (pin < 0) return -1;
+    int status = -1;
+#if defined(SYS_fchmodat2)
+    status = (int)syscall(SYS_fchmodat2, pin, "", 0700, AT_EMPTY_PATH);
+    if (status < 0 && errno != ENOSYS && errno != EINVAL) {
+        int error = errno;
+        close(pin);
+        return fail_status(error);
+    }
+#endif
+    if (status < 0) {
+        // Older Linux kernels can address an O_PATH descriptor via procfs.
+        char fd_path[64];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", pin);
+        status = chmod(fd_path, 0700);
+    }
+    fd = status == 0 ? resolve_directory(pin, ".", O_RDONLY) : -1;
+    int error = errno;
+    close(pin);
+    return fd >= 0 ? fd : fail_status(error);
+#elif defined(__APPLE__)
+    // Darwin has no path-only descriptor for an inode with mode 000.
+    // The protected parent makes this no-follow chmod safe before open.
+    if (fchmodat(parent, name, 0700, AT_SYMLINK_NOFOLLOW) < 0) return -1;
+    return resolve_directory(parent, name, O_RDONLY);
+#else
+    (void)parent;
+    (void)name;
+    return fail_status(ENOTSUP);
+#endif
+}
+
+static int make_temp_directory(struct temp_dir *directory, const char *prefix) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        char suffix[33];
+        if (!random_hex(suffix, sizeof(suffix) - 1)) return errno ? errno : EIO;
+        suffix[sizeof(suffix) - 1] = '\0';
+        int named = snprintf(directory->name, sizeof(directory->name),
+                             ".%s-%s-%d", prefix, suffix, attempt);
+        if (named < 0 || (size_t)named >= sizeof(directory->name)) return ENAMETOOLONG;
+#if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
+        if (__atomic_exchange_n(&force_mkdir_collision, 0, __ATOMIC_ACQ_REL) != 0)
+            continue;
+#endif
+        if (mkdirat(directory->root_fd, directory->name, 0700) == 0) return 0;
+        if (errno != EEXIST) return errno;
+    }
+    return EEXIST;
+}
+
+static int64_t temp_dir_create(int64_t root_fd, const char *prefix, int64_t length) {
     if (root_fd < 0) return fail(EBADF);
     if (!prefix || length <= 0 || length > 64 ||
         memchr(prefix, '\0', (size_t)length))
@@ -733,141 +798,81 @@ int64_t keel_atomic_temp_dir_create(int64_t root_fd, const char *prefix,
         (length == 2 && prefix[0] == '.' && prefix[1] == '.'))
         return fail(KEEL_ATOMIC_ERR_INVALID_PATH);
 
+    char prefix_copy[65];
+    memcpy(prefix_copy, prefix, (size_t)length);
+    prefix_copy[length] = '\0';
     struct temp_dir *directory = calloc(1, sizeof(*directory));
     if (!directory) return fail(ENOMEM);
     directory->root_fd = dup_cloexec((int)root_fd);
     directory->dir_fd = -1;
-    if (directory->root_fd < 0) {
-        int error = errno;
-        free(directory);
-        return fail(error);
-    }
 
-    int mkdir_error = EEXIST;
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        char suffix[33];
-        if (!random_hex(suffix, sizeof(suffix) - 1)) {
-            int error = errno ? errno : EIO;
-            close_fd(&directory->root_fd);
-            free(directory);
-            return fail(error);
+    int error = 0;
+    if (directory->root_fd < 0 || verify_private_directory(directory->root_fd) < 0)
+        error = errno;
+    else
+        error = make_temp_directory(directory, prefix_copy);
+    if (error == 0) {
+        directory->dir_fd = open_created_directory(directory->root_fd, directory->name);
+        struct stat info;
+        if (directory->dir_fd >= 0 && fstat(directory->dir_fd, &info) == 0) {
+            directory->dev = info.st_dev;
+            directory->ino = info.st_ino;
+            cleanup_register(&directory->cleanup, CLEANUP_TEMP_DIR, directory);
+            return (int64_t)(intptr_t)directory;
         }
-        suffix[sizeof(suffix) - 1] = '\0';
-        int named = snprintf(directory->name, sizeof(directory->name),
-                             ".%s-%s-%d", prefix, suffix, attempt);
-        if (named < 0 || (size_t)named >= sizeof(directory->name)) {
-            close_fd(&directory->root_fd);
-            free(directory);
-            return fail(ENAMETOOLONG);
-        }
-#if defined(KEEL_ATOMIC_TEMP_TEST_HOOKS)
-        if (__atomic_exchange_n(&force_mkdir_collision, 0, __ATOMIC_ACQ_REL) != 0) {
-            mkdir_error = EEXIST;
-            continue;
-        }
-#endif
-        if (mkdirat(directory->root_fd, directory->name, 0700) == 0) {
-            mkdir_error = 0;
-            break;
-        }
-        if (errno != EEXIST) {
-            int error = errno;
-            close_fd(&directory->root_fd);
-            free(directory);
-            return fail(error);
-        }
+        error = errno;
+        // The new, empty entry is still in the protected parent.
+        (void)unlinkat(directory->root_fd, directory->name, AT_REMOVEDIR);
     }
-    if (mkdir_error != 0) {
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(mkdir_error);
-    }
+    close_fd(&directory->dir_fd);
+    close_fd(&directory->root_fd);
+    free(directory);
+    return fail(error);
+}
 
-    struct stat created;
-    if (fstatat(directory->root_fd, directory->name, &created,
-                AT_SYMLINK_NOFOLLOW) < 0) {
-        int error = errno;
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(error);
-    }
-    if (!S_ISDIR(created.st_mode)) {
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(EIO);
-    }
-    directory->dev = created.st_dev;
-    directory->ino = created.st_ino;
+int64_t keel_atomic_temp_dir_create(int64_t root_fd, const char *prefix,
+                                    int64_t length) {
+    int error = begin_operation();
+    if (error != 0) return fail(error);
+    return end_operation(temp_dir_create(root_fd, prefix, length));
+}
 
-    int fd = openat(directory->root_fd, directory->name,
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        int error = errno;
-        struct stat current;
-        if (fstatat(directory->root_fd, directory->name, &current,
-                    AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISDIR(current.st_mode) && current.st_dev == directory->dev &&
-            current.st_ino == directory->ino)
-            (void)unlinkat(directory->root_fd, directory->name, AT_REMOVEDIR);
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(error);
-    }
-    struct stat opened;
-    if (fstat(fd, &opened) < 0) {
-        int error = errno;
-        close(fd);
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(error);
-    }
-    if (opened.st_dev != directory->dev || opened.st_ino != directory->ino) {
-        close(fd);
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(ESTALE);
-    }
-    if (fchmod(fd, 0700) < 0) {
-        int error = errno;
-        close(fd);
-        (void)unlink_same_directory(directory->root_fd, directory->name,
-                                    directory->dev, directory->ino);
-        close_fd(&directory->root_fd);
-        free(directory);
-        return fail(error);
-    }
-    directory->dir_fd = fd;
-    cleanup_register(&directory->cleanup, CLEANUP_TEMP_DIR, directory);
-    return (int64_t)(intptr_t)directory;
+static int64_t temp_dir_read_name(struct temp_dir *directory, uint8_t *out,
+                                  int64_t capacity) {
+    if (!directory) return fail(EBADF);
+    size_t length = strlen(directory->name);
+    if (capacity < 0 || length > (size_t)capacity) return fail(ENAMETOOLONG);
+    if (!out) return fail(EINVAL);
+    memcpy(out, directory->name, length);
+    return (int64_t)length;
 }
 
 int64_t keel_atomic_temp_dir_read_name(int64_t handle, uint8_t *out,
                                        int64_t capacity) {
-    struct temp_dir *directory = (struct temp_dir *)(intptr_t)handle;
-    if (!directory) return fail(EBADF);
-    size_t length = strlen(directory->name);
-    if (capacity < 0 || length > (size_t)capacity) return fail(ENAMETOOLONG);
-    if (!out && length != 0) return fail(EINVAL);
-    if (length != 0) memcpy(out, directory->name, length);
-    return (int64_t)length;
+    int error = begin_operation();
+    if (error != 0) return fail(error);
+    return end_operation(temp_dir_read_name((struct temp_dir *)(intptr_t)handle,
+                                            out, capacity));
 }
 
 int32_t keel_atomic_temp_dir_keep(int64_t handle) {
+    if (handle == 0) return fail_status(EBADF);
+    int error = begin_operation();
+    if (error != 0) return fail_status(error);
     struct temp_dir *directory = (struct temp_dir *)(intptr_t)handle;
-    if (!directory) return fail_status(EBADF);
-    if (directory->kept) return 0;
     directory->kept = true;
-    cleanup_unregister(&directory->cleanup);
     close_fd(&directory->dir_fd);
     close_fd(&directory->root_fd);
-    return 0;
+    return (int32_t)end_operation(0);
 }
 
 int32_t keel_atomic_temp_dir_close(int64_t handle) {
-    struct temp_dir *directory = (struct temp_dir *)(intptr_t)handle;
-    if (!directory) return 0;
-    int error = temp_dir_release(directory);
-    return error == 0 ? 0 : fail_status(error);
+    if (handle == 0) return 0;
+    int error = begin_operation();
+    if (error == EBADF) return 0;
+    if (error != 0) return fail_status(error);
+    error = temp_dir_release((struct temp_dir *)(intptr_t)handle);
+    return (int32_t)end_operation(error == 0 ? 0 : fail_status(error));
 }
 
 int64_t keel_atomic_temp_live_handles(void) {

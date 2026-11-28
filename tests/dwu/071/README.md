@@ -11,13 +11,15 @@ The runner tries `KEELC` first, then `build/keelc`,
 sibling worktree builds, using the first compiler that can check the current
 tree. It compiles the new atomic-temp native bridge, the rooted OS filesystem
 bridge, and the test fixture hooks with `CC` or `cc`. The bridge is built with
-`KEEL_ATOMIC_TEMP_TEST_HOOKS`, which enables deterministic collision and
-staging-error injection only in this test binary.
+`KEEL_ATOMIC_TEMP_TEST_HOOKS`, which enables deterministic collision, staging,
+write, and sync failure injection in the fixtures.
 
-The suite runs the same executable in regular mode and with
+The suite runs the same Keel fixture in regular mode and with
 `--sanitize=mem`, requires identical output with `skipped=0`, verifies that no
 `.keel-atomic-*` staging file remains, checks that an external symlink target
 is untouched, executes `git diff --check`, and reports `dirty_files=0`.
+It also runs a native fixture that verifies process-exit cleanup with a live
+worker that attempts to close both resources.
 
 Coverage includes:
 
@@ -30,12 +32,26 @@ Coverage includes:
   early-return interruption, each preserving the prior destination;
 - commit failure when the destination is a directory or the staged-file sync
   fails, preserving the prior destination and removing the staged sibling;
-- injected staging permission failure and invalid/overlong paths without
-  leaks;
+- injected staging permission failure, rejection of shared writable parents,
+  and invalid or overlong paths, including terminal dots;
+- an injected short write followed by an error, a shorter fallback write, and
+  a failed commit that preserves the destination;
 - `TempDir` creation, nested file/directory teardown, `keep`/`persist`,
-  collision retries and uniqueness, and cleanup after an externally removed
-  directory;
+  collision retries and uniqueness, a restrictive umask, and cleanup after a
+  directory is removed or its name is replaced;
 - zero-budget name allocation failure leaving neither a handle nor a temporary
   directory behind;
 - symlinks inside a `TempDir` being unlinked rather than traversed into an
   external target.
+
+On Linux, compile the native fixture with the bridge and fixture helpers to
+exercise a real same-device bind mount. The bind-mount case needs mount
+permission in the test's namespace and an outside directory containing one
+sentinel file on the same filesystem as the test root.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -pthread \
+    std/fs/atomic_temp/native.c tests/dwu/071/test_hooks.c \
+    tests/dwu/071/native_test.c -o "$scratch/native_test"
+"$scratch/native_test" --bind-mount "$scratch/root" "$scratch/outside"
+```

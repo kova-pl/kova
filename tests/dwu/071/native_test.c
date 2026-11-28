@@ -1,0 +1,118 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/mount.h>
+#endif
+
+int64_t keel_atomic_temp_root_open(const char *path, int64_t length);
+void keel_atomic_temp_root_close(int64_t fd);
+int64_t keel_atomic_temp_file_create(int64_t root, const char *name, int64_t length);
+int64_t keel_atomic_temp_file_write(int64_t handle, const uint8_t *data, int64_t count);
+int32_t keel_atomic_temp_file_abort(int64_t handle);
+int64_t keel_atomic_temp_dir_create(int64_t root, const char *prefix, int64_t length);
+int64_t keel_atomic_temp_dir_read_name(int64_t handle, uint8_t *out, int64_t capacity);
+int32_t keel_atomic_temp_dir_close(int64_t handle);
+int64_t keel_atomic_temp_live_handles(void);
+int64_t dwu071_root_entry_count(const char *path);
+
+static int64_t staged_file;
+static int64_t temporary_dir;
+static pthread_t worker;
+static int worker_pipe[2];
+static const char *exit_root;
+
+static void *close_after_exit_cleanup(void *argument) {
+    (void)argument;
+    char marker;
+    assert(read(worker_pipe[0], &marker, 1) == 1);
+    assert(keel_atomic_temp_file_write(staged_file, (const uint8_t *)"x", 1) == -EBADF);
+    assert(keel_atomic_temp_dir_close(temporary_dir) == 0);
+    assert(keel_atomic_temp_file_abort(staged_file) == 0);
+    return NULL;
+}
+
+static void verify_exit_cleanup(void) {
+    assert(keel_atomic_temp_live_handles() == 0);
+    assert(dwu071_root_entry_count(exit_root) == 0);
+    assert(write(worker_pipe[1], "!", 1) == 1);
+    assert(pthread_join(worker, NULL) == 0);
+    assert(close(worker_pipe[0]) == 0);
+    assert(close(worker_pipe[1]) == 0);
+}
+
+static void test_exit_cleanup(const char *path) {
+    // Registered first so this runs after the bridge's exit handler.
+    exit_root = path;
+    assert(atexit(verify_exit_cleanup) == 0);
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    staged_file = keel_atomic_temp_file_create(root, "destination", 11);
+    assert(staged_file > 0);
+    assert(keel_atomic_temp_file_write(staged_file, (const uint8_t *)"partial", 7) == 7);
+    mode_t old_mask = umask(0777);
+    temporary_dir = keel_atomic_temp_dir_create(root, "exit", 4);
+    umask(old_mask);
+    assert(temporary_dir > 0);
+    keel_atomic_temp_root_close(root);
+    assert(dwu071_root_entry_count(path) == 2);
+    assert(pipe(worker_pipe) == 0);
+    assert(pthread_create(&worker, NULL, close_after_exit_cleanup, NULL) == 0);
+}
+
+#if defined(__linux__)
+static void test_bind_mount(const char *path, const char *outside) {
+    int64_t root = keel_atomic_temp_root_open(path, (int64_t)strlen(path));
+    assert(root > 0);
+    int64_t directory = keel_atomic_temp_dir_create(root, "bind", 4);
+    assert(directory > 0);
+
+    uint8_t name[256];
+    int64_t length = keel_atomic_temp_dir_read_name(directory, name, sizeof(name) - 1);
+    assert(length > 0);
+    name[length] = '\0';
+    char target[4096];
+    int written = snprintf(target, sizeof(target), "%s/%s/mount", path, (char *)name);
+    assert(written > 0 && (size_t)written < sizeof(target));
+    assert(mkdir(target, 0700) == 0);
+    assert(mount(outside, target, NULL, MS_BIND, NULL) == 0);
+
+    struct stat source_info;
+    struct stat target_info;
+    assert(stat(outside, &source_info) == 0);
+    assert(fstat((int)root, &target_info) == 0);
+    assert(source_info.st_dev == target_info.st_dev);
+    assert(dwu071_root_entry_count(outside) == 1);
+    int32_t status = keel_atomic_temp_dir_close(directory);
+    assert(umount(target) == 0);
+    if (status != -EXDEV)
+        fprintf(stderr, "closing a temp dir with a bind mount returned %d\n", status);
+    assert(status == -EXDEV);
+    assert(dwu071_root_entry_count(outside) == 1);
+    assert(keel_atomic_temp_live_handles() == 0);
+    keel_atomic_temp_root_close(root);
+}
+#endif
+
+int main(int argc, char **argv) {
+#if defined(__linux__)
+    if (argc == 4 && strcmp(argv[1], "--bind-mount") == 0) {
+        test_bind_mount(argv[2], argv[3]);
+        return 0;
+    }
+#endif
+    assert(argc == 2);
+    test_exit_cleanup(argv[1]);
+    return 0;
+}

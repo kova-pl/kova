@@ -19,7 +19,10 @@ keelc run app.keel --link-lib="$PWD/atomic_temp.o"
 ```
 
 Linux requires `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and
-`RESOLVE_NO_XDEV`. macOS uses `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY`.
+`RESOLVE_NO_XDEV`. If the umask masks owner read permission, the bridge uses
+`fchmodat2` on a path descriptor or the descriptor's procfs link on older
+systems.
+macOS uses `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY`.
 
 ## RootDir
 
@@ -29,9 +32,22 @@ descriptor before use, so closing the `RootDir` does not invalidate children
 already created from it.
 
 Paths accepted by `AtomicFile` are relative POSIX paths. Absolute paths,
-parent components, NUL bytes, empty paths, and overlong components are
-rejected. Every parent component is resolved beneath the held root without
-following symlinks or crossing a mount.
+parent components, terminal dots, NUL bytes, empty paths, and overlong
+components are rejected. Every parent component is resolved beneath the held
+root without following symlinks or crossing a mount.
+
+An atomic destination's immediate parent and a temporary directory's root
+must be owned by the effective user and deny group and other writes. Use a
+filesystem that enforces POSIX ownership and mode bits. On macOS the parents
+must have no extended ACL entries and the volume must enforce ownership. The
+bridge checks the held directory descriptors and returns `PermissionDenied`
+for shared writable locations. To work under a shared location such as
+`/tmp`, pass a private subdirectory as the root.
+
+Keep those permissions in place while handles are live, and coordinate
+namespace changes by processes running under the same UID. POSIX rename and
+unlink operate on names, and filesystem permissions do not isolate processes
+with the same UID or privileged processes.
 
 ```keel
 let mut root = try RootDir.open("/srv/service")
@@ -58,9 +74,9 @@ entry is not touched until commit:
    staging descriptor.
 2. `flush` and `sync` both `fsync` the staging file. Writes are synchronous
    POSIX writes, so there is no process-local buffering to drain.
-3. `commit` or `persist` performs `fsync(stage)`, closes the stage descriptor,
-   atomically renames the stage over the destination, then attempts
-   `fsync(parent directory)`.
+3. `commit` or `persist` performs `fsync(stage)`, keeps that descriptor
+   open while atomically renaming the stage over the destination, then
+   attempts `fsync(parent directory)` and closes the descriptors.
 
 The staging entry is visible beside the destination before commit. The
 destination's bytes, type, and existence remain unchanged until the rename.
@@ -83,8 +99,11 @@ guaranteed.
 
 Before the rename, any commit failure closes the stage, unlinks it only if the
 name still identifies the inode this handle created, and leaves the previous
-destination intact. After a successful rename, commit has already changed the
-destination; cleanup never unlinks the destination.
+destination intact. If the parent loses its protection, cleanup returns a
+permission error and leaves the stage in place. A write that accepts a prefix
+before failing poisons the stage. Later writes, syncs, and commit return that
+error, and abort or a failed commit cleans up the stage. Start a fresh
+`AtomicFile` to retry the data.
 
 `abort`, `abort_if_uncommitted`, and `close` are idempotent and remove only the
 owned staging sibling. `close` without commit has abort semantics. Keel has no
@@ -99,8 +118,8 @@ try output.commit()
 ```
 
 The native bridge also registers live staging files and temporary directories
-with `atexit`, so a normal process exit cleans resources that were not
-explicitly destroyed.
+with `atexit`. On normal process exit it waits for active bridge operations
+before releasing remaining resources.
 `SIGKILL`, power loss, and similar non-recoverable interruption cannot run
 user-space cleanup; such an interruption may leave a hidden `.keel-atomic-*`
 sibling or temporary directory. It cannot expose a partially written
@@ -109,8 +128,10 @@ destination, because the rename never ran.
 ## TempDir
 
 `TempDir.create(root)` allocates a cryptographically random, dot-prefixed name
-and creates it as a direct child of the root with mode `0700`. Collisions are
-retried with fresh names; `create_with_prefix` validates the caller's prefix.
+and creates it as a direct child of the protected root with mode `0700`,
+including under a restrictive umask. The handle retains a descriptor for the
+new directory. Collisions are retried with fresh names.
+`create_with_prefix` validates the caller's prefix.
 
 `close` recursively removes the directory unless `keep` or `persist` was
 called. `keep` and `persist` close the native descriptors but leave the
@@ -125,11 +146,12 @@ let rel = temporary.path()
 ```
 
 Recursive cleanup walks only descriptors opened beneath the temporary
-directory. A child symlink is unlinked with its parent directory descriptor;
-it is never opened or followed. Actual child directories are opened with
-`O_DIRECTORY | O_NOFOLLOW`, and each final `rmdir` checks the recorded
-device/inode pair so a concurrently replaced entry is not removed. A child on
-a different device is left in place rather than traversed as a mount crossing.
+directory. It unlinks child symlinks from their parent directory and opens
+child directories with the same confinement checks used for path resolution.
+On Linux those checks reject bind mounts even on the same device. Cleanup
+leaves mounted children intact and returns `CrossMount`. It also checks child
+directory permissions before scanning, so a directory open to other writers
+can cause cleanup to return `PermissionDenied` and leave part of the tree.
 
 An already missing temporary directory, or a name replaced by an unrelated
 entry, is treated as already cleaned and does not panic. Cleanup continues past

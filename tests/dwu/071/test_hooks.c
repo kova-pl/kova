@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -109,4 +112,8 @@ int32_t dwu071_mode(const char *root, const char *relative) {
     struct stat info;
     if (stat(path, &info) < 0) return -errno;
     return (int32_t)(info.st_mode & 0777);
+}
+
+uint32_t dwu071_set_umask(uint32_t mask) {
+    return (uint32_t)umask((mode_t)mask);
 }

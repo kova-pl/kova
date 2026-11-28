@@ -54,6 +54,11 @@ printf 'outside\n' >"$scratch/outside/secret.txt"
     -c "$here/test_hooks.c" -o "$scratch/test_hooks.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
     -c "$root/std/fs/os/native.c" -o "$scratch/os.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pthread \
+    "$here/native_test.c" "$scratch/atomic_temp.o" "$scratch/test_hooks.o" \
+    -o "$scratch/native_test"
+mkdir -m 700 "$scratch/native-root"
+"$scratch/native_test" "$scratch/native-root"
 
 cd "$root"
 "$compiler" fmt --check \
@@ -65,10 +70,10 @@ run_mode() {
     local label="$1"
     shift
     local case_root="$scratch/root-$label"
-    mkdir -p "$case_root"
+    mkdir -m 700 "$case_root"
     (
         cd "$scratch"
-        umask 000
+        umask 022
         DWU071_ROOT="$case_root" DWU071_OUTSIDE="$scratch/outside" \
             "$compiler" run "$here/main.keel" "$@" \
             "--link-lib=$scratch/atomic_temp.o" \
@@ -95,6 +100,7 @@ if rg -n '[[:blank:]]+$' \
     "$root/std/fs/atomic_temp/native.c" \
     "$root/std/fs/atomic_temp/README.md" \
     "$here/main.keel" \
+    "$here/native_test.c" \
     "$here/test_hooks.c" \
     "$here/run_tests.sh" \
     "$here/README.md"; then
