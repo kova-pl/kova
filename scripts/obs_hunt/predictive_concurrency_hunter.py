@@ -632,6 +632,8 @@ def _report(schedule, check, bound, *, solve=True):
                 feasibility = _feasible(full, capture)
                 if feasibility == "sat":
                     status, reason = _solve(vc, evidence)
+                elif feasibility == "unsat":
+                    status, reason = "unknown", "infeasible_capture_premises"
                 else:
                     status, reason = _inconclusive_feasibility(feasibility)
             else:

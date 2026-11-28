@@ -19,6 +19,7 @@ from unittest import mock
 from scripts.obs_hunt import proof_artifacts
 from scripts.obs_hunt import solver_runner
 from scripts.obs_hunt import vc_backends
+from scripts.obs_hunt.predictive_concurrency_hunter import hunt_concurrency
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -134,6 +135,29 @@ def build_artifact(vc: dict, dependencies=()) -> dict:
         emitter_digest="sha256:emitter",
         solver=SOLVER,
     )
+
+
+def event(event_id, task, seq, kind, obj=None, peer=None):
+    return {
+        "id": event_id,
+        "task": task,
+        "seq": seq,
+        "kind": kind,
+        "object": obj,
+        "peer": peer,
+        "source": None,
+    }
+
+
+def trace(*events, complete=True):
+    return {
+        "version": 1,
+        "producer": "synthetic",
+        "producer_version": "1",
+        "build_id": "test-build",
+        "complete": complete,
+        "events": list(events),
+    }
 
 
 class DependencyPremiseSoundnessTests(unittest.TestCase):
@@ -511,6 +535,76 @@ class DependencyPremiseSoundnessTests(unittest.TestCase):
 
 @unittest.skipUnless(Path(Z3_PATH).is_file(), f"real Z3 CLI not found at {Z3_PATH}")
 class FrozenFormatInteropTests(unittest.TestCase):
+    def test_infeasible_full_capture_leaves_wait_candidates_inconclusive(self):
+        lock = "lock:L@1"
+        records = [
+            event("a-acquire", "a", 0, "lock_acquire", lock),
+            event("a-request", "a", 1, "lock_request", lock),
+            event("b-acquire", "b", 0, "lock_acquire", lock),
+            event("b-request", "b", 1, "lock_request", lock),
+        ]
+        reports = hunt_concurrency(trace(*records))
+        self.assertEqual(len(reports), 2)
+        self.assertEqual(len({report["vc"]["id"] for report in reports}), 2)
+        for report in reports:
+            vc, result = report["vc"], report["result"]
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["reason"], "infeasible_capture_premises")
+            proof_artifacts.validate_result_evidence(result, vc)
+            capture = result["evidence"]["capture_feasibility"]
+            full_vc = capture["vc"]
+            self.assertNotEqual(full_vc["id"], vc["id"])
+            self.assertEqual(full_vc["origin"]["focus_event_ids"], [])
+            self.assertEqual(full_vc["goal"], ["bool", True])
+            full_result = {
+                **result,
+                "vc_id": full_vc["id"],
+                "status": "infeasible",
+                "evidence": capture,
+            }
+            proof_artifacts.validate_result_evidence(full_result, full_vc)
+
+    def test_hunt_no_witness_core_validates_and_round_trips_json(self):
+        channel = "channel:7@1"
+        send = event("send", "sender", 0, "channel_send", channel)
+        sync = event("sync", "closer", 0, "sync", peer="send")
+        close = event("close", "closer", 1, "channel_close", channel)
+        unrelated = event("unrelated", "other", 0, "note")
+        report, = hunt_concurrency(trace(send, sync, close, unrelated))
+        vc, result = report["vc"], report["result"]
+
+        self.assertEqual(result["status"], "no_witness_within_bound")
+        core = result["evidence"]["unsat_core"]
+        self.assertIsInstance(core, dict)
+        self.assertEqual(
+            set(core),
+            {
+                "assertions",
+                "premise_ids",
+                "includes_negated_goal",
+                "minimal",
+                "deletion_checks",
+            },
+        )
+        self.assertTrue(core["includes_negated_goal"])
+        self.assertIn(GOAL_ASSERTION, core["assertions"])
+        self.assertIn("negated_goal", core)
+
+        proof_artifacts.validate_result_evidence(result, vc)
+        decoded = json.loads(json.dumps(result))
+        proof_artifacts.validate_result_evidence(decoded, vc)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            cache = proof_artifacts.ProofCache(
+                tempdir,
+                prelude_digest="sha256:prelude",
+                emitter_digest="sha256:emitter",
+                solver=result["evidence"]["solver"],
+            )
+            artifact = cache.put(vc, result)
+            self.assertIsNotNone(artifact)
+            self.assertIsNotNone(cache.get(vc))
+
     def test_solver_runner_result_validates_and_enters_proof_cache(self):
         vc = program_vc(
             "vc:runner:interop",
