@@ -232,6 +232,35 @@ fn select() -> @pure fn(User[String]) -> String { return read_token }
         assert_source_span(report, helpers, projection["span"], b"api_key", offset)
 
 
+def check_specialization_ids(temp):
+    source = temp / "specializations.keel"
+    source.write_text("""package samples.specializations
+
+struct Slot[T] { value: T }
+fn same[T](value: T) -> T { return value }
+fn number(value: Slot[(i64, i64, i32)]) -> (i64, i64, i32) { return same(value.value) }
+fn text(value: Slot[(i64, i64, String)]) -> (i64, i64, String) { return same(value.value) }
+""")
+    report = export(source, temp / "specializations.json")
+    functions = {record["link_name"]: record for record in report["functions"]}
+    structs = {record["type_ref"]: record for record in report["structs"]}
+    target_ids, field_ids = set(), set()
+    for name in ("number", "text"):
+        function = functions[name]
+        call, = function["calls"]
+        reference, = function["references"]
+        param, = function["params"]
+        owner = structs[param["type_ref"]]
+        field, = owner["fields"]
+        target = functions[call["link_name"]]
+        assert call["target_decl_id"] == target["decl_id"] != functions["same"]["decl_id"]
+        assert reference["target_decl_id"] == owner["decl_id"] != reference["origin_decl_id"]
+        assert reference["target_field_id"] == field["field_id"] != reference["origin_field_id"]
+        target_ids.add(target["decl_id"])
+        field_ids.add(field["field_id"])
+    assert len(target_ids) == len(field_ids) == 2
+
+
 def check_schema(temp):
     source = temp / "sample.keel"
     source.write_text("""package demo.analysis
@@ -920,6 +949,7 @@ with TemporaryDirectory(prefix="keel-analysis-") as temporary:
     check_same_name_origins(temp)
     check_alias_origins(temp)
     check_helper_references(temp)
+    check_specialization_ids(temp)
     check_effects(temp)
     check_effect_proofs(temp)
     check_exporter_boundaries()
