@@ -266,13 +266,21 @@ fn lint_report_path(entry: String, reported: String) -> String {
     return path
 }
 
-fn lint_location(issue: String, entry: String) -> String {
-    return lint_report_path(entry, driver_json_string(issue, "file")) ++ ":" ++
+fn lint_snapshot_path(entry: String, snapshot_entry: String, reported: String) -> String {
+    // The loader records the entry before its imports. Its reported path may
+    // point to the Bridge projection, which is gone by the time we consume it.
+    if str_eq(reported, snapshot_entry) { return entry }
+    return lint_report_path(entry, reported)
+}
+
+fn lint_location(issue: String, entry: String, snapshot_entry: String) -> String {
+    return lint_snapshot_path(entry, snapshot_entry, driver_json_string(issue, "file")) ++ ":" ++
         i64_text(driver_json_int(issue, "line", 1)) ++ ":" ++ i64_text(driver_json_int(issue, "col", 1))
 }
 
 fn driver_doc_metadata(path: String) -> DriverDocMetadata {
     let report = driver_snapshot(path)
+    let snapshot_entry = driver_json_string(report.out, "files.0.path")
     let symbols = driver_json_array(driver_json_raw(report.out, "symbols"))
     let metadata = DriverDocMetadata { offsets: ivec_new(), types: svec_new(), effects: svec_new() }
     let mut i = 0
@@ -280,7 +288,7 @@ fn driver_doc_metadata(path: String) -> DriverDocMetadata {
         let symbol = svec_get(symbols, i)
         i += 1
         let offset = driver_json_int(symbol, "offset", -1)
-        if offset >= 0 && str_eq(lint_report_path(path, driver_json_string(symbol, "file")), path) {
+        if offset >= 0 && str_eq(lint_snapshot_path(path, snapshot_entry, driver_json_string(symbol, "file")), path) {
             let effects = driver_json_raw(symbol, "effects")
             let _offset = ivec_push(metadata.offsets, offset)
             let _type = svec_push(metadata.types, driver_json_string(symbol, "type"))
@@ -290,14 +298,14 @@ fn driver_doc_metadata(path: String) -> DriverDocMetadata {
     return metadata
 }
 
-fn lint_apply_fixes(path: String, findings: i64, source: String) -> i64 {
+fn lint_apply_fixes(path: String, snapshot_entry: String, findings: i64, source: String) -> i64 {
     let edits = svec_new()
     let mut i = 0
     while i < svec_len(findings) {
         let issue = svec_get(findings, i)
         i += 1
         if str_eq(driver_json_string(issue, "fix_title"), "") { continue }
-        if !str_eq(lint_report_path(path, driver_json_string(issue, "file")), path) { continue }
+        if !str_eq(lint_snapshot_path(path, snapshot_entry, driver_json_string(issue, "file")), path) { continue }
         let start = driver_json_int(issue, "fix_start", -1)
         let end = driver_json_int(issue, "fix_end", -1)
         if start < 0 || end < start || end > str_len(source) { continue }
@@ -379,14 +387,14 @@ fn lint_id(relative: String, rule: String, symbol: String, snippet: String) -> S
     return buf_as_str(output)
 }
 
-fn lint_enclosing_symbol(symbols: i64, file: String, line: i64) -> String {
+fn lint_enclosing_symbol(symbols: i64, entry: String, snapshot_entry: String, line: i64) -> String {
     let mut i = 0
     let mut best = -1
     let mut name = ""
     while i < svec_len(symbols) {
         let symbol = svec_get(symbols, i)
         i += 1
-        if !str_eq(driver_json_string(symbol, "file"), file) { continue }
+        if !str_eq(lint_snapshot_path(entry, snapshot_entry, driver_json_string(symbol, "file")), entry) { continue }
         let start = driver_json_int(symbol, "line", -1)
         if start < best || start > line || driver_json_int(symbol, "end_line", start) < line { continue }
         let kind = driver_json_string(symbol, "kind")
@@ -414,7 +422,7 @@ fn lint_effect_warning(out: i64, file: String, line: i64, rule: String, code: St
         ",\"suggested_annotation\":" ++ driver_quote(hint) ++ "}")
 }
 
-fn lint_effects(snapshot: String, entry: String, symbols: i64, findings: i64, hints: bool) {
+fn lint_effects(snapshot: String, entry: String, snapshot_entry: String, symbols: i64, findings: i64, hints: bool) {
     if !driver_json_bool(snapshot, "body_facts_available") { return }
     let effects = driver_json_array(driver_json_raw(snapshot, "inferred_effects"))
     let calls = driver_json_array(driver_json_raw(snapshot, "call_graph"))
@@ -425,7 +433,7 @@ fn lint_effects(snapshot: String, entry: String, symbols: i64, findings: i64, hi
         i += 1
         if !str_eq(driver_json_string(symbol, "kind"), "fn") { continue }
         let file = driver_json_string(symbol, "file")
-        if !str_eq(lint_report_path(entry, file), entry) { continue }
+        if !str_eq(lint_snapshot_path(entry, snapshot_entry, file), entry) { continue }
         let name = driver_json_string(symbol, "qualified_name")
         let signature = driver_json_string(symbol, "signature")
         let declared = driver_json_raw(symbol, "effects")
@@ -616,16 +624,18 @@ fn lint_run(args: i64) -> i64 {
             let message = if str_eq(driver_trim(result.err), "") { "semantic analysis unavailable" } else { driver_trim(result.err) }
             let issue = lint_issue(entry, message)
             let _error = svec_push(errors, issue)
-            if !json { println(lint_location(issue, entry) ++ ": error[E0151]: " ++ message) }
+            if !json { println(lint_location(issue, entry, "") ++ ": error[E0151]: " ++ message) }
             continue
         }
+        let mut snapshot_entry = driver_json_string(result.out, "files.0.path")
         let mut diagnostics = driver_json_array(driver_json_raw(result.out, "diagnostics"))
         let mut findings = driver_json_array(driver_json_raw(result.out, "lints"))
         if lint_mode(opts, "--fix") && result.status == 0 {
-            let fixes = lint_apply_fixes(entry, findings, source)
+            let fixes = lint_apply_fixes(entry, snapshot_entry, findings, source)
             if fixes > 0 {
                 applied += fixes
                 result = driver_snapshot(entry)
+                snapshot_entry = driver_json_string(result.out, "files.0.path")
                 source = unsafe { keel_read_file(entry) }
                 diagnostics = driver_json_array(driver_json_raw(result.out, "diagnostics"))
                 findings = driver_json_array(driver_json_raw(result.out, "lints"))
@@ -640,21 +650,22 @@ fn lint_run(args: i64) -> i64 {
             if !str_eq(driver_json_string(issue, "severity"), "error") { continue }
             let _error = svec_push(errors, issue)
             if !json {
-                println(lint_location(issue, entry) ++ ": error[" ++ driver_json_string(issue, "code") ++
+                println(lint_location(issue, entry, snapshot_entry) ++ ": error[" ++ driver_json_string(issue, "code") ++
                     "]: " ++ driver_json_string(issue, "message"))
             }
         }
         let symbols = driver_json_array(driver_json_raw(result.out, "symbols"))
-        lint_effects(result.out, entry, symbols, findings, lint_mode(opts, "--ai-hints") || lint_mode(opts, "--strict-ai"))
+        lint_effects(result.out, entry, snapshot_entry, symbols, findings,
+            lint_mode(opts, "--ai-hints") || lint_mode(opts, "--strict-ai"))
         j = 0
         while j < svec_len(findings) {
             let issue = svec_get(findings, j)
             j += 1
             let file = driver_json_string(issue, "file")
-            if !str_eq(lint_report_path(entry, file), entry) { continue }
+            if !str_eq(lint_snapshot_path(entry, snapshot_entry, file), entry) { continue }
             let rule = driver_json_string(issue, "rule")
             let line = driver_json_int(issue, "line", 1)
-            let symbol = lint_enclosing_symbol(symbols, file, line)
+            let symbol = lint_enclosing_symbol(symbols, entry, snapshot_entry, line)
             let relative = path_relative(root, entry)
             let id = lint_id(relative, rule, symbol, lint_snippet(source, line))
             let _id = svec_push(ids, id)
@@ -681,7 +692,7 @@ fn lint_run(args: i64) -> i64 {
             if !json {
                 let marker = if str_eq(fix, "") { "" } else { " [fixable: " ++ fix ++ "]" }
                 let note = if accepted { " [acked: baseline] reason: " ++ reason } else { "" }
-                println(lint_location(issue, entry) ++ ": warning[" ++ driver_json_string(issue, "code") ++ "] " ++
+                println(lint_location(issue, entry, snapshot_entry) ++ ": warning[" ++ driver_json_string(issue, "code") ++ "] " ++
                     rule ++ ": " ++ driver_json_string(issue, "message") ++ note ++ marker)
             }
         }
