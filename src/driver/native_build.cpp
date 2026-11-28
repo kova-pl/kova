@@ -313,7 +313,7 @@ build::StepId select_artifact(const build::StepDag& dag, const build::BuildEvalR
 
 void build_package(const fs::path& root, const build::Manifest& manifest, const std::set<fs::path>& sources,
                    const build::BuildEvalDomain& domain, const fs::path& cache, bool dependency,
-                   bool testing, NativeLinkInputs& inputs) {
+                   bool testing, NativeLinkInputs& inputs, build::StepId selected = build::kInvalidStep) {
     build::StepDag dag;
     auto id = build::kInvalidStep;
     auto requested = build::kInvalidStep;
@@ -323,7 +323,8 @@ void build_package(const fs::path& root, const build::Manifest& manifest, const 
         std::string error;
         if (!domain.evaluate(read_file(root / "build.keel"), manifest, dag, options, evaluation, error))
             throw std::runtime_error((root / "build.keel").string() + ": " + error);
-        id = select_artifact(dag, evaluation, root, sources, dependency, testing);
+        id = selected == build::kInvalidStep ? select_artifact(dag, evaluation, root, sources, dependency, testing)
+                                            : selected;
         if (!dependency && !testing && id == evaluation.entry_step && evaluation.default_target != build::kInvalidStep) {
             const auto reachable = dag.prune_and_schedule(evaluation.default_target);
             if (std::ranges::find(reachable, id) != reachable.end()) requested = evaluation.default_target;
@@ -365,7 +366,8 @@ bool native_dependency_path(const NativeProject& project, std::string_view path)
 
 NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const NativeProject& project,
                                        const std::vector<std::string>& loaded_paths, const fs::path& entry,
-                                       std::string_view target, bool testing, const fs::path& global_cache) {
+                                       std::string_view target, bool testing, const fs::path& global_cache,
+                                       build::StepId selected) {
     const auto host = native_host_target();
     const std::string triple = target.empty() ? host : std::string(target);
     const auto cache = project_root.empty() ? fs::absolute(global_cache) / "native"
@@ -399,7 +401,7 @@ NativeLinkInputs resolve_native_inputs(const fs::path& project_root, const Nativ
     NativeLinkInputs inputs;
     if (!project_root.empty()) {
         build_package(project_root, project.manifest, {fs::weakly_canonical(entry)},
-                      {triple, host, project.flags}, cache, false, testing, inputs);
+                      {triple, host, project.flags}, cache, false, testing, inputs, selected);
     }
     for (const auto& [root, manifest] : dependencies) {
         build_package(root, manifest, dependency_sources.at(root), {triple, host, {}}, cache, true, false, inputs);

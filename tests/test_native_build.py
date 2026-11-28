@@ -180,6 +180,33 @@ test "native source on test artifact" {
     run([compiler, "test", root], work, env)
 
 
+def test_shared_test_root(work, env):
+    root = work / "shared_test_root"
+    write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
+    write(root / "build.keel", """
+pub fn build(mut b: Build) -> void {
+    let first = b.add_test("first", b.path("checks/shared.keel"))
+    first.add_c_source_files([b.path("glue/first.c")], ["-DVALUE=11"])
+    let second = b.add_test("second", b.path("checks/shared.keel"))
+    second.add_c_source_files([b.path("glue/second.c")], ["-DVALUE=22"])
+}
+""")
+    for name, value in [("first", 11), ("second", 22)]:
+        write(root / f"glue/{name}.c", f"""
+#include <stdio.h>
+int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
+""")
+    write(root / "checks/shared.keel", """
+extern "c" fn test_value() -> i32
+test "shared test root" {
+    assert_eq(unsafe { test_value() } as i64, 0)
+}
+""")
+    result = run([compiler, "test", root], work, env)
+    assert result.stdout.count("native artifact first") == 1, result.stdout
+    assert result.stdout.count("native artifact second") == 1, result.stdout
+
+
 def test_explicit_native_sources(work, env):
     root = work / "explicit"
     write(root / "keel.mod", '.{ name: "explicit", }\n')
@@ -213,4 +240,5 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_native_project(work, env)
     test_imported_native_package(work, env)
     test_library_and_test_artifacts(work, env)
+    test_shared_test_root(work, env)
     test_explicit_native_sources(work, env)

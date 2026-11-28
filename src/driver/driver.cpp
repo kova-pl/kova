@@ -392,7 +392,8 @@ struct WasmSplitBuild;
 int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
                  const ProjectImportContext& project = {}, std::string_view stage1_kir = {},
-                 const WasmSplitBuild* split = nullptr, const NativeProject* native = nullptr);
+                 const WasmSplitBuild* split = nullptr, const NativeProject* native = nullptr,
+                 build::StepId selected = build::kInvalidStep);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
 int run_dev_cli(int argc, char** argv);
@@ -697,17 +698,22 @@ void evaluate_project_build(const Options& options, const fs::path& root, const 
         throw std::runtime_error(error.empty() ? "cannot read build.keel" : error);
 }
 
-std::vector<std::string> script_test_inputs(const Options& options, const fs::path& root,
-                                            const build::Manifest& mod) {
+struct ProjectInput {
+    std::string source;
+    build::StepId step = build::kInvalidStep;
+};
+
+std::vector<ProjectInput> script_test_inputs(const Options& options, const fs::path& root,
+                                             const build::Manifest& mod) {
     if (!fs::is_regular_file(root / "build.keel")) return {};
     build::StepDag dag;
     build::BuildOptions build_options;
     build::BuildEvalResult evaluation;
     evaluate_project_build(options, root, mod, dag, build_options, evaluation);
-    std::vector<std::string> tests;
+    std::vector<ProjectInput> tests;
     for (const auto& step : dag.steps()) {
         if (step.kind == build::StepKind::CompileTest)
-            tests.push_back((root / step.inputs.front().rel_path).generic_string());
+            tests.push_back({(root / step.inputs.front().rel_path).generic_string(), step.id});
     }
     return tests;
 }
@@ -771,12 +777,14 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     const auto layout = build::synthesize_default_dag(".", mod);
     if (options.command == Options::Command::Test) {
         auto tests = script_test_inputs(options, ".", mod);
-        if (tests.empty()) tests = layout.test_files;
+        if (tests.empty()) {
+            for (const auto& test : layout.test_files) tests.push_back({test});
+        }
         if (tests.empty()) throw std::runtime_error("no tests/*_test.keel files found");
         int result = 0;
         for (const auto& test : tests) {
-            options.input_path = test;
-            if (const auto status = execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native);
+            options.input_path = test.source;
+            if (const auto status = execute_impl(options, &overlay, wasm_chunks, project, {}, nullptr, &native, test.step);
                 status != 0) result = status;
         }
         return result;
@@ -2519,7 +2527,7 @@ void print_probe_status(std::string_view status, std::string_view data) {
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks,
                  const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split,
-                 const NativeProject* native) {
+                 const NativeProject* native, build::StepId selected) {
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
@@ -2915,7 +2923,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         try {
             const auto inputs = resolve_native_inputs(project.root, native ? *native : NativeProject{},
                 prog.loaded_paths, eff.input_path, eff.target_triple, eff.command == Options::Command::Test,
-                build::resolve_global_cache_root());
+                build::resolve_global_cache_root(), selected);
             if (eff.static_library) archive_members = inputs.objects;
             else {
                 eff.extra_libs.insert(eff.extra_libs.begin(), inputs.objects.begin(), inputs.objects.end());
@@ -2992,7 +3000,7 @@ int execute(const Options& opts) {
 namespace {
 
 struct HostProject {
-    std::vector<std::string> inputs;
+    std::vector<ProjectInput> inputs;
     std::string root;
     std::string cwd;
     std::string output;
@@ -5306,7 +5314,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
         }
         project->native.flags.insert(options.define_opts.begin(), options.define_opts.end());
         if (!directory) {
-            project->inputs.push_back(path.generic_string());
+            project->inputs.push_back({path.generic_string()});
         } else {
             project->cwd = project->root;
             const auto layout = build::synthesize_default_dag(root.string(), manifest);
@@ -5315,13 +5323,13 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
                 project->inputs = script_test_inputs(options, root, manifest);
                 if (project->inputs.empty()) {
                     const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
-                    if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
-                    for (const auto& test : layout.test_files) project->inputs.push_back(fs::path(test).generic_string());
+                    if (!entry.empty()) project->inputs.push_back({fs::path(entry).generic_string()});
+                    for (const auto& test : layout.test_files) project->inputs.push_back({fs::path(test).generic_string()});
                 }
                 if (project->inputs.empty()) throw std::runtime_error("no project test sources found");
             } else {
                 selected = resolve_project_entry(options, root, manifest, layout);
-                if (!selected.source.empty()) project->inputs.push_back(fs::path(selected.source).generic_string());
+                if (!selected.source.empty()) project->inputs.push_back({fs::path(selected.source).generic_string()});
             }
             if (action == "build" && !project->inputs.empty()) {
                 if (selected.library_file.empty()) {
@@ -5364,8 +5372,8 @@ extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan
         std::cerr << "error: WASM split plan requires exactly one application entry\n";
         return 1;
     }
-    const auto root = wasm_project_root(project.inputs.front(), {project.root, project.x_dependency});
-    const auto verify_sources = [root, input = project.inputs.front(), project_root = project.root, target = std::string(target),
+    const auto root = wasm_project_root(project.inputs.front().source, {project.root, project.x_dependency});
+    const auto verify_sources = [root, input = project.inputs.front().source, project_root = project.root, target = std::string(target),
                       base_overlay = project.overlay, x_dependency = project.x_dependency](
                          const build::WasmSplitSources& candidates) -> std::string {
         HostProject candidate{.root = project_root, .overlay = base_overlay, .x_dependency = x_dependency};
@@ -5581,7 +5589,7 @@ extern "C" int64_t keel_host_project_input_count(int64_t handle) {
 }
 
 extern "C" const char* keel_host_project_input(int64_t handle, int64_t index) {
-    return host_project(handle).inputs.at(static_cast<size_t>(index)).c_str();
+    return host_project(handle).inputs.at(static_cast<size_t>(index)).source.c_str();
 }
 
 extern "C" const char* keel_host_project_output(int64_t handle) { return host_project(handle).output.c_str(); }
@@ -5598,13 +5606,14 @@ extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path)
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
 }
 
-extern "C" int64_t keel_host_prepare_native_link(int64_t handle, const char* entry, const char* target,
+extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, const char* target,
                                                   int64_t testing, const char* libraries, const char* cache,
                                                   int64_t archive) {
     try {
         auto& project = host_project(handle);
-        const auto inputs = resolve_native_inputs(project.root, project.native, project.loaded_paths, entry,
-            target, testing != 0, *cache ? fs::path(cache) : frontend_root());
+        const auto& entry = project.inputs.at(static_cast<size_t>(index));
+        const auto inputs = resolve_native_inputs(project.root, project.native, project.loaded_paths, entry.source,
+            target, testing != 0, *cache ? fs::path(cache) : frontend_root(), entry.step);
         auto& args = project.native_link_args;
         args.clear();
         const auto push = [&](const std::string& arg) {
@@ -5703,8 +5712,8 @@ std::vector<dev::DevViewInput> lower_dev_views(HostProject& project, const dev::
     std::map<uint64_t, dev::DevViewInput> views;
     const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&project));
     for (const auto& entry : project.inputs) {
-        if (keel_stage1_lower_dev_views(entry.c_str(), handle, output.string().c_str()) != 0)
-            throw std::runtime_error("could not lower ViewHIR for " + entry);
+        if (keel_stage1_lower_dev_views(entry.source.c_str(), handle, output.string().c_str()) != 0)
+            throw std::runtime_error("could not lower ViewHIR for " + entry.source);
         std::ifstream file(output, std::ios::binary);
         if (!file) throw std::runtime_error("cannot read generated ViewHIR");
         for (std::string line; std::getline(file, line);) {
@@ -5748,7 +5757,7 @@ int run_dev_preview(const fs::path& root, uint16_t port, bool agent_stream, bool
         project = std::move(*resolved);
     } else {
         for (const auto& edit : edits) {
-            if (edit.path.extension() == ".keel") project.inputs.push_back((workspace / edit.path).generic_string());
+            if (edit.path.extension() == ".keel") project.inputs.push_back({(workspace / edit.path).generic_string()});
         }
     }
     const ScratchDirectory scratch(fs::temp_directory_path(), "keel-dev-");

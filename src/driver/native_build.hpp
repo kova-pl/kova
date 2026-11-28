@@ -21,7 +21,8 @@ std::string native_host_target();
 bool native_dependency_path(const NativeProject& project, std::string_view path);
 NativeLinkInputs resolve_native_inputs(const std::filesystem::path& project_root, const NativeProject& project,
                                        const std::vector<std::string>& loaded_paths, const std::filesystem::path& entry,
-                                       std::string_view target, bool testing, const std::filesystem::path& global_cache);
+                                       std::string_view target, bool testing, const std::filesystem::path& global_cache,
+                                       build::StepId selected = build::kInvalidStep);
 void run_build_commands(const std::filesystem::path& root, const build::StepDag& dag, build::StepId target);
 
 }  // namespace keel::driver
