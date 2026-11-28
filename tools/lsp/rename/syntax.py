@@ -30,6 +30,7 @@ class Binding:
     receiver: int | None = None
     trait: int | None = None
     bounds: tuple = ()
+    const_parameters: frozenset | None = None
     members: Scope | None = None
     linked: 'Binding | None' = None
     import_file: object = None
@@ -73,6 +74,7 @@ class Syntax:
         self.inferred_variants = {}
         self.type_tokens = set()
         self.cast_types = set()
+        self.cast_arguments = {}
         self.return_types = {}
         self.package = []
         self.imports = []
@@ -230,17 +232,23 @@ class Syntax:
             j -= 1
         return False
 
-    def generics(self, i, scope):
+    def generics(self, i, scope, owner=None):
         if self.word(i) != "[" or i not in self.groups:
             return i
-        for a, b in self.split(i + 1, self.groups[i]):
+        const_parameters = set()
+        for position, (a, b) in enumerate(self.split(i + 1, self.groups[i])):
             if a < b:
-                name = a + (self.word(a) == "const")
+                const = self.word(a) == "const"
+                name = a + const
                 bounds = ()
-                if name == a and self.word(a + 1) == ":":
+                if const:
+                    const_parameters.add(position)
+                elif self.word(a + 1) == ":":
                     bounds = tuple(start for start, stop in self.split(a + 2, b, ("+",)) if start < stop)
                     self.type_tokens.update(range(a + 2, b))
-                self.bind(name, "generic", scope, bounds=bounds)
+                self.bind(name, "const_generic" if const else "generic", scope, bounds=bounds)
+        if owner is not None:
+            owner.const_parameters = frozenset(const_parameters)
         return self.next(i)
 
     def parameters(self, start, end, scope, receiver=None):
@@ -300,7 +308,7 @@ class Syntax:
         if symbol is None:
             return i + 1
         header = self.scope(self.root)
-        start = self.generics(i + 2, header)
+        start = self.generics(i + 2, header, symbol)
         finish = self.statement(start, end)
         body = next((j for j in self.top(start, finish) if self.word(j) == "{"), None)
         header_end = finish if body is None else body
@@ -405,13 +413,22 @@ class Syntax:
         parts, following = self.dotted(i)
         tokens.update(parts)
         if parts and self.word(following) == "[" and following in self.groups:
-            for a, b in self.split(following + 1, self.groups[following]):
-                if self.word(a + 1) == "=":
+            for position, (a, b) in enumerate(self.split(following + 1, self.groups[following])):
+                associated = self.word(a + 1) == "="
+                if associated:
                     self.ignored.add(a)
                     a += 2
                 argument = set()
                 if self.skip_lines(self.union_type(a, argument)) == b:
                     tokens.update(argument)
+                    if not associated:
+                        # A bare name can be a type or a const, depending on the parameter.
+                        a = self.skip_lines(a)
+                        while self.word(a) == "(" and a in self.groups and self.skip_lines(self.next(a)) == b:
+                            a, b = self.skip_lines(a + 1), self.groups[a]
+                        names, stop = self.dotted(a)
+                        if self.skip_lines(stop) == b:
+                            self.cast_arguments.update((name, (parts[-1], position)) for name in names)
             return self.next(following)
         return following
 

@@ -15,6 +15,7 @@ EXTENSIONS = {".keel", ".kovar"}
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TYPE_KINDS = {"struct", "enum", "trait"}
 TYPE_REFERENCES = TYPE_KINDS | {"type", "generic", "module"}
+CONST_REFERENCES = {"const", "const_generic", "module"}
 BUILTIN_TYPES = set("bool byte char String str void never i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64".split())
 
 
@@ -330,10 +331,9 @@ class Index:
     def rename_key(self, binding):
         return self.method_contracts.get(binding.key, binding).key
 
-    def visible(self, syntax, i, name, types_only=False):
+    def visible(self, syntax, i, name, kinds=None):
         def matches(binding):
-            resolved = self.follow(binding)
-            return not types_only or resolved.kind in TYPE_REFERENCES
+            return kinds is None or self.follow(binding).kind in kinds
 
         scope = syntax.context[i]
         while scope:
@@ -361,18 +361,18 @@ class Index:
             binding = binding.linked
         return binding
 
-    def member(self, receiver, name, path, types_only=False, call=False):
+    def member(self, receiver, name, path, kinds=None, call=False):
         receiver = self.follow(receiver)
         if receiver is None:
             return None
         if receiver.kind == "module":
             candidates = self.import_symbols(receiver, name)
-            if types_only:
-                candidates = [binding for binding in candidates if binding.kind in TYPE_REFERENCES]
+            if kinds is not None:
+                candidates = [binding for binding in candidates if binding.kind in kinds]
             if not candidates:
                 return self.module_children[receiver.key].get(name)
         else:
-            if types_only:
+            if kinds is not None:
                 return None
             owner = self.type_of(receiver)
             if call and owner and owner.kind == "generic":
@@ -495,6 +495,16 @@ class Index:
             base = self.chain(syntax, token) if kind == "type" else self.value_at(syntax, token)
             owner = self.type_of(base)
             return self.member(owner, word, syntax.path) if owner and owner.kind == "enum" else None
+        cast_kinds = None
+        if i in syntax.cast_types:
+            cast_kinds = TYPE_REFERENCES
+            if i in syntax.cast_arguments:
+                head, position = syntax.cast_arguments[i]
+                generic = self.follow(self.name_at(syntax, head))
+                if generic is None or generic.const_parameters is None:
+                    cast_kinds = TYPE_REFERENCES | CONST_REFERENCES
+                elif position in generic.const_parameters:
+                    cast_kinds = CONST_REFERENCES
         if syntax.word(prev) in (".", "::"):
             base = syntax.previous(prev)
             receiver = self.value_at(syntax, base)
@@ -502,7 +512,7 @@ class Index:
                 following = i + 1
                 if syntax.word(following) == "[" and following in syntax.groups:
                     following = syntax.next(following)
-                return self.member(receiver, word, syntax.path, types_only=i in syntax.cast_types,
+                return self.member(receiver, word, syntax.path, kinds=cast_kinds,
                                    call=syntax.word(following) == "(")
             # A dotted import can start with a namespace that has no declaration of its own.
             parts = [word]
@@ -513,9 +523,11 @@ class Index:
                     break
                 parts.insert(0, syntax.word(j))
             return self.qualified[syntax.path].get(tuple(parts))
-        if i in syntax.cast_types or i in syntax.type_tokens:
-            binding = self.visible(syntax, i, word, types_only=True)
-            if binding or word in self.primitives or i in syntax.cast_types:
+        if cast_kinds is not None:
+            return self.visible(syntax, i, word, kinds=cast_kinds)
+        if i in syntax.type_tokens:
+            binding = self.visible(syntax, i, word, kinds=TYPE_REFERENCES)
+            if binding or word in self.primitives:
                 return binding
         return self.visible(syntax, i, word)
 
@@ -572,7 +584,7 @@ class Index:
                 for name, bindings in table.items():
                     top[name].extend(bindings)
             collect(top)
-        if target.kind in ("local", "param", "generic"):
+        if target.kind in ("local", "param", "generic", "const_generic"):
             scope = target.scope.parent
             while scope:
                 conflicts.update(item.key for item in scope.bindings.get(target.name, ())
