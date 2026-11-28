@@ -134,6 +134,12 @@ class VCSchemaTests(unittest.TestCase):
         vc = base_vc(goal=["lt", ["v", "j"], ["int", "1"]])
         self.assert_invalid(vc, "unresolved symbol")
 
+    def test_malformed_scope_produces_structured_error(self):
+        for scope in ([], {}, 7, None):
+            with self.subTest(scope=scope):
+                vc = base_vc(scope=scope)
+                self.assert_invalid(vc, "scope must be")
+
     def test_rejects_duplicate_json_symbol_key(self):
         with self.assertRaises(VCValidationError):
             loads_json_strict('{"symbols":{"i":"Int","i":"Bool"}}')
@@ -949,6 +955,31 @@ class SolverRunnerCLITests(unittest.TestCase):
             [item["status"] for item in json.loads(completed.stdout)],
             ["error", "countermodel"],
         )
+
+    def test_malformed_scope_does_not_abort_mixed_batch(self):
+        false_goal = base_vc(
+            id="counterexample_before_bad_scope",
+            symbols={"i": "Int"},
+            premises=[],
+            goal=["lt", ["v", "i"], ["int", "0"]],
+        )
+        bad_scope = base_vc(id="bad_scope")
+        bad_scope["scope"] = []
+        completed, out = self.run_cli([false_goal, bad_scope])
+        self.assertEqual(completed.returncode, 1, msg=completed.stderr)
+        results = json.loads(completed.stdout)
+        self.assertEqual(
+            [item["status"] for item in results],
+            ["countermodel", "error"],
+        )
+        self.assertIn("scope must be", results[1]["reason"])
+        self.assertEqual(
+            len(list((out / "records").glob("*.result.json"))), 2
+        )
+
+        completed, _ = self.run_cli(bad_scope)
+        self.assertEqual(completed.returncode, 2, msg=completed.stderr)
+        self.assertEqual(json.loads(completed.stdout)["status"], "error")
 
     def test_batch_input_error_precedes_solver_failure(self):
         invalid = base_vc(

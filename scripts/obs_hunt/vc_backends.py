@@ -819,7 +819,7 @@ def _fallback_result_identity(
         if isinstance(raw_id, str) and raw_id:
             vc_id = raw_id
         raw_scope = raw_vc.get("scope")
-        if raw_scope in ALLOWED_SCOPES:
+        if isinstance(raw_scope, str) and raw_scope in ALLOWED_SCOPES:
             scope = raw_scope
     return vc_id, scope
 
