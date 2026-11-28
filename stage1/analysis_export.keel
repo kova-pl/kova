@@ -421,11 +421,23 @@ fn analysis_may_suspend(st: CompilerState, id: i64) -> bool {
     return id >= 0 && (contains_number(st.suspend_roots, id) || is_suspend_primitive(svec_get(st.fn_names, id)))
 }
 
-fn analysis_effects(flags: i64, suspends: bool, loops: i64, blocks: i64, ffi: i64) -> String {
-    return "{\"is_pure\":" ++ bmeta_bool(has_decl_flag(flags, 32)) ++
-        ",\"no_alloc\":" ++ bmeta_bool(has_decl_flag(flags, 64)) ++
-        ",\"no_suspend\":" ++ bmeta_bool(has_decl_flag(flags, 128)) ++
+fn analysis_effect_proof(st: CompilerState, subject: i64, name: String, verified: bool) -> String {
+    let declared = subject >= 0 && annotation_named(st, subject, name) != 0
+    return "{\"declared\":" ++ bmeta_bool(declared) ++ ",\"verified\":" ++ bmeta_bool(verified) ++ "}"
+}
+
+fn analysis_effects(st: CompilerState, subject: i64, flags: i64, checked: bool, suspends: bool,
+                    loops: i64, blocks: i64, ffi: i64) -> String {
+    let pure = has_decl_flag(flags, 32)
+    let no_alloc = has_decl_flag(flags, 64)
+    let no_suspend = has_decl_flag(flags, 128)
+    return "{\"is_pure\":" ++ bmeta_bool(pure) ++
+        ",\"no_alloc\":" ++ bmeta_bool(no_alloc) ++
+        ",\"no_suspend\":" ++ bmeta_bool(no_suspend) ++
         ",\"may_suspend\":" ++ bmeta_bool(suspends) ++
+        ",\"proofs\":{\"pure\":" ++ analysis_effect_proof(st, subject, "pure", checked && pure) ++
+        ",\"no_alloc\":" ++ analysis_effect_proof(st, subject, "no_alloc", checked && no_alloc) ++
+        ",\"no_suspend\":" ++ analysis_effect_proof(st, subject, "no_suspend", checked && no_suspend && !suspends) ++ "}" ++
         ",\"has_unsafe\":" ++ bmeta_bool(svec_len(blocks) > 0) ++
         ",\"has_while\":" ++ bmeta_bool(svec_len(loops) > 0) ++
         ",\"has_extern_c\":" ++ bmeta_bool(svec_len(ffi) > 0) ++
@@ -708,6 +720,9 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
     let calls = if body { analysis_calls(st, index, id, loops, blocks, ffi) } else { "[]" }
     let refs = if body { analysis_references(st, index, id) } else { "[]" }
     if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
+    // A successful typed frontend emits a definition only after checking its
+    // body under the function's effect flags. The export filter can hide it.
+    let checked = id >= 0 && start >= 0 && !is_extern_c(flags) && sym_index_find(index.bodies, name) >= 0
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
     return "{\"qualified_name\":" ++ bmeta_quote(identity) ++ ",\"package\":" ++ bmeta_quote(pkg) ++
@@ -716,7 +731,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i
         ",\"file\":" ++ bmeta_quote(svec_get(st.tok_files, pos)) ++ ",\"span\":" ++ span ++
         ",\"annotations\":" ++ analysis_annotations(st, index, subject) ++
         ",\"pub\":" ++ bmeta_bool(has_decl_flag(flags, 16)) ++ ",\"is_generic\":" ++ bmeta_bool(id < 0) ++
-        ",\"effects\":" ++ analysis_effects(flags, analysis_may_suspend(st, id), loops, blocks, ffi) ++
+        ",\"effects\":" ++ analysis_effects(st, subject, flags, checked, analysis_may_suspend(st, id), loops, blocks, ffi) ++
         ",\"params\":" ++ analysis_params(st, index, sig) ++
         ",\"return_type\":" ++ bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) ++
         ",\"return_type_alias_refs\":" ++ analysis_alias_refs(st, index, ivec_get(sig, 5), ivec_get(sig, 9)) ++
@@ -1092,7 +1107,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, 
             let ffi = svec_new()
             calls = analysis_calls(st, index, -2 - id, loops, blocks, ffi)
             refs = analysis_references(st, index, -2 - id)
-            effects = analysis_effects(0, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
+            effects = analysis_effects(st, -1, 0, false, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
         }
     }
     return "{\"qualified_name\":" ++ bmeta_quote(name) ++ ",\"link_name\":" ++ bmeta_quote(name) ++
