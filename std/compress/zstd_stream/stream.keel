@@ -391,6 +391,9 @@ impl ZstdEncoder {
     }
 
     pub fn available(self) -> i64 {
+        if self.closed {
+            return 0
+        }
         return self.output.len() - self.output_cursor
     }
 
@@ -455,11 +458,6 @@ enum DecodePhase {
     Checksum,
     SkippableBody,
     Done,
-}
-
-struct Literals {
-    data: Vec[u8],
-    next: i64,
 }
 
 struct SeqTableStep {
@@ -812,7 +810,6 @@ impl ZstdDecoder {
         if self.input.len() - self.cursor < payload {
             return Ok(false)
         }
-        let start = self.output.len()
         if self.block_type == 0 {
             let mut index = 0
             while index < self.block_size {
@@ -830,9 +827,6 @@ impl ZstdDecoder {
             let framed = ByteString.from_bytes(self.input)
             let block = SliceBytes { data: framed, base: self.cursor, size: self.block_size }
             try self.decode_compressed(block)
-        }
-        if self.output.len() - start > self.block_max {
-            return Err(ZstdErr.Malformed)
         }
         self.cursor += payload
         try self.check_ratio()
@@ -880,7 +874,7 @@ impl ZstdDecoder {
         return Ok(void)
     }
 
-    fn decode_literals(mut self, block: SliceBytes) -> Result[Literals, ZstdErr] {
+    fn decode_literals(mut self, block: SliceBytes, literals: Vec[u8]) -> Result[i64, ZstdErr] {
         if block.size < 1 {
             return Err(ZstdErr.Truncated)
         }
@@ -940,7 +934,6 @@ impl ZstdDecoder {
         if lit_size > self.block_max {
             return Err(ZstdErr.Malformed)
         }
-        let literals = Vec[u8].create()
         if block_type == 0 {
             if header_size + lit_size > block.size {
                 return Err(ZstdErr.Truncated)
@@ -950,7 +943,7 @@ impl ZstdDecoder {
                 literals.push((block.at(header_size + index) & 255) as u8)
                 index += 1
             }
-            return Ok(Literals { data: literals, next: header_size + lit_size })
+            return Ok(header_size + lit_size)
         }
         if block_type == 1 {
             if header_size + 1 > block.size {
@@ -962,7 +955,7 @@ impl ZstdDecoder {
                 literals.push(value)
                 index += 1
             }
-            return Ok(Literals { data: literals, next: header_size + 1 })
+            return Ok(header_size + 1)
         }
         if compressed_size == 0 || header_size + compressed_size > block.size {
             return Err(ZstdErr.Truncated)
@@ -1010,13 +1003,13 @@ impl ZstdDecoder {
                 stream_index += 1
             }
         }
-        return Ok(Literals { data: literals, next: header_size + compressed_size })
+        return Ok(header_size + compressed_size)
     }
 
     fn append_literals(mut self, literals: Vec[u8], start: i64,
-        count: i64,
+        count: i64, block_remaining: i64,
     ) -> Result[void, ZstdErr] {
-        if start < 0 || count < 0 || start + count > literals.len() {
+        if start < 0 || count < 0 || count > block_remaining || start + count > literals.len() {
             return Err(ZstdErr.Malformed)
         }
         let mut index = 0
@@ -1031,9 +1024,9 @@ impl ZstdDecoder {
         if block.size < 2 {
             return Err(ZstdErr.Truncated)
         }
-        let literals = try self.decode_literals(block)
-        defer literals.data.destroy()
-        let mut offset = literals.next
+        let literals = Vec[u8].create()
+        defer literals.destroy()
+        let mut offset = try self.decode_literals(block, literals)
         if offset >= block.size {
             return Err(ZstdErr.Truncated)
         }
@@ -1059,7 +1052,7 @@ impl ZstdDecoder {
             if offset != block.size {
                 return Err(ZstdErr.Malformed)
             }
-            try self.append_literals(literals.data, 0, literals.data.len())
+            try self.append_literals(literals, 0, literals.len(), self.block_max)
             return Ok(void)
         }
         if offset >= block.size {
@@ -1101,6 +1094,7 @@ impl ZstdDecoder {
         }
         let mut reps: [3]i64 = [self.reps[0], self.reps[1], self.reps[2]]
         let mut literal_offset = 0
+        let mut block_remaining = self.block_max
         let mut sequence = 0
         while sequence < sequence_count {
             let ll_entry = try zstd_fse_entry(self.ll_table, ll_state)
@@ -1150,10 +1144,11 @@ impl ZstdDecoder {
             if bits.overrun {
                 return Err(ZstdErr.Truncated)
             }
-            try self.append_literals(literals.data, literal_offset, literal_length)
+            try self.append_literals(literals, literal_offset, literal_length, block_remaining)
             literal_offset += literal_length
-            if offset_value <= 0 || offset_value > self.frame_produced ||
-            offset_value > self.window_size {
+            block_remaining -= literal_length
+            if match_length > block_remaining || offset_value <= 0 ||
+            offset_value > self.frame_produced || offset_value > self.window_size {
                 return Err(ZstdErr.Malformed)
             }
             let mut copied = 0
@@ -1163,6 +1158,7 @@ impl ZstdDecoder {
                 try self.append_byte(value)
                 copied += 1
             }
+            block_remaining -= match_length
             if sequence + 1 < sequence_count {
                 ll_state = ll_entry.baseline + bits.read(ll_entry.nb_bits)
                 ml_state = ml_entry.baseline + bits.read(ml_entry.nb_bits)
@@ -1177,9 +1173,10 @@ impl ZstdDecoder {
             return Err(ZstdErr.Malformed)
         }
         try self.append_literals(
-            literals.data,
+            literals,
             literal_offset,
-            literals.data.len() - literal_offset,
+            literals.len() - literal_offset,
+            block_remaining,
         )
         self.reps[0] = reps[0]
         self.reps[1] = reps[1]
@@ -1206,6 +1203,9 @@ impl ZstdDecoder {
     pub fn write(mut self, data: ByteString) -> Result[void, ZstdErr] {
         if let Some(error) = self.sticky_error() {
             return Err(error)
+        }
+        if self.phase == DecodePhase.Done && data.len() > 0 {
+            return Err(self.record_failure(ZstdErr.TrailingGarbage))
         }
         if self.finished {
             return Err(self.record_failure(ZstdErr.Finished))
@@ -1258,6 +1258,9 @@ impl ZstdDecoder {
     }
 
     pub fn available(self) -> i64 {
+        if self.closed {
+            return 0
+        }
         return self.output.len() - self.output_cursor
     }
 

@@ -6,6 +6,8 @@ import std.encoding.{ByteString, hex_decode}
 import std.fs.{OsFs}
 import std.text.{trim}
 
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 fn fail(label: String) -> i64 {
     println("FAIL: " ++ label)
     return 1
@@ -332,6 +334,56 @@ fn test_limits_and_corruption() -> i64 {
     return 0
 }
 
+fn test_compressed_block_bounds() -> i64 {
+    let options = ZstdOptions.defaults()
+    let truncated_literals = hex_decode("28b52ffd20181500003868") catch |_| { return 1 }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    if expect_decode_error(truncated_literals, ZstdLimits.defaults(), options,
+        ZstdErr.Truncated, "truncated raw literals in a compressed block",
+    ) != 0 {
+        return 2
+    }
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail("truncated literal decoding leaked a heap handle")
+    }
+
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch |_| { return 3 }
+    // The compressed block produces six literals, a seventeen-byte match, then one literal.
+    let match_overflow = mutate(hello, 5, 24 ^ 22) catch |_| { return 4 }
+    let match_limits = ZstdLimits.create(1024, 1024, 22, 0) catch |_| { return 5 }
+    if expect_decode_error(match_overflow, match_limits, options,
+        ZstdErr.Malformed, "match exceeds remaining block budget",
+    ) != 0 {
+        return 6
+    }
+    let tail_overflow = mutate(hello, 5, 24 ^ 23) catch |_| { return 7 }
+    let tail_limits = ZstdLimits.create(1024, 1024, 23, 0) catch |_| { return 8 }
+    return expect_decode_error(tail_overflow, tail_limits, options,
+        ZstdErr.Malformed, "trailing literals exceed remaining block budget",
+    )
+}
+
+fn test_trailing_write() -> i64 {
+    let frame = fixture_bytes("hello_checksum.zst.hex") catch |_| { return 1 }
+    let limits = ZstdLimits.create(1024, frame.len(), 1024, 0) catch |_| { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, ZstdOptions.defaults()) catch |_| { return 3 }
+    defer decoder.close()
+    decoder.write(frame) catch |_| { return 4 }
+    decoder.write(ByteString.from_str("")) catch |_| { return 5 }
+    match decoder.write(ByteString.from_str("JUNK")) {
+        Ok(_) => { return fail("accepted trailing bytes in a later write") },
+        Err(error) => {
+            if expect_err("trailing bytes in a later write", error, ZstdErr.TrailingGarbage) != 0 {
+                return 6
+            }
+        },
+    }
+    return match decoder.finish() {
+        Ok(_) => fail("finish cleared trailing write error"),
+        Err(error) => expect_err("sticky trailing write error", error, ZstdErr.TrailingGarbage),
+    }
+}
+
 fn test_frames_and_lifecycle() -> i64 {
     let limits = ZstdLimits.defaults()
     let options = ZstdOptions.create(
@@ -414,11 +466,18 @@ fn test_frames_and_lifecycle() -> i64 {
     }
     encoder.close()
     let mut abandoned = ZstdEncoder.create(limits, reject) catch |_| { return 31 }
+    abandoned.write(ByteString.from_str("pending")) catch |_| { return 43 }
     abandoned.close()
     abandoned.close()
-    let after_close = match abandoned.write(ByteString.from_str("closed")) {
-        Ok(_) => 1,
-        Err(error) => expect_err("encoder closed state", error, ZstdErr.Closed),
+    if abandoned.available() != 0 {
+        return fail("encoder exposes pending bytes after close")
+    }
+    let after_close = match abandoned.read(abandoned.available()) {
+        Ok(value) => {
+            value.destroy()
+            fail("encoder read after close")
+        },
+        Err(error) => expect_err("encoder read after close", error, ZstdErr.Closed),
     }
     if after_close != 0 {
         return 31
@@ -428,14 +487,17 @@ fn test_frames_and_lifecycle() -> i64 {
     decoder.write(ByteString.from_bytes(frame)) catch |_| { return 33 }
     decoder.finish() catch |_| { return 34 }
     decoder.finish() catch |_| { return 35 }
-    let output = decoder.read(decoder.available()) catch |_| { return 36 }
+    let output = decoder.read(4) catch |_| { return 36 }
     defer output.destroy()
-    if expect_text("decoder lifecycle", output, "lifecycle") != 0 {
+    if expect_text("decoder lifecycle", output, "life") != 0 {
         return 37
     }
     decoder.close()
     decoder.close()
-    match decoder.read(1) {
+    if decoder.available() != 0 {
+        return fail("decoder exposes pending bytes after close")
+    }
+    match decoder.read(decoder.available()) {
         Ok(value) => {
             value.destroy()
             return fail("read after close")
@@ -525,6 +587,14 @@ fn main() -> i64 {
     let shapes = test_block_shapes()
     if shapes != 0 {
         return 100 + shapes
+    }
+    let blocks = test_compressed_block_bounds()
+    if blocks != 0 {
+        return 120 + blocks
+    }
+    let trailing = test_trailing_write()
+    if trailing != 0 {
+        return 130 + trailing
     }
     println("zstd_stream DWU 036 PASS")
     return 0
