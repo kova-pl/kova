@@ -1,0 +1,366 @@
+package keelc_stage1
+
+import std.collections
+import runtime_abi
+import emit_llvm_types
+import emit_llvm_ops
+import emit_llvm_agg
+import emit_llvm_cfg
+import emit_llvm_coro
+
+struct LlvmStackless {
+    handle: String,
+    memory: String,
+    size: String,
+    slab: String,
+    parent: String,
+    header: String,
+    cleanup: String,
+    suspend: String,
+    final_block: String,
+    output: String,
+    point: i64,
+}
+
+fn llvm_coro_intrinsic(body: LlvmBody, intrinsic: String, result: String,
+    parameters: i64, operands: i64) -> String {
+    let symbol = "llvm.coro." ++ intrinsic
+    llvm_declare(body.out, symbol, result, parameters, "")
+    return llvm_call_text(body, result, llvm_global(symbol), operands)
+}
+
+fn llvm_stackless_switch(body: LlvmBody, final: bool, suspend: String, destroy: String, resume: String) {
+    let params = svec_new()
+    let _token_type = svec_push(params, "token")
+    let _final_type = svec_push(params, "i1")
+    let args = svec_new()
+    let _token = svec_push(args, "token none")
+    let _final = svec_push(args, if final { "i1 true" } else { "i1 false" })
+    let state = llvm_coro_intrinsic(body, "suspend", "i8", params, args)
+    llvm_inst(body, "switch i8 " ++ state ++ ", label %" ++ suspend ++
+        " [ i8 0, label %" ++ resume ++ " i8 1, label %" ++ destroy ++ " ]")
+}
+
+fn llvm_stackless_frame(body: LlvmBody, slab: String, size: String, allocate: bool, memory: String) -> String {
+    let target = body.out.target
+    let ptr_ty = llvm_scalar(target, "ptr")
+    let word = llvm_scalar(target, "usize")
+    let implicit = Vec[LlvmValue].new()
+    let provided = Vec[LlvmValue].new()
+    provided.push(LlvmValue { ty: ptr_ty, value: slab })
+    if !allocate {
+        let frame = LlvmValue { ty: ptr_ty, value: memory }
+        implicit.push(frame)
+        provided.push(frame)
+    }
+    let bytes = LlvmValue { ty: word, value: size }
+    implicit.push(bytes)
+    provided.push(bytes)
+    let action = if allocate { "alloc" } else { "free" }
+    let result = if allocate { "ptr" } else { "void" }
+    if slab == "null" || target.abi == LLVM_ABI_WASM {
+        return llvm_fiber_call(body, "async_frame_" ++ action, result, implicit)
+    }
+    let current = llvm_fresh(body, "coro.frame.")
+    let supplied = llvm_fresh(body, "coro.slab.")
+    let done = llvm_fresh(body, "coro.memory.")
+    let use_current = llvm_binary_instruction(body, "icmp eq", "ptr", slab, "null")
+    llvm_cond_br(body, use_current, current, supplied)
+    llvm_label(body, current)
+    let first = llvm_fiber_call(body, "async_frame_" ++ action, result, implicit)
+    llvm_br(body, done)
+    llvm_label(body, supplied)
+    let second = llvm_fiber_call(body, "async_slab_" ++ action, result, provided)
+    llvm_br(body, done)
+    llvm_label(body, done)
+    if !allocate { return "" }
+    return llvm_assign(body, "phi ptr [ " ++ first ++ ", %" ++ current ++ " ], [ " ++ second ++ ", %" ++ supplied ++ " ]")
+}
+
+fn llvm_stackless_begin(body: LlvmBody, name: String, slab: String, parent: String, output: String) -> LlvmStackless {
+    let target = body.out.target
+    if target.abi == LLVM_ABI_SEED {
+        llvm_error(body.out, "stackless frame runtime requires a target-specific C boundary")
+    }
+    let cleanup = llvm_fresh(body, "coro.cleanup.")
+    let suspend = llvm_fresh(body, "coro.suspend.")
+    let final_block = llvm_fresh(body, "coro.final.")
+    let resume = llvm_fresh(body, "coro.body.")
+    let counter = ivec_new()
+    let _initial = ivec_push(counter, 0)
+    let params = svec_new()
+    let values = svec_new()
+    let _align_type = svec_push(params, "i32")
+    let _align_value = svec_push(values, "i32 0")
+    let mut i = 0
+    while i < 3 {
+        let _pointer = svec_push(params, "ptr")
+        let _null = svec_push(values, "ptr null")
+        i += 1
+    }
+    let id = llvm_coro_intrinsic(body, "id", "token", params, values)
+    let word = llvm_scalar(target, "usize")
+    let size = llvm_coro_intrinsic(body, "size." ++ word.ir, word.ir, svec_new(), svec_new())
+    let memory = llvm_stackless_frame(body, slab, size, true, "")
+    let begin_types = svec_new()
+    let begin_args = svec_new()
+    let _id_type = svec_push(begin_types, "token")
+    let _mem_type = svec_push(begin_types, "ptr")
+    let _id = svec_push(begin_args, "token " ++ id)
+    let _memory = svec_push(begin_args, "ptr " ++ memory)
+    let handle = llvm_coro_intrinsic(body, "begin", "ptr", begin_types, begin_args)
+    let mut header = ""
+    if target.abi != LLVM_ABI_WASM {
+        let ptr_ty = llvm_scalar(target, "ptr")
+        let i32_ty = llvm_scalar(target, "i32")
+        header = llvm_alloca(body, llvm_storage("{ ptr, ptr, i32, i32 }", 2 * target.pointer_bytes + 8, ptr_ty.align))
+        let args = Vec[LlvmValue].new()
+        args.push(LlvmValue { ty: ptr_ty, value: header })
+        args.push(LlvmValue { ty: ptr_ty, value: llvm_cstr_global(body.out, name) })
+        args.push(LlvmValue { ty: i32_ty, value: llvm_cast(body, LlvmValue { ty: word, value: size }, i32_ty) })
+        let _push = llvm_fiber_call(body, "async_frame_push", "void", args)
+    }
+    llvm_stackless_switch(body, false, suspend, cleanup, resume)
+    llvm_label(body, resume)
+    return LlvmStackless {
+        handle: handle, memory: memory, size: size, slab: slab, parent: parent, header: header, cleanup: cleanup,
+        suspend: suspend, final_block: final_block, output: output, point: counter,
+    }
+}
+
+fn llvm_stackless_complete(body: LlvmBody, frame: LlvmStackless, result: LlvmValue) {
+    if result.ty.kind != LLVM_TY_VOID { llvm_store(body, result.ty, result.value, frame.output, result.ty.align) }
+    llvm_br(body, frame.final_block)
+}
+
+fn llvm_stackless_finish(body: LlvmBody, frame: LlvmStackless) {
+    svec_set(body.location, 0, "")
+    let dead = llvm_fresh(body, "coro.dead.")
+    llvm_label(body, frame.final_block)
+    llvm_stackless_switch(body, true, frame.suspend, frame.cleanup, dead)
+    llvm_label(body, dead)
+    llvm_inst(body, "unreachable")
+    llvm_label(body, frame.cleanup)
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    if frame.header != "" {
+        let args = Vec[LlvmValue].new()
+        args.push(LlvmValue { ty: ptr_ty, value: frame.header })
+        let _pop = llvm_fiber_call(body, "async_frame_pop", "void", args)
+    }
+    let _free = llvm_stackless_frame(body, frame.slab, frame.size, false, frame.memory)
+    llvm_br(body, frame.suspend)
+    llvm_label(body, frame.suspend)
+    let params = svec_new()
+    let values = svec_new()
+    let _handle_type = svec_push(params, "ptr")
+    let _unwind_type = svec_push(params, "i1")
+    let _token_type = svec_push(params, "token")
+    let _handle = svec_push(values, "ptr " ++ frame.handle)
+    let _unwind = svec_push(values, "i1 false")
+    let _token = svec_push(values, "token none")
+    let _end = llvm_coro_intrinsic(body, "end", "i1", params, values)
+    llvm_return(body, LlvmValue { ty: ptr_ty, value: frame.handle })
+}
+
+fn llvm_stackless_point(body: LlvmBody, frame: LlvmStackless) {
+    if frame.header == "" { return }
+    let number = ivec_get(frame.point, 0) + 1
+    ivec_set(frame.point, 0, number)
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "ptr"), value: frame.header })
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "i32"), value: i64_text(number) })
+    let _point = llvm_fiber_call(body, "async_frame_set_point", "void", args)
+}
+
+fn llvm_stackless_suspend(body: LlvmBody, frame: LlvmStackless, destroy: String, resume: String) {
+    llvm_stackless_point(body, frame)
+    llvm_stackless_switch(body, false, frame.suspend, destroy, resume)
+}
+
+fn llvm_stackless_yield(body: LlvmBody, frame: LlvmStackless, destroy: String) {
+    let _armed = llvm_fiber_call(body, "sl_yield_arm", "i32", Vec[LlvmValue].new())
+    let next = llvm_fresh(body, "coro.yield.")
+    llvm_stackless_suspend(body, frame, destroy, next)
+    llvm_label(body, next)
+}
+
+fn llvm_stackless_sleep(body: LlvmBody, frame: LlvmStackless, delay: LlvmValue, destroy: String) -> String {
+    let attempt = llvm_fresh(body, "coro.sleep.")
+    let pending = llvm_fresh(body, "coro.sleep.arm.")
+    let done = llvm_fresh(body, "coro.sleep.done.")
+    let args = Vec[LlvmValue].new()
+    args.push(delay)
+    llvm_br(body, attempt)
+    llvm_label(body, attempt)
+    let status = llvm_fiber_call(body, "sl_sleep_try", "i32", args)
+    let wait = llvm_binary_instruction(body, "icmp eq", "i32", status, "1")
+    llvm_cond_br(body, wait, pending, done)
+    llvm_label(body, pending)
+    let _arm = llvm_fiber_call(body, "sl_sleep_arm", "i32", args)
+    llvm_stackless_suspend(body, frame, destroy, attempt)
+    llvm_label(body, done)
+    return llvm_cast_instruction(body, "sext", "i32", status, "i64")
+}
+
+fn llvm_stackless_channel(body: LlvmBody, frame: LlvmStackless, arguments: Vec[LlvmValue],
+    receive: bool, destroy: String) -> String {
+    let arm = llvm_fresh(body, "coro.chan.arm.")
+    let pending = llvm_fresh(body, "coro.chan.wait.")
+    let done = llvm_fresh(body, "coro.chan.done.")
+    let prefix = if receive { "sl_chan_recv_" } else { "sl_chan_send_" }
+    let ready = llvm_fiber_call(body, prefix ++ "try", "i32", arguments)
+    let wait = llvm_binary_instruction(body, "icmp eq", "i32", ready, "1")
+    llvm_cond_br(body, wait, arm, done)
+    llvm_label(body, arm)
+    let armed = llvm_fiber_call(body, prefix ++ "arm", "i32", arguments)
+    let suspend = llvm_binary_instruction(body, "icmp eq", "i32", armed, "1")
+    llvm_cond_br(body, suspend, pending, done)
+    llvm_label(body, pending)
+    llvm_stackless_suspend(body, frame, destroy, done)
+    llvm_label(body, done)
+    return llvm_fiber_call(body, "sl_last_status", "i64", Vec[LlvmValue].new())
+}
+
+fn llvm_stackless_chunk(body: LlvmBody, frame: LlvmStackless, name: LlvmValue, destroy: String) {
+    let attempt = llvm_fresh(body, "coro.chunk.")
+    let wait = llvm_fresh(body, "coro.chunk.wait.")
+    let done = llvm_fresh(body, "coro.chunk.done.")
+    let args = Vec[LlvmValue].new()
+    args.push(name)
+    llvm_br(body, attempt)
+    llvm_label(body, attempt)
+    let pending = llvm_fiber_call(body, "wasm_request_chunk", "i32", args)
+    let ready = llvm_binary_instruction(body, "icmp eq", "i32", pending, "0")
+    llvm_cond_br(body, ready, done, wait)
+    llvm_label(body, wait)
+    llvm_stackless_suspend(body, frame, destroy, attempt)
+    llvm_label(body, done)
+}
+
+fn llvm_stackless_step(body: LlvmBody, handle: String) -> String {
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "ptr"), value: handle })
+    return llvm_fiber_call(body, "sl_coro_step", "i32", args)
+}
+
+fn llvm_stackless_destroy(body: LlvmBody, handle: String) {
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: llvm_scalar(body.out.target, "ptr"), value: handle })
+    let _destroy = llvm_fiber_call(body, "sl_coro_destroy", "void", args)
+}
+
+fn llvm_stackless_create(body: LlvmBody, ramp: String, slab: String, parent: String,
+    arguments: Vec[LlvmValue], output: String) -> String {
+    let args = svec_new()
+    let _slab = svec_push(args, "ptr " ++ slab)
+    let _parent = svec_push(args, "ptr " ++ parent)
+    let mut i = 0
+    while i < arguments.len() {
+        let _value = svec_push(args, llvm_typed(arguments.index_get(i)))
+        i += 1
+    }
+    if output != "" {
+        let _out = svec_push(args, "ptr " ++ output)
+    }
+    return llvm_call_text(body, "ptr", ramp, args)
+}
+
+fn llvm_stackless_await(body: LlvmBody, frame: LlvmStackless, ramp: String,
+    arguments: Vec[LlvmValue], result: LlvmType, destroy: String) -> String {
+    let ptr_ty = llvm_scalar(body.out.target, "ptr")
+    let child_slot = llvm_alloca(body, ptr_ty)
+    let result_slot = if result.kind == LLVM_TY_VOID { "" } else { llvm_alloca(body, result) }
+    let child = llvm_stackless_create(body, ramp, frame.slab, frame.parent, arguments, result_slot)
+    llvm_store(body, ptr_ty, child, child_slot, ptr_ty.align)
+    let step = llvm_fresh(body, "coro.child.step.")
+    let pending = llvm_fresh(body, "coro.child.pending.")
+    let cancel = llvm_fresh(body, "coro.child.cancel.")
+    let complete = llvm_fresh(body, "coro.child.complete.")
+    llvm_br(body, step)
+    llvm_label(body, step)
+    let status = llvm_stackless_step(body, llvm_load(body, ptr_ty, child_slot, ptr_ty.align))
+    let finished = llvm_binary_instruction(body, "icmp eq", "i32", status, "0")
+    llvm_cond_br(body, finished, complete, pending)
+    llvm_label(body, pending)
+    llvm_stackless_suspend(body, frame, cancel, step)
+    llvm_label(body, cancel)
+    llvm_stackless_destroy(body, llvm_load(body, ptr_ty, child_slot, ptr_ty.align))
+    llvm_br(body, destroy)
+    llvm_label(body, complete)
+    llvm_stackless_destroy(body, llvm_load(body, ptr_ty, child_slot, ptr_ty.align))
+    return if result_slot == "" { "" } else { llvm_load(body, result, result_slot, result.align) }
+}
+
+fn llvm_stackless_poll_layout(target: LlvmTarget, result: LlvmType) -> LlvmRecord {
+    let fields = Vec[LlvmField].new()
+    fields.push(LlvmField { ty: llvm_scalar(target, "ptr"), alignment: 0 })
+    if result.kind != LLVM_TY_VOID { fields.push(LlvmField { ty: result, alignment: 0 }) }
+    return llvm_record("", fields, false, 0, false)
+}
+
+// The slot is initialized to null by the caller. The sentinel preserves the
+// completed result across later polls without resuming a destroyed handle.
+fn llvm_stackless_poll(out: LlvmOutput, poll: String, ramp: String, signature: LlvmSignature, attrs: String) {
+    let body = llvm_body(out)
+    let ptr_ty = llvm_scalar(out.target, "ptr")
+    let i32_ty = llvm_scalar(out.target, "i32")
+    let params = Vec[LlvmType].new()
+    let arguments = Vec[LlvmValue].new()
+    params.push(ptr_ty)
+    params.push(ptr_ty)
+    let mut i = 0
+    while i < signature.parameters.len() {
+        let ty = signature.parameters.index_get(i)
+        arguments.push(LlvmValue { ty: ty, value: "%arg." ++ i64_text(params.len()) })
+        params.push(ty)
+        i += 1
+    }
+    let slot = "%arg." ++ i64_text(params.len())
+    params.push(ptr_ty)
+    let layout = llvm_stackless_poll_layout(out.target, signature.result)
+    let state = llvm_field_address(body, layout, slot, 0)
+    let handle = llvm_load(body, ptr_ty, state, ptr_ty.align)
+    let sentinel = "inttoptr (" ++ llvm_word(out.target) ++ " 1 to ptr)"
+    let completed = llvm_binary_instruction(body, "icmp eq", "ptr", handle, sentinel)
+    llvm_cond_br(body, completed, "completed", "unfinished")
+    llvm_label(body, "completed")
+    llvm_return(body, LlvmValue { ty: i32_ty, value: "0" })
+    llvm_label(body, "unfinished")
+    let first = llvm_binary_instruction(body, "icmp eq", "ptr", handle, "null")
+    llvm_cond_br(body, first, "start", "step")
+    llvm_label(body, "start")
+    let dest = if signature.result.kind == LLVM_TY_VOID { "" } else { llvm_field_address(body, layout, slot, 1) }
+    let fresh = llvm_stackless_create(body, llvm_global(ramp), "%arg.0", "%arg.1", arguments, dest)
+    llvm_store(body, ptr_ty, fresh, state, ptr_ty.align)
+    llvm_br(body, "step")
+    llvm_label(body, "step")
+    let current = llvm_assign(body, "phi ptr [ " ++ handle ++ ", %unfinished ], [ " ++ fresh ++ ", %start ]")
+    let status = llvm_stackless_step(body, current)
+    let ready = llvm_binary_instruction(body, "icmp eq", "i32", status, "0")
+    llvm_cond_br(body, ready, "ready", "pending")
+    llvm_label(body, "ready")
+    llvm_stackless_destroy(body, current)
+    llvm_store(body, ptr_ty, sentinel, state, ptr_ty.align)
+    llvm_return(body, LlvmValue { ty: i32_ty, value: "0" })
+    llvm_label(body, "pending")
+    llvm_return(body, LlvmValue { ty: i32_ty, value: "1" })
+    llvm_define_function(out, body, poll, LlvmSignature { result: i32_ty, parameters: params }, "", " nounwind" ++ attrs)
+}
+
+fn llvm_stackless_signature(target: LlvmTarget, semantic: LlvmSignature) -> LlvmSignature {
+    let ptr_ty = llvm_scalar(target, "ptr")
+    let params = Vec[LlvmType].new()
+    params.push(ptr_ty)
+    params.push(ptr_ty)
+    let mut i = 0
+    while i < semantic.parameters.len() {
+        params.push(semantic.parameters.index_get(i))
+        i += 1
+    }
+    if semantic.result.kind != LLVM_TY_VOID { params.push(ptr_ty) }
+    return LlvmSignature { result: ptr_ty, parameters: params }
+}
+
+fn llvm_stackless_output(semantic: LlvmSignature) -> String {
+    return if semantic.result.kind == LLVM_TY_VOID { "" } else { "%arg." ++ i64_text(semantic.parameters.len() + 2) }
+}
