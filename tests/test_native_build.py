@@ -202,6 +202,7 @@ test "native source on test artifact" {
     symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
     assert "archive.o:" in symbols and "archive_value" in symbols and "packaged_value" in symbols, symbols
     assert "archive_value" in run(["nm", "-g", object_path], work, env).stdout
+    run([compiler, "build", root, "--release", "-Os"], work, archive_env)
     run([compiler, "build", root, "-Dshared=true"], work, env)
     ext = "dylib" if sys.platform == "darwin" else "so"
     symbols = run(["nm", "-g", out / f"libnativepack.{ext}"], work, env).stdout
