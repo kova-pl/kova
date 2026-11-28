@@ -33,6 +33,14 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         option.args.push(item)
         return kir_intern_type(types, option)
     }
+    let writable = str_starts_with(name, "ptr_mut:")
+    if writable || str_starts_with(name, "ptr:") {
+        let item = bridge_kir_type(module, build_tail(name, if writable { 8 } else { 4 }))
+        if item.key == "" { return TypeId {} }
+        let ptr = KirType { ..kir_type(KIR_T_PTR), mode: if writable { KIR_MODE_MUT } else { KIR_MODE_NONE } }
+        ptr.args.push(item)
+        return kir_intern_type(types, ptr)
+    }
     return TypeId {}
 }
 
@@ -378,6 +386,17 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         if field.name != body_token(form, next) { return None }
         return Some(BridgeKirValue { block: block, operand: bridge_kir_field(body, block, base, index, field.ty) })
     }
+    if op == "un" && operand == "*" {
+        if body_next(form, first + 1) != end { return None }
+        let address = bridge_kir_expr(body, block, form, first + 1, depth + 1) orelse { return None }
+        if address.block.slot < 0 { return Some(address) }
+        let ptr = kir_get_type(types, address.operand.ty)
+        if ptr.kind != KIR_T_PTR { return None }
+        let load = kir_instruction(KIR_OP_LOAD)
+        load.operands.push(address.operand)
+        let value = kir_emit_value(body.cfg, address.block, load, KirValue { ty: ptr.args.index_get(0) })
+        return Some(BridgeKirValue { block: address.block, operand: value })
+    }
     if op == "cast" || (op == "un" && build_one_of(operand, "-|~|!")) {
         if body_next(form, first + 1) != end { return None }
         let evaluated = bridge_kir_expr(body, block, form, first + 1, depth + 1) orelse { return None }
@@ -402,8 +421,10 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         block = rhs.block
         let right = rhs.operand
         let kind = kir_type_kind(types, left.ty)
-        let text = kind == KIR_T_STRING && (operand == "++" || operand == "==" || operand == "!=")
-        if (!text && kind != KIR_T_INT && kind != KIR_T_BOOL) || !kir_type_eq(left.ty, right.ty) ||
+        let equality = operand == "==" || operand == "!="
+        let supported = kind == KIR_T_INT || kind == KIR_T_BOOL ||
+            (kind == KIR_T_STRING && (operand == "++" || equality)) || (kind == KIR_T_PTR && equality)
+        if !supported || !kir_type_eq(left.ty, right.ty) ||
             body_next(form, next) != end { return None }
         let inst = KirInstruction { ..kir_instruction(KIR_OP_BINARY), operator: operand }
         inst.operands.push(left)

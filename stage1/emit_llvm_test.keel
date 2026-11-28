@@ -306,3 +306,28 @@ test "verified Bridge typed storage uses element strides and target layout" {
         assert_msg(false, "expected the verifier to reject a non-integer storage index")
     }
 }
+
+test "verified Bridge C calls carry typed raw pointers" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let header = "KIR 2\nEXT data ptr_mut:u8\nEXT receive ptr:i64 ptr_mut:i64\nFN main i64\n"
+    let source = header ++ "LET data_ptr ptr_mut:u8 (call data)\n" ++
+        "LET value_ptr ptr:i64 (call receive (cast ptr_mut:i64 (var data_ptr)))\n" ++
+        "IF (bin == (var value_ptr) (var value_ptr))\nRET (un * (var value_ptr))\nENDIF\nRET (int 0)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified raw pointer signatures")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "call ptr @\"data\"()"), true)
+    assert_eq(contains(emitted.ir, "call ptr @\"receive\"(ptr"), true)
+    assert_eq(contains(emitted.ir, "icmp eq ptr"), true)
+    assert_eq(contains(emitted.ir, "load i64, ptr"), true)
+    let invalid = header ++ "LET p ptr:i64 (cast ptr:i64 (call data))\n" ++
+        "RET (un * (call receive (cast ptr_mut:i64 (var p))))\nENDFN\n"
+    if let Some(_verified) = bridge_verify_kir(invalid, target) {
+        assert_msg(false, "expected a raw pointer cast to preserve read-only access")
+    }
+}
