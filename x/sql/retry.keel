@@ -2,6 +2,9 @@
 
 package x.sql
 
+import std.rand.{Csprng}
+import std.task.{monotonic_now_ns}
+
 pub enum SqlErrorClass {
     RetryableTransient,
     Deadlock,
@@ -26,6 +29,15 @@ impl RetryPolicy {
     // attempt is the one-based count of failed attempts. The initial call
     // counts toward max_attempts. Jitter samples the upper half of the delay.
     pub fn next_delay_ms(self, attempt: i64) -> Option[i64] {
+        return self.delay_ms(attempt, None)
+    }
+
+    // Reuse one independently chosen seed across the attempts of a retry sequence.
+    pub fn next_delay_ms_seeded(self, attempt: i64, seed: u64) -> Option[i64] {
+        return self.delay_ms(attempt, Some(seed))
+    }
+
+    fn delay_ms(self, attempt: i64, seed: Option[u64]) -> Option[i64] {
         if attempt <= 0 || attempt >= self.max_attempts { return None }
         if self.base_delay_ms <= 0 || self.max_delay_ms <= 0 { return Some(0) }
         let cap = self.max_delay_ms
@@ -37,7 +49,8 @@ impl RetryPolicy {
         }
         if self.jitter {
             let low = delay / 2
-            let mut sample = (attempt as u64) ^ 0x9e3779b97f4a7c15
+            let entropy = seed orelse { Csprng.next_u64() catch |_| { monotonic_now_ns() as u64 } }
+            let mut sample = entropy.wrapping_add((attempt as u64).wrapping_mul(0x9e3779b97f4a7c15))
             sample = (sample ^ (sample >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
             sample = (sample ^ (sample >> 27)).wrapping_mul(0x94d049bb133111eb)
             sample = sample ^ (sample >> 31)
