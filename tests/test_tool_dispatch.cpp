@@ -276,9 +276,34 @@ void test_identifier_validation() {
           "derive generic executable name");
 }
 
+void test_windows_argument_quoting() {
+    using keel::driver::tool_dispatch_detail::quote_windows_argument;
+    struct Case {
+        std::string_view input;
+        std::string_view expected;
+    };
+    const Case cases[] = {
+        {"", "\"\""},
+        {"plain", "plain"},
+        {"two words", "\"two words\""},
+        {"tab\targ", "\"tab\targ\""},
+        {"quote\"arg", "\"quote\\\"arg\""},
+        {"trailing\\", "trailing\\"},
+        {"trailing space\\", "\"trailing space\\\\\""},
+        {"back\\\"quote", "\"back\\\\\\\"quote\""},
+        {"C:\\Program Files\\keel\\", "\"C:\\Program Files\\keel\\\\\""},
+    };
+    for (const auto& item : cases) {
+        const auto quoted = quote_windows_argument(item.input);
+        check(quoted == item.expected,
+              "quote Windows argument '" + std::string(item.input) + "': got '" + quoted +
+                  "', expected '" + std::string(item.expected) + "'");
+    }
+}
+
 void test_tool_path_discovery(const fs::path& compiler) {
     TempDirectory temp("env");
-    const auto tools = temp.path() / "tools";
+    const auto tools = temp.path() / "tool dir";
     const auto mock = copy_executable(self_executable, tools / mock_tool_filename("demo"));
     ScopedEnvironment tool_path("KEEL_TOOL_PATH");
     tool_path.set(tools.string());
@@ -429,6 +454,7 @@ int main(int argc, char** argv) {
     const auto compiler = fs::absolute(argv[1]);
 
     test_identifier_validation();
+    test_windows_argument_quoting();
     test_tool_path_discovery(compiler);
     test_tool_path_lists(compiler);
     test_sibling_discovery(compiler);

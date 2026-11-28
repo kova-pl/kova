@@ -74,6 +74,41 @@ inline std::vector<std::filesystem::path> external_tool_file_names(std::string_v
     return names;
 }
 
+inline bool windows_argument_needs_quotes(std::string_view argument) {
+    if (argument.empty()) return true;
+    for (const char ch : argument) {
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '"') return true;
+    }
+    return false;
+}
+
+// Quote one argument so that the Windows CRT / CommandLineToArgvW parser
+// reconstructs it exactly. _spawnv concatenates argv elements verbatim with
+// spaces, so callers must pre-quote every element, including argv[0].
+inline std::string quote_windows_argument(std::string_view argument) {
+    if (!windows_argument_needs_quotes(argument)) return std::string(argument);
+    std::string quoted;
+    quoted.reserve(argument.size() + 2);
+    quoted.push_back('"');
+    std::size_t backslashes = 0;
+    for (const char ch : argument) {
+        if (ch == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == '"') {
+            quoted.append(backslashes * 2 + 1, '\\');
+        } else {
+            quoted.append(backslashes, '\\');
+        }
+        quoted.push_back(ch);
+        backslashes = 0;
+    }
+    quoted.append(backslashes * 2, '\\');
+    quoted.push_back('"');
+    return quoted;
+}
+
 inline std::optional<std::filesystem::path> canonical_candidate(
     const std::filesystem::path& candidate) {
     std::error_code error;
@@ -137,10 +172,16 @@ inline int execute_external_tool(const std::filesystem::path& executable,
     const std::string keelc_string = keelc_path.string();
 
 #if defined(_WIN32)
+    std::vector<std::string> quoted_arguments;
+    quoted_arguments.reserve(static_cast<std::size_t>(argc));
+    quoted_arguments.push_back(tool_dispatch_detail::quote_windows_argument(executable_string));
+    for (int i = 2; i < argc; ++i)
+        quoted_arguments.push_back(
+            tool_dispatch_detail::quote_windows_argument(argv[i] ? argv[i] : ""));
+
     std::vector<const char*> child_argv;
-    child_argv.reserve(static_cast<std::size_t>(argc) + 1);
-    child_argv.push_back(executable_string.c_str());
-    for (int i = 2; i < argc; ++i) child_argv.push_back(argv[i]);
+    child_argv.reserve(quoted_arguments.size() + 1);
+    for (const auto& argument : quoted_arguments) child_argv.push_back(argument.c_str());
     child_argv.push_back(nullptr);
 
     const char* previous = std::getenv("KEELC_BIN");
