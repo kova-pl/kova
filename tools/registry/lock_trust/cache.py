@@ -136,14 +136,18 @@ def _publication_lock(target: Path) -> Iterator[None]:
 
     owner_pid = os.getpid()
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
-    with _publication_fds_guard:
-        fd = os.open(lock_path, flags, 0o666)
-        try:
-            _publication_fds.add(fd)
-        except BaseException:
-            _close_publication_fd(fd)
-            raise
+    fd = None
     try:
+        with _publication_fds_guard:
+            fd = os.open(lock_path, flags, 0o666)
+            try:
+                _publication_fds.add(fd)
+            except BaseException:
+                try:
+                    _close_publication_fd(fd)
+                finally:
+                    fd = None
+                raise
         os.set_inheritable(fd, False)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
@@ -153,7 +157,7 @@ def _publication_lock(target: Path) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         # The fork hook already closed this descriptor in the child.
-        if os.getpid() == owner_pid:
+        if fd is not None and os.getpid() == owner_pid:
             _close_publication_fd(fd)
 
 
