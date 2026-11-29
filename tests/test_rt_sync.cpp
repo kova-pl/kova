@@ -2378,6 +2378,39 @@ static void test_task_scope_guard() {
     keel_local_sched_destroy(scheduler);
 }
 
+static void test_task_scope_guard_native_unwind() {
+    struct Trap {};
+    struct Guard {
+        keel_task_scope_guard_t scope;
+
+        explicit Guard(keel_local_sched_t* scheduler) {
+            check(keel_task_scope_guard_enter_local(&scope, scheduler, 0),
+                  "could not create a TaskScope guard for native unwinding");
+        }
+
+        ~Guard() {
+            check(!scope.scope && scope.result == -1,
+                  "trap cleanup did not cancel and release the native TaskScope");
+            check(keel_task_scope_guard_leave(&scope, KEEL_CLEANUP_NORMAL) == -1,
+                  "TaskScope destructor did not preserve the trap cleanup result");
+        }
+    };
+    auto* scheduler = keel_local_sched_create(0);
+    check(scheduler, "could not create native unwind TaskScope scheduler");
+    auto* mark = keel_cleanup_top();
+    bool ok = keel_rt_isolate_call_unwind([](void* arg) -> int64_t {
+        try {
+            Guard guard(static_cast<keel_local_sched_t*>(arg));
+            keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap inside native TaskScope");
+        } catch (const Trap&) {
+            return 0;
+        }
+        std::abort();
+    }, scheduler, [] { throw Trap{}; });
+    check(!ok && keel_cleanup_top() == mark, "native TaskScope trap did not restore the caller's chain");
+    keel_local_sched_destroy(scheduler);
+}
+
 #if !defined(_WIN32)
 struct PoisonScene {
     keel_mutex_t mutex;
@@ -2460,6 +2493,7 @@ int main() {
     test_cancel_subscription_outlives_task();
     test_task_cancel_after_triggering_current_token();
     test_task_scope_guard();
+    test_task_scope_guard_native_unwind();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();
     test_mpmc_exact_capacity();
