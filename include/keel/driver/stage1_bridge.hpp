@@ -11,7 +11,7 @@ extern "C" {
 
 using keel_stage1_analyze_fn = const char* (*)(const char* entry_path,
                                                int64_t overlay_handle,
-                                               int64_t include_lints);
+                                               int64_t flags);
 using keel_stage1_format_fn = const char* (*)(const char* path, const char* content);
 
 void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn);
@@ -24,6 +24,9 @@ const char* keel_host_analyze_with_stage1_json(const char* entry_path,
 }  // extern "C"
 
 namespace keel::driver {
+
+inline constexpr int64_t kStage1AnalyzeLints = 1;
+inline constexpr int64_t kStage1AnalyzeCheckOnly = 2;
 
 using SourceOverlay = std::unordered_map<std::string, std::string>;
 
@@ -115,6 +118,12 @@ struct Stage1Lint {
     std::string fix_replacement;
 };
 
+struct Stage1CheckResult {
+    std::vector<std::string> dependency_files;
+    std::vector<Stage1Diagnostic> diagnostics;
+    std::vector<Stage1Lint> lints;
+};
+
 struct Stage1Call {
     std::string caller;
     std::string callee;
@@ -197,6 +206,12 @@ struct Stage1FormatResult {
 
 [[nodiscard]] Stage1FormatResult format_with_stage1(const std::string& path,
                                                     const std::string& content);
+
+[[nodiscard]] std::optional<Stage1CheckResult> check_with_stage1(
+    const std::string& entry_path,
+    const SourceOverlay* overlay = nullptr,
+    bool include_lints = false,
+    bool collect_dependencies = false);
 
 [[nodiscard]] std::optional<Stage1Snapshot> analyze_with_stage1(
     const std::string& entry_path,

@@ -1476,6 +1476,39 @@ void test_check_raw_modes(const std::string& compiler) {
             "multi-target semantic snapshots must match single-target checks: " + combined.out + combined.err);
 }
 
+void test_check_stage1_result() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t overlay, int64_t flags) -> const char* {
+        if (flags == 2 && overlay == 0) return R"({
+            "schema_version":2,
+            "symbols":[{"doc":"string with \" and [} inside"}],
+            "references":[{"target_name":"value"}],
+            "files":[{"path":"main.keel","import_decls":[{"resolved_path":"lib\u002ekeel"},{"resolved_path":""}]}],
+            "diagnostics":[{"severity":"error","message":"broken"}],
+            "lints":[{"rule":"unused_variables"}],
+            "body_facts":{"unused":[{"name":"function"}]}
+        })";
+        if (flags == 3 && keel_host_overlay_has(overlay, entry)) return R"({
+            "schema_version":2,"check_only":true,
+            "files":[{"path":"main.keel"}],"symbols":[],"references":[],
+            "diagnostics":[],"lints":[{"rule":"unused_variables"}]
+        })";
+        return nullptr;
+    });
+    const keel::driver::SourceOverlay overlay{{"main.keel", "package demo"}};
+    const auto legacy = keel::driver::check_with_stage1("main.keel", nullptr, false, true);
+    const auto lite = keel::driver::check_with_stage1("main.keel", &overlay, true);
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(legacy && legacy->diagnostics.size() == 1 && legacy->diagnostics[0].message == "broken",
+            "check must read diagnostics from a legacy semantic snapshot");
+    require(legacy->lints.empty() &&
+                legacy->dependency_files == std::vector<std::string>{"main.keel", "lib.keel"},
+            "check must extract file and import paths and skip unrequested legacy lints");
+    require(lite && lite->diagnostics.empty() && lite->dependency_files.empty() &&
+                lite->lints.size() == 1 && lite->lints[0].rule == "unused_variables",
+            "check must support the lightweight snapshot and collect only requested fields");
+}
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     const auto source = fixture.path / "main.keel";
@@ -1547,6 +1580,7 @@ int main(int argc, char** argv) {
             test_bmeta_body_cutoff(compiler, canonical_path(argv[2]));
             return 0;
         }
+        test_check_stage1_result();
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
