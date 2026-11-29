@@ -4,6 +4,13 @@ package std.http.hpack
 
 import std.bytes.{Bytes}
 
+import dynamic_table
+import huffman
+import integer
+import representation
+import static_table
+import types
+
 pub struct HpackEncoder {
     table: DynamicTable,
     huffman: bool,
@@ -66,7 +73,8 @@ impl HpackEncoder {
         return Ok(void)
     }
 
-    fn write_size_updates(self, output: Bytes) -> Result[void, HpackErr] {
+    // Write pending updates without consuming them. Discard the output on error.
+    pub fn write_pending_size_updates(self, output: Bytes) -> Result[void, HpackErr] {
         if self.pending_final_size < 0 {
             return Ok(void)
         }
@@ -75,6 +83,12 @@ impl HpackEncoder {
         }
         try encoder_append(output, try encode_table_size_update(self.pending_final_size))
         return Ok(void)
+    }
+
+    // Consume pending updates once the block carrying them has been accepted.
+    pub fn clear_pending_size_updates(mut self) -> void {
+        self.pending_min_size = -1
+        self.pending_final_size = -1
     }
 
     fn encode_one(
@@ -116,7 +130,7 @@ impl HpackEncoder {
 
     fn write_block(mut self, output: Bytes, fields: []HeaderField, policy: Option[HeaderIndexing])
     -> Result[void, HpackErr] {
-        try self.write_size_updates(output)
+        try self.write_pending_size_updates(output)
         if fields.len == 0 || (policy != None && policy != Some(HeaderIndexing.Incremental)) {
             return self.write_fields(output, fields, policy)
         }
@@ -140,8 +154,7 @@ impl HpackEncoder {
             output.destroy()
             return Err(error)
         }
-        self.pending_min_size = -1
-        self.pending_final_size = -1
+        self.clear_pending_size_updates()
         return Ok(output)
     }
 

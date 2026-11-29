@@ -53,6 +53,10 @@ import std.http.hpack.{HeaderField, HpackEncoder}
 import std.mem.{ArenaMgr}
 import std.text.{repeat}
 
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
 struct Wire {
     bytes: Bytes,
     offset: i64,
@@ -1174,6 +1178,88 @@ fn test_queued_trailers() -> Result[void, H2Error] {
         require("trailers end the stream", trailers.trailers && trailers.end_stream)
     } else {
         require("trailing HEADERS emitted", false)
+    }
+    return Ok(void)
+}
+
+fn test_queued_trailers_allocation_failure() -> Result[void, H2Error] {
+    let value_len = 20000
+    let fields = [HeaderField.new("digest", repeat("x", value_len))]
+    let mut fail_after = 0
+    let mut failed_after_data = false
+    while true {
+        let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+        defer client.destroy()
+        defer server.destroy()
+        let id = try client.open_stream(request_headers("/retry-trailers"))
+        let headers = try client.take_output()
+        defer headers.destroy()
+        destroy_events(try server.feed(headers))
+        try client.queue_text(id, "a", false)
+        try client.send_headers(id, fields, true)
+
+        // Leave both ACKs in the client's output so the peer requires a
+        // table size update at the start of the fragmented trailer block.
+        try server.update_local_settings(H2Settings.defaults().with_header_table_size(0))
+        try server.update_local_settings(H2Settings.defaults().with_header_table_size(128))
+        let settings = try server.take_output()
+        defer settings.destroy()
+        destroy_events(try client.feed(settings))
+        let ack_len = client.output_len()
+
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        let result = client.pump(1)
+        unsafe { keel_rt_audit_oom_disarm() }
+        let failed = match result {
+            Err(_) => {
+                require_eq(
+                    "pump hit injected allocation failure",
+                    unsafe { keel_rt_audit_oom_hits() },
+                    1,
+                )
+                let remaining = client.stream_queued_bytes(id) orelse - 1
+                let data_len = if remaining == 0 { 10 } else { 0 }
+                require_eq(
+                    "failed pump leaves only ACKs and serialized DATA",
+                    client.output_len(),
+                    ack_len + data_len,
+                )
+                require(
+                    "failed trailer leaves stream open",
+                    client.stream_state(id) == Some(H2StreamState.Open),
+                )
+                failed_after_data = failed_after_data || remaining == 0
+                require_eq("retry pumps only remaining DATA", try client.pump(1), remaining)
+                true
+            },
+            Ok(sent) => {
+                require_eq(
+                    "pump succeeds when no failure is injected",
+                    unsafe { keel_rt_audit_oom_hits() },
+                    0,
+                )
+                require_eq("successful pump reports DATA byte", sent, 1)
+                false
+            },
+        }
+        let output = try client.take_output()
+        defer output.destroy()
+        let events = try server.feed(output)
+        defer destroy_events(events)
+        require_eq("two ACKs, one DATA, and one trailer", events.len(), 4)
+        if let H2Event.Headers(trailers) = events.get(3) orelse H2Event.SettingsAck {
+            require("retry emits final trailers", trailers.trailers && trailers.end_stream)
+            require_eq("one trailer field delivered", trailers.fields.len(), 1)
+            let field = trailers.fields.get(0) orelse { return Err(h2_compression_error()) }
+            require_eq("fragmented trailer delivered in full", field.value.len(), value_len)
+        } else {
+            require("final trailer event", false)
+        }
+        if !failed {
+            require("allocation failure reached trailer emission", failed_after_data)
+            return Ok(void)
+        }
+        fail_after += 1
     }
     return Ok(void)
 }
@@ -2348,6 +2434,10 @@ fn main() -> void {
     test_window_update_limits()
     test_fair_scheduling()
     test_queued_trailers() catch |_| { require("queued trailers exchange", false) }
+    test_queued_trailers_allocation_failure() catch |_| { require(
+        "retry queued trailers exchange",
+        false,
+    ) }
     test_local_settings_ack_order() catch |_| { require("local SETTINGS ACK ordering", false) }
     test_initial_window_delta()
     test_partial_settings_preserve_values()

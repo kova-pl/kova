@@ -1349,12 +1349,21 @@ impl H2Connection {
         let mut stream = self.streams.get(index) orelse { return Ok(void) }
         let trailers = stream.queued_trailers orelse { return Ok(void) }
         // Emit any pending HPACK table size updates before the trailer literals.
-        let block = try self.codec.encode([])
+        let block = Bytes.create() catch |_| { return Err(h2_out_of_memory()) }
+        self.codec.write_pending_size_updates(block) catch |error| {
+            block.destroy()
+            return Err(error)
+        }
         append_bytes(block, trailers) catch |error| {
             block.destroy()
             return Err(error)
         }
-        try self.append_header_block(stream.id, block, true)
+        let output_len = self.outbound.len()
+        self.append_header_block(stream.id, block, true) catch |error| {
+            self.outbound.set_len(output_len)
+            return Err(error)
+        }
+        self.codec.clear_pending_size_updates()
         trailers.destroy()
         stream.queued_trailers = None
         stream.mark_local_end()
