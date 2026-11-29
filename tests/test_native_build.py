@@ -53,6 +53,10 @@ def test_check_locked_dependencies(work, env):
     stale = run(check, work, env, expect=1)
     assert "offline path dependency does not match keel.lock: nested" in stale.stderr
 
+    write(app / "keel.mod", '.{name: "move"}\n')
+    invalid = run(check, work, env, expect=1)
+    assert "missing or invalid package name" in invalid.stderr
+
 
 def test_compiler_timings(work, env):
     source = work / "timed.keel"
