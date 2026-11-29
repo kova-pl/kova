@@ -138,11 +138,19 @@ fn engine_generated_reset() -> Result[void, H2BodyError] {
     }) catch |_| { assert_msg(false, "spawn reader for engine reset") }
     mux_await_waiters(client, victim, 1)
 
-    let frame = try mux_http(encode_frame(H2_FRAME_WINDOW_UPDATE, 0, victim, u32_encode_be(0 as u32)))
+    let frame = try mux_http(encode_frame(
+        H2_FRAME_WINDOW_UPDATE,
+        0,
+        victim,
+        u32_encode_be(0 as u32),
+    ))
     defer frame.destroy()
     destroy_events(try mux_http(client.feed(frame)))
     assert_eq(scope.join(), 0)
-    assert_msg((try client.status(victim)).reset_code == Some(H2_PROTOCOL_ERROR), "local reset code")
+    assert_msg(
+        (try client.status(victim)).reset_code == Some(H2_PROTOCOL_ERROR),
+        "local reset code",
+    )
     try mux_flush(client, server)
     assert_msg((try server.status(victim)).reset_code == Some(H2_PROTOCOL_ERROR), "wire reset code")
     assert_eq(client.active_stream_count(), 1)
@@ -444,6 +452,85 @@ fn data_oom_keeps_cancel_scoped() -> Result[void, H2BodyError] {
     return Ok(void)
 }
 
+fn routing_oom_reaps_reset_stream() -> Result[void, H2BodyError] {
+    let arena = ArenaMgr.create(8 * 1024 * 1024)
+    defer arena.destroy()
+    with (mem: arena) {
+        return routing_oom_reaps_reset_stream_scoped()
+    }
+}
+
+fn routing_oom_reaps_reset_stream_scoped() -> Result[void, H2BodyError] {
+    let failing_payload = try mux_bytes(Bytes.from_str("fails"))
+    defer failing_payload.destroy()
+    let reset_payload = try mux_bytes(Bytes.from_str("data"))
+    defer reset_payload.destroy()
+    let warm_payload = try mux_bytes(Bytes.from_str("w"))
+    defer warm_payload.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let mut after = 0
+    let mut target_seen = false
+    let mut complete = false
+    while !complete && after < 256 {
+        let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+        let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+        try mux_handshake(client, server)
+        let failing = try mux_open(client, false)
+        let resetting = try mux_open(client, false)
+        let warm_a = try mux_open(client, false)
+        let warm_b = try mux_open(client, false)
+        let warm_c = try mux_open(client, false)
+        try mux_flush(client, server)
+        try server.send_headers(failing, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(resetting, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(warm_a, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(warm_b, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(warm_c, [HeaderField.new(":status", "200")], false)
+        try mux_flush(server, client)
+        // Reserve the engine's DATA-accounting map before the injected sweep.
+        assert_eq(try server.write(warm_a, warm_payload, 0, deadline), 1)
+        assert_eq(try server.write(warm_b, warm_payload, 0, deadline), 1)
+        assert_eq(try server.write(warm_c, warm_payload, 0, deadline), 1)
+        try mux_flush(server, client)
+        let baseline = client.connection_recv_window()
+        assert_eq(baseline, H2_DEFAULT_WINDOW - 3)
+
+        // The failing stream is first. The reset stream's DATA lands after the
+        // OOM and before its reset, so its credit is charged and then reaped.
+        assert_eq(try server.write(failing, failing_payload, 0, deadline), failing_payload.len())
+        assert_eq(try server.write(resetting, reset_payload, 0, deadline), reset_payload.len())
+        try server.reset(resetting, H2_CANCEL)
+        let wire = try mux_http(server.take_output())
+        unsafe { keel_rt_audit_oom_arm(after) }
+        let result = client.feed(wire)
+        let hit = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        wire.destroy()
+        match result {
+            Ok(events) => {
+                destroy_events(events)
+                if hit == 0 { complete = true }
+            },
+            Err(error) => {
+                assert_eq(hit, 1)
+                if error.kind == H2Err.OutOfMemory {
+                    let status = try client.status(resetting)
+                    if status.state == H2StreamState.Closed &&
+                    status.reset_code == Some(H2_CANCEL) && status.unread_bytes == 0 &&
+                    client.connection_recv_window() == baseline - failing_payload.len() {
+                        target_seen = true
+                    }
+                }
+            },
+        }
+        client.destroy()
+        server.destroy()
+        after += 1
+    }
+    assert_msg(target_seen, "routing OOM reaps the reset stream's queued DATA")
+    return Ok(void)
+}
+
 fn end_stream_before_fatal_frame() -> Result[void, H2BodyError] {
     let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
     defer client.destroy()
@@ -515,6 +602,10 @@ fn main() -> i32 {
     }
     data_oom_keeps_cancel() catch |_| {
         assert_msg(false, "DATA routing OOM preserves a later CANCEL")
+        return 1
+    }
+    routing_oom_reaps_reset_stream() catch |_| {
+        assert_msg(false, "routing OOM reaps a reset stream's queued DATA")
         return 1
     }
     end_stream_before_fatal_frame() catch |_| {
