@@ -282,66 +282,108 @@ impl H2Multiplexer {
 
     fn route(self, events: Vec[H2Event]) -> Result[Vec[H2Event], H2Error] {
         defer destroy_events(events)
-        let control = Vec[H2Event].with_capacity(events.len())
+        let mut control = Vec[H2Event].try_owned_with_capacity(events.len())
+        let mut failed = false
+        let mut failure = h2_out_of_memory()
+        if control == None { failed = true }
         events.reverse()
         while let Some(event) = events.pop() {
             match event {
                 H2Event.Headers(headers) => {
+                    let mut keep = true
                     if let Some(index) = self.find_body(headers.stream_id) {
                         let mut body = self.bodies.index_get(index)
                         body.remote_end = body.remote_end || headers.end_stream
                         let _ = self.bodies.set(index, body)
                     } else {
                         if !self.bodies.try_reserve(self.bodies.len() + 1) {
-                            destroy_event(event)
-                            destroy_events(control)
-                            return Err(h2_out_of_memory())
+                            keep = false
+                            if !failed {
+                                failure = h2_out_of_memory()
+                                failed = true
+                            }
+                        } else {
+                            let created = H2BodyState.create(
+                                headers.stream_id, false, headers.end_stream,
+                            )
+                            match created {
+                                Ok(body) => self.bodies.push(body),
+                                Err(error) => {
+                                    keep = false
+                                    if !failed {
+                                        failure = error
+                                        failed = true
+                                    }
+                                },
+                            }
                         }
-                        let body = H2BodyState.create(
-                            headers.stream_id,
-                            false,
-                            headers.end_stream,
-                        ) catch |error| {
-                            destroy_event(event)
-                            destroy_events(control)
-                            return Err(error)
-                        }
-                        self.bodies.push(body)
                     }
-                    control.push(event)
+                    if keep {
+                        if let Some(bucket) = control {
+                            bucket.push(event)
+                        } else {
+                            destroy_event(event)
+                        }
+                    } else {
+                        destroy_event(event)
+                    }
                 },
                 H2Event.Data(data) => {
-                    let index = self.find_body(data.stream_id) orelse {
-                        let id = data.stream_id
-                        data.data.destroy()
-                        destroy_events(control)
-                        return Err(h2_protocol_error(id))
-                    }
-                    let mut body = self.bodies.index_get(index)
-                    let length = data.data.len()
-                    let ended = data.end_stream
-                    if length > 0 {
-                        if !body.chunks.try_reserve(body.chunks.len() + 1) {
+                    match self.find_body(data.stream_id) {
+                        Some(index) => {
+                            let mut body = self.bodies.index_get(index)
+                            let length = data.data.len()
+                            let ended = data.end_stream
+                            body.remote_end = body.remote_end || ended
+                            if length > 0 {
+                                if body.chunks.try_reserve(body.chunks.len() + 1) {
+                                    body.chunks.push(data.data)
+                                    body.unread += length
+                                } else {
+                                    data.data.destroy()
+                                    if !failed {
+                                        failure = h2_out_of_memory()
+                                        failed = true
+                                    }
+                                }
+                            } else {
+                                data.data.destroy()
+                            }
+                            let _ = self.bodies.set(index, body)
+                        },
+                        None => {
+                            let id = data.stream_id
                             data.data.destroy()
-                            destroy_events(control)
-                            return Err(h2_out_of_memory())
-                        }
-                        body.chunks.push(data.data)
-                        body.unread += length
-                    } else {
-                        data.data.destroy()
+                            if !failed {
+                                failure = h2_protocol_error(id)
+                                failed = true
+                            }
+                        },
                     }
-                    body.remote_end = body.remote_end || ended
-                    let _ = self.bodies.set(index, body)
                 },
                 H2Event.StreamReset(reset) => {
                     self.publish_reset(reset.stream_id, reset.error_code)
-                    control.push(event)
+                    if let Some(bucket) = control {
+                        bucket.push(event)
+                    } else {
+                        destroy_event(event)
+                    }
                 },
-                _ => control.push(event),
+                _ => {
+                    if let Some(bucket) = control {
+                        bucket.push(event)
+                    } else {
+                        destroy_event(event)
+                    }
+                },
             }
         }
-        return Ok(control)
+        if failed {
+            if let Some(bucket) = control { destroy_events(bucket) }
+            return Err(failure)
+        }
+        let bucket = control orelse { return Err(h2_out_of_memory()) }
+        return Ok(bucket)
     }
 
     fn publish_reset(self, stream_id: i64, code: i64) -> void {

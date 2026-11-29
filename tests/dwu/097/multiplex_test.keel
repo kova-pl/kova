@@ -4,7 +4,7 @@ import std.bytes.{Bytes, BytesErr}
 import std.encoding.{u32_encode_be}
 import std.http.h2_connection.{
     H2_CANCEL, H2_DEFAULT_WINDOW, H2_FRAME_WINDOW_UPDATE, H2_PROTOCOL_ERROR,
-    H2ConnectionConfig, H2Error, H2Role, H2StreamState,
+    H2ConnectionConfig, H2Err, H2Error, H2Role, H2StreamState,
     destroy_events, encode_frame, h2_out_of_memory,
 }
 import std.http.h2_stream.{H2BodyError, H2Multiplexer}
@@ -14,6 +14,10 @@ import std.mem.{ArenaMgr}
 import std.sync.{Mutex, SyncErr}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{repeat}
+
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
 
 fn mux_http[T](result: Result[T, H2Error]) -> Result[T, H2BodyError] {
     let value = result catch |error| { return Err(H2BodyError.Connection(error)) }
@@ -356,6 +360,90 @@ fn connection_credit_after_reset() -> Result[void, H2BodyError] {
     return Ok(void)
 }
 
+fn data_oom_keeps_cancel() -> Result[void, H2BodyError] {
+    let arena = ArenaMgr.create(4 * 1024 * 1024)
+    defer arena.destroy()
+    with (mem: arena) {
+        return data_oom_keeps_cancel_scoped()
+    }
+}
+
+fn data_oom_keeps_cancel_scoped() -> Result[void, H2BodyError] {
+    let payload = try mux_bytes(Bytes.from_str("body"))
+    defer payload.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let mut after = 0
+    let mut target_seen = false
+    let mut complete = false
+    while !complete && after < 128 {
+        let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+        let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+        try mux_handshake(client, server)
+        let victim = try mux_open(client, false)
+        let sibling = try mux_open(client, false)
+        let warm_a = try mux_open(client, false)
+        let warm_b = try mux_open(client, false)
+        try mux_flush(client, server)
+        try server.send_headers(victim, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(sibling, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(warm_a, [HeaderField.new(":status", "200")], false)
+        try server.send_headers(warm_b, [HeaderField.new(":status", "200")], false)
+        try mux_flush(server, client)
+        // Keep three unacknowledged DATA entries so the engine's map has room
+        // for the victim without an infallible allocation during the sweep.
+        assert_eq(try server.write(sibling, payload, 0, deadline), 4)
+        assert_eq(try server.write(warm_a, payload, 0, deadline), 4)
+        assert_eq(try server.write(warm_b, payload, 0, deadline), 4)
+        try mux_flush(server, client)
+        assert_eq(try server.write(victim, payload, 0, deadline), 4)
+        try server.reset(victim, H2_CANCEL)
+        let wire = try mux_http(server.take_output())
+        unsafe { keel_rt_audit_oom_arm(after) }
+        let result = client.feed(wire)
+        let hit = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        wire.destroy()
+        match result {
+            Ok(events) => {
+                destroy_events(events)
+                if hit == 0 { complete = true }
+            },
+            Err(error) => {
+                assert_eq(hit, 1)
+                if error.kind == H2Err.OutOfMemory {
+                    let status = try client.status(victim)
+                    if status.state == H2StreamState.Closed {
+                        assert_msg(
+                            status.reset_code == Some(H2_CANCEL),
+                            "later CANCEL survives DATA routing OOM",
+                        )
+                        if status.unread_bytes == 0 {
+                            target_seen = true
+                            let dst = try mux_bytes(Bytes.create())
+                            assert_msg(
+                                mux_reset(client.read(victim, dst, 1, deadline), H2_CANCEL),
+                                "victim observes the applied CANCEL",
+                            )
+                            dst.destroy()
+                            match client.check_body(sibling) {
+                                Err(H2BodyError.Connection(failure)) => {
+                                    assert_eq(failure.kind, H2Err.OutOfMemory)
+                                },
+                                _ => assert_msg(false, "sibling observes the connection OOM"),
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        client.destroy()
+        server.destroy()
+        after += 1
+    }
+    assert_msg(target_seen, "DATA routing OOM keeps a later CANCEL")
+    return Ok(void)
+}
+
 fn main() -> i32 {
     scoped_open() catch |_| {
         assert_msg(false, "stream opened inside temporary memory scope")
@@ -371,6 +459,10 @@ fn main() -> i32 {
     }
     connection_credit_after_reset() catch |_| {
         assert_msg(false, "connection window reset scenario")
+        return 1
+    }
+    data_oom_keeps_cancel() catch |_| {
+        assert_msg(false, "DATA routing OOM preserves a later CANCEL")
         return 1
     }
     println("DWU 097 multiplex PASS")
