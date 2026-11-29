@@ -8,6 +8,7 @@
 
 package std.http.mw_concurrency
 
+import std.collections.{Vec}
 import std.http.{HttpErr, HttpRequest, HttpResponse, HttpServeHandler}
 import std.sync.{Channel, Mutex, SyncErr}
 
@@ -99,17 +100,27 @@ fn releasing_stats(current: ConcurrencyStats) -> ConcurrencyStats {
     }
 }
 
+fn permit_active_word(slot: i64) -> i64 {
+    return slot * 2
+}
+
+fn permit_released_word(slot: i64) -> i64 {
+    return slot * 2 + 1
+}
+
 // Copies share the permit channel and diagnostic counters. The owner destroys
 // the limiter after every permit and waiting acquirer has returned.
 pub struct ConcurrencyLimit {
     limit: i64,
     permits: Channel,
     stats: Mutex[ConcurrencyStats],
+    release_state: Mutex[Vec[i64]],
 }
 
 pub struct Permit {
     limiter: ConcurrencyLimit,
-    released: Mutex[bool],
+    slot: i64,
+    generation: i64,
 }
 
 impl Permit {
@@ -120,16 +131,15 @@ impl Permit {
         // idempotence gate and the bounded token return.
         let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
         defer { unsafe { keel_cancel_shield_leave(previous) } }
-        let already_released = self.released.replace(true)
-        if !already_released {
-            self.limiter.return_permit()
+        if self.limiter.release_slot(self.slot, self.generation) {
+            self.limiter.return_permit(self.slot)
         }
     }
 
     pub fn is_released(self) -> bool {
         let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
         defer { unsafe { keel_cancel_shield_leave(previous) } }
-        return self.released.get()
+        return self.limiter.slot_released(self.slot, self.generation)
     }
 }
 
@@ -139,15 +149,21 @@ impl ConcurrencyLimit {
     pub fn create(max_concurrent: i64) -> ConcurrencyLimit {
         let limit = if max_concurrent > 0 { max_concurrent } else { 1 }
         let permits = Channel.create(limit)
-        let mut remaining = limit
-        while remaining > 0 {
-            match permits.send(1) {
+        let release_words = Vec[i64].with_capacity(limit * 2)
+        let mut release_word = 0
+        while release_word < limit * 2 {
+            release_words.push(0)
+            release_word += 1
+        }
+        let mut slot = 0
+        while slot < limit {
+            match permits.send(slot) {
                 Ok(_) => {},
                 Err(_) => {
                     assert_msg(false, "concurrency permit pool allocation failed")
                 },
             }
-            remaining -= 1
+            slot += 1
         }
         return ConcurrencyLimit {
             limit: limit,
@@ -159,14 +175,34 @@ impl ConcurrencyLimit {
                 rejected: 0,
                 canceled: 0,
             }),
+            release_state: Mutex[Vec[i64]].create(release_words),
         }
     }
 
-    fn make_permit(self) -> Permit {
-        return Permit {
-            limiter: self,
-            released: Mutex[bool].create(false),
-        }
+    fn make_permit(self, slot: i64) -> Permit {
+        let generation = self.release_state.update(|state: Vec[i64]| {
+            let generation = state.index_get(permit_released_word(slot)) + 1
+            let _ = state.set(permit_active_word(slot), generation)
+            return state
+        }).index_get(permit_active_word(slot))
+        return Permit { limiter: self, slot: slot, generation: generation }
+    }
+
+    fn release_slot(self, slot: i64, generation: i64) -> bool {
+        return self.release_state.with_lock(|state: Vec[i64]| {
+            if state.index_get(permit_active_word(slot)) != generation {
+                return false
+            }
+            let _ = state.set(permit_active_word(slot), 0)
+            let _ = state.set(permit_released_word(slot), generation)
+            return true
+        })
+    }
+
+    fn slot_released(self, slot: i64, generation: i64) -> bool {
+        return self.release_state.with_lock(|state: Vec[i64]| {
+            return state.index_get(permit_released_word(slot)) >= generation
+        })
     }
 
     fn update_stats(self, change: fn(ConcurrencyStats) -> ConcurrencyStats) -> void {
@@ -184,9 +220,9 @@ impl ConcurrencyLimit {
     // Non-blocking admission. A missing token is overload, not a wait.
     pub fn try_acquire(self) -> Option[Permit] {
         match self.permits.try_recv() {
-            Some(_) => {
+            Some(slot) => {
                 self.update_stats(admitting_stats)
-                return Some(self.make_permit())
+                return Some(self.make_permit(slot))
             },
             None => {
                 self.update_stats(rejecting_stats)
@@ -199,9 +235,9 @@ impl ConcurrencyLimit {
     // cancellation, so a canceled request does not leak a waiter or a permit.
     pub fn acquire(self) -> Result[Permit, ConcurrencyRejection] {
         match self.permits.try_recv() {
-            Some(_) => {
+            Some(slot) => {
                 self.update_stats(admitting_stats)
-                return Ok(self.make_permit())
+                return Ok(self.make_permit(slot))
             },
             None => {},
         }
@@ -210,9 +246,9 @@ impl ConcurrencyLimit {
         let received = self.permits.recv()
         self.update_stats(left_waiting_stats)
         return match received {
-            Ok(_) => {
+            Ok(slot) => {
                 self.update_stats(admitting_stats)
-                Ok(self.make_permit())
+                Ok(self.make_permit(slot))
             },
             Err(SyncErr.Canceled) => {
                 self.update_stats(canceled_stats)
@@ -223,11 +259,11 @@ impl ConcurrencyLimit {
         }
     }
 
-    fn return_permit(self) -> void {
+    fn return_permit(self, slot: i64) -> void {
         self.update_stats(releasing_stats)
         // The pool never holds more than `limit` tokens, so this buffered
         // return cannot block.
-        match self.permits.send(1) {
+        match self.permits.send(slot) {
             Ok(_) => {},
             Err(SyncErr.Canceled) => {
                 assert_msg(false, "concurrency permit return was canceled")
@@ -349,7 +385,12 @@ impl ConcurrencyLimit {
         assert_msg(current.waiters == 0, "concurrency limiter destroyed with active waiters")
         let permits = self.permits
         let stats = self.stats
+        let release_state = self.release_state.with_lock(|state: Vec[i64]| {
+            return state
+        })
         permits.destroy()
         stats.destroy()
+        self.release_state.destroy()
+        release_state.destroy()
     }
 }
