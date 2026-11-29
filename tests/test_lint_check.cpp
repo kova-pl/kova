@@ -1649,6 +1649,44 @@ void test_stage1_analyzer_arena_cleanup() {
     keel_host_register_stage1_analyzer(nullptr);
 }
 
+void test_stage1_analyzer_trap_cleanup_guard() {
+    static int cleanup_calls = 0;
+    static auto cleanup_reason = KEEL_CLEANUP_NORMAL;
+    struct CleanupGuard {
+        keel_cleanup_node_t node;
+
+        CleanupGuard() {
+            keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER,
+                              [](void*, keel_cleanup_reason_t reason) {
+                                  ++cleanup_calls;
+                                  cleanup_reason = reason;
+                              }, nullptr);
+        }
+
+        ~CleanupGuard() { keel_cleanup_pop(&node); }
+    };
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        const CleanupGuard guard;
+        if (std::string_view(entry) == "trap.keel") {
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer cleanup guard trap");
+        }
+        return R"({"diagnostics":[]})";
+    });
+
+    const auto* caller_cleanup = keel_cleanup_top();
+    const auto trapped = keel::driver::check_with_stage1("trap.keel");
+    require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer cleanup guard trap",
+            "the analyzer trap must return through the cleanup guard");
+    require(keel_cleanup_top() == caller_cleanup && cleanup_calls == 1 &&
+                cleanup_reason == KEEL_CLEANUP_TRAP,
+            "trap recovery must run the cleanup callback once and restore the caller's chain");
+
+    const auto ok = keel::driver::check_with_stage1("ok.keel");
+    keel_host_register_stage1_analyzer(nullptr);
+    require(ok && keel_cleanup_top() == caller_cleanup && cleanup_calls == 1,
+            "a subsequent normal pop must restore the caller's chain without running the callback");
+}
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"watch\"}\n");
@@ -1735,6 +1773,7 @@ int main(int argc, char** argv) {
         test_check_stage1_result();
         test_check_stage1_result_validation();
         test_stage1_analyzer_arena_cleanup();
+        test_stage1_analyzer_trap_cleanup_guard();
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);

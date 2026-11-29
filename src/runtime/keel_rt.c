@@ -110,21 +110,17 @@ void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
     *slot = node;
 }
 
-void keel_cleanup_pop(keel_cleanup_node_t* node) {
-    keel_cleanup_node_t** slot = cleanup_slot();
-    if (!node || *slot != node) keel_rt_fatal_trap("cleanup pop out of order");
-    *slot = node->prev;
-    node->armed = 0;
-}
-
 void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
 
-void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason) {
+static void cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason,
+                              bool allow_detached_pop) {
     keel_cleanup_node_t** slot = cleanup_slot();
     while (*slot != target_top) {
         keel_cleanup_node_t* node = *slot;
         if (!node) keel_rt_fatal_trap("cleanup mark is outside the current chain");
         *slot = node->prev;
+        /* Mark the detached node before its callback can release its storage. */
+        if (allow_detached_pop) node->prev = node;
         bool armed = node->armed;
         node->armed = 0;
         if (armed && node->fn &&
@@ -132,6 +128,10 @@ void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason
             node->fn(node->ctx, reason);
         }
     }
+}
+
+void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason) {
+    cleanup_unwind_to(target_top, reason, false);
 }
 
 typedef struct keel_isolation_frame {
@@ -172,6 +172,21 @@ static keel_scope_stacks_t* current_scopes(void) {
 static keel_isolation_state_t* current_isolation_state(void) {
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
+}
+
+void keel_cleanup_pop(keel_cleanup_node_t* node) {
+    keel_cleanup_node_t** slot = cleanup_slot();
+    if (node && *slot == node) {
+        *slot = node->prev;
+        node->armed = 0;
+        return;
+    }
+    const keel_isolation_frame_t* frame = current_isolation_state()->isolation_top;
+    if (node && frame && frame->trapped && node->prev == node) {
+        node->prev = NULL;
+        return;
+    }
+    keel_rt_fatal_trap("cleanup pop out of order");
 }
 
 const char* keel_rt_last_trap_message(void) {
@@ -390,7 +405,8 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     info.message = state->last_trap;
 
     state->unwinding_trap = true;
-    keel_cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP);
+    cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP,
+                      recover && target->unwind);
     state->unwinding_trap = false;
     if (recover) {
         keel_current_frame()->mem_mgr = target->mem_mgr;
