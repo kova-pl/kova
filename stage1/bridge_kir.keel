@@ -871,7 +871,9 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         inst.operands.push(value)
         return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
     }
-    if op == "bin" && (operand == "++" || llvm_binary_opcode(operand) != "") {
+    let integer_math = op == "intop" && build_one_of(operand,
+        "checked_add|checked_sub|checked_mul|wrapping_add|wrapping_sub|wrapping_mul|saturating_add|saturating_sub|saturating_mul")
+    if integer_math || (op == "bin" && (operand == "++" || llvm_binary_opcode(operand) != "")) {
         let evaluated = bridge_kir_expr(body, block, form, first + 1, depth + 1) orelse { return None }
         if evaluated.block.slot < 0 { return Some(evaluated) }
         block = evaluated.block
@@ -887,10 +889,15 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
             (kind == KIR_T_STRING && (operand == "++" || equality)) || (kind == KIR_T_PTR && equality)
         if !supported || !kir_type_eq(left.ty, right.ty) ||
             body_next(form, next) != end { return None }
-        let inst = KirInstruction { ..kir_instruction(KIR_OP_BINARY), operator: operand }
+        if integer_math && kind != KIR_T_INT { return None }
+        let inst = KirInstruction { ..kir_instruction(if integer_math { KIR_OP_INT } else { KIR_OP_BINARY }), operator: operand }
         inst.operands.push(left)
         inst.operands.push(right)
-        let result = if kir_op_compare(operand) { bridge_kir_type(body.module, "bool") } else { left.ty }
+        let result = if integer_math && str_starts_with(operand, "checked_") {
+            let ty = kir_type(KIR_T_OPTION)
+            ty.args.push(left.ty)
+            kir_intern_type(types, ty)
+        } else if kir_op_compare(operand) { bridge_kir_type(body.module, "bool") } else { left.ty }
         return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: result }) })
     }
     if op != "call" { return None }
