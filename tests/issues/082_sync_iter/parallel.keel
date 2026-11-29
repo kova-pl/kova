@@ -1,0 +1,93 @@
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.sync.{Channel}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+fn options() -> ParOptions {
+    return ParOptions { workers: 4, chunk_size: 3, scratch_bytes: 65536 }
+}
+
+test "parallel chunks mutate disjoint slices and release scratch" {
+    let values: []mut i64 = [1, 2, 3, 4, 5, 6, 7, 8]
+    par_for_each_chunk[i64](values, options(), |chunk| {
+        let temporary = Vec[i64].with_capacity(chunk.len)
+        for index in 0..chunk.len {
+            temporary.push(chunk[index] * 2)
+            chunk[index] = temporary.index_get(index)
+        }
+    }) catch |_| { assert(false); return }
+    for index in 0..values.len { assert_eq(values[index], (index + 1) * 2) }
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
+
+test "parallel writes evacuate strings into the caller arena" {
+    let destination = ArenaMgr.create(65536)
+    defer destination.destroy()
+    let source: []i64 = [1, 2, 3, 4, 5]
+    let output: []mut String = ["", "", "", "", ""]
+    with (mem: destination) {
+        par_map_into[i64, String](source, output, options(), |value| {
+            return "mapped value with arena backing: " ++ fmt_i64(value)
+        }) catch |_| { assert(false); return }
+        par_for_each_chunk[String](output, options(), |chunk| {
+            for index in 0..chunk.len {
+                chunk[index] = chunk[index] ++ "!"
+            }
+        }) catch |_| { assert(false); return }
+    }
+    assert(destination.used() > 0)
+    for index in 0..source.len {
+        assert(output[index] == ("mapped value with arena backing: " ++ fmt_i64(source[index]) ++ "!"))
+    }
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
+
+test "parallel map checks lengths and aliasing" {
+    let slice: []mut i64 = [1, 2, 3, 4]
+    let slot = __alloc_state(sizeof[[]i64]())
+    assert(slot != 0)
+    defer __free_state(slot)
+    let source = unsafe {
+        ptr_store[[]mut i64](slot, 0, slice[0..3])
+        ptr_load[[]i64](slot, 0)
+    }
+    let target = slice[1..4]
+    assert(match par_map_into[i64, i64](source, target, options(), |value| { value }) {
+        Err(ParErr.Overlap) => true,
+        _ => false,
+    })
+    assert(match par_map_into[i64, i64](source, slice, options(), |value| { value }) {
+        Err(ParErr.LengthMismatch) => true,
+        _ => false,
+    })
+    assert_eq(slice[3], 4)
+}
+
+
+test "two chunks can rendezvous before the lexical join" {
+    let jobs: []mut i64 = [1, 2]
+    let handshake = Channel.create(0)
+    defer handshake.destroy()
+    let settings = ParOptions { workers: 2, chunk_size: 1, scratch_bytes: 65536 }
+    par_for_each_chunk[i64](jobs, settings, |chunk| {
+        if chunk[0] == 1 {
+            let ready = select biased {
+                send(handshake, 7) => true,
+                tick(1000) => false,
+            }
+            assert(ready)
+            chunk[0] = 42
+        } else {
+            chunk[0] = select biased {
+                recv(handshake) => |value| { value catch |_| { -1 } },
+                tick(1000) => -1,
+            }
+        }
+    }) catch |_| { assert(false); return }
+    assert_eq(jobs[0], 42)
+    assert_eq(jobs[1], 7)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
