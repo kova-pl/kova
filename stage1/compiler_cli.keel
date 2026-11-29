@@ -29,6 +29,7 @@ import syntax
 import fmt_layout
 import bridge_link
 import compiler_timings
+import compiler_probe
 import frontend_cache
 import driver_analysis
 
@@ -45,9 +46,7 @@ extern "c" fn keel_host_wasm_trace(project: i64, input: String, target: String, 
 extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, target: String, apply: i64, dry_run: i64) -> i64
 extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: String, output: String, object: String,
     opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64,
-    release: i64, linkage: String, linker: String) -> i64
-extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
-    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
+    release: i64, linkage: String, linker: String, probe: String, probe_fields: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
@@ -1136,8 +1135,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         else { prepare_native_libraries(project, index, opts, testing, archive, paths) orelse { return 1 } }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        return unsafe { keel_host_run_probe(project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
-            flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+        return run_compiler_probe(resolved, input, kir, libraries, workspace, opts, testing)
     }
     if str_eq(command, "build") {
         let mut output: String = opts.output
@@ -1180,7 +1178,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
             unsafe { keel_host_observed_build_ex(project, input, kir, output, object_path, opts.opt_level, libraries,
                 flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")),
-                flag(opts.release), opts.linkage, opts.linker) }
+                flag(opts.release), opts.linkage, opts.linker, "", 0) }
         } else if wasm_target(opts.target) {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
@@ -1211,7 +1209,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
             rc = run_native_test(executable, cwd, opts.test_sim,
                 opts.test_seed, opts.test_shrink, opts.track_alloc, opts.sanitize_quarantine)
         } else {
-            rc = run_native_program(executable, opts.args_start, cwd, svec_new())
+            rc = run_native_program(executable, opts.args_start, cwd, svec_new(), -1)
         }
     }
     let _binary: i64 = unsafe { keel_remove_file(executable) }

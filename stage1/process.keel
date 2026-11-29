@@ -4,6 +4,7 @@ import runtime_abi
 import build_step_dag
 
 extern "c" fn kovar_process_run(arguments: *u8, environment: *u8, cwd: String) -> i64
+extern "c" fn keel_host_run_with_stdout(arguments: *u8, environment: *u8, cwd: String, output: i64) -> i64
 extern "c" fn keel_llvm_executable_path() -> String
 
 fn cli_error(message: String) {
@@ -96,7 +97,7 @@ fn restart_sanitized_compiler(argc: i64, command: String, embedded: bool) -> i64
     return status
 }
 
-fn run_native_program(executable: String, args_start: i64, cwd: String, env: i64) -> i64 {
+fn run_native_program(executable: String, args_start: i64, cwd: String, env: i64, output: i64) -> i64 {
     let absolute = if build_absolute(executable) { executable } else { unsafe { keel_path_realpath(executable) } }
     if str_eq(absolute, "") {
         cli_error("cannot resolve executable " ++ executable)
@@ -137,23 +138,29 @@ fn run_native_program(executable: String, args_start: i64, cwd: String, env: i64
         return 1
     }
     let status = unsafe {
-        kovar_process_run(keel_bytes_data(argv.pointers) as *u8, keel_bytes_data(envp.pointers) as *u8, cwd)
+        keel_host_run_with_stdout(keel_bytes_data(argv.pointers) as *u8, keel_bytes_data(envp.pointers) as *u8, cwd, output)
     }
     if status < 0 {
+        if output >= 0 { return -1 }
         cli_error(build_host_error("cannot run " ++ executable))
         return 1
     }
     return if status > 2147483647 { 1 } else { status }
 }
 
-fn run_native_test(executable: String, cwd: String, sim: bool, seed: String, shrink: bool,
-                   track_alloc: String, quarantine: bool) -> i64 {
+fn native_test_environment(sim: bool, seed: String, shrink: bool, track_alloc: String, quarantine: bool) -> i64 {
     let env = svec_new()
     if sim { let _flag = svec_push(env, "KEEL_SIM_ENABLED=1") }
     if !str_eq(seed, "") { let _seed = svec_push(env, "KEEL_SIM_SEED=" ++ seed) }
     if shrink { let _flag = svec_push(env, "KEEL_SIM_SHRINK=1") }
     if !str_eq(track_alloc, "") { let _track = svec_push(env, "KEEL_TRACK_ALLOC=" ++ track_alloc) }
     if quarantine { let _flag = svec_push(env, "KEEL_SANITIZE_QUARANTINE=1") }
+    return env
+}
+
+fn run_native_test(executable: String, cwd: String, sim: bool, seed: String, shrink: bool,
+                   track_alloc: String, quarantine: bool) -> i64 {
+    let env = native_test_environment(sim, seed, shrink, track_alloc, quarantine)
     let capture = build_env("KEEL_TEST_CAPTURE_IDS")
     if !str_eq(capture, "") {
         let image = build_read_file(executable, 9223372036854775807)
@@ -171,5 +178,5 @@ fn run_native_test(executable: String, cwd: String, sim: bool, seed: String, shr
             }
         }
     }
-    return run_native_program(executable, unsafe { keel_argc() }, cwd, env)
+    return run_native_program(executable, unsafe { keel_argc() }, cwd, env, -1)
 }

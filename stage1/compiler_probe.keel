@@ -1,0 +1,110 @@
+package keelc_stage1
+
+import process
+
+// keel_ephemeral_probe_hit_t uses a timestamp, a field count and padding,
+// then sixteen signed 64-bit capture slots.
+const PROBE_HIT_BYTES: i64 = 144
+const PROBE_MAX_HITS: i64 = 1024
+const PROBE_MAX_FIELDS: i64 = 16
+
+fn probe_status(status: String, data: String) {
+    println("{\"schema_version\":1,\"build_id\":null,\"status\":" ++ bmeta_quote(status) ++
+        ",\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"probe_capture\"]},\"data\":" ++ data ++ "}")
+}
+
+fn probe_error(message: String) -> i64 {
+    probe_status("unavailable", "{\"reason\":" ++ bmeta_quote(message) ++ "}")
+    return 1
+}
+
+fn probe_hits(path: String, maximum: i64, fields: i64) -> Option[String] {
+    let bytes = build_read_file(path, PROBE_HIT_BYTES * PROBE_MAX_HITS)
+    if bytes == 0 { return Some("[]") }
+    defer build_bytes_drop(bytes)
+    let address = build_bytes_address(bytes)
+    let out = buf_new()
+    buf_push_byte(out, 91)
+    let count = build_bytes_len(bytes) / PROBE_HIT_BYTES
+    let mut i = 0
+    while i < count && i < maximum {
+        let hit = address + i * PROBE_HIT_BYTES
+        if unsafe { ptr_load[u32](hit, 2) as i64 } != fields { return None }
+        if i != 0 { buf_push_byte(out, 44) }
+        let time = unsafe { ptr_load[i64](hit, 0) }
+        buf_push_str(out, "{\"mono_ns\":" ++ i64_text(time) ++ ",\"values\":[")
+        let mut field = 0
+        while field < fields {
+            if field != 0 { buf_push_byte(out, 44) }
+            buf_push_i64(out, unsafe { ptr_load[i64](hit, 2 + field) })
+            field += 1
+        }
+        buf_push_str(out, "]}")
+        i += 1
+    }
+    buf_push_byte(out, 93)
+    return Some(buf_as_str(out))
+}
+
+fn probe_stdout(path: String) -> String {
+    let data = build_read_file(path, 1048576)
+    if data == 0 { return "\"\"" }
+    defer build_bytes_drop(data)
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let size = build_bytes_len(data)
+    let mut i = 0
+    while i < size {
+        let byte = build_byte(data, i)
+        if byte == 34 || byte == 92 { buf_push_byte(out, 92) }
+        if byte < 32 {
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, build_hex_digit(byte / 16))
+            buf_push_byte(out, build_hex_digit(byte % 16))
+        } else { buf_push_byte(out, byte) }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn run_compiler_probe(resolved: CompilerProject, input: String, kir: String, libraries: String,
+                      workspace: String, opts: CliOptions, testing: bool) -> i64 {
+    let scratch = scratch_directory(workspace)
+    if scratch == "" { return probe_error("cannot allocate probe scratch directory") }
+    defer { let _removed = build_remove_tree(scratch) }
+    let program = build_path(scratch, "program" ++ unsafe { keel_host_executable_suffix() })
+    let object = build_path(scratch, "probe.o")
+    let fields = svec_new()
+    let result = unsafe { keel_host_observed_build_ex(resolved.source.handle, input, kir, program, object,
+        0, libraries, 0, "", 0, 0, 0, "auto", "lld", opts.probe, fields) }
+    if result != 0 {
+        if svec_len(fields) < 2 { return probe_error("cannot read probe link result") }
+        probe_status(svec_get(fields, 0), svec_get(fields, 1))
+        return result
+    }
+    let build_id = svec_get(fields, 0)
+    let maximum = build_uint(svec_get(fields, 1), PROBE_MAX_HITS)
+    let count = build_uint(svec_get(fields, 2), PROBE_MAX_FIELDS)
+    if build_id == "" || maximum < 0 || count < 0 { return probe_error("invalid probe link result") }
+    let hits_path = build_path(scratch, "hits")
+    let stdout_path = build_path(scratch, "stdout")
+    let output = unsafe { keel_host_open(stdout_path, BUILD_HOST_OPEN_EXCLUSIVE_WRITE, 384) }
+    if output < 0 { return probe_error("cannot open process output") }
+    let env = if testing { native_test_environment(opts.test_sim, opts.test_seed, opts.test_shrink,
+        opts.track_alloc, opts.sanitize_quarantine) } else { svec_new() }
+    let _hits = svec_push(env, "KEEL_EPHEMERAL_PROBE_OUT=" ++ hits_path)
+    let first_argument = if testing { unsafe { keel_argc() } } else { opts.args_start }
+    let start = unsafe { keel_monotonic_now_ns() }
+    let status = run_native_program(program, first_argument, resolved.cwd, env, output)
+    let end = unsafe { keel_monotonic_now_ns() }
+    let closed = unsafe { keel_host_close(output) }
+    if status < 0 || closed != 0 { return probe_error("cannot run probe program") }
+    let hits = probe_hits(hits_path, maximum, count) orelse { return probe_error("invalid ephemeral probe record") }
+    println("{\"schema_version\":1,\"build_id\":" ++ bmeta_quote(build_id) ++
+        ",\"status\":\"ok\",\"coverage\":{\"window\":{\"start_mono_ns\":" ++ i64_text(start) ++
+        ",\"end_mono_ns\":" ++ i64_text(end) ++ "},\"shard_epochs\":[],\"dropped\":0,\"missing\":[]}" ++
+        ",\"budget\":{},\"guardrails\":{},\"data\":{\"hits\":" ++ hits ++ ",\"causal_edges\":[],\"correlated\":[]}" ++
+        ",\"cursor\":null,\"process\":{\"exit_code\":" ++ i64_text(status) ++ ",\"output\":" ++ probe_stdout(stdout_path) ++ "}}")
+    return status
+}

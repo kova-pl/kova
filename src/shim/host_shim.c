@@ -1901,18 +1901,23 @@ static int64_t spawn_inherited(const keel_host_spawn_opts_t* opts, const char* c
     return process;
 }
 
-int64_t kovar_process_run(const char* const* argv, const char* const* overrides, const char* cwd) {
+int64_t keel_host_run_with_stdout(const char* const* argv, const char* const* overrides,
+                                  const char* cwd, int64_t stdout_fd) {
     const keel_host_spawn_opts_t opts = {
         .argv = argv,
         .cwd = cwd && *cwd ? cwd : NULL,
         .stdin_fd = KEEL_HOST_INHERIT_FD,
-        .stdout_fd = KEEL_HOST_INHERIT_FD,
+        .stdout_fd = stdout_fd,
         .stderr_fd = KEEL_HOST_INHERIT_FD,
     };
     int64_t child = spawn_inherited(&opts, overrides);
     int64_t status = 0;
     if (child < 0 || wait_process(child, &status, 0) != 0) return -1;
     return status;
+}
+
+int64_t kovar_process_run(const char* const* argv, const char* const* overrides, const char* cwd) {
+    return keel_host_run_with_stdout(argv, overrides, cwd, KEEL_HOST_INHERIT_FD);
 }
 
 int64_t keel_host_getenv(const char* name, char* buf, uint64_t cap, uint64_t* out_len) {

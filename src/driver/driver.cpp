@@ -3886,7 +3886,22 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
 extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
     const char* anchors, int64_t verify_lock, int64_t release_symbols, int64_t release,
-    const char* linkage, const char* linker) {
+    const char* linkage, const char* linker, const char* probe, int64_t probe_fields) {
+    if (probe && *probe) {
+        const auto& project = host_project(handle);
+        const auto result = link_probe_kir({project.root, project.x_dependency}, project.overlay,
+            project.inputs.size(), input, kir, probe, libraries, current_executable_path(nullptr),
+            selected_coro_mode_name(), output, keep_object);
+        const auto push = [probe_fields](const std::string& value) {
+            return keel_svec_push(probe_fields, value.c_str()) >= 0;
+        };
+        if (result.status) {
+            if (!push(result.failure) || !push(result.data)) return 1;
+        } else if (!push(result.build_id) || !push(std::to_string(result.max_hits)) || !push(std::to_string(result.fields))) {
+            return 1;
+        }
+        return result.status;
+    }
     const auto mode = build::parse_linkage_mode(linkage);
     const auto selected = build::parse_native_linker(linker);
     if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
@@ -3915,7 +3930,7 @@ extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, c
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
     const char* anchors, int64_t verify_lock, int64_t release_symbols) {
     return keel_host_observed_build_ex(handle, input, kir, output, keep_object, opt, libraries, self_link,
-                                      anchors, verify_lock, release_symbols, 0, "auto", "lld");
+                                      anchors, verify_lock, release_symbols, 0, "auto", "lld", "", 0);
 }
 
 extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,

@@ -780,16 +780,14 @@ void print_probe_status(std::string_view status, std::string_view data) {
               << data << "}\n";
 }
 
-int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
-                      std::size_t input_count, const char* input, const char* kir, const char* text,
-                      const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                      const RunProbeProgram& run) {
+ProbeLinkResult link_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
+                              std::size_t input_count, const char* input, const char* kir, const char* text,
+                              const char* libraries, const std::string& compiler, std::string_view coro_mode,
+                              const std::string& executable, const std::string& object) {
     try {
         const auto spec = build::parse_ephemeral_probe(text);
-        if (!spec) {
-            print_probe_status("denied", R"({"reason":"invalid probe specification"})");
-            return 2;
-        }
+        if (!spec)
+            return {.status = 2, .failure = "denied", .data = R"({"reason":"invalid probe specification"})"};
         if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
         const auto snapshot = observation_snapshot(input, &overlay);
         const auto semantic = common::JsonReader(snapshot).read();
@@ -830,15 +828,9 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
         const auto shadow = build::plan_ephemeral_probe_shadow(root, resolution, 1, toolchain);
         if (!shadow) {
             const auto status = resolution.status() == build::ProbeStatus::denied ? "denied" : "unavailable";
-            print_probe_status(status, resolution.json());
-            return 1;
+            return {.status = 1, .failure = status, .data = resolution.json()};
         }
 
-        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-probe-");
-        const auto object = (scratch.path / "probe.o").string();
-        const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
-        const auto hits_path = (scratch.path / "hits").string();
-        const auto stdout_path = (scratch.path / "stdout").string();
         const codegen::EphemeralProbeOptions probe{shadow->site().symbol, &*spec, std::move(bound.front().arguments)};
         const codegen::CodegenOptions options{.opt_level = 0, .enable_cgu_cache = false, .verify_llvm = true,
             .contracts = &contracts, .ephemeral_probe = &probe};
@@ -856,20 +848,44 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
 #endif
         if (!codegen::LlvmBackend::link_executable(shadow->object_path().string(), executable, error, link, options))
             throw std::runtime_error(error);
+        auto build_id = codegen::executable_build_id(executable);
+        if (build_id.empty()) build_id = "blake3:" + build::blake3_hex(read_wasm_input(executable));
+        return {.build_id = std::move(build_id), .max_hits = spec->max_hits(),
+                .fields = static_cast<unsigned>(spec->capture().size())};
+    } catch (const std::exception& error) {
+        return {.status = 1, .failure = "unavailable", .data = "{\"reason\":" + json_string(error.what()) + "}"};
+    }
+}
+
+// The bootstrap seed still uses the callback-based probe runner.
+int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
+                      std::size_t input_count, const char* input, const char* kir, const char* text,
+                      const char* libraries, const std::string& compiler, std::string_view coro_mode,
+                      const RunProbeProgram& run) {
+    try {
+        const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-probe-");
+        const auto object = (scratch.path / "probe.o").string();
+        const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
+        const auto result = link_probe_kir(project, overlay, input_count, input, kir, text, libraries,
+                                           compiler, coro_mode, executable, object);
+        if (result.status) {
+            print_probe_status(result.failure, result.data);
+            return result.status;
+        }
+        const auto hits_path = (scratch.path / "hits").string();
+        const auto stdout_path = (scratch.path / "stdout").string();
         const auto start = keel_monotonic_now_ns();
         const auto status = run(executable, hits_path, stdout_path);
         const auto end = keel_monotonic_now_ns();
-        auto build_id = codegen::executable_build_id(executable);
-        if (build_id.empty()) build_id = "blake3:" + build::blake3_hex(read_wasm_input(executable));
-        build::EphemeralProbeRecorder<KEEL_EPHEMERAL_PROBE_HITS> recorder(spec->max_hits());
+        build::EphemeralProbeRecorder<KEEL_EPHEMERAL_PROBE_HITS> recorder(result.max_hits);
         std::ifstream hits(hits_path, std::ios::binary);
         keel_ephemeral_probe_hit_t hit{};
         while (hits.read(reinterpret_cast<char*>(&hit), sizeof(hit))) {
-            if (hit.count != spec->capture().size() || hit.count > KEEL_EPHEMERAL_PROBE_FIELDS)
+            if (hit.count != result.fields || hit.count > KEEL_EPHEMERAL_PROBE_FIELDS)
                 throw std::runtime_error("invalid ephemeral probe record");
             if (!recorder.record(hit.mono_ns, std::span(hit.values).first(hit.count))) break;
         }
-        auto report = recorder.json(build_id, start, end);
+        auto report = recorder.json(result.build_id, start, end);
         report.pop_back();
         std::cout << report << ",\"process\":{\"exit_code\":" << status << ",\"output\":"
                   << json_string(read_binary_file(stdout_path, 1024 * 1024)) << "}}\n";
