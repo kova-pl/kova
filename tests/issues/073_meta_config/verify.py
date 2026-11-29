@@ -46,6 +46,12 @@ def verify_inspect(keelc, env, temporary):
     assert member("Settings", "deserialize", "network")["flatten"]
     assert member("Settings", "deserialize", "port")["custom_decoder"]
     assert types["Port"]["serialize"]["kind"] == "transparent"
+    port_read = types["Port"]["deserialize"]
+    assert port_read["kind"] == "transparent"
+    port_member = port_read["members"][0]
+    assert "aliases" not in port_member
+    assert "required" not in port_member
+    assert "default" not in port_member
     assert types["Mode"]["serialize"]["tag_index"] == 0
     assert member("Mode", "deserialize", "Active")["aliases"] == ["on"]
     assert types["Settings"]["serialize"]["has_unreflected_members"]
@@ -138,6 +144,161 @@ fn main() {
     assert fields[1]["default"] == "[REDACTED]"
     assert types["Choice"]["deserialize"]["members"][0]["aliases"] == ["old"]
 
+    derived_producer = temporary / "derived_producer.keel"
+    derived_producer.write_text("""
+package published_json
+
+@derive(Json)
+pub struct PublishedJson {
+    @json(rename: "count", aliases: ["old_count"]) pub value: i64 = 7,
+    pub label: String = "ok",
+}
+""")
+    derived_header = run([keelc, "check", derived_producer, "--emit-bmeta"], env).stdout
+    (temporary / "published_json.bmeta").write_text(derived_header)
+    flatten = temporary / "flatten_consumer.keel"
+    flatten.write_text("""
+package flatten_client
+
+import published_json
+
+@derive(Json)
+pub struct Envelope {
+    @json(flatten: true) pub published: PublishedJson,
+    pub extra: String = "ok",
+}
+
+fn main() {}
+""")
+    run([keelc, "check", flatten], env)
+
+    private_producer = temporary / "private_producer.keel"
+    private_producer.write_text("""
+package published_private
+
+@derive(Json)
+pub struct Hidden {
+    pub visible: i64 = 1,
+    hidden: i64 = 2,
+}
+""")
+    private_header = run([keelc, "check", private_producer, "--emit-bmeta"], env).stdout
+    (temporary / "published_private.bmeta").write_text(private_header)
+    private_consumer = temporary / "private_flatten.keel"
+    private_consumer.write_text("""
+package private_client
+
+import published_private
+
+@derive(Json)
+pub struct Envelope {
+    @json(flatten: true) pub hidden: Hidden,
+}
+
+fn main() {}
+""")
+    rejected = run([keelc, "check", private_consumer], env, check=False)
+    assert rejected.returncode and "E0827" in rejected.stderr
+
+
+def verify_config_diagnostics(keelc, env, temporary):
+    ambiguous_sources = {
+        "ambiguous_env.keel": """
+package ambiguous_env
+
+import std.config
+
+pub struct Nested { pub port: i64 }
+pub struct Options { pub server_port: i64, pub server: Nested }
+
+fn main() {
+    let empty = ConfigLayer.create()
+    let loaded = load[Options](resolve(empty, empty, empty, empty))
+    match loaded {
+        Ok(value) => println(value.effective_json()),
+        Err(error) => println(error.reason),
+    }
+}
+""",
+        "ambiguous_alias.keel": """
+package ambiguous_alias
+
+import std.config
+
+pub struct Options {
+    @json(aliases: ["server_port"]) pub port: i64,
+    pub server_port: i64,
+}
+
+fn main() {
+    let empty = ConfigLayer.create()
+    let loaded = load[Options](resolve(empty, empty, empty, empty))
+    match loaded {
+        Ok(value) => println(value.effective_json()),
+        Err(error) => println(error.reason),
+    }
+}
+""",
+        "ambiguous_flatten.keel": """
+package ambiguous_flatten
+
+import std.config
+
+pub struct Inner {
+    @json(rename: "server-port") pub port: i64,
+}
+
+pub struct Options {
+    @json(flatten: true) pub inner: Inner,
+    pub server_port: i64,
+}
+
+fn main() {
+    let empty = ConfigLayer.create()
+    let loaded = load[Options](resolve(empty, empty, empty, empty))
+    match loaded {
+        Ok(value) => println(value.effective_json()),
+        Err(error) => println(error.reason),
+    }
+}
+""",
+    }
+    for name, source in ambiguous_sources.items():
+        ambiguous = temporary / name
+        ambiguous.write_text(source)
+        failed = run([keelc, "check", ambiguous], env, check=False)
+        assert failed.returncode, failed
+        assert "E0828" in failed.stderr and "APP_SERVER_PORT" in failed.stderr, failed.stderr
+
+    root_decoder = temporary / "root_decoder.keel"
+    root_decoder.write_text("""
+package root_decoder
+
+import std.config
+
+@derive(Json)
+@json(decoder: "decode")
+pub struct Root { pub value: i64 }
+
+impl Root {
+    pub fn decode(raw: String) -> Result[Root, String] {
+        return Ok(Root { value: 1 })
+    }
+}
+
+fn main() {
+    let empty = ConfigLayer.create()
+    let loaded = load[Root](resolve(empty, empty, empty, empty))
+    match loaded {
+        Ok(value) => println(value.effective_json()),
+        Err(error) => println(error.reason),
+    }
+}
+""")
+    failed = run([keelc, "check", root_decoder], env, check=False)
+    assert failed.returncode, failed
+    assert "E0828" in failed.stderr and "type-level @json decoder" in failed.stderr, failed.stderr
+
 
 
 def section_sizes(size, artifact, env):
@@ -209,6 +370,7 @@ def main():
         temporary = Path(directory)
         verify_inspect(keelc, env, temporary)
         verify_metadata_import(keelc, env, temporary)
+        verify_config_diagnostics(keelc, env, temporary)
         verify_footprint(keelc, args.llvm_size, env, temporary)
 
 
