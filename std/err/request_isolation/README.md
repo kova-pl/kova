@@ -54,6 +54,11 @@ decision, `request_isolate` returns `Canceled` for any handler result. Request
 isolation samples the sticky execution bit and inherited task-scope
 cancellation even while a cancel shield is active.
 
+`RequestScope.canceled_reason_with(caller)` exposes the same cancellation
+precedence as a read-only sample. It does not record another isolation
+outcome, so middleware can honor cancellation observed after a boundary has
+already committed an outcome.
+
 The success payload `T` is discarded when cancellation wins. Keep owning
 resources in handler `defer`/`errdefer` cleanup and return only plain
 `ModeCrossing` values from the handler.
