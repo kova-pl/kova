@@ -135,7 +135,9 @@ pub struct Xxh3State {
     buffered: i64,
     stripes: i64,
     tail: [64]u8,
-    long_mode: bool,
+    // Sticky long-mode marker: total_len wraps modulo 2^64, but the
+    // accumulator must keep using the long-input digest path.
+    seen_long: bool,
 }
 
 impl Xxh3State {
@@ -156,7 +158,7 @@ impl Xxh3State {
             buffered: 0,
             stripes: 0,
             tail: [0 as u8; 64],
-            long_mode: false,
+            seen_long: false,
         }
         if seed != 0 {
             state.derive_secret()
@@ -175,7 +177,7 @@ impl Xxh3State {
     pub fn for_test_with_total_len(total_len: u64) -> Xxh3State {
         let mut state = Xxh3State.new()
         state.total_len = total_len
-        state.long_mode = total_len > (XXH3_MIDSIZE_MAX as u64)
+        state.seen_long = total_len > (XXH3_MIDSIZE_MAX as u64)
         return state
     }
 
@@ -559,12 +561,12 @@ impl Xxh3State {
         self.total_len = self.total_len.wrapping_add(length as u64)
         self.update_tail(input)
 
-        if !self.long_mode {
+        if !self.seen_long {
             if self.total_len <= (XXH3_MIDSIZE_MAX as u64) {
                 self.append_short(input)
                 return
             }
-            self.long_mode = true
+            self.seen_long = true
         }
 
         let mut offset: i64 = 0
@@ -622,7 +624,7 @@ impl Xxh3State {
     // Digest the hashed prefix without modifying this state.
     // Non-cryptographic; see the module documentation.
     pub fn digest64(self) -> u64 {
-        if self.total_len > (XXH3_MIDSIZE_MAX as u64) {
+        if self.seen_long || self.total_len > (XXH3_MIDSIZE_MAX as u64) {
             let acc = self.final_acc()
             let start = self.total_len.wrapping_mul(XXH3_PRIME64_1)
             return self.merge_accs(acc, 11, start)
@@ -651,7 +653,7 @@ impl Xxh3State {
     // Digest both canonical halves without modifying this state.
     // Non-cryptographic; see the module documentation.
     pub fn digest128(self) -> Xxh3Hash128 {
-        if self.total_len > (XXH3_MIDSIZE_MAX as u64) {
+        if self.seen_long || self.total_len > (XXH3_MIDSIZE_MAX as u64) {
             let acc = self.final_acc()
             let length = self.total_len
             let low = self.merge_accs(
