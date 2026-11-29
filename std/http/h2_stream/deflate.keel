@@ -1,0 +1,278 @@
+//! HTTP deflate content coding (RFC 1950 framing around bounded RFC 1951).
+package std.http.h2_stream.deflate
+
+import std.bytes.{Bytes}
+import std.compress.bounded_stream.deflate_stream.{
+    BoundedError, BoundedLimits, DeflateReader, DeflateWriter,
+}
+import std.encoding.{ByteString}
+import std.http.h2_stream.content.{
+    H2BodyDecoder, H2BodyEncoder, H2CodingError, H2DecodedBody, H2EncodedBody,
+}
+import std.http.h2_stream.{H2Multiplexer}
+
+const ZLIB_HEADER: i64 = 0x7801
+const ZLIB_OVERHEAD: i64 = 6
+const ADLER_MODULUS: i64 = 65521
+
+struct H2Adler32 {
+    a: i64,
+    b: i64,
+}
+
+impl H2Adler32 {
+    fn create() -> H2Adler32 { return H2Adler32 { a: 1, b: 0 } }
+
+    fn append(mut self, input: ByteString) -> void {
+        let mut index = 0
+        while index < input.len() {
+            self.a = (self.a + ((input.at(index) orelse 0) as i64)) % ADLER_MODULUS
+            self.b = (self.b + self.a) % ADLER_MODULUS
+            index += 1
+        }
+    }
+
+    fn value(self) -> i64 { return (self.b << 16) | self.a }
+}
+
+fn h2_deflate_error(error: BoundedError) -> H2CodingError {
+    return match error {
+        BoundedError.InvalidLimit => H2CodingError.InvalidLimit,
+        BoundedError.InvalidArgument => H2CodingError.InvalidArgument,
+        BoundedError.AllocationFailed => H2CodingError.OutOfMemory,
+        BoundedError.CompressedLimitExceeded | BoundedError.ExpandedLimitExceeded |
+        BoundedError.ExpansionRatioExceeded | BoundedError.WindowLimitExceeded |
+        BoundedError.ChunkLimitExceeded => H2CodingError.LimitExceeded,
+        BoundedError.NotFinished | BoundedError.AlreadyFinished |
+        BoundedError.Closed | BoundedError.Cancelled => H2CodingError.InvalidState,
+        _ => H2CodingError.Malformed,
+    }
+}
+
+fn h2_zlib_field(
+    dst: Bytes, value: i64, width: i64, offset: i64, max_bytes: i64,
+) -> Result[i64, H2CodingError] {
+    let remaining = width - offset
+    let count = if remaining < max_bytes { remaining } else { max_bytes }
+    dst.reserve(count) catch |_| { return Err(H2CodingError.OutOfMemory) }
+    let mut index = 0
+    while index < count {
+        let shift = (width - offset - index - 1) * 8
+        dst.push_byte(((value >> shift) & 255) as u8) catch |_| {
+            return Err(H2CodingError.OutOfMemory)
+        }
+        index += 1
+    }
+    return Ok(count)
+}
+
+@unique
+pub struct H2DeflateEncoder {
+    codec: DeflateWriter,
+    checksum: H2Adler32,
+    header_offset: i64,
+    trailer_offset: i64,
+}
+
+impl H2BodyEncoder for H2DeflateEncoder {
+    pub fn encode_push(mut self, input: ByteString) -> Result[void, H2CodingError] {
+        self.codec.write(input) catch |error| { return Err(h2_deflate_error(error)) }
+        self.checksum.append(input)
+        return Ok(void)
+    }
+
+    pub fn encode_finish(mut self) -> Result[void, H2CodingError] {
+        self.codec.finish() catch |error| { return Err(h2_deflate_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn encode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError] {
+        if max_bytes < 0 { return Err(H2CodingError.InvalidArgument) }
+        if !self.codec.is_finished() { return Err(H2CodingError.InvalidState) }
+        if self.header_offset < 2 {
+            let count = try h2_zlib_field(dst, ZLIB_HEADER, 2, self.header_offset, max_bytes)
+            self.header_offset += count
+            return Ok(count)
+        }
+        let raw = self.codec.read(dst, max_bytes) catch |error| {
+            return Err(h2_deflate_error(error))
+        }
+        if raw > 0 { return Ok(raw) }
+        let count = try h2_zlib_field(dst, self.checksum.value(), 4, self.trailer_offset, max_bytes)
+        self.trailer_offset += count
+        return Ok(count)
+    }
+
+    pub fn encode_cancel(mut self) -> void { self.codec.cancel() }
+
+    pub fn encode_close(move self) -> void {
+        let H2DeflateEncoder { codec: move codec,..} = move self
+        codec.close()
+    }
+}
+
+fn h2_zlib_raw_limits(mut limits: BoundedLimits) -> Result[BoundedLimits, H2CodingError] {
+    limits.validate() catch |error| { return Err(h2_deflate_error(error)) }
+    if limits.max_compressed_bytes < ZLIB_OVERHEAD { return Err(H2CodingError.LimitExceeded) }
+    limits.max_compressed_bytes -= ZLIB_OVERHEAD
+    return Ok(limits)
+}
+
+fn h2_decode_zlib(input: Bytes, limits: BoundedLimits) -> Result[Bytes, H2CodingError] {
+    let length = input.len()
+    if length < ZLIB_OVERHEAD { return Err(H2CodingError.Malformed) }
+    let cmf = (input.at(0) orelse 0) as i64
+    let flags = (input.at(1) orelse 0) as i64
+    let window_bits = (cmf >> 4) + 8
+    if (cmf & 15) != 8 || window_bits > 15 || (flags & 32) != 0 ||
+    ((cmf << 8) | flags) % 31 != 0 {
+        return Err(H2CodingError.Malformed)
+    }
+
+    let mut raw_limits = try h2_zlib_raw_limits(limits)
+    let window = 1 << window_bits
+    if window < raw_limits.max_window_bytes { raw_limits.max_window_bytes = window }
+    raw_limits.max_expanded_bytes = limits.expansion_allowance(length)
+    raw_limits.max_expansion_ratio = 0
+    let mut codec = DeflateReader.create(raw_limits) catch |error| {
+        return Err(h2_deflate_error(error))
+    }
+    defer codec.close()
+    let chunk_limit = if limits.max_chunk_bytes > 0 && limits.max_chunk_bytes < 16384 {
+        limits.max_chunk_bytes
+    } else {
+        16384
+    }
+    let trailer = length - 4
+    let mut offset = 2
+    while offset < trailer {
+        let end = if trailer - offset < chunk_limit { trailer } else { offset + chunk_limit }
+        let chunk = input.slice(offset, end) catch |_| { return Err(H2CodingError.OutOfMemory) }
+        defer chunk.destroy()
+        codec.feed(ByteString.from_bytes(chunk)) catch |error| {
+            return Err(h2_deflate_error(error))
+        }
+        offset = end
+    }
+    codec.finish_input() catch |error| { return Err(h2_deflate_error(error)) }
+    let output = Bytes.owned_with_capacity(codec.expanded_bytes()) catch |_| {
+        return Err(H2CodingError.OutOfMemory)
+    }
+    let _ = codec.read(output, codec.expanded_bytes()) catch |error| {
+        output.destroy()
+        return Err(h2_deflate_error(error))
+    }
+    let mut expected = 0
+    while offset < length {
+        expected = (expected << 8) | ((input.at(offset) orelse 0) as i64)
+        offset += 1
+    }
+    let mut checksum = H2Adler32.create()
+    checksum.append(ByteString.from_bytes(output))
+    if checksum.value() != expected {
+        output.destroy()
+        return Err(H2CodingError.Malformed)
+    }
+    return Ok(output)
+}
+
+@unique
+pub struct H2DeflateDecoder {
+    input: Option[Bytes],
+    output: Option[Bytes],
+    limits: BoundedLimits,
+    cursor: i64,
+    failure: Option[H2CodingError],
+}
+
+impl H2DeflateDecoder {
+    fn fail(mut self, error: H2CodingError) -> H2CodingError {
+        self.decode_cancel()
+        self.failure = Some(error)
+        return error
+    }
+}
+
+impl H2BodyDecoder for H2DeflateDecoder {
+    pub fn decode_push(mut self, chunk: Bytes) -> Result[void, H2CodingError] {
+        if let Some(error) = self.failure { return Err(error) }
+        let input = self.input orelse { return Err(H2CodingError.InvalidState) }
+        if chunk.len() > self.limits.max_compressed_bytes - input.len() {
+            return Err(self.fail(H2CodingError.LimitExceeded))
+        }
+        input.append_bytes(chunk) catch |_| { return Err(self.fail(H2CodingError.OutOfMemory)) }
+        return Ok(void)
+    }
+
+    pub fn decode_finish(mut self) -> Result[void, H2CodingError] {
+        if let Some(error) = self.failure { return Err(error) }
+        let input = self.input orelse { return Err(H2CodingError.InvalidState) }
+        let output = h2_decode_zlib(input, self.limits) catch |error| {
+            return Err(self.fail(error))
+        }
+        input.destroy()
+        self.input = None
+        self.output = Some(output)
+        return Ok(void)
+    }
+
+    pub fn decode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError] {
+        if max_bytes < 0 { return Err(H2CodingError.InvalidArgument) }
+        if let Some(error) = self.failure { return Err(error) }
+        let output = self.output orelse { return Err(H2CodingError.InvalidState) }
+        let remaining = output.len() - self.cursor
+        let count = if remaining < max_bytes { remaining } else { max_bytes }
+        if count == 0 { return Ok(0) }
+        let chunk = output.slice(self.cursor, self.cursor + count) catch |_| {
+            return Err(H2CodingError.OutOfMemory)
+        }
+        defer chunk.destroy()
+        dst.append_bytes(chunk) catch |_| { return Err(H2CodingError.OutOfMemory) }
+        self.cursor += count
+        return Ok(count)
+    }
+
+    pub fn decode_cancel(mut self) -> void {
+        if let Some(input) = self.input { input.destroy() }
+        if let Some(output) = self.output { output.destroy() }
+        self.input = None
+        self.output = None
+    }
+
+    pub fn decode_close(move self) -> void {
+        let H2DeflateDecoder { input: input, output: output,..} = move self
+        if let Some(bytes) = input { bytes.destroy() }
+        if let Some(bytes) = output { bytes.destroy() }
+    }
+}
+
+pub type H2DeflateWriter = H2EncodedBody[H2DeflateEncoder]
+pub type H2DeflateReader = H2DecodedBody[H2DeflateDecoder]
+
+pub fn deflate_body_writer(
+    mux: H2Multiplexer, stream_id: i64, limits: BoundedLimits,
+) -> Result[H2DeflateWriter, H2CodingError] {
+    let codec = DeflateWriter.create(try h2_zlib_raw_limits(limits)) catch |error| {
+        return Err(h2_deflate_error(error))
+    }
+    let encoder = H2DeflateEncoder {
+        codec: move codec, checksum: H2Adler32.create(), header_offset: 0, trailer_offset: 0,
+    }
+    return H2EncodedBody[H2DeflateEncoder].create(mux, stream_id, move encoder)
+}
+
+pub fn deflate_body_reader(
+    mux: H2Multiplexer, stream_id: i64, limits: BoundedLimits,
+) -> Result[H2DeflateReader, H2CodingError] {
+    let _ = try h2_zlib_raw_limits(limits)
+    let input = Bytes.owned_with_capacity(0) catch |_| { return Err(H2CodingError.OutOfMemory) }
+    let decoder = H2DeflateDecoder {
+        input: Some(input), output: None, limits: limits, cursor: 0, failure: None,
+    }
+    return Ok(H2DecodedBody[H2DeflateDecoder].create(
+        mux,
+        stream_id,
+        move decoder,
+        limits.max_chunk_bytes,
+    ))
+}

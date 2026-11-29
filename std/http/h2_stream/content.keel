@@ -138,6 +138,7 @@ pub struct H2DecodedBody[R] {
     stream_id: i64,
     input_chunk: i64,
     decoded: bool,
+    failure: Option[H2CodingError],
 }
 
 impl[R: H2BodyDecoder] H2DecodedBody[R] {
@@ -150,7 +151,12 @@ impl[R: H2BodyDecoder] H2DecodedBody[R] {
             H2_CODING_CHUNK
         }
         return H2DecodedBody[R] {
-            codec: move codec, mux: mux, stream_id: stream_id, input_chunk: chunk, decoded: false,
+            codec: move codec,
+            mux: mux,
+            stream_id: stream_id,
+            input_chunk: chunk,
+            decoded: false,
+            failure: None,
         }
     }
 
@@ -184,11 +190,13 @@ impl[R: H2BodyDecoder] H2DecodedBody[R] {
             try self.check()
             if got == 0 { break }
             self.codec.decode_push(input) catch |error| {
+                self.failure = Some(error)
                 try self.check()
                 return Err(error)
             }
         }
         self.codec.decode_finish() catch |error| {
+            self.failure = Some(error)
             try self.check()
             return Err(error)
         }
@@ -206,10 +214,12 @@ impl[R: H2BodyDecoder] H2DecodedBody[R] {
     ) -> Result[i64, H2CodingError] {
         if max_bytes <= 0 { return Err(H2CodingError.InvalidArgument) }
         try self.check()
+        if let Some(error) = self.failure { return Err(error) }
         if !self.decoded { try self.receive(deadline_ns) }
         let previous = dst.len()
         let count = self.codec.decode_read(dst, max_bytes) catch |error| {
             dst.set_len(previous)
+            self.failure = Some(error)
             try self.check()
             return Err(error)
         }

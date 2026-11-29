@@ -50,3 +50,18 @@ the encoded input it has accepted, and a timed-out writer can resume
 their codec state, and surfaces the original HTTP/2 error code. Codec calls
 run synchronously outside the connection gate and check for reset between
 steps. Close each adapter after its final operation.
+
+## Bounded deflate
+
+Import `std.http.h2_stream.deflate` to use `deflate_body_writer` and
+`deflate_body_reader` with the limits from
+`std.compress.bounded_stream.deflate_stream`. The HTTP content coding wraps
+the raw Deflate stream in a zlib header and Adler-32 trailer. The compressed
+limit includes that framing. The reader checks the zlib window and checksum
+before delivering expanded bytes. A codec error leaves the stream available
+for the application to send an error response or reset it to discard unread
+DATA.
+
+The bounded gzip codec supports stored Deflate blocks. The bootstrap compiler
+requires the gzip and deflate adapters to be imported in separate compilation
+units because their underlying bounded packages export the same type names.

@@ -1,0 +1,224 @@
+package dwu_097_deflate
+
+import std.bytes.{Bytes, BytesErr}
+import std.compress.bounded_stream.deflate_stream.{BoundedLimits}
+import std.encoding.{ByteString, hex_decode}
+import std.http.h2_connection.{
+    H2_CANCEL, H2_DEFAULT_WINDOW, H2ConnectionConfig, H2Error, H2Role, destroy_events,
+}
+import std.http.h2_stream.content.{H2CodingError}
+import std.http.h2_stream.deflate.{deflate_body_reader, deflate_body_writer}
+import std.http.h2_stream.{H2BodyError, H2Multiplexer}
+import std.http.hpack.{HeaderField}
+import std.sync.{SyncErr}
+import std.task.{monotonic_now_ns}
+
+fn deflate_http[T](result: Result[T, H2Error]) -> Result[T, H2CodingError] {
+    let value = result catch |error| { return Err(H2CodingError.Body(H2BodyError.Connection(error))) }
+    return Ok(value)
+}
+
+fn deflate_bytes[T](result: Result[T, BytesErr]) -> Result[T, H2CodingError] {
+    let value = result catch |_| { return Err(H2CodingError.OutOfMemory) }
+    return Ok(value)
+}
+
+fn deflate_stream[T](result: Result[T, H2BodyError]) -> Result[T, H2CodingError] {
+    let value = result catch |error| { return Err(H2CodingError.Body(error)) }
+    return Ok(value)
+}
+
+fn deflate_stream_void(result: Result[void, H2BodyError]) -> Result[void, H2CodingError] {
+    result catch |error| { return Err(H2CodingError.Body(error)) }
+    return Ok(void)
+}
+
+fn deflate_flush(sender: H2Multiplexer, receiver: H2Multiplexer) -> Result[void, H2CodingError] {
+    let wire = try deflate_http(sender.take_output())
+    defer wire.destroy()
+    if wire.len() > 0 {
+        destroy_events(try deflate_http(receiver.feed(wire)))
+    }
+    return Ok(void)
+}
+
+fn deflate_handshake(client: H2Multiplexer, server: H2Multiplexer) -> Result[void, H2CodingError] {
+    try deflate_flush(client, server)
+    try deflate_flush(server, client)
+    try deflate_flush(client, server)
+    return Ok(void)
+}
+
+fn deflate_request(client: H2Multiplexer, end_stream: bool) -> Result[i64, H2CodingError] {
+    return deflate_http(client.open([
+        HeaderField.new(":method", "POST"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", "/"),
+        HeaderField.new("content-encoding", "deflate"),
+    ], end_stream,
+    ))
+}
+
+fn deflate_timeout(error: H2CodingError) -> bool {
+    return match error {
+        H2CodingError.Body(H2BodyError.Wait(SyncErr.TimedOut)) => true,
+        _ => false,
+    }
+}
+
+fn deflate_retry() -> Result[void, H2CodingError] {
+    let cfg = H2ConnectionConfig.defaults(H2Role.Server)
+    let server = try deflate_http(H2Multiplexer.create(cfg.with_local_settings(
+        cfg.local_settings.with_initial_window_size(4),
+    )))
+    defer server.destroy()
+    let client = try deflate_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    try deflate_handshake(client, server)
+    let stream = try deflate_request(client, false)
+    try deflate_flush(client, server)
+
+    let mut limits = BoundedLimits.new()
+    limits.max_chunk_bytes = 2
+    let mut reader = try deflate_body_reader(server, stream, limits)
+    defer reader.close()
+    let mut writer = try deflate_body_writer(client, stream, BoundedLimits.new())
+    defer writer.close()
+    try writer.write(ByteString.from_str("first "))
+    try writer.write(ByteString.from_str("and second chunks"))
+
+    let dst = try deflate_bytes(Bytes.create())
+    defer dst.destroy()
+    let mut send_finished = false
+    let mut received = 0
+    let mut waits = 0
+    while received == 0 {
+        assert_msg(waits < 20, "deflate must finish after window credit returns")
+        if !send_finished {
+            match writer.finish(monotonic_now_ns() + 1000000) {
+                Ok(_) => { send_finished = true },
+                Err(error) => { if !deflate_timeout(error) { return Err(error) } },
+            }
+        }
+        try deflate_flush(client, server)
+        match reader.read(dst, 7, monotonic_now_ns() + 1000000) {
+            Ok(count) => { received = count },
+            Err(error) => {
+                if !deflate_timeout(error) { return Err(error) }
+                waits += 1
+                assert_eq(dst.len(), 0)
+            },
+        }
+        try deflate_flush(server, client)
+    }
+    assert_msg(send_finished && waits > 1, "both codec operations resumed after window waits")
+    let deadline = monotonic_now_ns() + 1000000000
+    while (try reader.read(dst, 7, deadline)) > 0 {}
+    let expected = try deflate_bytes(Bytes.from_str("first and second chunks"))
+    defer expected.destroy()
+    assert_msg(dst.eq(expected), "retries preserve exactly one compressed stream")
+    assert_eq(client.connection_send_window(), H2_DEFAULT_WINDOW)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW)
+
+    try deflate_stream_void(server.reset(stream, H2_CANCEL))
+    try deflate_flush(server, client)
+    match reader.read(dst, 7, deadline) {
+        Err(H2CodingError.Body(H2BodyError.Reset(H2_CANCEL))) => {},
+        _ => assert_msg(false, "reset also invalidates decoded output"),
+    }
+    match writer.finish(deadline) {
+        Err(H2CodingError.Body(H2BodyError.Reset(H2_CANCEL))) => {},
+        _ => assert_msg(false, "reset invalidates a completed encoder on a half-closed stream"),
+    }
+    assert_eq(client.active_stream_count(), 0)
+    assert_eq(server.active_stream_count(), 0)
+    return Ok(void)
+}
+
+fn deflate_send_fixture(
+    client: H2Multiplexer, id: i64, hex: String, deadline: i64,
+) -> Result[void, H2CodingError] {
+    let fixture = hex_decode(hex) catch |_| { return Err(H2CodingError.InvalidArgument) }
+    let bytes = try deflate_bytes(fixture.to_bytes())
+    defer bytes.destroy()
+    let mut sent = 0
+    while sent < bytes.len() {
+        sent += try deflate_stream(client.write(id, bytes, sent, deadline))
+    }
+    try deflate_stream_void(client.finish(id))
+    return Ok(void)
+}
+
+fn deflate_interop() -> Result[void, H2CodingError] {
+    let server = try deflate_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    let client = try deflate_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    try deflate_handshake(client, server)
+
+    let valid = try deflate_request(client, false)
+    let corrupt = try deflate_request(client, false)
+    let over_limit = try deflate_request(client, false)
+    let deadline = monotonic_now_ns() + 1000000000
+    // zlib-generated body with a 512-byte advertised window, split into
+    // one-byte decoder inputs by the limit below.
+    let golden = "1895cb48cdc9c957c84090003a2e067d"
+    try deflate_send_fixture(client, valid, golden, deadline)
+    try deflate_send_fixture(client, corrupt, "1895cb48cdc9c957c84090003a2e067c", deadline)
+    try deflate_send_fixture(client, over_limit, golden, deadline)
+    try deflate_flush(client, server)
+
+    let dst = try deflate_bytes(Bytes.create())
+    defer dst.destroy()
+    let mut limits = BoundedLimits.new()
+    limits.max_chunk_bytes = 1
+    let mut good = try deflate_body_reader(server, valid, limits)
+    defer good.close()
+    assert_eq(try good.read(dst, 64, deadline), 17)
+    assert_eq(try good.read(dst, 64, deadline), 0)
+    let expected = try deflate_bytes(Bytes.from_str("hello hello hello"))
+    defer expected.destroy()
+    assert_msg(dst.eq(expected), "external zlib vector decodes")
+
+    let mut bad = try deflate_body_reader(server, corrupt, limits)
+    defer bad.close()
+    dst.clear()
+    match bad.read(dst, 64, deadline) {
+        Err(H2CodingError.Malformed) => {},
+        _ => assert_msg(false, "Adler-32 mismatch must fail"),
+    }
+    assert_eq(dst.len(), 0)
+
+    limits.max_compressed_bytes = 14
+    let mut limited = try deflate_body_reader(server, over_limit, limits)
+    defer limited.close()
+    match limited.read(dst, 64, deadline) {
+        Err(H2CodingError.LimitExceeded) => {},
+        _ => assert_msg(false, "wire limit includes zlib header and trailer"),
+    }
+    assert_eq(dst.len(), 0)
+    match limited.read(dst, 64, deadline) {
+        Err(H2CodingError.LimitExceeded) => {},
+        _ => assert_msg(false, "decoder failures are sticky"),
+    }
+    assert_eq((try deflate_stream(server.status(over_limit))).unread_bytes, 1)
+    try deflate_stream_void(server.reset(over_limit, H2_CANCEL))
+    try deflate_flush(server, client)
+    assert_eq(client.connection_send_window(), H2_DEFAULT_WINDOW)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW)
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    deflate_retry() catch |_| {
+        assert_msg(false, "deflate retry and reset scenario")
+        return 1
+    }
+    deflate_interop() catch |_| {
+        assert_msg(false, "deflate zlib interop and limits scenario")
+        return 1
+    }
+    println("DWU 097 deflate PASS")
+    return 0
+}
