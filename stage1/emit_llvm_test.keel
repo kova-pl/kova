@@ -231,6 +231,29 @@ test "verified Bridge mutable receivers forward the caller's field address" {
     }
 }
 
+test "verified Bridge signatures preserve closures and C callbacks" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nSTRUCT Handlers run:(closure:((i64)):(i64))\n" ++
+        "EXT consume i64 (fnptr:((i64),(i64)):(i64)) i64 i64\n" ++
+        "FN identity i64 arg:i64\nRET (var arg)\nENDFN\n" ++
+        "FN add i64 a:i64 b:i64\nRET (bin + (var a) (var b))\nENDFN\n" ++
+        "FN main i64\nLET closure (closure:((i64)):(i64)) (CLOSURE (closure:((i64)):(i64)) identity)\n" ++
+        "LET handlers struct:Handlers (struct Handlers run=(var closure))\n" ++
+        "LET arg i64 (INVOKE (field (var handlers) run 0) (scalar i64 2))\n" ++
+        "RET (call consume (FN_ADDR (fnptr:((i64),(i64)):(i64)) add) (var arg) (scalar i64 3))\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified closure and callback declarations")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "select i1 true, ptr @\"keel_fn_add\", ptr poison"), true)
+    assert_eq(contains(emitted.ir, "call i64 @\"consume\"(ptr "), true)
+    assert_eq(contains(emitted.ir, "keel_fn_identity.closure"), true)
+}
+
 test "verified Bridge bodies lower sized integer literals and casts" {
     let target = KirTarget {
         triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",

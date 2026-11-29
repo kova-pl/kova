@@ -27,6 +27,10 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     if name == "void" { return kir_intern_type(types, kir_type(KIR_T_VOID)) }
     if name == "str" { return kir_intern_type(types, kir_type(KIR_T_STRING)) }
     if name == "bool" { return kir_intern_type(types, kir_type(KIR_T_BOOL)) }
+    if name == "char" { return kir_intern_type(types, kir_type(KIR_T_CHAR)) }
+    if name == "f32" || name == "f64" {
+        return kir_intern_type(types, KirType { ..kir_type(KIR_T_FLOAT), bits: if name == "f32" { 32 } else { 64 } })
+    }
     if build_one_of(name, "i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize") {
         let bits = if name == "isize" || name == "usize" { 0 }
             else { build_uint(str_slice(name, 1, str_len(name)), 128) }
@@ -65,6 +69,63 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     return TypeId {}
 }
 
+struct BridgeKirType {
+    ty: TypeId,
+    next: i64,
+}
+
+fn bridge_kir_type_at(module: KirModule, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirType] {
+    if depth >= 128 { return None }
+    if body_token(form, start) != "(" {
+        let ty = bridge_kir_type(module, body_token(form, start))
+        return if ty.key == "" { None } else { Some(BridgeKirType { ty: ty, next: start + 1 }) }
+    }
+    let head = body_token(form, start + 1)
+    if head != "fnptr:" && head != "closure:" { return None }
+    let params = start + 2
+    if body_token(form, params) != "(" { return None }
+    let close = body_next(form, params) - 1
+    let mut i = params + 1
+    let ty = kir_type(if head == "fnptr:" { KIR_T_FN_PTR } else { KIR_T_CLOSURE })
+    while i < close {
+        if body_token(form, i) != "(" { return None }
+        let param = bridge_kir_type_at(module, form, i + 1, depth + 1) orelse { return None }
+        if param.next != body_next(form, i) - 1 || !kir_value_type(module.types, param.ty) { return None }
+        ty.args.push(param.ty)
+        i = param.next + 1
+        if i != close {
+            if body_token(form, i) != "," || i + 1 == close { return None }
+            i += 1
+        }
+    }
+    if i != close || body_token(form, close + 1) != ":" || body_token(form, close + 2) != "(" { return None }
+    let result = bridge_kir_type_at(module, form, close + 3, depth + 1) orelse { return None }
+    if result.next != body_next(form, close + 2) - 1 || result.next + 2 != body_next(form, start) { return None }
+    ty.args.push(result.ty)
+    return Some(BridgeKirType { ty: kir_intern_type(module.types, ty), next: result.next + 2 })
+}
+
+struct BridgeKirNamedType {
+    name: String,
+    ty: TypeId,
+    next: i64,
+}
+
+fn bridge_kir_named_type(module: KirModule, form: SnapshotForm, start: i64) -> Option[BridgeKirNamedType] {
+    let token = body_token(form, start)
+    let colon = build_find_byte(token, 58, 0)
+    if colon <= 0 || colon == str_len(token) { return None }
+    let name = str_slice(token, 0, colon)
+    let spelling = build_tail(token, colon + 1)
+    let parsed = if spelling == "" {
+        bridge_kir_type_at(module, form, start + 1, 0) orelse { return None }
+    } else {
+        BridgeKirType { ty: bridge_kir_type(module, spelling), next: start + 1 }
+    }
+    if parsed.ty.key == "" { return None }
+    return Some(BridgeKirNamedType { name: name, ty: parsed.ty, next: parsed.next })
+}
+
 fn bridge_kir_record_declare(module: KirModule, form: SnapshotForm) -> bool {
     let name = body_token(form, 1)
     if !form.valid || name == "" { return false }
@@ -83,15 +144,11 @@ fn bridge_kir_record_define(module: KirModule, form: SnapshotForm) -> bool {
     if bracketed && body_token(form, end) != "]" { return false }
     let mut i = if bracketed { 3 } else { 2 }
     while i < end {
-        let field = body_token(form, i)
-        let colon = build_find_byte(field, 58, 0)
-        if colon <= 0 || colon == str_len(field) { return false }
-        let ty = bridge_kir_type(module, build_tail(field, colon + 1))
-        if ty.key == "" { return false }
-        record.fields.push(KirField { name: str_slice(field, 0, colon), ty: ty })
-        i += 1
+        let field = bridge_kir_named_type(module, form, i) orelse { return false }
+        record.fields.push(KirField { name: field.name, ty: field.ty })
+        i = field.next
     }
-    return kir_define_type(module.types, kir_type_identity(record), record)
+    return i == end && kir_define_type(module.types, kir_type_identity(record), record)
 }
 
 fn bridge_kir_trait_define(module: KirModule, form: SnapshotForm) -> bool {
@@ -183,21 +240,20 @@ fn bridge_kir_extern(module: KirModule, line: String) -> bool {
     if !header.valid || name == "" || kir_decl_slot(module, bridge_kir_symbol(module, name)) >= 0 {
         return false
     }
-    let result = bridge_kir_type(module, body_token(header, 2))
     // The compiler emits declarations for runtime helpers even when no body
     // calls them. Leave unsupported signatures unresolved so a call to one
     // rejects the typed translation without excluding unused declarations.
-    if result.key == "" { return true }
+    let result = bridge_kir_type_at(module, header, 2, 0) orelse { return true }
     let mut decl = kir_decl(bridge_kir_symbol(module, name), name, KIR_DECL_EXTERN)
     decl.linkage = KIR_LINK_EXTERNAL
     decl.signature.abi.convention = KIR_ABI_C
-    decl.signature.result = result
-    let mut i = 3
+    decl.signature.result = result.ty
+    let mut i = result.next
     while i < svec_len(header.tokens) {
-        let ty = bridge_kir_type(module, body_token(header, i))
-        if ty.key == "" || kir_type_kind(module.types, ty) == KIR_T_VOID { return true }
-        decl.signature.params.push(ty)
-        i += 1
+        let param = bridge_kir_type_at(module, header, i, 0) orelse { return true }
+        if !kir_value_type(module.types, param.ty) { return true }
+        decl.signature.params.push(param.ty)
+        i = param.next
     }
     return kir_add_decl(module, decl)
 }
@@ -213,45 +269,42 @@ struct BridgeKirFunction {
 fn bridge_kir_export_type(types: KirTypeTable, id: TypeId, result: bool) -> bool {
     let ty = kir_get_type(types, id)
     return (result && ty.kind == KIR_T_VOID) || (ty.kind == KIR_T_INT && ty.bits <= 64) ||
-        ty.kind == KIR_T_BOOL || ty.kind == KIR_T_STRING || ty.kind == KIR_T_PTR
+        ty.kind == KIR_T_BOOL || ty.kind == KIR_T_STRING || ty.kind == KIR_T_PTR || ty.kind == KIR_T_FN_PTR
 }
 
 fn bridge_kir_declare(module: KirModule, line: String, first: i64, end: i64,
                      exports: HashMap[String, String], borrowed: HashMap[String, i64]) -> Option[BridgeKirFunction] {
     let header = snapshot_form(line)
     let name = body_token(header, 1)
-    let result = bridge_kir_type(module, body_token(header, 2))
-    if !header.valid || result.key == "" { return None }
+    if !header.valid { return None }
+    let result = bridge_kir_type_at(module, header, 2, 0) orelse { return None }
     let mut decl = kir_decl(bridge_kir_symbol(module, name), "keel_fn_" ++ name, KIR_DECL_FUNCTION)
-    decl.signature.result = result
+    decl.signature.result = result.ty
     decl.linkage = KIR_LINK_PUBLIC
     if let Some(symbol) = exports.get(name) {
-        if name == "main" || borrowed.contains(name) || !bridge_kir_export_type(module.types, result, true) { return None }
+        if name == "main" || borrowed.contains(name) || !bridge_kir_export_type(module.types, result.ty, true) { return None }
         decl.signature.abi.convention = KIR_ABI_C
         decl.signature.abi.export_name = symbol
     }
     let parameters = svec_new()
     let mut receiver = TypeId {}
-    let mut i = 3
+    let mut i = result.next
     while i < svec_len(header.tokens) {
-        let param = body_token(header, i)
-        let colon = build_find_byte(param, 58, 0)
-        let mut ty = bridge_kir_type(module, str_slice(param, colon + 1, str_len(param)))
-        let local = str_slice(param, 0, colon)
-        if ty.key == "" || local == "" { return None }
+        let param = bridge_kir_named_type(module, header, i) orelse { return None }
+        let mut ty = param.ty
         if decl.signature.abi.convention == KIR_ABI_C && !bridge_kir_export_type(module.types, ty, false) {
             return None
         }
-        if i == 3 && borrowed.contains(name) {
+        if i == result.next && borrowed.contains(name) {
             if kir_type_kind(module.types, ty) != KIR_T_RECORD { return None }
             // Use an explicit pointer so reads, writes and forwarded receivers
             // all alias the caller's storage.
             receiver = ty
             ty = bridge_kir_pointer(module, ty, true)
         }
-        let _param = svec_push(parameters, local)
+        let _param = svec_push(parameters, param.name)
         decl.signature.params.push(ty)
-        i += 1
+        i = param.next
     }
     if (borrowed.contains(name) && receiver.key == "") || !kir_add_decl(module, decl) { return None }
     return Some(BridgeKirFunction { decl: decl, parameters: parameters, first: first, end: end, receiver: receiver })
@@ -506,6 +559,70 @@ fn bridge_kir_dyn_call(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFor
     return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
 }
 
+fn bridge_kir_callback_type(types: KirTypeTable, id: TypeId) -> bool {
+    let ty = kir_get_type(types, id)
+    return ty.kind == KIR_T_VOID || ty.kind == KIR_T_PTR || ty.kind == KIR_T_FN_PTR ||
+        (ty.kind == KIR_T_INT && (ty.bits == 0 || (ty.bits >= 32 && ty.bits <= 64)))
+}
+
+fn bridge_kir_callable_value(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, op: String,
+                             first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let parsed = bridge_kir_type_at(body.module, form, first, 0) orelse { return None }
+    let name = body_token(form, parsed.next)
+    let decl = bridge_kir_lookup(body.module, name) orelse { return None }
+    if body.borrowed.contains(name) || parsed.next >= end { return None }
+    let thin = op == "FN_ADDR"
+    let inst = KirInstruction { ..kir_instruction(if thin { KIR_OP_FN_ADDR } else { KIR_OP_CLOSURE }),
+        symbol: decl.symbol }
+    if thin && decl.kind == KIR_DECL_FUNCTION {
+        // Internal scalar signatures can be used directly as C callbacks.
+        // Other signatures need a C ABI adapter.
+        let types = body.module.types
+        if !bridge_kir_callback_type(types, decl.signature.result) { return None }
+        let mut i = 0
+        while i < decl.signature.params.len() {
+            if !bridge_kir_callback_type(types, decl.signature.params.index_get(i)) { return None }
+            i += 1
+        }
+    }
+    let mut block = entry
+    let capture = parsed.next + 1
+    if capture != end {
+        if thin || body_next(form, capture) != end { return None }
+        let value = bridge_kir_expr(body, block, form, capture, depth + 1) orelse { return None }
+        if value.block.slot < 0 { return Some(value) }
+        block = value.block
+        inst.operands.push(value.operand)
+    }
+    let operand = kir_emit_value(body.cfg, block, inst, KirValue { ty: parsed.ty })
+    return Some(BridgeKirValue { block: block, operand: operand })
+}
+
+fn bridge_kir_invoke(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, first: i64,
+                     end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let mut block = entry
+    let inst = kir_instruction(KIR_OP_INVOKE)
+    let mut i = first
+    while i < end {
+        let argument = bridge_kir_expr(body, block, form, i, depth + 1) orelse { return None }
+        if argument.block.slot < 0 { return Some(argument) }
+        block = argument.block
+        inst.operands.push(argument.operand)
+        i = body_next(form, i)
+    }
+    if i != end || inst.operands.len() == 0 { return None }
+    let types = body.module.types
+    let callable = kir_get_type(types, kir_op_type(inst, 0))
+    if callable.kind != KIR_T_FN_PTR && callable.kind != KIR_T_CLOSURE { return None }
+    let ty = callable.args.index_get(callable.args.len() - 1)
+    if kir_type_kind(types, ty) == KIR_T_VOID {
+        kir_emit(body.cfg, block, inst)
+        return Some(BridgeKirValue { block: block })
+    }
+    let value = kir_emit_value(body.cfg, block, inst, KirValue { ty: ty })
+    return Some(BridgeKirValue { block: block, operand: value })
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -516,6 +633,8 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     let types = body.module.types
     if op == "make_dyn" { return bridge_kir_make_dyn(body, block, form, first, end, depth) }
     if op == "dyn_call" { return bridge_kir_dyn_call(body, block, form, first, end, depth) }
+    if op == "FN_ADDR" || op == "CLOSURE" { return bridge_kir_callable_value(body, block, form, op, first, end, depth) }
+    if op == "INVOKE" { return bridge_kir_invoke(body, block, form, first, end, depth) }
     if op == "ifexpr" {
         return bridge_kir_ifexpr(body, block, form, first, end, depth + 1)
     }
@@ -586,8 +705,10 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         if evaluated.block.slot < 0 { return Some(evaluated) }
         block = evaluated.block
         let base = evaluated.operand
-        if kir_type_kind(types, base.ty) != KIR_T_RECORD { return None }
-        let fields = kir_get_type(types, base.ty).fields
+        let base_ty = kir_get_type(types, base.ty)
+        let record = if base_ty.kind == KIR_T_REF { kir_get_type(types, base_ty.args.index_get(0)) } else { base_ty }
+        if record.kind != KIR_T_RECORD { return None }
+        let fields = record.fields
         let index = build_uint(body_token(form, next + 1), fields.len())
         if index < 0 || index >= fields.len() { return None }
         let field = fields.index_get(index)
@@ -682,10 +803,11 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
 fn bridge_kir_storage(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
                       start: i64, depth: i64) -> Option[BridgeKirValue] {
     let op = body_token(form, start + 1)
-    let ty = bridge_kir_type(body.module, body_token(form, start + 2))
+    let parsed = bridge_kir_type_at(body.module, form, start + 2, 0) orelse { return None }
+    let ty = parsed.ty
     if !kir_value_type(body.module.types, ty) { return None }
     let end = body_next(form, start) - 1
-    let mut cursor = start + 3
+    let mut cursor = parsed.next
     if op == "sizeof" || op == "ALIGNOF" {
         if cursor != end { return None }
         let inst = KirInstruction { ..kir_instruction(if op == "sizeof" { KIR_OP_SIZEOF } else { KIR_OP_ALIGNOF }),
@@ -772,7 +894,10 @@ fn bridge_kir_statement(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFo
     if !build_one_of(head, "LET|let|EXPR|expr|RET|ret") { return None }
     let binding = head == "LET" || head == "let"
     let returning = head == "RET" || head == "ret"
-    let expression = start + (if binding { 3 } else { 1 })
+    let declared = if binding {
+        bridge_kir_type_at(body.module, form, start + 2, 0) orelse { return None }
+    } else { BridgeKirType { ty: TypeId {}, next: start + 1 } }
+    let expression = declared.next
     let mut block = entry
     let mut operand = KirOperand {}
     if !returning || expression < end {
@@ -783,8 +908,7 @@ fn bridge_kir_statement(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFo
         operand = result.operand
     }
     if binding {
-        let ty = bridge_kir_type(body.module, body_token(form, start + 2))
-        if ty.key == "" || !kir_type_eq(ty, operand.ty) { return None }
+        if !kir_type_eq(declared.ty, operand.ty) { return None }
         bridge_kir_bind(body, block, body_token(form, start + 1), operand)
     } else if returning {
         let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, operand, KirSpan {})
