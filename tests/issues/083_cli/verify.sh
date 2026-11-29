@@ -12,10 +12,10 @@ mkdir "$scratch/bin"
 cp "$compiler" "$scratch/bin/keelc"
 cp -R "$root/std" "$scratch/std"
 keelc="$scratch/bin/keelc"
-unset KEEL_COMPLETE
+unset KEEL_COMPLETE MYAPP_CONFIG PORT
 
 expect_output() {
-    expected=$1
+    local expected=$1
     shift
     "$@" > "$scratch/actual"
     printf '%s' "$expected" > "$scratch/expected"
@@ -64,15 +64,19 @@ expect_output "$candidates" bash --noprofile --norc -c '
 
 if command -v zsh > /dev/null; then
     "$app" completion zsh > "$scratch/completion.zsh"
-    expect_output "$candidates" zsh -f -c '
-        compdef() { :; }
-        compadd() { shift; printf "%s\n" "$@"; }
-        source "$1"
-        words=("$2" s --package packages/api)
-        CURRENT=4
-        PREFIX=packages/api
-        _issue83_cli
-    ' zsh "$scratch/completion.zsh" "$app"
+    zsh_completion() {
+        zsh -f -c '
+            compdef() { :; }
+            compadd() { shift; printf "%s\n" "$@"; }
+            source "$1"
+            words=("$2" s --package "$3")
+            CURRENT=4
+            PREFIX="$3"
+            _issue83_cli
+        ' zsh "$scratch/completion.zsh" "$app" "$1"
+    }
+    expect_output "$candidates" zsh_completion packages/api
+    expect_output '' zsh_completion missing
 fi
 
 if command -v fish > /dev/null; then
