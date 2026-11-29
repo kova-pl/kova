@@ -26,6 +26,7 @@ const SCENARIO: Key[i64] = Key[i64] {}
 const INVOCATIONS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
 const CLEANUPS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
 const CALLER: Key[TimeoutToken] = Key[TimeoutToken] {}
+const FINAL_CLOCK_CALLS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
 
 const SCENARIO_NORMAL: i64 = 0
 const SCENARIO_ADVANCE_OK: i64 = 1
@@ -37,6 +38,7 @@ const SCENARIO_CALLER_CANCEL: i64 = 6
 const SCENARIO_EXPIRE_AND_CANCEL: i64 = 7
 const SCENARIO_AMBIENT_CANCEL: i64 = 8
 const SCENARIO_EXPIRE_PROBE: i64 = 9
+const SCENARIO_RETURN_IMMEDIATE: i64 = 10
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -50,6 +52,20 @@ fn manual_now() -> i64 {
         return clock.now_ns()
     }
     return 0
+}
+
+fn canceling_final_now() -> i64 {
+    if let Some(calls) = context.get(FINAL_CLOCK_CALLS) {
+        let call = calls.get()
+        calls.set(call + 1)
+        if call == 1 {
+            if let Some(caller) = context.get(CALLER) {
+                let _ = caller.cancel(55)
+            }
+            return 150
+        }
+    }
+    return 100
 }
 
 fn advance_clock(delta_ns: i64) -> void {
@@ -379,6 +395,32 @@ fn test_cancellation() -> void {
     require("self cancel cleanup", cleanups.get() == 3)
 }
 
+fn test_final_sample_precedes_cancellation() -> void {
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(canceling_final_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let outcome = with (
+        SCENARIO: SCENARIO_RETURN_IMMEDIATE,
+        INVOCATIONS: invocations,
+        CLEANUPS: cleanups,
+        CALLER: caller,
+        FINAL_CLOCK_CALLS: calls,
+    ) {
+        middleware.handle_cancelable(request("/final-sample"), caller, scenario_handler)
+    }
+    expect_canceled(outcome, 55)
+    require("final sample invoked once", invocations.get() == 1)
+    require("final sample cleanup once", cleanups.get() == 1)
+    require("final sample clock calls", calls.get() == 2)
+}
+
 fn test_ambient_cancellation() -> void {
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -554,6 +596,7 @@ fn main() -> i64 {
     test_deadline_expiry()
     test_already_expired()
     test_cancellation()
+    test_final_sample_precedes_cancellation()
     test_ambient_cancellation()
     test_handler_outcomes()
     test_disabled_and_overflow()
