@@ -21,9 +21,12 @@ let response = try cors.handle(request, handler)
 disallowed or malformed preflights receive a bodyless `403` response without an
 allow grant.
 
-`Cors.apply()` and `Cors.apply_with_headers()` decorate actual responses while
-preserving the handler's existing headers. `Cors.handle()` performs both steps
-and short-circuits preflight requests before invoking the handler.
+`Cors.apply()` and `Cors.apply_with_headers()` decorate actual responses.
+Handler-supplied CORS policy fields (`Access-Control-Allow-*`,
+`Access-Control-Expose-Headers`, and `Access-Control-Max-Age`) are removed
+before the configured policy is applied, while unrelated handler headers are
+preserved. `Cors.handle()` performs both steps and short-circuits preflight
+requests before invoking the handler.
 
 ## Policy behavior
 
@@ -32,7 +35,11 @@ and short-circuits preflight requests before invoking the handler.
 - `allowed_methods` uses exact method matching. `"*"` accepts any valid method
   token.
 - `allowed_headers` uses case-insensitive field-name matching. `"*"` accepts any
-  requested header.
+  requested header. `Authorization` is a CORS non-wildcard request-header name,
+  so a policy combining `"*"` with an explicit `"Authorization"` entry emits
+  both `*` and `Authorization`.
+- Multiple `Access-Control-Request-Headers` field lines are combined in wire
+  order before validation and reflection.
 - `allow_credentials` emits `Access-Control-Allow-Credentials: true`. When it is
   enabled, wildcard origin and requested-header policies reflect the request
   instead of emitting `*`.
@@ -42,6 +49,7 @@ and short-circuits preflight requests before invoking the handler.
   preflights.
 
 `Vary` is updated by appending only missing field names, so existing
-`Accept-Encoding` or `Origin` values remain intact. Preflight responses vary on
-`Origin`, `Access-Control-Request-Method`, and
-`Access-Control-Request-Headers`.
+`Accept-Encoding` or `Origin` values remain intact. Actual responses without
+`Origin` still vary on `Origin` so shared caches cannot reuse a no-grant
+response for a later CORS request. Preflight responses vary on `Origin`,
+`Access-Control-Request-Method`, and `Access-Control-Request-Headers`.

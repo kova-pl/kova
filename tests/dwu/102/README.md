@@ -11,9 +11,13 @@ The acceptance corpus exercises `std.http.mw_cors` against the shared
 
 - exact and wildcard origin matching for actual requests;
 - allowed and denied preflights, including requested methods and headers;
+- split `Access-Control-Request-Headers` field lines and their validation;
+- `Authorization` grants when combined with a requested-header wildcard;
 - credentialed wildcard reflection for origins and requested headers;
 - exposed headers, credentials, and preflight max age;
-- actual request passthrough when an origin is missing or disallowed;
+- actual request passthrough when an origin is missing or disallowed, with
+  `Origin` retained in `Vary`;
+- handler-supplied CORS fields being replaced by the configured policy;
 - `OPTIONS` requests without `Access-Control-Request-Method` remaining normal
   requests;
 - `Vary` preservation and case-insensitive deduplication; and
