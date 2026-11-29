@@ -443,6 +443,76 @@ fn test_preflight_denials() -> void {
     require("invalid requested header is denied", denied_invalid.response.status == 403)
 }
 
+fn test_split_request_headers() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["POST"]
+    let headers: []String = ["X-One", "X-Two"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+
+    let allowed_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-One\r\n" ++
+        "access-control-request-headers: X-Two\r\n",
+    )
+    let allowed = preflight_response(cors, allowed_req, "split allowed preflight")
+    require("split allowed second header is accepted", allowed.response.status == 204)
+    require(
+        "split allowed headers cover both field lines",
+        has_header(allowed, "Access-Control-Allow-Headers", "X-One, X-Two"),
+    )
+
+    let denied_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-One\r\n" ++
+        "Access-Control-Request-Headers: X-Other\r\n",
+    )
+    let denied = preflight_response(cors, denied_req, "split denied preflight")
+    require("split denied second header is rejected", denied.response.status == 403)
+
+    let wildcard_headers: []String = ["*"]
+    let wildcard = Cors.create(
+        CorsConfig.create(origins, methods, wildcard_headers).with_credentials(true),
+    )
+    let reflected_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-One\r\n" ++
+        "Access-Control-Request-Headers: X-Two\r\n",
+    )
+    let reflected = preflight_response(
+        wildcard,
+        reflected_req,
+        "split wildcard reflection preflight",
+    )
+    require(
+        "split wildcard reflects both field lines",
+        has_header(reflected, "Access-Control-Allow-Headers", "X-One, X-Two"),
+    )
+
+    let invalid_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-One\r\n" ++
+        "Access-Control-Request-Headers: X Two\r\n",
+    )
+    let invalid = preflight_response(wildcard, invalid_req, "split invalid preflight")
+    require("split wildcard validates every field line", invalid.response.status == 403)
+}
+
 fn test_wildcard_headers() -> void {
     let origins: []String = ["https://app.example"]
     let methods: []String = ["POST"]
@@ -722,6 +792,7 @@ fn main() -> i64 {
     test_exposed_wildcard()
     test_preflight_allowed()
     test_preflight_denials()
+    test_split_request_headers()
     test_wildcard_headers()
     test_non_preflight_options()
     test_vary_preservation()
