@@ -708,6 +708,41 @@ fn bridge_kir_unwrap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
     return Some(ok)
 }
 
+fn bridge_kir_trap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, asserted: bool,
+                   first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let types = body.module.types
+    let mut block = entry
+    let mut condition = KirOperand {}
+    let mut message_start = first
+    if asserted {
+        let value = bridge_kir_expr(body, block, form, first, depth + 1) orelse { return None }
+        if value.block.slot < 0 { return Some(value) }
+        if kir_type_kind(types, value.operand.ty) != KIR_T_BOOL { return None }
+        block = value.block
+        condition = value.operand
+        message_start = body_next(form, first)
+    }
+    if message_start >= end || body_next(form, message_start) != end { return None }
+    let message = bridge_kir_expr(body, block, form, message_start, depth + 1) orelse { return None }
+    if message.block.slot < 0 { return Some(message) }
+    if kir_type_kind(types, message.operand.ty) != KIR_T_STRING { return None }
+    block = message.block
+    let trap = kir_exit_term(KirExit { reason: KIR_EXIT_TRAP }, message.operand, KirSpan {})
+    if !asserted || condition.kind == KIR_OPERAND_CONST {
+        if asserted && condition.constant.lo != 0 { return Some(BridgeKirValue { block: block }) }
+        if !kir_terminate(body.cfg, block, trap) { return None }
+        return Some(BridgeKirValue {})
+    }
+    let scope = KirScopeId { slot: 0 }
+    let passed = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let failed = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let term = KirTerminator { ..kir_term(KIR_TERM_BRANCH, KirSpan {}), value: condition }
+    term.first.push(kir_edge(passed))
+    term.first.push(kir_edge(failed))
+    if !kir_terminate(body.cfg, block, term) || !kir_terminate(body.cfg, failed, trap) { return None }
+    return Some(BridgeKirValue { block: passed })
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -716,6 +751,10 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     let end = body_next(form, start) - 1
     let operand = body_token(form, first)
     let types = body.module.types
+    if op == "ASSERT" { return bridge_kir_trap(body, block, form, true, first, end, depth) }
+    if op == "call" && operand == "keel_trap" && kir_decl_slot(body.module, bridge_kir_symbol(body.module, operand)) < 0 {
+        return bridge_kir_trap(body, block, form, false, first + 1, end, depth)
+    }
     if op == "make_dyn" { return bridge_kir_make_dyn(body, block, form, first, end, depth) }
     if op == "dyn_call" { return bridge_kir_dyn_call(body, block, form, first, end, depth) }
     if op == "FN_ADDR" || op == "CLOSURE" { return bridge_kir_callable_value(body, block, form, op, first, end, depth) }

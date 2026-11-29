@@ -276,6 +276,27 @@ test "verified Bridge unwrapping branches before projecting payloads" {
     assert_eq(contains(emitted.ir, "unreachable"), true)
 }
 
+test "verified Bridge trap bodies can end a value-returning function" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nFN unreachable i64\nEXPR (call keel_trap (str \"invalid pattern payload\"))\nENDFN\n" ++
+        "FN fail i64\nEXPR (ASSERT (bool 0) (str \"constant failure\"))\nENDFN\n" ++
+        "EXT condition bool\nEXT message str\nFN main i64\n" ++
+        "EXPR (ASSERT (call condition) (call message))\nRET (scalar i64 0)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified trap and assertion bodies")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "call void @\"keel_trap\""), true)
+    assert_eq(contains(emitted.ir, "unreachable"), true)
+    let message = find_byte_offset(emitted.ir, "call ptr @\"message\"()", 0) orelse { -1 }
+    let branch = find_byte_offset(emitted.ir, "br i1 ", message) orelse { -1 }
+    assert_eq(message >= 0 && branch > message, true)
+}
+
 test "verified Bridge bodies lower sized integer literals and casts" {
     let target = KirTarget {
         triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
