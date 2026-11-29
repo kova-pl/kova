@@ -1995,15 +1995,65 @@ fn test_priority_above_goaway_cutoff() -> Result[void, H2Error] {
     frame.destroy()
 
     let racing = admitted + 2
-    for length in [4, 16385] {
-        let wire = try malformed_priority(racing, length)
+    let wire = try malformed_priority(racing, 4)
+    defer wire.destroy()
+    let events = try server.feed(wire)
+    defer destroy_events(events)
+    require_eq("cutoff PRIORITY produces no events", events.len(), 0)
+    require("cutoff PRIORITY keeps connection open", !server.failed())
+    require_eq("cutoff PRIORITY emits no frames", server.output_len(), 0)
+    require("cutoff PRIORITY leaves racing stream idle", server.stream_state(racing) == None)
+    return Ok(void)
+}
+
+fn test_oversized_frame_above_goaway_cutoff() -> Result[void, H2Error] {
+    for kind in [H2_FRAME_RST_STREAM, H2_FRAME_WINDOW_UPDATE, H2_FRAME_PRIORITY] {
+        let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+        defer client.destroy()
+        defer server.destroy()
+
+        let admitted = try client.open_stream_ends(request_headers("/goaway-frame-size"))
+        let request = try client.take_output()
+        defer request.destroy()
+        destroy_events(try server.feed(request))
+        try server.begin_goaway(H2_NO_ERROR)
+        let goaway = try server.take_output()
+        defer goaway.destroy()
+        let mut goaway_reader = Wire { bytes: goaway, offset: 0 }
+        let frame = goaway_reader.next_frame() orelse {
+            require("cutoff frame-size GOAWAY", false)
+            return Ok(void)
+        }
+        require_eq("cutoff frame-size cutoff", u32_at(frame.payload, 0), admitted)
+        frame.destroy()
+
+        let racing = admitted + 2
+        let wire = Bytes.with_capacity(9) catch |_| { return Err(h2_out_of_memory()) }
         defer wire.destroy()
-        let events = try server.feed(wire)
-        defer destroy_events(events)
-        require_eq("cutoff PRIORITY produces no events", events.len(), 0)
-        require("cutoff PRIORITY keeps connection open", !server.failed())
-        require_eq("cutoff PRIORITY emits no frames", server.output_len(), 0)
-        require("cutoff PRIORITY leaves racing stream idle", server.stream_state(racing) == None)
+        try append_frame_header(wire, 16385, kind, 0, racing)
+        match server.feed(wire) {
+            Err(error) => require_eq(
+                "cutoff oversized frame code",
+                error.code,
+                H2_FRAME_SIZE_ERROR,
+            ),
+            Ok(events) => {
+                destroy_events(events)
+                require("cutoff oversized frame rejected from header", false)
+            },
+        }
+        require("cutoff oversized frame fails connection", server.failed())
+        require(
+            "cutoff oversized frame leaves racing stream idle",
+            server.stream_state(racing) == None,
+        )
+        let output = try server.take_output()
+        defer output.destroy()
+        require_eq(
+            "cutoff oversized frame GOAWAY code",
+            last_goaway_code(output),
+            H2_FRAME_SIZE_ERROR,
+        )
     }
     return Ok(void)
 }
@@ -2656,6 +2706,14 @@ fn main() -> void {
     test_idle_priority_frame_size() catch |_| { require("idle PRIORITY exchange", false) }
     test_retired_priority_frame_size() catch |_| { require("retired PRIORITY exchange", false) }
     test_priority_above_goaway_cutoff() catch |_| { require("cutoff PRIORITY exchange", false) }
+    let cutoff_memory = ArenaMgr.create(4 * 1024 * 1024)
+    defer cutoff_memory.destroy()
+    with (mem: cutoff_memory) {
+        test_oversized_frame_above_goaway_cutoff() catch |_| { require(
+            "cutoff oversized frame exchange",
+            false,
+        ) }
+    }
     test_receive_flow_control()
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     let retirement_memory = ArenaMgr.create(4 * 1024 * 1024)
