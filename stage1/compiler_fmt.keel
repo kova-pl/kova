@@ -1,0 +1,90 @@
+package keelc_stage1
+
+import build_cache_file
+import fmt_layout
+import runtime_abi
+
+extern "c" fn keel_host_stdin_fd() -> i64
+
+fn compiler_fmt_read_stdin() -> Option[String] {
+    let block = unsafe { keel_bytes_create_owned(65536) }
+    if block == 0 { return None }
+    defer build_bytes_drop(block)
+    let input = unsafe { keel_host_stdin_fd() }
+    let out = buf_new()
+    if out == 0 { return None }
+    while true {
+        let size = build_read_block(input, block, 65536)
+        if size < 0 { return None }
+        if size == 0 { return Some(buf_as_str(out)) }
+        let mut i = 0
+        while i < size {
+            buf_push_byte(out, build_byte(block, i))
+            i += 1
+        }
+    }
+    return None
+}
+
+fn compiler_fmt_diff_lines(text: String) -> i64 {
+    let lines = svec_new()
+    let len = str_len(text)
+    let mut start = 0
+    while start < len {
+        let end = build_find_byte(text, 10, start)
+        let last = if end < len && end > start && str_at(text, end - 1) == 13 { end - 1 } else { end }
+        let _line = svec_push(lines, str_slice(text, start, last))
+        start = end + 1
+    }
+    return lines
+}
+
+fn compiler_fmt_diff_rows(out: i64, lines: i64, first: i64, end: i64, prefix: String) {
+    let mut i = first
+    while i < end {
+        buf_push_str(out, prefix ++ svec_get(lines, i) ++ "\n")
+        i += 1
+    }
+}
+
+fn compiler_fmt_stdin_diff(source: String, formatted: String) -> String {
+    let before = compiler_fmt_diff_lines(source)
+    let after = compiler_fmt_diff_lines(formatted)
+    let old_size = svec_len(before)
+    let new_size = svec_len(after)
+    let mut first = 0
+    while first < old_size && first < new_size && svec_get(before, first) == svec_get(after, first) { first += 1 }
+    let mut suffix = 0
+    while suffix < old_size - first && suffix < new_size - first &&
+        svec_get(before, old_size - suffix - 1) == svec_get(after, new_size - suffix - 1) { suffix += 1 }
+    let start = if first > 3 { first - 3 } else { 0 }
+    let trailing = if suffix > 3 { 3 } else { suffix }
+    let end = old_size - suffix + trailing
+    let new_end = new_size - suffix + trailing
+    let line = i64_text(start + 1)
+    let out = buf_new()
+    buf_push_str(out, "--- <stdin>\n+++ <stdin>\n@@ -" ++ line ++ "," ++ i64_text(end - start) ++
+        " +" ++ line ++ "," ++ i64_text(new_end - start) ++ " @@\n")
+    compiler_fmt_diff_rows(out, before, start, first, " ")
+    compiler_fmt_diff_rows(out, before, first, old_size - suffix, "-")
+    compiler_fmt_diff_rows(out, after, first, new_size - suffix, "+")
+    compiler_fmt_diff_rows(out, before, old_size - suffix, end, " ")
+    return buf_as_str(out)
+}
+
+fn compiler_fmt_stdin(check: bool, diff: bool) -> i64 {
+    let source = compiler_fmt_read_stdin() orelse {
+        unsafe { keel_eprintln("error: cannot read stdin") }
+        return 2
+    }
+    let result = fmt_format_source(source)
+    if !str_starts_with(result, FMT_OK_PREFIX) {
+        unsafe { keel_eprintln("error: " ++ build_tail(result, str_len(FMT_ERR_PREFIX))) }
+        return 2
+    }
+    let formatted = build_tail(result, str_len(FMT_OK_PREFIX))
+    let changed = source != formatted
+    if diff && (changed || !check) { print_str(compiler_fmt_stdin_diff(source, formatted)) }
+    if !check { print_str(formatted) }
+    return if check && changed { 1 } else { 0 }
+}
