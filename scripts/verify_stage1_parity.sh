@@ -790,6 +790,10 @@ verify_runtime() {
 verify_stdlib_batteries() {
     verify_stage1 check "$root_dir/std/alloc/alloc.keel" 0
     verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
+    local civil_wire="$root_dir/tests/issues/085_civil_wire"
+    verify_stage1 test "$civil_wire/wire.keel" 0
+    verify_stage1 check "$civil_wire/compile_fail/copy_view.keel" 1 '' E0713
+    verify_stage1 check "$civil_wire/compile_fail/destroy_view_twice.keel" 1 '' E0208
     verify_stage1 check "$root_dir/std/collections/collections.keel" 0
     verify_stage1 check "$root_dir/std/http/http.keel" 0
     verify_stage1 check "$root_dir/std/process/process.keel" 0
