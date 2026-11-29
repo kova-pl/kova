@@ -23,6 +23,12 @@ import std.task.{
     with_cancel_shield,
 }
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
 type IntResult = Result[i64, i64]
 type AnyIntResult = Result[i64, AnyError]
 
@@ -131,6 +137,36 @@ fn test_token_semantics() -> void {
     require("token wait sees sticky cancel", token.wait() == Ok(0))
     require("token destroys without waiters", token.waiter_count() == 0)
     token.destroy()
+}
+
+fn test_scope_creation_rollback() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let trapped = std.err.isolate(|| -> void {
+        // Allow the scope counters to allocate, then fail the child token allocation.
+        unsafe { keel_rt_audit_oom_arm(1) }
+        let scope = RequestScope.create()
+        scope.destroy()
+    })
+    unsafe { keel_rt_audit_oom_disarm() }
+    require("inject child token allocation failure", unsafe { keel_rt_audit_oom_hits() } == 1)
+    match trapped {
+        Err(info) => {
+            require("child token allocation trapped", info.kind == TrapKind.ExplicitPanic)
+            require(
+                "child token allocation message",
+                info.message == "cancel token state allocation failed",
+            )
+        },
+        Ok(_) => {
+            require("child token creation failed", false)
+        },
+    }
+    require("scope rollback restores live bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
+    require(
+        "scope rollback restores live handles",
+        unsafe { keel_rt_audit_live_handles() } == handles,
+    )
 }
 
 fn test_completion_failure_and_arena_cleanup() -> void {
@@ -1266,6 +1302,7 @@ fn test_repeated_lifecycle() -> void {
 
 fn main() -> i64 {
     test_token_semantics()
+    test_scope_creation_rollback()
     test_completion_failure_and_arena_cleanup()
     test_traps_and_budget()
     test_custom_failure_sink()
