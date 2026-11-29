@@ -370,45 +370,60 @@ class HttpTests(unittest.TestCase):
                 self.assertTrue(broker.stopped.wait(2))
                 self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
 
-    def test_cancellation_worker_start_races_with_component_cancel(self):
-        start_thread = Thread.start
-        for first in ("cancel", "worker"):
-            with self.subTest(first=first):
-                broker = Broker()
-                with (
-                    patch.object(broker, "cancel", wraps=broker.cancel) as cancel,
-                    host(grant=grant(AUTHORITY), transport=broker.start) as vm,
-                ):
-                    http = vm.http
-                    now = 0
-                    worker = None
+    def test_component_cancel_in_completion_callback_after_worker_start(self):
+        broker = LockedBroker()
+        with (
+            patch.object(broker, "cancel", wraps=broker.cancel) as cancel,
+            host(grant=grant(AUTHORITY), transport=broker.start) as vm,
+        ):
+            http = vm.http
+            now = 0
+            release_worker = Event()
+            component_cancelled = Event()
+            workers = []
 
-                    def start_with_cancel(thread):
-                        nonlocal worker
-                        if first == "cancel":
-                            vm.cancel()
-                        start_thread(thread)
-                        worker = thread
-                        worker.join(2)
-                        if first == "worker":
-                            vm.cancel()
+            def make_worker(*, target, args=(), daemon):
+                def run():
+                    release_worker.wait()
+                    target(*args)
 
-                    with (
-                        patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
-                        patch.object(http.deadlines, "add"),
-                    ):
-                        options = http.options()
-                        http.option_set("first_byte_timeout", options, 10)
-                        future = http.outgoing_handle(self.request(vm), options).value
-                        now = 10
-                        # Cancel before Thread.start returns control to Pending.
-                        with patch.object(Thread, "start", start_with_cancel):
-                            broker.response.set_result(Response(204))
-                    self.assertIsNotNone(worker)
-                    self.assertFalse(worker.is_alive())
-                    self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
-                    cancel.assert_called_once_with()
-                cancel.assert_called_once_with()
+                worker = Thread(target=run, daemon=daemon)
+                workers.append(worker)
+                return worker
+
+            def cancel_component(_):
+                vm.cancel()
+                component_cancelled.set()
+
+            with (
+                patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
+                patch.object(http.deadlines, "add"),
+                patch("p2_host.http.Thread", side_effect=make_worker),
+            ):
+                options = http.options()
+                http.option_set("first_byte_timeout", options, 10)
+                future = http.outgoing_handle(self.request(vm), options).value
+                # This callback runs after Pending's callback, under the broker lock.
+                broker.response.add_done_callback(cancel_component)
+                now = 10
+                completion = Thread(target=broker.finish, args=(Response(204),), daemon=True)
+                try:
+                    completion.start()
+                    completion.join(2)
+                    self.assertFalse(completion.is_alive(), "component cancellation deadlocked on the broker lock")
+                    self.assertTrue(component_cancelled.is_set())
+                    self.assertEqual(len(workers), 1)
+                    self.assertTrue(workers[0].is_alive())
+                    cancel.assert_not_called()
+                finally:
+                    release_worker.set()
+            workers[0].join(2)
+            self.assertFalse(workers[0].is_alive())
+            self.assertTrue(broker.stopped.is_set())
+            self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
+            vm.resources.drop(future)
+            cancel.assert_called_once_with()
+        cancel.assert_called_once_with()
 
     def test_cancellation_worker_start_failure_retains_cleanup(self):
         for action in ("cancel", "drop", "teardown"):
