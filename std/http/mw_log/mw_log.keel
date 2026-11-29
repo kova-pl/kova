@@ -1,0 +1,174 @@
+//! HTTP access logging with one completed event per isolated request.
+
+package std.http.mw_log
+
+import std.err.request_isolation.{
+    CancelToken,
+    RequestOutcome,
+    RequestScope,
+    request_isolate_with,
+}
+import std.fmt.{fmt_i64}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.obs.{LogFields}
+import std.task.{monotonic_now_ns}
+import std.text
+
+// Status recorded when no HTTP response exists because the handler failed or
+// a fault was isolated. This matches the server's fallback response.
+pub const ACCESS_SERVER_ERROR_STATUS: i64 = 500
+
+// Conventional client-closed-request status for a canceled request.
+pub const ACCESS_CLIENT_CLOSED_STATUS: i64 = 499
+
+pub type AccessClock = fn() -> i64
+pub type AccessSink = fn(AccessEvent) -> void
+
+pub enum AccessOutcome {
+    Completed,
+    HandlerFailed,
+    Canceled,
+    FaultIsolated,
+}
+
+impl AccessOutcome {
+    pub fn name(self) -> String {
+        return match self {
+            AccessOutcome.Completed => "completed",
+            AccessOutcome.HandlerFailed => "handler_failed",
+            AccessOutcome.Canceled => "canceled",
+            AccessOutcome.FaultIsolated => "fault_isolated",
+        }
+    }
+}
+
+pub struct AccessEvent {
+    pub method: String,
+    pub path: String,
+    pub status: i64,
+    pub duration_ns: i64,
+    // Response body bytes sent on success. No response body exists for
+    // handler failures, cancellation, or isolated faults.
+    pub bytes: i64,
+    pub outcome: AccessOutcome,
+}
+
+impl AccessEvent {
+    // Stable field names for structured loggers. The outcome is a string so
+    // existing JSON and text sinks can consume it without this package's enum.
+    pub fn to_log_fields(self) -> LogFields {
+        return LogFields.empty()
+        .str("method", self.method)
+        .str("path", self.path)
+        .int("status", self.status)
+        .int("duration_ns", self.duration_ns)
+        .int("bytes", self.bytes)
+        .str("outcome", self.outcome.name())
+    }
+
+    pub fn format(self) -> String {
+        return "method=" ++ self.method ++ " path=" ++ self.path ++
+        " status=" ++ fmt_i64(self.status) ++
+        " duration_ns=" ++ fmt_i64(self.duration_ns) ++
+        " bytes=" ++ fmt_i64(self.bytes) ++
+        " outcome=" ++ self.outcome.name()
+    }
+}
+
+pub struct AccessLogger {
+    clock: AccessClock,
+    sink: AccessSink,
+}
+
+impl AccessLogger {
+    // Inject both time and emission for deterministic tests or custom sinks.
+    pub fn create(clock: AccessClock, sink: AccessSink) -> AccessLogger {
+        return AccessLogger { clock: clock, sink: sink }
+    }
+
+    // Production convenience using the runtime's monotonic clock.
+    pub fn monotonic(sink: AccessSink) -> AccessLogger {
+        return AccessLogger.create(|| monotonic_now_ns(), sink)
+    }
+
+    // Run one handler inside a request-isolation boundary and emit exactly one
+    // access event after it completes, fails, is canceled, or traps.
+    pub fn observe(
+        self,
+        request: HttpRequest,
+        handler: fn() -> Result[HttpResponse, HttpErr],
+    ) -> RequestOutcome[HttpResponse, HttpErr] {
+        return self.observe_with_cancel(request, None, handler)
+    }
+
+    // Parent cancellation is observed by the request scope. The event is
+    // emitted for canceled requests as well, so every admitted request has one
+    // terminal access record.
+    pub fn observe_with_cancel(
+        self,
+        request: HttpRequest,
+        cancel_token: Option[CancelToken],
+        handler: fn() -> Result[HttpResponse, HttpErr],
+    ) -> RequestOutcome[HttpResponse, HttpErr] {
+        let started_ns = self.clock()
+        let scope = RequestScope.create_child(cancel_token)
+        defer scope.destroy()
+
+        let outcome = request_isolate_with(
+            scope,
+            scope.token(),
+            handler,
+            |_error: HttpErr| {},
+        )
+
+        let finished_ns = self.clock()
+        let mut duration_ns = finished_ns - started_ns
+        if duration_ns < 0 {
+            duration_ns = 0
+        }
+        let sink = self.sink
+        sink(access_event(request, outcome, duration_ns))
+        return outcome
+    }
+}
+
+fn access_event(
+    request: HttpRequest,
+    outcome: RequestOutcome[HttpResponse, HttpErr],
+    duration_ns: i64,
+) -> AccessEvent {
+    return match outcome {
+        RequestOutcome.Ok(response) => AccessEvent {
+            method: request.method,
+            path: request.path,
+            status: response.status,
+            duration_ns: duration_ns,
+            bytes: byte_len(response.body),
+            outcome: AccessOutcome.Completed,
+        },
+        RequestOutcome.HandlerFailed(_) => AccessEvent {
+            method: request.method,
+            path: request.path,
+            status: ACCESS_SERVER_ERROR_STATUS,
+            duration_ns: duration_ns,
+            bytes: 0,
+            outcome: AccessOutcome.HandlerFailed,
+        },
+        RequestOutcome.Canceled(_) => AccessEvent {
+            method: request.method,
+            path: request.path,
+            status: ACCESS_CLIENT_CLOSED_STATUS,
+            duration_ns: duration_ns,
+            bytes: 0,
+            outcome: AccessOutcome.Canceled,
+        },
+        RequestOutcome.FaultIsolated(_) => AccessEvent {
+            method: request.method,
+            path: request.path,
+            status: ACCESS_SERVER_ERROR_STATUS,
+            duration_ns: duration_ns,
+            bytes: 0,
+            outcome: AccessOutcome.FaultIsolated,
+        },
+    }
+}
