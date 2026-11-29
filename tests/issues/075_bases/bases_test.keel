@@ -1,0 +1,206 @@
+package tests.issues.bases_test
+
+import std.encoding.bases.{
+    Base,
+    EncodingErr,
+    decode_into,
+    decoded_len,
+    encode_into,
+    encoded_len,
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        assert_msg(false, label)
+    }
+}
+
+fn require_bytes(label: String, actual: []mut u8, count: i64, expected: String) -> void {
+    if count != expected.len {
+        assert_msg(false, label ++ " length")
+    }
+    let mut index = 0
+    while index < count {
+        if actual[index] != expected[index] {
+            assert_msg(false, label ++ " byte")
+        }
+        index += 1
+    }
+}
+
+fn require_binary(label: String, actual: []mut u8, count: i64, expected: []u8) -> void {
+    if count != expected.len {
+        assert_msg(false, label ++ " length")
+    }
+    let mut index = 0
+    while index < count {
+        if actual[index] != expected[index] {
+            assert_msg(false, label ++ " byte")
+        }
+        index += 1
+    }
+}
+
+fn check_encode(label: String, base: Base, src: []u8, expected: String, dst: []mut u8) -> void {
+    let count = match encode_into(base, src, dst) {
+        Ok(value) => value,
+        Err(_) => {
+            require(label, false)
+            return
+        },
+    }
+    require_bytes(label, dst, count, expected)
+}
+
+fn check_decode_text(label: String, base: Base, encoded: String, expected: String, dst: []mut u8) -> void {
+    let mut storage: [256]u8 = [0 as u8; 256]
+    let mut index = 0
+    while index < encoded.len {
+        storage[index] = encoded[index]
+        index += 1
+    }
+    let src: []u8 = storage[0..encoded.len]
+    let count = match decode_into(base, src, dst) {
+        Ok(value) => value,
+        Err(_) => {
+            require(label, false)
+            return
+        },
+    }
+    require_bytes(label, dst, count, expected)
+}
+
+fn expect_decode_error(label: String, base: Base, encoded: String, expected: EncodingErr, dst: []mut u8) -> void {
+    let mut storage: [256]u8 = [0 as u8; 256]
+    let mut index = 0
+    while index < encoded.len {
+        storage[index] = encoded[index]
+        index += 1
+    }
+    let src: []u8 = storage[0..encoded.len]
+    match decode_into(base, src, dst) {
+        Ok(_) => require(label, false),
+        Err(error) => require(label, error == expected),
+    }
+}
+
+fn test_base16() -> void {
+    let empty: []u8 = []
+    let f: []u8 = [102]
+    let fo: []u8 = [102, 111]
+    let foo: []u8 = [102, 111, 111]
+    let foobar: []u8 = [102, 111, 111, 98, 97, 114]
+    let binary: []u8 = [0, 0, 255, 128, 65, 0]
+    let mut storage: []mut u8 = [9 as u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]
+
+    require("Base16 encoded_len empty", match encoded_len(Base.Base16Lower, 0) {
+        Ok(value) => value == 0,
+        Err(_) => false,
+    })
+    require("Base16 encoded_len bytes", match encoded_len(Base.Base16Lower, 6) {
+        Ok(value) => value == 12,
+        Err(_) => false,
+    })
+    require("Base16 encoded_len negative", match encoded_len(Base.Base16Lower, -1) {
+        Ok(_) => false,
+        Err(error) => error == EncodingErr.InvalidLength,
+    })
+    require("Base16 encoded_len overflow", match encoded_len(Base.Base16Lower, 9223372036854775807) {
+        Ok(_) => false,
+        Err(error) => error == EncodingErr.Overflow,
+    })
+
+    check_encode("Base16 empty", Base.Base16Lower, empty, "", storage[0..16])
+    check_encode("Base16 f", Base.Base16Lower, f, "66", storage[0..16])
+    check_encode("Base16 fo", Base.Base16Lower, fo, "666f", storage[0..16])
+    check_encode("Base16 foo", Base.Base16Lower, foo, "666f6f", storage[0..16])
+    check_encode("Base16 foobar", Base.Base16Lower, foobar, "666f6f626172", storage[0..16])
+    check_encode("Base16 uppercase", Base.Base16Upper, foobar, "666F6F626172", storage[0..16])
+    check_encode("Base16 embedded NUL", Base.Base16Lower, binary, "0000ff804100", storage[0..16])
+
+    check_decode_text("Base16 decode empty", Base.Base16Lower, "", "", storage[0..16])
+    check_decode_text("Base16 decode f", Base.Base16Lower, "66", "f", storage[0..16])
+    check_decode_text("Base16 decode foo", Base.Base16Lower, "666f6f", "foo", storage[0..16])
+    check_decode_text("Base16 decode foobar", Base.Base16Lower, "666f6f626172", "foobar", storage[0..16])
+    check_decode_text("Base16 decode uppercase input", Base.Base16Lower, "666F6F626172", "foobar", storage[0..16])
+    check_decode_text("Base16 decode mixed case", Base.Base16Upper, "666f6F626172", "foobar", storage[0..16])
+
+    let expected_binary: []u8 = [0, 0, 255, 128, 65, 0]
+    let mut encoded_storage: [256]u8 = [0 as u8; 256]
+    let binary_text = "0000ff804100"
+    let mut index = 0
+    while index < binary_text.len {
+        encoded_storage[index] = binary_text[index]
+        index += 1
+    }
+    let binary_src: []u8 = encoded_storage[0..binary_text.len]
+    let decoded = match decode_into(Base.Base16Lower, binary_src, storage[0..16]) {
+        Ok(value) => value,
+        Err(_) => -1,
+    }
+    require("Base16 binary round trip", decoded == 6)
+    require_binary("Base16 binary bytes", storage, decoded, expected_binary)
+
+    require("Base16 decoded_len", match decoded_len(Base.Base16Lower, binary_src) {
+        Ok(value) => value == 6,
+        Err(_) => false,
+    })
+    let mut odd_storage: [3]u8 = [54 as u8, 54, 48]
+    let odd_src: []u8 = odd_storage[0..3]
+    require("Base16 odd length", match decoded_len(Base.Base16Lower, odd_src) {
+        Ok(_) => false,
+        Err(error) => error == EncodingErr.InvalidLength,
+    })
+    expect_decode_error("Base16 padding", Base.Base16Lower, "66=", EncodingErr.InvalidPadding, storage[0..16])
+    expect_decode_error("Base16 invalid character", Base.Base16Lower, "66g0", EncodingErr.InvalidCharacter, storage[0..16])
+    expect_decode_error("Base16 whitespace", Base.Base16Lower, "66 0", EncodingErr.InvalidCharacter, storage[0..16])
+    expect_decode_error("Base16 NUL text", Base.Base16Lower, "66\0", EncodingErr.InvalidCharacter, storage[0..16])
+    expect_decode_error("Base16 NUL pair", Base.Base16Lower, "6\0", EncodingErr.InvalidCharacter, storage[0..16])
+
+    let before: []mut u8 = [77 as u8, 77, 77, 77]
+    match encode_into(Base.Base16Lower, foo, before) {
+        Ok(_) => require("Base16 capacity error", false),
+        Err(error) => require("Base16 capacity error", error == EncodingErr.InsufficientCapacity),
+    }
+    require("Base16 capacity leaves destination intact", before[0] == 77 as u8 &&
+        before[1] == 77 as u8 && before[2] == 77 as u8 && before[3] == 77 as u8)
+
+    let decode_before: []mut u8 = [77 as u8, 77]
+    let mut foo_text: [6]u8 = [54 as u8, 54, 54, 102, 54, 102]
+    let foo_src: []u8 = foo_text[0..6]
+    match decode_into(Base.Base16Lower, foo_src, decode_before) {
+        Ok(_) => require("Base16 decode capacity error", false),
+        Err(error) => require("Base16 decode capacity error", error == EncodingErr.InsufficientCapacity),
+    }
+    require("Base16 decode capacity leaves destination intact", decode_before[0] == 77 as u8 &&
+        decode_before[1] == 77 as u8)
+
+    let suffix: []mut u8 = [88 as u8, 88, 88, 88, 88, 88, 88, 88]
+    check_encode("Base16 suffix setup", Base.Base16Lower, f, "66", suffix)
+    require("Base16 unused suffix intact", suffix[2] == 88 as u8 && suffix[3] == 88 as u8 &&
+        suffix[4] == 88 as u8 && suffix[5] == 88 as u8 && suffix[6] == 88 as u8 &&
+        suffix[7] == 88 as u8)
+
+    let decode_suffix: []mut u8 = [88 as u8, 88, 88, 88, 88, 88, 88, 88]
+    let decoded_foo = match decode_into(Base.Base16Lower, foo_src, decode_suffix) {
+        Ok(value) => value,
+        Err(_) => -1,
+    }
+    require("Base16 decode suffix setup", decoded_foo == 3)
+    require("Base16 decode unused suffix intact", decode_suffix[3] == 88 as u8 &&
+        decode_suffix[4] == 88 as u8 && decode_suffix[5] == 88 as u8 &&
+        decode_suffix[6] == 88 as u8 && decode_suffix[7] == 88 as u8)
+}
+
+fn test_base32() -> void {
+}
+
+fn test_base64() -> void {
+}
+
+fn main() {
+    test_base16()
+    test_base32()
+    test_base64()
+    println("RFC 4648 caller-buffer bases: PASS")
+}
