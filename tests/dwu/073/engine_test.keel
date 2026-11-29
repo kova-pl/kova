@@ -895,6 +895,69 @@ fn test_header_list_limit_increase_after_ack() -> Result[void, H2Error] {
     return Ok(void)
 }
 
+fn test_header_list_limit_reduction_after_ack() -> Result[void, H2Error] {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_max_header_list_size(600)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    try server.update_local_settings(H2Settings.defaults().with_max_header_list_size(300))
+    let settings = try server.take_output()
+    defer settings.destroy()
+    destroy_events(try client.feed(settings))
+    let ack = try client.take_output()
+    defer ack.destroy()
+    destroy_events(try server.feed(ack))
+
+    let offending = try client.open_stream(header_list_growth_headers())
+    let oversized = try client.take_output()
+    defer oversized.destroy()
+    let rejected = try server.feed(oversized)
+    defer destroy_events(rejected)
+    require_eq(
+        "header list beyond acknowledged reduction is rejected",
+        headers_event_fields(rejected, offending),
+        -1,
+    )
+    require("header list reduction keeps connection open", !server.failed())
+    require(
+        "header list reduction closes only offending stream",
+        server.stream_state(offending) == Some(H2StreamState.Closed),
+    )
+    let output = try server.take_output()
+    defer output.destroy()
+    require_eq("header list reduction emits no GOAWAY", last_goaway_code(output), -1)
+    let mut reader = Wire { bytes: output, offset: 0 }
+    let reset = reader.next_frame() orelse { require(
+        "header list reduction sends reset",
+        false,
+    ); return Ok(void) }
+    defer reset.destroy()
+    require_eq("header list reduction RST kind", reset.kind, H2_FRAME_RST_STREAM)
+    require_eq("header list reduction RST stream", reset.stream_id, offending)
+    require_eq(
+        "header list reduction reset code",
+        u32_at(reset.payload, 0),
+        H2_ENHANCE_YOUR_CALM,
+    )
+    require_eq("header list reduction queues only RST_STREAM", reader.offset, output.len())
+
+    let next = try client.open_stream(request_headers("/after-reduction"))
+    let headers = try client.take_output()
+    defer headers.destroy()
+    let events = try server.feed(headers)
+    defer destroy_events(events)
+    require_eq(
+        "header list reduction preserves HPACK synchronization",
+        headers_event_fields(events, next),
+        4,
+    )
+    require("header list reduction leaves connection usable", !server.failed())
+    require_eq("header list reduction leaves no queued frames", server.output_len(), 0)
+    return Ok(void)
+}
+
 fn test_valid_continuation() -> void {
     let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
     defer client.destroy()
@@ -2569,6 +2632,10 @@ fn main() -> void {
     ) }
     test_header_list_limit_increase_after_ack() catch |_| { require(
         "increased header list exchange",
+        false,
+    ) }
+    test_header_list_limit_reduction_after_ack() catch |_| { require(
+        "reduced header list exchange",
         false,
     ) }
     test_valid_continuation()

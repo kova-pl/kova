@@ -24,9 +24,10 @@ are owned by the caller through events.
 
 Local SETTINGS take effect for incoming frames when the peer acknowledges
 them. `local_settings()` reports the most recently advertised values. The
-acknowledged `max_header_list_size` also sets the decoder's hard per-block
-allocation limit, so advertised increases and decreases take effect in ACK
-order.
+acknowledged `max_header_list_size` also raises the decoder's hard per-block
+allocation limit. Advertised decreases are enforced after HPACK decoding as
+stream-level errors so an in-flight block cannot desynchronize HPACK state or
+tear down unrelated streams.
 
 - `H2Connection.create(H2ConnectionConfig)` constructs either endpoint.
 - `open_stream()` / `open_stream_ends()` initiate client streams.
