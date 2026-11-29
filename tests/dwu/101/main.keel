@@ -1,0 +1,602 @@
+//! DWU-101 acceptance corpus for bounded HTTP concurrency limiting.
+
+package tests.dwu_101
+
+import std.err.request_isolation.{
+    CancelToken,
+    RequestOutcome,
+    RequestScope,
+    request_isolate_with,
+}
+import std.http.mw_concurrency.{
+    ConcurrencyLimit,
+    ConcurrencyRejection,
+    Permit,
+    SaturationPolicy,
+}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.io.{Reactor}
+import std.sync.{Channel, Mutex}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn test_request() -> HttpRequest {
+    return HttpRequest {
+        method: "GET",
+        path: "/limited",
+        query: "",
+        headers: "",
+        body: "",
+    }
+}
+
+fn unreachable_handler(_request: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    require("saturated handler must not run", false)
+    return Ok(HttpResponse.ok("unreachable"))
+}
+
+fn trapped_handler(_request: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    let value = 8 / 0
+    return Ok(HttpResponse.text(200, if value == 0 { "unreachable" } else { "unreachable" }))
+}
+
+fn panicking_handler(_request: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    assert_msg(false, "concurrency handler panic")
+    return Ok(HttpResponse.ok("unreachable"))
+}
+
+fn stateful_handler(_request: HttpRequest, state: i64) -> Result[HttpResponse, HttpErr] {
+    if state == 9 {
+        return Ok(HttpResponse.ok("stateful"))
+    }
+    return Err(HttpErr.Malformed)
+}
+
+fn expect_saturated(permit: Option[Permit], label: String) -> void {
+    match permit {
+        Some(value) => {
+            value.release()
+            require(label, false)
+        },
+        None => {},
+    }
+}
+
+fn sleep_ms(reactor: Reactor, milliseconds: i64) -> void {
+    match reactor.sleep_ns(milliseconds * 1000000) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+}
+
+fn wait_for_waiter(limit: ConcurrencyLimit, expected: i64, reactor: Reactor) -> bool {
+    let deadline = monotonic_now_ns() + 2000000000
+    while limit.waiter_count() < expected {
+        if monotonic_now_ns() >= deadline {
+            return false
+        }
+        sleep_ms(reactor, 1)
+    }
+    return true
+}
+
+fn test_try_acquire_and_idempotent_release() -> void {
+    let limit = ConcurrencyLimit.create(2)
+    defer limit.destroy()
+
+    let first = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("first permit", false)
+            return
+        },
+    }
+    let second = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            first.release()
+            require("second permit", false)
+            return
+        },
+    }
+    require("both permits active", limit.active_count() == 2 && limit.admitted_count() == 2)
+    expect_saturated(limit.try_acquire(), "third permit rejected")
+    require("rejection counted", limit.rejected_count() == 1)
+
+    first.release()
+    require("permit return visible", limit.active_count() == 1 && first.is_released())
+    first.release()
+    require("double release stays idempotent", limit.active_count() == 1)
+
+    let replacement = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("released token can be reacquired", false)
+            return
+        },
+    }
+    expect_saturated(limit.try_acquire(), "double release did not add a token")
+    second.release()
+    replacement.release()
+    require("all permits returned", limit.active_count() == 0)
+}
+
+fn test_http_success_error_and_rejection() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let request = test_request()
+
+    let success = limit.handle(request, |_request| {
+        require("success handler owns permit", limit.active_count() == 1)
+        expect_saturated(limit.try_acquire(), "handler observes saturation")
+        return Ok(HttpResponse.ok("completed"))
+    },
+        SaturationPolicy.Reject,
+    )
+    match success {
+        Ok(response) => {
+            require("success response", response.status == 200 && response.body == "completed")
+        },
+        Err(_) => {
+            require("success result", false)
+        },
+    }
+    require("success returned permit", limit.active_count() == 0)
+
+    let failure = limit.handle(request, |_request| {
+        require("error handler owns permit", limit.active_count() == 1)
+        return Err(HttpErr.Malformed)
+    },
+        SaturationPolicy.Reject,
+    )
+    match failure {
+        Err(HttpErr.Malformed) => {},
+        _ => {
+            require("error result", false)
+        },
+    }
+    require("error returned permit", limit.active_count() == 0)
+
+    let stateful = limit.handle_with_state(request, 9, stateful_handler, SaturationPolicy.Reject)
+    match stateful {
+        Ok(response) => {
+            require(
+                "stateful handler response",
+                response.status == 200 && response.body == "stateful",
+            )
+        },
+        Err(_) => {
+            require("stateful handler result", false)
+        },
+    }
+    require("stateful handler returned permit", limit.active_count() == 0)
+
+    let held = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("hold permit for rejection", false)
+            return
+        },
+    }
+    let rejected = limit.handle(request, unreachable_handler, SaturationPolicy.Reject)
+    match rejected {
+        Ok(response) => {
+            require("rejection response status", response.status == 429)
+            require("rejection response body", response.body == "Too Many Requests")
+        },
+        Err(_) => {
+            require("rejection response", false)
+        },
+    }
+    held.release()
+    require("rejection returned no permit", limit.active_count() == 0)
+}
+
+fn test_concurrent_saturation() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let started = Channel.create(1)
+    defer started.destroy()
+    let release = Channel.create(1)
+    defer release.destroy()
+    let finished = Channel.create(1)
+    defer finished.destroy()
+
+    match scope.spawn(move || {
+        let permit = match limit.acquire() {
+            Ok(value) => value,
+            Err(_) => {
+                match started.send(-1) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                return
+            },
+        }
+        match started.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        match release.recv() {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        permit.release()
+        match finished.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn saturation holder", false)
+        },
+    }
+
+    match started.recv() {
+        Ok(value) => {
+            require("holder acquired", value == 1)
+        },
+        Err(_) => {
+            require("holder started", false)
+            return
+        },
+    }
+    require("holder is active", limit.active_count() == 1)
+    expect_saturated(limit.try_acquire(), "concurrent saturation rejects")
+
+    let response = limit.handle(test_request(), unreachable_handler, SaturationPolicy.Reject)
+    match response {
+        Ok(value) => {
+            require("concurrent rejection status", value.status == 429)
+        },
+        Err(_) => {
+            require("concurrent rejection response", false)
+        },
+    }
+    require("concurrent rejections counted", limit.rejected_count() == 2)
+
+    match release.send(1) {
+        Ok(_) => {},
+        Err(_) => {
+            require("release saturation holder", false)
+        },
+    }
+    match finished.recv() {
+        Ok(_) => {},
+        Err(_) => {
+            require("holder finished", false)
+        },
+    }
+    require("holder joined", scope.join() == 0)
+    require("holder returned permit", limit.active_count() == 0)
+
+    let available = limit.try_acquire()
+    match available {
+        Some(value) => {
+            value.release()
+        },
+        None => {
+            require("capacity available after holder", false)
+        },
+    }
+}
+
+fn test_backpressure_releases_capacity() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let held = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("backpressure initial permit", false)
+            return
+        },
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let entered = Channel.create(1)
+    defer entered.destroy()
+    let acquired = Channel.create(1)
+    defer acquired.destroy()
+
+    match scope.spawn(move || {
+        match entered.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        let permit = match limit.acquire() {
+            Ok(value) => value,
+            Err(_) => {
+                match acquired.send(-1) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                return
+            },
+        }
+        match acquired.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        permit.release()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn backpressure waiter", false)
+        },
+    }
+
+    match entered.recv() {
+        Ok(_) => {},
+        Err(_) => {
+            require("backpressure waiter entered", false)
+            return
+        },
+    }
+    require("backpressure waiter registers", wait_for_waiter(limit, 1, reactor))
+    require("waiter does not hold capacity", limit.active_count() == 1)
+    require("waiter is blocked", acquired.try_recv() == None)
+
+    held.release()
+    match acquired.recv() {
+        Ok(value) => {
+            require("waiter acquired returned capacity", value == 1)
+        },
+        Err(_) => {
+            require("waiter acquisition result", false)
+        },
+    }
+    require("waiter joined", scope.join() == 0)
+    require("waiter returned permit", limit.active_count() == 0)
+}
+
+fn test_http_waiting_policy() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let held = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("waiting policy initial permit", false)
+            return
+        },
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let entered = Channel.create(1)
+    defer entered.destroy()
+    let status = Mutex[i64].create(0)
+    defer status.destroy()
+    let request = test_request()
+
+    match scope.spawn(move || {
+        match entered.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        match limit.handle(request, |_request| {
+            return Ok(HttpResponse.ok("waited"))
+        },
+            SaturationPolicy.Wait,
+        ) {
+            Ok(response) => {
+                status.set(response.status)
+            },
+            Err(_) => {
+                status.set(-1)
+            },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn HTTP waiting policy", false)
+        },
+    }
+
+    match entered.recv() {
+        Ok(_) => {},
+        Err(_) => {
+            require("HTTP waiting policy entered", false)
+            return
+        },
+    }
+    require("HTTP waiting policy registers", wait_for_waiter(limit, 1, reactor))
+    require("HTTP waiting policy parks", status.get() == 0)
+    held.release()
+    require("HTTP waiting policy joined", scope.join() == 0)
+    require("HTTP waiting policy resumes", status.get() == 200)
+    require("HTTP waiting policy returned permit", limit.active_count() == 0)
+}
+
+fn test_waiting_cancellation() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let held = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("cancellation initial permit", false)
+            return
+        },
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let entered = Channel.create(1)
+    defer entered.destroy()
+    let outcome = Mutex[i64].create(0)
+    defer outcome.destroy()
+
+    match scope.spawn(move || {
+        match entered.send(1) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        let code = match limit.acquire() {
+            Ok(permit) => {
+                permit.release()
+                0
+            },
+            Err(ConcurrencyRejection.Canceled) => 1,
+            Err(_) => -1,
+        }
+        outcome.set(code)
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn cancellation waiter", false)
+        },
+    }
+
+    match entered.recv() {
+        Ok(_) => {},
+        Err(_) => {
+            require("cancellation waiter entered", false)
+            return
+        },
+    }
+    require("cancellation waiter registers", wait_for_waiter(limit, 1, reactor))
+    scope.cancel()
+    require("cancellation waiter joined", scope.join() == -1)
+    require("waiting acquire reports cancellation", outcome.get() == 1)
+    require("cancellation removed waiter", limit.waiter_count() == 0)
+    require("cancellation kept held permit", limit.active_count() == 1)
+    require("cancellation counted", limit.canceled_count() == 1)
+    held.release()
+    require("cancellation cleanup returned permit", limit.active_count() == 0)
+}
+
+fn test_trap_and_panic_return_permits() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let request = test_request()
+
+    let trapped = request_isolate_with(scope, token, || -> Result[HttpResponse, HttpErr] {
+        return limit.handle_rejecting(request, trapped_handler)
+    },
+        |_error: HttpErr| {},
+    )
+    match trapped {
+        RequestOutcome.FaultIsolated(_) => {},
+        _ => {
+            require("trap isolated", false)
+        },
+    }
+    require("trap returned permit", limit.active_count() == 0)
+
+    let panicked = request_isolate_with(scope, token, || -> Result[HttpResponse, HttpErr] {
+        return limit.handle_rejecting(request, panicking_handler)
+    },
+        |_error: HttpErr| {},
+    )
+    match panicked {
+        RequestOutcome.FaultIsolated(_) => {},
+        _ => {
+            require("panic isolated", false)
+        },
+    }
+    require("panic returned permit", limit.active_count() == 0)
+    require("isolated attempts admitted", limit.admitted_count() == 2)
+    require("isolation cleanup complete", scope.active_count() == 0 && scope.hook_count() == 0)
+}
+
+fn test_cancellation_returns_permit() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let request = test_request()
+
+    let canceled = request_isolate_with(scope, token, || -> Result[HttpResponse, HttpErr] {
+        return limit.handle_rejecting(request, |_request| {
+            require("cancel acquired request", token.cancel(77))
+            require("canceled handler owns permit", limit.active_count() == 1)
+            return Ok(HttpResponse.ok("discarded"))
+        },
+        )
+    },
+        |_error: HttpErr| {},
+    )
+    match canceled {
+        RequestOutcome.Canceled(reason) => {
+            require("cancellation reason", reason == 77)
+        },
+        _ => {
+            require("cancellation outcome", false)
+        },
+    }
+    require("cancellation returned permit", limit.active_count() == 0)
+    require("canceled attempt admitted", limit.admitted_count() == 1)
+    require("cancellation scope balanced", scope.active_count() == 0 && scope.hook_count() == 0)
+}
+
+fn test_ambient_cancellation_returns_permit() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let entered = Mutex[i64].create(0)
+    defer entered.destroy()
+
+    match scope.spawn(move || {
+        match limit.execute(|| {
+            entered.set(1)
+            cancel_current()
+            return 11
+        }) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn ambient cancellation worker", false)
+        },
+    }
+
+    require("ambient cancellation worker joined", scope.join() == 0)
+    require("ambient cancellation handler completed", entered.get() == 1)
+    require("ambient cancellation returned permit", limit.active_count() == 0)
+    require("ambient cancellation admitted", limit.admitted_count() == 1)
+}
+
+fn main() -> i64 {
+    test_try_acquire_and_idempotent_release()
+    test_http_success_error_and_rejection()
+    test_concurrent_saturation()
+    test_backpressure_releases_capacity()
+    test_http_waiting_policy()
+    test_waiting_cancellation()
+    test_trap_and_panic_return_permits()
+    test_cancellation_returns_permit()
+    test_ambient_cancellation_returns_permit()
+    println("DWU 101 concurrency limit PASS")
+    return 0
+}
