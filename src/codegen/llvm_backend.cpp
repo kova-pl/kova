@@ -6001,6 +6001,7 @@ class KirDeserializer {
         Type ret;
         std::vector<Type> params;
         bool runtime = false;
+        bool borrow_mut_self = false;
     };
     struct Binding {
         std::string name;
@@ -6716,6 +6717,7 @@ private:
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
+                functions_.at(name).borrow_mut_self = true;
             } else if (attribute == "wasm_math_intrinsic") {
                 if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
                 fn.wasm_math_intrinsic = true;
@@ -7250,8 +7252,7 @@ private:
         const auto type = parse_ty(line);
         auto target = line.word();
         const auto& actual = lookup(functions_, target, line, "function");
-        const auto function = std::ranges::find(mod_.functions, target, &ir::IrFunction::name);
-        if (function != mod_.functions.end() && function->borrow_mut_self)
+        if (actual.borrow_mut_self)
             line.fail("a borrowed receiver entry point is not a function value");
         if (head == "FN_ADDR") {
             const auto* pointer = tp_.function(type);
@@ -7443,7 +7444,7 @@ private:
             }
             auto target = line.word();
             const auto& signature = lookup(functions_, target, line, "isolate body");
-            if (signature.runtime || signature.ret != result.ok)
+            if (signature.runtime || signature.borrow_mut_self || signature.ret != result.ok)
                 line.fail("incompatible isolate body signature " + target);
             auto captures = arguments(line, scope);
             check_arguments(target, signature.params, captures, line);

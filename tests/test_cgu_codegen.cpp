@@ -183,6 +183,32 @@ ENDFN
           "the typed cleanup declaration alone rejects word callback operands");
 }
 
+void test_isolate_kir_validation() {
+    const std::string body = R"KIR(STRUCT Receiver value:i64
+STRUCT TrapPcs
+ATTR struct TrapPcs c_array 8 usize
+STRUCT TrapInfo kind:enum:TrapKind message:str pcs:struct:TrapPcs pc_count:u32 holding_shared_lock:bool
+FN body i64 self:struct:Receiver
+RET (field (var self) value 0)
+ENDFN
+FN main i64
+EXPR (ISOLATE res:i64:struct:TrapInfo body (struct Receiver value=(int 1)))
+RET (int 0)
+ENDFN
+)KIR";
+    const auto validate = [](std::string_view kir, std::string_view expected_error, std::string_view label) {
+        keel::sema::TypePool types;
+        keel::ir::IrModule module;
+        std::string error;
+        const bool parsed = keel::codegen::deserialize_kir_module(kir, types, module, error);
+        check(parsed == expected_error.empty() && error.contains(expected_error), std::string(label) + " " + error);
+    };
+    const auto kir = "KIR 2\nENUM TrapKind RuntimeTrap ExplicitPanic\n" + body;
+    validate(kir, "", "KIR ISOLATE accepts a by-value receiver and unit trap kinds");
+    validate(kir + "ATTR fn body borrow_mut_self\n", "incompatible isolate body signature body",
+             "KIR ISOLATE rejects a borrowed mutable receiver");
+}
+
 std::string build_synthetic_kir(bool mutate_helper) {
     std::ostringstream kir;
     kir << "KIR 2\n";
@@ -630,6 +656,7 @@ int main() {
 #endif
 
     test_cleanup_kir_compatibility();
+    test_isolate_kir_validation();
     namespace fs = std::filesystem;
     const auto work = fs::temp_directory_path() /
         ("keel-cgu-test-" + std::to_string(static_cast<long long>(KEEL_GETPID())));
