@@ -1112,9 +1112,9 @@ fn shared_library_filename(input: String) -> String {
 }
 
 fn prefer_verified_native_release(command: String, opts: CliOptions, project_root: String) -> bool {
-    return command == "build" && opts.release && opts.opt_level > 0 && opts.linker == "lld" &&
+    return command == "build" && opts.release && opts.opt_level > 0 && opts.opt_level <= 3 && opts.linker == "lld" &&
         opts.target == "" && project_root == "" && opts.linkage != "dynamic" &&
-        !opts.self_link && !opts.shared && buf_as_str(opts.libraries) == "" &&
+        !opts.shared && buf_as_str(opts.libraries) == "" &&
         !opts.timings && opts.global_cache_dir == "" && opts.release_symbols != "line-tables" &&
         opts.probe == "" && !opts.verify_perf_lock && opts.obs_anchors == "" &&
         !opts.dump_ir && opts.graph == "" && opts.header_path == ""
@@ -1237,7 +1237,9 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     }
     let project_root = resolved.source.root
     let mut stage1_link = opts.linker == "stage1"
-    let mut bridge_ir: Option[LlvmEmitResult] = if stage1_link || prefer_verified_native_release(command, opts, project_root) {
+    let response = if opts.self_link { bridge_backend_response() } else { "" }
+    let typed_release = prefer_verified_native_release(command, opts, project_root) && (!opts.self_link || response != "")
+    let mut bridge_ir: Option[LlvmEmitResult] = if stage1_link || typed_release {
         bridge_native_ir(kir, str_eq(opts.release_symbols, "line-tables"))
     } else { None }
     if !stage1_link {
@@ -1315,7 +1317,8 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let rc: i64 = if stage1_link {
             let line_tables = str_eq(opts.release_symbols, "line-tables")
-            let error = bridge_native_link(kir, bridge_ir, output, object_path, libraries, opts.opt_level, opts.release,
+            let inputs = if response == "" { libraries } else { "@" ++ response ++ "\n" ++ libraries }
+            let error = bridge_native_link(kir, bridge_ir, output, object_path, inputs, opts.opt_level, opts.release,
                 line_tables, workspace, |object: String| -> i64 {
                     return backend_build(kir, object, "", opts, false, "", 0, NATIVE_BRIDGE_OBJECT, 0, 0, 0)
                 })
