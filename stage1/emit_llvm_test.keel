@@ -280,6 +280,30 @@ test "verified Bridge unwrapping branches before projecting payloads" {
     assert_eq(contains(emitted.ir, "llvm.sadd.with.overflow.i64"), true)
 }
 
+test "verified Bridge matches bind tagged payloads in their arms" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nFN pick i64 value:res:i64:str\n" ++
+        "RET (match_expr i64 (var value) (arm ok:payload:i64 (var payload)) (arm err:_:str (scalar i64 2)))\n" ++
+        "ENDFN\nFN main i64\n" ++
+        "LET value opt:i64 (wrap some opt:i64 (scalar i64 7))\n" ++
+        "RET (match_expr i64 (var value) (arm none (scalar i64 1)) " ++
+        "(arm some:payload:i64 (call pick (wrap ok res:i64:str (var payload)))))\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified tagged match arms")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "switch i64"), true)
+    assert_eq(contains(emitted.ir, "phi i64"), true)
+
+    let wrong_type = "KIR 2\nFN main i64\nRET (match_expr i64 (wrap some opt:i64 (scalar i64 7)) " ++
+        "(arm some:v:str (scalar i64 0)) (default (scalar i64 1)))\nENDFN\n"
+    assert_eq(bridge_verify_kir(wrong_type, target).is_none(), true)
+}
+
 test "verified Bridge trap bodies can end a value-returning function" {
     let target = KirTarget {
         triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
