@@ -1,0 +1,355 @@
+//! Bounded HTTP concurrency limiting with cancellation-aware admission.
+//!
+//! One token per available slot is kept in a bounded channel. A rejected
+//! request never takes a token, while a waiting request parks in the channel
+//! and can be woken by task cancellation. `Permit.release` is idempotent, and
+//! the HTTP entry points hold a permit in a `defer` so normal returns, handler
+//! errors and trap unwinds all return capacity.
+
+package std.http.mw_concurrency
+
+import std.http.{HttpErr, HttpRequest, HttpResponse, HttpServeHandler}
+import std.sync.{Channel, Mutex, SyncErr}
+
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+
+pub enum ConcurrencyRejection {
+    Saturated,
+    Canceled,
+    Closed,
+    Other,
+}
+
+pub enum SaturationPolicy {
+    Reject,
+    Wait,
+}
+
+pub struct ConcurrencyStats {
+    pub active: i64,
+    pub waiters: i64,
+    pub admitted: i64,
+    pub rejected: i64,
+    pub canceled: i64,
+}
+
+pub type LimitedHandler = fn(HttpRequest) -> Result[HttpResponse, HttpErr]
+pub type LimitedResult = Result[HttpResponse, HttpErr]
+
+fn rejecting_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    return ConcurrencyStats {
+        active: current.active,
+        waiters: current.waiters,
+        admitted: current.admitted,
+        rejected: current.rejected + 1,
+        canceled: current.canceled,
+    }
+}
+
+fn admitting_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    return ConcurrencyStats {
+        active: current.active + 1,
+        waiters: current.waiters,
+        admitted: current.admitted + 1,
+        rejected: current.rejected,
+        canceled: current.canceled,
+    }
+}
+
+fn waiting_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    return ConcurrencyStats {
+        active: current.active,
+        waiters: current.waiters + 1,
+        admitted: current.admitted,
+        rejected: current.rejected,
+        canceled: current.canceled,
+    }
+}
+
+fn left_waiting_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    assert_msg(current.waiters > 0, "concurrency waiter count underflow")
+    return ConcurrencyStats {
+        active: current.active,
+        waiters: current.waiters - 1,
+        admitted: current.admitted,
+        rejected: current.rejected,
+        canceled: current.canceled,
+    }
+}
+
+fn canceled_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    return ConcurrencyStats {
+        active: current.active,
+        waiters: current.waiters,
+        admitted: current.admitted,
+        rejected: current.rejected,
+        canceled: current.canceled + 1,
+    }
+}
+
+fn releasing_stats(current: ConcurrencyStats) -> ConcurrencyStats {
+    assert_msg(current.active > 0, "concurrency permit count underflow")
+    return ConcurrencyStats {
+        active: current.active - 1,
+        waiters: current.waiters,
+        admitted: current.admitted,
+        rejected: current.rejected,
+        canceled: current.canceled,
+    }
+}
+
+// Copies share the permit channel and diagnostic counters. The owner destroys
+// the limiter after every permit and waiting acquirer has returned.
+pub struct ConcurrencyLimit {
+    limit: i64,
+    permits: Channel,
+    stats: Mutex[ConcurrencyStats],
+}
+
+pub struct Permit {
+    limiter: ConcurrencyLimit,
+    released: Mutex[bool],
+}
+
+impl Permit {
+    // Releasing a copied permit more than once still returns one token.
+    pub fn release(self) -> void {
+        // Cancellation can arrive while the handler runs. Keep the entire
+        // release path immune to the sticky task bit, including the
+        // idempotence gate and the bounded token return.
+        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let already_released = self.released.replace(true)
+        if !already_released {
+            self.limiter.return_permit()
+        }
+    }
+
+    pub fn is_released(self) -> bool {
+        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        return self.released.get()
+    }
+}
+
+impl ConcurrencyLimit {
+    // Non-positive limits are normalized to one, matching the existing task
+    // limiter's admission behavior.
+    pub fn create(max_concurrent: i64) -> ConcurrencyLimit {
+        let limit = if max_concurrent > 0 { max_concurrent } else { 1 }
+        let permits = Channel.create(limit)
+        let mut remaining = limit
+        while remaining > 0 {
+            match permits.send(1) {
+                Ok(_) => {},
+                Err(_) => {
+                    assert_msg(false, "concurrency permit pool allocation failed")
+                },
+            }
+            remaining -= 1
+        }
+        return ConcurrencyLimit {
+            limit: limit,
+            permits: permits,
+            stats: Mutex[ConcurrencyStats].create(ConcurrencyStats {
+                active: 0,
+                waiters: 0,
+                admitted: 0,
+                rejected: 0,
+                canceled: 0,
+            }),
+        }
+    }
+
+    fn make_permit(self) -> Permit {
+        return Permit {
+            limiter: self,
+            released: Mutex[bool].create(false),
+        }
+    }
+
+    fn update_stats(self, change: fn(ConcurrencyStats) -> ConcurrencyStats) -> void {
+        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let _ = self.stats.update(change)
+    }
+
+    fn current_stats(self) -> ConcurrencyStats {
+        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        return self.stats.get()
+    }
+
+    // Non-blocking admission. A missing token is overload, not a wait.
+    pub fn try_acquire(self) -> Option[Permit] {
+        match self.permits.try_recv() {
+            Some(_) => {
+                self.update_stats(admitting_stats)
+                return Some(self.make_permit())
+            },
+            None => {
+                self.update_stats(rejecting_stats)
+                return None
+            },
+        }
+    }
+
+    // Backpressure: wait for capacity. The channel wait observes ambient task
+    // cancellation, so a canceled request does not leak a waiter or a permit.
+    pub fn acquire(self) -> Result[Permit, ConcurrencyRejection] {
+        match self.permits.try_recv() {
+            Some(_) => {
+                self.update_stats(admitting_stats)
+                return Ok(self.make_permit())
+            },
+            None => {},
+        }
+
+        self.update_stats(waiting_stats)
+        let received = self.permits.recv()
+        self.update_stats(left_waiting_stats)
+        return match received {
+            Ok(_) => {
+                self.update_stats(admitting_stats)
+                Ok(self.make_permit())
+            },
+            Err(SyncErr.Canceled) => {
+                self.update_stats(canceled_stats)
+                Err(ConcurrencyRejection.Canceled)
+            },
+            Err(SyncErr.Closed) => Err(ConcurrencyRejection.Closed),
+            Err(_) => Err(ConcurrencyRejection.Other),
+        }
+    }
+
+    fn return_permit(self) -> void {
+        self.update_stats(releasing_stats)
+        // The pool never holds more than `limit` tokens, so this buffered
+        // return cannot block.
+        match self.permits.send(1) {
+            Ok(_) => {},
+            Err(SyncErr.Canceled) => {
+                assert_msg(false, "concurrency permit return was canceled")
+            },
+            Err(SyncErr.Closed) => {
+                assert_msg(false, "concurrency permit return found a closed pool")
+            },
+            Err(_) => {
+                assert_msg(false, "concurrency permit return failed")
+            },
+        }
+    }
+
+    pub fn execute[T](self, handler: fn() -> T) -> Result[T, ConcurrencyRejection] {
+        let permit = match self.try_acquire() {
+            Some(value) => value,
+            None => {
+                return Err(ConcurrencyRejection.Saturated)
+            },
+        }
+        defer permit.release()
+        return Ok(handler())
+    }
+
+    pub fn execute_waiting[T](self, handler: fn() -> T) -> Result[T, ConcurrencyRejection] {
+        let permit = match self.acquire() {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(error)
+            },
+        }
+        defer permit.release()
+        return Ok(handler())
+    }
+
+    pub fn handle(self, request: HttpRequest, handler: LimitedHandler,
+        policy: SaturationPolicy,
+    ) -> LimitedResult {
+        return match policy {
+            SaturationPolicy.Reject => self.handle_rejecting(request, handler),
+            SaturationPolicy.Wait => self.handle_waiting(request, handler),
+        }
+    }
+
+    // Adapts the server's stateful handler shape while preserving the same
+    // policy and permit lifetime as `handle`.
+    pub fn handle_with_state(self, request: HttpRequest, state: i64,
+        handler: HttpServeHandler, policy: SaturationPolicy,
+    ) -> LimitedResult {
+        return self.handle(request, |owned| {
+            return handler(owned, state)
+        },
+            policy,
+        )
+    }
+
+    // Overload gets a bounded 429 response without running the handler.
+    pub fn handle_rejecting(self, request: HttpRequest,
+        handler: LimitedHandler,
+    ) -> LimitedResult {
+        let permit = match self.try_acquire() {
+            Some(value) => value,
+            None => {
+                return Ok(HttpResponse.text(429, "Too Many Requests"))
+            },
+        }
+        defer permit.release()
+        return handler(request)
+    }
+
+    // Saturated calls wait for capacity. Cancellation or teardown maps to 503.
+    pub fn handle_waiting(self, request: HttpRequest,
+        handler: LimitedHandler,
+    ) -> LimitedResult {
+        let permit = match self.acquire() {
+            Ok(value) => value,
+            Err(ConcurrencyRejection.Saturated) => {
+                return Ok(HttpResponse.text(429, "Too Many Requests"))
+            },
+            Err(_) => {
+                return Ok(HttpResponse.text(503, "Service Unavailable"))
+            },
+        }
+        defer permit.release()
+        return handler(request)
+    }
+
+    pub fn max_concurrent(self) -> i64 {
+        return self.limit
+    }
+
+    pub fn stats(self) -> ConcurrencyStats {
+        return self.current_stats()
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.current_stats().active
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        return self.current_stats().waiters
+    }
+
+    pub fn admitted_count(self) -> i64 {
+        return self.current_stats().admitted
+    }
+
+    pub fn rejected_count(self) -> i64 {
+        return self.current_stats().rejected
+    }
+
+    pub fn canceled_count(self) -> i64 {
+        return self.current_stats().canceled
+    }
+
+    pub fn destroy(self) -> void {
+        let current = self.current_stats()
+        assert_msg(current.active == 0, "concurrency limiter destroyed with active permits")
+        assert_msg(current.waiters == 0, "concurrency limiter destroyed with active waiters")
+        let permits = self.permits
+        let stats = self.stats
+        permits.destroy()
+        stats.destroy()
+    }
+}
