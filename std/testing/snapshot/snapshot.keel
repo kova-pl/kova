@@ -77,8 +77,9 @@ pub struct JsonRedactionRule {
     pub action: JsonRedactionAction,
 }
 
-// Rules are evaluated deterministically: path rules in declaration order,
-// then field rules in declaration order, then built-in UUID/RFC3339 scrubbing.
+// Path rules take precedence over field rules. Each uses the first matching
+// pattern, with * and ? wildcards. Built-in UUID/RFC3339 scrubbing runs last.
+// Use wildcard indices for rules that apply across an unordered array.
 pub struct JsonRedactions {
     rules: Vec[JsonRedactionRule],
     unordered_paths: Vec[String],
@@ -160,7 +161,7 @@ pub struct SnapshotOptions {
     pub sort_lines: bool,
     pub context_lines: i64,
     pub respect_environment: bool,
-    pub redactions: JsonRedactions,
+    redactions: JsonRedactions,
 }
 
 impl SnapshotOptions {
@@ -179,8 +180,11 @@ impl SnapshotOptions {
         return self
     }
 
+    // Takes ownership of the supplied rules and releases the previous rules.
     pub fn with_redactions(mut self, redactions: JsonRedactions) -> SnapshotOptions {
+        let previous = self.redactions
         self.redactions = redactions
+        previous.destroy()
         return self
     }
 
@@ -195,15 +199,19 @@ impl SnapshotOptions {
     }
 }
 
-pub fn snapshot_options() -> SnapshotOptions {
+fn options_for_redactions(redactions: JsonRedactions) -> SnapshotOptions {
     return SnapshotOptions {
         directory: "snapshots",
         suite: "",
         sort_lines: false,
         context_lines: 3,
         respect_environment: true,
-        redactions: JsonRedactions.create(),
+        redactions: redactions,
     }
+}
+
+pub fn snapshot_options() -> SnapshotOptions {
+    return options_for_redactions(JsonRedactions.create())
 }
 
 pub fn snapshot_options_in(directory: String) -> SnapshotOptions {
@@ -902,15 +910,15 @@ fn glob_match(pattern: String, value: String) -> bool {
     while value_index < value.len {
         if pattern_index < pattern.len {
             let expected = byte_at(pattern, pattern_index)
-            if expected == 63 || expected == byte_at(value, value_index) {
-                pattern_index += 1
-                value_index += 1
-                continue
-            }
             if expected == 42 {
                 star = pattern_index
                 pattern_index += 1
                 star_value = value_index
+                continue
+            }
+            if expected == 63 || expected == byte_at(value, value_index) {
+                pattern_index += 1
+                value_index += 1
                 continue
             }
         }
@@ -1031,7 +1039,6 @@ fn json_auto_redaction(node: SnapshotJsonNode) -> SnapshotJsonNode {
 }
 
 fn json_path_for_key(parent: String, key: String) -> String {
-    if key == "" { return parent }
     let mut identifier = key.len > 0
     let mut index = 0
     while index < key.len {
@@ -1054,22 +1061,13 @@ fn json_path_for_index(parent: String, index: i64) -> String {
 fn json_rule_matches(
     rules: Vec[JsonRedactionRule],
     target: JsonRedactionTarget,
-    path: String,
-    key: String,
+    value: String,
 ) -> Option[JsonRedactionAction] {
     let mut index = 0
     while index < rules.len() {
-        let rule = rules.get(index) orelse JsonRedactionRule {
-            target: target,
-            pattern: "",
-            action: JsonRedactionAction.Marker(""),
-        }
-        if rule.target == target {
-            let matched = match target {
-                JsonRedactionTarget.Path => glob_match(rule.pattern, path),
-                JsonRedactionTarget.Field => key != "" && glob_match(rule.pattern, key),
-            }
-            if matched { return Some(rule.action) }
+        let rule = rules.index_get(index)
+        if rule.target == target && glob_match(rule.pattern, value) {
+            return Some(rule.action)
         }
         index += 1
     }
@@ -1079,17 +1077,18 @@ fn json_rule_matches(
 fn redact_json_node(
     node: SnapshotJsonNode,
     path: String,
-    key: String,
+    key: Option[String],
     redactions: JsonRedactions,
 ) -> SnapshotJsonNode {
-    let path_rule = json_rule_matches(redactions.rules, JsonRedactionTarget.Path, path, key)
-    match path_rule {
+    match json_rule_matches(redactions.rules, JsonRedactionTarget.Path, path) {
         Some(action) => { return json_replacement(action, node) },
         None => {},
     }
-    let field_rule = json_rule_matches(redactions.rules, JsonRedactionTarget.Field, path, key)
-    match field_rule {
-        Some(action) => { return json_replacement(action, node) },
+    match key {
+        Some(field) => match json_rule_matches(redactions.rules, JsonRedactionTarget.Field, field) {
+            Some(action) => { return json_replacement(action, node) },
+            None => {},
+        },
         None => {},
     }
 
@@ -1108,7 +1107,7 @@ fn redact_json_node(
             let child = redact_json_node(
                 entry.value,
                 json_path_for_index(path, index),
-                "",
+                None,
                 redactions,
             )
             result.children.set(index, JsonEntry { key: "", value: child })
@@ -1128,7 +1127,7 @@ fn redact_json_node(
             let child = redact_json_node(
                 entry.value,
                 json_path_for_key(path, entry.key),
-                entry.key,
+                Some(entry.key),
                 redactions,
             )
             result.children.set(index, JsonEntry { key: entry.key, value: child })
@@ -1153,39 +1152,29 @@ fn json_entry(key: String, value: SnapshotJsonNode) -> JsonEntry {
     return JsonEntry { key: key, value: value }
 }
 
-fn json_node_less(left: SnapshotJsonNode, right: SnapshotJsonNode) -> bool {
-    let left_rank = json_kind_rank(left.kind)
-    let right_rank = json_kind_rank(right.kind)
-    if left_rank != right_rank { return left_rank < right_rank }
-    if left.kind == SnapshotJsonKind.Null { return false }
+fn compare_json_text(left: String, right: String) -> i64 {
+    if left == right { return 0 }
+    return if text_less(left, right) { -1 } else { 1 }
+}
+
+fn compare_json_nodes(left: SnapshotJsonNode, right: SnapshotJsonNode) -> i64 {
+    let kind_order = json_kind_rank(left.kind) - json_kind_rank(right.kind)
+    if kind_order != 0 { return kind_order }
+    if left.kind == SnapshotJsonKind.Null { return 0 }
     if left.kind != SnapshotJsonKind.Array && left.kind != SnapshotJsonKind.Object {
-        return text_less(left.scalar, right.scalar)
-    }
-    let limit = if left.children.len() < right.children.len() {
-        left.children.len()
-    } else {
-        right.children.len()
+        return compare_json_text(left.scalar, right.scalar)
     }
     let mut index = 0
-    while index < limit {
-        let a = left.children.get(index) orelse json_entry("", SnapshotJsonNode {
-            kind: SnapshotJsonKind.Null,
-            scalar: "",
-            children: Vec[JsonEntry].create(),
-        },
-        )
-        let b = right.children.get(index) orelse json_entry("", SnapshotJsonNode {
-            kind: SnapshotJsonKind.Null,
-            scalar: "",
-            children: Vec[JsonEntry].create(),
-        },
-        )
-        if a.key != b.key { return text_less(a.key, b.key) }
-        if json_node_less(a.value, b.value) { return true }
-        if json_node_less(b.value, a.value) { return false }
+    while index < left.children.len() && index < right.children.len() {
+        let a = left.children.index_get(index)
+        let b = right.children.index_get(index)
+        let key_order = compare_json_text(a.key, b.key)
+        if key_order != 0 { return key_order }
+        let value_order = compare_json_nodes(a.value, b.value)
+        if value_order != 0 { return value_order }
         index += 1
     }
-    return left.children.len() < right.children.len()
+    return left.children.len() - right.children.len()
 }
 
 fn json_key_less(left: JsonEntry, right: JsonEntry) -> bool {
@@ -1193,7 +1182,7 @@ fn json_key_less(left: JsonEntry, right: JsonEntry) -> bool {
 }
 
 fn json_value_less(left: JsonEntry, right: JsonEntry) -> bool {
-    return json_node_less(left.value, right.value)
+    return compare_json_nodes(left.value, right.value) < 0
 }
 
 fn finalize_json_node(node: SnapshotJsonNode, path: String, redactions: JsonRedactions) -> void {
@@ -1313,7 +1302,7 @@ pub fn canonicalize_json(actual: String, redactions: JsonRedactions) -> Result[S
     let root = parse_json_document(actual) catch |error| {
         return Err("invalid JSON at byte " ++ fmt_i64(error.offset) ++ ": " ++ error.reason)
     }
-    let redacted = redact_json_node(root, "$", "", redactions)
+    let redacted = redact_json_node(root, "$", None, redactions)
     finalize_json_node(redacted, "$", redactions)
     let mut builder = JsonBuilder.create()
     emit_json_value(builder, redacted)
@@ -1537,16 +1526,13 @@ pub fn expect_json_snapshot_with_options(
     return run_snapshot(name, actual, options, "json")
 }
 
+// Borrows the supplied rules for this assertion.
 pub fn expect_json_snapshot_redacted(
     name: String,
     actual: String,
     redactions: JsonRedactions,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
-    let mut base = snapshot_options()
-    let options = base.with_redactions(redactions)
-    let result = expect_json_snapshot_with_options(name, actual, options)
-    options.destroy()
-    return result
+    return expect_json_snapshot_with_options(name, actual, options_for_redactions(redactions))
 }
 
 pub fn expect_json_snapshot(
@@ -1554,6 +1540,6 @@ pub fn expect_json_snapshot(
     actual: String,
 ) -> Result[SnapshotOutcome, SnapshotFailure] {
     let redactions = JsonRedactions.standard()
-    let result = expect_json_snapshot_redacted(name, actual, redactions)
-    return result
+    defer redactions.destroy()
+    return expect_json_snapshot_redacted(name, actual, redactions)
 }

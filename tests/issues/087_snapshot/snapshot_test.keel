@@ -3,9 +3,10 @@ package tests.issues.i087_snapshot
 import std.fs.{OsFs}
 import std.os.{env_get}
 import std.testing.snapshot.{JsonRedactions, SnapshotAction, SnapshotErrorKind,
-    expect_json_snapshot_with_options, expect_snapshot_with_options, snapshot_options_in,
+    canonicalize_json, expect_json_snapshot_redacted, expect_json_snapshot_with_options,
+    expect_snapshot_with_options, snapshot_options_in,
 }
-import std.text.{contains, starts_with}
+import std.text.{contains, repeat, starts_with}
 
 const READ_LIMIT: i64 = 1048576
 
@@ -231,7 +232,7 @@ test "nested snapshot names create their parent and retain suite metadata" {
     require("suite recorded", contains(content, "suite: \"reporting\""))
 }
 
-test "JSON snapshots sort keys, ordered arrays, and deterministic redactions" {
+test "JSON snapshots sort keys, preserve ordered arrays, and redact fields" {
     let directory = make_temp_dir()
     let name = "redacted-json"
     let actual = "{\"z\":\"2026-11-29T10:11:12Z\",\"id\":42,\"user_id\":\"u-1\"," ++
@@ -291,4 +292,38 @@ test "text line sorting is opt-in and deterministic" {
     require("sorted text body", contains(content, "\n\na\nm\nz\n"))
     options.destroy()
     cleanup_snapshot(directory, name)
+}
+
+test "redacted unordered JSON is stable across permutations and changing values" {
+    let redactions = JsonRedactions.create()
+        .add_path("$[\"\"]", "[empty-key]")
+        .add_path("$.events[*].trace", "[id]")
+        .add_field("*_secret", "[secret]")
+        .add_unordered_path("$.events")
+        .add_unordered_path("$.deep")
+    defer redactions.destroy()
+
+    match expect_json_snapshot_redacted("../escape", "{}", redactions) {
+        Err(value) => require("assertion borrows redactions", value.kind == SnapshotErrorKind.InvalidName),
+        Ok(_) => assert(false),
+    }
+
+    let left = repeat("[", 45) ++ "1" ++ repeat("]", 45)
+    let right = repeat("[", 45) ++ "2" ++ repeat("]", 45)
+    let first = "{\"\":\"private\",\"*another_secret\":\"hidden\"," ++
+        "\"events\":[{\"name\":\"B\",\"trace\":11},{\"trace\":22,\"name\":\"A\"}]," ++
+        "\"deep\":[" ++ left ++ "," ++ right ++ "," ++ left ++ "]," ++
+        "\"token\":\"550e8400-e29b-41d4-a716-446655440000\",\"sent\":\"2026-11-29T10:11:12Z\"}"
+    let second = "{\"sent\":\"2026-11-29T18:11:12.5+08:00\"," ++
+        "\"token\":\"d9428888-122b-11e1-b85c-61cd3cbb3210\"," ++
+        "\"deep\":[" ++ right ++ "," ++ left ++ "," ++ left ++ "]," ++
+        "\"events\":[{\"name\":\"A\",\"trace\":33},{\"trace\":44,\"name\":\"B\"}]," ++
+        "\"*another_secret\":\"different\",\"\":\"changed\"}"
+    let canonical = canonicalize_json(first, redactions) catch |_| { assert(false) return }
+    let permuted = canonicalize_json(second, redactions) catch |_| { assert(false) return }
+    require("permutations normalize identically", canonical == permuted)
+    require("empty field uses a distinct path", contains(canonical, "\"\": \"[empty-key]\""))
+    require("glob handles a field beginning with an asterisk", contains(canonical, "\"[secret]\""))
+    require("unmatched UUID and timestamp fields are scrubbed", contains(canonical, "\"[uuid]\"") &&
+        contains(canonical, "\"[timestamp]\""))
 }
