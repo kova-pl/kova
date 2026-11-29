@@ -1,0 +1,35 @@
+# HTTP/2 stream bodies
+
+`H2Multiplexer` wraps the transport-independent `H2Connection`. The transport
+driver calls `feed` with received bytes, releases the returned control events
+with `destroy_events`, and writes bytes drained by `take_output`.
+`wait_output` parks the output driver until bytes are queued. Use one
+connection-wide owner and keep it alive until the driver and body tasks
+have returned. Construct it and run the driver outside temporary memory
+scopes so connection buffers can survive across calls.
+
+Clients create request streams with `open`. Servers obtain stream IDs from
+the initial `Headers` events and send a response header block before writing
+body bytes. Both endpoints use the same body operations.
+
+- `read` appends up to the requested number of bytes and returns zero at
+  clean EOF. Read credit is returned for the bytes actually delivered.
+- `write` sends at most one DATA frame and returns the number of bytes
+  accepted from the supplied offset. Continue at the next offset before
+  sending the next body chunk. `finish` sends an empty END_STREAM, including
+  when the DATA windows are exhausted. Ending with trailers uses
+  `send_headers` with `end_stream` set.
+- `wait_send_window` observes available credit. Another writer can spend
+  this credit before the caller writes.
+- Blocking operations take an absolute monotonic deadline in nanoseconds.
+  Zero disables the deadline. Flow-control and body waits park on carrier
+  completions and release the connection gate while parked.
+
+`reset` sends RST_STREAM. A received RST_STREAM takes effect during `feed`.
+Either direction wakes pending operations and preserves the first reset code
+in `H2BodyError.Reset`. Reset discards unread DATA and returns its credit to
+the connection. DATA already sent remains charged until the peer sends
+WINDOW_UPDATE. The engine retires the reset stream's windows and frees its
+protocol slot immediately. Call `release` after the body is closed and its
+users have returned to reclaim the application-side record. This also
+discards and returns credit for any unread bytes on normal closure.

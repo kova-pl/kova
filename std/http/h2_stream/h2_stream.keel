@@ -1,0 +1,570 @@
+//! Blocking body operations over a transport-independent HTTP/2 connection.
+package std.http.h2_stream
+
+import std.bytes.{Bytes}
+import std.collections.{Deque, Vec}
+import std.http.h2_connection.{
+    H2Connection, H2ConnectionConfig, H2Error, H2Event, H2StreamState,
+    H2_DEFAULT_MAX_FRAME_SIZE,
+    H2_STREAM_CLOSED,
+    destroy_events,
+    h2_out_of_memory,
+    h2_protocol_error,
+}
+import std.http.hpack.{HeaderField}
+import std.sync.{CoMutex, Completion, SyncErr}
+
+pub enum H2BodyError {
+    Connection(H2Error),
+    Reset(i64),
+    Wait(SyncErr),
+    InvalidArgument,
+    UnknownStream,
+    SendClosed,
+    StreamInUse,
+}
+
+pub struct H2BodyStatus {
+    pub state: H2StreamState,
+    pub reset_code: Option[i64],
+    pub send_window: Option[i64],
+    pub recv_window: Option[i64],
+    pub unread_bytes: i64,
+}
+
+struct H2BodyState {
+    id: i64,
+    chunks: Deque[Bytes],
+    offset: i64,
+    unread: i64,
+    local_end: bool,
+    remote_end: bool,
+    reset_code: Option[i64],
+}
+
+impl H2BodyState {
+    fn create(id: i64, local_end: bool, remote_end: bool) -> H2BodyState {
+        return H2BodyState {
+            id: id, chunks: Deque[Bytes].create(), offset: 0, unread: 0,
+            local_end: local_end, remote_end: remote_end, reset_code: None,
+        }
+    }
+
+    fn clear(mut self) -> void {
+        while let Some(chunk) = self.chunks.pop_front() {
+            chunk.destroy()
+        }
+        self.offset = 0
+        self.unread = 0
+    }
+}
+
+struct H2BodyWaiter {
+    key: i64,
+    stream_id: i64,
+    ready: Completion,
+}
+
+struct H2MuxState {
+    connection: H2Connection,
+    failure: Option[H2Error],
+}
+
+// Copies borrow the same connection. The owner destroys it after the driver
+// and all body tasks have returned.
+pub struct H2Multiplexer {
+    gate: CoMutex,
+    state: Vec[H2MuxState],
+    bodies: Vec[H2BodyState],
+    waiters: Vec[H2BodyWaiter],
+}
+
+fn h2_body_min(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}
+
+impl H2Multiplexer {
+    pub fn create(config: H2ConnectionConfig) -> Result[H2Multiplexer, H2Error] {
+        let connection = try H2Connection.create(config)
+        let state = Vec[H2MuxState].with_capacity(1)
+        state.push(H2MuxState { connection: connection, failure: None })
+        return Ok(H2Multiplexer {
+            gate: CoMutex.create(),
+            state: state,
+            bodies: Vec[H2BodyState].create(),
+            waiters: Vec[H2BodyWaiter].create(),
+        })
+    }
+
+    fn current(self) -> H2MuxState {
+        return self.state.index_get(0)
+    }
+
+    fn find_body(self, stream_id: i64) -> Option[i64] {
+        let mut index = 0
+        while index < self.bodies.len() {
+            let body = self.bodies.get(index) orelse { break }
+            if body.id == stream_id { return Some(index) }
+            index += 1
+        }
+        return None
+    }
+
+    fn body_index(self, stream_id: i64) -> Result[i64, H2BodyError] {
+        return Ok(self.find_body(stream_id) orelse { return Err(H2BodyError.UnknownStream) })
+    }
+
+    fn live_body(self, index: i64) -> Result[H2BodyState, H2BodyError] {
+        let body = self.bodies.get(index) orelse { return Err(H2BodyError.UnknownStream) }
+        if let Some(code) = body.reset_code { return Err(H2BodyError.Reset(code)) }
+        if let Some(error) = self.current().failure { return Err(H2BodyError.Connection(error)) }
+        return Ok(body)
+    }
+
+    fn wake(self, stream_id: i64) -> void {
+        for waiter in self.waiters {
+            if waiter.stream_id == stream_id { waiter.ready.complete() }
+        }
+    }
+
+    fn wake_all(self) -> void {
+        for waiter in self.waiters { waiter.ready.complete() }
+    }
+
+    // Enter and return with the gate held. The waiter stays owned here until
+    // it is removed under that same gate, even after a timeout.
+    fn wait_change(self, stream_id: i64, deadline_ns: i64) -> Result[void, H2BodyError] {
+        let ready = Completion.try_create() orelse {
+            return Err(H2BodyError.Connection(h2_out_of_memory()))
+        }
+        defer ready.destroy()
+        if !self.waiters.try_reserve(self.waiters.len() + 1) {
+            return Err(H2BodyError.Connection(h2_out_of_memory()))
+        }
+        let key = match self.waiters.last() { Some(last) => last.key + 1, None => 0 }
+        self.waiters.push(H2BodyWaiter { stream_id: stream_id, key: key, ready: ready })
+        self.gate.unlock()
+        let wait_error: Option[SyncErr] = match ready.wait_until(deadline_ns) {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+        self.gate.lock()
+        let mut index = 0
+        while index < self.waiters.len() {
+            let waiter = self.waiters.get(index) orelse { break }
+            if waiter.key == key {
+                let _ = self.waiters.remove(index)
+                break
+            }
+            index += 1
+        }
+        // Prefer a published reset if task cancellation or timeout raced it.
+        if stream_id != 0 {
+            let _ = try self.live_body(try self.body_index(stream_id))
+        }
+        if let Some(error) = wait_error { return Err(H2BodyError.Wait(error)) }
+        return Ok(void)
+    }
+
+    pub fn waiter_count(self, stream_id: i64) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut count = 0
+        for waiter in self.waiters {
+            if waiter.stream_id == stream_id { count += 1 }
+        }
+        return count
+    }
+
+    pub fn open(self, headers: []HeaderField, end_stream: bool) -> Result[i64, H2Error] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.current()
+        if let Some(error) = state.failure { return Err(error) }
+        if !self.bodies.try_reserve(self.bodies.len() + 1) { return Err(h2_out_of_memory()) }
+        let id = if end_stream {
+            try state.connection.open_stream_ends(headers)
+        } else {
+            try state.connection.open_stream(headers)
+        }
+        let _ = self.state.set(0, state)
+        self.bodies.push(H2BodyState.create(id, end_stream, false))
+        self.wake(0)
+        return Ok(id)
+    }
+
+    pub fn send_headers(
+        self, stream_id: i64, headers: []HeaderField, end_stream: bool,
+    ) -> Result[void, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = try self.body_index(stream_id)
+        let mut body = try self.live_body(index)
+        let mut state = self.current()
+        state.connection.send_headers(stream_id, headers, end_stream) catch |error| {
+            return Err(H2BodyError.Connection(error))
+        }
+        let _ = self.state.set(0, state)
+        if end_stream {
+            body.local_end = true
+            let _ = self.bodies.set(index, body)
+            self.wake(stream_id)
+        }
+        self.wake(0)
+        return Ok(void)
+    }
+
+    // DATA is retained for read(). The caller owns the returned non-DATA
+    // events, including decoded HEADERS, and releases them with destroy_events.
+    pub fn feed(self, input: Bytes) -> Result[Vec[H2Event], H2Error] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.current()
+        if let Some(error) = state.failure { return Err(error) }
+        let events = state.connection.feed(input) catch |error| {
+            state.failure = Some(error)
+            let _ = self.state.set(0, state)
+            self.wake_all()
+            return Err(error)
+        }
+        let result = self.route(events)
+        let _ = self.state.set(0, state)
+        let control = result catch |error| {
+            state.failure = Some(error)
+            let _ = self.state.set(0, state)
+            self.wake_all()
+            return Err(error)
+        }
+        // The engine also closes streams on stream-scoped protocol errors
+        // (which emit RST_STREAM without a StreamReset event) and on GOAWAY.
+        let swept = self.reap_closed()
+        self.wake_all()
+        swept catch |error| {
+            destroy_events(control)
+            return Err(error)
+        }
+        return Ok(control)
+    }
+
+    fn route(self, events: Vec[H2Event]) -> Result[Vec[H2Event], H2Error] {
+        defer destroy_events(events)
+        let control = Vec[H2Event].with_capacity(events.len())
+        events.reverse()
+        while let Some(event) = events.pop() {
+            match event {
+                H2Event.Headers(headers) => {
+                    if let Some(index) = self.find_body(headers.stream_id) {
+                        let mut body = self.bodies.index_get(index)
+                        body.remote_end = body.remote_end || headers.end_stream
+                        let _ = self.bodies.set(index, body)
+                    } else {
+                        self.bodies.push(H2BodyState.create(
+                            headers.stream_id,
+                            false,
+                            headers.end_stream,
+                        ))
+                    }
+                    control.push(event)
+                },
+                H2Event.Data(data) => {
+                    let index = self.find_body(data.stream_id) orelse {
+                        let id = data.stream_id
+                        data.data.destroy()
+                        destroy_events(control)
+                        return Err(h2_protocol_error(id))
+                    }
+                    let mut body = self.bodies.index_get(index)
+                    let length = data.data.len()
+                    let ended = data.end_stream
+                    if length > 0 {
+                        body.chunks.push_back(data.data)
+                        body.unread += length
+                    } else {
+                        data.data.destroy()
+                    }
+                    body.remote_end = body.remote_end || ended
+                    let _ = self.bodies.set(index, body)
+                },
+                H2Event.StreamReset(reset) => {
+                    if let Some(index) = self.find_body(reset.stream_id) {
+                        let mut body = self.bodies.index_get(index)
+                        body.reset_code = Some(reset.error_code)
+                        let _ = self.bodies.set(index, body)
+                    }
+                    control.push(event)
+                },
+                _ => control.push(event),
+            }
+        }
+        return Ok(control)
+    }
+
+    fn reap_closed(self) -> Result[void, H2Error] {
+        let mut index = 0
+        while index < self.bodies.len() {
+            let mut body = self.bodies.get(index) orelse { break }
+            let connection = self.current().connection
+            if body.reset_code == None && ! (body.local_end && body.remote_end) &&
+            connection.stream_state(body.id) == Some(H2StreamState.Closed) {
+                body.reset_code = Some(H2_STREAM_CLOSED)
+                let _ = self.bodies.set(index, body)
+            }
+            if body.reset_code != None {
+                try self.discard_data(index)
+            }
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    // Acknowledging after engine retirement returns connection-only credit.
+    // Keep the buffers if returning credit fails so cleanup can be retried.
+    fn discard_data(self, index: i64) -> Result[void, H2Error] {
+        let mut body = self.bodies.get(index) orelse { return Ok(void) }
+        if body.unread == 0 { return Ok(void) }
+        let mut state = self.current()
+        try state.connection.acknowledge_data(body.id, body.unread)
+        let _ = self.state.set(0, state)
+        body.clear()
+        let _ = self.bodies.set(index, body)
+        return Ok(void)
+    }
+
+    pub fn reset(self, stream_id: i64, code: i64) -> Result[void, H2BodyError] {
+        if code < 0 || code > 4294967295 { return Err(H2BodyError.InvalidArgument) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = try self.body_index(stream_id)
+        let mut body = self.bodies.get(index) orelse { return Err(H2BodyError.UnknownStream) }
+        if body.reset_code == None {
+            let mut state = self.current()
+            state.connection.reset_stream(stream_id, code) catch |error| {
+                return Err(H2BodyError.Connection(error))
+            }
+            let _ = self.state.set(0, state)
+            body.reset_code = Some(code)
+            let _ = self.bodies.set(index, body)
+        }
+        self.wake(stream_id)
+        self.wake(0)
+        self.discard_data(index) catch |error| { return Err(H2BodyError.Connection(error)) }
+        return Ok(void)
+    }
+
+    // Call after all users of this body are finished. Closing the wire stream
+    // releases its protocol slot immediately, independently of this handle.
+    pub fn release(self, stream_id: i64) -> Result[void, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = try self.body_index(stream_id)
+        if self.current().connection.stream_state(stream_id) != Some(H2StreamState.Closed) {
+            return Err(H2BodyError.StreamInUse)
+        }
+        for waiter in self.waiters {
+            if waiter.stream_id == stream_id { return Err(H2BodyError.StreamInUse) }
+        }
+        self.discard_data(index) catch |error| { return Err(H2BodyError.Connection(error)) }
+        let body = self.bodies.remove(index) orelse { return Err(H2BodyError.UnknownStream) }
+        body.chunks.destroy()
+        self.wake(0)
+        return Ok(void)
+    }
+
+    pub fn status(self, stream_id: i64) -> Result[H2BodyStatus, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let body = self.bodies.get(try self.body_index(stream_id)) orelse {
+            return Err(H2BodyError.UnknownStream)
+        }
+        let connection = self.current().connection
+        return Ok(H2BodyStatus {
+            state: connection.stream_state(stream_id) orelse H2StreamState.Idle,
+            reset_code: body.reset_code, unread_bytes: body.unread,
+            send_window: connection.stream_send_window(stream_id),
+            recv_window: connection.stream_recv_window(stream_id),
+        })
+    }
+
+    pub fn active_stream_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.current().connection.active_stream_count()
+    }
+
+    pub fn connection_send_window(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.current().connection.connection_send_window()
+    }
+
+    pub fn connection_recv_window(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.current().connection.connection_recv_window()
+    }
+
+    pub fn take_output(self) -> Result[Bytes, H2Error] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.current()
+        let output = try state.connection.take_output()
+        let _ = self.state.set(0, state)
+        return Ok(output)
+    }
+
+    pub fn wait_output(self, deadline_ns: i64) -> Result[void, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        while true {
+            let state = self.current()
+            if state.connection.output_len() > 0 { return Ok(void) }
+            if let Some(error) = state.failure { return Err(H2BodyError.Connection(error)) }
+            try self.wait_change(0, deadline_ns)
+        }
+    }
+
+    // Append up to max_bytes to dst. Zero means clean EOF; a reset remains
+    // visible even after buffered data or an END_STREAM has been discarded.
+    pub fn read(
+        self, stream_id: i64, dst: Bytes, max_bytes: i64, deadline_ns: i64,
+    ) -> Result[i64, H2BodyError] {
+        if max_bytes <= 0 { return Err(H2BodyError.InvalidArgument) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        while true {
+            let index = try self.body_index(stream_id)
+            let mut body = try self.live_body(index)
+            if let Some(head) = body.chunks.front() {
+                let count = h2_body_min(max_bytes, head.len() - body.offset)
+                let chunk = head.slice(body.offset, body.offset + count) catch |_| {
+                    return Err(H2BodyError.Connection(h2_out_of_memory()))
+                }
+                defer chunk.destroy()
+                let previous = dst.len()
+                dst.append_bytes(chunk) catch |_| {
+                    return Err(H2BodyError.Connection(h2_out_of_memory()))
+                }
+                let mut state = self.current()
+                state.connection.acknowledge_data(stream_id, count) catch |error| {
+                    dst.set_len(previous)
+                    return Err(H2BodyError.Connection(error))
+                }
+                let _ = self.state.set(0, state)
+                body.unread -= count
+                body.offset += count
+                if body.offset == head.len() {
+                    let _ = body.chunks.pop_front()
+                    head.destroy()
+                    body.offset = 0
+                }
+                let _ = self.bodies.set(index, body)
+                self.wake(0)
+                return Ok(count)
+            }
+            if body.remote_end { return Ok(0) }
+            try self.wait_change(stream_id, deadline_ns)
+        }
+    }
+
+    fn writable(self, body: H2BodyState) -> Result[i64, H2BodyError] {
+        if body.local_end { return Err(H2BodyError.SendClosed) }
+        let connection = self.current().connection
+        let stream = connection.stream_send_window(body.id) orelse {
+            return Err(H2BodyError.SendClosed)
+        }
+        let limit = h2_body_min(stream, connection.connection_send_window())
+        return Ok(if limit > 0 { limit } else { 0 })
+    }
+
+    pub fn wait_send_window(self, stream_id: i64, deadline_ns: i64) -> Result[i64, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        while true {
+            let body = try self.live_body(try self.body_index(stream_id))
+            let window = try self.writable(body)
+            if window > 0 { return Ok(window) }
+            try self.wait_change(stream_id, deadline_ns)
+        }
+    }
+
+    // Enqueue and emit one window-limited DATA frame. Return the number of
+    // bytes accepted from offset; the caller owns the source throughout.
+    pub fn write(
+        self, stream_id: i64, source: Bytes, offset: i64, deadline_ns: i64,
+    ) -> Result[i64, H2BodyError] {
+        if offset < 0 || offset > source.len() { return Err(H2BodyError.InvalidArgument) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        while true {
+            let index = try self.body_index(stream_id)
+            let body = try self.live_body(index)
+            let window = try self.writable(body)
+            if offset == source.len() { return Ok(0) }
+            if window > 0 {
+                let frame_size = self.current().connection.peer_settings().max_frame_size
+                let count = h2_body_min(source.len() - offset,
+                    h2_body_min(window, h2_body_min(frame_size, H2_DEFAULT_MAX_FRAME_SIZE)),
+                )
+                let data = source.slice(offset, offset + count) catch |_| {
+                    return Err(H2BodyError.Connection(h2_out_of_memory()))
+                }
+                try self.emit_data(stream_id, data, false)
+                return Ok(count)
+            }
+            try self.wait_change(stream_id, deadline_ns)
+        }
+    }
+
+    // A zero-length END_STREAM can be emitted even with zero or negative credit.
+    pub fn finish(self, stream_id: i64) -> Result[void, H2BodyError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = try self.body_index(stream_id)
+        let mut body = try self.live_body(index)
+        let _ = try self.writable(body)
+        let empty = Bytes.create() catch |_| { return Err(H2BodyError.Connection(h2_out_of_memory())) }
+        try self.emit_data(stream_id, empty, true)
+        body.local_end = true
+        let _ = self.bodies.set(index, body)
+        self.wake(stream_id)
+        return Ok(void)
+    }
+
+    fn emit_data(self, stream_id: i64, data: Bytes, end_stream: bool) -> Result[void, H2BodyError] {
+        let mut state = self.current()
+        let length = data.len()
+        state.connection.queue_data(stream_id, data, end_stream) catch |error| {
+            return Err(H2BodyError.Connection(error))
+        }
+        // Only this frame is queued, and both windows were checked under the
+        // gate. If emission fails, the queue belongs to the failed connection.
+        let budget = if length == 0 { 1 } else { length }
+        state.connection.pump(budget) catch |error| {
+            state.failure = Some(error)
+            let _ = self.state.set(0, state)
+            self.wake_all()
+            return Err(H2BodyError.Connection(error))
+        }
+        let _ = self.state.set(0, state)
+        self.wake(0)
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void {
+        assert_msg(self.waiters.is_empty(), "HTTP/2 multiplexer destroyed with active waiters")
+        while let Some(mut body) = self.bodies.pop() {
+            body.clear()
+            body.chunks.destroy()
+        }
+        let mut connection = self.current().connection
+        connection.destroy()
+        let bodies = self.bodies
+        let waiters = self.waiters
+        let state = self.state
+        let gate = self.gate
+        bodies.destroy()
+        waiters.destroy()
+        state.destroy()
+        gate.destroy()
+    }
+}

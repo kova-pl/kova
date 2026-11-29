@@ -1,0 +1,287 @@
+package dwu_097_multiplex
+
+import std.bytes.{Bytes, BytesErr}
+import std.http.h2_connection.{
+    H2_CANCEL, H2_DEFAULT_WINDOW, H2ConnectionConfig, H2Error, H2Role, H2StreamState,
+    destroy_events, h2_out_of_memory,
+}
+import std.http.h2_stream.{H2BodyError, H2Multiplexer}
+import std.http.hpack.{HeaderField}
+import std.io.{Reactor}
+import std.sync.{Mutex, SyncErr}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{repeat}
+
+fn mux_http[T](result: Result[T, H2Error]) -> Result[T, H2BodyError] {
+    let value = result catch |error| { return Err(H2BodyError.Connection(error)) }
+    return Ok(value)
+}
+
+fn mux_bytes[T](result: Result[T, BytesErr]) -> Result[T, H2BodyError] {
+    let value = result catch |_| { return Err(H2BodyError.Connection(h2_out_of_memory())) }
+    return Ok(value)
+}
+
+fn mux_flush(from: H2Multiplexer, to: H2Multiplexer) -> Result[void, H2BodyError] {
+    let wire = try mux_http(from.take_output())
+    defer wire.destroy()
+    let events = try mux_http(to.feed(wire))
+    destroy_events(events)
+    return Ok(void)
+}
+
+fn mux_handshake(client: H2Multiplexer, server: H2Multiplexer) -> Result[void, H2BodyError] {
+    try mux_flush(client, server)
+    try mux_flush(server, client)
+    try mux_flush(client, server)
+    return Ok(void)
+}
+
+fn mux_open(client: H2Multiplexer, end_stream: bool) -> Result[i64, H2BodyError] {
+    return mux_http(client.open([
+        HeaderField.new(":method", "POST"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", "/"),
+    ], end_stream,
+    ))
+}
+
+fn mux_reset[T](result: Result[T, H2BodyError], expected: i64) -> bool {
+    return match result {
+        Err(H2BodyError.Reset(code)) => code == expected,
+        _ => false,
+    }
+}
+
+fn mux_await_waiters(mux: H2Multiplexer, stream_id: i64, count: i64) -> void {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let limit = monotonic_now_ns() + 2000000000
+    while mux.waiter_count(stream_id) != count {
+        assert_msg(monotonic_now_ns() < limit, "tasks must register before reset")
+        reactor.sleep_ns(1000000) catch |_| { assert_msg(false, "timer failed") }
+    }
+}
+
+fn multiplex_and_reset() -> Result[void, H2BodyError] {
+    let cfg = H2ConnectionConfig.defaults(H2Role.Server)
+    let server = try mux_http(H2Multiplexer.create(cfg.with_local_settings(
+        cfg.local_settings.with_initial_window_size(8).with_max_concurrent_streams(2),
+    )))
+    defer server.destroy()
+    let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    try mux_handshake(client, server)
+
+    let victim = try mux_open(client, false)
+    let sibling = try mux_open(client, false)
+    try mux_flush(client, server)
+    assert_eq(client.active_stream_count(), 2)
+    assert_eq(server.active_stream_count(), 2)
+    assert_msg((try client.status(victim)).state == H2StreamState.Open, "body starts open")
+
+    let src = try mux_bytes(Bytes.from_str("abcdefghijk"))
+    defer src.destroy()
+    let dst = try mux_bytes(Bytes.create())
+    defer dst.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    assert_eq(try client.write(victim, src, 0, deadline), 8)
+    try mux_flush(client, server)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW - 8)
+    assert_msg(
+        (try server.status(victim)).recv_window == Some(0),
+        "stream receive window exhausted",
+    )
+
+    assert_eq(try server.read(victim, dst, 3, deadline), 3)
+    assert_eq((try server.status(victim)).unread_bytes, 5)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW - 5)
+    try mux_flush(server, client)
+    assert_eq(try client.wait_send_window(victim, deadline), 3)
+    assert_eq(try client.write(victim, src, 8, deadline), 3)
+    try mux_flush(client, server)
+    assert_eq((try server.status(victim)).unread_bytes, 8)
+
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let canceled = Mutex[i64].create(0)
+    defer canceled.destroy()
+
+    scope.spawn(move || {
+        let block_dst = Bytes.create() catch |_| { assert_msg(
+            false,
+            "allocate read buffer",
+        ); return }
+        defer block_dst.destroy()
+        assert_msg(
+            mux_reset(client.read(victim, block_dst, 1, deadline), H2_CANCEL),
+            "blocked read sees peer reset",
+        )
+        let _ = canceled.update(|n| { return n + 1 })
+    }) catch |_| { assert_msg(false, "spawn read") }
+    scope.spawn(move || {
+        let block_src = Bytes.from_str("blocked") catch |_| { assert_msg(
+            false,
+            "allocate write buffer",
+        ); return }
+        defer block_src.destroy()
+        assert_msg(
+            mux_reset(client.write(victim, block_src, 0, deadline), H2_CANCEL),
+            "blocked write sees peer reset",
+        )
+        let _ = canceled.update(|n| { return n + 1 })
+    }) catch |_| { assert_msg(false, "spawn write") }
+    scope.spawn(move || {
+        assert_msg(
+            mux_reset(client.wait_send_window(victim, deadline), H2_CANCEL),
+            "blocked window wait sees peer reset",
+        )
+        let _ = canceled.update(|n| { return n + 1 })
+    }) catch |_| { assert_msg(false, "spawn window wait") }
+    mux_await_waiters(client, victim, 3)
+
+    // The victim has no stream credit. Its sibling can still send and receive.
+    assert_eq(try client.write(sibling, src, 0, deadline), 8)
+    try client.finish(sibling)
+    assert_msg(
+        (try client.status(sibling)).state == H2StreamState.HalfClosedLocal,
+        "local half close",
+    )
+    try mux_flush(client, server)
+    assert_msg(
+        (try server.status(sibling)).state == H2StreamState.HalfClosedRemote,
+        "remote half close",
+    )
+    assert_eq(try server.read(sibling, dst, 8, deadline), 8)
+    assert_eq(try server.read(sibling, dst, 8, deadline), 0)
+    assert_eq(client.waiter_count(victim), 3)
+
+    try server.reset(victim, H2_CANCEL)
+    try server.reset(victim, 77)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW)
+    assert_eq((try server.status(victim)).unread_bytes, 0)
+    assert_msg((try server.status(victim)).reset_code == Some(H2_CANCEL), "reset reason is sticky")
+    try mux_flush(server, client)
+    assert_eq(scope.join(), 0)
+    assert_eq(canceled.get(), 3)
+    assert_eq(client.waiter_count(victim), 0)
+    assert_eq(client.connection_send_window(), H2_DEFAULT_WINDOW)
+    assert_eq(client.active_stream_count(), 1)
+    assert_eq(server.active_stream_count(), 1)
+    assert_msg(
+        (try client.status(victim)).send_window == None,
+        "engine retires reset stream windows",
+    )
+    assert_msg(mux_reset(client.read(victim, dst, 1, deadline), H2_CANCEL), "late read sees reset")
+
+    let replacement = try mux_open(client, true)
+    assert_eq(client.active_stream_count(), 2)
+    try mux_flush(client, server)
+    assert_eq(server.active_stream_count(), 2)
+    try client.release(victim)
+    try server.release(victim)
+
+    try server.send_headers(sibling, [HeaderField.new(":status", "200")], false)
+    assert_eq(try server.write(sibling, src, 0, deadline), src.len())
+    try server.finish(sibling)
+    try server.send_headers(replacement, [HeaderField.new(":status", "204")], true)
+    try mux_flush(server, client)
+    assert_eq(try client.read(sibling, dst, 20, deadline), src.len())
+    assert_eq(try client.read(sibling, dst, 20, deadline), 0)
+    assert_eq(try client.read(replacement, dst, 20, deadline), 0)
+    assert_msg((try client.status(sibling)).state == H2StreamState.Closed, "both halves closed")
+    assert_eq(client.active_stream_count(), 0)
+    assert_eq(server.active_stream_count(), 0)
+    try client.release(sibling)
+    try client.release(replacement)
+    try server.release(sibling)
+    try server.release(replacement)
+    try mux_flush(client, server)
+    assert_eq(server.connection_send_window(), H2_DEFAULT_WINDOW)
+    assert_eq(client.connection_recv_window(), H2_DEFAULT_WINDOW)
+    return Ok(void)
+}
+
+fn connection_credit_after_reset() -> Result[void, H2BodyError] {
+    let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    try mux_handshake(client, server)
+    let victim = try mux_open(client, false)
+    let sibling = try mux_open(client, false)
+    try mux_flush(client, server)
+    let src = try mux_bytes(Bytes.from_str(repeat("x", H2_DEFAULT_WINDOW)))
+    defer src.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let mut sent = 0
+    while sent < src.len() {
+        sent += try client.write(victim, src, sent, deadline)
+    }
+    assert_eq(client.connection_send_window(), 0)
+    assert_msg(
+        (try client.status(sibling)).send_window == Some(H2_DEFAULT_WINDOW),
+        "sibling has stream credit",
+    )
+    try mux_flush(client, server)
+    assert_eq(server.connection_recv_window(), 0)
+
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        assert_msg(
+            mux_reset(client.wait_send_window(victim, deadline), H2_CANCEL),
+            "connection-blocked reset",
+        )
+    }) catch |_| { assert_msg(false, "spawn reset window wait") }
+    scope.spawn(move || {
+        let got = client.wait_send_window(sibling, deadline) catch |_| {
+            assert_msg(false, "sibling credit wait failed")
+            return
+        }
+        assert_eq(got, H2_DEFAULT_WINDOW)
+    }) catch |_| { assert_msg(false, "spawn sibling window wait") }
+    mux_await_waiters(client, victim, 1)
+    mux_await_waiters(client, sibling, 1)
+    try client.reset(victim, H2_CANCEL)
+    assert_eq(client.connection_send_window(), 0)
+    try mux_flush(client, server)
+    assert_eq(server.connection_recv_window(), H2_DEFAULT_WINDOW)
+    assert_eq(client.waiter_count(sibling), 1)
+    try mux_flush(server, client)
+    assert_eq(scope.join(), 0)
+    assert_eq(client.waiter_count(sibling), 0)
+
+    // A timeout removes the registration and preserves the body.
+    let dst = try mux_bytes(Bytes.create())
+    defer dst.destroy()
+    match client.read(sibling, dst, 1, monotonic_now_ns() + 1000000) {
+        Err(H2BodyError.Wait(SyncErr.TimedOut)) => {},
+        _ => assert_msg(false, "body wait should time out without a response"),
+    }
+    assert_eq(client.waiter_count(sibling), 0)
+    assert_eq(try client.write(sibling, src, 0, deadline), 16384)
+    try client.finish(sibling)
+    try mux_flush(client, server)
+    assert_eq(try server.read(sibling, dst, 16384, deadline), 16384)
+    assert_eq(try server.read(sibling, dst, 1, deadline), 0)
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    multiplex_and_reset() catch |_| {
+        assert_msg(false, "multiplexing and stream reset scenario")
+        return 1
+    }
+    connection_credit_after_reset() catch |_| {
+        assert_msg(false, "connection window reset scenario")
+        return 1
+    }
+    println("DWU 097 multiplex PASS")
+    return 0
+}
