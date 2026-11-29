@@ -23,6 +23,12 @@ fn bridge_kir_pointer(module: KirModule, item: TypeId, writable: bool) -> TypeId
     return kir_intern_type(module.types, ptr)
 }
 
+fn bridge_kir_reference(module: KirModule, item: TypeId) -> TypeId {
+    let ref = KirType { ..kir_type(KIR_T_REF), mode: KIR_MODE_MUT }
+    ref.args.push(item)
+    return kir_intern_type(module.types, ref)
+}
+
 fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     let types = module.types
     if name == "void" { return kir_intern_type(types, kir_type(KIR_T_VOID)) }
@@ -68,9 +74,7 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     if str_starts_with(name, "ref:") {
         let item = bridge_kir_type(module, build_tail(name, 4))
         if !kir_value_type(types, item) { return TypeId {} }
-        let ref = KirType { ..kir_type(KIR_T_REF), mode: KIR_MODE_MUT }
-        ref.args.push(item)
-        return kir_intern_type(types, ref)
+        return bridge_kir_reference(module, item)
     }
     let slice_mut = str_starts_with(name, "slice_mut:")
     if slice_mut || str_starts_with(name, "slice:") {
@@ -966,6 +970,17 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     }
     if op == "PTR_LOAD" || op == "PTR_STORE" || op == "sizeof" || op == "ALIGNOF" {
         return bridge_kir_storage(body, block, form, start, depth)
+    }
+    if op == "new" || op == "NEW" {
+        if first >= end || body_next(form, first) != end { return None }
+        let init = bridge_kir_expr(body, block, form, first, depth + 1) orelse { return None }
+        if init.block.slot < 0 { return Some(init) }
+        if !kir_value_type(types, init.operand.ty) { return None }
+        let inst = kir_instruction(KIR_OP_NEW)
+        inst.operands.push(init.operand)
+        let ty = bridge_kir_reference(body.module, init.operand.ty)
+        let value = kir_emit_value(body.cfg, init.block, inst, KirValue { ty: ty })
+        return Some(BridgeKirValue { block: init.block, operand: value })
     }
     if op == "var" && end == first + 1 {
         let local = bridge_kir_local(body, operand) orelse { return None }

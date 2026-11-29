@@ -151,6 +151,26 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
             assert 'source_filename = "module.kova"' in ir
         assert run(output, cwd=work) == "2\n3\n0\n98\nright\n"
 
+    closure = work / "closure.kova"
+    closure.write_text(
+        'fn make_adder(base: i64) -> fn(i64) -> i64 {\n'
+        '    return |offset: i64| -> i64 { return base + offset }\n'
+        '}\n'
+        'fn main() -> i64 {\n'
+        '    let add = make_adder(37)\n'
+        '    print_i64(add(5))\n'
+        '    return 0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    for linker in ("lld", "stage1"):
+        output = work / (linker + suffix)
+        ir = run(compiler, "build", closure, "-o", output, "--opt=0",
+                 f"--linker={linker}", "--emit-llvm", "--verify-llvm", cwd=work)
+        if linker == "stage1":
+            assert 'source_filename = "module.kova"' in ir
+        assert run(output, cwd=work) == "42\n"
+
     exported = work / "exported.kova"
     exported.write_text(
         '@export(symbol: "bridge_answer")\n'
