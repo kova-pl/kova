@@ -788,21 +788,28 @@ fn visit_compiler_project(address: i64, handle: i64) -> i64 {
 }
 
 fn with_compiler_project(command: String, opts: CliOptions, root: String, visit: fn(CompilerProject) -> i64) -> i64 {
-    let fields = svec_new()
-    let inputs = svec_new()
     let location = compiler_project_location(opts.input, root)
     if location.error != "" {
-        return visit(read_compiler_project(0, fields, inputs, 0, location.error))
+        return visit(read_compiler_project(0, 0, 0, 0, location.error))
     }
-    // Standalone checks have no build script, dependency overlays, or native
-    // artifacts. Cache settings are only needed when reporting timings or
-    // honoring explicit configuration.
-    if command == "check" && location.root == "" && opts.wasm_chunks == "single" &&
-        !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" &&
-        build_env("KEEL_IO_PROFILE") == "" && !build_path_has_kind(build_path(path_dirname(location.input), "zones.keel"), 1) {
+    // The standalone frontend does not cache whole programs. An explicit
+    // profile or workspace configuration still needs validation.
+    let standalone_self_link = opts.self_link && prefer_verified_native_release(command, opts, location.root) &&
+        !opts.emit_llvm && bridge_backend_response() != ""
+    if (command == "check" || standalone_self_link) && location.root == "" && opts.wasm_chunks == "single" &&
+        !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" && build_env("KEEL_IO_PROFILE") == "" &&
+        !build_path_has_kind(build_path(path_dirname(location.input), "zones.keel"), 1) {
+        let inputs = svec_new()
         let error = if svec_push(inputs, location.input) < 0 { "cannot allocate project information" } else { "" }
-        return visit(read_compiler_project(0, fields, inputs, 0, error))
+        return visit(read_compiler_project(0, 0, inputs, 0, error))
     }
+    return with_host_compiler_project(command, opts, location, visit)
+}
+
+fn with_host_compiler_project(command: String, opts: CliOptions, location: CompilerProjectLocation,
+                              visit: fn(CompilerProject) -> i64) -> i64 {
+    let fields = svec_new()
+    let inputs = svec_new()
     let layout = if location.directory && !opts.eject {
         compiler_default_project_layout(location.root, command == "test")
     } else { 0 }
@@ -1279,6 +1286,26 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     }
     if str_eq(command, "check") { return 0 }
     let paths = ivec_get(source.loaded_paths, 0)
+    if project == 0 && opts.self_link && (!stage1_link || compiler_loads_extension_package(paths)) {
+        // Legacy lowering and native extensions require the host cache scope.
+        let location = CompilerProjectLocation { input: input }
+        return with_host_compiler_project(command, opts, location, |host: CompilerProject| -> i64 {
+            if host.error != "" { cli_error(host.error); return 1 }
+            return link_compiler_target(command, opts, host, index, timings, kir, snapshot, paths, bridge_ir, stage1_link, response)
+        })
+    }
+    return link_compiler_target(command, opts, resolved, index, timings, kir, snapshot, paths, bridge_ir, stage1_link, response)
+}
+
+fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64,
+                        kir: String, snapshot: String, paths: i64, bridge_ir: Option[LlvmEmitResult], stage1_link: bool,
+                        response: String) -> i64 {
+    let source = resolved.source
+    let project = source.handle
+    let input = svec_get(resolved.inputs, index)
+    let testing = command == "test"
+    let library_output = resolved.library_output
+    let project_root = source.root
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
     let workspace = if project_root == "" { path_dirname(input) } else { project_root }
@@ -1334,7 +1361,9 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
                 flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")),
                 flag(opts.release), opts.linkage, opts.linker, "", 0) }
         } else {
-            if inspect_ir || opts.header_path != "" { unsafe { keel_backend_require_kir_materialization() } }
+            if opts.emit_llvm || opts.dump_ir || opts.graph != "" || opts.header_path != "" {
+                unsafe { keel_backend_require_kir_materialization() }
+            }
             let kind = if shared { NATIVE_SHARED } else { NATIVE_EXECUTABLE }
             backend_build(kir, output, object_path, opts, opts.self_link, libraries, retain, kind, project, index, paths)
         }
@@ -1350,7 +1379,9 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let executable: String = directory ++ "/program" ++ unsafe { keel_host_executable_suffix() }
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
-    if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
+    if opts.emit_llvm || opts.dump_ir || opts.graph != "" || opts.sanitize_mem {
+        unsafe { keel_backend_require_kir_materialization() }
+    }
     let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts, false, libraries, retain, NATIVE_EXECUTABLE, project, index, paths)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
