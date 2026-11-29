@@ -119,6 +119,20 @@ fn unexpected_handler(_req: HttpRequest) -> Result[HttpResponse, HttpErr] {
     return Ok(HttpResponse.internal_error("unexpected"))
 }
 
+fn cors_headers_handler(req: HttpRequest) -> Result[HttpResponseWithHeaders, HttpErr] {
+    return Ok(HttpResponseWithHeaders {
+        response: HttpResponse.ok("cors " ++ req.path),
+        extra_headers: "Access-Control-Allow-Origin: *\r\n" ++
+        "Access-Control-Allow-Credentials: true\r\n" ++
+        "Access-Control-Allow-Methods: DELETE\r\n" ++
+        "Access-Control-Allow-Headers: X-Secret\r\n" ++
+        "Access-Control-Expose-Headers: X-Secret\r\n" ++
+        "Access-Control-Max-Age: 999\r\n" ++
+        "Vary: Accept-Encoding\r\n" ++
+        "X-Handler: kept\r\n",
+    })
+}
+
 fn test_actual_request() -> void {
     let origins: []String = ["https://app.example"]
     let methods: []String = ["GET", "POST"]
@@ -624,6 +638,84 @@ fn test_handler_adapter() -> void {
     )
 }
 
+fn test_handler_cors_fields() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET"]
+    let headers: []String = ["Content-Type"]
+    let exposed: []String = ["X-Trace"]
+    let cors = Cors.create(
+        CorsConfig.create(origins, methods, headers)
+        .with_credentials(true)
+        .with_exposed_headers(exposed),
+    )
+
+    let allowed_req = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+    let allowed = match cors.handle_with_headers(allowed_req, cors_headers_handler) {
+        Ok(value) => value,
+        Err(_) => {
+            require("handler cors fields allowed succeeds", false)
+            empty_response()
+        },
+    }
+    require(
+        "handler allow origin is replaced",
+        count_occurrences(allowed.extra_headers, "Access-Control-Allow-Origin:") == 1 &&
+        has_header(allowed, "Access-Control-Allow-Origin", "https://app.example"),
+    )
+    require(
+        "handler credentials are replaced",
+        count_occurrences(allowed.extra_headers, "Access-Control-Allow-Credentials:") == 1 &&
+        has_header(allowed, "Access-Control-Allow-Credentials", "true"),
+    )
+    require(
+        "handler exposed headers are replaced",
+        count_occurrences(allowed.extra_headers, "Access-Control-Expose-Headers:") == 1 &&
+        has_header(allowed, "Access-Control-Expose-Headers", "X-Trace"),
+    )
+    require(
+        "handler preflight-only CORS fields are stripped",
+        !has_field(allowed, "Access-Control-Allow-Methods") &&
+        !has_field(allowed, "Access-Control-Allow-Headers") &&
+        !has_field(allowed, "Access-Control-Max-Age"),
+    )
+    require(
+        "handler unrelated header is preserved",
+        has_header(allowed, "X-Handler", "kept"),
+    )
+    require(
+        "handler vary is preserved and origin is added",
+        has_vary(allowed, "Accept-Encoding") && has_vary(allowed, "Origin"),
+    )
+
+    let denied_req = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://evil.example\r\n",
+    )
+    let denied = match cors.handle_with_headers(denied_req, cors_headers_handler) {
+        Ok(value) => value,
+        Err(_) => {
+            require("handler cors fields denied succeeds", false)
+            empty_response()
+        },
+    }
+    require(
+        "denied handler grants are stripped",
+        !has_field(denied, "Access-Control-Allow-Origin") &&
+        !has_field(denied, "Access-Control-Allow-Credentials") &&
+        !has_field(denied, "Access-Control-Expose-Headers"),
+    )
+    require(
+        "denied handler unrelated header is preserved",
+        has_header(denied, "X-Handler", "kept"),
+    )
+    require("denied handler still varies on origin", has_vary(denied, "Origin"))
+}
+
 fn main() -> i64 {
     test_actual_request()
     test_origin_policy()
@@ -634,6 +726,7 @@ fn main() -> i64 {
     test_non_preflight_options()
     test_vary_preservation()
     test_handler_adapter()
+    test_handler_cors_fields()
     println("DWU 102 CORS middleware PASS")
     println("skipped=0")
     return 0

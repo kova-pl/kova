@@ -211,7 +211,7 @@ impl Cors {
         request: HttpRequest,
         response: HttpResponseWithHeaders,
     ) -> Result[HttpResponseWithHeaders, HttpErr] {
-        let mut decorated = response
+        let mut decorated = cors_strip_policy_fields(response)
         let origin = match header_value(request.headers, "Origin") {
             Some(value) => value,
             None => {
@@ -505,6 +505,39 @@ fn cors_field_has_token(headers: String, field: String, token: String) -> bool {
         offset = end + 2
     }
     return false
+}
+
+fn cors_response_field_policy_controlled(name: String) -> bool {
+    return cors_ascii_ci_eq(name, "Access-Control-Allow-Origin") ||
+    cors_ascii_ci_eq(name, "Access-Control-Allow-Credentials") ||
+    cors_ascii_ci_eq(name, "Access-Control-Allow-Methods") ||
+    cors_ascii_ci_eq(name, "Access-Control-Allow-Headers") ||
+    cors_ascii_ci_eq(name, "Access-Control-Expose-Headers") ||
+    cors_ascii_ci_eq(name, "Access-Control-Max-Age")
+}
+
+fn cors_strip_policy_fields(response: HttpResponseWithHeaders) -> HttpResponseWithHeaders {
+    let headers = response.extra_headers
+    let size = byte_len(headers)
+    let mut kept = ""
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse size
+        if colon < end &&
+        cors_response_field_policy_controlled(
+            cors_trim_ows(byte_slice(headers, offset, colon)),
+        ) {
+            offset = end + 2
+            continue
+        }
+        kept = kept ++ byte_slice(headers, offset, end) ++ "\r\n"
+        offset = end + 2
+    }
+    return HttpResponseWithHeaders {
+        response: response.response,
+        extra_headers: kept,
+    }
 }
 
 fn cors_comma_list_has_token(values: String, token: String) -> bool {
