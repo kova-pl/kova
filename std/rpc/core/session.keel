@@ -13,7 +13,7 @@ import std.collections.{HashMap}
 import std.net.tcp_halves.{TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback}
 import std.sync.{Channel, CoMutex, Completion, SyncErr}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.time.{unix_now_ms}
 
 import frame
@@ -506,10 +506,9 @@ fn client_admit_outbound(
     if remaining <= 0 {
         return Err(RpcError.DeadlineExceeded)
     }
-    let delay_ms = (remaining - 1) / 1000000 + 1
     return select {
         canceled => Err(RpcError.Canceled),
-        tick(delay_ms) => Err(RpcError.DeadlineExceeded),
+        tick_ns(remaining) => Err(RpcError.DeadlineExceeded),
         // If the channel closed, the registered completion carries the error.
         send(outbox, sequence) => Ok(void),
     }
@@ -1085,18 +1084,6 @@ fn server_worker(
         return
     }
     if let Some(finished) = timer {
-        if monotonic_now_ns() >= deadline_ns {
-            server_finish_handler(
-                address,
-                id,
-                deadline_ns,
-                false,
-                Err(RpcError.DeadlineExceeded),
-                scope,
-            )
-            finished.destroy()
-            return
-        }
         unsafe { keel_exec_retain(task_exec) }
         scope.spawn(move || {
             server_wait_deadline(address, id, task_exec, finished, deadline_ns, scope)
@@ -1113,6 +1100,10 @@ fn server_worker(
             finished.destroy()
             return
         }
+    }
+    if is_canceled() || (deadline_ns != 0 && monotonic_now_ns() >= deadline_ns) {
+        server_finish_handler(address, id, deadline_ns, false, Err(RpcError.Canceled), scope)
+        return
     }
     server_finish_handler(address, id, deadline_ns, true,
         server_encode_reply(address, id, deadline_ms, payload, handler(payload, handler_state)),
