@@ -758,6 +758,11 @@ add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
+add_test(NAME keelc_issue071_err_tree COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main.keel")
+add_test(NAME keelc_issue071_err_tree_sanitize COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main.keel" --sanitize=mem)
+
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e

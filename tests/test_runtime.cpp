@@ -348,10 +348,10 @@ void test_cold_error_packet() {
     const char* message = "message materialized inside scratch";
     char* temporary = keel_rt_alloc_cstr(std::strlen(message));
     std::strcpy(temporary, message);
-    auto root = keel_cold_err_new("ROOT", temporary);
-    auto report = keel_cold_err_from_report("REPORT", "invalid input", temporary);
+    auto root = keel_cold_err_new("ROOT", temporary, 11);
+    auto report = keel_cold_err_from_report("REPORT", "invalid input", temporary, 12);
     auto field = keel_cold_err_with_field(root, "phase", temporary, false);
-    auto error = keel_cold_err_context(field, "OUTER", "failed");
+    auto error = keel_cold_err_context(field, "OUTER", "failed", 13);
     auto branch = keel_cold_err_with_field(root, "", "x=a, b", true);
     const char* formatted = keel_cold_err_format_chain(error);
     keel_mem_pop();
@@ -359,7 +359,7 @@ void test_cold_error_packet() {
 
     check(keel_cold_err_live_count() == 2, "error views share one cold packet per error");
     check(std::strcmp(keel_cold_err_format_chain(report),
-                      "[ROOT] invalid input (message materialized inside scratch)") == 0,
+                      "[REPORT] invalid input (message materialized inside scratch) @ 12") == 0,
           "report payload is copied directly into the cold packet");
     keel_cold_err_free(report);
     check(std::strcmp(keel_cold_err_code(error), "OUTER") == 0 &&
@@ -369,21 +369,46 @@ void test_cold_error_packet() {
           "cold accessors survive scratch destruction");
     check(keel_cold_err_depth(error) == 2 && keel_cold_err_has_code(error, "ROOT") &&
               !keel_cold_err_has_code(error, "MISSING"), "cold chain preserves depth and codes");
-    check(std::strcmp(formatted, "failed: [ROOT] message materialized inside scratch "
-                                 "(phase=message materialized inside scratch)") == 0 &&
+    check(std::strcmp(formatted, "[OUTER] failed @ 13\n  [ROOT] message materialized inside scratch "
+                                 "(phase=message materialized inside scratch) @ 11") == 0 &&
               formatted == keel_cold_err_format_chain(error),
           "a formatted cold string survives scratch and is reused");
     check(std::strcmp(keel_cold_err_format_chain(branch),
-                      "[ROOT] message materialized inside scratch (x=a, b)") == 0 &&
+                      "[ROOT] message materialized inside scratch ([REDACTED]) @ 11") == 0 &&
               keel_cold_err_depth(root) == 1, "cold views preserve independent branches");
     keel_cold_err_free(error);
     check(keel_cold_err_live_count() == 0, "free releases the whole cold packet");
 
+    auto first = keel_cold_err_new("FIRST", "original", 20);
+    const char* original = keel_cold_err_message(first);
+    first = keel_cold_err_context(first, "WRAP", "context", 21);
+    auto second = keel_cold_err_new("SECOND", "a \"quoted\" value", 22);
+    auto nested = keel_cold_err_aggregate("NEST", "nested", 23, &second, 1);
+    const keel_cold_err_t children[] = {first, 0, nested};
+    auto tree = keel_cold_err_aggregate("BOTH", "two causes", 24, children, 3);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_depth(tree) == 3,
+          "aggregation transfers ownership of child packets");
+    check(keel_cold_err_root_message(tree) == original && keel_cold_err_has_code(tree, "SECOND"),
+          "aggregation preserves original string storage and searches sibling subtrees");
+    check(std::strcmp(keel_cold_err_format_chain(tree),
+                      "[BOTH] two causes @ 24\n  [WRAP] context @ 21\n    [FIRST] original @ 20"
+                      "\n  [NEST] nested @ 23\n    [SECOND] a \"quoted\" value @ 22") == 0,
+          "aggregated frames are indented in preorder");
+    check(std::strcmp(keel_cold_err_format_json(tree),
+                      R"({"code":"BOTH","message":"two causes","site_id":24,"fields":[],"causes":[)"
+                      R"({"code":"WRAP","message":"context","site_id":21,"fields":[],"causes":[)"
+                      R"({"code":"FIRST","message":"original","site_id":20,"fields":[],"causes":[]}]},)"
+                      R"({"code":"NEST","message":"nested","site_id":23,"fields":[],"causes":[)"
+                      R"({"code":"SECOND","message":"a \"quoted\" value","site_id":22,"fields":[],"causes":[]}]}]})") == 0,
+          "JSON preserves cause nesting and escapes messages");
+    keel_cold_err_free(tree);
+    check(keel_cold_err_live_count() == 0, "free releases all aggregated packets");
+
     std::vector<keel_cold_err_t> packets;
-    for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short"));
+    for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short", 16));
     const std::string long_field(2048, 'x');
     auto large = keel_cold_err_with_field(packets.back(), "long", long_field.c_str(), false);
-    check(std::strlen(keel_cold_err_format_chain(large)) == long_field.size() + 20,
+    check(std::strlen(keel_cold_err_format_chain(large)) == long_field.size() + std::strlen("[E] short (long=) @ 16"),
           "cold packets support fields larger than a slab cell");
     for (auto packet : packets) keel_cold_err_free(packet);
     check(keel_cold_err_live_count() == 0, "slab rollover leaves no live packets");
