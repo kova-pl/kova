@@ -28,8 +28,9 @@ import std.rpc.core.{
     rpc_error_code,
 }
 import std.sync.{Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset}
+import std.time.{unix_now_ms}
 
 extern "c" fn shutdown(socket: i64, how: i32) -> i32
 
@@ -701,7 +702,7 @@ fn test_deadline_expiration() -> void {
     let elapsed = monotonic_now_ns() - started
     require("deadline aborts promptly", elapsed >= 15000000 && elapsed < 1500000000)
     require("deadline removes client waiter", client.inflight_count() == 0)
-    require("deadline sends a cancel frame", wait_server_canceled(server, 1, 1000))
+    require("server observes the deadline cancellation", wait_server_canceled(server, 1, 1000))
     require("canceled handler drains promptly", wait_server_active(server, 0, 500))
 
     let reply = client.call_text("after-deadline") catch |_| {
@@ -710,6 +711,82 @@ fn test_deadline_expiration() -> void {
     }
     require("post-deadline response", text_of(reply) == "after-deadline")
     reply.destroy()
+}
+
+fn deadline_handler(payload: Bytes, address: i64) -> Result[Bytes, RpcError] {
+    let status = unsafe { ptr_load[Mutex[i64]](address, 0) }
+    let _ = status.update(|_| { return 1 })
+    sleep_ms(3000)
+    let outcome = if is_canceled() { 2 } else { 3 }
+    with_cancel_shield[void](5000, move || {
+        let _ = status.update(move |_| { return outcome })
+    },
+    )
+    // Deliberately return a success despite observing cancellation.
+    return Ok(payload)
+}
+
+fn read_single_frame(raw: TcpStream, limit: i64) -> Result[Frame, RpcError] {
+    let decoder = try FrameDecoder.create(limit)
+    defer decoder.destroy()
+    while true {
+        let chunk = raw.recv_bytes(RPC_HEADER_BYTES + 1) catch |_| {
+            return Err(RpcError.Disconnected)
+        }
+        let size = chunk.len()
+        let result = decoder.feed(chunk)
+        chunk.destroy()
+        let consumed = try result
+        if size == 0 || consumed != size {
+            return Err(RpcError.Malformed)
+        }
+        if let Some(frame) = try decoder.next() {
+            return Ok(frame)
+        }
+    }
+    return Err(RpcError.Disconnected)
+}
+
+fn test_server_deadline_without_peer_cancel() -> Result[void, RpcError] {
+    let (mut raw, stream) = try loopback_pair()
+    defer raw.close()
+    let status = Mutex[i64].create(0)
+    defer status.destroy()
+    let address = __alloc_state(sizeof[Mutex[i64]]())
+    require("allocate deadline handler status", address != 0)
+    defer __free_state(address)
+    unsafe { ptr_store[Mutex[i64]](address, 0, status) }
+    let server = try RpcServer.from_stream(stream, RpcConfig.new(0, 1), deadline_handler, address)
+    defer server.destroy()
+
+    let request = Frame.request(11, unix_now_ms() + 400, bytes_of(""))
+    defer request.destroy()
+    let wire = try encode_frame(request, 0)
+    defer wire.destroy()
+    let started = monotonic_now_ns()
+    require("send raw request with deadline", send_all(raw, wire))
+    let terminal = try read_single_frame(raw, 0)
+    defer terminal.destroy()
+    require("server sends DeadlineExceeded without receiving Cancel",
+        terminal.header.request_id == 11 && terminal.header.msg_kind == MsgKind.Cancel &&
+        terminal.cancel_reason() == rpc_error_code(RpcError.DeadlineExceeded),
+    )
+    require("server deadline interrupts the running handler",
+        wait_server_active(server, 0, 1000) && status.get() == 2 &&
+        monotonic_now_ns() - started < 2000000000,
+    )
+
+    let ping = Frame.ping(12)
+    defer ping.destroy()
+    let ping_wire = try encode_frame(ping, 0)
+    defer ping_wire.destroy()
+    require("send ping after deadline", send_all(raw, ping_wire))
+    let next = try read_single_frame(raw, 0)
+    defer next.destroy()
+    require("late success is suppressed and the next reply is a pong",
+        next.header.msg_kind == MsgKind.Ping && next.header.request_id == 12,
+    )
+    return Ok(void)
 }
 
 fn test_deadline_with_stalled_writer() -> void {
@@ -1139,6 +1216,9 @@ fn main() {
     test_request_id_reserved_during_write()
     test_concurrent_out_of_order()
     test_deadline_expiration()
+    test_server_deadline_without_peer_cancel() catch |_| {
+        require("raw server deadline fixture", false)
+    }
     test_deadline_with_stalled_writer()
     test_caller_cancellation()
     test_peer_disconnect_inflight()

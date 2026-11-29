@@ -64,8 +64,9 @@ struct ClientState {
 
 struct ActiveRequest {
     status: i64,
-    deadline_ms: i64,
     task_exec: i64,
+    timer: Option[Completion],
+    reply_written: bool,
 }
 
 struct ServerReply {
@@ -381,13 +382,10 @@ fn server_fail_active_locked(state: ServerState, status: i64) -> void {
     while index < keys.len() {
         let key = keys.index_get(index)
         match state.active.get(key) {
-            Some(call) => {
-                let _ = state.active.insert(key, ActiveRequest {
-                    status: status,
-                    deadline_ms: call.deadline_ms,
-                    task_exec: call.task_exec,
-                },
-                )
+            Some(entry) => {
+                let mut call = entry
+                call.status = status
+                let _ = state.active.insert(key, call)
             },
             None => {},
         }
@@ -877,12 +875,15 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
         return
     }
     let at_limit = current.active.len() >= current.max_inflight
-    let expired = rpc_deadline_expired(frame.header.deadline_ms)
+    let deadline_ms = frame.header.deadline_ms
+    let deadline_ns = rpc_wait_deadline_ns(deadline_ms)
+    let expired = deadline_ns != 0 && monotonic_now_ns() >= deadline_ns
     let status = if at_limit || expired { RPC_SERVER_REPLYING } else { RPC_CALL_WAITING }
     let _ = current.active.insert(id, ActiveRequest {
         status: status,
-        deadline_ms: frame.header.deadline_ms,
         task_exec: 0,
+        timer: None,
+        reply_written: false,
     },
     )
     if at_limit {
@@ -898,99 +899,90 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
     }
     if expired {
         frame.destroy()
-        server_send_control(
-            address,
-            Frame.cancel(id, rpc_error_code(RpcError.DeadlineExceeded)),
-            id,
-            scope,
-        )
+        server_send_deadline(address, id, scope)
         return
     }
 
     let payload = frame.payload
     scope.spawn(move || {
-        server_worker(address, id, payload, handler, handler_state, scope)
+        server_worker(address, id, payload, handler, handler_state, scope, deadline_ms, deadline_ns)
     }) catch |_| {
         payload.destroy()
-        if server_claim_reply(address, id, false) {
-            server_send_control(address, Frame.error(id, RpcError.HandlerFailed), id, scope)
-        }
+        server_finish_handler(address, id, deadline_ns, false, Err(RpcError.HandlerFailed), scope)
     }
 }
 
-fn server_begin_handler(address: SessionState, id: u64, task_exec: i64) -> Option[i64] {
+fn server_begin_handler(
+    address: SessionState,
+    id: u64,
+    task_exec: i64,
+    timer: Option[Completion],
+) -> bool {
     rpc_lock(address.gate)
     defer address.gate.unlock()
     let current = server_state(address)
-    let mut call = current.active.get(id) orelse { return None }
+    let mut call = current.active.get(id) orelse { return false }
     if current.closed != 0 || call.status != RPC_CALL_WAITING {
         let _ = current.active.remove(id)
-        return None
+        return false
     }
     call.task_exec = task_exec
+    call.timer = timer
     let _ = current.active.insert(id, call)
-    return Some(call.deadline_ms)
+    return true
 }
 
-fn server_claim_reply(address: SessionState, id: u64, handled: bool) -> bool {
+fn server_claim_reply(address: SessionState, id: u64, deadline_ns: i64, handled: bool) -> i64 {
     rpc_lock(address.gate)
     defer address.gate.unlock()
     let mut current = server_state(address)
-    let mut call = current.active.get(id) orelse { return false }
+    let mut call = current.active.get(id) orelse { return RPC_CALL_DISCONNECTED }
     if handled {
         current.handled += 1
     } else {
         current.rejected += 1
     }
-    server_store(address, current)
-    if current.closed != 0 || call.status != RPC_CALL_WAITING {
-        let _ = current.active.remove(id)
-        return false
+    if let Some(timer) = call.timer {
+        timer.complete()
+        call.timer = None
     }
-    // Only the writer releases this reservation after a terminal write.
-    call.status = RPC_SERVER_REPLYING
     call.task_exec = 0
-    let _ = current.active.insert(id, call)
-    return true
+    if current.closed != 0 || call.status == RPC_CALL_CANCELED || call.reply_written {
+        let _ = current.active.remove(id)
+    } else if call.status == RPC_CALL_WAITING {
+        let expired = deadline_ns != 0 && monotonic_now_ns() >= deadline_ns
+        call.status = if expired { RPC_CALL_DEADLINE } else { RPC_SERVER_REPLYING }
+        if expired {
+            current.canceled += 1
+        }
+        let _ = current.active.insert(id, call)
+        server_store(address, current)
+        return call.status
+    } else {
+        // The deadline task owns the terminal reply. The writer will release
+        // the reservation after the reply and the handler have both finished.
+        let _ = current.active.insert(id, call)
+    }
+    server_store(address, current)
+    return RPC_CALL_DISCONNECTED
 }
 
-fn server_worker(address: SessionState, id: u64, payload: Bytes, handler: RpcHandler,
-    handler_state: i64, scope: TaskScope,
+fn server_finish_handler(
+    address: SessionState,
+    id: u64,
+    deadline_ns: i64,
+    handled: bool,
+    encoded: Result[Bytes, RpcError],
+    scope: TaskScope,
 ) -> void {
-    defer payload.destroy()
-    let task_exec = unsafe { keel_task_current_exec() }
-    if task_exec != 0 {
-        unsafe { keel_exec_retain(task_exec) }
-    }
-    defer {
-        if task_exec != 0 {
-            unsafe { keel_exec_release(task_exec) }
-        }
-    }
-    let deadline = server_begin_handler(address, id, task_exec) orelse { return }
-    if rpc_deadline_expired(deadline) {
-        if server_claim_reply(address, id, false) {
-            server_send_control(
-                address,
-                Frame.cancel(id, rpc_error_code(RpcError.DeadlineExceeded)),
-                id,
-                scope,
-            )
-        }
-        return
-    }
-
-    let encoded = server_encode_reply(
-        address,
-        id,
-        deadline,
-        payload,
-        handler(payload, handler_state),
-    )
-    if !server_claim_reply(address, id, true) {
+    let status = server_claim_reply(address, id, deadline_ns, handled)
+    if status != RPC_SERVER_REPLYING {
         match encoded {
             Ok(data) => data.destroy(),
             Err(_) => {},
+        }
+        if status == RPC_CALL_DEADLINE {
+            server_send_deadline(address, id, scope)
         }
         return
     }
@@ -1001,6 +993,119 @@ fn server_worker(address: SessionState, id: u64, payload: Bytes, handler: RpcHan
     server_enqueue(address, data, id) catch |error| {
         server_stop_transport(address, error, scope)
     }
+}
+
+fn server_send_deadline(address: SessionState, id: u64, scope: TaskScope) -> void {
+    server_send_control(
+        address,
+        Frame.cancel(id, rpc_error_code(RpcError.DeadlineExceeded)),
+        id,
+        scope,
+    )
+}
+
+fn server_claim_deadline(address: SessionState, id: u64, task_exec: i64, timed_out: bool) -> bool {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    let mut current = server_state(address)
+    let mut call = current.active.get(id) orelse { return false }
+    if call.task_exec != task_exec {
+        return false
+    }
+    // The timer owns the completion and detaches it under the gate before
+    // destroying it. A finishing handler can signal it only under this gate.
+    call.timer = None
+    let expired = timed_out && current.closed == 0 && call.status == RPC_CALL_WAITING
+    if expired {
+        call.status = RPC_CALL_DEADLINE
+        current.canceled += 1
+        server_store(address, current)
+    }
+    let _ = current.active.insert(id, call)
+    return expired
+}
+
+fn server_wait_deadline(
+    address: SessionState,
+    id: u64,
+    task_exec: i64,
+    finished: Completion,
+    deadline_ns: i64,
+    scope: TaskScope,
+) -> void {
+    defer finished.destroy()
+    defer { unsafe { keel_exec_release(task_exec) } }
+    let timed_out = match finished.wait_until(deadline_ns) {
+        Err(SyncErr.TimedOut) => true,
+        _ => false,
+    }
+    if server_claim_deadline(address, id, task_exec, timed_out) {
+        unsafe { keel_task_cancel_exec(task_exec) }
+        server_send_deadline(address, id, scope)
+    }
+}
+
+fn server_worker(
+    address: SessionState,
+    id: u64,
+    payload: Bytes,
+    handler: RpcHandler,
+    handler_state: i64,
+    scope: TaskScope,
+    deadline_ms: i64,
+    deadline_ns: i64,
+) -> void {
+    defer payload.destroy()
+    let task_exec = unsafe { keel_task_current_exec() }
+    let timer: Option[Completion] = if deadline_ns == 0 {
+        None
+    } else {
+        let finished = Completion.try_create() orelse {
+            server_finish_handler(address, id, deadline_ns, false, Err(RpcError.OutOfMemory), scope)
+            return
+        }
+        Some(finished)
+    }
+    if !server_begin_handler(address, id, task_exec, timer) {
+        if let Some(finished) = timer {
+            finished.destroy()
+        }
+        return
+    }
+    if let Some(finished) = timer {
+        if monotonic_now_ns() >= deadline_ns {
+            server_finish_handler(
+                address,
+                id,
+                deadline_ns,
+                false,
+                Err(RpcError.DeadlineExceeded),
+                scope,
+            )
+            finished.destroy()
+            return
+        }
+        unsafe { keel_exec_retain(task_exec) }
+        scope.spawn(move || {
+            server_wait_deadline(address, id, task_exec, finished, deadline_ns, scope)
+        }) catch |_| {
+            unsafe { keel_exec_release(task_exec) }
+            server_finish_handler(
+                address,
+                id,
+                deadline_ns,
+                false,
+                Err(RpcError.HandlerFailed),
+                scope,
+            )
+            finished.destroy()
+            return
+        }
+    }
+    server_finish_handler(address, id, deadline_ns, true,
+        server_encode_reply(address, id, deadline_ms, payload, handler(payload, handler_state)),
+        scope,
+    )
 }
 
 fn server_encode_reply(
@@ -1024,18 +1129,19 @@ fn server_dispatch_cancel(address: SessionState, frame: Frame) -> void {
     let id = frame.header.request_id
     let mut task_to_cancel = 0
     match current.active.get(id) {
-        Some(call) => {
+        Some(entry) => {
+            let mut call = entry
             if call.status == RPC_CALL_WAITING {
                 task_to_cancel = call.task_exec
                 if task_to_cancel != 0 {
                     unsafe { keel_exec_retain(task_to_cancel) }
                 }
-                let _ = current.active.insert(id, ActiveRequest {
-                    status: RPC_CALL_CANCELED,
-                    deadline_ms: call.deadline_ms,
-                    task_exec: 0,
-                },
-                )
+                if let Some(timer) = call.timer {
+                    timer.complete()
+                    call.timer = None
+                }
+                call.status = RPC_CALL_CANCELED
+                let _ = current.active.insert(id, call)
                 current.canceled += 1
             }
         },
@@ -1165,6 +1271,19 @@ fn server_reader(address: SessionState, read_slot: Bytes, handler: RpcHandler,
     }
 }
 
+fn server_finish_write(address: SessionState, id: u64) -> void {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    let current = server_state(address)
+    let mut call = current.active.get(id) orelse { return }
+    if call.task_exec == 0 {
+        let _ = current.active.remove(id)
+    } else {
+        call.reply_written = true
+        let _ = current.active.insert(id, call)
+    }
+}
+
 fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
     scope: TaskScope,
 ) -> void {
@@ -1228,10 +1347,7 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                     return
                 }
                 if reply.release_id != 0 {
-                    rpc_lock(address.gate)
-                    let latest = server_state(address)
-                    let _ = latest.active.remove(reply.release_id)
-                    address.gate.unlock()
+                    server_finish_write(address, reply.release_id)
                 }
             },
             None => {},
