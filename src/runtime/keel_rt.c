@@ -473,12 +473,13 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     state->unwinding_trap = true;
     const bool tracked = cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP,
                                            recover && target->unwind ? target : NULL);
-    state->unwinding_trap = false;
     if (!tracked) {
-        /* Runtime callbacks have run. Language destructors need exact identities. */
+        /* Language destructors need exact identities. Finish runtime rollback before exiting. */
         free_detached_cleanup_blocks(target);
+        keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_TRAP);
         keel_rt_fatal_trap("out of memory tracking detached cleanup nodes");
     }
+    state->unwinding_trap = false;
     if (recover) {
         keel_current_frame()->mem_mgr = target->mem_mgr;
         keel_task_restore_shield(target->shield);

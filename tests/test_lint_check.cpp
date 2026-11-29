@@ -26,6 +26,29 @@
 #include <unistd.h>
 #endif
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(KEEL_TEST_WRAP_MALLOC)
+extern "C" void* __real_malloc(std::size_t size);
+#endif
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+static thread_local bool fail_next_malloc = false;
+
+#ifdef __APPLE__
+extern "C" void* malloc(std::size_t size) {
+#else
+extern "C" void* __wrap_malloc(std::size_t size) {
+#endif
+    if (std::exchange(fail_next_malloc, false)) return nullptr;
+#ifdef __APPLE__
+    return malloc_zone_malloc(malloc_default_zone(), size);
+#else
+    return __real_malloc(size);
+#endif
+}
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -1731,6 +1754,60 @@ void test_stage1_analyzer_trap_cleanup_guard() {
     keel_host_register_stage1_analyzer(nullptr);
 }
 
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+void report_rollback(void* ctx, keel_cleanup_reason_t reason) {
+    const auto* message = static_cast<const char*>(ctx);
+    const auto size = std::strlen(message);
+    if (reason != KEEL_CLEANUP_TRAP ||
+        write(STDERR_FILENO, message, size) != static_cast<ssize_t>(size)) _exit(2);
+}
+
+void test_tracking_oom_runs_outer_rollbacks() {
+    int output_pipe[2];
+    require(pipe(output_pipe) == 0, "could not open detached cleanup OOM output pipe");
+    const pid_t child = fork();
+    require(child >= 0, "could not fork detached cleanup OOM test");
+    if (child == 0) {
+        close(output_pipe[0]);
+        if (dup2(output_pipe[1], STDERR_FILENO) < 0) _exit(2);
+        close(output_pipe[1]);
+
+        char outermost_message[] = "outermost rollback\n";
+        char outer_message[] = "outer rollback\n";
+        keel_cleanup_node_t outermost, outer;
+        keel_cleanup_push(&outermost, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, outermost_message);
+        keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, outer_message);
+        keel_rt_isolate_call_unwind([](void*) -> int64_t {
+            char inner_message[] = "inner rollback\n";
+            keel_cleanup_node_t inner, nodes[64];
+            keel_cleanup_push(&inner, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, inner_message);
+            // Fill the inline tracking table before the inner rollback is drained.
+            for (auto& node : nodes) {
+                keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER, nullptr, nullptr);
+            }
+            fail_next_malloc = true;
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "detached cleanup OOM test trap");
+            return 0;
+        }, nullptr, [] { _exit(3); });
+        _exit(4);
+    }
+    close(output_pipe[1]);
+    std::string output;
+    char buffer[256];
+    ssize_t size;
+    while ((size = read(output_pipe[0], buffer, sizeof(buffer))) > 0) {
+        output.append(buffer, static_cast<std::size_t>(size));
+    }
+    close(output_pipe[0]);
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+            "detached cleanup tracking OOM must exit with status 101: " + output);
+    require(size == 0 && output.starts_with("inner rollback\nouter rollback\noutermost rollback\n"
+                                            "keel runtime trap: out of memory tracking detached cleanup nodes\n"),
+            "detached cleanup tracking OOM must run inner and outer rollbacks in order: " + output);
+}
+#endif
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"watch\"}\n");
@@ -1818,6 +1895,9 @@ int main(int argc, char** argv) {
         test_check_stage1_result_validation();
         test_stage1_analyzer_arena_cleanup();
         test_stage1_analyzer_trap_cleanup_guard();
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+        test_tracking_oom_runs_outer_rollbacks();
+#endif
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
