@@ -1,0 +1,23 @@
+"""Host implementation for the repository's pinned WASI Preview 2 worlds."""
+
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT))
+try:
+    from .core import HostState
+finally:
+    sys.path.pop(0)
+
+from .cli import Cli, CliConfig
+from .clocks import Clocks
+from .io import Io
+
+
+class Host(HostState):
+    def __init__(self, *, grant, manifest=None, auditor=None, cli=None):
+        super().__init__(grant=grant, manifest=manifest, auditor=auditor)
+        self.io = Io(self)
+        self.cli = Cli(self, cli if cli is not None else CliConfig())
+        self.clocks = Clocks(self.io)
