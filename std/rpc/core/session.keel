@@ -866,11 +866,19 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
         server_send_control(address, Frame.error(id, RpcError.DuplicateRequestId), 0, scope)
         return
     }
-    let at_limit = current.active.len() >= current.max_inflight
+    if current.active.len() >= current.max_inflight {
+        current.rejected += 1
+        server_store(address, current)
+        address.gate.unlock()
+        frame.destroy()
+        server_send_control(address, Frame.error(id, RpcError.InflightLimit), 0, scope)
+        return
+    }
+
     let deadline_ms = frame.header.deadline_ms
     let deadline_ns = rpc_wait_deadline_ns(deadline_ms)
     let expired = deadline_ns != 0 && monotonic_now_ns() >= deadline_ns
-    let status = if at_limit || expired { RPC_SERVER_REPLYING } else { RPC_CALL_WAITING }
+    let status = if expired { RPC_SERVER_REPLYING } else { RPC_CALL_WAITING }
     let _ = current.active.insert(id, ActiveRequest {
         status: status,
         task_exec: 0,
@@ -878,17 +886,8 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
         reply_written: false,
     },
     )
-    if at_limit {
-        current.rejected += 1
-        server_store(address, current)
-    }
     address.gate.unlock()
 
-    if at_limit {
-        frame.destroy()
-        server_send_control(address, Frame.error(id, RpcError.InflightLimit), id, scope)
-        return
-    }
     if expired {
         frame.destroy()
         server_send_deadline(address, id, scope)

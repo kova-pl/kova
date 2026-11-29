@@ -617,7 +617,7 @@ fn test_request_id_reserved_during_write() -> void {
         return
     }
     defer raw.close()
-    let config = RpcConfig.new(RPC_MAX_FRAME_BYTES, 4)
+    let config = RpcConfig.new(RPC_MAX_FRAME_BYTES, 1)
     let server = RpcServer.from_stream(stream, config, sized_reply, RPC_MAX_FRAME_BYTES) catch |_| {
         require("start stalled-reply server", false)
         return
@@ -645,6 +645,24 @@ fn test_request_id_reserved_during_write() -> void {
     }
     require("stalled reply still rejects duplicate IDs", server.rejected_count() == 1 &&
         server.handled_count() == 1,
+    )
+
+    let overload_deadline = monotonic_now_ns() + 1000000000
+    let mut id: u64 = 8
+    while id < 11 {
+        send_test_frame(raw, Frame.request(id, 0, bytes_of("")), config.max_frame_bytes) catch |_| {
+            require("send over-limit request", false)
+            return
+        }
+        id += 1
+    }
+    while server.rejected_count() < 4 && monotonic_now_ns() < overload_deadline {
+        sleep_ms(1)
+    }
+    require("server rejects every request above the inflight limit", server.rejected_count() == 4)
+    require(
+        "rejections queued behind a blocked reply do not reserve IDs",
+        server.active_count() == 1,
     )
 }
 
