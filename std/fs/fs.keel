@@ -5,16 +5,25 @@ package std.fs
 import std.bytes.{Bytes}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.mem.{__alloc_state, __free_state}
 
 extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_open_dir(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
 extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
 extern "c" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes_handle: i64) -> i64
 extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "c" fn keel_fs_os_stat(fs: i64, path: String, out_stat: i64) -> i64
 extern "c" fn keel_fs_os_exists(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_walk_create(fs: i64, path: String, max_depth: i64, gitignore: i64) -> i64
+extern "c" fn keel_fs_os_walk_next(walk: i64) -> i64
+extern "c" fn keel_fs_os_walk_path(walk: i64) -> String
+extern "c" fn keel_fs_os_walk_kind(walk: i64) -> i64
+extern "c" fn keel_fs_os_walk_depth(walk: i64) -> i64
+extern "c" fn keel_fs_os_walk_destroy(walk: i64) -> void
 extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_destroy(fs: i64) -> void
 extern "c" fn keel_fs_os_last_err() -> i64
@@ -34,6 +43,80 @@ pub enum FsErr {
     LimitExceeded,
     ReadOnly,
     Other,
+}
+
+pub enum FileKind {
+    File,
+    Directory,
+    Other,
+}
+
+pub struct FileStat {
+    pub kind: FileKind,
+    pub size: i64,
+    pub mode: i64,
+    pub mtime_ns: i64,
+}
+
+impl FileStat {
+    pub fn is_file(self) -> bool { return self.kind == FileKind.File }
+    pub fn is_dir(self) -> bool { return self.kind == FileKind.Directory }
+}
+
+fn file_kind(kind: i64) -> FileKind {
+    return match kind {
+        1 => FileKind.File,
+        2 => FileKind.Directory,
+        _ => FileKind.Other,
+    }
+}
+
+// A validated relative path. Construction borrows the supplied String and
+// never allocates or normalizes it. `.` is accepted; empty, rooted, drive
+// qualified, backslash-separated and parent-traversing paths are rejected.
+pub struct RelPath {
+    text: String,
+}
+
+impl RelPath {
+    pub fn parse(text: String) -> Result[RelPath, FsErr] {
+        let size = text.len
+        if size == 0 {
+            return Err(FsErr.InvalidPath)
+        }
+        if unsafe { keel_str_byte_at(text, 0) } == 47 {
+            return Err(FsErr.InvalidPath)
+        }
+        let mut index = 0
+        let mut segment_start = 0
+        while index <= size {
+            let at_end = index == size
+            if at_end || unsafe { keel_str_byte_at(text, index) } == 47 {
+                let segment_len = index - segment_start
+                if segment_len == 2 &&
+                    unsafe { keel_str_byte_at(text, segment_start) } == 46 &&
+                    unsafe { keel_str_byte_at(text, segment_start + 1) } == 46 {
+                    return Err(FsErr.InvalidPath)
+                }
+                segment_start = index + 1
+            } else {
+                let byte = unsafe { keel_str_byte_at(text, index) }
+                if byte == 0 || byte == 92 || byte == 58 {
+                    return Err(FsErr.InvalidPath)
+                }
+            }
+            index += 1
+        }
+        return Ok(RelPath { text: text })
+    }
+
+    pub fn root() -> RelPath {
+        return RelPath { text: "." }
+    }
+
+    pub fn as_str(self) -> String {
+        return self.text
+    }
 }
 
 fn fs_error(status: i64) -> FsErr {
@@ -62,6 +145,60 @@ pub struct OsFs {
     root: String,
 }
 
+// Bounds for a lazy, descriptor-pinned walk. Entries at or below max_depth are
+// yielded (direct children have depth 1); ignored paths are never descended.
+pub struct WalkOpts {
+    pub max_depth: i64,
+    // Apply per-directory .gitignore files (up to 1 MiB each).
+    pub gitignore: bool,
+}
+
+impl WalkOpts {
+    pub fn default() -> WalkOpts {
+        return WalkOpts { max_depth: 64, gitignore: false }
+    }
+}
+
+pub struct WalkEntry {
+    pub path: String,
+    pub kind: FileKind,
+    pub depth: i64,
+}
+
+struct WalkTag {}
+
+pub struct WalkIter {
+    handle: OpaqueHandle[WalkTag],
+    finished: bool,
+}
+
+impl WalkIter {
+    // Path strings are copied into the current memory scope.
+    pub fn next(mut self) -> Result[Option[WalkEntry], FsErr] {
+        if self.finished {
+            return Ok(None)
+        }
+        let status = unsafe { keel_fs_os_walk_next(self.handle.raw()) }
+        if status == 0 {
+            self.finished = true
+            return Ok(None)
+        }
+        if status < 0 {
+            self.finished = true
+            return Err(fs_error(-status))
+        }
+        return Ok(Some(WalkEntry {
+            path: unsafe { keel_fs_os_walk_path(self.handle.raw()) } ++ "",
+            kind: file_kind(unsafe { keel_fs_os_walk_kind(self.handle.raw()) }),
+            depth: unsafe { keel_fs_os_walk_depth(self.handle.raw()) },
+        }))
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_fs_os_walk_destroy(self.handle.raw()) }
+    }
+}
+
 impl OsFs {
     pub fn open(root: String) -> Result[OsFs, FsErr] {
         let handle = unsafe { keel_fs_os_open(root) }
@@ -75,6 +212,54 @@ impl OsFs {
         return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle.raw(), path) })
     }
 
+    pub fn open_dir(self, path: RelPath) -> Result[OsFs, FsErr] {
+        let handle = unsafe { keel_fs_os_open_dir(self.handle.raw(), path.as_str()) }
+        if handle == 0 {
+            return Err(fs_error(unsafe { keel_fs_os_last_err() }))
+        }
+        return Ok(OsFs {
+            handle: OpaqueHandle[OsFsTag].from_raw(handle),
+            root: path_join(self.root, path.as_str()),
+        })
+    }
+
+    pub fn stat(self, path: RelPath) -> Result[FileStat, FsErr] {
+        let fields = __alloc_state(4 * sizeof[i64]())
+        if fields == 0 { return Err(FsErr.Other) }
+        defer __free_state(fields)
+        let status = unsafe { keel_fs_os_stat(self.handle.raw(), path.as_str(), fields) }
+        if status != 0 {
+            return Err(fs_error(status))
+        }
+        return Ok(FileStat {
+            kind: file_kind(unsafe { ptr_load[i64](fields, 0) }),
+            size: unsafe { ptr_load[i64](fields, 1) },
+            mode: unsafe { ptr_load[i64](fields, 2) },
+            mtime_ns: unsafe { ptr_load[i64](fields, 3) },
+        })
+    }
+
+    pub fn walk(self, opts: WalkOpts) -> Result[WalkIter, FsErr] {
+        return self.walk_at(RelPath.root(), opts)
+    }
+
+    pub fn walk_at(self, path: RelPath, opts: WalkOpts) -> Result[WalkIter, FsErr] {
+        if opts.max_depth < 0 {
+            return Err(FsErr.InvalidPath)
+        }
+        let handle = unsafe {
+            keel_fs_os_walk_create(self.handle.raw(), path.as_str(), opts.max_depth,
+                if opts.gitignore { 1 } else { 0 })
+        }
+        if handle == 0 {
+            return Err(fs_error(unsafe { keel_fs_os_last_err() }))
+        }
+        return Ok(WalkIter {
+            handle: OpaqueHandle[WalkTag].from_raw(handle),
+            finished: false,
+        })
+    }
+
     // Creates a unique direct child of the root and returns its relative name.
     pub fn temp_dir(self) -> Result[String, FsErr] {
         let name = unsafe { keel_fs_os_temp_dir(self.handle.raw()) }
@@ -86,7 +271,8 @@ impl OsFs {
     }
 
     pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
-        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle.raw(), path, content) })
+        let rel = try RelPath.parse(path)
+        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle.raw(), rel.as_str(), content) })
     }
 
     pub fn write_all(self, path: String, content: String) -> Result[void, FsErr] {
@@ -99,7 +285,8 @@ impl OsFs {
     }
 
     pub fn read_to_string(self, path: String, max_bytes: i64) -> Result[String, FsErr] {
-        let content = unsafe { keel_fs_os_read_string(self.handle.raw(), path, max_bytes) }
+        let rel = try RelPath.parse(path)
+        let content = unsafe { keel_fs_os_read_string(self.handle.raw(), rel.as_str(), max_bytes) }
         let status = unsafe { keel_fs_os_last_err() }
         if status != 0 {
             return Err(fs_error(status))

@@ -41,8 +41,25 @@ typedef struct {
     keel_osfs_root_t* root;
 } keel_osfs_t;
 
+enum {
+    KEEL_FS_KIND_FILE = 1,
+    KEEL_FS_KIND_DIRECTORY = 2,
+    KEEL_FS_KIND_OTHER = 3,
+};
+
+typedef struct {
+    int64_t kind;
+    int64_t size;
+    int64_t mode;
+    int64_t mtime_ns;
+} keel_fs_stat_t;
+
 keel_io_err_t keel_osfs_init(keel_osfs_t* fs, const char* root_path);
 void keel_osfs_destroy(keel_osfs_t* fs);
+/* Open a descendant directory as an independent capability rooted at it. */
+keel_io_err_t keel_osfs_open_dir(keel_osfs_t* fs, keel_path_view_t path, keel_osfs_t* out);
+/* Metadata never follows the leaf link and rejects links in the path. */
+keel_io_err_t keel_osfs_stat(keel_osfs_t* fs, keel_path_view_t path, keel_fs_stat_t* out);
 /* Atomic replacement flushes the new file before publishing its directory
  * entry. Crash persistence of the directory entry is filesystem-dependent. */
 keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
@@ -57,6 +74,19 @@ keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t* fs, keel_path_view_t path);
 keel_io_err_t keel_osfs_remove(keel_osfs_t* fs, keel_path_view_t path);
 /* Creates a unique direct child of the root and returns its relative name. */
 keel_io_err_t keel_osfs_temp_dir(keel_osfs_t* fs, char* out_path, size_t capacity);
+
+/* Lazy, descriptor-relative walk. Paths are relative to the capability root.
+ * The root itself is not yielded. Direct children have depth 1. Symbolic
+ * links and other escaping entries are skipped. */
+typedef struct keel_osfs_walk keel_osfs_walk_t;
+keel_io_err_t keel_osfs_walk_create(keel_osfs_t* fs, keel_path_view_t root, int64_t max_depth,
+                                    bool gitignore, keel_osfs_walk_t** out);
+/* Returns 1 for an entry, 0 at the end, or a negated KEEL_IO_* error. */
+int32_t keel_osfs_walk_next(keel_osfs_walk_t* walk);
+const char* keel_osfs_walk_path(const keel_osfs_walk_t* walk);
+int64_t keel_osfs_walk_kind(const keel_osfs_walk_t* walk);
+int64_t keel_osfs_walk_depth(const keel_osfs_walk_t* walk);
+void keel_osfs_walk_destroy(keel_osfs_walk_t* walk);
 
 // 1. MemFs (in-memory backend for TestDomain)
 #define KEEL_MEMFS_MAX_FILES 32

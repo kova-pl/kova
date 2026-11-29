@@ -804,6 +804,24 @@ int64_t keel_fs_os_open(const char* root) {
     return (int64_t)(intptr_t)fs;
 }
 
+int64_t keel_fs_os_open_dir(int64_t fs, const char* path) {
+    if (!fs) {
+        fs_os_error = KEEL_IO_CLOSED;
+        return 0;
+    }
+    keel_osfs_t* child = malloc(sizeof(*child));
+    if (!child) {
+        fs_os_error = KEEL_IO_OTHER;
+        return 0;
+    }
+    fs_os_error = keel_osfs_open_dir((keel_osfs_t*)(intptr_t)fs, cstr_path(path), child);
+    if (fs_os_error != KEEL_IO_OK) {
+        free(child);
+        return 0;
+    }
+    return (int64_t)(intptr_t)child;
+}
+
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
     return keel_osfs_mkdir_all((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
 }
@@ -878,6 +896,54 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
         size_t growth = capacity ? capacity : 1;
         capacity += growth < limit - capacity ? growth : limit - capacity;
     }
+}
+
+int64_t keel_fs_os_stat(int64_t fs, const char* path, int64_t out_address) {
+    if (!fs) return KEEL_IO_CLOSED;
+    if (!path || !out_address) return KEEL_IO_INVALID_PATH;
+    int64_t* out_stat = (int64_t*)(intptr_t)out_address;
+    keel_fs_stat_t stat;
+    int64_t status = keel_osfs_stat((keel_osfs_t*)(intptr_t)fs, cstr_path(path), &stat);
+    if (status == KEEL_IO_OK) {
+        out_stat[0] = stat.kind;
+        out_stat[1] = stat.size;
+        out_stat[2] = stat.mode;
+        out_stat[3] = stat.mtime_ns;
+    }
+    return status;
+}
+
+int64_t keel_fs_os_walk_create(int64_t fs, const char* path, int64_t max_depth, int64_t gitignore) {
+    if (!fs) {
+        fs_os_error = KEEL_IO_CLOSED;
+        return 0;
+    }
+    keel_osfs_walk_t* walk = NULL;
+    fs_os_error = keel_osfs_walk_create((keel_osfs_t*)(intptr_t)fs, cstr_path(path),
+                                        max_depth, gitignore != 0, &walk);
+    if (fs_os_error != KEEL_IO_OK) return 0;
+    return (int64_t)(intptr_t)walk;
+}
+
+int64_t keel_fs_os_walk_next(int64_t walk) {
+    if (!walk) return -(int64_t)KEEL_IO_CLOSED;
+    return keel_osfs_walk_next((keel_osfs_walk_t*)(intptr_t)walk);
+}
+
+const char* keel_fs_os_walk_path(int64_t walk) {
+    return keel_osfs_walk_path((const keel_osfs_walk_t*)(intptr_t)walk);
+}
+
+int64_t keel_fs_os_walk_kind(int64_t walk) {
+    return keel_osfs_walk_kind((const keel_osfs_walk_t*)(intptr_t)walk);
+}
+
+int64_t keel_fs_os_walk_depth(int64_t walk) {
+    return keel_osfs_walk_depth((const keel_osfs_walk_t*)(intptr_t)walk);
+}
+
+void keel_fs_os_walk_destroy(int64_t walk) {
+    keel_osfs_walk_destroy((keel_osfs_walk_t*)(intptr_t)walk);
 }
 
 int64_t keel_fs_os_remove(int64_t fs, const char* path) {

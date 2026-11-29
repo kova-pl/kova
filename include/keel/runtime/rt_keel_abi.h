@@ -144,14 +144,26 @@ int64_t keel_io_offload_create(int64_t workers, int64_t capacity);
 void keel_io_offload_destroy(int64_t pool);
 
 int64_t keel_fs_os_open(const char* root);
+/* Returns a new capability handle rooted at a descendant directory. */
+int64_t keel_fs_os_open_dir(int64_t fs, const char* path);
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
+/* Writes keel_fs_stat_t fields through four i64 slots without following
+ * links: kind, size, mode and mtime. */
+int64_t keel_fs_os_stat(int64_t fs, const char* path, int64_t out_address);
 int64_t keel_fs_os_exists(int64_t fs, const char* path);
 int64_t keel_fs_os_is_dir(int64_t fs, const char* path);
 int64_t keel_fs_os_is_file(int64_t fs, const char* path);
+/* Lazy relative walk. walk_next returns 1, 0 at EOF, or -KEEL_IO_*. */
+int64_t keel_fs_os_walk_create(int64_t fs, const char* path, int64_t max_depth, int64_t gitignore);
+int64_t keel_fs_os_walk_next(int64_t walk);
+const char* keel_fs_os_walk_path(int64_t walk);
+int64_t keel_fs_os_walk_kind(int64_t walk);
+int64_t keel_fs_os_walk_depth(int64_t walk);
+void keel_fs_os_walk_destroy(int64_t walk);
 /* Rename within the capability root. Returns a KEEL_IO_* status. */
 int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to);
 /* Sorted direct entry names, newline separated, in the active arena when one

@@ -1,0 +1,161 @@
+import std.fs.{FileKind, FsErr, OsFs, RelPath, WalkOpts}
+
+extern "c" fn symlink(target: String, path: String) -> i32
+extern "c" fn unlink(path: String) -> i32
+
+fn require(label: String, ok: bool) -> void {
+    if !ok { println("FAIL: " ++ label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn invalid(path: String) -> bool {
+    return match RelPath.parse(path) {
+        Err(error) => error == FsErr.InvalidPath,
+        Ok(_) => false,
+    }
+}
+
+fn test_relpath() {
+    require("empty path rejected", invalid(""))
+    require("rooted path rejected", invalid("/tmp"))
+    require("drive path rejected", invalid("C:/tmp"))
+    require("drive-relative path rejected", invalid("C:tmp"))
+    require("parent path rejected", invalid(".."))
+    require("nested parent rejected", invalid("a/../b"))
+    require("double parent rejected", invalid("a/.."))
+    require("backslash rejected", invalid("a\\b"))
+    require("embedded NUL rejected", invalid("a\0b"))
+    require("plain path accepted", match RelPath.parse("a/b.txt") { Ok(_) => true, Err(_) => false })
+    require("dot accepted", match RelPath.parse(".") { Ok(_) => true, Err(_) => false })
+    require("dot segment accepted", match RelPath.parse("a/./b") { Ok(_) => true, Err(_) => false })
+}
+
+fn test_capability(root: String) -> Result[void, FsErr] {
+    let fs = try OsFs.open(root)
+    defer fs.destroy()
+    try fs.mkdir_all("work/nested")
+    try fs.write_atomic("work/nested/note.txt", "0123456789")
+    let nested = try fs.open_dir(RelPath.parse("work") catch |_| { return Err(FsErr.InvalidPath) })
+    defer nested.destroy()
+    let root_stat = try fs.stat(RelPath.root())
+    require("root stat is directory", root_stat.is_dir())
+    let note = try nested.stat(RelPath.parse("nested/note.txt") catch |_| { return Err(FsErr.InvalidPath) })
+    require("file stat size", note.is_file() && note.size == 10 && note.mtime_ns > 0)
+    let content = try nested.read_to_string("nested/note.txt", 10)
+    require("open_dir read", content == "0123456789")
+    let before = try fs.read_to_string("work/nested/note.txt", 10)
+    try fs.write_atomic("work/nested/note.txt", "abcdefghij")
+    let after = try nested.read_to_string("nested/note.txt", 10)
+    require("write_atomic through pinned directory", before == "0123456789" && after == "abcdefghij")
+    try fs.remove("work/nested/note.txt")
+    try fs.remove("work/nested")
+    try fs.remove("work")
+    return Ok(void)
+}
+
+fn test_walk() -> Result[void, FsErr] {
+    let parent = try OsFs.open(".")
+    defer parent.destroy()
+    let temp = try parent.temp_dir()
+    let root = temp ++ "/root"
+    defer {
+        parent.remove(root ++ "/sub/b.txt") catch |_| {}
+        parent.remove(root ++ "/skip/ignored.txt") catch |_| {}
+        parent.remove(root ++ "/keep.log") catch |_| {}
+        parent.remove(root ++ "/sub") catch |_| {}
+        parent.remove(root ++ "/skip") catch |_| {}
+        parent.remove(root ++ "/.gitignore") catch |_| {}
+        parent.remove(root ++ "/top.txt") catch |_| {}
+        parent.remove(root) catch |_| {}
+        parent.remove(temp) catch |_| {}
+    }
+    try parent.mkdir_all(root ++ "/sub")
+    try parent.mkdir_all(root ++ "/skip")
+    try parent.write_atomic(root ++ "/top.txt", "top")
+    try parent.write_atomic(root ++ "/sub/b.txt", "nested")
+    try parent.write_atomic(root ++ "/skip/ignored.txt", "skip")
+    try parent.write_atomic(root ++ "/keep.log", "keep")
+    try parent.write_atomic(root ++ "/.gitignore", "# rules\n\nskip/\n*.log\n!keep.log\n")
+    let fs = try parent.open_dir(RelPath.parse(root) catch |_| { return Err(FsErr.InvalidPath) })
+    defer fs.destroy()
+    let mut iter = try fs.walk(WalkOpts { max_depth: 3, gitignore: true })
+    defer iter.close()
+    let mut count = 0
+    let mut saw_nested = false
+    let mut saw_kept = false
+    while true {
+        let entry = (try iter.next()) orelse { break }
+        if entry.path == "sub/b.txt" {
+            saw_nested = true
+            require("nested depth", entry.depth == 2 && entry.kind == FileKind.File)
+        }
+        if entry.path == "keep.log" { saw_kept = true }
+        if entry.path == "skip/ignored.txt" { require("ignored path escaped .gitignore", false) }
+        count += 1
+    }
+    require("walk found nested file", saw_nested && count >= 3)
+    require("walk negation kept file", saw_kept)
+    let shallow_opts = WalkOpts { max_depth: 1, gitignore: false }
+    let mut shallow = try fs.walk(shallow_opts)
+    defer shallow.close()
+    let mut direct = 0
+    while true {
+        let entry = (try shallow.next()) orelse { break }
+        require("max depth bounds entries", entry.depth == 1 && entry.path != "sub/b.txt")
+        direct += 1
+    }
+    require("max depth yields unfiltered direct children", direct == 5)
+    return Ok(void)
+}
+
+fn main() -> Result[void, FsErr] {
+    test_relpath()
+    try test_capability(".")
+    try test_walk()
+    try test_escape()
+    return Ok(void)
+}
+
+fn test_escape() -> Result[void, FsErr] {
+    let parent = try OsFs.open(".")
+    defer parent.destroy()
+    let temp = try parent.temp_dir()
+    let root = temp ++ "/root"
+    let outside = temp ++ "/outside"
+    let file_link = root ++ "/file-link"
+    let dir_link = root ++ "/dir-link"
+    defer {
+        unsafe { unlink(file_link) }
+        unsafe { unlink(dir_link) }
+        parent.remove(outside ++ "/secret") catch |_| {}
+        parent.remove(outside) catch |_| {}
+        parent.remove(root) catch |_| {}
+        parent.remove(temp) catch |_| {}
+    }
+    try parent.mkdir_all(root)
+    try parent.mkdir_all(outside)
+    try parent.write_atomic(outside ++ "/secret", "outside")
+    assert_eq(unsafe { symlink("../outside/secret", file_link) }, 0 as i32)
+    assert_eq(unsafe { symlink("../outside", dir_link) }, 0 as i32)
+    let fs = try parent.open_dir(try RelPath.parse(root))
+    defer fs.destroy()
+    require("read followed symlink", match fs.read_to_string("file-link", 64) { Err(_) => true, Ok(_) => false })
+    require("read escaped through directory link", match fs.read_to_string("dir-link/secret", 64) { Err(_) => true, Ok(_) => false })
+    require("write replaced symlink", match fs.write_atomic("file-link", "escaped") { Err(_) => true, Ok(_) => false })
+    require("write escaped through directory link", match fs.write_atomic("dir-link/secret", "escaped") { Err(_) => true, Ok(_) => false })
+    require("read escaped through parent", match fs.read_to_string("../outside/secret", 64) { Err(_) => true, Ok(_) => false })
+    require("write escaped through parent", match fs.write_atomic("../outside/secret", "escaped") { Err(_) => true, Ok(_) => false })
+    let link = try RelPath.parse("dir-link")
+    require("open_dir followed symlink", match fs.open_dir(link) { Err(_) => true, Ok(_) => false })
+    require("stat followed symlink", match fs.stat(try RelPath.parse("file-link")) { Err(_) => true, Ok(_) => false })
+    require("walk_at followed symlink", match fs.walk_at(link, WalkOpts.default()) { Err(_) => true, Ok(_) => false })
+    let mut iter = try fs.walk(WalkOpts.default())
+    defer iter.close()
+    require("walk skips both symlinks", match (try iter.next()) { None => true, Some(_) => false })
+    require("outside file is intact", (try parent.read_to_string(outside ++ "/secret", 64)) == "outside")
+    return Ok(void)
+}
+
+test "filesystem capability and bounded walk" {
+    main() catch |_| { assert_msg(false, "filesystem operation failed") }
+}
