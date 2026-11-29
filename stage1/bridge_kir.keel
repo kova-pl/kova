@@ -708,6 +708,33 @@ fn bridge_kir_unwrap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
     return Some(ok)
 }
 
+fn bridge_kir_trap_exit(body: BridgeKirBody, block: KirBlockId, message: KirOperand, asserted: bool) -> bool {
+    if !asserted {
+        return kir_terminate(body.cfg, block, kir_exit_term(KirExit { reason: KIR_EXIT_TRAP }, message, KirSpan {}))
+    }
+    let module = body.module
+    let name = "keel_trap_with_kind"
+    let symbol = bridge_kir_symbol(module, name)
+    let kind_type = bridge_kir_type(module, "i32")
+    if let Some(decl) = bridge_kir_lookup(module, name) {
+        if decl.kind != KIR_DECL_EXTERN { return false }
+    } else {
+        let mut decl = kir_decl(symbol, name, KIR_DECL_EXTERN)
+        decl.linkage = KIR_LINK_EXTERNAL
+        decl.signature.abi.convention = KIR_ABI_C
+        decl.signature.result = bridge_kir_type(module, "void")
+        decl.signature.params.push(kind_type)
+        decl.signature.params.push(message.ty)
+        if !kir_add_decl(module, decl) { return false }
+    }
+    let inst = KirInstruction { ..kir_instruction(KIR_OP_CALL), symbol: symbol }
+    // KEEL_TRAP_KIND_EXPLICIT_PANIC in the runtime ABI.
+    inst.operands.push(kir_literal(kind_type, KirConstant { kind: KIR_CONST_INT, lo: 8 }))
+    inst.operands.push(message)
+    kir_emit(body.cfg, block, inst)
+    return kir_terminate(body.cfg, block, kir_term(KIR_TERM_UNREACHABLE, KirSpan {}))
+}
+
 fn bridge_kir_trap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, asserted: bool,
                    first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
     let types = body.module.types
@@ -727,10 +754,9 @@ fn bridge_kir_trap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, a
     if message.block.slot < 0 { return Some(message) }
     if kir_type_kind(types, message.operand.ty) != KIR_T_STRING { return None }
     block = message.block
-    let trap = kir_exit_term(KirExit { reason: KIR_EXIT_TRAP }, message.operand, KirSpan {})
     if !asserted || condition.kind == KIR_OPERAND_CONST {
         if asserted && condition.constant.lo != 0 { return Some(BridgeKirValue { block: block }) }
-        if !kir_terminate(body.cfg, block, trap) { return None }
+        if !bridge_kir_trap_exit(body, block, message.operand, asserted) { return None }
         return Some(BridgeKirValue {})
     }
     let scope = KirScopeId { slot: 0 }
@@ -739,7 +765,7 @@ fn bridge_kir_trap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, a
     let term = KirTerminator { ..kir_term(KIR_TERM_BRANCH, KirSpan {}), value: condition }
     term.first.push(kir_edge(passed))
     term.first.push(kir_edge(failed))
-    if !kir_terminate(body.cfg, block, term) || !kir_terminate(body.cfg, failed, trap) { return None }
+    if !kir_terminate(body.cfg, block, term) || !bridge_kir_trap_exit(body, failed, message.operand, true) { return None }
     return Some(BridgeKirValue { block: passed })
 }
 
