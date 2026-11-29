@@ -448,7 +448,7 @@ fn server_stop_transport(address: i64, error: RpcError, scope: TaskScope) -> voi
 }
 
 fn client_enqueue(address: i64, frame: Frame, shield_send: bool) -> Result[void, RpcError] {
-    let encoded = encode_frame(frame, client_state(address).max_frame_bytes) catch |error| {
+    let encoded = encode_owned_frame(frame, client_state(address).max_frame_bytes) catch |error| {
         return Err(error)
     }
     let state = client_state(address)
@@ -520,7 +520,7 @@ fn client_enqueue(address: i64, frame: Frame, shield_send: bool) -> Result[void,
 }
 
 fn server_enqueue(address: i64, frame: Frame) -> Result[void, RpcError] {
-    let encoded = encode_frame(frame, server_state(address).max_frame_bytes) catch |error| {
+    let encoded = encode_owned_frame(frame, server_state(address).max_frame_bytes) catch |error| {
         return Err(error)
     }
     let state = server_state(address)
@@ -852,27 +852,30 @@ fn client_reader(address: i64, read_slot: Bytes, scope: TaskScope) -> void {
                 return
             },
         }
-        decoder.feed(chunk) catch |error| {
-            chunk.destroy()
-            client_stop_transport(address, error, scope)
-            return
-        }
-        chunk.destroy()
-
-        while true {
+        let mut offset = 0
+        while offset < chunk.len() {
+            let consumed = decoder.feed_from(chunk, offset) catch |error| {
+                chunk.destroy()
+                client_stop_transport(address, error, scope)
+                return
+            }
+            offset += consumed
             let next = decoder.next() catch |error| {
+                chunk.destroy()
                 client_stop_transport(address, error, scope)
                 return
             }
             match next {
                 Some(frame) => {
                     if client_dispatch(address, frame, scope) {
+                        chunk.destroy()
                         return
                     }
                 },
-                None => { break },
+                None => {},
             }
         }
+        chunk.destroy()
     }
 }
 
@@ -1340,26 +1343,30 @@ fn server_reader(address: i64, read_slot: Bytes, handler: RpcHandler,
                 return
             },
         }
-        decoder.feed(chunk) catch |error| {
-            chunk.destroy()
-            server_stop_transport(address, error, scope)
-            return
-        }
-        chunk.destroy()
-        while true {
+        let mut offset = 0
+        while offset < chunk.len() {
+            let consumed = decoder.feed_from(chunk, offset) catch |error| {
+                chunk.destroy()
+                server_stop_transport(address, error, scope)
+                return
+            }
+            offset += consumed
             let next = decoder.next() catch |error| {
+                chunk.destroy()
                 server_stop_transport(address, error, scope)
                 return
             }
             match next {
                 Some(frame) => {
                     if server_dispatch(address, frame, handler, handler_state, scope) {
+                        chunk.destroy()
                         return
                     }
                 },
-                None => { break },
+                None => {},
             }
         }
+        chunk.destroy()
     }
 }
 

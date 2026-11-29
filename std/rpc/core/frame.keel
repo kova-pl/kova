@@ -359,7 +359,14 @@ fn validate_header(header: FrameHeader, max_frame_bytes: i64) -> Result[void, Rp
     if max_frame_bytes < 0 {
         return Err(RpcError.InvalidConfig)
     }
-    if (header.payload_len as i64) > max_frame_bytes ||
+    // Error and Cancel always have room for their one-byte status code.
+    let limit = if max_frame_bytes == 0 &&
+    (header.msg_kind == MsgKind.Error || header.msg_kind == MsgKind.Cancel) {
+        1
+    } else {
+        max_frame_bytes
+    }
+    if (header.payload_len as i64) > limit ||
     (header.payload_len as i64) > RPC_MAX_FRAME_BYTES {
         return Err(RpcError.PayloadTooLarge)
     }
@@ -411,16 +418,22 @@ pub fn encode_header(header: FrameHeader, max_frame_bytes: i64) -> Result[Bytes,
 }
 
 pub fn encode_frame(frame: Frame, max_frame_bytes: i64) -> Result[Bytes, RpcError] {
+    return encode_frame_buffer(frame, max_frame_bytes, false)
+}
+
+fn encode_owned_frame(frame: Frame, max_frame_bytes: i64) -> Result[Bytes, RpcError] {
+    return encode_frame_buffer(frame, max_frame_bytes, true)
+}
+
+fn encode_frame_buffer(frame: Frame, max_frame_bytes: i64, owned: bool) -> Result[Bytes, RpcError] {
     try validate_header(frame.header, max_frame_bytes)
     let actual = frame.payload.len()
     if actual > 4294967295 || (actual as u32) != frame.header.payload_len {
         return Err(RpcError.PayloadLengthMismatch)
     }
-    if actual > max_frame_bytes || actual > RPC_MAX_FRAME_BYTES {
-        return Err(RpcError.PayloadTooLarge)
-    }
     let total = RPC_HEADER_BYTES + actual
-    let output = Bytes.with_capacity(total) catch |_| {
+    let allocation = if owned { Bytes.owned_with_capacity(total) } else { Bytes.with_capacity(total) }
+    let output = allocation catch |_| {
         return Err(RpcError.OutOfMemory)
     }
     output.set_len(RPC_HEADER_BYTES)
@@ -457,9 +470,9 @@ pub fn decode_frame(data: Bytes, max_frame_bytes: i64) -> Result[Frame, RpcError
     return Ok(Frame { header: header, payload: payload })
 }
 
-// Incremental decoder over an ordered byte stream. `feed` may contain partial
-// or multiple frames. `next` returns one frame at a time. A protocol error
-// means the stream is no longer trustworthy and the caller should discard it.
+// Incremental decoder that holds at most one frame. Drain it with `next`
+// before feeding the unconsumed suffix of a chunk. Discard the decoder after
+// a protocol error.
 pub struct FrameDecoder {
     buffer: Bytes,
     max_frame_bytes: i64,
@@ -470,27 +483,54 @@ impl FrameDecoder {
         if max_frame_bytes < 0 || max_frame_bytes > RPC_MAX_FRAME_BYTES {
             return Err(RpcError.InvalidConfig)
         }
-        let buffer = Bytes.with_capacity(0) catch |_| {
+        let buffer = Bytes.with_capacity(RPC_HEADER_BYTES) catch |_| {
             return Err(RpcError.OutOfMemory)
         }
         return Ok(FrameDecoder { buffer: buffer, max_frame_bytes: max_frame_bytes })
     }
 
-    pub fn feed(self, chunk: Bytes) -> Result[void, RpcError] {
-        self.buffer.append_bytes(chunk) catch |_| {
+    // Returns the number of bytes consumed from chunk.
+    pub fn feed(self, chunk: Bytes) -> Result[i64, RpcError] {
+        return self.feed_from(chunk, 0)
+    }
+
+    // Returns the number of bytes consumed starting at offset. A complete
+    // buffered frame applies backpressure by consuming zero bytes.
+    pub fn feed_from(self, chunk: Bytes, offset: i64) -> Result[i64, RpcError] {
+        if offset < 0 || offset > chunk.len() {
+            return Err(RpcError.Malformed)
+        }
+        let header_bytes = try self.copy_prefix(chunk, offset, RPC_HEADER_BYTES)
+        if self.buffer.len() < RPC_HEADER_BYTES {
+            return Ok(header_bytes)
+        }
+        let header = try decode_header(self.buffer, self.max_frame_bytes)
+        let total = RPC_HEADER_BYTES + (header.payload_len as i64)
+        let body_bytes = try self.copy_prefix(chunk, offset + header_bytes, total)
+        return Ok(header_bytes + body_bytes)
+    }
+
+    fn copy_prefix(self, chunk: Bytes, offset: i64, limit: i64) -> Result[i64, RpcError] {
+        let length = self.buffer.len()
+        let missing = limit - length
+        let available = chunk.len() - offset
+        let count = if missing < available { missing } else { available }
+        if count <= 0 {
+            return Ok(0)
+        }
+        let prefix = chunk.slice(offset, offset + count) catch |_| {
             return Err(RpcError.OutOfMemory)
         }
-        return Ok(void)
+        defer prefix.destroy()
+        self.buffer.append_bytes(prefix) catch |_| { return Err(RpcError.OutOfMemory) }
+        return Ok(count)
     }
 
     pub fn buffered(self) -> i64 {
         return self.buffer.len()
     }
 
-    pub fn next(mut self) -> Result[Option[Frame], RpcError] {
-        if self.buffer.len() == 0 {
-            return Ok(None)
-        }
+    pub fn next(self) -> Result[Option[Frame], RpcError] {
         if self.buffer.len() < RPC_HEADER_BYTES {
             return Ok(None)
         }
@@ -499,24 +539,10 @@ impl FrameDecoder {
         if self.buffer.len() < total {
             return Ok(None)
         }
-        let payload = self.buffer.slice(RPC_HEADER_BYTES, total) catch |_| {
+        let payload = self.buffer.slice_owned(RPC_HEADER_BYTES, total) catch |_| {
             return Err(RpcError.OutOfMemory)
         }
-        if self.buffer.len() == total {
-            self.buffer.clear()
-        } else {
-            let remaining = self.buffer.len() - total
-            let mut index = 0
-            while index < remaining {
-                let value = self.buffer.at(total + index) orelse 0
-                match self.buffer.set(index, value) {
-                    Ok(_) => {},
-                    Err(_) => { return Err(RpcError.Malformed) },
-                }
-                index += 1
-            }
-            self.buffer.set_len(remaining)
-        }
+        self.buffer.clear()
         return Ok(Some(Frame { header: header, payload: payload }))
     }
 

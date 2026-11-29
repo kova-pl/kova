@@ -178,20 +178,22 @@ fn test_oversized_before_payload() -> void {
         _ => false,
     },
     )
-    let mut decoder = FrameDecoder.create(128) catch |_| {
+    let decoder = FrameDecoder.create(128) catch |_| {
         frame.destroy()
         wire.destroy()
         require("decoder create", false)
         return
     }
-    let header_only = wire.slice(0, RPC_HEADER_BYTES) catch |_| bytes_of("")
-    decoder.feed(header_only) catch |_| {}
-    header_only.destroy()
-    require("oversized decoder rejects before payload arrival", match decoder.next() {
+    let chunk = Bytes.with_capacity(65536) catch |_| bytes_of("")
+    chunk.append_bytes(wire) catch |_| {}
+    chunk.set_len(65536)
+    require("oversized decoder rejects before copying the body", match decoder.feed(chunk) {
         Err(RpcError.PayloadTooLarge) => true,
         _ => false,
     },
     )
+    require("invalid chunk buffers only the header", decoder.buffered() == RPC_HEADER_BYTES)
+    chunk.destroy()
     decoder.destroy()
     frame.destroy()
     wire.destroy()
@@ -204,7 +206,7 @@ fn test_partial_and_truncated() -> void {
         require("encode partial fixture", false)
         return
     }
-    let mut decoder = FrameDecoder.create(64) catch |_| {
+    let decoder = FrameDecoder.create(64) catch |_| {
         frame.destroy()
         wire.destroy()
         require("partial decoder create", false)
@@ -225,7 +227,7 @@ fn test_partial_and_truncated() -> void {
     )
     decoder.destroy()
 
-    let mut second = FrameDecoder.create(64) catch |_| {
+    let second = FrameDecoder.create(64) catch |_| {
         frame.destroy()
         wire.destroy()
         require("second decoder create", false)
@@ -273,7 +275,7 @@ fn test_incremental_multiplex_order() -> void {
     joined.append_bytes(b) catch |_| {}
     joined.append_bytes(c) catch |_| {}
 
-    let mut decoder = FrameDecoder.create(64) catch |_| {
+    let decoder = FrameDecoder.create(64) catch |_| {
         require("multiplex decoder create", false)
         return
     }
@@ -286,8 +288,10 @@ fn test_incremental_multiplex_order() -> void {
     },
     )
     let rest = joined.slice(5, joined.len()) catch |_| bytes_of("")
-    decoder.feed(rest) catch |_| {}
-    rest.destroy()
+    let consumed = decoder.feed(rest) catch |_| 0
+    require("ingestion consumes one frame", consumed == a.len() - 5)
+    let blocked = decoder.feed_from(rest, consumed) catch |_| -1
+    require("complete frame applies backpressure", blocked == 0)
     let one = match decoder.next() {
         Ok(Some(frame)) => frame,
         _ => {
@@ -295,6 +299,8 @@ fn test_incremental_multiplex_order() -> void {
             return
         },
     }
+    let next = decoder.feed_from(rest, consumed) catch |_| 0
+    require("ingestion consumes the second frame", next == b.len())
     let two = match decoder.next() {
         Ok(Some(frame)) => frame,
         _ => {
@@ -302,6 +308,9 @@ fn test_incremental_multiplex_order() -> void {
             return
         },
     }
+    let last = decoder.feed_from(rest, consumed + next) catch |_| 0
+    require("ingestion consumes the final frame", last == c.len())
+    rest.destroy()
     let three = match decoder.next() {
         Ok(Some(frame)) => frame,
         _ => {
@@ -886,7 +895,7 @@ fn test_duplicate_and_unknown_ids() -> void {
     first_wire.destroy()
     second_wire.destroy()
 
-    let mut decoder = FrameDecoder.create(4096) catch |_| {
+    let decoder = FrameDecoder.create(4096) catch |_| {
         raw.close()
         require("duplicate response decoder", false)
         return
@@ -905,9 +914,14 @@ fn test_duplicate_and_unknown_ids() -> void {
             chunk.destroy()
             break
         }
-        decoder.feed(chunk) catch |_| {}
-        chunk.destroy()
-        while received < 2 {
+        let mut offset = 0
+        while offset < chunk.len() {
+            let consumed = decoder.feed_from(chunk, offset) catch |_| {
+                chunk.destroy()
+                require("ingest duplicate responses", false)
+                return
+            }
+            offset += consumed
             let next = decoder.next() catch |_| {
                 require("decode duplicate responses", false)
                 return
@@ -934,9 +948,10 @@ fn test_duplicate_and_unknown_ids() -> void {
                     frame.destroy()
                     received += 1
                 },
-                None => { break },
+                None => {},
             }
         }
+        chunk.destroy()
     }
     require("original request receives one response", saw_response)
     require("duplicate request receives DuplicateRequestId", saw_duplicate)
