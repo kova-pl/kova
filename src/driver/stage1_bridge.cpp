@@ -1,10 +1,14 @@
 #include "keel/driver/stage1_bridge.hpp"
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -62,9 +66,74 @@ keel_stage1_analyze_fn linked_analyzer() {
 #endif
 }
 
-keel_stage1_analyze_fn effective_analyzer() {
-    if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return registered;
-    return linked_analyzer();
+struct Analyzer {
+    keel_stage1_analyze_fn fn;
+    bool registered;
+};
+
+Analyzer effective_analyzer() {
+    if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return {registered, true};
+    return {linked_analyzer(), false};
+}
+
+class AnalyzerArena {
+public:
+    AnalyzerArena()
+        : arena_(keel_chunk_mgr_create(std::numeric_limits<int64_t>::max())) {
+        if (!arena_) throw std::bad_alloc();
+        keel_evidence_mem_push(&frame_, &cleanup_, arena_);
+    }
+
+    ~AnalyzerArena() {
+        keel_evidence_mem_pop(&frame_, &cleanup_);
+        keel_chunk_mgr_dispose(arena_);
+    }
+
+    AnalyzerArena(const AnalyzerArena&) = delete;
+    AnalyzerArena& operator=(const AnalyzerArena&) = delete;
+
+private:
+    keel_chunk_mgr_t* arena_;
+    keel_evidence_frame_t frame_;
+    keel_cleanup_node_t cleanup_;
+};
+
+struct AnalyzerCall {
+    keel_stage1_analyze_fn analyzer;
+    const char* entry_path;
+    int64_t overlay_handle;
+    int64_t flags;
+    const char* json = nullptr;
+    std::exception_ptr exception{};
+};
+
+int64_t invoke_analyzer(void* context) {
+    auto& call = *static_cast<AnalyzerCall*>(context);
+    try {
+        call.json = call.analyzer(call.entry_path, call.overlay_handle, call.flags);
+    } catch (...) {
+        // Let the runtime finish removing its isolation frame before rethrowing.
+        call.exception = std::current_exception();
+    }
+    return 0;
+}
+
+struct AnalyzerTrap {};
+
+void unwind_analyzer_trap() { throw AnalyzerTrap{}; }
+
+std::string analyzer_json(Analyzer analyzer, const char* entry_path,
+                          int64_t overlay_handle, int64_t flags) {
+    if (!analyzer.fn) return {};
+    // Keep the request scope active through callback unwinding and the JSON copy.
+    AnalyzerArena arena;
+    AnalyzerCall call{analyzer.fn, entry_path, overlay_handle, flags};
+    const bool ok = analyzer.registered
+        ? keel_rt_isolate_call_unwind(invoke_analyzer, &call, unwind_analyzer_trap)
+        : keel_rt_isolate_call(invoke_analyzer, &call, nullptr, nullptr, nullptr, nullptr);
+    if (!ok) return {};
+    if (call.exception) std::rethrow_exception(call.exception);
+    return call.json ? std::string(call.json) : std::string{};
 }
 
 struct OverlayView {
@@ -297,6 +366,201 @@ keel::driver::Stage1Snapshot parse_snapshot(std::string_view text, bool allow_sy
     return snapshot;
 }
 
+// Walk the analyzer's JSON without building a tree for sections that check does
+// not use. Legacy analyzers can return large semantic sidecars even for check.
+class CheckJsonReader {
+public:
+    explicit CheckJsonReader(std::string_view text) : text_(text) {}
+
+    template <class Field>
+    void object(Field field) {
+        expect('{');
+        if (take('}')) return;
+        do {
+            const auto key = JsonReader(string()).read().text();
+            expect(':');
+            field(key, *this);
+        } while (take(','));
+        expect('}');
+    }
+
+    template <class Item>
+    void array(Item item) {
+        expect('[');
+        if (take(']')) return;
+        do {
+            item(*this);
+        } while (take(','));
+        expect(']');
+    }
+
+    Json read() {
+        whitespace();
+        const auto start = text_;
+        skip();
+        return JsonReader(start.substr(0, start.size() - text_.size())).read();
+    }
+
+    bool is_array() {
+        whitespace();
+        return !text_.empty() && text_.front() == '[';
+    }
+
+    void skip() {
+        whitespace();
+        if (text_.empty()) malformed();
+        if (text_.front() == '"') {
+            (void)string();
+            return;
+        }
+        if (text_.front() != '{' && text_.front() != '[') {
+            const auto end = text_.find_first_of(" \t\r\n,]}");
+            if (end == 0) malformed();
+            text_.remove_prefix(std::min(end, text_.size()));
+            return;
+        }
+
+        char closers[128];
+        std::size_t depth = 0;
+        while (!text_.empty()) {
+            const char ch = text_.front();
+            if (ch == '"') {
+                (void)string();
+                continue;
+            }
+            text_.remove_prefix(1);
+            if (ch == '{' || ch == '[') {
+                if (depth == sizeof(closers)) malformed();
+                closers[depth++] = ch == '{' ? '}' : ']';
+            } else if (ch == '}' || ch == ']') {
+                if (ch != closers[--depth]) malformed();
+                if (depth == 0) return;
+            }
+        }
+        malformed();
+    }
+
+    void finish() {
+        whitespace();
+        if (!text_.empty()) malformed();
+    }
+
+private:
+    std::string_view text_;
+
+    [[noreturn]] static void malformed() {
+        throw std::runtime_error("malformed Stage-1 check snapshot");
+    }
+
+    void whitespace() {
+        text_.remove_prefix(std::min(text_.find_first_not_of(" \t\r\n"), text_.size()));
+    }
+
+    bool take(char ch) {
+        whitespace();
+        if (text_.empty() || text_.front() != ch) return false;
+        text_.remove_prefix(1);
+        return true;
+    }
+
+    void expect(char ch) {
+        if (!take(ch)) malformed();
+    }
+
+    std::string_view string() {
+        whitespace();
+        const auto start = text_;
+        expect('"');
+        for (;;) {
+            const auto end = text_.find_first_of("\"\\");
+            if (end == std::string_view::npos) malformed();
+            const char ch = text_[end];
+            text_.remove_prefix(end + 1);
+            if (ch == '"') return start.substr(0, start.size() - text_.size());
+            if (text_.empty()) malformed();
+            text_.remove_prefix(1);
+        }
+    }
+};
+
+void read_check_dependencies(CheckJsonReader& files, std::vector<std::string>& paths) {
+    const auto add_path = [&](CheckJsonReader& value) {
+        auto path = value.read().text();
+        if (!path.empty()) paths.push_back(std::move(path));
+    };
+    files.array([&](CheckJsonReader& entry) {
+        entry.object([&](std::string_view key, CheckJsonReader& value) {
+            if (key == "path") {
+                add_path(value);
+            } else if (key == "import_decls") {
+                value.array([&](CheckJsonReader& declaration) {
+                    declaration.object([&](std::string_view field, CheckJsonReader& item) {
+                        if (field == "resolved_path") add_path(item);
+                        else item.skip();
+                    });
+                });
+            } else {
+                value.skip();
+            }
+        });
+    });
+}
+
+std::optional<keel::driver::Stage1CheckResult> parse_check_result(std::string_view text,
+                                                                bool include_lints,
+                                                                bool collect_dependencies) {
+    keel::driver::Stage1CheckResult result;
+    bool saw_diagnostics = false;
+    bool valid_types = true;
+    try {
+        CheckJsonReader reader(text);
+        reader.object([&](std::string_view key, CheckJsonReader& value) {
+            if (key == "diagnostics") {
+                saw_diagnostics = true;
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                value.array([&](CheckJsonReader& item) {
+                    result.diagnostics.push_back(diagnostic(item.read()));
+                });
+            } else if (key == "lints") {
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                if (!include_lints) {
+                    value.skip();
+                    return;
+                }
+                value.array([&](CheckJsonReader& item) {
+                    result.lints.push_back(lint(item.read()));
+                });
+            } else if (key == "files") {
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                if (!collect_dependencies) {
+                    value.skip();
+                    return;
+                }
+                read_check_dependencies(value, result.dependency_files);
+            } else {
+                value.skip();
+            }
+        });
+        reader.finish();
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+    if (!saw_diagnostics || !valid_types) return std::nullopt;
+    return result;
+}
+
 }  // namespace
 
 namespace keel::driver {
@@ -310,13 +574,12 @@ extern "C" void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn) {
 
 extern "C" const char* keel_host_analyze_with_stage1_json(const char* entry_path,
                                                           int64_t overlay_handle,
-                                                          int64_t include_lints) {
+                                                          int64_t flags) {
     thread_local std::string result;
     result.clear();
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !entry_path) return "";
-    const auto* json = analyzer(entry_path, overlay_handle, include_lints);
-    if (json) result = json;
+    if (!analyzer.fn || !entry_path) return "";
+    result = analyzer_json(analyzer, entry_path, overlay_handle, flags);
     return result.c_str();
 }
 
@@ -380,27 +643,41 @@ Stage1FormatResult format_with_stage1(const std::string& path,
     return result;
 }
 
+std::optional<Stage1CheckResult> check_with_stage1(const std::string& entry_path,
+                                                  const SourceOverlay* source,
+                                                  bool include_lints,
+                                                  bool collect_dependencies) {
+    const auto analyzer = effective_analyzer();
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
+    std::optional<OverlayView> view;
+    if (source && !source->empty()) view.emplace(*source);
+    const auto handle = view ? view->handle() : 0;
+    const auto flags = (include_lints ? kStage1AnalyzeLints : 0) | kStage1AnalyzeCheckOnly;
+    const auto json = analyzer_json(analyzer, entry_path.c_str(), handle, flags);
+    if (json.empty()) return std::nullopt;
+    return parse_check_result(json, include_lints, collect_dependencies);
+}
+
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
                                                   const SourceOverlay* source,
                                                   bool include_lints) {
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? view->handle() : 0;
-    const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
-    return parse_snapshot(json ? json : "");
+    const auto json = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? kStage1AnalyzeLints : 0);
+    return parse_snapshot(json);
 }
 
 std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
                                 bool include_lints) {
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return {};
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? view->handle() : 0;
-    const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
-    std::string result = json ? json : "";
+    auto result = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? kStage1AnalyzeLints : 0);
     (void)parse_snapshot(result);
     return result;
 }

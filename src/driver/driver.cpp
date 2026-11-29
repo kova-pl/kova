@@ -142,10 +142,6 @@ bool enable_memory_sanitizer() {
 #endif
 }
 
-bool is_check_positional(const std::string_view argument) {
-    return !argument.empty() && !argument.starts_with('-');
-}
-
 bool has_cli_option(int argc, char** argv, std::string_view option) {
     for (int i = 2; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--") break;
@@ -155,35 +151,33 @@ bool has_cli_option(int argc, char** argv, std::string_view option) {
 }
 
 bool check_uses_host_tool(int argc, char** argv) {
-    bool watch_or_all = false;
+    bool after_separator = false;
     int positionals = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view argument = argv[i] ? argv[i] : "";
-        if (argument == "--") {
-            for (++i; i < argc; ++i) {
-                const std::string_view input = argv[i] ? argv[i] : "";
-                if (is_check_positional(input)) ++positionals;
+        if (!after_separator) {
+            if (argument == "--") {
+                after_separator = true;
+                continue;
             }
-            break;
+            if (argument == "-o" || argument == "--format" || argument == "--io-profile" ||
+                argument == "--global-cache-dir") {
+                ++i;
+                continue;
+            }
+            if (argument == "--all-targets" || argument == "--watch" ||
+                argument == "--watch-once" || argument.starts_with("--watch-cycles="))
+                return true;
+            if (argument.starts_with('-')) continue;
         }
-        if (argument == "--all-targets" || argument == "--watch" || argument == "--watch-once" ||
-            argument.starts_with("--watch-cycles=") || argument == "..." ||
-            argument.ends_with("/..."))
-            watch_or_all = true;
-        if (argument == "-o" || argument == "--format" || argument == "--io-profile" ||
-            argument == "--global-cache-dir") {
-            ++i;
-            continue;
-        }
-        if (is_check_positional(argument)) {
-            ++positionals;
-            std::error_code error;
-            if (std::filesystem::is_directory(argument, error) &&
-                !std::filesystem::is_regular_file(std::filesystem::path(argument) / "keel.mod", error))
-                watch_or_all = true;
-        }
+        if (argument.empty()) continue;
+        if (++positionals > 1 || argument == "..." || argument.ends_with("/...")) return true;
+        std::error_code error;
+        if (std::filesystem::is_directory(argument, error) &&
+            !std::filesystem::is_regular_file(std::filesystem::path(argument) / "keel.mod", error))
+            return true;
     }
-    return watch_or_all || positionals > 1;
+    return false;
 }
 
 std::string dispatch_executable_path(int argc, char** argv) {

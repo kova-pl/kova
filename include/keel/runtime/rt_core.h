@@ -313,10 +313,21 @@ typedef int64_t (*keel_isolated_fn)(void* arg);
 /* Returns true and initializes result_out on success. On a recovered trap,
  * returns false and writes trap_out. Its message belongs to this execution
  * until the next trap or execution teardown. An active evidence policy takes
- * precedence over decide, which must not suspend. Outputs may be NULL. */
+ * precedence over decide, which must not suspend. Outputs may be NULL.
+ * The stack between fn and a trap must permit non-local jumps. */
 bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
                           keel_trap_decide_fn decide, void* decide_ctx,
                           int64_t* result_out, keel_trap_info_t* trap_out);
+
+/* Native boundary for callbacks that require language unwinding. After Keel
+ * trap cleanup, unwind must throw and fn must catch the exception before
+ * returning. During this unwinding, keel_cleanup_pop accepts each detached
+ * node address once without accessing its storage. If tracking runs out of
+ * memory, the runtime finishes the cleanup callbacks and reports a fatal
+ * runtime trap. Returns false if the boundary handled a trap. */
+typedef void (*keel_trap_unwind_fn)(void);
+bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind);
+
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg);
 
 /* Runs fn(arg) under an active ErrorManager trap boundary. If fn traps:

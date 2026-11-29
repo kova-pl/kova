@@ -167,7 +167,7 @@ fn print_timings(timings: i64, cache: CompilerCacheTimings, json: bool) {
 }
 
 fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> String {
-    if read_state_cell(st.structured_output) != 0 {
+    if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
         write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
     }
     collect_lazy_imports(st)
@@ -460,18 +460,19 @@ fn check_uses_host_tool(argc: i64) -> bool {
                 after_separator = true
                 continue
             }
-            if build_one_of(arg, "--all-targets|--watch|--watch-once|...") ||
-                str_starts_with(arg, "--watch-cycles=") || build_ends(arg, "/...") { return true }
             if build_one_of(arg, "-o|--format|--global-cache-dir|--io-profile") {
                 i += 1
                 continue
             }
+            if build_one_of(arg, "--all-targets|--watch|--watch-once") ||
+                str_starts_with(arg, "--watch-cycles=") { return true }
+            if str_starts_with(arg, "-") { continue }
         }
-        if !str_eq(arg, "") && !str_starts_with(arg, "-") {
-            positionals += 1
-            if positionals > 1 || (!after_separator && build_path_has_kind(path_join(arg, "."), 2) &&
+        if str_eq(arg, "") { continue }
+        positionals += 1
+        if positionals > 1 || str_eq(arg, "...") || build_ends(arg, "/...") ||
+            (build_path_has_kind(path_join(arg, "."), 2) &&
                 !build_path_has_kind(path_join(arg, "keel.mod"), 1)) { return true }
-        }
     }
     return false
 }
@@ -1367,13 +1368,14 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     return rc
 }
 
-fn analyze_source(entry_path: String, overlay_handle: i64, include_lints: i64) -> CompilerState {
+fn analyze_source(entry_path: String, overlay_handle: i64, want_lints: bool, check_only: bool) -> CompilerState {
     let st: CompilerState = st_new(false)
-    write_state_cell(st.structured_output, 1)
+    write_state_cell(st.check_only, flag(check_only))
+    write_state_cell(st.structured_output, flag(!check_only || want_lints))
     write_state_cell(st.json_diagnostics, 1)
     write_state_cell(st.overlay_handle, overlay_handle)
     write_state_cell(st.snapshot_schema, 2)
-    write_state_cell(st.emit_lints, include_lints)
+    write_state_cell(st.emit_lints, flag(want_lints))
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, SourceProject {}, FrontendCacheInput {}) {
         if error_count(st) == 0 {
@@ -1383,13 +1385,17 @@ fn analyze_source(entry_path: String, overlay_handle: i64, include_lints: i64) -
     return st
 }
 
-fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
-    return semantic_snapshot(analyze_source(entry_path, overlay_handle, include_lints), false)
+fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, flags: i64) -> String {
+    let want_lints = flags % 2 != 0
+    let check_only = (flags / 2) % 2 != 0
+    let st = analyze_source(entry_path, overlay_handle, want_lints, check_only)
+    if check_only { return semantic_check_snapshot(st, want_lints) }
+    return semantic_snapshot(st, false)
 }
 
 fn inspect_source(path: String) -> i64 {
     unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
-    let st = analyze_source(path, 0, 1)
+    let st = analyze_source(path, 0, true, false)
     println(semantic_snapshot(st, false))
     return if error_count(st) == 0 { 0 } else { 1 }
 }

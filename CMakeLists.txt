@@ -321,6 +321,16 @@ endforeach()
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     target_link_options(keel_rt_shared PRIVATE "-mmacosx-version-min=${_keel_macos_program_min_version}")
 endif()
+if(MSVC)
+    # C++ callers of the native runtime must allow traps to unwind through C linkage.
+    foreach(runtime_library IN ITEMS keel_rt_sys keel_rt keel_rt_shared)
+        target_compile_options(${runtime_library} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
+    endforeach()
+else()
+    foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_rt_shared)
+        target_compile_options(${runtime_objects} PRIVATE -fexceptions)
+    endforeach()
+endif()
 if(WIN32)
     set(_keel_rt_system_libraries ws2_32)
 else()
@@ -854,6 +864,9 @@ if(UNIX)
 endif()
 add_test(NAME keelc_stage1_mut_writeback COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/v1_p0_s0_mvs.keel" --sanitize=mem)
+add_test(NAME keelc_stage1_check_snapshot
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
+            "${_keel_public_exe}")
 
 add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
@@ -1044,6 +1057,10 @@ add_test(NAME keelc_doc_tool_tests
 
 add_executable(keelc_lint_check_tests tests/test_lint_check.cpp)
 target_link_libraries(keelc_lint_check_tests PRIVATE keel_host_driver)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(keelc_lint_check_tests PRIVATE KEEL_TEST_WRAP_MALLOC)
+    target_link_options(keelc_lint_check_tests PRIVATE "LINKER:--wrap=malloc")
+endif()
 add_dependencies(keelc_lint_check_tests keelc)
 keel_enable_warnings(keelc_lint_check_tests)
 keel_apply_rpath(keelc_lint_check_tests)

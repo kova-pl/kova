@@ -1,11 +1,15 @@
 #include "../src/driver/lint_tool.hpp"
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <set>
 #include <sstream>
@@ -18,6 +22,31 @@
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(KEEL_TEST_WRAP_MALLOC)
+extern "C" void* __real_malloc(std::size_t size);
+#endif
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+static thread_local bool fail_next_malloc = false;
+
+#ifdef __APPLE__
+extern "C" void* malloc(std::size_t size) {
+#else
+extern "C" void* __wrap_malloc(std::size_t size) {
+#endif
+    if (std::exchange(fail_next_malloc, false)) return nullptr;
+#ifdef __APPLE__
+    return malloc_zone_malloc(malloc_default_zone(), size);
+#else
+    return __real_malloc(size);
+#endif
+}
 #endif
 
 namespace {
@@ -1213,6 +1242,53 @@ void test_check_recursive_targets(const std::string& compiler) {
                 after_separator.out + after_separator.err);
 }
 
+void test_check_explicit_targets(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"checkdemo\"}\n");
+    const auto first = fixture.write("sub/a.keel",
+        "package checkdemo.a\n"
+        "pub fn a() -> i64 { let unused: i64 = 42; return 0 }\n");
+    const auto second = fixture.write("sub/b.keel",
+        "package checkdemo.b\n"
+        "pub fn b() -> i64 { return 1 }\n");
+    fixture.write("other/bad.keel",
+        "package checkdemo.bad\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+
+    ScopedDirectory cwd(fixture.path);
+    for (const auto& inputs : {std::vector<std::string>{"sub"}, {"sub/a.keel", "sub/b.keel"}}) {
+        const auto human = run_check(compiler, inputs);
+        require(human.code == 0 &&
+                    human.out.find("checked 2 target(s): 2 passed, 0 failed") != std::string::npos &&
+                    human.out.find("checking sub/a.keel\n") != std::string::npos &&
+                    human.out.find("checking sub/b.keel\n") != std::string::npos,
+                "check must run only the requested targets: " + human.out + human.err);
+    }
+
+    const auto json = run_check(compiler, {"sub", "--format=json"});
+    require(json.code == 0, "JSON check must ignore the broken sibling: " + json.out + json.err);
+    const auto document = JsonReader(json.out).read();
+    require(document.at("schema_version").number<int>() == 1 &&
+                document.at("command").text() == "check" &&
+                document.at("checked").number<int>() == 2 &&
+                document.at("passed").number<int>() == 2 &&
+                document.at("failed").number<int>() == 0,
+            "JSON check must report its schema, command, and target counts: " + json.out);
+    const auto& targets = document.at("targets").items();
+    require(targets.size() == 2 && targets[0].at("path").text() == canonical_path(first) &&
+                targets[1].at("path").text() == canonical_path(second),
+            "JSON check must report both requested targets: " + json.out);
+    for (const auto& target : targets) {
+        require(target.at("status").text() == "pass" &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("diagnostics").value) &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("lints").value),
+                "JSON check must report diagnostic and lint arrays for each target: " + json.out);
+    }
+    require(std::ranges::any_of(targets[0].at("lints").items(), [](const auto& lint) {
+                return lint.at("rule").text() == "unused_variables";
+            }), "JSON check must keep target lints: " + json.out);
+}
+
 void test_check_all_targets(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"demo\"}\n");
@@ -1476,19 +1552,284 @@ void test_check_raw_modes(const std::string& compiler) {
             "multi-target semantic snapshots must match single-target checks: " + combined.out + combined.err);
 }
 
+void test_check_stage1_result() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t overlay, int64_t flags) -> const char* {
+        if (flags == 2 && overlay == 0) return R"({
+            "schema_version":2,
+            "symbols":[{"doc":"string with \" and [} inside"}],
+            "references":[{"target_name":"value"}],
+            "files":[{"path":"main.keel","import_decls":[{"resolved_path":"lib\u002ekeel"},{"resolved_path":""}]}],
+            "diagnostics":[{"severity":"error","message":"broken"}],
+            "lints":[{"rule":"unused_variables"}],
+            "body_facts":{"unused":[{"name":"function"}]}
+        })";
+        if (flags == 3 && keel_host_overlay_has(overlay, entry)) return R"({
+            "schema_version":2,"check_only":true,
+            "files":[{"path":"main.keel"}],"symbols":[],"references":[],
+            "diagnostics":[],"lints":[{"rule":"unused_variables"}]
+        })";
+        return nullptr;
+    });
+    const keel::driver::SourceOverlay overlay{{"main.keel", "package demo"}};
+    const auto legacy = keel::driver::check_with_stage1("main.keel", nullptr, false, true);
+    const auto lite = keel::driver::check_with_stage1("main.keel", &overlay, true);
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(legacy && legacy->diagnostics.size() == 1 && legacy->diagnostics[0].message == "broken",
+            "check must read diagnostics from a legacy semantic snapshot");
+    require(legacy->lints.empty() &&
+                legacy->dependency_files == std::vector<std::string>{"main.keel", "lib.keel"},
+            "check must extract file and import paths and skip unrequested legacy lints");
+    require(lite && lite->diagnostics.empty() && lite->dependency_files.empty() &&
+                lite->lints.size() == 1 && lite->lints[0].rule == "unused_variables",
+            "check must support the lightweight snapshot and collect only requested fields");
+}
+
+void test_check_stage1_result_validation() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        if (!entry) return nullptr;
+        const std::string_view path(entry);
+        if (path == "missing_diagnostics.keel") return "{}";
+        if (path == "invalid_diagnostics.keel") return R"({"diagnostics":{}})";
+        if (path == "invalid_lints.keel") return R"({"diagnostics":[],"lints":{}})";
+        if (path == "invalid_files.keel") return R"({"diagnostics":[],"files":{}})";
+        if (path == "valid.keel") return R"({"check_only":true,"diagnostics":[]})";
+        return nullptr;
+    });
+    const auto missing_diagnostics = keel::driver::check_with_stage1("missing_diagnostics.keel");
+    const auto invalid_diagnostics = keel::driver::check_with_stage1("invalid_diagnostics.keel");
+    const auto invalid_lints = keel::driver::check_with_stage1("invalid_lints.keel");
+    const auto invalid_files = keel::driver::check_with_stage1("invalid_files.keel");
+    const auto valid = keel::driver::check_with_stage1("valid.keel");
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(!missing_diagnostics,
+            "check must reject a lightweight snapshot without a diagnostics array");
+    require(!invalid_diagnostics,
+            "check must reject a lightweight snapshot whose diagnostics field is not an array");
+    require(!invalid_lints,
+            "check must reject a lightweight snapshot whose lints field is not an array");
+    require(!invalid_files,
+            "check must reject a lightweight snapshot whose files field is not an array");
+    require(valid && valid->diagnostics.empty() && valid->lints.empty() &&
+                valid->dependency_files.empty(),
+            "check must accept a check_only snapshot with an empty diagnostics array");
+}
+
+void test_stage1_analyzer_arena_cleanup() {
+    static keel_managed_ref_t request_ref;
+    static constexpr char json[] = R"({"diagnostics":[]})";
+    static int destroyed = 0;
+    static bool destroyed_in_request_arena = false;
+    struct TrapResource {
+        void* arena;
+        ~TrapResource() {
+            ++destroyed;
+            destroyed_in_request_arena = keel_mem_current() == arena;
+        }
+    };
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        request_ref = keel_chunk_mgr_alloc(static_cast<keel_chunk_mgr_t*>(keel_mem_current()),
+                                          sizeof(json));
+        require(request_ref.ptr, "could not allocate analyzer response");
+        const std::string_view path(entry);
+        if (path == "trap.keel") {
+            const auto resource = std::make_unique<TrapResource>(keel_mem_current());
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer test trap");
+        }
+        if (path == "throw.keel") throw std::runtime_error("analyzer test exception");
+        return static_cast<const char*>(std::memcpy(request_ref.ptr, json, sizeof(json)));
+    });
+
+    auto* caller_arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    require(caller_arena, "could not allocate the caller's arena");
+    keel_mem_push(caller_arena);
+    const auto* caller_cleanup = keel_cleanup_top();
+    const auto scope_restored = [&] {
+        return keel_mem_current() == caller_arena && keel_cleanup_top() == caller_cleanup;
+    };
+
+    const auto trapped = keel::driver::check_with_stage1("trap.keel");
+    require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer test trap",
+            "the analyzer trap must fail the check");
+    require(destroyed == 1 && destroyed_in_request_arena,
+            "trap recovery must destroy the analyzer's unique_ptr resource in the request arena");
+    require(scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "trap recovery must restore the caller scope and retire the request allocation");
+
+    bool threw = false;
+    try {
+        (void)keel::driver::check_with_stage1("throw.keel");
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()) == "analyzer test exception";
+    }
+    require(threw && scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "analyzer exceptions must propagate after restoring the caller and retiring the request");
+
+    const std::string_view result(keel_host_analyze_with_stage1_json("ok.keel", 0, 0));
+    require(result == json && scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "the copied analyzer JSON must survive disposal of its request arena");
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(caller_arena);
+    keel_host_register_stage1_analyzer(nullptr);
+}
+
+void test_stage1_analyzer_trap_cleanup_guard() {
+    // Two nodes per guard fill the inline table and multiple overflow blocks.
+    constexpr int guard_count = 72;
+    static int cleanup_calls = 0;
+    static int released_nodes = 0;
+    static auto cleanup_reason = KEEL_CLEANUP_NORMAL;
+    struct CleanupGuard {
+        keel_cleanup_node_t node;
+        uintptr_t heap_address = reinterpret_cast<uintptr_t>(new keel_cleanup_node_t);
+        bool heap_released = false;
+        std::string_view invalid_pop;
+
+        CleanupGuard() {
+            keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER,
+                              [](void*, keel_cleanup_reason_t reason) {
+                                  ++cleanup_calls;
+                                  cleanup_reason = reason;
+                              }, nullptr);
+            keel_cleanup_push(reinterpret_cast<keel_cleanup_node_t*>(heap_address),
+                              KEEL_CLEANUP_KIND_DEFER,
+                              [](void* ctx, keel_cleanup_reason_t) {
+                                  auto& guard = *static_cast<CleanupGuard*>(ctx);
+                                  delete reinterpret_cast<keel_cleanup_node_t*>(guard.heap_address);
+                                  guard.heap_released = true;
+                                  ++released_nodes;
+                              }, this);
+        }
+
+        ~CleanupGuard() {
+            auto* heap_node = reinterpret_cast<keel_cleanup_node_t*>(heap_address);
+            keel_cleanup_pop(heap_node);
+            if (!heap_released) delete heap_node;
+            keel_cleanup_pop(&node);
+            if (invalid_pop == "repeat-pop.keel") keel_cleanup_pop(heap_node);
+            if (invalid_pop == "unrelated-pop.keel") {
+                static keel_cleanup_node_t unrelated;
+                keel_cleanup_pop(&unrelated);
+            }
+        }
+    };
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        CleanupGuard guards[guard_count];
+        const std::string_view path(entry);
+        if (path != "ok.keel") {
+            // The oldest guard's nodes were recorded after the inline table filled.
+            guards[0].invalid_pop = path;
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer cleanup guard trap");
+        }
+        return R"({"diagnostics":[]})";
+    });
+
+    const auto* caller_cleanup = keel_cleanup_top();
+    const auto trapped = keel::driver::check_with_stage1("trap.keel");
+    require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer cleanup guard trap",
+            "the analyzer trap must return through the cleanup guard");
+    require(keel_cleanup_top() == caller_cleanup && cleanup_calls == guard_count &&
+                released_nodes == guard_count && cleanup_reason == KEEL_CLEANUP_TRAP,
+            "trap recovery must clean stack and heap nodes once and restore the caller's chain");
+
+    const auto ok = keel::driver::check_with_stage1("ok.keel");
+    require(ok && keel_cleanup_top() == caller_cleanup && cleanup_calls == guard_count &&
+                released_nodes == guard_count,
+            "a subsequent normal pop must restore the caller's chain without running the callback");
+
+#if !defined(_WIN32)
+    for (const char* entry : {"repeat-pop.keel", "unrelated-pop.keel"}) {
+        const pid_t child = fork();
+        require(child >= 0, "could not fork detached cleanup test");
+        if (child == 0) {
+            (void)keel::driver::check_with_stage1(entry);
+            _exit(0);
+        }
+        int status = 0;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+                std::string("overflowed detached cleanup must reject ") + entry);
+    }
+#endif
+    keel_host_register_stage1_analyzer(nullptr);
+}
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+void report_rollback(void* ctx, keel_cleanup_reason_t reason) {
+    const auto* message = static_cast<const char*>(ctx);
+    const auto size = std::strlen(message);
+    if (reason != KEEL_CLEANUP_TRAP ||
+        write(STDERR_FILENO, message, size) != static_cast<ssize_t>(size)) _exit(2);
+}
+
+void test_tracking_oom_runs_outer_rollbacks() {
+    int output_pipe[2];
+    require(pipe(output_pipe) == 0, "could not open detached cleanup OOM output pipe");
+    const pid_t child = fork();
+    require(child >= 0, "could not fork detached cleanup OOM test");
+    if (child == 0) {
+        close(output_pipe[0]);
+        if (dup2(output_pipe[1], STDERR_FILENO) < 0) _exit(2);
+        close(output_pipe[1]);
+
+        char outermost_message[] = "outermost rollback\n";
+        char outer_message[] = "outer rollback\n";
+        keel_cleanup_node_t outermost, outer;
+        keel_cleanup_push(&outermost, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, outermost_message);
+        keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, outer_message);
+        keel_rt_isolate_call_unwind([](void*) -> int64_t {
+            char inner_message[] = "inner rollback\n";
+            keel_cleanup_node_t inner, nodes[64];
+            keel_cleanup_push(&inner, KEEL_CLEANUP_KIND_ERRDEFER, report_rollback, inner_message);
+            // Fill the inline tracking table before the inner rollback is drained.
+            for (auto& node : nodes) {
+                keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER, nullptr, nullptr);
+            }
+            fail_next_malloc = true;
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "detached cleanup OOM test trap");
+            return 0;
+        }, nullptr, [] { _exit(3); });
+        _exit(4);
+    }
+    close(output_pipe[1]);
+    std::string output;
+    char buffer[256];
+    ssize_t size;
+    while ((size = read(output_pipe[0], buffer, sizeof(buffer))) > 0) {
+        output.append(buffer, static_cast<std::size_t>(size));
+    }
+    close(output_pipe[0]);
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+            "detached cleanup tracking OOM must exit with status 101: " + output);
+    require(size == 0 && output.starts_with("inner rollback\nouter rollback\noutermost rollback\n"
+                                            "keel runtime trap: out of memory tracking detached cleanup nodes\n"),
+            "detached cleanup tracking OOM must run inner and outer rollbacks in order: " + output);
+}
+#endif
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
-    const auto source = fixture.path / "main.keel";
-    const auto added = fixture.path / "added.keel";
-    fixture.write("main.keel",
+    fixture.write("keel.mod", ".{name: \"watch\"}\n");
+    const auto untargeted = fixture.write("sub/untargeted.keel",
+        "package watch.untargeted\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+    const auto added = fixture.path / "sub/added.keel";
+    const auto ignored = fixture.path / "other/ignored.keel";
+    fs::create_directories(ignored.parent_path());
+    const auto source = fixture.write("sub/main.keel",
         "package watch.main\n"
         "pub fn main() -> i64 {\n"
         "    let value: i64 = \"broken\"\n"
         "    return value\n"
         "}\n");
 
-    std::thread writer([source, added] {
+    std::thread writer([source, added, ignored] {
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        std::ofstream ignored_file(ignored, std::ios::binary | std::ios::trunc);
+        ignored_file << "package watch.ignored\n"
+                        "pub fn broken() -> i64 { return \"text\" }\n";
+        ignored_file.close();
         std::ofstream added_file(added, std::ios::binary | std::ios::trunc);
         added_file << "package watch.added\n"
                       "pub fn added() -> i64 { return 1 }\n";
@@ -1514,6 +1855,9 @@ void test_check_watch(const std::string& compiler) {
             "watch must report the initial failing check: " + watched.out);
     require(watched.out.find(canonical_path(added)) != std::string::npos,
             "watch must discover a newly created .keel file: " + watched.out);
+    require(watched.out.find(canonical_path(untargeted)) == std::string::npos &&
+                watched.out.find(canonical_path(ignored)) == std::string::npos,
+            "watch must skip existing neighbors and files created in sibling directories: " + watched.out);
     require(watched.out.find("checked 2 target(s): 1 passed, 1 failed") != std::string::npos &&
                 watched.out.find("1 passed, 0 failed") != std::string::npos,
             "watch must re-check the discovered target and its repaired sibling: " + watched.out);
@@ -1547,6 +1891,13 @@ int main(int argc, char** argv) {
             test_bmeta_body_cutoff(compiler, canonical_path(argv[2]));
             return 0;
         }
+        test_check_stage1_result();
+        test_check_stage1_result_validation();
+        test_stage1_analyzer_arena_cleanup();
+        test_stage1_analyzer_trap_cleanup_guard();
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_MALLOC)
+        test_tracking_oom_runs_outer_rollbacks();
+#endif
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
@@ -1565,6 +1916,7 @@ int main(int argc, char** argv) {
         test_large_value_copy_lint(compiler);
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
+        test_check_explicit_targets(compiler);
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler, {});
         test_stage1_body_snapshot(compiler);

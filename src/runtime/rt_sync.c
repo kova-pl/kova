@@ -2448,7 +2448,7 @@ keel_spawn_err_t keel_task_scope_guard_spawn(keel_task_scope_guard_t* guard,
 
 int keel_task_scope_guard_leave(keel_task_scope_guard_t* guard, keel_cleanup_reason_t reason) {
     keel_cleanup_pop(&guard->cleanup);
-    task_scope_guard_cleanup(guard, reason);
+    if (guard->scope) task_scope_guard_cleanup(guard, reason);
     return guard->result;
 }
 
