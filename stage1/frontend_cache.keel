@@ -1,0 +1,640 @@
+package keelc_stage1
+
+import frontend_cache_kir
+import build_bmeta
+import build_virtual_workspace
+import bridge_paths
+import process
+import std.collections.{Vec}
+
+struct FrontendInputs {
+    // Rows contain canonical path, cache ID, and source digest.
+    sources: i64,
+    by_path: i64,
+    by_id: i64,
+    local_ids: i64,
+    dependencies: i64,
+    link_paths: i64,
+    link_digests: i64,
+}
+
+struct FrontendPackage {
+    name: String,
+    files: i64,
+    imports: String,
+    surface: String,
+    metadata: String,
+    semantic: String,
+    functions: i64,
+    main: bool,
+}
+
+struct FrontendEntry {
+    key: String = "",
+    kir: String = "",
+    files: i64 = 0,
+    loaded: i64 = 0,
+    shadowed: i64 = 0,
+    packages: Vec[FrontendPackage],
+    patchable: bool = false,
+}
+
+struct FrontendCache {
+    zones: BuildCacheZones,
+    inputs: FrontendInputs,
+    key: String,
+    anchor: String,
+    state_key: String,
+    old: FrontendEntry,
+    patches: i64,
+    package_by_file: i64,
+    counters: i64,
+}
+
+const FRONTEND_WHOLE_HITS: i64 = 0
+const FRONTEND_PATCH_HITS: i64 = 1
+const FRONTEND_PACKAGE_HITS: i64 = 2
+const FRONTEND_PACKAGE_MISSES: i64 = 3
+const FRONTEND_INVALIDATIONS: i64 = 4
+const FRONTEND_FILE_READS: i64 = 5
+const FRONTEND_STAT_COUNT: i64 = 6
+
+fn frontend_debug(message: String) {
+    let enabled = unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }
+    if enabled != "" && enabled != "0" { unsafe { keel_eprintln("[frontend-cache] " ++ message) } }
+}
+
+fn frontend_count(stats: i64, key: i64, delta: i64) {
+    if stats != 0 { ivec_set(stats, key, ivec_get(stats, key) + delta) }
+}
+
+fn frontend_source(inputs: FrontendInputs, path: String, id: String, digest: String, local: bool) {
+    let row = svec_len(inputs.sources)
+    let _path = svec_push(inputs.sources, path)
+    let _id = svec_push(inputs.sources, id)
+    let _digest = svec_push(inputs.sources, digest)
+    sym_index_insert(inputs.by_path, path, row)
+    sym_index_insert(inputs.by_id, id, row)
+    build_sorted_insert(if local { inputs.local_ids } else { inputs.dependencies }, id)
+}
+
+fn frontend_source_path(inputs: FrontendInputs, id: String) -> String {
+    return svec_get(inputs.sources, sym_index_find(inputs.by_id, id))
+}
+
+fn frontend_walk(inputs: FrontendInputs, workspace: BuildWorkspaceIndex, root: String, physical: String,
+                 relative: String, prefix: String, bundled: bool, aliased: bool, ancestors: i64, depth: i64) -> bool {
+    if depth >= 256 { return false }
+    let listing = build_read_directory(physical)
+    if listing.error != "" { return false }
+    svec_set(ancestors, depth, physical)
+    let mut i = 0
+    while i < svec_len(listing.names) {
+        let name = svec_get(listing.names, i)
+        let lexical = build_path(physical, name)
+        let info = build_file_stat(lexical)
+        let link = info.kind == 3
+        let path = if link { canonical_frontend_path(lexical) } else { lexical }
+        let kind = if link && path != "" { build_file_stat(path).kind } else { info.kind }
+        let child = build_path(relative, name)
+        let directory = kind == 2 && (if bundled { build_identifier(name) }
+            else { !build_one_of(name, ".git|.keel-cache|keel-out") })
+        let source = kind == 1 && (build_ends(name, ".keel") || build_ends(name, ".bmeta") ||
+            (!bundled && build_one_of(name, "keel.mod|build.keel")))
+        if directory || source {
+            if link {
+                let inside = build_relative(root, path)
+                let identity = if path == root { "." } else if inside != "" { inside } else { path }
+                let _label = svec_push(inputs.link_paths, prefix ++ child)
+                let _digest = svec_push(inputs.link_digests, build_blake3_text(identity))
+            }
+            if source {
+                let file = build_workspace_hash(workspace, path)
+                if file.error != "" { return false }
+                let local = !bundled && !aliased && !link
+                frontend_source(inputs, path, if local { child } else { prefix ++ child }, file.digest, local)
+            } else {
+                let mut cycle = false
+                let mut ancestor = 0
+                while ancestor <= depth {
+                    if svec_get(ancestors, ancestor) == path { cycle = true }
+                    ancestor += 1
+                }
+                if !cycle && !frontend_walk(inputs, workspace, root, path, child, prefix, bundled, aliased || link, ancestors, depth + 1) {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn canonical_frontend_path(path: String) -> String {
+    let real = unsafe { keel_path_realpath(path) }
+    if real == "" { return "" }
+    return build_normal_path(real)
+}
+
+fn frontend_add_root(roots: i64, path: String, probe: bool) {
+    let root = canonical_frontend_path(path)
+    if root == "" || !build_path_has_kind(root, 2) || build_string_index(roots, root) >= 0 { return }
+    if probe {
+        let names = build_read_directory(root)
+        let mut i = 0
+        let mut candidate = names.error != ""
+        while !candidate && i < svec_len(names.names) {
+            let name = svec_get(names.names, i)
+            candidate = build_ends(name, ".keel") || build_ends(name, ".bmeta") ||
+                (build_identifier(name) && build_path_has_kind(build_path(root, name), 2))
+            i += 1
+        }
+        if !candidate { return }
+    }
+    let _root = svec_push(roots, root)
+}
+
+fn frontend_bundled_roots(root: String, name: String) -> i64 {
+    let paths = svec_new()
+    let installed = bridge_installed_root()
+    if installed != "" { frontend_add_root(paths, build_path(installed, name), false) }
+    let source = unsafe { keel_host_configured_source_root() }
+    if source != "" { frontend_add_root(paths, build_path(source, name), false) }
+    frontend_add_root(paths, build_path(root, name), false)
+    let mut parent = path_dirname(root)
+    while parent != root {
+        frontend_add_root(paths, build_path(parent, name), true)
+        let next = path_dirname(parent)
+        if next == parent { break }
+        parent = next
+    }
+    if name == "std" { frontend_add_root(paths, build_path(".", name), false) }
+    return paths
+}
+
+fn frontend_hash_append(out: i64, text: String) -> bool {
+    return unsafe { keel_bytes_append_str(out, text) != 0 && keel_bytes_push(out, 0) != 0 }
+}
+
+fn frontend_hash_inputs(inputs: FrontendInputs, label: String, ids: i64, links: bool) -> String {
+    let out = unsafe { keel_bytes_from_str_owned(label) }
+    if out == 0 { return "" }
+    defer build_bytes_drop(out)
+    let sorted_links = svec_new()
+    if links {
+        let mut i = 0
+        while i < svec_len(inputs.link_paths) {
+            build_sorted_insert(sorted_links, svec_get(inputs.link_paths, i))
+            i += 1
+        }
+    }
+    let mut i = 0
+    let mut link = 0
+    while i < svec_len(ids) || link < svec_len(sorted_links) {
+        let id = svec_get(ids, i)
+        let path = svec_get(sorted_links, link)
+        // A link record sorts after an identically named source and before
+        // any extension of that source name because its next byte is NUL.
+        if link < svec_len(sorted_links) && (i == svec_len(ids) || build_order(path, id)) {
+            let digest = svec_get(inputs.link_digests, build_string_index(inputs.link_paths, path))
+            if !frontend_hash_append(out, path) || !frontend_hash_append(out, "target") ||
+                !frontend_hash_append(out, digest) { return "" }
+            link += 1
+        } else {
+            let row = sym_index_find(inputs.by_id, id)
+            if !frontend_hash_append(out, id) || !frontend_hash_append(out, svec_get(inputs.sources, row + 2)) { return "" }
+            i += 1
+        }
+    }
+    return build_blake3(out)
+}
+
+fn frontend_fingerprint(workspace: BuildWorkspaceIndex, inputs: FrontendInputs, root: String, overlays: i64) -> String {
+    let ancestors = svec_new()
+    let mut i = 0
+    while i < 256 {
+        let _row = svec_push(ancestors, "")
+        i += 1
+    }
+    if !frontend_walk(inputs, workspace, root, root, "", "@project/", false, false, ancestors, 0) ||
+        svec_len(inputs.local_ids) == 0 { return "" }
+    let dirs = build_strings("std x", 32)
+    let mut group = 0
+    while group < svec_len(dirs) {
+        let dir = svec_get(dirs, group)
+        let label = if dir == "std" { "@stdlib" } else { "@x" }
+        let roots = frontend_bundled_roots(root, dir)
+        let mut ordinal = 0
+        i = 0
+        while i < svec_len(roots) {
+            let absolute = svec_get(roots, i)
+            let prefix = label ++ (if ordinal == 0 { "" } else { "-" ++ i64_text(ordinal) }) ++ "/"
+            let before = svec_len(inputs.dependencies) + svec_len(inputs.link_paths)
+            if !frontend_walk(inputs, workspace, absolute, absolute, "", prefix, true, false, ancestors, 0) { return "" }
+            if svec_len(inputs.dependencies) + svec_len(inputs.link_paths) != before { ordinal += 1 }
+            i += 1
+        }
+        group += 1
+    }
+    i = 0
+    while i < svec_len(overlays) {
+        let path = svec_get(overlays, i)
+        let id = "@overlay/" ++ path_relative(root, path)
+        frontend_source(inputs, path, id, build_blake3_text(svec_get(overlays, i + 1)), false)
+        i += 2
+    }
+    return frontend_hash_inputs(inputs, "keel.frontend.deps.v1\n", inputs.dependencies, true)
+}
+
+fn frontend_relative(kind: String, digest: String, extension: String) -> String {
+    return "frontend-v1/" ++ kind ++ "/" ++ str_slice(digest, 0, 2) ++ "/" ++ digest ++ extension
+}
+
+fn frontend_read_cache(hot: String, packs: Vec[BuildCachePack], path: String, limit: i64) -> i64 {
+    let bytes = build_read_file(build_path(hot, path), limit)
+    if bytes != 0 && build_bytes_len(bytes) != 0 { return bytes }
+    build_bytes_drop(bytes)
+    let base = build_base_lookup(packs, path)
+    if build_bytes_len(base) <= limit { return base }
+    build_bytes_drop(base)
+    return 0
+}
+
+fn frontend_json_strings(data: BuildData, node: i64) -> i64 {
+    let strings = svec_new()
+    let children = build_children(data, node)
+    let mut i = 0
+    while i < ivec_len(children) {
+        let _entry = svec_push(strings, build_value(data, ivec_get(children, i)))
+        i += 1
+    }
+    return strings
+}
+
+fn frontend_parse_entry(text: String, key: String) -> FrontendEntry {
+    let doc = build_parse_data(text, "frontend cache manifest", true)
+    let data = doc.data
+    if doc.error != "" || build_field_text(data, doc.root, "format") != "keel.frontend.v1" ||
+        build_field_text(data, doc.root, "key") != key { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let loaded = frontend_json_strings(data, build_field(data, doc.root, "loaded"))
+    if svec_len(loaded) == 0 { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let digest = build_field_text(data, doc.root, "kir")
+    if !build_hex_digest(digest, 64) { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let files = svec_new()
+    let file_rows = build_children(data, build_field(data, doc.root, "files"))
+    let mut i = 0
+    while i < ivec_len(file_rows) {
+        let row = ivec_get(file_rows, i)
+        let _path = svec_push(files, build_field_text(data, row, "path"))
+        let _digest = svec_push(files, build_field_text(data, row, "digest"))
+        i += 1
+    }
+    let mut packages = Vec[FrontendPackage].new()
+    let package_rows = build_children(data, build_field(data, doc.root, "packages"))
+    i = 0
+    while i < ivec_len(package_rows) {
+        let row = ivec_get(package_rows, i)
+        packages.push(FrontendPackage {
+            name: build_field_text(data, row, "name"), files: frontend_json_strings(data, build_field(data, row, "files")),
+            imports: build_field_text(data, row, "imports"), surface: build_field_text(data, row, "surface"),
+            metadata: build_field_text(data, row, "bmeta"), semantic: build_field_text(data, row, "semantic"),
+            functions: frontend_json_strings(data, build_field(data, row, "functions")),
+            main: build_field_text(data, row, "main") == "1",
+        })
+        i += 1
+    }
+    let shadowed = build_field(data, doc.root, "shadowed_builtins")
+    return FrontendEntry { key: key, kir: digest, files: files, loaded: loaded, packages: packages,
+        shadowed: frontend_json_strings(data, shadowed),
+        patchable: build_kind(data, shadowed) == BUILD_DATA_ARRAY && build_field_text(data, doc.root, "patchable") == "1" }
+}
+
+fn frontend_read_entry(zones: BuildCacheZones, packs: Vec[BuildCachePack], key: String) -> FrontendEntry {
+    if !build_hex_digest(key, 64) { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let manifest = frontend_read_cache(zones.hot_exec, packs, frontend_relative("entries", key, ".json"), 134217728)
+    if manifest == 0 { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    defer build_bytes_drop(manifest)
+    let entry = frontend_parse_entry(build_byte_text(manifest, 0, build_bytes_len(manifest)), key)
+    if entry.key == "" { return entry }
+    let blob = frontend_read_cache(zones.hot_exec, packs, frontend_relative("kir", entry.kir, ".kir"), 536870912)
+    if blob == 0 { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    defer build_bytes_drop(blob)
+    if build_blake3(blob) != entry.kir { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let kir = build_byte_text(blob, 0, build_bytes_len(blob))
+    if kir == "" { return FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    return FrontendEntry { ..entry, kir: kir }
+}
+
+fn frontend_paths(inputs: FrontendInputs, loaded: i64) -> i64 {
+    let paths = svec_new()
+    let mut i = 0
+    while i < svec_len(loaded) {
+        let path = frontend_source_path(inputs, svec_get(loaded, i))
+        if path == "" || svec_push(paths, path) < 0 { return 0 }
+        i += 1
+    }
+    return paths
+}
+
+fn frontend_patch_rows(inputs: FrontendInputs, old: FrontendEntry, package_by_file: i64, counters: i64) -> i64 {
+    let rows = ivec_new()
+    if svec_len(old.files) != svec_len(inputs.local_ids) * 2 { return rows }
+    let mut i = 0
+    while i < svec_len(inputs.local_ids) {
+        let id = svec_get(inputs.local_ids, i)
+        if svec_get(old.files, i * 2) != id { return 0 }
+        let source = sym_index_find(inputs.by_id, id)
+        if svec_get(old.files, i * 2 + 1) != svec_get(inputs.sources, source + 2) {
+            let slot = sym_index_find(package_by_file, id)
+            if slot < 0 || !old.patchable {
+                frontend_debug("previous entry cannot patch " ++ id)
+                frontend_count(counters, FRONTEND_INVALIDATIONS, 1)
+                return 0
+            }
+            let package = match old.packages.get(slot) { Some(value) => value, None => { return 0 }, }
+            if package.surface == "" || svec_len(package.files) != 1 {
+                frontend_debug("previous entry cannot patch " ++ id)
+                frontend_count(counters, FRONTEND_INVALIDATIONS, 1)
+                return 0
+            }
+            let _row = ivec_push(rows, source)
+        }
+        i += 1
+    }
+    return rows
+}
+
+fn frontend_cache_open(zones: BuildCacheZones, root: String, options: String, overlays: i64, counters: i64) -> Option[FrontendCache] {
+    let enabled = unsafe { keel_env_get("KEEL_FRONTEND_CACHE") }
+    if root == "" || zones.hot_exec == "" || enabled == "0" || enabled == "false" { return None }
+    let workspace = build_virtual_workspace_index(zones, true)
+    defer build_close_workspace(workspace)
+    let executable = canonical_frontend_path(unsafe { keel_llvm_executable_path() })
+    if executable == "" { return None }
+    let binary = build_workspace_hash(workspace, executable)
+    if binary.error != "" { return None }
+    let compiler = binary.digest
+    let inputs = FrontendInputs { sources: svec_new(), by_path: sym_index_new(), by_id: sym_index_new(),
+        local_ids: svec_new(), dependencies: svec_new(), link_paths: svec_new(), link_digests: svec_new() }
+    let deps = frontend_fingerprint(workspace, inputs, root, overlays)
+    frontend_count(counters, FRONTEND_FILE_READS, ivec_get(workspace.counters, 1))
+    frontend_count(counters, FRONTEND_STAT_COUNT, ivec_get(workspace.counters, 0))
+    let _saved = build_save_workspace_index(workspace)
+    if deps == "" { return None }
+    let opts = options ++ "\ndeps=" ++ deps
+    let key = frontend_hash_inputs(inputs, "keel.frontend.entry.v1\ncompiler=" ++ compiler ++ "\noptions=" ++ opts ++ "\n", inputs.local_ids, false)
+    let state_key = build_blake3_text(compiler ++ "\n" ++ opts)
+    let anchor = build_path(zones.local_cache, "frontend-entry-" ++ str_slice(state_key, 0, 16) ++ ".v1")
+    let state = build_strings(build_read_text_file(anchor, 1048576), 10)
+    let old_key = if svec_get(state, 0) == state_key { svec_get(state, 1) } else { "" }
+    let exact = frontend_read_entry(zones, workspace.packs, key)
+    let package_by_file = sym_index_new()
+    let mut cache = FrontendCache { zones: zones, inputs: inputs, key: key, anchor: anchor, state_key: state_key,
+        old: exact, patches: 0, package_by_file: package_by_file, counters: counters }
+    if exact.key != "" && frontend_paths(inputs, exact.loaded) != 0 {
+        frontend_count(counters, FRONTEND_WHOLE_HITS, 1)
+        frontend_debug("whole-program frontend cache hit")
+        if old_key != key { frontend_write_anchor(cache) }
+        return Some(cache)
+    }
+    cache.old = if old_key != key { frontend_read_entry(zones, workspace.packs, old_key) } else { FrontendEntry { packages: Vec[FrontendPackage].new() } }
+    let old = cache.old
+    let mut i = 0
+    while i < old.packages.len() {
+        let package = match old.packages.get(i) { Some(value) => value, None => { break }, }
+        let mut j = 0
+        while j < svec_len(package.files) {
+            sym_index_insert(package_by_file, svec_get(package.files, j), i)
+            j += 1
+        }
+        i += 1
+    }
+    cache.patches = frontend_patch_rows(inputs, old, package_by_file, counters)
+    frontend_count(counters, FRONTEND_PACKAGE_MISSES, ivec_len(cache.patches))
+    i = 0
+    while i < ivec_len(cache.patches) {
+        let id = svec_get(inputs.sources, ivec_get(cache.patches, i) + 1)
+        let package = match old.packages.get(sym_index_find(package_by_file, id)) { Some(value) => value, None => { break }, }
+        frontend_debug("package patch candidate: " ++ package.name)
+        i += 1
+    }
+    return Some(cache)
+}
+
+fn frontend_write_anchor(cache: FrontendCache) {
+    let _written = build_publish_text(cache.anchor, cache.state_key ++ "\n" ++ cache.key ++ "\n", false)
+}
+
+fn frontend_entry_files(inputs: FrontendInputs) -> i64 {
+    let files = svec_new()
+    let mut i = 0
+    while i < svec_len(inputs.local_ids) {
+        let id = svec_get(inputs.local_ids, i)
+        let _path = svec_push(files, id)
+        let _digest = svec_push(files, svec_get(inputs.sources, sym_index_find(inputs.by_id, id) + 2))
+        i += 1
+    }
+    return files
+}
+
+fn frontend_publish_entry(cache: FrontendCache, entry: FrontendEntry) -> bool {
+    let digest = build_blake3_text(entry.kir)
+    let path = build_path(cache.zones.hot_exec, frontend_relative("kir", digest, ".kir"))
+    if build_publish_text(path, entry.kir, false) != "" { return false }
+    let out = buf_new()
+    buf_push_str(out, "{\"format\":\"keel.frontend.v1\",\"key\":" ++ bmeta_quote(cache.key) ++
+        ",\"kir\":" ++ bmeta_quote(digest) ++ ",\"loaded\":" ++ bmeta_cache_quoted(entry.loaded) ++ ",\"files\":[")
+    let mut i = 0
+    while i < svec_len(entry.files) {
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, "{\"path\":" ++ bmeta_quote(svec_get(entry.files, i)) ++
+            ",\"digest\":" ++ bmeta_quote(svec_get(entry.files, i + 1)) ++ "}")
+        i += 2
+    }
+    buf_push_str(out, "],\"patchable\":" ++ i64_text(flag(entry.patchable)) ++
+        ",\"shadowed_builtins\":" ++ bmeta_cache_quoted(entry.shadowed) ++ ",\"packages\":[")
+    i = 0
+    while i < entry.packages.len() {
+        let package = match entry.packages.get(i) { Some(value) => value, None => { return false }, }
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, "{\"name\":" ++ bmeta_quote(package.name) ++ ",\"files\":" ++ bmeta_cache_quoted(package.files) ++
+            ",\"imports\":" ++ bmeta_quote(package.imports) ++ ",\"surface\":" ++ bmeta_quote(package.surface) ++
+            ",\"bmeta\":" ++ bmeta_quote(package.metadata) ++ ",\"semantic\":" ++ bmeta_quote(package.semantic) ++
+            ",\"functions\":" ++ bmeta_cache_quoted(package.functions) ++ ",\"main\":" ++ i64_text(flag(package.main)) ++ "}")
+        i += 1
+    }
+    buf_push_str(out, "]}")
+    let manifest = build_path(cache.zones.hot_exec, frontend_relative("entries", cache.key, ".json"))
+    if build_publish_text(manifest, buf_as_str(out), false) != "" { return false }
+    frontend_write_anchor(cache)
+    return true
+}
+
+fn frontend_store_package(cache: FrontendCache, parsed: FrontendKir, name: String, files: i64,
+                          names: i64, main: bool, body: String) -> Option[FrontendPackage] {
+    if name == "" { return None }
+    let fingerprint = build_blake3_text(body)
+    let envelope = "{\"version\":1,\"fingerprint\":" ++ bmeta_quote(fingerprint) ++
+        ",\"semantic_fingerprint\":" ++ bmeta_quote(fingerprint) ++ ",\"summary\":" ++ body ++ "}"
+    let metadata = build_decode_bmeta_json(envelope)
+    let encoded = build_encode_bmeta(metadata, "")
+    if encoded.error != "" || encoded.data == 0 { return None }
+    defer build_bytes_drop(encoded.data)
+    let digest = build_blake3(encoded.data)
+    let path = build_path(cache.zones.hot_exec, frontend_relative("bmeta", digest, ".bmeta"))
+    if build_publish_bytes(path, encoded.data, false, 420) != "" { return None }
+    let ids = svec_new()
+    let mut imports = ""
+    let mut surface = ""
+    let mut i = 0
+    while i < svec_len(files) {
+        let row = sym_index_find(cache.inputs.by_path, svec_get(files, i))
+        let id = svec_get(cache.inputs.sources, row + 1)
+        if row >= 0 && build_string_index(ids, id) < 0 {
+            imports = if svec_len(ids) == 0 { svec_get(files, i + 1) } else { "" }
+            let hash = svec_get(files, i + 2)
+            if hash != "" { surface = hash }
+            let _id = svec_push(ids, id)
+        }
+        i += 3
+    }
+    let functions = svec_new()
+    i = 0
+    while i < svec_len(names) {
+        let function = svec_get(names, i)
+        if sym_index_find(parsed.functions, function) >= 0 { let _name = svec_push(functions, function) }
+        i += 1
+    }
+    return Some(FrontendPackage { name: name, files: ids, imports: imports, surface: surface, metadata: digest,
+        semantic: metadata.semantic, functions: functions, main: main })
+}
+
+fn frontend_patch_input(cache: FrontendCache, index: i64) -> FrontendCacheInput {
+    let row = ivec_get(cache.patches, index)
+    let id = svec_get(cache.inputs.sources, row + 1)
+    let selected = sym_index_find(cache.package_by_file, id)
+    let package = match cache.old.packages.get(selected) { Some(value) => value, None => { return FrontendCacheInput { mode: 0, cache: Some(cache) } }, }
+    let fields = svec_new()
+    let _root = svec_push(fields, cache.zones.hot_exec)
+    let _count = svec_push(fields, i64_text(svec_len(cache.zones.bases)))
+    let mut i = 0
+    while i < svec_len(cache.zones.bases) {
+        let _base = svec_push(fields, svec_get(cache.zones.bases, i))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(cache.old.loaded) {
+        let source = svec_get(cache.old.loaded, i)
+        let slot = sym_index_find(cache.package_by_file, source)
+        if slot >= 0 && slot != selected {
+            if let Some(candidate) = cache.old.packages.get(slot) {
+                if !candidate.main && svec_len(candidate.files) == 1 {
+                    let _path = svec_push(fields, frontend_source_path(cache.inputs, source))
+                    let _digest = svec_push(fields, candidate.metadata)
+                    let _imports = svec_push(fields, candidate.imports)
+                }
+            }
+        }
+        i += 1
+    }
+    return FrontendCacheInput { mode: 2, cache: Some(cache), patch_index: index,
+        patch_file: svec_get(cache.inputs.sources, row), changed_package: package.name, imports: package.imports,
+        surface_digest: package.surface, source_digest: svec_get(cache.inputs.sources, row + 2),
+        shadowed_builtins: cache.old.shadowed, package_inputs: fields }
+}
+
+fn frontend_fallback(input: FrontendCacheInput) -> FrontendCacheInput {
+    if let Some(cache) = input.cache { frontend_count(cache.counters, FRONTEND_INVALIDATIONS, 1) }
+    return FrontendCacheInput { mode: 0, cache: input.cache }
+}
+
+fn frontend_read_digests_match(cache: FrontendCache, sources: i64, patch: bool) -> bool {
+    let mut row = 0
+    while row < svec_len(sources) {
+        let path = svec_get(sources, row + FRONTEND_SOURCE_PATH)
+        let fingerprint = sym_index_find(cache.inputs.by_path, path)
+        let read_digest = svec_get(sources, row + FRONTEND_SOURCE_DIGEST)
+        if fingerprint < 0 || (patch && build_string_index(cache.old.loaded, svec_get(cache.inputs.sources, fingerprint + 1)) < 0) ||
+            (read_digest != "" && read_digest != svec_get(cache.inputs.sources, fingerprint + 2)) {
+            frontend_debug("source changed or was outside the frontend fingerprint")
+            return false
+        }
+        row += FRONTEND_SOURCE_FIELDS
+    }
+    return true
+}
+
+fn frontend_native_source(path: String) -> bool {
+    let mut dir = path_dirname(path)
+    while true {
+        let parent = path_dirname(dir)
+        if parent == dir { return false }
+        if build_ends(parent, "/x") && (build_path_has_kind(build_path(dir, "keel.mod"), 1) ||
+            build_path_has_kind(build_path(dir, "build.keel"), 1) || build_path_has_kind(build_path(dir, "native"), 2)) {
+            return true
+        }
+        dir = parent
+    }
+    return false
+}
+
+fn frontend_apply_patch(input: FrontendCacheInput, st: CompilerState, kir: String, bmeta: String,
+                        project: SourceProject) -> FrontendCacheInput {
+    let cache = match input.cache { Some(value) => value, None => { return FrontendCacheInput {} }, }
+    if !frontend_read_digests_match(cache, st.frontend_sources, true) { return frontend_fallback(input) }
+    let paths = frontend_paths(cache.inputs, cache.old.loaded)
+    if paths == 0 { return frontend_fallback(input) }
+    let mut i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        if build_string_index(project.dependencies, path) >= 0 || frontend_native_source(path) {
+            return frontend_fallback(input)
+        }
+        i += 1
+    }
+    let row = ivec_get(cache.patches, input.patch_index)
+    let id = svec_get(cache.inputs.sources, row + 1)
+    let package = match cache.old.packages.get(sym_index_find(cache.package_by_file, id)) { Some(value) => value, None => { return frontend_fallback(input) }, }
+    let updated = build_decode_bmeta_json(bmeta)
+    if updated.error != "" || updated.semantic != package.semantic {
+        frontend_debug("patch: changed package exports changed, rebuilding")
+        return frontend_fallback(input)
+    }
+    let patched = frontend_patch_kir(cache.old.kir, kir, package.functions)
+    if patched == "" {
+        frontend_debug("patch: incompatible KIR")
+        return frontend_fallback(input)
+    }
+    let next = input.patch_index + 1
+    if next < ivec_len(cache.patches) {
+        return frontend_patch_input(FrontendCache { ..cache, old: FrontendEntry { ..cache.old, kir: patched } }, next)
+    }
+    let entry = FrontendEntry { ..cache.old, kir: patched, files: frontend_entry_files(cache.inputs) }
+    if !frontend_publish_entry(cache, entry) || !frontend_publish_paths(project, paths) { return frontend_fallback(input) }
+    frontend_count(cache.counters, FRONTEND_PATCH_HITS, next)
+    frontend_count(cache.counters, FRONTEND_PACKAGE_HITS, cache.old.packages.len() - next)
+    return FrontendCacheInput { mode: 1, kir: patched }
+}
+
+fn frontend_publish_paths(project: SourceProject, paths: i64) -> bool {
+    return project.handle == 0 || unsafe { keel_host_set_loaded_sources(project.handle, paths) } != 0
+}
+
+fn frontend_store(cache: FrontendCache, st: CompilerState, kir: String, patchable: bool) {
+    if !frontend_read_digests_match(cache, st.frontend_sources, false) { return }
+    let parsed = frontend_kir(kir)
+    if !parsed.valid { return }
+    let packages = match bmeta_cache_manifest(st, cache, parsed) { Some(value) => value, None => { return }, }
+    let loaded = svec_new()
+    let mut row = 0
+    while row < svec_len(st.frontend_sources) {
+        let source = sym_index_find(cache.inputs.by_path, svec_get(st.frontend_sources, row + FRONTEND_SOURCE_PATH))
+        let _id = svec_push(loaded, svec_get(cache.inputs.sources, source + 1))
+        row += FRONTEND_SOURCE_FIELDS
+    }
+    let shadowed = build_parse_data(frontend_shadowed_builtins(st), "shadowed builtins", true)
+    let entry = FrontendEntry { kir: kir, files: frontend_entry_files(cache.inputs), loaded: loaded,
+        shadowed: frontend_json_strings(shadowed.data, shadowed.root), packages: packages,
+        patchable: patchable && !parsed.has_locations }
+    let _stored = frontend_publish_entry(cache, entry)
+}

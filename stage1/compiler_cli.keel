@@ -29,7 +29,7 @@ import syntax
 import fmt_layout
 import bridge_link
 import compiler_timings
-import frontend_cache_kir
+import frontend_cache
 import driver_analysis
 
 extern "c" fn keel_host_resolve_project_snapshot(path: String, command: String, target: String,
@@ -49,11 +49,6 @@ extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: Stri
 extern "c" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
     args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
-extern "c" fn keel_host_frontend_begin_input(project: i64, options_key: String, fields: i64, packages: i64) -> i64
-extern "c" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
-extern "c" fn keel_host_frontend_store_package_snapshot(name: String, files: i64, functions: String,
-                                               main: i64, body: String) -> i64
-extern "c" fn keel_host_frontend_apply_patch(kir: String, bmeta: String, fields: i64, accepted: i64, packages: i64) -> i64
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -755,6 +750,8 @@ fn wasm_target(target: String) -> bool {
 }
 
 struct CompilerProject {
+    zones: BuildCacheZones,
+    overlays: i64,
     source: SourceProject,
     inputs: i64,
     output: String,
@@ -773,8 +770,36 @@ fn resolve_compiler_project(command: String, opts: CliOptions, root: String) -> 
     }
     let message = svec_get(fields, 0)
     let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
+    let bases = svec_new()
+    let overlays = svec_new()
+    let dependencies = svec_new()
+    if handle != 0 {
+        let count = build_uint(svec_get(fields, 14), svec_len(fields))
+        let mut i = 15
+        while i < 15 + count {
+            let _base = svec_push(bases, svec_get(fields, i))
+            i += 1
+        }
+        let overlay_count = build_uint(svec_get(fields, i), svec_len(fields))
+        i += 1
+        let end = i + overlay_count * 2
+        while i < end {
+            let _item = svec_push(overlays, svec_get(fields, i))
+            i += 1
+        }
+        while i < svec_len(fields) {
+            let _path = svec_push(dependencies, svec_get(fields, i))
+            i += 1
+        }
+    }
+    let zones = BuildCacheZones { workspace: svec_get(fields, 7), os: unsafe { keel_host_os() },
+        workspace_id: "", profile: svec_get(fields, 8), scratch: svec_get(fields, 9),
+        local_cache: svec_get(fields, 10), hot_exec: svec_get(fields, 11), cold_shared: svec_get(fields, 12),
+        overlay_upperdir: svec_get(fields, 13), bases: bases, error: "" }
     return CompilerProject {
-        source: SourceProject { handle: handle, root: svec_get(fields, 1), x_dependency: svec_get(fields, 2) == "1" },
+        zones: zones, overlays: overlays,
+        source: SourceProject { handle: handle, root: svec_get(fields, 1), x_dependency: svec_get(fields, 2) == "1",
+            dependencies: dependencies },
         inputs: inputs, output: svec_get(fields, 3), cwd: svec_get(fields, 4),
         library_output: build_uint(svec_get(fields, 5), 2), native_dependencies: svec_get(fields, 6) == "1",
         error: error,
@@ -814,22 +839,6 @@ fn wasm_package_contracts(st: CompilerState) -> String {
         i += 1
     }
     return buf_as_str(out)
-}
-
-fn frontend_cache_input(mode: i64, fields: i64, packages: i64) -> FrontendCacheInput {
-    if mode == 1 { return FrontendCacheInput { mode: mode, kir: svec_get(fields, 0) } }
-    if mode == 2 {
-        let shadowed = svec_new()
-        let mut i = 5
-        while i < svec_len(fields) {
-            let _name = svec_push(shadowed, svec_get(fields, i))
-            i += 1
-        }
-        return FrontendCacheInput { mode: mode, patch_file: svec_get(fields, 0), changed_package: svec_get(fields, 1),
-            shadowed_builtins: shadowed, imports: svec_get(fields, 2), surface_digest: svec_get(fields, 3),
-            source_digest: svec_get(fields, 4), package_inputs: packages }
-    }
-    return FrontendCacheInput { mode: mode }
 }
 
 fn frontend_patch_matches(st: CompilerState, input: FrontendCacheInput) -> bool {
@@ -894,8 +903,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " ++ diagnostic_json(st, in_path)) }
         }
-        let _invalidated = unsafe { keel_host_frontend_apply_patch("", "", 0, 0, 0) }
-        return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
+        return compile_input(in_path, project, testing, opts, timings, frontend_fallback(frontend), 0)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -906,43 +914,29 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
     if frontend.mode >= 0 && !str_eq(kir, "") {
         if patching {
             let changed_meta = canonical_bmeta_for(st, frontend.changed_package)
-            let fields = svec_new()
-            let packages = svec_new()
-            let accepted = frontend_patch_matches(st, frontend)
-            let patched = unsafe { keel_host_frontend_apply_patch(kir, changed_meta, fields, flag(accepted), packages) }
-            let next_input = frontend_cache_input(patched, fields, packages)
-            if patched == 0 {
-                return compile_input(in_path, project, testing, opts, timings, FrontendCacheInput { mode: 0 }, 0)
+            let next_input = if frontend_patch_matches(st, frontend) {
+                frontend_apply_patch(frontend, st, kir, changed_meta, project)
+            } else { frontend_fallback(frontend) }
+            if next_input.mode == 0 {
+                return compile_input(in_path, project, testing, opts, timings, next_input, 0)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
                 if diagnostics == 0 { diagnostics = svec_new() }
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
-            if patched == 2 {
+            if next_input.mode == 2 {
                 return compile_input(in_path, project, testing, opts, timings, next_input, diagnostics)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" ++ bmeta_join(diagnostics, ",") ++ "]"))
             }
             kir = next_input.kir
-        } else if frontend.mode == 0 {
-            let mut debug: i64 = 0
-            if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
-            let started: i64 = unsafe { keel_monotonic_now_ns() }
-            let manifest_ok: i64 = bmeta_cache_manifest(st)
-            if debug != 0 {
-                unsafe { keel_eprintln("[frontend-cache] manifest " ++ i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) ++ " us") }
-            }
-            if manifest_ok != 0 {
-                // Trait lookup can observe implementations outside the edited
-                // module's import closure. Until the cache restores those
-                // implementations, only offer whole-program reuse.
-                let patchable = ivec_len(st.trait_implementations) == 0 &&
-                    ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0
-                let shadowed_builtins = frontend_shadowed_builtins(st)
-                let _stored: i64 = unsafe { keel_host_frontend_store(kir, flag(patchable), shadowed_builtins) }
-            }
+        } else if let Some(cache) = frontend.cache {
+            // A partial compile does not restore trait implementations outside its import closure.
+            let patchable = ivec_len(st.trait_implementations) == 0 &&
+                ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0
+            frontend_store(cache, st, kir, patchable)
         }
     }
     if opts.emit_bmeta && !opts.syntax_only { println(canonical_bmeta(st)) }
@@ -1039,7 +1033,7 @@ fn prepare_native_libraries(project: i64, index: i64, opts: CliOptions, testing:
     return Some(buf_as_str(out))
 }
 
-fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64) -> i64 {
+fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
     let project = resolved.source.handle
     let input = svec_get(resolved.inputs, index)
     let testing = str_eq(command, "test")
@@ -1061,13 +1055,22 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    let frontend = if frontend_cache_eligible(command, opts) {
-        let fields = svec_new()
-        let packages = svec_new()
+    let mut frontend = FrontendCacheInput {}
+    if frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, resolved.source.root, input)
-        let mode = unsafe { keel_host_frontend_begin_input(project, key, fields, packages) }
-        frontend_cache_input(mode, fields, packages)
-    } else { FrontendCacheInput {} }
+        if let Some(cache) = frontend_cache_open(resolved.zones, resolved.source.root, key, resolved.overlays, cache_stats) {
+            if cache.old.key == cache.key {
+                let paths = frontend_paths(cache.inputs, cache.old.loaded)
+                if paths != 0 && frontend_publish_paths(resolved.source, paths) {
+                    frontend = FrontendCacheInput { mode: 1, kir: cache.old.kir }
+                }
+            } else if ivec_len(cache.patches) != 0 {
+                frontend = frontend_patch_input(cache, 0)
+            } else {
+                frontend = FrontendCacheInput { mode: 0, cache: Some(cache) }
+            }
+        }
+    }
     let kir = if frontend.mode == 1 { frontend.kir }
         else { compile_input(input, resolved.source, testing, opts, timings, frontend, 0) }
     if str_eq(kir, "") { return 1 }
@@ -1412,17 +1415,18 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
         cli_error("--emit-analysis requires one checked input")
         return 2
     }
+    let cache_stats = if timings != 0 { build_int_buffer(7, 0) } else { 0 }
     let mut result: i64 = 0
     let mut i: i64 = 0
     while i < count {
-        let status: i64 = compile_target(command, opts, resolved, i, timings)
+        let status: i64 = compile_target(command, opts, resolved, i, timings, cache_stats)
         if status != 0 { result = status }
         i += 1
     }
     if timings != 0 {
         let now: i64 = unsafe { keel_monotonic_now_ns() }
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
-        let cache = compiler_cache_timings(opts.timings_json || opts.json_diagnostics)
+        let cache = compiler_cache_timings(cache_stats, opts.timings_json || opts.json_diagnostics)
         if str_eq(command, "build") {
             let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
             let timing_status = finish_build_timings(timings, cache, opts.timings_chrome, format)

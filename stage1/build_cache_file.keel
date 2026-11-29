@@ -9,7 +9,7 @@ extern "c" fn keel_host_open(path: String, flags: u64, mode: u64) -> i64
 extern "c" fn keel_host_close(file: i64) -> i64
 extern "c" fn keel_host_read(file: i64, data: i64, length: u64) -> i64
 extern "c" fn keel_host_write(file: i64, data: i64, length: u64) -> i64
-extern "c" fn keel_host_stat(path: String, data: i64) -> i64
+extern "c" fn keel_host_stat_with_identity(path: String, data: i64, device: i64, inode: i64) -> i64
 extern "c" fn keel_host_realpath(path: String, data: *mut u8, capacity: u64, length: *mut u64) -> i64
 extern "c" fn keel_host_last_error(data: *mut u8, capacity: u64)
 extern "c" fn keel_host_mkdir_p(path: String) -> i64
@@ -191,16 +191,23 @@ struct BuildFileStat {
     size: i64,
     mtime: i64,
     ctime: i64,
+    device: u64,
+    inode: u64,
 }
 
 fn build_file_stat(path: String) -> BuildFileStat {
-    let data = unsafe { keel_bytes_create_owned(48) } // keel_host_stat_t has six 64-bit fields.
+    // Six stat fields followed by two independent identity outputs.
+    let data = unsafe { keel_bytes_create_owned(64) }
     let mut kind = 0
     let mut size = 0
     let mut mtime = 0
     let mut ctime = 0
-    if data != 0 && unsafe { keel_host_stat(path, build_bytes_address(data)) } == 0 {
-        let address = build_bytes_address(data)
+    let mut device: u64 = 0
+    let mut inode: u64 = 0
+    let address = if data != 0 { build_bytes_address(data) } else { 0 }
+    if data != 0 && unsafe { keel_host_stat_with_identity(path, address, address + 48, address + 56) } == 0 {
+        device = unsafe { ptr_load[u64](address, 6) }
+        inode = unsafe { ptr_load[u64](address, 7) }
         size = unsafe { ptr_load[i64](address, 0) }
         mtime = unsafe { ptr_load[i64](address, 1) }
         ctime = unsafe { ptr_load[i64](address, 2) }
@@ -210,7 +217,7 @@ fn build_file_stat(path: String) -> BuildFileStat {
         if unsafe { ptr_load[i64](address, 5) } != 0 { kind = 3 }
     }
     build_bytes_drop(data)
-    return BuildFileStat { kind: kind, size: size, mtime: mtime, ctime: ctime }
+    return BuildFileStat { kind: kind, size: size, mtime: mtime, ctime: ctime, device: device, inode: inode }
 }
 
 fn build_path_has_kind(path: String, kind: i64) -> bool {

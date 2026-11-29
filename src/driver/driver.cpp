@@ -2580,18 +2580,6 @@ bool frontend_extern_matches(std::string_view ext, std::string_view definition) 
     return signature == ext;
 }
 
-extern "C" int64_t keel_svec_new(void);
-
-// The checked-in bootstrap seed does not export the Stage-1 splice.
-#if defined(_MSC_VER)
-extern "C" const char* keel_stage1_patch_frontend_kir(const char*, const char*, int64_t);
-extern "C" const char* keel_missing_stage1_patch_frontend_kir(const char*, const char*, int64_t) { return nullptr; }
-#pragma comment(linker, "/alternatename:keel_stage1_patch_frontend_kir=keel_missing_stage1_patch_frontend_kir")
-#else
-extern "C" __attribute__((weak))
-const char* keel_stage1_patch_frontend_kir(const char*, const char*, int64_t) { return nullptr; }
-#endif
-
 bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
                         const FrontendCacheEntry& base_entry,
                         const FrontendCachePackage& changed_package,
@@ -3177,29 +3165,9 @@ int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json
     }
 
     std::string patched;
-    {
-        const std::unique_ptr<keel_chunk_mgr_t, decltype(&keel_chunk_mgr_dispose)> arena(
-            keel_chunk_mgr_create(std::numeric_limits<int64_t>::max()), keel_chunk_mgr_dispose);
-        if (!arena) return 0;
-        struct Scope {
-            explicit Scope(keel_chunk_mgr_t* arena) { keel_mem_push(arena); }
-            ~Scope() { keel_mem_pop(); }
-        } scope(arena.get());
-        const auto functions = keel_svec_new();
-        if (!functions) return 0;
-        for (const auto& name : package->functions)
-            if (keel_svec_push(functions, name.c_str()) < 0) return 0;
-        const auto* stage1 = keel_stage1_patch_frontend_kir(session.base.kir.c_str(), kir.data(), functions);
-        if (stage1) {
-            if (!*stage1) {
-                frontend_debug("patch: incompatible KIR");
-                return 0;
-            }
-            patched.assign(stage1);
-        } else if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
-            frontend_debug("patch: " + error);
-            return 0;
-        }
+    if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
+        frontend_debug("patch: " + error);
+        return 0;
     }
     slice_ms("splice");
 
@@ -3863,6 +3831,20 @@ extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const c
                               project->output.c_str(), project->cwd.c_str(), library_kind, native_dependencies}) {
         if (keel_svec_push(fields, field) < 0) return 0;
     }
+    const auto push = [fields](const std::string& text) { return keel_svec_push(fields, text.c_str()) >= 0; };
+    const auto zones = build::current_cache_zones();
+    if (!push(zones.workspace.generic_string()) || !push(std::string(build::io_profile_name(zones.profile))) ||
+        !push(zones.scratch.generic_string()) || !push(zones.local_cache.generic_string()) ||
+        !push(zones.hot_exec.generic_string()) || !push(zones.cold_shared.generic_string()) ||
+        !push(zones.overlay_upperdir.generic_string()) || !push(std::to_string(zones.read_only_base_dirs.size())))
+        return 0;
+    for (const auto& base : zones.read_only_base_dirs)
+        if (!push(base.generic_string())) return 0;
+    if (!push(std::to_string(project->overlay.size()))) return 0;
+    for (const auto& [path, source] : project->overlay)
+        if (!push(fs::path(path).generic_string()) || !push(source)) return 0;
+    for (const auto& [path, _] : project->native.overlay_sources)
+        if (!push(fs::path(path).generic_string())) return 0;
     project.release();
     return handle;
 }

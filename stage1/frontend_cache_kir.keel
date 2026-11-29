@@ -3,28 +3,49 @@ package keelc_stage1
 import build_options
 import symbol_index
 
+extern "c" fn keel_buf_clear(buffer: i64) -> i64
+
 struct FrontendKir {
     lines: i64 = 0,
     names: i64 = 0,
     offsets: i64 = 0,
     functions: i64 = 0,
     valid: bool = false,
+    has_locations: bool = false,
+}
+
+fn frontend_kir_lines(text: String) -> i64 {
+    let size = str_len(text)
+    let lines = svec_new()
+    let line = buf_new()
+    defer { unsafe { keel_buf_free(line) } }
+    let mut i = 0
+    while i < size {
+        let byte = unsafe { keel_str_byte_at_known(text, size, i) }
+        if byte == 10 {
+            let _line = svec_push(lines, buf_as_str(line))
+            let _cleared = unsafe { keel_buf_clear(line) }
+        } else if byte != 13 || i + 1 == size || unsafe { keel_str_byte_at_known(text, size, i + 1) } != 10 {
+            buf_push_byte(line, byte)
+        }
+        i += 1
+    }
+    if size > 0 && unsafe { keel_str_byte_at_known(text, size, size - 1) } != 10 {
+        let _last = svec_push(lines, buf_as_str(line))
+    }
+    return lines
 }
 
 fn frontend_kir(text: String) -> FrontendKir {
-    let lines = build_strings(text, 10)
+    let lines = frontend_kir_lines(text)
     let names = svec_new()
     let offsets = ivec_new()
     let functions = sym_index_new()
+    let mut has_locations = false
     let mut i = 0
     while i < svec_len(lines) {
         let line = svec_get(lines, i)
-        if build_ends(line, "\r") { svec_set(lines, i, str_slice(line, 0, str_len(line) - 1)) }
-        i += 1
-    }
-    i = 0
-    while i < svec_len(lines) {
-        let line = svec_get(lines, i)
+        if str_starts_with(line, "; @file ") { has_locations = true }
         let mut name = ""
         let _start = ivec_push(offsets, i)
         i += 1
@@ -41,7 +62,8 @@ fn frontend_kir(text: String) -> FrontendKir {
         let _name = svec_push(names, name)
     }
     let _end = ivec_push(offsets, i)
-    return FrontendKir { lines: lines, names: names, offsets: offsets, functions: functions, valid: true }
+    return FrontendKir { lines: lines, names: names, offsets: offsets, functions: functions, valid: true,
+        has_locations: has_locations }
 }
 
 fn frontend_kir_header(kir: FrontendKir, segment: i64) -> String {
@@ -278,10 +300,4 @@ fn frontend_patch_kir(base: String, changed: String, functions: i64) -> String {
         i += 1
     }
     return buf_as_str(out)
-}
-
-// The native driver retains its splice for the checked-in bootstrap seed.
-@export(symbol: "keel_stage1_patch_frontend_kir")
-fn stage1_patch_frontend_kir(base: String, changed: String, functions: i64) -> String {
-    return frontend_patch_kir(base, changed, functions)
 }

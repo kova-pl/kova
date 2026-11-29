@@ -218,9 +218,11 @@ pub struct BuildWorkspaceIndex {
     zones: BuildCacheZones,
     packs: Vec[BuildCachePack],
     path: String,
+    keel_stat_index: bool,
     files: i64,
     digests: i64,
     stamps: i64,
+    identities: i64,
     base_oids: i64,
     base_digests: i64,
     git: BuildGitPaths,
@@ -229,27 +231,55 @@ pub struct BuildWorkspaceIndex {
 }
 
 pub fn build_virtual_workspace(zones: BuildCacheZones) -> BuildWorkspaceIndex {
+    return build_virtual_workspace_index(zones, false)
+}
+
+fn build_stat_fields(line: String) -> i64 {
+    let fields = svec_new()
+    let mut start = 0
+    let mut i = 0
+    while i < 6 {
+        let split = build_find_byte(line, 32, start)
+        if split == str_len(line) { return fields }
+        let _field = svec_push(fields, str_slice(line, start, split))
+        start = split + 1
+        i += 1
+    }
+    let _path = svec_push(fields, build_tail(line, start))
+    return fields
+}
+
+fn build_virtual_workspace_index(zones: BuildCacheZones, keel_stat_index: bool) -> BuildWorkspaceIndex {
     let files = svec_new()
     let digests = svec_new()
     let stamps = ivec_new()
-    let path = build_path(zones.local_cache, "stat-index.kovar-v2")
+    let identities = ivec_new()
+    let header = if keel_stat_index { "stat-index.v2" } else { "kovar.stat-index.v2" }
+    let path = build_path(zones.local_cache, if keel_stat_index { header } else { "stat-index.kovar-v2" })
     let rows = build_strings(build_read_text_file(path, 67108864), 10)
+    let offset = if keel_stat_index { 2 } else { 0 }
     let mut i = 1
-    while svec_len(rows) > 0 && str_eq(svec_get(rows, 0), "kovar.stat-index.v2") && i < svec_len(rows) {
-        let parts = build_strings(svec_get(rows, i), 9)
-        if svec_len(parts) == 5 {
-            let size = build_uint(svec_get(parts, 0), 9223372036854775807)
-            let mtime = build_uint(svec_get(parts, 1), 9223372036854775807)
-            let ctime = build_uint(svec_get(parts, 2), 9223372036854775807)
-            let digest = svec_get(parts, 3)
-            let file = svec_get(parts, 4)
-            if size >= 0 && mtime >= 0 && ctime > 0 && build_hex_digest(digest, 64) &&
-                build_workspace_name(file) && build_string_index(files, file) < 0 {
+    while svec_len(rows) > 0 && svec_get(rows, 0) == header && i < svec_len(rows) {
+        let row = svec_get(rows, i)
+        let parts = if keel_stat_index { build_stat_fields(row) } else { build_strings(row, 9) }
+        if svec_len(parts) == 5 + offset {
+            let size = build_uint(svec_get(parts, offset), 9223372036854775807)
+            let mtime = build_uint(svec_get(parts, offset + 1), 9223372036854775807)
+            let ctime = build_uint(svec_get(parts, offset + 2), 9223372036854775807)
+            let digest = svec_get(parts, offset + 3)
+            let file = svec_get(parts, offset + 4)
+            let device = if keel_stat_index { build_uint(svec_get(parts, 0), 9223372036854775807) } else { 0 }
+            let inode = if keel_stat_index { build_uint(svec_get(parts, 1), 9223372036854775807) } else { 0 }
+            let valid_path = if keel_stat_index { build_absolute(file) } else { build_workspace_name(file) }
+            if size >= 0 && mtime >= 0 && ctime > 0 && device >= 0 && inode >= 0 && build_hex_digest(digest, 64) &&
+                valid_path && build_string_index(files, file) < 0 {
                 let _file = svec_push(files, file)
                 let _digest = svec_push(digests, digest)
                 let _size = ivec_push(stamps, size)
                 let _mtime = ivec_push(stamps, mtime)
                 let _ctime = ivec_push(stamps, ctime)
+                let _device = ivec_push(identities, device)
+                let _inode = ivec_push(identities, inode)
             }
         }
         i += 1
@@ -281,8 +311,8 @@ pub fn build_virtual_workspace(zones: BuildCacheZones) -> BuildWorkspaceIndex {
     }
     let git = build_git_paths(zones.workspace)
     let git_index = build_git_index(git)
-    return BuildWorkspaceIndex { zones: zones, packs: packs, path: path, files: files, digests: digests, stamps: stamps,
-        base_oids: base_oids, base_digests: base_digests, git: git, git_index: git_index, counters: build_int_buffer(3, 0) }
+    return BuildWorkspaceIndex { zones: zones, packs: packs, path: path, keel_stat_index: keel_stat_index,
+        files: files, digests: digests, stamps: stamps, identities: identities, base_oids: base_oids, base_digests: base_digests, git: git, git_index: git_index, counters: build_int_buffer(3, 0) }
 }
 
 pub fn build_close_workspace(index: BuildWorkspaceIndex) {
@@ -291,12 +321,18 @@ pub fn build_close_workspace(index: BuildWorkspaceIndex) {
 
 fn build_save_workspace_index(index: BuildWorkspaceIndex) -> String {
     let out = buf_new()
-    buf_push_str(out, "kovar.stat-index.v2\n")
+    let legacy = index.keel_stat_index
+    let separator = if legacy { " " } else { "\t" }
+    buf_push_str(out, if legacy { "stat-index.v2\n" } else { "kovar.stat-index.v2\n" })
     let mut i = 0
     while i < svec_len(index.files) {
-        buf_push_str(out, i64_text(ivec_get(index.stamps, 3 * i)) ++ "\t" ++
-            i64_text(ivec_get(index.stamps, 3 * i + 1)) ++ "\t" ++ i64_text(ivec_get(index.stamps, 3 * i + 2)) ++
-            "\t" ++ svec_get(index.digests, i) ++ "\t" ++ svec_get(index.files, i) ++ "\n")
+        if legacy {
+            buf_push_str(out, i64_text(ivec_get(index.identities, 2 * i)) ++ " " ++
+                i64_text(ivec_get(index.identities, 2 * i + 1)) ++ " ")
+        }
+        buf_push_str(out, i64_text(ivec_get(index.stamps, 3 * i)) ++ separator ++
+            i64_text(ivec_get(index.stamps, 3 * i + 1)) ++ separator ++ i64_text(ivec_get(index.stamps, 3 * i + 2)) ++
+            separator ++ svec_get(index.digests, i) ++ separator ++ svec_get(index.files, i) ++ "\n")
         i += 1
     }
     return build_publish_text(index.path, buf_as_str(out), false)
@@ -308,7 +344,7 @@ struct BuildWorkspaceHash {
 }
 
 fn build_same_stat(a: BuildFileStat, b: BuildFileStat) -> bool {
-    return a.kind == b.kind && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime
+    return a.kind == b.kind && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime && a.device == b.device && a.inode == b.inode
 }
 
 fn build_workspace_hash(index: BuildWorkspaceIndex, path: String) -> BuildWorkspaceHash {
@@ -319,10 +355,14 @@ fn build_workspace_hash(index: BuildWorkspaceIndex, path: String) -> BuildWorksp
     let now = if str_eq(index.zones.os, "windows") { 0 } else { unsafe { keel_wall_now_ns() } }
     let info = build_file_stat(path)
     ivec_set(index.counters, 0, ivec_get(index.counters, 0) + 1)
-    let stored = build_string_index(index.files, relative)
+    let legacy = index.keel_stat_index
+    let key = if legacy { path } else { relative }
+    let stored = build_string_index(index.files, key)
     if build_settled(info, now) {
         if stored >= 0 && info.size == ivec_get(index.stamps, stored * 3) &&
-            info.mtime == ivec_get(index.stamps, 3 * stored + 1) && info.ctime == ivec_get(index.stamps, 3 * stored + 2) {
+            info.mtime == ivec_get(index.stamps, 3 * stored + 1) && info.ctime == ivec_get(index.stamps, 3 * stored + 2) &&
+            (!legacy || (info.device == ivec_get(index.identities, stored * 2) as u64 &&
+                info.inode == ivec_get(index.identities, stored * 2 + 1) as u64)) {
             return BuildWorkspaceHash { digest: svec_get(index.digests, stored), error: "" }
         }
         if index.git_index.valid && (str_eq(index.zones.overlay_upperdir, "") ||
@@ -350,18 +390,26 @@ fn build_workspace_hash(index: BuildWorkspaceIndex, path: String) -> BuildWorksp
         ivec_set(index.counters, 0, ivec_get(index.counters, 0) + 1)
         ivec_set(index.counters, 1, ivec_get(index.counters, 1) + 1)
         if build_same_stat(before, after) && size == after.size {
-            if build_workspace_name(relative) && after.ctime > 0 {
+            let valid_path = if legacy {
+                build_absolute(path) && build_find_byte(path, 10, 0) == str_len(path) &&
+                    after.device <= (9223372036854775807 as u64) && after.inode <= (9223372036854775807 as u64)
+            } else { build_workspace_name(relative) }
+            if valid_path && after.ctime > 0 {
                 if stored < 0 {
-                    let _file = svec_push(index.files, relative)
+                    let _file = svec_push(index.files, key)
                     let _digest = svec_push(index.digests, digest)
                     let _size = ivec_push(index.stamps, after.size)
                     let _mtime = ivec_push(index.stamps, after.mtime)
                     let _ctime = ivec_push(index.stamps, after.ctime)
+                    let _device = ivec_push(index.identities, after.device as i64)
+                    let _inode = ivec_push(index.identities, after.inode as i64)
                 } else {
                     svec_set(index.digests, stored, digest)
                     ivec_set(index.stamps, stored * 3, after.size)
                     ivec_set(index.stamps, stored * 3 + 1, after.mtime)
                     ivec_set(index.stamps, stored * 3 + 2, after.ctime)
+                    ivec_set(index.identities, stored * 2, after.device as i64)
+                    ivec_set(index.identities, stored * 2 + 1, after.inode as i64)
                 }
             }
             return BuildWorkspaceHash { digest: digest, error: "" }

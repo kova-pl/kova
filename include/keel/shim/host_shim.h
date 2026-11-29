@@ -37,6 +37,9 @@ int64_t keel_host_write(int64_t handle, const void* buf, uint64_t len);
 int64_t keel_host_close(int64_t handle);
 /* Uses lstat semantics so a symbolic link is reported as a link, not a target. */
 int64_t keel_host_stat(const char* path, keel_host_stat_t* out);
+/* Also reports the POSIX device and inode. Unavailable identities are zero. */
+int64_t keel_host_stat_with_identity(const char* path, keel_host_stat_t* out,
+                                     uint64_t* device, uint64_t* inode);
 /* Writes the resolved path and length excluding the terminator. */
 int64_t keel_host_realpath(const char* path, char* buf, uint64_t cap, uint64_t* out_len);
 /* Resolves an open regular file handle to a path without consuming the handle. */

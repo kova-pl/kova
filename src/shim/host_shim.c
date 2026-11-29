@@ -504,7 +504,10 @@ int64_t keel_host_close(int64_t handle) {
 #endif
 }
 
-int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
+int64_t keel_host_stat_with_identity(const char* path, keel_host_stat_t* out,
+                                     uint64_t* device, uint64_t* inode) {
+    if (device) *device = 0;
+    if (inode) *inode = 0;
     if (!path || !*path || !out) {
         set_error_detail("stat", "invalid path or output");
         return -1;
@@ -556,6 +559,8 @@ int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
     const struct timespec modified = status.st_mtim;
     const struct timespec changed = status.st_ctim;
 #endif
+    if (device) *device = (uint64_t)status.st_dev;
+    if (inode) *inode = (uint64_t)status.st_ino;
     out->size = (uint64_t)status.st_size;
     out->mtime_ns = timespec_to_ns((int64_t)modified.tv_sec, (int64_t)modified.tv_nsec);
     out->ctime_ns = timespec_to_ns((int64_t)changed.tv_sec, (int64_t)changed.tv_nsec);
@@ -564,6 +569,10 @@ int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
     out->is_symlink = S_ISLNK(status.st_mode);
     return 0;
 #endif
+}
+
+int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
+    return keel_host_stat_with_identity(path, out, NULL, NULL);
 }
 
 #if defined(_WIN32)

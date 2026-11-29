@@ -6,6 +6,8 @@ import state
 import aggregates
 import lexer
 import kinds
+import frontend_cache
+import std.collections.{Vec}
 
 extern "c" fn keel_host_stdout_fd() -> i64
 extern "c" fn keel_host_file_path(handle: i64, path: *mut u8, capacity: u64, length: *mut u64) -> i64
@@ -1348,10 +1350,7 @@ fn bmeta_cache_quoted(list: i64) -> String {
 // Whole-program cache manifest. Records are bucketed by owning package in a
 // single pass over each program table, then rendered through the same body
 // helper as the single-package path so both fingerprints agree byte for byte.
-// The host does the envelope framing, KBM2 encoding and cache writes: building
-// that JSON here copied every package summary three more times, which cost
-// well over a second on 500-package repositories.
-fn bmeta_cache_manifest(st: CompilerState) -> i64 {
+fn bmeta_cache_manifest(st: CompilerState, cache: FrontendCache, parsed: FrontendKir) -> Option[Vec[FrontendPackage]] {
     let names = svec_new()
     let module_bucket = ivec_new()
     let aliases = ivec_new()
@@ -1450,7 +1449,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                     // A downstream body can fold this implementation. The
                     // header-only frontend cannot patch that dependency yet.
-                    return 0
+                    return None
                 }
             }
         }
@@ -1467,7 +1466,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
                                    pos, ivec_get(template, 3), flags, template, false)
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
-                return 0
+                return None
             }
         }
         i += 1
@@ -1531,22 +1530,21 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         }
     }
 
+    let packages = Vec[FrontendPackage].new()
     i = 0
     while i < svec_len(names) {
         let name = svec_get(names, i)
         let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i),
             ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
             ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i), 0, 0, bmeta_lazy_imports(st, name))
-        let mut is_main = 0
-        if main_bucket == i { is_main = 1 }
-        let stored = unsafe {
-            keel_host_frontend_store_package_snapshot(name, ivec_get(files, i),
-                bmeta_cache_quoted(ivec_get(fn_names, i)), is_main, body)
-        }
-        if stored == 0 { return 0 }
+        if let Some(package) = frontend_store_package(cache, parsed, name, ivec_get(files, i),
+            ivec_get(fn_names, i), main_bucket == i, body) {
+            packages.push(package)
+        } else { return None }
         i += 1
     }
-    return 1
+    if packages.len() == 0 { return None }
+    return Some(packages)
 }
 
 // Metadata uses a JSON envelope. Decode its structure before selecting
