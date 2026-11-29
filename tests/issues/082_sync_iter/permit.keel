@@ -1,4 +1,4 @@
-import std.sync.{ChannelOf, SyncErr}
+import std.sync.{Channel, ChannelOf, SyncErr}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 import std.testing.sim.{SimUniverse}
 
@@ -84,6 +84,78 @@ test "rendezvous permit" {
     manager.spawn(move || {
         assert_eq(channel.recv() catch |_| { assert_msg(false, "recv failed"); return }, 42)
     }) catch |_| { assert_msg(false, "spawn failed"); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+}
+
+fn check_reserved_rendezvous(commit: bool) {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel.create(1)
+    defer admitted.destroy()
+    let attempted = Channel.create(1)
+    defer attempted.destroy()
+    let completed = Channel.create(1)
+    defer completed.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        let first = channel.recv() catch |_| { assert(false); return }
+        assert_eq(first, if commit { 42 } else { 7 })
+        if commit { assert_eq(channel.recv() catch |_| { assert(false); return }, 7) }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        using let permit = channel.reserve() catch |_| { assert(false); return }
+        admitted.send(1) catch |_| { assert(false); return }
+        let _ = attempted.recv() catch |_| { assert(false); return }
+        assert(match completed.try_recv() { None => true, Some(_) => false })
+        if commit { permit.send(42) } else { permit.abort() }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = admitted.recv() catch |_| { assert(false); return }
+        attempted.send(1) catch |_| { assert(false); return }
+        channel.send(7) catch |_| { assert(false); return }
+        completed.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+    assert_eq(completed.try_recv() orelse -1, 1)
+}
+
+test "rendezvous permit keeps an ordinary sender from taking its receiver" {
+    check_reserved_rendezvous(true)
+}
+
+test "aborting a rendezvous permit wakes the ordinary sender and receiver" {
+    check_reserved_rendezvous(false)
+}
+
+test "an ordinary send can match a different receiver while a permit is held" {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel.create(1)
+    defer admitted.destroy()
+    let paired = Channel.create(1)
+    defer paired.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        assert_eq(channel.recv() catch |_| { assert(false); return }, 42)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        using let permit = channel.reserve() catch |_| { assert(false); return }
+        admitted.send(1) catch |_| { assert(false); return }
+        let _ = paired.recv() catch |_| { assert(false); return }
+        permit.send(42)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = admitted.recv() catch |_| { assert(false); return }
+        assert_eq(channel.recv() catch |_| { assert(false); return }, 7)
+        paired.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        channel.send(7) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 1000000000))
 }
 
