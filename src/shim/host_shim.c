@@ -577,6 +577,22 @@ int64_t keel_host_stat(const char* path, keel_host_stat_t* out) {
     return keel_host_stat_with_identity(path, out, NULL, NULL);
 }
 
+int64_t keel_host_is_executable(const char* path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    wchar_t* wide = widen_utf8(path, "access");
+    if (!wide) return 0;
+    DWORD attributes = GetFileAttributesW(wide);
+    int available = attributes != INVALID_FILE_ATTRIBUTES &&
+        !(attributes & FILE_ATTRIBUTE_DIRECTORY) && _waccess(wide, 0) == 0;
+    free(wide);
+    return available;
+#else
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISREG(status.st_mode) && access(path, X_OK) == 0;
+#endif
+}
+
 #if defined(_WIN32)
 static const wchar_t* windows_final_path(const wchar_t* extended, wchar_t ordinary[MAX_PATH]) {
     if (wcsncmp(extended, L"\\\\?\\", 4) != 0) return extended;
@@ -1485,9 +1501,7 @@ static char* find_executable(const char* name, const char* const* envp, const ch
             set_error_detail("spawn", "out of memory");
             return NULL;
         }
-        struct stat status;
-        if (stat(candidate, &status) == 0 && S_ISREG(status.st_mode) &&
-            access(candidate, X_OK) == 0) {
+        if (keel_host_is_executable(candidate)) {
             char* resolved = realpath(candidate, NULL);
             if (resolved) {
                 free(candidate);
@@ -1918,6 +1932,19 @@ int64_t keel_host_run_with_stdout(const char* const* argv, const char* const* ov
 
 int64_t kovar_process_run(const char* const* argv, const char* const* overrides, const char* cwd) {
     return keel_host_run_with_stdout(argv, overrides, cwd, KEEL_HOST_INHERIT_FD);
+}
+
+int64_t keel_host_run_command(const char* const* argv, const char* const* overrides) {
+    const keel_host_spawn_opts_t opts = {
+        .argv = argv,
+        .stdin_fd = KEEL_HOST_INHERIT_FD,
+        .stdout_fd = KEEL_HOST_INHERIT_FD,
+        .stderr_fd = KEEL_HOST_INHERIT_FD,
+    };
+    const int64_t child = spawn_inherited(&opts, overrides);
+    int64_t status = 0;
+    if (child < 0 || keel_host_wait(child, &status) != 0) return -1;
+    return status;
 }
 
 int64_t keel_host_getenv(const char* name, char* buf, uint64_t cap, uint64_t* out_len) {

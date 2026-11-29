@@ -37,6 +37,8 @@ int64_t keel_host_write(int64_t handle, const void* buf, uint64_t len);
 int64_t keel_host_close(int64_t handle);
 /* Uses lstat semantics so a symbolic link is reported as a link, not a target. */
 int64_t keel_host_stat(const char* path, keel_host_stat_t* out);
+/* Follows symlinks and returns 1 for an executable regular file, 0 otherwise. */
+int64_t keel_host_is_executable(const char* path);
 /* Also reports the POSIX device and inode. Unavailable identities are zero. */
 int64_t keel_host_stat_with_identity(const char* path, keel_host_stat_t* out,
                                      uint64_t* device, uint64_t* inode);
@@ -83,6 +85,8 @@ int64_t kovar_process_run(const char* const* argv, const char* const* overrides,
 /* Runs with inherited environment plus overrides and a caller-owned stdout handle. */
 int64_t keel_host_run_with_stdout(const char* const* argv, const char* const* overrides,
                                   const char* cwd, int64_t stdout_fd);
+/* As above, inheriting stdio and reporting signal exits as 128 + signal. */
+int64_t keel_host_run_command(const char* const* argv, const char* const* overrides);
 
 /* Returns 1 when found, 0 when unset, and -1 on an error. A found value is
  * copied with its length excluding the terminator. */

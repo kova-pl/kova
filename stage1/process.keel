@@ -6,9 +6,91 @@ import build_step_dag
 extern "c" fn kovar_process_run(arguments: *u8, environment: *u8, cwd: String) -> i64
 extern "c" fn keel_host_run_with_stdout(arguments: *u8, environment: *u8, cwd: String, output: i64) -> i64
 extern "c" fn keel_llvm_executable_path() -> String
+extern "c" fn keel_host_is_executable(path: String) -> i64
+extern "c" fn keel_host_run_command(arguments: *u8, environment: *u8) -> i64
 
 fn cli_error(message: String) {
     unsafe { keel_eprintln("keelc error: " ++ message) }
+}
+
+fn valid_tool_name(name: String) -> bool {
+    let size = str_len(name)
+    if size == 0 || str_at(name, 0) < 97 || str_at(name, 0) > 122 { return false }
+    let mut i = 1
+    while i < size {
+        let byte = str_at(name, i)
+        if !(byte >= 97 && byte <= 122) && !(byte >= 48 && byte <= 57) && byte != 45 && byte != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn compiler_tool_in(directory: String, name: String, windows: bool) -> String {
+    let path = build_path(directory, name)
+    if windows && unsafe { keel_host_is_executable(path ++ ".exe") } == 1 {
+        return build_weakly_canonical(path ++ ".exe")
+    }
+    if unsafe { keel_host_is_executable(path) } == 1 { return build_weakly_canonical(path) }
+    return ""
+}
+
+fn compiler_tool_search(list: String, name: String, windows: bool, tool_path: bool) -> String {
+    if list == "" { return "" }
+    let end = str_len(list)
+    let mut start = 0
+    let mut i = 0
+    while i <= end {
+        let byte = if i == end { 0 } else { str_at(list, i) }
+        if i == end || (!windows && byte == 58) || ((windows || tool_path) && byte == 59) {
+            let directory = if i == start { "." } else { str_slice(list, start, i) }
+            let match_path = compiler_tool_in(directory, name, windows)
+            if match_path != "" { return match_path }
+            start = i + 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn compiler_run_tool(command: String, argc: i64) -> i64 {
+    let compiler = build_weakly_canonical(unsafe { keel_llvm_executable_path() })
+    let windows = unsafe { keel_host_os() } == "windows"
+    let name = "keel-" ++ command
+    let mut program = compiler_tool_in(path_dirname(compiler), name, windows)
+    if program == "" { program = compiler_tool_search(build_env("KEEL_TOOL_PATH"), name, windows, true) }
+    if program == "" { program = compiler_tool_search(build_env("PATH"), name, windows, false) }
+    if program == "" {
+        unsafe { keel_eprintln("keelc: unknown subcommand '" ++ command ++ "' (external tool '" ++ name ++
+            "' not found beside keelc or in PATH; install '" ++ name ++ "' to enable 'keelc " ++ command ++ "')") }
+        return 127
+    }
+    let args = svec_new()
+    let _program = svec_push(args, program)
+    let mut i = 2
+    while i < argc {
+        let _arg = svec_push(args, unsafe { keel_argv(i) })
+        i += 1
+    }
+    let env = svec_new()
+    let _compiler = svec_push(env, "KEELC_BIN=" ++ compiler)
+    let argv = build_argv(args)
+    let envp = build_argv(env)
+    defer build_close_argv(argv)
+    defer build_close_argv(envp)
+    if argv.pointers == 0 || envp.pointers == 0 {
+        cli_error("cannot allocate arguments for external tool '" ++ name ++ "'")
+        return 126
+    }
+    let status = unsafe {
+        keel_host_run_command(keel_bytes_data(argv.pointers) as *u8, keel_bytes_data(envp.pointers) as *u8)
+    }
+    if status < 0 {
+        unsafe { keel_eprintln("keelc: " ++ build_host_error("failed to execute '" ++ program ++ "'")) }
+        return 126
+    }
+    return status
 }
 
 extern "c" fn keel_host_scratch_root(path: String, buffer: *mut u8, capacity: u64) -> i64
