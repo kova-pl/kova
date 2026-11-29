@@ -1,0 +1,187 @@
+//! Zero-allocation inline structured log fields with deterministic spill.
+
+package std.obs.logging.fields
+
+import std.collections.{HashMap}
+import std.obs.logging.types.{LogValue}
+
+pub const INLINE_CAPACITY: i64 = 8
+
+struct InlineField {
+    key: String,
+    value: LogValue,
+    occupied: bool,
+}
+
+pub struct LogFieldView {
+    pub key: String,
+    pub value: LogValue,
+}
+
+// The first eight distinct keys stay in the inline stack buffer. A ninth
+// distinct key promotes all entries into an insertion-ordered HashMap index;
+// later insertions and overrides use that index instead of rescanning a list.
+// Copies alias spill storage, so one owner destroys the fields after last use.
+pub struct LogFields {
+    inline: [8]InlineField,
+    count: i64,
+    spill: Option[HashMap[String, LogValue]],
+}
+
+impl LogFields {
+    @no_alloc pub fn empty() -> LogFields {
+        return LogFields {
+            inline: [InlineField {
+                key: "",
+                value: LogValue.Bool(false),
+                occupied: false,
+            }; 8],
+            count: 0,
+            spill: None,
+        }
+    }
+
+    @no_alloc pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @no_alloc pub fn capacity(self) -> i64 {
+        return INLINE_CAPACITY
+    }
+
+    @no_alloc pub fn inline_used(self) -> i64 {
+        return if self.count < INLINE_CAPACITY { self.count } else { INLINE_CAPACITY }
+    }
+
+    @no_alloc pub fn has_spilled(self) -> bool {
+        return match self.spill {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn spill_len(self) -> i64 {
+        return match self.spill {
+            Some(map) => map.len(),
+            None => 0,
+        }
+    }
+
+    // Inline insertion and overrides never allocate. The caller uses `set`
+    // when the ninth distinct key should promote into indexed spill storage.
+    @no_alloc pub fn set_inline(mut self, key: String, value: LogValue) -> bool {
+        if self.has_spilled() {
+            return false
+        }
+        let mut index = 0
+        while index < self.count {
+            if self.inline[index].occupied && self.inline[index].key == key {
+                self.inline[index].value = value
+                return true
+            }
+            index += 1
+        }
+        if self.count >= INLINE_CAPACITY {
+            return false
+        }
+        self.inline[self.count] = InlineField {
+            key: key,
+            value: value,
+            occupied: true,
+        }
+        self.count += 1
+        return true
+    }
+
+    pub fn set(mut self, key: String, value: LogValue) -> bool {
+        if self.set_inline(key, value) {
+            return true
+        }
+        if !self.has_spilled() && !self.promote() {
+            return false
+        }
+        let map = self.spill orelse { return false }
+        let inserted = !map.contains(key)
+        map.insert(key, value)
+        if inserted {
+            self.count += 1
+        }
+        return true
+    }
+
+    pub fn set_if_absent(mut self, key: String, value: LogValue) -> bool {
+        if self.get(key).is_some() {
+            return false
+        }
+        return self.set(key, value)
+    }
+
+    // Build the full indexed spill before publishing it. Existing inline
+    // entries remain authoritative until promotion succeeds.
+    fn promote(mut self) -> bool {
+        if self.has_spilled() {
+            return true
+        }
+        let map = HashMap[String, LogValue].with_capacity(INLINE_CAPACITY * 2)
+        let mut index = 0
+        while index < self.count {
+            if self.inline[index].occupied {
+                map.insert(self.inline[index].key, self.inline[index].value)
+            }
+            index += 1
+        }
+        self.spill = Some(map)
+        return true
+    }
+
+    pub fn get(self, key: String) -> Option[LogValue] {
+        if let Some(map) = self.spill {
+            return map.get(key)
+        }
+        let mut index = 0
+        while index < self.count {
+            if self.inline[index].occupied && self.inline[index].key == key {
+                return Some(self.inline[index].value)
+            }
+            index += 1
+        }
+        return None
+    }
+
+    // Dense iteration order is first-insertion order, including overrides
+    // applied after shallow promotion.
+    pub fn entry_at(self, position: i64) -> Option[LogFieldView] {
+        if position < 0 || position >= self.count {
+            return None
+        }
+        if let Some(map) = self.spill {
+            let entry = map.iter_get(position)
+            return Some(LogFieldView { key: entry.key, value: entry.value })
+        }
+        if !self.inline[position].occupied {
+            return None
+        }
+        return Some(LogFieldView {
+            key: self.inline[position].key,
+            value: self.inline[position].value,
+        })
+    }
+
+    pub fn each[C](self, state: C, visit: fn(C, String, LogValue) -> void) -> void {
+        let mut index = 0
+        while index < self.count {
+            let entry = self.entry_at(index) orelse { return }
+            visit(state, entry.key, entry.value)
+            index += 1
+        }
+    }
+
+    // Destroy the owning handle once, after all copies and borrowed views.
+    pub fn destroy(mut self) -> void {
+        if let Some(map) = self.spill {
+            map.destroy()
+            self.spill = None
+        }
+        self.count = 0
+    }
+}
