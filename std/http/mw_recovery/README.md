@@ -43,6 +43,7 @@ match outcome {
 ```
 
 The reporter runs inside its own clean trap boundary. A reporter failure is
-discarded and does not replace the safe recovery response. Cancellation is
-sampled after the reporter returns, so a reporter that cancels the caller
-token still produces `Canceled(reason)` rather than a 500.
+discarded and does not replace the safe recovery response. Recovery retains
+the caller, parent and child cancellation state while the reporter runs.
+The reporter may destroy an idle scope it owns. Recovery samples cancellation
+after the callback and returns `Canceled(reason)` if cancellation was raised.
