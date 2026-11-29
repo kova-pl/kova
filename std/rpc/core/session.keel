@@ -42,14 +42,19 @@ struct PendingCall {
     payload: Option[Bytes],
 }
 
-struct ClientState {
+// The gate and transport configuration are immutable after publication.
+struct SessionState {
     gate: CoMutex,
+    address: i64,
+    outbox: Channel,
+    max_frame_bytes: i64,
+}
+
+struct ClientState {
     pending: HashMap[u64, PendingCall],
     outbound: HashMap[i64, Bytes],
-    outbox: Channel,
     next_request_id: u64,
     next_outbound_id: i64,
-    max_frame_bytes: i64,
     max_inflight: i64,
     closed: i64,
     terminal_error: i64,
@@ -63,12 +68,9 @@ struct ActiveRequest {
 }
 
 struct ServerState {
-    gate: CoMutex,
     active: HashMap[u64, ActiveRequest],
     outbound: HashMap[i64, Bytes],
-    outbox: Channel,
     next_outbound_id: i64,
-    max_frame_bytes: i64,
     max_inflight: i64,
     closed: i64,
     terminal_error: i64,
@@ -80,46 +82,60 @@ struct ServerState {
 
 pub type RpcHandler = fn(Bytes, i64) -> Result[Bytes, RpcError]
 
-fn client_state(address: i64) -> ClientState {
-    return unsafe { ptr_load[ClientState](address, 0) }
+fn client_state(address: SessionState) -> ClientState {
+    return unsafe { ptr_load[ClientState](address.address, 0) }
 }
 
-fn client_store(address: i64, state: ClientState) -> void {
-    unsafe { ptr_store[ClientState](address, 0, state) }
+fn client_snapshot(address: SessionState) -> ClientState {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    return client_state(address)
 }
 
-fn server_state(address: i64) -> ServerState {
-    return unsafe { ptr_load[ServerState](address, 0) }
+fn client_store(address: SessionState, state: ClientState) -> void {
+    unsafe { ptr_store[ClientState](address.address, 0, state) }
 }
 
-fn server_store(address: i64, state: ServerState) -> void {
-    unsafe { ptr_store[ServerState](address, 0, state) }
+fn server_state(address: SessionState) -> ServerState {
+    return unsafe { ptr_load[ServerState](address.address, 0) }
 }
 
-fn client_release_state(address: i64) -> void {
+fn server_snapshot(address: SessionState) -> ServerState {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    return server_state(address)
+}
+
+fn server_store(address: SessionState, state: ServerState) -> void {
+    unsafe { ptr_store[ServerState](address.address, 0, state) }
+}
+
+fn client_release_state(address: SessionState) -> void {
     let state = client_state(address)
     let pending = state.pending
     let outbound = state.outbound
-    let outbox = state.outbox
-    let gate = state.gate
     pending.destroy()
     outbound.destroy()
+    let outbox = address.outbox
+    let gate = address.gate
+    let storage = address.address
     outbox.destroy()
     gate.destroy()
-    __free_state(address)
+    __free_state(storage)
 }
 
-fn server_release_state(address: i64) -> void {
+fn server_release_state(address: SessionState) -> void {
     let state = server_state(address)
     let active = state.active
     let outbound = state.outbound
-    let outbox = state.outbox
-    let gate = state.gate
     active.destroy()
     outbound.destroy()
+    let outbox = address.outbox
+    let gate = address.gate
+    let storage = address.address
     outbox.destroy()
     gate.destroy()
-    __free_state(address)
+    __free_state(storage)
 }
 
 fn rpc_read_slot() -> Result[Bytes, RpcError] {
@@ -373,221 +389,139 @@ fn server_fail_active_locked(state: ServerState, status: i64) -> void {
     }
 }
 
-fn client_mark_closed(address: i64, error: RpcError, failure_status: i64) -> bool {
-    let state = client_state(address)
-    rpc_lock(state.gate)
+fn client_mark_closed(address: SessionState, error: RpcError, failure_status: i64) -> bool {
+    rpc_lock(address.gate)
     let mut current = client_state(address)
     let first = current.closed == 0
     if first {
-        client_store(address, ClientState {
-            gate: current.gate,
-            pending: current.pending,
-            outbound: current.outbound,
-            outbox: current.outbox,
-            next_request_id: current.next_request_id,
-            next_outbound_id: current.next_outbound_id,
-            max_frame_bytes: current.max_frame_bytes,
-            max_inflight: current.max_inflight,
-            closed: 1,
-            terminal_error: rpc_error_code(error),
-            stale_frames: current.stale_frames,
-        },
-        )
+        current.closed = 1
+        current.terminal_error = rpc_error_code(error)
+        client_store(address, current)
         client_fail_all_locked(current, failure_status)
         client_clear_outbound_locked(current)
     }
-    state.gate.unlock()
+    address.gate.unlock()
     return first
 }
 
-fn server_mark_closed(address: i64, error: RpcError) -> bool {
-    let state = server_state(address)
-    rpc_lock(state.gate)
-    let current = server_state(address)
+fn server_mark_closed(address: SessionState, error: RpcError) -> bool {
+    rpc_lock(address.gate)
+    let mut current = server_state(address)
     let first = current.closed == 0
     if first {
-        server_store(address, ServerState {
-            gate: current.gate,
-            active: current.active,
-            outbound: current.outbound,
-            outbox: current.outbox,
-            next_outbound_id: current.next_outbound_id,
-            max_frame_bytes: current.max_frame_bytes,
-            max_inflight: current.max_inflight,
-            closed: 1,
-            terminal_error: rpc_error_code(error),
-            stale_frames: current.stale_frames,
-            handled: current.handled,
-            rejected: current.rejected,
-            canceled: current.canceled,
-        },
-        )
+        current.closed = 1
+        current.terminal_error = rpc_error_code(error)
+        server_store(address, current)
         server_fail_active_locked(current, RPC_CALL_DISCONNECTED)
         server_clear_outbound_locked(current)
     }
-    state.gate.unlock()
+    address.gate.unlock()
     return first
 }
 
-fn client_stop_transport(address: i64, error: RpcError, scope: TaskScope) -> void {
+fn client_stop_transport(address: SessionState, error: RpcError, scope: TaskScope) -> void {
     let first = client_mark_closed(address, error, rpc_failure_status(error))
     if first {
-        let state = client_state(address)
-        state.outbox.close()
+        address.outbox.close()
     }
     scope.cancel()
 }
 
-fn server_stop_transport(address: i64, error: RpcError, scope: TaskScope) -> void {
+fn server_stop_transport(address: SessionState, error: RpcError, scope: TaskScope) -> void {
     let first = server_mark_closed(address, error)
     if first {
-        let state = server_state(address)
-        state.outbox.close()
+        address.outbox.close()
     }
     scope.cancel()
 }
 
-fn client_enqueue(address: i64, frame: Frame, shield_send: bool) -> Result[void, RpcError] {
-    let encoded = encode_owned_frame(frame, client_state(address).max_frame_bytes) catch |error| {
+fn client_enqueue(
+    address: SessionState,
+    frame: Frame,
+    shield_send: bool,
+) -> Result[void, RpcError] {
+    let encoded = encode_owned_frame(frame, address.max_frame_bytes) catch |error| {
         return Err(error)
     }
-    let state = client_state(address)
-    rpc_lock(state.gate)
+    rpc_lock(address.gate)
     let mut current = client_state(address)
     if current.closed != 0 {
-        state.gate.unlock()
+        address.gate.unlock()
         encoded.destroy()
         return Err(rpc_status_error(RPC_CALL_DISCONNECTED, current.terminal_error))
     }
     let sequence = rpc_allocate_outbound_id[Bytes](
         current.outbound, current.next_outbound_id,
     ) orelse {
-        state.gate.unlock()
+        address.gate.unlock()
         encoded.destroy()
         return Err(RpcError.InflightLimit)
     }
     let _ = current.outbound.insert(sequence, encoded)
-    client_store(address, ClientState {
-        gate: current.gate,
-        pending: current.pending,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_request_id: current.next_request_id,
-        next_outbound_id: rpc_next_outbound_id(sequence),
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-    },
-    )
-    state.gate.unlock()
+    current.next_outbound_id = rpc_next_outbound_id(sequence)
+    client_store(address, current)
+    address.gate.unlock()
 
     let sent = if shield_send {
         with_cancel_shield[Result[void, SyncErr]](5000, move || {
-            return current.outbox.send(sequence)
+            return address.outbox.send(sequence)
         },
         )
     } else {
-        current.outbox.send(sequence)
+        address.outbox.send(sequence)
     }
     if match sent { Ok(_) => false, Err(_) => true } {
-        let latest = client_state(address)
-        rpc_lock(latest.gate)
+        rpc_lock(address.gate)
         let now = client_state(address)
         match now.outbound.remove(sequence) {
             Some(data) => data.destroy(),
             None => {},
         }
-        client_store(address, ClientState {
-            gate: now.gate,
-            pending: now.pending,
-            outbound: now.outbound,
-            outbox: now.outbox,
-            next_request_id: now.next_request_id,
-            next_outbound_id: now.next_outbound_id,
-            max_frame_bytes: now.max_frame_bytes,
-            max_inflight: now.max_inflight,
-            closed: now.closed,
-            terminal_error: now.terminal_error,
-            stale_frames: now.stale_frames,
-        },
-        )
-        latest.gate.unlock()
+
+        address.gate.unlock()
         return Err(RpcError.Canceled)
     }
     return Ok(void)
 }
 
-fn server_enqueue(address: i64, frame: Frame) -> Result[void, RpcError] {
-    let encoded = encode_owned_frame(frame, server_state(address).max_frame_bytes) catch |error| {
+fn server_enqueue(address: SessionState, frame: Frame) -> Result[void, RpcError] {
+    let encoded = encode_owned_frame(frame, address.max_frame_bytes) catch |error| {
         return Err(error)
     }
-    let state = server_state(address)
-    rpc_lock(state.gate)
-    let current = server_state(address)
+    rpc_lock(address.gate)
+    let mut current = server_state(address)
     if current.closed != 0 {
-        state.gate.unlock()
+        address.gate.unlock()
         encoded.destroy()
         return Err(RpcError.Shutdown)
     }
     let sequence = rpc_allocate_outbound_id[Bytes](
         current.outbound, current.next_outbound_id,
     ) orelse {
-        state.gate.unlock()
+        address.gate.unlock()
         encoded.destroy()
         return Err(RpcError.InflightLimit)
     }
     let _ = current.outbound.insert(sequence, encoded)
-    server_store(address, ServerState {
-        gate: current.gate,
-        active: current.active,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_outbound_id: rpc_next_outbound_id(sequence),
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-        handled: current.handled,
-        rejected: current.rejected,
-        canceled: current.canceled,
-    },
-    )
-    state.gate.unlock()
-    let sent = current.outbox.send(sequence)
+    current.next_outbound_id = rpc_next_outbound_id(sequence)
+    server_store(address, current)
+    address.gate.unlock()
+    let sent = address.outbox.send(sequence)
     if match sent { Ok(_) => false, Err(_) => true } {
-        let latest = server_state(address)
-        rpc_lock(latest.gate)
+        rpc_lock(address.gate)
         let now = server_state(address)
         match now.outbound.remove(sequence) {
             Some(data) => data.destroy(),
             None => {},
         }
-        server_store(address, ServerState {
-            gate: now.gate,
-            active: now.active,
-            outbound: now.outbound,
-            outbox: now.outbox,
-            next_outbound_id: now.next_outbound_id,
-            max_frame_bytes: now.max_frame_bytes,
-            max_inflight: now.max_inflight,
-            closed: now.closed,
-            terminal_error: now.terminal_error,
-            stale_frames: now.stale_frames,
-            handled: now.handled,
-            rejected: now.rejected,
-            canceled: now.canceled,
-        },
-        )
-        latest.gate.unlock()
+
+        address.gate.unlock()
         return Err(RpcError.Shutdown)
     }
     return Ok(void)
 }
 
-fn client_writer(address: i64, write_slot: Bytes, outbox: Channel,
+fn client_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
     scope: TaskScope,
 ) -> void {
     defer write_slot.destroy()
@@ -601,19 +535,18 @@ fn client_writer(address: i64, write_slot: Bytes, outbox: Channel,
             Ok(value) => value,
             Err(_) => { return },
         }
-        let state = client_state(address)
-        rpc_lock(state.gate)
+        rpc_lock(address.gate)
         let current = client_state(address)
         if current.closed != 0 {
             match current.outbound.remove(sequence) {
                 Some(data) => data.destroy(),
                 None => {},
             }
-            state.gate.unlock()
+            address.gate.unlock()
             return
         }
         let encoded = current.outbound.remove(sequence)
-        state.gate.unlock()
+        address.gate.unlock()
         match encoded {
             Some(data) => {
                 let total = data.len()
@@ -655,9 +588,8 @@ fn client_writer(address: i64, write_slot: Bytes, outbox: Channel,
     }
 }
 
-fn client_dispatch_response(address: i64, frame: Frame) -> void {
-    let state = client_state(address)
-    rpc_lock(state.gate)
+fn client_dispatch_response(address: SessionState, frame: Frame) -> void {
+    rpc_lock(address.gate)
     let mut current = client_state(address)
     let id = frame.header.request_id
     match current.pending.get(id) {
@@ -680,27 +612,13 @@ fn client_dispatch_response(address: i64, frame: Frame) -> void {
             frame.payload.destroy()
         },
     }
-    client_store(address, ClientState {
-        gate: current.gate,
-        pending: current.pending,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_request_id: current.next_request_id,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-    },
-    )
-    state.gate.unlock()
+
+    address.gate.unlock()
 }
 
-fn client_dispatch_cancel(address: i64, frame: Frame) -> void {
+fn client_dispatch_cancel(address: SessionState, frame: Frame) -> void {
     let reason = frame.cancel_reason()
-    let state = client_state(address)
-    rpc_lock(state.gate)
+    rpc_lock(address.gate)
     let mut current = client_state(address)
     let id = frame.header.request_id
     match current.pending.get(id) {
@@ -721,27 +639,13 @@ fn client_dispatch_cancel(address: i64, frame: Frame) -> void {
         },
     }
     frame.payload.destroy()
-    client_store(address, ClientState {
-        gate: current.gate,
-        pending: current.pending,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_request_id: current.next_request_id,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-    },
-    )
-    state.gate.unlock()
+
+    address.gate.unlock()
 }
 
-fn client_dispatch_error(address: i64, frame: Frame) -> void {
+fn client_dispatch_error(address: SessionState, frame: Frame) -> void {
     let code = rpc_error_code(frame.error_code())
-    let state = client_state(address)
-    rpc_lock(state.gate)
+    rpc_lock(address.gate)
     let mut current = client_state(address)
     let id = frame.header.request_id
     match current.pending.get(id) {
@@ -762,24 +666,11 @@ fn client_dispatch_error(address: i64, frame: Frame) -> void {
         },
     }
     frame.payload.destroy()
-    client_store(address, ClientState {
-        gate: current.gate,
-        pending: current.pending,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_request_id: current.next_request_id,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-    },
-    )
-    state.gate.unlock()
+
+    address.gate.unlock()
 }
 
-fn client_dispatch(address: i64, frame: Frame, scope: TaskScope) -> bool {
+fn client_dispatch(address: SessionState, frame: Frame, scope: TaskScope) -> bool {
     return match frame.header.msg_kind {
         MsgKind.Response => {
             client_dispatch_response(address, frame)
@@ -809,22 +700,20 @@ fn client_dispatch(address: i64, frame: Frame, scope: TaskScope) -> bool {
     }
 }
 
-fn client_reader(address: i64, read_slot: Bytes, scope: TaskScope) -> void {
+fn client_reader(address: SessionState, read_slot: Bytes, scope: TaskScope) -> void {
     defer read_slot.destroy()
     let read_half = match rpc_take_read(read_slot) {
         Some(move half) => move half,
         None => { return },
     }
     using let reader = move read_half
-    let initial = client_state(address)
-    let mut decoder = FrameDecoder.create(initial.max_frame_bytes) catch |error| {
+    let decoder = FrameDecoder.create(address.max_frame_bytes) catch |error| {
         client_stop_transport(address, error, scope)
         return
     }
     defer decoder.destroy()
     while true {
-        let state = client_state(address)
-        if state.closed != 0 {
+        if client_snapshot(address).closed != 0 {
             return
         }
         let chunk = match reader.recv_bytes(RPC_READ_CHUNK_BYTES) {
@@ -840,8 +729,7 @@ fn client_reader(address: i64, read_slot: Bytes, scope: TaskScope) -> void {
                 return
             },
             Err(_) => {
-                let latest = client_state(address)
-                if latest.closed == 0 {
+                if client_snapshot(address).closed == 0 {
                     let error = if decoder.buffered() != 0 {
                         RpcError.Truncated
                     } else {
@@ -879,7 +767,7 @@ fn client_reader(address: i64, read_slot: Bytes, scope: TaskScope) -> void {
     }
 }
 
-fn client_send_cancel(address: i64, request_id: u64, status: i64) -> void {
+fn client_send_cancel(address: SessionState, request_id: u64, status: i64) -> void {
     let reason = if status == RPC_CALL_DEADLINE {
         rpc_error_code(RpcError.DeadlineExceeded)
     } else {
@@ -889,30 +777,16 @@ fn client_send_cancel(address: i64, request_id: u64, status: i64) -> void {
     client_enqueue(address, frame, true) catch |_| {}
 }
 
-fn client_remove_pending(address: i64, request_id: u64) -> Option[PendingCall] {
-    let state = client_state(address)
-    rpc_lock(state.gate)
+fn client_remove_pending(address: SessionState, request_id: u64) -> Option[PendingCall] {
+    rpc_lock(address.gate)
     let current = client_state(address)
     let removed = current.pending.remove(request_id)
-    client_store(address, ClientState {
-        gate: current.gate,
-        pending: current.pending,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_request_id: current.next_request_id,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-    },
-    )
-    state.gate.unlock()
+
+    address.gate.unlock()
     return removed
 }
 
-fn server_dispatch_request(address: i64, frame: Frame, handler: RpcHandler,
+fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHandler,
     handler_state: i64, scope: TaskScope,
 ) -> void {
     let id = frame.header.request_id
@@ -932,55 +806,26 @@ fn server_dispatch_request(address: i64, frame: Frame, handler: RpcHandler,
         return
     }
 
-    let state = server_state(address)
-    rpc_lock(state.gate)
-    let current = server_state(address)
+    rpc_lock(address.gate)
+    let mut current = server_state(address)
     if current.closed != 0 {
-        state.gate.unlock()
+        address.gate.unlock()
         frame.payload.destroy()
         return
     }
     if current.active.contains(id) {
-        server_store(address, ServerState {
-            gate: current.gate,
-            active: current.active,
-            outbound: current.outbound,
-            outbox: current.outbox,
-            next_outbound_id: current.next_outbound_id,
-            max_frame_bytes: current.max_frame_bytes,
-            max_inflight: current.max_inflight,
-            closed: current.closed,
-            terminal_error: current.terminal_error,
-            stale_frames: current.stale_frames,
-            handled: current.handled,
-            rejected: current.rejected + 1,
-            canceled: current.canceled,
-        },
-        )
-        state.gate.unlock()
+        current.rejected = current.rejected + 1
+        server_store(address, current)
+        address.gate.unlock()
         frame.payload.destroy()
         let duplicate = Frame.error(id, RpcError.DuplicateRequestId) catch |_| { return }
         server_enqueue(address, duplicate) catch |_| {}
         return
     }
     if current.active.len() >= current.max_inflight {
-        server_store(address, ServerState {
-            gate: current.gate,
-            active: current.active,
-            outbound: current.outbound,
-            outbox: current.outbox,
-            next_outbound_id: current.next_outbound_id,
-            max_frame_bytes: current.max_frame_bytes,
-            max_inflight: current.max_inflight,
-            closed: current.closed,
-            terminal_error: current.terminal_error,
-            stale_frames: current.stale_frames,
-            handled: current.handled,
-            rejected: current.rejected + 1,
-            canceled: current.canceled,
-        },
-        )
-        state.gate.unlock()
+        current.rejected = current.rejected + 1
+        server_store(address, current)
+        address.gate.unlock()
         frame.payload.destroy()
         let busy = Frame.error(id, RpcError.InflightLimit) catch |_| { return }
         server_enqueue(address, busy) catch |_| {}
@@ -992,23 +837,8 @@ fn server_dispatch_request(address: i64, frame: Frame, handler: RpcHandler,
         task_exec: 0,
     },
     )
-    server_store(address, ServerState {
-        gate: current.gate,
-        active: current.active,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-        handled: current.handled,
-        rejected: current.rejected,
-        canceled: current.canceled,
-    },
-    )
-    state.gate.unlock()
+
+    address.gate.unlock()
 
     let payload = frame.payload
     match scope.spawn(move || {
@@ -1017,34 +847,19 @@ fn server_dispatch_request(address: i64, frame: Frame, handler: RpcHandler,
         Ok(_) => {},
         Err(_) => {
             payload.destroy()
-            let latest = server_state(address)
-            rpc_lock(latest.gate)
-            let current = server_state(address)
+            rpc_lock(address.gate)
+            let mut current = server_state(address)
             let _ = current.active.remove(id)
-            server_store(address, ServerState {
-                gate: current.gate,
-                active: current.active,
-                outbound: current.outbound,
-                outbox: current.outbox,
-                next_outbound_id: current.next_outbound_id,
-                max_frame_bytes: current.max_frame_bytes,
-                max_inflight: current.max_inflight,
-                closed: current.closed,
-                terminal_error: current.terminal_error,
-                stale_frames: current.stale_frames,
-                handled: current.handled,
-                rejected: current.rejected + 1,
-                canceled: current.canceled,
-            },
-            )
-            latest.gate.unlock()
+            current.rejected = current.rejected + 1
+            server_store(address, current)
+            address.gate.unlock()
             let failed = Frame.error(id, RpcError.HandlerFailed) catch |_| { return }
             server_enqueue(address, failed) catch |_| {}
         },
     }
 }
 
-fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
+fn server_worker(address: SessionState, id: u64, payload: Bytes, handler: RpcHandler,
     handler_state: i64,
 ) -> void {
     let task_exec = unsafe { keel_task_current_exec() }
@@ -1056,8 +871,7 @@ fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
             unsafe { keel_exec_release(task_exec) }
         }
     }
-    let initial = server_state(address)
-    rpc_lock(initial.gate)
+    rpc_lock(address.gate)
     let before = server_state(address)
     let mut admitted = false
     let mut expired = false
@@ -1088,7 +902,7 @@ fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
     } else {
         let _ = before.active.remove(id)
     }
-    initial.gate.unlock()
+    address.gate.unlock()
     if !admitted {
         payload.destroy()
         if expired {
@@ -1104,9 +918,8 @@ fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
     let result = handler(payload, handler_state)
     payload.destroy()
 
-    let state = server_state(address)
-    rpc_lock(state.gate)
-    let current = server_state(address)
+    rpc_lock(address.gate)
+    let mut current = server_state(address)
     let record = current.active.get(id)
     let removed = current.active.remove(id)
     let response_allowed = match record {
@@ -1121,23 +934,9 @@ fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
         Some(_) => 1,
         None => 0,
     }
-    server_store(address, ServerState {
-        gate: current.gate,
-        active: current.active,
-        outbound: current.outbound,
-        outbox: current.outbox,
-        next_outbound_id: current.next_outbound_id,
-        max_frame_bytes: current.max_frame_bytes,
-        max_inflight: current.max_inflight,
-        closed: current.closed,
-        terminal_error: current.terminal_error,
-        stale_frames: current.stale_frames,
-        handled: current.handled + completed,
-        rejected: current.rejected,
-        canceled: current.canceled,
-    },
-    )
-    state.gate.unlock()
+    current.handled = current.handled + completed
+    server_store(address, current)
+    address.gate.unlock()
 
     if !response_allowed {
         match result {
@@ -1159,10 +958,9 @@ fn server_worker(address: i64, id: u64, payload: Bytes, handler: RpcHandler,
     }
 }
 
-fn server_dispatch_cancel(address: i64, frame: Frame) -> void {
-    let state = server_state(address)
-    rpc_lock(state.gate)
-    let current = server_state(address)
+fn server_dispatch_cancel(address: SessionState, frame: Frame) -> void {
+    rpc_lock(address.gate)
+    let mut current = server_state(address)
     let id = frame.header.request_id
     let mut task_to_cancel = 0
     match current.active.get(id) {
@@ -1177,44 +975,16 @@ fn server_dispatch_cancel(address: i64, frame: Frame) -> void {
                 task_exec: call.task_exec,
             },
             )
-            server_store(address, ServerState {
-                gate: current.gate,
-                active: current.active,
-                outbound: current.outbound,
-                outbox: current.outbox,
-                next_outbound_id: current.next_outbound_id,
-                max_frame_bytes: current.max_frame_bytes,
-                max_inflight: current.max_inflight,
-                closed: current.closed,
-                terminal_error: current.terminal_error,
-                stale_frames: current.stale_frames,
-                handled: current.handled,
-                rejected: current.rejected,
-                canceled: current.canceled + 1,
-            },
-            )
+            current.canceled = current.canceled + 1
+            server_store(address, current)
         },
         None => {
-            server_store(address, ServerState {
-                gate: current.gate,
-                active: current.active,
-                outbound: current.outbound,
-                outbox: current.outbox,
-                next_outbound_id: current.next_outbound_id,
-                max_frame_bytes: current.max_frame_bytes,
-                max_inflight: current.max_inflight,
-                closed: current.closed,
-                terminal_error: current.terminal_error,
-                stale_frames: current.stale_frames + 1,
-                handled: current.handled,
-                rejected: current.rejected,
-                canceled: current.canceled,
-            },
-            )
+            current.stale_frames = current.stale_frames + 1
+            server_store(address, current)
         },
     }
     frame.payload.destroy()
-    state.gate.unlock()
+    address.gate.unlock()
     if task_to_cancel != 0 {
         unsafe {
             keel_task_cancel_exec(task_to_cancel)
@@ -1223,7 +993,7 @@ fn server_dispatch_cancel(address: i64, frame: Frame) -> void {
     }
 }
 
-fn server_dispatch(address: i64, frame: Frame, handler: RpcHandler,
+fn server_dispatch(address: SessionState, frame: Frame, handler: RpcHandler,
     handler_state: i64, scope: TaskScope,
 ) -> bool {
     return match frame.header.msg_kind {
@@ -1249,56 +1019,26 @@ fn server_dispatch(address: i64, frame: Frame, handler: RpcHandler,
         },
         MsgKind.Response => {
             frame.payload.destroy()
-            let state = server_state(address)
-            rpc_lock(state.gate)
-            let current = server_state(address)
-            server_store(address, ServerState {
-                gate: current.gate,
-                active: current.active,
-                outbound: current.outbound,
-                outbox: current.outbox,
-                next_outbound_id: current.next_outbound_id,
-                max_frame_bytes: current.max_frame_bytes,
-                max_inflight: current.max_inflight,
-                closed: current.closed,
-                terminal_error: current.terminal_error,
-                stale_frames: current.stale_frames + 1,
-                handled: current.handled,
-                rejected: current.rejected,
-                canceled: current.canceled,
-            },
-            )
-            state.gate.unlock()
+            rpc_lock(address.gate)
+            let mut current = server_state(address)
+            current.stale_frames = current.stale_frames + 1
+            server_store(address, current)
+            address.gate.unlock()
             false
         },
         MsgKind.Error => {
             frame.payload.destroy()
-            let state = server_state(address)
-            rpc_lock(state.gate)
-            let current = server_state(address)
-            server_store(address, ServerState {
-                gate: current.gate,
-                active: current.active,
-                outbound: current.outbound,
-                outbox: current.outbox,
-                next_outbound_id: current.next_outbound_id,
-                max_frame_bytes: current.max_frame_bytes,
-                max_inflight: current.max_inflight,
-                closed: current.closed,
-                terminal_error: current.terminal_error,
-                stale_frames: current.stale_frames + 1,
-                handled: current.handled,
-                rejected: current.rejected,
-                canceled: current.canceled,
-            },
-            )
-            state.gate.unlock()
+            rpc_lock(address.gate)
+            let mut current = server_state(address)
+            current.stale_frames = current.stale_frames + 1
+            server_store(address, current)
+            address.gate.unlock()
             false
         },
     }
 }
 
-fn server_reader(address: i64, read_slot: Bytes, handler: RpcHandler,
+fn server_reader(address: SessionState, read_slot: Bytes, handler: RpcHandler,
     handler_state: i64, scope: TaskScope,
 ) -> void {
     defer read_slot.destroy()
@@ -1307,15 +1047,13 @@ fn server_reader(address: i64, read_slot: Bytes, handler: RpcHandler,
         None => { return },
     }
     using let reader = move read_half
-    let initial = server_state(address)
-    let mut decoder = FrameDecoder.create(initial.max_frame_bytes) catch |error| {
+    let decoder = FrameDecoder.create(address.max_frame_bytes) catch |error| {
         server_stop_transport(address, error, scope)
         return
     }
     defer decoder.destroy()
     while true {
-        let state = server_state(address)
-        if state.closed != 0 {
+        if server_snapshot(address).closed != 0 {
             return
         }
         let chunk = match reader.recv_bytes(RPC_READ_CHUNK_BYTES) {
@@ -1331,8 +1069,7 @@ fn server_reader(address: i64, read_slot: Bytes, handler: RpcHandler,
                 return
             },
             Err(_) => {
-                let latest = server_state(address)
-                if latest.closed == 0 {
+                if server_snapshot(address).closed == 0 {
                     let error = if decoder.buffered() != 0 {
                         RpcError.Truncated
                     } else {
@@ -1370,7 +1107,7 @@ fn server_reader(address: i64, read_slot: Bytes, handler: RpcHandler,
     }
 }
 
-fn server_writer(address: i64, write_slot: Bytes, outbox: Channel,
+fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
     scope: TaskScope,
 ) -> void {
     defer write_slot.destroy()
@@ -1384,19 +1121,18 @@ fn server_writer(address: i64, write_slot: Bytes, outbox: Channel,
             Ok(value) => value,
             Err(_) => { return },
         }
-        let state = server_state(address)
-        rpc_lock(state.gate)
+        rpc_lock(address.gate)
         let current = server_state(address)
         if current.closed != 0 {
             match current.outbound.remove(sequence) {
                 Some(data) => data.destroy(),
                 None => {},
             }
-            state.gate.unlock()
+            address.gate.unlock()
             return
         }
         let encoded = current.outbound.remove(sequence)
-        state.gate.unlock()
+        address.gate.unlock()
         match encoded {
             Some(data) => {
                 let total = data.len()
@@ -1439,7 +1175,7 @@ fn server_writer(address: i64, write_slot: Bytes, outbox: Channel,
 }
 
 pub struct RpcClient {
-    state: i64,
+    state: SessionState,
     manager: TaskMgr,
     scope: TaskScope,
     owns_manager: bool,
@@ -1474,8 +1210,8 @@ impl RpcClient {
         let pending = HashMap[u64, PendingCall].with_capacity(config.max_inflight)
         let outbound = HashMap[i64, Bytes].with_capacity(8)
         let outbox = Channel.create(rpc_channel_capacity(config.max_inflight))
-        let address = __alloc_state(sizeof[ClientState]())
-        if address == 0 {
+        let storage = __alloc_state(sizeof[ClientState]())
+        if storage == 0 {
             rpc_close_read_slot(read_slot)
             rpc_close_write_slot(write_slot)
             read_slot.destroy()
@@ -1485,15 +1221,18 @@ impl RpcClient {
             outbox.destroy()
             return Err(RpcError.OutOfMemory)
         }
-        let gate = CoMutex.create()
+        let address = SessionState {
+            gate: CoMutex.create(),
+            address: storage,
+            outbox: outbox,
+            max_frame_bytes: config.max_frame_bytes,
+        }
         client_store(address, ClientState {
-            gate: gate,
+
             pending: pending,
             outbound: outbound,
-            outbox: outbox,
             next_request_id: 1,
             next_outbound_id: 1,
-            max_frame_bytes: config.max_frame_bytes,
             max_inflight: config.max_inflight,
             closed: 0,
             terminal_error: 0,
@@ -1605,11 +1344,10 @@ impl RpcClient {
     }
 
     pub fn call_with_deadline(self, payload: Bytes, deadline_ms: i64) -> Result[Bytes, RpcError] {
-        let initial = client_state(self.state)
         if deadline_ms < 0 {
             return Err(RpcError.InvalidDeadline)
         }
-        if payload.len() > initial.max_frame_bytes {
+        if payload.len() > self.state.max_frame_bytes {
             return Err(RpcError.PayloadTooLarge)
         }
         if rpc_deadline_expired(deadline_ms) {
@@ -1618,20 +1356,20 @@ impl RpcClient {
         let completion = Completion.try_create() orelse {
             return Err(RpcError.OutOfMemory)
         }
-        rpc_lock(initial.gate)
-        let current = client_state(self.state)
+        rpc_lock(self.state.gate)
+        let mut current = client_state(self.state)
         if current.closed != 0 {
-            initial.gate.unlock()
+            self.state.gate.unlock()
             completion.destroy()
             return Err(rpc_status_error(RPC_CALL_DISCONNECTED, current.terminal_error))
         }
         if current.pending.len() >= current.max_inflight {
-            initial.gate.unlock()
+            self.state.gate.unlock()
             completion.destroy()
             return Err(RpcError.InflightLimit)
         }
         let request_id = rpc_allocate_request_id(current) orelse {
-            initial.gate.unlock()
+            self.state.gate.unlock()
             completion.destroy()
             return Err(RpcError.InflightLimit)
         }
@@ -1642,21 +1380,9 @@ impl RpcClient {
             payload: None,
         },
         )
-        client_store(self.state, ClientState {
-            gate: current.gate,
-            pending: current.pending,
-            outbound: current.outbound,
-            outbox: current.outbox,
-            next_request_id: rpc_next_request_id(request_id),
-            next_outbound_id: current.next_outbound_id,
-            max_frame_bytes: current.max_frame_bytes,
-            max_inflight: current.max_inflight,
-            closed: current.closed,
-            terminal_error: current.terminal_error,
-            stale_frames: current.stale_frames,
-        },
-        )
-        initial.gate.unlock()
+        current.next_request_id = rpc_next_request_id(request_id)
+        client_store(self.state, current)
+        self.state.gate.unlock()
 
         let frame = Frame.new(MsgKind.Request, request_id, deadline_ms, payload)
         client_enqueue(self.state, frame, false) catch |error| {
@@ -1694,7 +1420,7 @@ impl RpcClient {
                 Some(data) => data.destroy(),
                 None => {},
             }
-            let terminal = client_state(self.state).terminal_error
+            let terminal = client_snapshot(self.state).terminal_error
             return Err(rpc_status_error(wait_status, terminal))
         }
         if pending.status == RPC_CALL_RESPONSE {
@@ -1709,7 +1435,7 @@ impl RpcClient {
         if pending.status == RPC_CALL_REMOTE_ERROR {
             return Err(rpc_error_from_code(pending.error_code))
         }
-        let terminal = client_state(self.state).terminal_error
+        let terminal = client_snapshot(self.state).terminal_error
         return Err(rpc_status_error(pending.status, terminal))
     }
 
@@ -1719,27 +1445,25 @@ impl RpcClient {
     }
 
     pub fn inflight_count(self) -> i64 {
-        let state = client_state(self.state)
-        rpc_lock(state.gate)
+        rpc_lock(self.state.gate)
         let current = client_state(self.state)
         let count = current.pending.len()
-        state.gate.unlock()
+        self.state.gate.unlock()
         return count
     }
 
     pub fn stale_frames(self) -> i64 {
-        return client_state(self.state).stale_frames
+        return client_snapshot(self.state).stale_frames
     }
 
     pub fn is_closed(self) -> bool {
-        return client_state(self.state).closed != 0
+        return client_snapshot(self.state).closed != 0
     }
 
     pub fn shutdown(self) -> void {
         let first = client_mark_closed(self.state, RpcError.Shutdown, RPC_CALL_SHUTDOWN)
         if first {
-            let state = client_state(self.state)
-            state.outbox.close()
+            self.state.outbox.close()
         }
         self.scope.cancel()
     }
@@ -1783,7 +1507,7 @@ impl RpcClient {
 }
 
 pub struct RpcServer {
-    state: i64,
+    state: SessionState,
     manager: TaskMgr,
     scope: TaskScope,
     owns_manager: bool,
@@ -1818,8 +1542,8 @@ impl RpcServer {
         let active = HashMap[u64, ActiveRequest].with_capacity(config.max_inflight)
         let outbound = HashMap[i64, Bytes].with_capacity(8)
         let outbox = Channel.create(rpc_channel_capacity(config.max_inflight))
-        let address = __alloc_state(sizeof[ServerState]())
-        if address == 0 {
+        let storage = __alloc_state(sizeof[ServerState]())
+        if storage == 0 {
             rpc_close_read_slot(read_slot)
             rpc_close_write_slot(write_slot)
             read_slot.destroy()
@@ -1829,14 +1553,17 @@ impl RpcServer {
             outbox.destroy()
             return Err(RpcError.OutOfMemory)
         }
-        let gate = CoMutex.create()
+        let address = SessionState {
+            gate: CoMutex.create(),
+            address: storage,
+            outbox: outbox,
+            max_frame_bytes: config.max_frame_bytes,
+        }
         server_store(address, ServerState {
-            gate: gate,
+
             active: active,
             outbound: outbound,
-            outbox: outbox,
             next_outbound_id: 1,
-            max_frame_bytes: config.max_frame_bytes,
             max_inflight: config.max_inflight,
             closed: 0,
             terminal_error: 0,
@@ -1914,39 +1641,37 @@ impl RpcServer {
     }
 
     pub fn active_count(self) -> i64 {
-        let state = server_state(self.state)
-        rpc_lock(state.gate)
+        rpc_lock(self.state.gate)
         let current = server_state(self.state)
         let count = current.active.len()
-        state.gate.unlock()
+        self.state.gate.unlock()
         return count
     }
 
     pub fn handled_count(self) -> i64 {
-        return server_state(self.state).handled
+        return server_snapshot(self.state).handled
     }
 
     pub fn rejected_count(self) -> i64 {
-        return server_state(self.state).rejected
+        return server_snapshot(self.state).rejected
     }
 
     pub fn canceled_count(self) -> i64 {
-        return server_state(self.state).canceled
+        return server_snapshot(self.state).canceled
     }
 
     pub fn stale_frames(self) -> i64 {
-        return server_state(self.state).stale_frames
+        return server_snapshot(self.state).stale_frames
     }
 
     pub fn is_closed(self) -> bool {
-        return server_state(self.state).closed != 0
+        return server_snapshot(self.state).closed != 0
     }
 
     pub fn shutdown(self) -> void {
         let first = server_mark_closed(self.state, RpcError.Shutdown)
         if first {
-            let state = server_state(self.state)
-            state.outbox.close()
+            self.state.outbox.close()
         }
         self.scope.cancel()
     }
