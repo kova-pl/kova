@@ -1,5 +1,5 @@
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock, Thread
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +33,21 @@ class Broker:
     def cancel(self):
         self.stopped.set()
         self.response.cancel()
+
+
+class LockedBroker(Broker):
+    def __init__(self):
+        super().__init__()
+        self.lock = Lock()
+
+    def cancel(self):
+        self.stopped.set()
+        with self.lock:
+            self.response.cancel()
+
+    def finish(self, response):
+        with self.lock:
+            self.response.set_result(response)
 
 
 class HttpTests(unittest.TestCase):
@@ -317,7 +332,27 @@ class HttpTests(unittest.TestCase):
                             self.assertFalse(broker.stopped.is_set())
                         else:
                             self.assertEqual(result, ok(err(Case("HTTP-response-timeout"))))
-                            self.assertTrue(broker.stopped.is_set())
+                            self.assertTrue(broker.stopped.wait(2))
+
+    def test_late_completion_cancels_outside_broker_callback_lock(self):
+        broker = LockedBroker()
+        with host(grant=grant(AUTHORITY), transport=broker.start) as vm:
+            http = vm.http
+            now = 0
+            with (
+                patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
+                patch.object(http.deadlines, "add"),
+            ):
+                options = http.options()
+                http.option_set("first_byte_timeout", options, 10)
+                future = http.outgoing_handle(self.request(vm), options).value
+                now = 10
+                completion = Thread(target=broker.finish, args=(Response(204),), daemon=True)
+                completion.start()
+                completion.join(2)
+                self.assertFalse(completion.is_alive(), "late completion deadlocked on the broker lock")
+                self.assertTrue(broker.stopped.wait(2))
+                self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
 
     def test_dropped_body_aborts_deferred_request(self):
         broker = Broker()

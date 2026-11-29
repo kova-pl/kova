@@ -37,6 +37,13 @@ BODY_SIZE = "HTTP-request-body-size"
 INCOMPLETE = Case("HTTP-response-incomplete")
 
 
+def _cancel_transfer(transfer):
+    try:
+        transfer.cancel()
+    except Exception:
+        logging.getLogger(__name__).exception("HTTP broker cancellation failed")
+
+
 def host_name(host):
     if "%" in host:
         raise ValueError("unexpected zone identifier")
@@ -268,7 +275,7 @@ class Pending:
     def _overdue(self):
         return self.deadline is not None and monotonic_ns() >= self.deadline
 
-    def complete(self, result, *, abort=False):
+    def complete(self, result, *, abort=False, defer_cancel=False):
         with self.lock:
             if self.value is not None:
                 return
@@ -281,7 +288,10 @@ class Pending:
         self.wakeup.remove_on_cancel(self.cancel)
         self.wakeup.notify()
         if transfer is not None and abort:
-            transfer.cancel()
+            if defer_cancel:
+                Thread(target=_cancel_transfer, args=(transfer,), daemon=True).start()
+            else:
+                transfer.cancel()
 
     def cancel(self):
         self.complete(err(TERMINATED), abort=True)
@@ -298,7 +308,7 @@ class Pending:
             result = err(TERMINATED)
         except Exception:
             result = err(Case("internal-error"))
-        self.complete(result)
+        self.complete(result, defer_cancel=True)
 
     def start(self, start):
         if self.ready():
