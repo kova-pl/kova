@@ -211,6 +211,39 @@ fn write_json_string(buffer: Bytes, text: String) -> Result[void, LogErr] {
     return Ok(void)
 }
 
+fn write_escaped_byte(buffer: Bytes, byte: i64) -> Result[void, LogErr] {
+    try push_text(buffer, "\\x")
+    if byte < 16 {
+        try push_byte(buffer, 48 as u8)
+    }
+    try push_text(buffer, fmt_hex_lower(byte))
+    return Ok(void)
+}
+
+// C1 controls (U+0080..U+009F) include NEL (U+0085); U+2028 and U+2029 are
+// the Unicode line and paragraph separators. Escape them so a text record
+// cannot split across physical lines.
+fn unicode_control_width(text: String, index: i64) -> i64 {
+    let first = byte_at(text, index)
+    if first == 194 {
+        let second = byte_at(text, index + 1)
+        if second >= 128 && second <= 159 {
+            return 2
+        }
+        return 0
+    }
+    if first == 226 {
+        let second = byte_at(text, index + 1)
+        if second == 128 {
+            let third = byte_at(text, index + 2)
+            if third == 168 || third == 169 {
+                return 3
+            }
+        }
+    }
+    return 0
+}
+
 fn write_quoted_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
     try push_byte(buffer, 34 as u8)
     let size = byte_len(text)
@@ -218,26 +251,32 @@ fn write_quoted_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
     let mut index = 0
     while index < size {
         let byte = byte_at(text, index)
-        if byte == 34 {
-            try push_text(buffer, "\\\"")
-        } else if byte == 92 {
-            try push_text(buffer, "\\\\")
-        } else if byte == 10 {
-            try push_text(buffer, "\\n")
-        } else if byte == 13 {
-            try push_text(buffer, "\\r")
-        } else if byte == 9 {
-            try push_text(buffer, "\\t")
-        } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
-            try push_text(buffer, "\\x")
-            if byte < 16 {
-                try push_byte(buffer, 48 as u8)
+        let control_width = unicode_control_width(text, index)
+        if control_width > 0 {
+            let mut offset = 0
+            while offset < control_width {
+                try write_escaped_byte(buffer, byte_at(text, index + offset))
+                offset += 1
             }
-            try push_text(buffer, fmt_hex_lower(byte))
+            index += control_width
         } else {
-            try push_byte(buffer, byte as u8)
+            if byte == 34 {
+                try push_text(buffer, "\\\"")
+            } else if byte == 92 {
+                try push_text(buffer, "\\\\")
+            } else if byte == 10 {
+                try push_text(buffer, "\\n")
+            } else if byte == 13 {
+                try push_text(buffer, "\\r")
+            } else if byte == 9 {
+                try push_text(buffer, "\\t")
+            } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
+                try write_escaped_byte(buffer, byte)
+            } else {
+                try push_byte(buffer, byte as u8)
+            }
+            index += 1
         }
-        index += 1
     }
     try push_byte(buffer, 34 as u8)
     return Ok(void)
@@ -264,7 +303,7 @@ fn needs_quoted_token(text: String) -> bool {
     let mut index = 0
     while index < size {
         let byte = byte_at(text, index)
-        if byte < 32 || byte == 127 {
+        if byte < 32 || byte == 127 || unicode_control_width(text, index) > 0 {
             return true
         }
         index += 1
@@ -287,7 +326,8 @@ fn is_valid_logfmt_key(key: String) -> bool {
     let mut index = 0
     while index < size {
         let byte = byte_at(key, index)
-        if byte <= 32 || byte == 34 || byte == 61 || byte == 127 {
+        if byte <= 32 || byte == 34 || byte == 61 || byte == 127 ||
+            unicode_control_width(key, index) > 0 {
             return false
         }
         index += 1

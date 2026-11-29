@@ -191,6 +191,55 @@ test "human layout escapes control characters in keys and target" {
         "INFO \"bad\\ntarget\"#7 msg=\"hi\" \"bad\\nkey\"=1 \"bad\\rkey\"=2\n")
 }
 
+fn byte_text(first: u8, second: u8, third: u8, size: i64) -> String {
+    let buffer = Bytes.with_capacity(size) catch |_| { return "" }
+    defer buffer.destroy()
+    match buffer.push_byte(first) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    if size > 1 {
+        match buffer.push_byte(second) {
+            Ok(_) => {},
+            Err(_) => { return "" },
+        }
+    }
+    if size > 2 {
+        match buffer.push_byte(third) {
+            Ok(_) => {},
+            Err(_) => { return "" },
+        }
+    }
+    return buffer.to_str() catch |_| { "" }
+}
+
+test "human layout escapes unicode line separators in keys and target" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set(nel ++ "key", LogValue.Int(1)), true)
+    assert_eq(fields.set(line_separator ++ "key", LogValue.Int(2)), true)
+    assert_eq(fields.set(paragraph_separator ++ "key", LogValue.Int(3)), true)
+    let record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ line_separator ++ paragraph_separator ++ "target",
+        7 as u32, "hi", fields)
+    assert_eq(render_human(record),
+        "INFO \"bad\\xc2\\x85\\xe2\\x80\\xa8\\xe2\\x80\\xa9target\"#7 msg=\"hi\" " ++
+        "\"\\xc2\\x85key\"=1 \"\\xe2\\x80\\xa8key\"=2 \"\\xe2\\x80\\xa9key\"=3\n")
+}
+
+test "logfmt escapes unicode line separators in target" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    let record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ line_separator ++ paragraph_separator ++ "target",
+        7 as u32, "hi", LogFields.empty())
+    assert_eq(render_logfmt(record),
+        "level=info target=\"bad\\xc2\\x85\\xe2\\x80\\xa8\\xe2\\x80\\xa9target\" callsite=7 msg=\"hi\"\n")
+}
+
 fn logfmt_key_status(key: String) -> i64 {
     let mut fields = LogFields.empty()
     if !fields.set(key, LogValue.Int(1)) {
@@ -215,6 +264,15 @@ test "logfmt rejects unsafe field keys before framing" {
     assert_eq(logfmt_key_status("bad\"key"), 1)
     assert_eq(logfmt_key_status(""), 1)
     assert_eq(logfmt_key_status("good-key_1"), 2)
+}
+
+test "logfmt rejects unicode line separators in field keys" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    assert_eq(logfmt_key_status(nel ++ "key"), 1)
+    assert_eq(logfmt_key_status(line_separator ++ "key"), 1)
+    assert_eq(logfmt_key_status(paragraph_separator ++ "key"), 1)
 }
 
 test "sink failures propagate" {
