@@ -322,9 +322,9 @@ bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
 /* Native boundary for callbacks that require language unwinding. After Keel
  * trap cleanup, unwind must throw and fn must catch the exception before
  * returning. During this unwinding, keel_cleanup_pop accepts each detached
- * node address once without accessing its storage. If the unwind exceeds the
- * runtime's bounded address table, an address outside the live chain is
- * treated as detached. Returns false if the boundary handled a trap. */
+ * node address once without accessing its storage. If tracking runs out of
+ * memory, the runtime finishes the cleanup callbacks and reports a fatal
+ * runtime trap. Returns false if the boundary handled a trap. */
 typedef void (*keel_trap_unwind_fn)(void);
 bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind);
 

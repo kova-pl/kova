@@ -22,6 +22,8 @@
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -1650,8 +1652,7 @@ void test_stage1_analyzer_arena_cleanup() {
 }
 
 void test_stage1_analyzer_trap_cleanup_guard() {
-    // Two nodes per guard exceed the runtime's bounded detached-address table,
-    // so this exercises both exact tracking and the allocation-free fallback.
+    // Two nodes per guard fill the inline table and multiple overflow blocks.
     constexpr int guard_count = 72;
     static int cleanup_calls = 0;
     static int released_nodes = 0;
@@ -1660,6 +1661,7 @@ void test_stage1_analyzer_trap_cleanup_guard() {
         keel_cleanup_node_t node;
         uintptr_t heap_address = reinterpret_cast<uintptr_t>(new keel_cleanup_node_t);
         bool heap_released = false;
+        std::string_view invalid_pop;
 
         CleanupGuard() {
             keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER,
@@ -1682,11 +1684,19 @@ void test_stage1_analyzer_trap_cleanup_guard() {
             keel_cleanup_pop(heap_node);
             if (!heap_released) delete heap_node;
             keel_cleanup_pop(&node);
+            if (invalid_pop == "repeat-pop.keel") keel_cleanup_pop(heap_node);
+            if (invalid_pop == "unrelated-pop.keel") {
+                static keel_cleanup_node_t unrelated;
+                keel_cleanup_pop(&unrelated);
+            }
         }
     };
     keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
         CleanupGuard guards[guard_count];
-        if (std::string_view(entry) == "trap.keel") {
+        const std::string_view path(entry);
+        if (path != "ok.keel") {
+            // The oldest guard's nodes were recorded after the inline table filled.
+            guards[0].invalid_pop = path;
             keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer cleanup guard trap");
         }
         return R"({"diagnostics":[]})";
@@ -1701,10 +1711,24 @@ void test_stage1_analyzer_trap_cleanup_guard() {
             "trap recovery must clean stack and heap nodes once and restore the caller's chain");
 
     const auto ok = keel::driver::check_with_stage1("ok.keel");
-    keel_host_register_stage1_analyzer(nullptr);
     require(ok && keel_cleanup_top() == caller_cleanup && cleanup_calls == guard_count &&
                 released_nodes == guard_count,
             "a subsequent normal pop must restore the caller's chain without running the callback");
+
+#if !defined(_WIN32)
+    for (const char* entry : {"repeat-pop.keel", "unrelated-pop.keel"}) {
+        const pid_t child = fork();
+        require(child >= 0, "could not fork detached cleanup test");
+        if (child == 0) {
+            (void)keel::driver::check_with_stage1(entry);
+            _exit(0);
+        }
+        int status = 0;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+                std::string("overflowed detached cleanup must reject ") + entry);
+    }
+#endif
+    keel_host_register_stage1_analyzer(nullptr);
 }
 
 void test_check_watch(const std::string& compiler) {
