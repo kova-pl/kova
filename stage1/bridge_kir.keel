@@ -3,6 +3,7 @@ package keelc_stage1
 import snapshot_forms
 import bridge_codegen
 import build_options
+import kir_cgu
 import std.collections
 
 // Translate the supported forms still emitted by the frontend.
@@ -460,6 +461,65 @@ fn bridge_kir_int(literal: String, width: i64, signed: bool) -> Option[u128] {
     return Some(if negative && magnitude != 0 { ~(magnitude - 1) } else { magnitude })
 }
 
+fn bridge_kir_float(literal: String, width: i64) -> Option[u64] {
+    let len = str_len(literal)
+    let sign = str_at(literal, 0)
+    let mut i = if sign == 45 || sign == 43 { 1 } else { 0 }
+    let special = str_slice(literal, i, len)
+    let exponent_mask = if width == 32 { 0x7f800000 as u64 } else { 0x7ff0000000000000 as u64 }
+    let sign_bit = if sign == 45 { (1 as u64) << ((width - 1) as u64) } else { 0 }
+    if special == "inf" { return Some(sign_bit | exponent_mask) }
+    if special == "nan" {
+        return Some(sign_bit | exponent_mask | ((1 as u64) << (if width == 32 { 22 as u64 } else { 51 as u64 })))
+    }
+
+    // Check the token before calling libc, which also accepts partial numbers and whitespace.
+    let hex = str_at(literal, i) == 48 && (str_at(literal, i + 1) == 120 || str_at(literal, i + 1) == 88)
+    if hex { i += 2 }
+    let base = if hex { 16 } else { 10 }
+    let mut point = false
+    let mut digits = 0
+    let mut nonzero = false
+    while i < len {
+        let byte = str_at(literal, i)
+        if byte == 46 && !point {
+            point = true
+        } else {
+            let digit = kir_hex_digit(if byte >= 65 && byte <= 70 { byte + 32 } else { byte })
+            if digit < 0 || digit >= base { break }
+            nonzero = nonzero || digit != 0
+            digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { return None }
+    if i < len {
+        let marker = str_at(literal, i)
+        if !(if hex { marker == 112 || marker == 80 } else { marker == 101 || marker == 69 }) { return None }
+        i += 1
+        if str_at(literal, i) == 45 || str_at(literal, i) == 43 { i += 1 }
+        let start = i
+        while i < len && str_at(literal, i) >= 48 && str_at(literal, i) <= 57 { i += 1 }
+        if i == start || i != len { return None }
+    } else if hex { return None }
+
+    let storage = unsafe { keel_bytes_create_owned(8) }
+    if storage == 0 { return None }
+    defer build_bytes_drop(storage)
+    let address = build_bytes_address(storage)
+    let bits = unsafe {
+        if width == 32 {
+            ptr_store[f32](address, 0, strtof(literal, 0))
+            ptr_load[u32](address, 0) as u64
+        } else {
+            ptr_store[f64](address, 0, strtod(literal, 0))
+            ptr_load[u64](address, 0)
+        }
+    }
+    if (bits & exponent_mask) == exponent_mask || (nonzero && bits == sign_bit) { return None }
+    return Some(bits)
+}
+
 fn bridge_kir_string(token: String) -> Option[String] {
     let end = str_len(token) - 1
     if end < 1 || str_at(token, 0) != 34 || str_at(token, end) != 34 { return None }
@@ -862,13 +922,19 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         return Some(BridgeKirValue { block: block, operand: kir_literal(bridge_kir_type(body.module, "bool"),
             KirConstant { kind: KIR_CONST_BOOL, lo: if operand == "1" { 1 } else { 0 } }) })
     }
-    if (op == "scalar" && end == first + 2) || (op == "int" && end == first + 1) {
-        let ty = bridge_kir_type(body.module, if op == "int" { "i64" } else { operand })
+    if (op == "scalar" && end == first + 2) || ((op == "int" || op == "float") && end == first + 1) {
+        let name = if op == "int" { "i64" } else if op == "float" { "f64" } else { operand }
+        let ty = bridge_kir_type(body.module, name)
         if ty.key == "" { return None }
         let scalar = kir_get_type(types, ty)
+        let token = if op == "scalar" { body_token(form, first + 1) } else { operand }
+        if scalar.kind == KIR_T_FLOAT {
+            let bits = bridge_kir_float(token, scalar.bits) orelse { return None }
+            return Some(BridgeKirValue { block: block,
+                operand: kir_literal(ty, KirConstant { kind: KIR_CONST_FLOAT, lo: bits }) })
+        }
         if scalar.kind != KIR_T_INT { return None }
         let width = if scalar.bits == 0 { body.module.target.pointer_bits } else { scalar.bits }
-        let token = if op == "int" { operand } else { body_token(form, first + 1) }
         let value = bridge_kir_int(token, width, scalar.signed) orelse { return None }
         return Some(BridgeKirValue { block: block, operand: kir_literal(ty, KirConstant { kind: KIR_CONST_INT,
             lo: value as u64, hi: (value >> (64 as u128)) as u64 }) })
@@ -954,7 +1020,7 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         let right = rhs.operand
         let kind = kir_type_kind(types, left.ty)
         let equality = operand == "==" || operand == "!="
-        let supported = kind == KIR_T_INT || kind == KIR_T_BOOL ||
+        let supported = kir_kind_numeric(kind) || kind == KIR_T_BOOL ||
             (kind == KIR_T_STRING && (operand == "++" || equality)) || (kind == KIR_T_PTR && equality)
         if !supported || !kir_type_eq(left.ty, right.ty) ||
             body_next(form, next) != end { return None }

@@ -327,6 +327,31 @@ test "verified Bridge bodies lower sized integer literals and casts" {
     }
 }
 
+test "verified Bridge floating literals preserve their IEEE representation" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nFN main i64\n" ++
+        "LET limit f32 (scalar f32 3.4028234663852886e38)\n" ++
+        "LET subnormal f32 (scalar f32 0x1p-149)\n" ++
+        "LET zero f64 (scalar f64 -0.0)\n" ++
+        "EXPR (bin > (var limit) (var subnormal))\n" ++
+        "EXPR (bin == (var zero) (scalar f64 0))\n" ++
+        "RET (scalar i64 0)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified float literals")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "fcmp ogt float bitcast (i32 2139095039 to float), bitcast (i32 1 to float)"), true)
+    assert_eq(contains(emitted.ir, "bitcast (i64 9223372036854775808 to double)"), true)
+    for invalid in ["1.5abc", "0x1p", "1e-1000", "1e1000"] {
+        let bad = "KIR 2\nFN main void\nEXPR (scalar f64 " ++ invalid ++ ")\nENDFN\n"
+        assert_eq(bridge_verify_kir(bad, target).is_none(), true)
+    }
+}
+
 test "verified Bridge loops keep assignments in their lexical scope" {
     let target = KirTarget {
         triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
