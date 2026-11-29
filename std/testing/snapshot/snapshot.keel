@@ -18,6 +18,7 @@ import std.os.{env_get}
 import std.text.{byte_at, byte_slice, ends_with, join, lines, split_vec, starts_with}
 
 import diff.{unified_diff}
+import lock.{open_snapshot_lock, release_snapshot_lock}
 
 extern "c" fn keel_buf_take_text_value(buffer: i64) -> i64
 
@@ -1516,6 +1517,26 @@ fn run_snapshot(
         }
     }
 
+    let matched = SnapshotOutcome {
+        action: SnapshotAction.Matched,
+        path: baseline_path,
+        candidate_path: candidate_path,
+        diff: "",
+    }
+    // A match with no candidate file needs no cleanup or lock file.
+    if !fs.is_file(candidate_path) && try read_baseline(fs, baseline_path) == Some(content) {
+        return Ok(matched)
+    }
+
+    // Retain the sidecar so contenders keep locking the same file across
+    // atomic replacements of the baseline and candidate.
+    let lock_path = path_join(options.directory, name ++ ".lock")
+    let lock = open_snapshot_lock(lock_path)
+    if lock == 0 {
+        return Err(failure(SnapshotErrorKind.Io, lock_path, "", "", "cannot lock snapshot"))
+    }
+    defer release_snapshot_lock(lock)
+
     let existing = try read_baseline(fs, baseline_path)
     if existing == None {
         if update {
@@ -1553,12 +1574,7 @@ fn run_snapshot(
                 remove_if_present(fs, candidate_path)
             }
         }
-        return Ok(SnapshotOutcome {
-            action: SnapshotAction.Matched,
-            path: baseline_path,
-            candidate_path: candidate_path,
-            diff: "",
-        })
+        return Ok(matched)
     }
 
     let diff_text = unified_diff(
