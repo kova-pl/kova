@@ -1,0 +1,178 @@
+package issue_077_single_flight
+
+import std.cache.s3fifo.{CacheLoadErr, S3FifoCache}
+import std.err.{isolate}
+import std.sync.{Completion, Mutex, Semaphore}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.testing.{TestDomain}
+
+fn weight(_key: i64, _value: i64) -> u32 { return 1 }
+
+fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
+
+fn await_signal(signal: Completion) -> void {
+    assert_msg(match signal.wait_until(deadline()) { Ok(_) => true, Err(_) => false }, "timed out waiting for signal")
+}
+
+fn await_waiters(cache: S3FifoCache[i64, i64], key: i64, count: i64) -> void {
+    let until = deadline()
+    while cache.waiter_count(key) < count {
+        assert_msg(monotonic_now_ns() < until, "waiters did not join the cache flight")
+    }
+}
+
+fn verify_result(result: Result[i64, CacheLoadErr], mode: i64) -> void {
+    match result {
+        Ok(value) => {
+            assert_msg(mode == 0, "expected cache load to fail")
+            assert_msg(value == 88, "expected shared value")
+        },
+        Err(error) => match error {
+            CacheLoadErr.Failed(message) => {
+                assert_msg(mode == 1, "unexpected loader failure")
+                assert_msg(message == "backend unavailable", "expected original loader error")
+            },
+            CacheLoadErr.Canceled => assert_msg(mode == 2, "unexpected cancellation"),
+            CacheLoadErr.Aborted => assert_msg(false, "flight aborted"),
+        },
+    }
+}
+
+fn unexpected_loader() -> Result[i64, CacheLoadErr] {
+    assert_msg(false, "a joined caller executed the loader")
+    return Err(CacheLoadErr.Aborted)
+}
+
+fn reload() -> Result[i64, CacheLoadErr] { return Ok(88) }
+
+fn verify_flight(mode: i64) -> void {
+    let domain = TestDomain.create(77)
+    defer domain.destroy()
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    let tasks = TaskMgr.isolated(4, 12)
+    let started = Completion.create()
+    let release = Semaphore.create(0)
+    let calls = Mutex[i64].create(0)
+
+    let spawned = tasks.spawn(move || {
+        verify_result(cache.get_or_try_init(41, move || -> Result[i64, CacheLoadErr] {
+            calls.set(calls.get() + 1)
+            started.complete()
+            release.acquire()
+            assert_msg(cache.get_or_insert(42, 99) == 99, "reentrant insert failed")
+            if mode == 1 { return Err(CacheLoadErr.Failed("backend unavailable")) }
+            if mode == 2 { cancel_current() }
+            return Ok(88)
+        }), mode)
+    })
+    assert_msg(match spawned { Ok(_) => true, Err(_) => false }, "could not spawn leader")
+    await_signal(started)
+
+    let mut i = 0
+    while i < 8 {
+        let joined = tasks.spawn(move || { verify_result(cache.get_or_try_init(41, unexpected_loader), mode) })
+        assert_msg(match joined { Ok(_) => true, Err(_) => false }, "could not spawn follower")
+        i += 1
+    }
+    await_waiters(cache, 41, 8)
+    release.release()
+    assert_msg(tasks.join(deadline()), "tasks did not join")
+    assert_msg(calls.get() == 1, "loader call count was not one")
+    assert_msg(cache.waiter_count(41) == 0, "flight retained waiters")
+    assert_msg((cache.get(42) orelse -1) == 99, "other key missing")
+    if mode == 0 {
+        assert_msg((cache.get(41) orelse -1) == 88, "successful load did not admit value")
+        verify_result(cache.get_or_try_init(41, unexpected_loader), 0)
+    } else {
+        assert_msg((cache.get(41) orelse -1) == -1, "failed load admitted a value")
+        verify_result(cache.get_or_try_init(41, reload), 0)
+    }
+
+    tasks.destroy()
+    started.destroy()
+    release.destroy()
+    calls.destroy()
+    cache.destroy()
+    assert_msg(domain.audit(), domain.audit_json())
+}
+
+test "same-key misses coalesce a success" { verify_flight(0) }
+
+test "same-key misses share the original error and permit a retry" { verify_flight(1) }
+
+test "leader cancellation wakes all followers and permits a retry" { verify_flight(2) }
+
+test "canceling a follower leaves its leader and other keys running" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    let tasks = TaskMgr.isolated(4, 8)
+    let follower = TaskScope.create(tasks, 0)
+    let started = Completion.create()
+    let canceled = Completion.create()
+    let release = Semaphore.create(0)
+
+    let lead = tasks.spawn(move || {
+        verify_result(cache.get_or_try_init(7, move || -> Result[i64, CacheLoadErr] {
+            started.complete()
+            release.acquire()
+            return Ok(88)
+        }), 0)
+    })
+    assert_msg(match lead { Ok(_) => true, Err(_) => false }, "could not spawn scoped leader")
+    await_signal(started)
+    let joined = follower.spawn(move || {
+        verify_result(cache.get_or_try_init(7, unexpected_loader), 2)
+        canceled.complete()
+    })
+    assert_msg(match joined { Ok(_) => true, Err(_) => false }, "could not spawn follower")
+    await_waiters(cache, 7, 1)
+    follower.cancel()
+    await_signal(canceled)
+    assert_msg(cache.waiter_count(7) == 0, "canceled follower retained a reference")
+    verify_result(cache.get_or_try_init(8, reload), 0)
+    release.release()
+    assert_msg(tasks.join(deadline()), "tasks did not join")
+    assert_msg((cache.get(7) orelse -1) == 88, "follower cancellation prevented admission")
+    follower.destroy()
+    tasks.destroy()
+    release.destroy()
+    canceled.destroy()
+    started.destroy()
+    cache.destroy()
+}
+
+
+test "trapped loader completes the flight" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    let tasks = TaskMgr.isolated(4, 8)
+    let started = Completion.create()
+    let release = Semaphore.create(0)
+
+    let lead = tasks.spawn(move || {
+        let isolated = isolate(|| -> i64 {
+            return cache.get_or_try_init(77, move || -> Result[i64, CacheLoadErr] {
+                started.complete()
+                release.acquire()
+                assert_msg(false, "expected loader trap")
+                return Ok(88)
+            }) catch |_| { -1 }
+        })
+        assert_msg(match isolated { Err(_) => true, Ok(_) => false }, "loader trap escaped isolation")
+    })
+    assert(match lead { Ok(_) => true, Err(_) => false })
+    await_signal(started)
+    let joined = tasks.spawn(move || {
+        match cache.get_or_try_init(77, unexpected_loader) {
+            Err(CacheLoadErr.Aborted) => {},
+            _ => assert_msg(false, "trapped flight outcome"),
+        }
+    })
+    assert(match joined { Ok(_) => true, Err(_) => false })
+    await_waiters(cache, 77, 1)
+    release.release()
+    assert_msg(tasks.join(deadline()), "trapped flight stranded its follower")
+    verify_result(cache.get_or_try_init(77, reload), 0)
+    tasks.destroy()
+    release.destroy()
+    started.destroy()
+    cache.destroy()
+}

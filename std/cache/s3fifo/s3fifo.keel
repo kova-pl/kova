@@ -4,6 +4,9 @@ package std.collections
 
 import std.collections.{HashKey, HashMap, Vec, VecDeque}
 import std.sync.{CoMutex}
+import std.task.{is_canceled}
+import gate.{lock_cache_gate}
+import flight
 
 struct Resident[V] {
     value: V,
@@ -19,11 +22,12 @@ struct ResidentKey[K] {
 struct CacheShard[K, V] {
     gate: CoMutex,
     entries: HashMap[K, Resident[V]],
+    flights: HashMap[K, CacheFlight[V]],
 }
 
 impl[K: HashKey, V] CacheShard[K, V] {
     fn get(self, key: K) -> Option[V] {
-        self.gate.lock()
+        lock_cache_gate(self.gate)
         defer self.gate.unlock()
         return self.hit(key)
     }
@@ -132,6 +136,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         while i < shard_count {
             shards.push(CacheShard[K, V] {
                 gate: CoMutex.create(), entries: HashMap[K, Resident[V]].create(),
+                flights: HashMap[K, CacheFlight[V]].create(),
             })
             i += 1
         }
@@ -163,7 +168,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
     pub fn usage(self) -> CacheUsage {
         let policy = self.policy
-        policy.gate.lock()
+        lock_cache_gate(policy.gate)
         defer policy.gate.unlock()
         return CacheUsage {
             entries: policy.small.len() + policy.main.len(),
@@ -176,17 +181,18 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
     pub fn get_or_insert(self, key: K, value: V) -> V {
         if let Some(existing) = self.get(key) { return existing }
         let weight = self.weigher(key, value) as i64
-        return self.admit(key, self.hash(key), value, weight)
+        return self.admit(key, self.hash(key), value, weight, false) orelse value
     }
 
-    fn admit(self, key: K, hash: i64, value: V, weight: i64) -> V {
+    fn admit(self, key: K, hash: i64, value: V, weight: i64, cancel_sensitive: bool) -> Option[V] {
         let policy = self.policy
-        policy.gate.lock()
+        lock_cache_gate(policy.gate)
         defer policy.gate.unlock()
 
         let shard = self.shard(hash)
-        if let Some(existing) = shard.get(key) { return existing }
-        if self.max_entries == 0 || weight > self.max_bytes { return value }
+        if cancel_sensitive && is_canceled() { return None }
+        if let Some(existing) = shard.get(key) { return Some(existing) }
+        if self.max_entries == 0 || weight > self.max_bytes { return Some(value) }
 
         let mut counts = policy.counts.index_get(0)
         let to_main = policy.history.contains(hash)
@@ -208,10 +214,10 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         if !to_main { counts.small += weight }
         counts.total += weight
         let _ = policy.counts.set(0, counts)
-        shard.gate.lock()
+        lock_cache_gate(shard.gate)
         defer shard.gate.unlock()
         let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0 })
-        return value
+        return Some(value)
     }
 
     fn drain_small(self) -> EvictionStep {
@@ -262,7 +268,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
     }
 
     fn drain_resident(self, shard: CacheShard[K, V], key: K, small: bool, force: bool) -> EvictionStep {
-        shard.gate.lock()
+        lock_cache_gate(shard.gate)
         defer shard.gate.unlock()
         let mut entry = shard.entries.index_get(key)
         let keep = !force && (if small { entry.hits > 1 } else { entry.hits > 0 })
@@ -282,7 +288,10 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         while i < shards.len() {
             let shard = shards.index_get(i)
             let entries = shard.entries
+            let flights = shard.flights
             let gate = shard.gate
+            assert_msg(flights.is_empty(), "destroy cache after all loaders have finished")
+            flights.destroy()
             entries.destroy()
             gate.destroy()
             i += 1
