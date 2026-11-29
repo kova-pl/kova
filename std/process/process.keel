@@ -1,10 +1,4 @@
-//! Ergonomic process command construction over the OS capture primitives.
-//!
-//! This module binds the same runtime ABI as `std.os.run_process` instead of
-//! importing `std.os`: the compiler keeps one global type namespace, and the
-//! `std.text` types reachable through `std.os` collide with `std.regex`
-//! (`Regex`, `Scalar`, `Fragment`, `RegexCompiler`). Importing `std.os` here
-//! would make it impossible to use `std.process` and `std.regex` together.
+//! Direct argument-vector process commands and bounded output capture.
 
 package std.process
 
@@ -12,11 +6,10 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.process.platform.{env_get, exit, getpid}
 
-extern "c" fn getenv(name: String) -> i64
 extern "c" fn getcwd(buffer: *mut u8, size: usize) -> i64
 extern "c" fn strlen(address: *mut u8) -> i64
-extern "c" fn getpid() -> i32
 
 extern "c" fn keel_process_capture_create(argc: i64) -> i64
 extern "c" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
@@ -51,7 +44,7 @@ fn process_status_error(status: i64) -> ProcessErr {
     }
 }
 
-struct ProcessOutput {
+struct CapturedProcessOutput {
     exit_code: i64,
     signaled: bool,
     signal_num: i64,
@@ -60,7 +53,7 @@ struct ProcessOutput {
     stderr: ByteBuffer,
 }
 
-impl ProcessOutput {
+impl CapturedProcessOutput {
     fn destroy(self) -> void {
         let stdout = self.stdout
         let stderr = self.stderr
@@ -71,7 +64,7 @@ impl ProcessOutput {
 
 struct ProcessCaptureTag {}
 
-fn process_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: String) -> Result[void, ProcessErr] {
+fn cmd_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: String) -> Result[void, ProcessErr] {
     let status = unsafe { keel_process_capture_arg(handle.raw(), index, value, value.len) }
     if status == -2 {
         return Err(ProcessErr.NulByte)
@@ -82,7 +75,7 @@ fn process_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: S
     return Ok(void)
 }
 
-fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> Result[ByteBuffer, ProcessErr] {
+fn cmd_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> Result[ByteBuffer, ProcessErr] {
     let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
     let bytes = Bytes.with_capacity(size) catch |_| {
         return Err(ProcessErr.System)
@@ -94,18 +87,18 @@ fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> R
     return Ok(bytes)
 }
 
-fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
+fn cmd_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[CapturedProcessOutput, ProcessErr] {
     let status = unsafe { keel_process_capture_run(handle.raw(), max_bytes, timeout_ns) }
     if status != 0 {
         return Err(process_status_error(status as i64))
     }
-    let stdout = try process_take_bytes(handle, 0)
-    let stderr = process_take_bytes(handle, 1) catch |error| {
+    let stdout = try cmd_take_bytes(handle, 0)
+    let stderr = cmd_take_bytes(handle, 1) catch |error| {
         stdout.destroy()
         return Err(error)
     }
     let signal_num = unsafe { keel_process_capture_signal(handle.raw()) } as i64
-    return Ok(ProcessOutput {
+    return Ok(CapturedProcessOutput {
         exit_code: unsafe { keel_process_capture_exit_code(handle.raw()) },
         signaled: signal_num != 0,
         signal_num: signal_num,
@@ -115,8 +108,8 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, time
     })
 }
 
-fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
-    timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
+fn capture_command(program: String, arguments: Vec[String], max_output_bytes: i64,
+    timeout_ns: i64) -> Result[CapturedProcessOutput, ProcessErr] {
     if program == "" {
         return Err(ProcessErr.EmptyProgram)
     }
@@ -126,16 +119,16 @@ fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
     }
     let handle = OpaqueHandle[ProcessCaptureTag].from_raw(handle)
     defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
-    try process_set_arg(handle, 0, program)
+    try cmd_set_arg(handle, 0, program)
     let mut index = 0
     while index < arguments.len() {
         let value = arguments.get(index) orelse {
             return Err(ProcessErr.InvalidArgument)
         }
-        try process_set_arg(handle, index + 1, value)
+        try cmd_set_arg(handle, index + 1, value)
         index += 1
     }
-    return process_capture(handle, max_output_bytes, timeout_ns)
+    return cmd_capture(handle, max_output_bytes, timeout_ns)
 }
 
 pub struct CmdOutput {
@@ -143,7 +136,7 @@ pub struct CmdOutput {
     pub signaled: bool,
     pub signal_num: i64,
     pub timed_out: bool,
-    raw: ProcessOutput,
+    raw: CapturedProcessOutput,
 }
 
 impl CmdOutput {
@@ -284,7 +277,7 @@ impl Cmd {
             return Err(error)
         }
         let max_bytes = self.max_bytes
-        let raw = run_process(self.program, argv, max_bytes, timeout) catch |error| {
+        let raw = capture_command(self.program, argv, max_bytes, timeout) catch |error| {
             argv.destroy()
             return Err(error)
         }
@@ -370,35 +363,9 @@ pub fn current_dir() -> Result[String, ProcessErr] {
     return Ok(directory)
 }
 
-pub fn env_get(key: String) -> Option[String] {
-    if key == "" {
-        return None
-    }
-    let pointer = unsafe { getenv(key) }
-    if pointer == 0 {
-        return None
-    }
-    let mut length = 0
-    while unsafe { ptr_load[u8](pointer, length) } != 0 {
-        length += 1
-    }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index = 0
-    while index < length {
-        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](pointer, index) as i64) }
-        index += 1
-    }
-    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
-}
-
 pub fn env_or(key: String, fallback: String) -> String {
     return match env_get(key) {
         Some(value) => value,
         None => fallback,
     }
-}
-
-pub fn exit(code: i64) -> void {
-    unsafe { keel_exit(code) }
 }
