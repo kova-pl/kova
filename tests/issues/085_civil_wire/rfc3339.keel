@@ -1,0 +1,109 @@
+import std.mem.{ArenaMgr}
+import std.time.civil.{CivilDate, CivilDateTime, CivilTime, OffsetDateTime, TimeErr, UtcOffset}
+
+@no_alloc fn round_trip(input: String, canonical: String, epoch: i64, nanos: i32) -> Result[void, TimeErr] {
+    let value = try OffsetDateTime.parse_rfc3339(input)
+    let output = try value.format_rfc3339()
+    assert_eq(output.len, canonical.len)
+    let mut i = 0
+    while i < output.len {
+        assert_eq(output.bytes[i] as i64, canonical[i] as i64)
+        i += 1
+    }
+    let reparsed = try OffsetDateTime.parse_rfc3339_bytes(output.bytes[0..output.len])
+    assert_eq(value.to_timestamp().epoch_s(), epoch)
+    assert_eq(reparsed.to_timestamp().epoch_s(), epoch)
+    assert_eq(reparsed.to_timestamp().subsec_ns() as i64, nanos as i64)
+    assert_eq(reparsed.offset().as_secs() as i64, value.offset().as_secs() as i64)
+    assert_eq(if reparsed.has_unknown_offset() == value.has_unknown_offset() { 1 } else { 0 }, 1)
+    return Ok(void)
+}
+
+@no_alloc fn round_trips() -> Result[void, TimeErr] {
+    try round_trip("1970-01-01t00:00:00z", "1970-01-01T00:00:00Z", 0, 0)
+    try round_trip("1970-01-01T00:00:00.1Z", "1970-01-01T00:00:00.1Z", 0, 100000000)
+    try round_trip("1970-01-01T00:00:00.000000001+00:00", "1970-01-01T00:00:00.000000001Z", 0, 1)
+    try round_trip("1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999999999Z", -1, 999999999)
+    try round_trip("2000-02-29T12:34:56.123450000+05:45", "2000-02-29T12:34:56.12345+05:45", 951806996, 123450000)
+    try round_trip("1970-01-01T00:00:00.12000-00:00", "1970-01-01T00:00:00.12-00:00", 0, 120000000)
+    try round_trip("1970-01-01T00:00:00.123456789-23:59", "1970-01-01T00:00:00.123456789-23:59", 86340, 123456789)
+    try round_trip("0000-02-29T00:00:00Z", "0000-02-29T00:00:00Z", -62162121600, 0)
+    let unknown = try OffsetDateTime.parse_rfc3339("1970-01-01T00:00:00-00:00")
+    assert_eq(if unknown.has_unknown_offset() { 1 } else { 0 }, 1)
+    return Ok(void)
+}
+
+fn check_round_trips() -> void {
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena) {
+        let before = arena.used()
+        round_trips() catch { assert_eq(0, 1) }
+        assert_eq(arena.used(), before)
+    }
+}
+
+@no_alloc fn invalid_inputs() -> Result[void, TimeErr] {
+    match OffsetDateTime.parse_rfc3339("1900-02-29T00:00:00Z") {
+        Err(TimeErr.InvalidDate) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T24:00:00Z") {
+        Err(TimeErr.InvalidTime) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T23:59:60Z") {
+        Err(TimeErr.InvalidTime) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00.Z") {
+        Err(TimeErr.InvalidSyntax) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00.1234567890Z") {
+        Err(TimeErr.InvalidSyntax) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00.1") {
+        Err(TimeErr.InvalidOffset) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00+24:00") {
+        Err(TimeErr.InvalidOffset) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00Z!") {
+        Err(TimeErr.InvalidOffset) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:00") {
+        Err(TimeErr.InvalidSyntax) => {},
+        _ => assert_eq(0, 1),
+    }
+    match OffsetDateTime.parse_rfc3339("2024-02-29T00:00:éZ") {
+        Err(TimeErr.InvalidSyntax) => {},
+        _ => assert_eq(0, 1),
+    }
+    let value = try OffsetDateTime.parse_rfc3339("2000-01-01T00:00:00Z")
+    let offset = try UtcOffset.from_secs(1)
+    match OffsetDateTime.new(value.civil(), offset).format_rfc3339() {
+        Err(TimeErr.InvalidOffset) => {},
+        _ => assert_eq(0, 1),
+    }
+    let date = try CivilDate.new(10000, 1, 1)
+    let time = try CivilTime.new(0, 0, 0, 0)
+    let wide_year = OffsetDateTime.new(CivilDateTime { date: date, time: time }, UtcOffset.utc())
+    match wide_year.format_rfc3339() {
+        Err(TimeErr.InvalidDate) => {},
+        _ => assert_eq(0, 1),
+    }
+    return Ok(void)
+}
+
+fn main() -> void {
+    check_round_trips()
+    invalid_inputs() catch { assert_eq(0, 1) }
+}
+
+test "zero-allocation RFC 3339 round trips" { check_round_trips() }
+test "invalid RFC 3339 inputs and unrepresentable civil values" { invalid_inputs() catch { assert_eq(0, 1) } }
