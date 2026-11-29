@@ -4,7 +4,7 @@ package std.obs.logging.output
 
 import std.bytes.{Bytes}
 import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
-import std.obs.logging.fields.{LogFields}
+import std.obs.logging.fields.{LogFieldView, LogFields}
 import std.obs.logging.types.{LogLevel, LogValue, level_name, level_rank}
 import std.text.{byte_at, byte_len, is_valid_utf8}
 
@@ -27,6 +27,7 @@ pub struct LogRecord {
     pub callsite_id: u32,
     pub message: String,
     pub fields: LogFields,
+    overlay: LogFields,
 }
 
 impl LogRecord {
@@ -38,7 +39,34 @@ impl LogRecord {
             callsite_id: callsite_id,
             message: message,
             fields: fields,
+            overlay: LogFields.empty(),
         }
+    }
+
+    pub fn with_overlay(self, overlay: LogFields) -> LogRecord {
+        return LogRecord {
+            level: self.level,
+            target: self.target,
+            callsite_id: self.callsite_id,
+            message: self.message,
+            fields: self.fields,
+            overlay: overlay,
+        }
+    }
+
+    pub fn field_count(self) -> i64 {
+        return self.fields.len() + self.overlay.len()
+    }
+
+    pub fn field_at(self, position: i64) -> Option[LogFieldView] {
+        if position < 0 {
+            return None
+        }
+        let explicit = self.fields.len()
+        if position < explicit {
+            return self.fields.entry_at(position)
+        }
+        return self.overlay.entry_at(position - explicit)
     }
 }
 
@@ -240,8 +268,8 @@ fn write_json_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
     try write_json_string(buffer, record.message)
     try push_text(buffer, ",\"fields\":{")
     let mut index = 0
-    while index < record.fields.len() {
-        let entry = record.fields.entry_at(index) orelse { break }
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
         if index != 0 {
             try push_byte(buffer, 44 as u8)
         }
@@ -272,8 +300,8 @@ fn write_human_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] 
     try push_text(buffer, " msg=")
     try write_quoted_text(buffer, record.message)
     let mut index = 0
-    while index < record.fields.len() {
-        let entry = record.fields.entry_at(index) orelse { break }
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
         try push_byte(buffer, 32 as u8)
         try push_text(buffer, entry.key)
         try push_byte(buffer, 61 as u8)
@@ -294,8 +322,8 @@ fn write_logfmt_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr]
     try push_text(buffer, " msg=")
     try write_quoted_text(buffer, record.message)
     let mut index = 0
-    while index < record.fields.len() {
-        let entry = record.fields.entry_at(index) orelse { break }
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
         try push_byte(buffer, 32 as u8)
         try push_text(buffer, entry.key)
         try push_byte(buffer, 61 as u8)
@@ -355,14 +383,14 @@ fn write_binary_payload(payload: Bytes, record: LogRecord) -> Result[void, LogEr
     try push_u32_le(payload, record.callsite_id)
     try push_counted_text(payload, record.target)
     try push_counted_text(payload, record.message)
-    let field_count = record.fields.len()
+    let field_count = record.field_count()
     if field_count < 0 || field_count > 65535 {
         return Err(LogErr.PayloadTooLarge)
     }
     try push_u16_le(payload, field_count as u16)
     let mut index = 0
     while index < field_count {
-        let entry = record.fields.entry_at(index) orelse { return Err(LogErr.PayloadTooLarge) }
+        let entry = record.field_at(index) orelse { return Err(LogErr.PayloadTooLarge) }
         try push_counted_text(payload, entry.key)
         match entry.value {
             LogValue.Text(text) => {

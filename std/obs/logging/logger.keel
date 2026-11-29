@@ -90,23 +90,27 @@ impl Logger {
     }
 
     // The caller has already passed `enabled`. Context is read exactly once,
-    // and explicit fields win over automatic correlation fields.
+    // and explicit fields win over automatic correlation fields without
+    // mutating the caller's field storage.
     pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
         message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
         let target = self.registry.lookup(callsite) orelse { return Err(LoggerErr.UnknownCallsite) }
+        let mut overlay = LogFields.empty()
         if let Some(current) = self.source.current() {
-            if current.trace_id != "" {
-                let _ = fields.set_if_absent("trace_id", LogValue.Text(current.trace_id))
+            if current.trace_id != "" && fields.get("trace_id").is_none() {
+                let _ = overlay.set_inline("trace_id", LogValue.Text(current.trace_id))
             }
-            if current.span_id != "" {
-                let _ = fields.set_if_absent("span_id", LogValue.Text(current.span_id))
+            if current.span_id != "" && fields.get("span_id").is_none() {
+                let _ = overlay.set_inline("span_id", LogValue.Text(current.span_id))
             }
         }
-        let record = LogRecord.create(level, target, callsite.id, message, fields)
-        return match self.layout.write_record(record, self.sink) {
+        let record = LogRecord.create(level, target, callsite.id, message, fields).with_overlay(overlay)
+        let result: Result[void, LoggerErr] = match self.layout.write_record(record, self.sink) {
             Ok(_) => Ok(void),
             Err(error) => Err(LoggerErr.Layout(error)),
         }
+        overlay.destroy()
+        return result
     }
 
     pub fn destroy(self) -> void {

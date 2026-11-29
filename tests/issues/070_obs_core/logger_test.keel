@@ -2,6 +2,7 @@ package issue070_logger
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
 import std.obs.logging.fields.{LogFields}
 import std.obs.logging.logger.{
     LOG_CONTEXT, LogContext, LogContextSource, Logger, LoggerErr,
@@ -11,6 +12,10 @@ import std.obs.logging.output.{
 }
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
+import std.text.{contains}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
 
 struct CountingSink {
     buffer: Bytes,
@@ -106,6 +111,30 @@ fn new_logger(minimum: LogLevel, sink: CountingSink) -> Logger {
 fn one_field() -> LogFields {
     let mut fields = LogFields.empty()
     assert_eq(fields.set("n", LogValue.Int(1)), true)
+    return fields
+}
+
+fn distinct_key(index: i64) -> String {
+    return "field-" ++ fmt_i64(index)
+}
+
+fn spilled_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    let mut index = 0
+    while index < 9 {
+        assert_eq(fields.set(distinct_key(index), LogValue.Int(index)), true)
+        index += 1
+    }
+    return fields
+}
+
+fn eight_inline_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    let mut index = 0
+    while index < 8 {
+        assert_eq(fields.set_inline(distinct_key(index), LogValue.Int(index)), true)
+        index += 1
+    }
     return fields
 }
 
@@ -242,4 +271,60 @@ test "provider hook and unknown callsites" {
     assert_eq(source.read_count(), 1)
     assert_eq(sink.text(),
         "{\"level\":\"info\",\"target\":\"worker\",\"callsite_id\":8,\"msg\":\"hooked\",\"fields\":{\"n\":1,\"trace_id\":\"hooked\",\"span_id\":\"span\"}}\n")
+}
+
+test "reused spilled fields keep per-context correlation" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink)
+    defer logger.destroy()
+    let mut fields = spilled_fields()
+    defer fields.destroy()
+    assert_eq(fields.len(), 9)
+
+    with (LOG_CONTEXT: LogContext.create("trace-a", "span-a")) {
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "first", fields)
+    }
+    let first = sink.text()
+    assert_eq(contains(first, "\"trace_id\":\"trace-a\""), true)
+    assert_eq(contains(first, "\"span_id\":\"span-a\""), true)
+    assert_eq(fields.len(), 9)
+    assert_eq(fields.get("trace_id").is_none(), true)
+    assert_eq(fields.get("span_id").is_none(), true)
+
+    sink.clear()
+    with (LOG_CONTEXT: LogContext.create("trace-b", "span-b")) {
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "second", fields)
+    }
+    let second = sink.text()
+    assert_eq(contains(second, "\"trace_id\":\"trace-b\""), true)
+    assert_eq(contains(second, "\"span_id\":\"span-b\""), true)
+    assert_eq(contains(second, "trace-a"), false)
+    assert_eq(contains(second, "span-a"), false)
+    assert_eq(fields.len(), 9)
+}
+
+test "eight inline fields emit without promotion or leak" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("trace-spill", "span-spill")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+    let mut fields = eight_inline_fields()
+    defer fields.destroy()
+    assert_eq(fields.len(), 8)
+    assert_eq(fields.has_spilled(), false)
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(7), "temporary", fields)
+    assert_eq(fields.has_spilled(), false)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(source.read_count(), 1)
+    assert_eq(sink.write_count(), 1)
 }
