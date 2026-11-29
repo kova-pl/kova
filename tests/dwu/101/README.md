@@ -14,6 +14,7 @@ idempotent, and both HTTP entry points hold the permit with `defer`.
 `main.keel` covers:
 
 - saturation rejection and bounded admission;
+- constructor capacity overflow and allocation failures without leaks;
 - repeated admissions without per-request release-state leaks;
 - capacity return on normal completion and handler errors;
 - concurrent holder saturation with a 429 response;

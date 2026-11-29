@@ -418,16 +418,71 @@ fn test_constructor_failure() -> void {
         Err(ConcurrencyInitError.CapacityOverflow) => {},
         _ => { require("unrepresentable release table returns an error", false) },
     }
-    // Allow the table header allocation, then fail its backing storage allocation.
-    unsafe { keel_rt_audit_oom_arm(1) }
-    let result = ConcurrencyLimit.create(2)
-    unsafe { keel_rt_audit_oom_disarm() }
-    match result {
+
+    // This capacity fits the release table but not the runtime channel ring,
+    // so construction fails before either allocation can trap.
+    match ConcurrencyLimit.create(4611686018427387903) {
         Err(ConcurrencyInitError.AllocationFailed) => {},
-        _ => { require("release table allocation failure returns an error", false) },
+        Ok(limit) => {
+            limit.destroy()
+            require("oversized permit channel returns an error", false)
+        },
+        Err(_) => { require("oversized permit channel error kind", false) },
     }
-    require("constructor failure frees bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
-    require("constructor failure frees handles", unsafe { keel_rt_audit_live_handles() } == handles)
+    require(
+        "oversized permit channel frees bytes",
+        unsafe { keel_rt_audit_live_bytes() } == bytes,
+    )
+    require(
+        "oversized permit channel frees handles",
+        unsafe { keel_rt_audit_live_handles() } == handles,
+    )
+
+    // The constructor performs six audited heap allocations: the release
+    // table header and storage, the stats cell header and storage, then the
+    // release-state cell header and storage. Each failure must unwind the
+    // earlier stages without leaking.
+    let mut fail_after = 0
+    while fail_after < 6 {
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        let result = ConcurrencyLimit.create(2)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Err(ConcurrencyInitError.AllocationFailed) => {},
+            Ok(limit) => {
+                limit.destroy()
+                require("staged allocation failure returns an error", false)
+            },
+            Err(_) => { require("staged allocation failure error kind", false) },
+        }
+        require(
+            "staged allocation failure frees bytes",
+            unsafe { keel_rt_audit_live_bytes() } == bytes,
+        )
+        require(
+            "staged allocation failure frees handles",
+            unsafe { keel_rt_audit_live_handles() } == handles,
+        )
+        fail_after += 1
+    }
+
+    // Allowing every audited allocation proves the sweep above did not simply
+    // exhaust an internal retry or leave the constructor permanently faulted.
+    unsafe { keel_rt_audit_oom_arm(6) }
+    let complete = ConcurrencyLimit.create(2)
+    unsafe { keel_rt_audit_oom_disarm() }
+    match complete {
+        Ok(limit) => { limit.destroy() },
+        Err(_) => { require("fully permitted constructor succeeds", false) },
+    }
+    require(
+        "fully permitted constructor frees bytes",
+        unsafe { keel_rt_audit_live_bytes() } == bytes,
+    )
+    require(
+        "fully permitted constructor frees handles",
+        unsafe { keel_rt_audit_live_handles() } == handles,
+    )
 
     let limit = make_limit(0)
     require("constructor still normalizes non-positive limits", limit.max_concurrent() == 1)
