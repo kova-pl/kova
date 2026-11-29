@@ -3,7 +3,8 @@
 //! The bootstrap compiler flattens package declarations into one namespace, so
 //! the gzip and Deflate bounded adapters cannot be imported into one
 //! compilation unit. This middleware uses the bounded Deflate writer for both
-//! codings and adds RFC 1952 framing for gzip.
+//! codings, adds RFC 1952 framing for gzip, and adds RFC 1950 zlib framing
+//! for deflate.
 
 package std.http.mw_compress
 
@@ -23,6 +24,15 @@ const MWC_GZIP_HEADER_BYTES: i64 = 10
 const MWC_GZIP_TRAILER_BYTES: i64 = 8
 const MWC_GZIP_OVERHEAD_BYTES: i64 =
 MWC_GZIP_HEADER_BYTES + MWC_GZIP_TRAILER_BYTES
+
+const MWC_ZLIB_HEADER_BYTES: i64 = 2
+const MWC_ZLIB_TRAILER_BYTES: i64 = 4
+const MWC_ZLIB_OVERHEAD_BYTES: i64 =
+MWC_ZLIB_HEADER_BYTES + MWC_ZLIB_TRAILER_BYTES
+
+// CMF/FLG for a 32 KiB window, default compression, and no dictionary.
+const MWC_ZLIB_CMF: i64 = 0x78
+const MWC_ZLIB_FLG: i64 = 0x9c
 
 // Identity responses retain the original text and use an empty byte buffer.
 // Compressed responses use the byte buffer because HTTP payload bytes may
@@ -238,6 +248,50 @@ fn mwc_push_gzip_trailer(
     return Ok(void)
 }
 
+fn mwc_push_u32_be(output: ByteBuffer, value: u32) -> Result[void, CompressError] {
+    try mwc_push_byte(output, ((value >> 24) & 255) as i64)
+    try mwc_push_byte(output, ((value >> 16) & 255) as i64)
+    try mwc_push_byte(output, ((value >> 8) & 255) as i64)
+    try mwc_push_byte(output, (value & 255) as i64)
+    return Ok(void)
+}
+
+fn mwc_push_zlib_header(output: ByteBuffer) -> Result[void, CompressError] {
+    try mwc_push_byte(output, MWC_ZLIB_CMF)
+    try mwc_push_byte(output, MWC_ZLIB_FLG)
+    return Ok(void)
+}
+
+fn mwc_adler32(text: String) -> u32 {
+    let input = ByteString.from_str(text)
+    let size = input.len()
+    let mut low: i64 = 1
+    let mut high: i64 = 0
+    let mut index = 0
+    while index < size {
+        let byte = match input.at(index) {
+            Some(value) => value as i64,
+            None => 0,
+        }
+        low += byte
+        if low >= 65521 {
+            low -= 65521
+        }
+        high += low
+        high %= 65521
+        index += 1
+    }
+    return ((high << 16) | low) as u32
+}
+
+fn mwc_push_zlib_trailer(
+    output: ByteBuffer,
+    body: String,
+) -> Result[void, CompressError] {
+    try mwc_push_u32_be(output, mwc_adler32(body))
+    return Ok(void)
+}
+
 fn mwc_map_error(error: BoundedError) -> CompressError {
     return match error {
         BoundedError.InvalidLimit => CompressError.InvalidLimit,
@@ -254,11 +308,7 @@ fn mwc_payload_limit(
     coding: ContentCoding,
     limits: CompressionLimits,
 ) -> Result[i64, CompressError] {
-    let overhead = if coding == ContentCoding.Gzip {
-        MWC_GZIP_OVERHEAD_BYTES
-    } else {
-        0
-    }
+    let overhead = mwc_framing_bytes(coding)
     if limits.max_output_bytes < overhead {
         return Err(CompressError.OutputLimitExceeded)
     }
@@ -281,6 +331,14 @@ fn mwc_payload_limit(
         return Err(CompressError.MemoryLimitExceeded)
     }
     return Ok(if wire_limit < payload_memory { wire_limit } else { payload_memory })
+}
+
+fn mwc_framing_bytes(coding: ContentCoding) -> i64 {
+    return match coding {
+        ContentCoding.Gzip => MWC_GZIP_OVERHEAD_BYTES,
+        ContentCoding.Deflate => MWC_ZLIB_OVERHEAD_BYTES,
+        ContentCoding.Identity => 0,
+    }
 }
 
 fn mwc_wire_limits(
@@ -309,6 +367,11 @@ fn mwc_encode(
     }
     if coding == ContentCoding.Gzip {
         mwc_push_gzip_header(output) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    } else if coding == ContentCoding.Deflate {
+        mwc_push_zlib_header(output) catch |error| {
             output.destroy()
             return Err(error)
         }
@@ -358,6 +421,11 @@ fn mwc_encode(
 
     if coding == ContentCoding.Gzip {
         mwc_push_gzip_trailer(output, body) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    } else if coding == ContentCoding.Deflate {
+        mwc_push_zlib_trailer(output, body) catch |error| {
             output.destroy()
             return Err(error)
         }

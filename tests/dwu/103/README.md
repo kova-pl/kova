@@ -9,7 +9,8 @@ The suite covers:
   and the `x-gzip` alias.
 - Explicit identity preference, unlisted identity fallback, unsupported coding
   fallback, and rejection when every coding is excluded.
-- Bounded gzip and Deflate round trips with RFC 1952 header/CRC32/ISIZE checks.
+- Bounded gzip and Deflate round trips with RFC 1952 header/CRC32/ISIZE checks
+  and RFC 1950 zlib header/Adler-32 checks.
 - `Content-Encoding` selection, existing-header preservation, and
   `Vary: Accept-Encoding` creation, merging, duplicate avoidance, and
   `Vary: *` preservation.

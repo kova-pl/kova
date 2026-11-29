@@ -76,6 +76,29 @@ fn d103_read_u32_le(input: ByteString, offset: i64) -> i64 {
     (d103_bytes_at(input, offset + 3) << 24)
 }
 
+fn d103_read_u32_be(input: ByteString, offset: i64) -> i64 {
+    return (d103_bytes_at(input, offset) << 24) |
+    (d103_bytes_at(input, offset + 1) << 16) |
+    (d103_bytes_at(input, offset + 2) << 8) |
+    d103_bytes_at(input, offset + 3)
+}
+
+fn d103_adler32(input: ByteString) -> i64 {
+    let mut low: i64 = 1
+    let mut high: i64 = 0
+    let mut index = 0
+    while index < input.len() {
+        low += d103_bytes_at(input, index)
+        if low >= 65521 {
+            low -= 65521
+        }
+        high += low
+        high %= 65521
+        index += 1
+    }
+    return (high << 16) | low
+}
+
 fn d103_deflate_roundtrip(encoded: ByteString, expected: String) -> bool {
     let mut limits = BoundedLimits.new()
     limits.max_compressed_bytes = encoded.len()
@@ -106,6 +129,35 @@ fn d103_deflate_roundtrip(encoded: ByteString, expected: String) -> bool {
         return false
     }
     return text == expected
+}
+
+fn d103_zlib_roundtrip(encoded: ByteString, expected: String) -> bool {
+    let size = encoded.len()
+    if size < 8 {
+        return false
+    }
+    let cmf = d103_bytes_at(encoded, 0)
+    let flg = d103_bytes_at(encoded, 1)
+    if cmf & 15 != 8 || flg & 32 != 0 || (cmf * 256 + flg) % 31 != 0 {
+        return false
+    }
+    let payload = Bytes.owned_with_capacity(0) catch |_| {
+        return false
+    }
+    defer payload.destroy()
+    let mut offset = 2
+    while offset < size - 4 {
+        payload.push_byte(match encoded.at(offset) {
+            Some(value) => value,
+            None => { return false },
+        }) catch |_| {
+            return false
+        }
+        offset += 1
+    }
+    let adler = d103_read_u32_be(encoded, size - 4)
+    return adler == d103_adler32(ByteString.from_str(expected)) &&
+    d103_deflate_roundtrip(ByteString.from_bytes(payload), expected)
 }
 
 fn d103_gzip_roundtrip(encoded: ByteString, expected: String) -> bool {
@@ -319,7 +371,7 @@ test "gzip and deflate round trips set encoding and Vary" {
         contains(deflated.extra_headers, "Vary: Accept-Encoding\r\n"),
         "deflate vary",
     )
-    assert_msg(d103_deflate_roundtrip(deflated.body_bytes(), body), "deflate round trip")
+    assert_msg(d103_zlib_roundtrip(deflated.body_bytes(), body), "deflate zlib round trip")
 }
 
 test "identity negotiation and Vary handling avoid duplicates" {
@@ -605,8 +657,8 @@ test "chunked writes preserve bounded round trips" {
     defer deflate.close()
     assert_msg(deflate.coding == ContentCoding.Deflate, "chunked deflate coding")
     assert_msg(
-        d103_deflate_roundtrip(deflate.body_bytes(), body),
-        "chunked deflate round trip",
+        d103_zlib_roundtrip(deflate.body_bytes(), body),
+        "chunked deflate zlib round trip",
     )
 
     let mut prime = CompressionLimits.new()

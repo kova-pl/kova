@@ -51,7 +51,7 @@ working memory, streaming chunk size, and Deflate window:
 | --- | --- |
 | `min_bytes` | Smallest body considered for compression |
 | `max_input_bytes` | Uncompressed body ceiling |
-| `max_output_bytes` | Encoded body ceiling, including gzip framing |
+| `max_output_bytes` | Encoded body ceiling, including gzip or zlib framing |
 | `max_memory_bytes` | Caller-owned source plus encoder input/output buffers |
 | `max_chunk_bytes` | Largest write chunk; `0` disables chunk splitting |
 | `max_window_bytes` | Deflate back-reference distance, `0..=32768` |
@@ -72,4 +72,5 @@ only for identity outcomes.
 The bootstrap compiler flattens package declarations into one namespace and
 the bounded gzip and Deflate packages both export `BoundedError` and
 `BoundedLimits`. This package uses the bounded Deflate writer for both
-content codings and adds RFC 1952 framing around it for gzip.
+content codings, adds RFC 1952 framing around it for gzip, and adds RFC 1950
+zlib framing with an Adler-32 trailer for deflate.
