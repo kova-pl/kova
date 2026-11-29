@@ -49,6 +49,13 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         option.args.push(item)
         return kir_intern_type(types, option)
     }
+    if str_starts_with(name, "ref:") {
+        let item = bridge_kir_type(module, build_tail(name, 4))
+        if !kir_value_type(types, item) { return TypeId {} }
+        let ref = KirType { ..kir_type(KIR_T_REF), mode: KIR_MODE_MUT }
+        ref.args.push(item)
+        return kir_intern_type(types, ref)
+    }
     let writable = str_starts_with(name, "ptr_mut:")
     if writable || str_starts_with(name, "ptr:") {
         let item = bridge_kir_type(module, build_tail(name, if writable { 8 } else { 4 }))
@@ -134,7 +141,8 @@ fn bridge_kir_lookup(module: KirModule, name: String) -> Option[KirDecl] {
     return if index < 0 { None } else { Some(module.declarations.index_get(index)) }
 }
 
-fn bridge_kir_vtable(module: KirModule, form: SnapshotForm, borrowed: HashMap[String, i64]) -> bool {
+fn bridge_kir_vtable(module: KirModule, form: SnapshotForm, borrowed: HashMap[String, i64],
+                     vtables: HashMap[String, String]) -> bool {
     let name = body_token(form, 1)
     let trait_symbol = bridge_kir_trait_symbol(module, body_token(form, 2))
     let concrete = bridge_kir_type(module, "struct:" ++ body_token(form, 3))
@@ -142,6 +150,8 @@ fn bridge_kir_vtable(module: KirModule, form: SnapshotForm, borrowed: HashMap[St
     let count = svec_len(form.tokens)
     let end = if bracketed { count - 1 } else { count }
     if !form.valid || count < 4 || (bracketed && body_token(form, end) != "]") { return false }
+    let key = kir_symbol_key(trait_symbol) ++ ":" ++ concrete.key
+    if concrete.key == "" || vtables.contains(key) { return false }
     let table = KirDecl { ..kir_decl(bridge_kir_symbol(module, name), name, KIR_DECL_VTABLE),
         ty: concrete, trait_symbol: trait_symbol }
     let mut i = if bracketed { 5 } else { 4 }
@@ -153,7 +163,9 @@ fn bridge_kir_vtable(module: KirModule, form: SnapshotForm, borrowed: HashMap[St
         table.vtable_entries.push(target.symbol)
         i += 1
     }
-    return kir_add_decl(module, table)
+    if !kir_add_decl(module, table) { return false }
+    let _added = vtables.insert(key, name)
+    return true
 }
 
 fn bridge_kir_builtin(module: KirModule, name: String, param: String) -> bool {
@@ -267,6 +279,7 @@ struct BridgeKirBody {
     locals: Vec[HashMap[String, BridgeKirLocal]],
     assignments: HashMap[String, i64],
     borrowed: HashMap[String, i64],
+    vtables: HashMap[String, String],
     loops: Vec[BridgeKirLoop],
 }
 
@@ -433,6 +446,66 @@ fn bridge_kir_record(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
     return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
 }
 
+fn bridge_kir_make_dyn(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, first: i64,
+                       end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let module = body.module
+    let trait_name = body_token(form, first)
+    let trait_symbol = bridge_kir_trait_symbol(module, trait_name)
+    let concrete = bridge_kir_type(module, "struct:" ++ body_token(form, first + 1))
+    let key = kir_symbol_key(trait_symbol) ++ ":" ++ concrete.key
+    let name = body.vtables.get(key) orelse { return None }
+    let receiver = first + 2
+    if receiver >= end || body_next(form, receiver) != end { return None }
+    let value = bridge_kir_expr(body, entry, form, receiver, depth + 1) orelse { return None }
+    let block = value.block
+    if block.slot < 0 { return Some(value) }
+    let mut address = value.operand
+    if kir_type_eq(address.ty, concrete) {
+        let ptr = bridge_kir_pointer(module, concrete, true)
+        let count = kir_literal(bridge_kir_type(module, "i64"), KirConstant { kind: KIR_CONST_INT, lo: 1 })
+        let alloc = kir_instruction(KIR_OP_ALLOC)
+        alloc.operands.push(count)
+        address = kir_emit_value(body.cfg, block, alloc, KirValue { ty: ptr })
+        let store = kir_instruction(KIR_OP_STORE)
+        store.operands.push(address)
+        store.operands.push(value.operand)
+        kir_emit(body.cfg, block, store)
+    } else if kir_type_kind(module.types, address.ty) != KIR_T_REF { return None }
+    let ty = bridge_kir_type(module, "dyn:" ++ trait_name)
+    let inst = KirInstruction { ..kir_instruction(KIR_OP_MAKE_DYN), symbol: bridge_kir_symbol(module, name) }
+    inst.operands.push(address)
+    return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
+}
+
+fn bridge_kir_dyn_call(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, first: i64,
+                       end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let symbol = bridge_kir_trait_symbol(body.module, body_token(form, first))
+    let ordinal = kir_decl_slot(body.module, symbol)
+    if ordinal < 0 { return None }
+    let trait_decl = body.module.declarations.index_get(ordinal)
+    let index = build_uint(body_token(form, first + 1), trait_decl.methods.len())
+    if index < 0 || index >= trait_decl.methods.len() { return None }
+    let signature = trait_decl.methods.index_get(index).signature
+    let ty = bridge_kir_type(body.module, body_token(form, first + 2))
+    if !kir_type_eq(ty, signature.result) { return None }
+    let inst = KirInstruction { ..kir_instruction(KIR_OP_DYN_CALL), symbol: symbol, index: index }
+    let mut block = entry
+    let mut i = first + 3
+    while i < end {
+        let arg = bridge_kir_expr(body, block, form, i, depth + 1) orelse { return None }
+        if arg.block.slot < 0 { return Some(arg) }
+        block = arg.block
+        inst.operands.push(arg.operand)
+        i = body_next(form, i)
+    }
+    if i != end || inst.operands.len() != signature.params.len() + 1 { return None }
+    if kir_type_kind(body.module.types, ty) == KIR_T_VOID {
+        kir_emit(body.cfg, block, inst)
+        return Some(BridgeKirValue { block: block })
+    }
+    return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -441,6 +514,8 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     let end = body_next(form, start) - 1
     let operand = body_token(form, first)
     let types = body.module.types
+    if op == "make_dyn" { return bridge_kir_make_dyn(body, block, form, first, end, depth) }
+    if op == "dyn_call" { return bridge_kir_dyn_call(body, block, form, first, end, depth) }
     if op == "ifexpr" {
         return bridge_kir_ifexpr(body, block, form, first, end, depth + 1)
     }
@@ -924,10 +999,12 @@ fn bridge_kir_assignments(form: SnapshotForm, borrowed: HashMap[String, i64]) ->
     return names
 }
 
-fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64, borrowed: HashMap[String, i64]) -> bool {
+fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64, borrowed: HashMap[String, i64],
+                   vtables: HashMap[String, String]) -> bool {
     let form = bridge_kir_function_form(function, lines) orelse { return false }
     let cfg = kir_cfg()
-    let body = BridgeKirBody { module: program.module, cfg: cfg, assignments: bridge_kir_assignments(form, borrowed), borrowed: borrowed,
+    let body = BridgeKirBody { module: program.module, cfg: cfg, assignments: bridge_kir_assignments(form, borrowed),
+        borrowed: borrowed, vtables: vtables,
         locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new() }
     body.locals.push(HashMap[String, BridgeKirLocal].new())
     let decl = function.decl
@@ -967,7 +1044,8 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
         !bridge_kir_builtin(module, "print_i64", "i64") { return None }
     let records = Vec[SnapshotForm].new()
     let traits = Vec[SnapshotForm].new()
-    let vtables = Vec[SnapshotForm].new()
+    let vtable_forms = Vec[SnapshotForm].new()
+    let vtables = HashMap[String, String].new()
     let functions = Vec[BridgeKirFunction].new()
     let function_headers = ivec_new()
     let function_ends = ivec_new()
@@ -997,7 +1075,7 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
             continue
         }
         if str_starts_with(line, "VTABLE ") {
-            vtables.push(snapshot_form(line))
+            vtable_forms.push(snapshot_form(line))
             continue
         }
         if str_starts_with(line, "ATTR struct ") {
@@ -1062,15 +1140,15 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
     }
     if exported != exports.len() || receivers != borrowed.len() { return None }
     i = 0
-    while i < vtables.len() {
-        if !bridge_kir_vtable(module, vtables.index_get(i), borrowed) { return None }
+    while i < vtable_forms.len() {
+        if !bridge_kir_vtable(module, vtable_forms.index_get(i), borrowed, vtables) { return None }
         i += 1
     }
     if kir_decl_slot(module, bridge_kir_symbol(module, "keel_vthread_entry")) >= 0 { return None }
     let program = kir_program(module)
     i = 0
     while i < functions.len() {
-        if !bridge_kir_body(program, functions.index_get(i), lines, borrowed) { return None }
+        if !bridge_kir_body(program, functions.index_get(i), lines, borrowed, vtables) { return None }
         i += 1
     }
     if executable {

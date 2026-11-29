@@ -74,6 +74,8 @@ const KIR_OP_ERROR_WIDEN: i64 = 49
 const KIR_OP_STORAGE_LOAD: i64 = 50
 const KIR_OP_STORAGE_STORE: i64 = 51
 const KIR_OP_FIELD_ADDR: i64 = 52
+const KIR_OP_MAKE_DYN: i64 = 53
+const KIR_OP_DYN_CALL: i64 = 54
 
 const KIR_ATOMIC_RELAXED: i64 = 1
 const KIR_ATOMIC_ACQUIRE: i64 = 2
@@ -212,6 +214,26 @@ fn kir_op_invoke(types: KirTypeTable, inst: KirInstruction) -> bool {
         i += 1
     }
     return kir_op_result(types, inst, callable.args.index_get(i - 1))
+}
+
+fn kir_op_dyn(mod: KirModule, inst: KirInstruction) -> bool {
+    if inst.operands.len() == 0 { return false }
+    let slot = kir_decl_slot(mod, inst.symbol)
+    if slot < 0 { return false }
+    let decl = mod.declarations.index_get(slot)
+    let receiver = kir_get_type(mod.types, kir_op_type(inst, 0))
+    if inst.opcode == KIR_OP_MAKE_DYN {
+        let result = kir_get_type(mod.types, inst.ty)
+        return decl.kind == KIR_DECL_VTABLE && inst.operands.len() == 1 &&
+            (receiver.kind == KIR_T_REF || receiver.kind == KIR_T_PTR) &&
+            receiver.mode == KIR_MODE_MUT &&
+            kir_type_eq(receiver.args.index_get(0), decl.ty) && result.kind == KIR_T_DYN &&
+            kir_symbol_eq(result.symbol, decl.trait_symbol)
+    }
+    if decl.kind != KIR_DECL_TRAIT || receiver.kind != KIR_T_DYN || !kir_symbol_eq(receiver.symbol, decl.symbol) ||
+        inst.index < 0 || inst.index >= decl.methods.len() { return false }
+    let signature = decl.methods.index_get(inst.index).signature
+    return kir_op_args(inst, signature.params, 1, false) && kir_op_result(mod.types, inst, signature.result)
 }
 
 fn kir_op_compare(op: String) -> bool {
@@ -467,7 +489,7 @@ fn kir_op_valid(mod: KirModule, inst: KirInstruction) -> bool {
     let op = inst.opcode
     let atomic = op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE
     let has_symbol = op >= KIR_OP_GLOBAL_ADDR && op <= KIR_OP_CLOSURE ||
-        op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_EVACUATE
+        op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_EVACUATE || op == KIR_OP_MAKE_DYN || op == KIR_OP_DYN_CALL
     if (!has_symbol && !kir_symbol_absent(inst.symbol)) ||
         (inst.symbol.namespace == 0 && !kir_symbol_absent(inst.symbol)) ||
         (op != KIR_OP_SIZEOF && op != KIR_OP_ALIGNOF && !str_eq(inst.subject.key, "")) ||
@@ -481,6 +503,7 @@ fn kir_op_valid(mod: KirModule, inst: KirInstruction) -> bool {
     if op == KIR_OP_CALL { return kir_op_call(mod, inst, false) }
     if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE { return kir_op_closure(mod, inst) }
     if op == KIR_OP_INVOKE { return kir_op_invoke(mod.types, inst) }
+    if op == KIR_OP_MAKE_DYN || op == KIR_OP_DYN_CALL { return kir_op_dyn(mod, inst) }
     if op >= KIR_OP_FIBER_SPAWN && op <= KIR_OP_STACKLESS_DESTROY { return kir_op_call(mod, inst, true) }
     if op >= KIR_OP_ATOMIC_LOAD && op <= KIR_OP_ATOMIC_FENCE {
         return kir_op_atomic(mod, inst) && (inst.symbol.namespace == 0 || kir_op_call(mod, inst, true))
