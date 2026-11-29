@@ -1,0 +1,118 @@
+//! Caller-guarded structured logger and scoped trace/span correlation.
+
+package std.obs.logging.logger
+
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.output.{LogErr, LogLayout, LogRecord, LogSink}
+import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
+import std.obs.logging.types.{LogLevel, LogValue}
+
+pub struct LogContext {
+    pub trace_id: String,
+    pub span_id: String,
+}
+
+impl LogContext {
+    pub fn create(trace_id: String, span_id: String) -> LogContext {
+        return LogContext { trace_id: trace_id, span_id: span_id }
+    }
+
+    pub fn empty() -> LogContext {
+        return LogContext { trace_id: "", span_id: "" }
+    }
+}
+
+// The built-in key is the ScopedSlot-compatible ambient storage hook. A
+// `with (LOG_CONTEXT: value) { ... }` block shadows and restores automatically.
+pub const LOG_CONTEXT: Key[LogContext] = Key[LogContext] {}
+
+pub trait LogContextSource {
+    fn current(self) -> Option[LogContext]
+}
+
+pub struct ScopedContextSource {}
+
+impl LogContextSource for ScopedContextSource {
+    pub fn current(self) -> Option[LogContext] {
+        return context.get(LOG_CONTEXT)
+    }
+}
+
+pub fn current_scoped_context() -> Option[LogContext] {
+    return context.get(LOG_CONTEXT)
+}
+
+pub enum LoggerErr {
+    UnknownCallsite,
+    Layout(LogErr),
+}
+
+pub struct Logger {
+    filter: LogFilter,
+    registry: CallsiteRegistry,
+    layout: dyn LogLayout,
+    sink: dyn LogSink,
+    source: dyn LogContextSource,
+}
+
+impl Logger {
+    // The logger takes ownership of filter and registry copies. Destroy the
+    // logger once after emission; the sink remains owned by its creator.
+    pub fn create(filter: LogFilter, registry: CallsiteRegistry,
+        layout: dyn LogLayout, sink: dyn LogSink) -> Logger {
+        return Logger {
+            filter: filter,
+            registry: registry,
+            layout: layout,
+            sink: sink,
+            source: ScopedContextSource {},
+        }
+    }
+
+    pub fn with_context_source(self, source: dyn LogContextSource) -> Logger {
+        return Logger {
+            filter: self.filter,
+            registry: self.registry,
+            layout: self.layout,
+            sink: self.sink,
+            source: source,
+        }
+    }
+
+    // Call this before evaluating an expensive message or building fields.
+    // The level gate runs before registry lookup or target rules.
+    pub fn enabled(mut self, level: LogLevel, callsite: Callsite) -> bool {
+        return self.filter.enabled(level, mut self.registry, callsite)
+    }
+
+    pub fn lookup_count(self) -> i64 {
+        return self.registry.lookup_count()
+    }
+
+    // The caller has already passed `enabled`. Context is read exactly once,
+    // and explicit fields win over automatic correlation fields.
+    pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
+        message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
+        let target = self.registry.lookup(callsite) orelse { return Err(LoggerErr.UnknownCallsite) }
+        if let Some(current) = self.source.current() {
+            if current.trace_id != "" {
+                let _ = fields.set_if_absent("trace_id", LogValue.Text(current.trace_id))
+            }
+            if current.span_id != "" {
+                let _ = fields.set_if_absent("span_id", LogValue.Text(current.span_id))
+            }
+        }
+        let record = LogRecord.create(level, target, callsite.id, message, fields)
+        return match self.layout.write_record(record, self.sink) {
+            Ok(_) => Ok(void),
+            Err(error) => Err(LoggerErr.Layout(error)),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let filter = self.filter
+        let registry = self.registry
+        filter.destroy()
+        registry.destroy()
+    }
+}
