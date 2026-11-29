@@ -1,0 +1,633 @@
+//! Strict, zero-allocation RFC 4648 caller-buffer codecs.
+
+package std.encoding.bases
+
+// RFC 4648 alphabet and padding selection. Base16 output variants differ only
+// in case; Base16 decoding accepts either case.
+pub enum Base {
+    Base16Lower,
+    Base16Upper,
+    Base32Padded,
+    Base32Unpadded,
+    Base32HexPadded,
+    Base32HexUnpadded,
+    Base64Padded,
+    Base64Unpadded,
+    Base64UrlPadded,
+    Base64UrlUnpadded,
+}
+
+// Strict codec failures. Successful calls never allocate.
+pub enum EncodingErr {
+    InvalidLength,
+    InvalidCharacter,
+    InvalidPadding,
+    InvalidTrailingBits,
+    InsufficientCapacity,
+    Overflow,
+}
+
+@pure @no_alloc
+fn base16_value(byte: u8) -> i64 {
+    let value = byte as i64
+    if value >= 48 && value <= 57 {
+        return value - 48
+    }
+    if value >= 65 && value <= 70 {
+        return value - 55
+    }
+    if value >= 97 && value <= 102 {
+        return value - 87
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn base16_symbol(base: Base, value: i64) -> u8 {
+    if value < 10 {
+        return (48 + value) as u8
+    }
+    return match base {
+        Base.Base16Lower => (87 + value) as u8,
+        Base.Base16Upper => (55 + value) as u8,
+        _ => 0,
+    }
+}
+
+@pure @no_alloc
+fn base16_encoded_len(byte_count: i64) -> Result[i64, EncodingErr] {
+    if byte_count < 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    if byte_count > 9223372036854775807 / 2 {
+        return Err(EncodingErr.Overflow)
+    }
+    return Ok(byte_count * 2)
+}
+
+@pure @no_alloc
+fn base16_decoded_len(src: []u8) -> Result[i64, EncodingErr] {
+    let mut index = 0
+    while index < src.len {
+        if src[index] == 61 as u8 {
+            return Err(EncodingErr.InvalidPadding)
+        }
+        if base16_value(src[index]) < 0 {
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        index += 1
+    }
+    if src.len % 2 != 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    return Ok(src.len / 2)
+}
+
+@pure @no_alloc
+fn base16_encode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    let needed = try base16_encoded_len(src.len)
+    if dst.len < needed {
+        return Err(EncodingErr.InsufficientCapacity)
+    }
+    let mut index = 0
+    while index < src.len {
+        let byte = src[index]
+        dst[index * 2] = base16_symbol(base, ((byte >> 4) as i64))
+        dst[index * 2 + 1] = base16_symbol(base, ((byte & 15) as i64))
+        index += 1
+    }
+    return Ok(needed)
+}
+
+@pure @no_alloc
+fn base16_decode_into(src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    let needed = try base16_decoded_len(src)
+    if dst.len < needed {
+        return Err(EncodingErr.InsufficientCapacity)
+    }
+    let mut index = 0
+    while index < needed {
+        let high = base16_value(src[index * 2])
+        let low = base16_value(src[index * 2 + 1])
+        dst[index] = ((high << 4) | low) as u8
+        index += 1
+    }
+    return Ok(needed)
+}
+
+struct DecodedView {
+    data_len: i64,
+    byte_len: i64,
+}
+
+@pure @no_alloc
+fn bits_per_digit(base: Base) -> i64 {
+    return match base {
+        Base.Base16Lower => 4,
+        Base.Base16Upper => 4,
+        Base.Base32Padded => 5,
+        Base.Base32Unpadded => 5,
+        Base.Base32HexPadded => 5,
+        Base.Base32HexUnpadded => 5,
+        Base.Base64Padded => 6,
+        Base.Base64Unpadded => 6,
+        Base.Base64UrlPadded => 6,
+        Base.Base64UrlUnpadded => 6,
+    }
+}
+
+@pure @no_alloc
+fn group_digits(base: Base) -> i64 {
+    return match base {
+        Base.Base16Lower => 2,
+        Base.Base16Upper => 2,
+        Base.Base32Padded => 8,
+        Base.Base32Unpadded => 8,
+        Base.Base32HexPadded => 8,
+        Base.Base32HexUnpadded => 8,
+        Base.Base64Padded => 4,
+        Base.Base64Unpadded => 4,
+        Base.Base64UrlPadded => 4,
+        Base.Base64UrlUnpadded => 4,
+    }
+}
+
+@pure @no_alloc
+fn is_padded(base: Base) -> bool {
+    return match base {
+        Base.Base16Lower => false,
+        Base.Base16Upper => false,
+        Base.Base32Padded => true,
+        Base.Base32Unpadded => false,
+        Base.Base32HexPadded => true,
+        Base.Base32HexUnpadded => false,
+        Base.Base64Padded => true,
+        Base.Base64Unpadded => false,
+        Base.Base64UrlPadded => true,
+        Base.Base64UrlUnpadded => false,
+    }
+}
+
+@pure @no_alloc
+fn bit_symbol(base: Base, value: i64) -> u8 {
+    return match base {
+        Base.Base16Lower => base16_symbol(base, value),
+        Base.Base16Upper => base16_symbol(base, value),
+        Base.Base32Padded => if value < 26 { (65 + value) as u8 } else { (50 + value - 26) as u8 },
+        Base.Base32Unpadded => if value < 26 { (65 + value) as u8 } else { (50 + value - 26) as u8 },
+        Base.Base32HexPadded => if value < 10 { (48 + value) as u8 } else { (55 + value) as u8 },
+        Base.Base32HexUnpadded => if value < 10 { (48 + value) as u8 } else { (55 + value) as u8 },
+        Base.Base64Padded => base64_symbol(value, false),
+        Base.Base64Unpadded => base64_symbol(value, false),
+        Base.Base64UrlPadded => base64_symbol(value, true),
+        Base.Base64UrlUnpadded => base64_symbol(value, true),
+    }
+}
+
+@pure @no_alloc
+fn bit_value(base: Base, byte: u8) -> i64 {
+    return match base {
+        Base.Base16Lower => base16_value(byte),
+        Base.Base16Upper => base16_value(byte),
+        Base.Base32Padded => base32_value(byte),
+        Base.Base32Unpadded => base32_value(byte),
+        Base.Base32HexPadded => base32_hex_value(byte),
+        Base.Base32HexUnpadded => base32_hex_value(byte),
+        Base.Base64Padded => base64_value(byte, false),
+        Base.Base64Unpadded => base64_value(byte, false),
+        Base.Base64UrlPadded => base64_value(byte, true),
+        Base.Base64UrlUnpadded => base64_value(byte, true),
+    }
+}
+
+@pure @no_alloc
+fn base32_value(byte: u8) -> i64 {
+    let value = byte as i64
+    if value >= 65 && value <= 90 {
+        return value - 65
+    }
+    if value >= 50 && value <= 55 {
+        return value - 24
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn base32_hex_value(byte: u8) -> i64 {
+    let value = byte as i64
+    if value >= 48 && value <= 57 {
+        return value - 48
+    }
+    if value >= 65 && value <= 86 {
+        return value - 55
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn base64_symbol(value: i64, url_safe: bool) -> u8 {
+    if value < 26 {
+        return (65 + value) as u8
+    }
+    if value < 52 {
+        return (71 + value) as u8
+    }
+    if value < 62 {
+        return (value - 4) as u8
+    }
+    if url_safe {
+        return if value == 62 { 45 as u8 } else { 95 as u8 }
+    }
+    return if value == 62 { 43 as u8 } else { 47 as u8 }
+}
+
+@pure @no_alloc
+fn base64_value(byte: u8, url_safe: bool) -> i64 {
+    let value = byte as i64
+    if value >= 65 && value <= 90 {
+        return value - 65
+    }
+    if value >= 97 && value <= 122 {
+        return value - 71
+    }
+    if value >= 48 && value <= 57 {
+        return value + 4
+    }
+    if url_safe {
+        if value == 45 {
+            return 62
+        }
+        if value == 95 {
+            return 63
+        }
+        return -1
+    }
+    if value == 43 {
+        return 62
+    }
+    if value == 47 {
+        return 63
+    }
+    return -1
+}
+
+@pure @no_alloc
+fn padding_for_remainder(base: Base, remainder: i64) -> i64 {
+    return match base {
+        Base.Base16Lower => -1,
+        Base.Base16Upper => -1,
+        Base.Base32Padded => match remainder {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => -1,
+        },
+        Base.Base32Unpadded => match remainder {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => -1,
+        },
+        Base.Base32HexPadded => match remainder {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => -1,
+        },
+        Base.Base32HexUnpadded => match remainder {
+            0 => 0,
+            2 => 6,
+            4 => 4,
+            5 => 3,
+            7 => 1,
+            _ => -1,
+        },
+        Base.Base64Padded => match remainder {
+            0 => 0,
+            2 => 2,
+            3 => 1,
+            _ => -1,
+        },
+        Base.Base64Unpadded => match remainder {
+            0 => 0,
+            2 => 2,
+            3 => 1,
+            _ => -1,
+        },
+        Base.Base64UrlPadded => match remainder {
+            0 => 0,
+            2 => 2,
+            3 => 1,
+            _ => -1,
+        },
+        Base.Base64UrlUnpadded => match remainder {
+            0 => 0,
+            2 => 2,
+            3 => 1,
+            _ => -1,
+        },
+    }
+}
+
+@pure @no_alloc
+fn encoding_tail(base: Base, input_remainder: i64) -> i64 {
+    if is_padded(base) {
+        return if input_remainder == 0 { 0 } else { group_digits(base) }
+    }
+    return match base {
+        Base.Base16Lower => input_remainder * 2,
+        Base.Base16Upper => input_remainder * 2,
+        Base.Base32Padded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => 0,
+        },
+        Base.Base32Unpadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => 0,
+        },
+        Base.Base32HexPadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => 0,
+        },
+        Base.Base32HexUnpadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => 0,
+        },
+        Base.Base64Padded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        },
+        Base.Base64Unpadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        },
+        Base.Base64UrlPadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        },
+        Base.Base64UrlUnpadded => match input_remainder {
+            0 => 0,
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        },
+    }
+}
+
+@pure @no_alloc
+fn bit_encoded_len(base: Base, byte_count: i64) -> Result[i64, EncodingErr] {
+    if byte_count < 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    let group_bytes = group_digits(base) * bits_per_digit(base) / 8
+    let full_groups = byte_count / group_bytes
+    let remainder = byte_count % group_bytes
+    let tail = encoding_tail(base, remainder)
+    let group_chars = group_digits(base)
+    if full_groups > (9223372036854775807 - tail) / group_chars {
+        return Err(EncodingErr.Overflow)
+    }
+    return Ok(full_groups * group_chars + tail)
+}
+
+@pure @no_alloc
+fn validate_bit_input(base: Base, src: []u8) -> Result[DecodedView, EncodingErr] {
+    let padded = is_padded(base)
+    let mut data_len = src.len
+    let mut padding = 0
+    let mut seen_padding = false
+    let mut index = 0
+    while index < src.len {
+        let byte = src[index]
+        if byte == 61 as u8 {
+            if !padded {
+                return Err(EncodingErr.InvalidPadding)
+            }
+            seen_padding = true
+            padding += 1
+        } else {
+            if seen_padding {
+                return Err(EncodingErr.InvalidPadding)
+            }
+            if bit_value(base, byte) < 0 {
+                return Err(EncodingErr.InvalidCharacter)
+            }
+        }
+        index += 1
+    }
+    data_len -= padding
+    let group = group_digits(base)
+    let remainder = data_len % group
+    let expected_padding = padding_for_remainder(base, remainder)
+    if expected_padding < 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    if padded {
+        if padding != expected_padding || src.len % group != 0 {
+            return Err(EncodingErr.InvalidPadding)
+        }
+    }
+
+    let bits = bits_per_digit(base)
+    let trailing = (data_len * bits) % 8
+    if trailing > 0 {
+        let last = bit_value(base, src[data_len - 1])
+        if ((last as u64) & ((1 as u64 << (trailing as u64)) - 1)) != 0 {
+            return Err(EncodingErr.InvalidTrailingBits)
+        }
+    }
+
+    let full_groups = data_len / group
+    let full_bytes = group * bits / 8
+    if full_groups > 9223372036854775807 / full_bytes {
+        return Err(EncodingErr.Overflow)
+    }
+    let byte_len = full_groups * full_bytes + remainder * bits / 8
+    return Ok(DecodedView { data_len: data_len, byte_len: byte_len })
+}
+
+@pure @no_alloc
+fn bit_encode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    let needed = try bit_encoded_len(base, src.len)
+    if dst.len < needed {
+        return Err(EncodingErr.InsufficientCapacity)
+    }
+    let bits = bits_per_digit(base)
+    let mask = (1 as u64 << (bits as u64)) - 1
+    let mut buffer: u64 = 0
+    let mut buffered = 0
+    let mut output = 0
+    let mut index = 0
+    while index < src.len {
+        buffer = (buffer << 8) | (src[index] as u64)
+        buffered += 8
+        while buffered >= bits {
+            buffered -= bits
+            let digit = ((buffer >> (buffered as u64)) & mask) as i64
+            dst[output] = bit_symbol(base, digit)
+            output += 1
+        }
+        buffer &= if buffered == 0 { 0 } else { (1 as u64 << (buffered as u64)) - 1 }
+        index += 1
+    }
+    if buffered > 0 {
+        let digit = ((buffer << ((bits - buffered) as u64)) & mask) as i64
+        dst[output] = bit_symbol(base, digit)
+        output += 1
+    }
+    if is_padded(base) {
+        while output < needed {
+            dst[output] = 61 as u8
+            output += 1
+        }
+    }
+    return Ok(needed)
+}
+
+@pure @no_alloc
+fn bit_decode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    let view = try validate_bit_input(base, src)
+    if dst.len < view.byte_len {
+        return Err(EncodingErr.InsufficientCapacity)
+    }
+    let bits = bits_per_digit(base)
+    let mut buffer: u64 = 0
+    let mut buffered = 0
+    let mut output = 0
+    let mut index = 0
+    while index < view.data_len {
+        let digit = bit_value(base, src[index]) as u64
+        buffer = (buffer << (bits as u64)) | digit
+        buffered += bits
+        while buffered >= 8 {
+            buffered -= 8
+            dst[output] = ((buffer >> (buffered as u64)) & 255) as u8
+            output += 1
+        }
+        buffer &= if buffered == 0 { 0 } else { (1 as u64 << (buffered as u64)) - 1 }
+        index += 1
+    }
+    return Ok(output)
+}
+
+// Exact encoded size for an input byte count.
+@pure @no_alloc
+pub fn encoded_len(base: Base, byte_count: i64) -> Result[i64, EncodingErr] {
+    return match base {
+        Base.Base16Lower => base16_encoded_len(byte_count),
+        Base.Base16Upper => base16_encoded_len(byte_count),
+        Base.Base32Padded => bit_encoded_len(base, byte_count),
+        Base.Base32Unpadded => bit_encoded_len(base, byte_count),
+        Base.Base32HexPadded => bit_encoded_len(base, byte_count),
+        Base.Base32HexUnpadded => bit_encoded_len(base, byte_count),
+        Base.Base64Padded => bit_encoded_len(base, byte_count),
+        Base.Base64Unpadded => bit_encoded_len(base, byte_count),
+        Base.Base64UrlPadded => bit_encoded_len(base, byte_count),
+        Base.Base64UrlUnpadded => bit_encoded_len(base, byte_count),
+    }
+}
+
+// Validate an encoded view and return its exact decoded byte count.
+@pure @no_alloc
+pub fn decoded_len(base: Base, src: []u8) -> Result[i64, EncodingErr] {
+    return match base {
+        Base.Base16Lower => base16_decoded_len(src),
+        Base.Base16Upper => base16_decoded_len(src),
+        Base.Base32Padded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base32Unpadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base32HexPadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base32HexUnpadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base64Padded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base64Unpadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base64UrlPadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+        Base.Base64UrlUnpadded => match validate_bit_input(base, src) {
+            Ok(view) => Ok(view.byte_len),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+// Write the encoded bytes and return the count written. The source and
+// destination ranges must not overlap.
+@pure @no_alloc
+pub fn encode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    return match base {
+        Base.Base16Lower => base16_encode_into(base, src, dst),
+        Base.Base16Upper => base16_encode_into(base, src, dst),
+        Base.Base32Padded => bit_encode_into(base, src, dst),
+        Base.Base32Unpadded => bit_encode_into(base, src, dst),
+        Base.Base32HexPadded => bit_encode_into(base, src, dst),
+        Base.Base32HexUnpadded => bit_encode_into(base, src, dst),
+        Base.Base64Padded => bit_encode_into(base, src, dst),
+        Base.Base64Unpadded => bit_encode_into(base, src, dst),
+        Base.Base64UrlPadded => bit_encode_into(base, src, dst),
+        Base.Base64UrlUnpadded => bit_encode_into(base, src, dst),
+    }
+}
+
+// Write the decoded bytes and return the count written. The source and
+// destination ranges must not overlap.
+@pure @no_alloc
+pub fn decode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
+    return match base {
+        Base.Base16Lower => base16_decode_into(src, dst),
+        Base.Base16Upper => base16_decode_into(src, dst),
+        Base.Base32Padded => bit_decode_into(base, src, dst),
+        Base.Base32Unpadded => bit_decode_into(base, src, dst),
+        Base.Base32HexPadded => bit_decode_into(base, src, dst),
+        Base.Base32HexUnpadded => bit_decode_into(base, src, dst),
+        Base.Base64Padded => bit_decode_into(base, src, dst),
+        Base.Base64Unpadded => bit_decode_into(base, src, dst),
+        Base.Base64UrlPadded => bit_decode_into(base, src, dst),
+        Base.Base64UrlUnpadded => bit_decode_into(base, src, dst),
+    }
+}
