@@ -30,32 +30,48 @@ impl[T] SwapBox[T] {
     }
 
     pub fn from_frozen(move initial: FrozenIsland[T]) -> SwapBox[T] {
-        let words = __alloc_state(16)
+        // Active epoch, followed by two slots of (island handle, reader count).
+        let words = __alloc_state(40)
         assert_msg(words != 0, "could not allocate SwapBox")
         let FrozenIsland { handle: handle } = move initial
-        let snapshot = swap_snapshot_allocate(handle)
         unsafe {
-            keel_atomic_i64_store(words as usize, snapshot, SWAP_SEQ_CST)
-            keel_atomic_i64_store((words + 8) as usize, 0, SWAP_SEQ_CST)
+            ptr_store[*mut void](words + 8, 0, handle)
+            keel_atomic_i64_store(words as usize, 0, SWAP_SEQ_CST)
+            keel_atomic_i64_store((words + 16) as usize, 0, SWAP_SEQ_CST)
+            keel_atomic_i64_store((words + 32) as usize, 0, SWAP_SEQ_CST)
         }
         return SwapBox[T] { words: words, writers: CoMutex.create() }
     }
 
-    @no_suspend fn pin(self) -> i64 {
-        // Participation is published before reading the pointer. A writer
-        // that sees zero after publishing cannot race a load of its old pointer.
-        unsafe { keel_atomic_i64_fetch_add((self.words + 8) as usize, 1, SWAP_SEQ_CST) }
+    @no_suspend fn active_epoch(self) -> i64 {
         return unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
     }
 
-    @no_suspend fn unpin(self) -> void {
-        unsafe { keel_atomic_i64_fetch_add((self.words + 8) as usize, -1, SWAP_SEQ_CST) }
+    @no_suspend fn slot(self, epoch: i64) -> i64 {
+        return self.words + 8 + epoch * 16
+    }
+
+    @no_suspend fn pin(self) -> i64 {
+        while true {
+            let epoch = self.active_epoch()
+            let slot = self.slot(epoch)
+            unsafe { keel_atomic_i64_fetch_add((slot + 8) as usize, 1, SWAP_SEQ_CST) }
+            // Validate after registering. If the epoch cycled back, this
+            // pins its current publication. No handle is read before this check.
+            if self.active_epoch() == epoch { return slot }
+            self.unpin(slot)
+        }
+        return 0
+    }
+
+    @no_suspend fn unpin(self, slot: i64) -> void {
+        unsafe { keel_atomic_i64_fetch_add((slot + 8) as usize, -1, SWAP_SEQ_CST) }
     }
 
     pub fn load(self) -> T {
-        let snapshot = self.pin()
-        defer self.unpin()
-        let handle = unsafe { ptr_load[*mut void](snapshot, 0) }
+        let slot = self.pin()
+        defer self.unpin(slot)
+        let handle = unsafe { ptr_load[*mut void](slot, 0) }
         // The reader pin keeps the cell's reference alive. Destructuring
         // ends this temporary view without releasing that reference.
         let island = FrozenIsland[T] { handle: handle }
@@ -66,9 +82,9 @@ impl[T] SwapBox[T] {
 
     // Owning read. Release the returned island when finished with it.
     pub fn load_frozen(self) -> FrozenIsland[T] {
-        let snapshot = self.pin()
-        defer self.unpin()
-        let island = unsafe { ptr_load[*mut void](snapshot, 0) }
+        let slot = self.pin()
+        defer self.unpin(slot)
+        let island = unsafe { ptr_load[*mut void](slot, 0) }
         return FrozenIsland[T] { handle: unsafe { keel_island_retain_frozen(island) } }
     }
 
@@ -79,8 +95,8 @@ impl[T] SwapBox[T] {
         return previous.root()
     }
 
-    // Publish immediately, then wait for reader quiescence before transferring
-    // ownership of the retired island. Readers never wait on writers or peers.
+    // Publish immediately, then wait for readers of the retired epoch
+    // before transferring ownership of its island.
     pub fn swap_frozen(self, move next: FrozenIsland[T]) -> FrozenIsland[T] {
         let FrozenIsland { handle: next_handle } = move next
         let mut published = false
@@ -89,31 +105,27 @@ impl[T] SwapBox[T] {
         }
         self.writers.lock()
         defer self.writers.unlock()
-        let snapshot = swap_snapshot_allocate(next_handle)
-        let previous = unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
-        unsafe { keel_atomic_i64_store(self.words as usize, snapshot, SWAP_SEQ_CST) }
+        let epoch = self.active_epoch()
+        let previous = self.slot(epoch)
+        let next_epoch = 1 - epoch
+        unsafe {
+            ptr_store[*mut void](self.slot(next_epoch), 0, next_handle)
+            keel_atomic_i64_store(self.words as usize, next_epoch, SWAP_SEQ_CST)
+        }
         published = true
-        while unsafe { keel_atomic_i64_load((self.words + 8) as usize, SWAP_SEQ_CST) } != 0 {
+        // Serialize writers through the drain so a slot cannot be reused
+        // until readers of its old publication have finished.
+        while unsafe { keel_atomic_i64_load((previous + 8) as usize, SWAP_SEQ_CST) } != 0 {
             unsafe { keel_coro_yield() }
         }
-        let island = unsafe { ptr_load[*mut void](previous, 0) }
-        __free_state(previous)
-        return FrozenIsland[T] { handle: island }
+        return FrozenIsland[T] { handle: unsafe { ptr_load[*mut void](previous, 0) } }
     }
 
     pub fn destroy(self) -> void {
-        let previous = unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
-        let island = unsafe { ptr_load[*mut void](previous, 0) }
+        let slot = self.slot(self.active_epoch())
+        let island = unsafe { ptr_load[*mut void](slot, 0) }
         unsafe { keel_island_release_frozen(island) }
-        __free_state(previous)
         __free_state(self.words)
         self.writers.destroy()
     }
-}
-
-fn swap_snapshot_allocate(handle: *mut void) -> i64 {
-    let snapshot = __alloc_state(sizeof[*mut void]())
-    assert_msg(snapshot != 0, "could not allocate a SwapBox snapshot")
-    unsafe { ptr_store[*mut void](snapshot, 0, handle) }
-    return snapshot
 }

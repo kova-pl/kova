@@ -1,9 +1,9 @@
-package issue_077_swap_box
+package std.mem
 
 import std.collections.cmap.{SwapBox}
 import std.err.{isolate}
 import std.mem.{MutIsland}
-import std.sync.{Completion}
+import std.sync.{Completion, SyncErr}
 import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
 import std.text.{contains}
@@ -125,4 +125,42 @@ test "a canceled swap releases its unpublished frozen island" {
     box.destroy()
     let audit = domain.audit_json()
     assert_msg(contains(audit, "\"clean\":true"), audit)
+}
+
+test "a reader of the new snapshot does not delay retired reclamation" {
+    let box = SwapBox[Snapshot].create(snapshot(1))
+    defer box.destroy()
+    let reclaimed = Completion.create()
+    defer reclaimed.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+
+    // Hold participation across publication at the same points as load().
+    let old_slot = box.pin()
+    let mut old_pinned = true
+    defer {
+        if old_pinned { box.unpin(old_slot) }
+    }
+    let spawned = tasks.spawn(move || {
+        assert_eq(box.swap(snapshot(2)).generation, 1)
+        reclaimed.complete()
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    let until = monotonic_now_ns() + 10000000000
+    while box.load().generation != 2 {
+        assert_msg(monotonic_now_ns() < until, "new snapshot was not published")
+    }
+    let new_slot = box.pin()
+    defer box.unpin(new_slot)
+    assert(match reclaimed.wait_until(monotonic_now_ns() + 1000000) {
+        Err(SyncErr.TimedOut) => true,
+        _ => false,
+    })
+    box.unpin(old_slot)
+    old_pinned = false
+
+    assert_msg(match reclaimed.wait_until(until) { Ok(_) => true, Err(_) => false },
+               "new reader blocked retired reclamation")
+    assert(tasks.join(until))
+    assert_eq(box.load().generation, 2)
 }
