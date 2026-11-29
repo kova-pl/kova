@@ -2589,6 +2589,25 @@ fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter:
     return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter)
 }
 
+// Only the scalar survives lowering. Package and source coordinates are
+// independent of the absolute checkout path.
+fn cold_error_site(st: CompilerState, pos: i64) -> String {
+    let file = path_basename(svec_get(st.tok_files, pos))
+    let key = package_name(st, pos) ++ ":" ++ file ++ ":" ++ i64_text(token_line(st, pos)) ++
+        ":" ++ i64_text(ivec_get(st.tok_cols, pos))
+    let hash = sym_index_hash(key) & 4294967295
+    return " (scalar u32 " ++ i64_text(if hash == 0 { 1 } else { hash }) ++ ")"
+}
+
+fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
+    if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
+    if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
+        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
+        return lookup_fn(st, method_name(st, owner, "__" ++ name ++ "_at"))
+    }
+    return -1
+}
+
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
                                          instance: bool, type_parameter: i64) -> String {
     let pos: i64 = cur_pos(st)
@@ -2810,6 +2829,13 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     set_last_ty(st, ret_ty)
     if place_call { target = target ++ ".$place" }
+    if id >= 0 && ret_ty == owner {
+        let stamped = cold_error_site_method(st, owner, name)
+        if stamped >= 0 {
+            return finish_mutable_call(st, pos, stamped, svec_get(st.fn_names, stamped),
+                args ++ cold_error_site(st, pos), operands)
+        }
+    }
     return finish_mutable_call(st, pos, id, target, args, operands)
 }
 
