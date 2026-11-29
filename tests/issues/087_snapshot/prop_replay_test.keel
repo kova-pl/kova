@@ -1,0 +1,113 @@
+package tests.issues.i087_snapshot
+
+import std.collections.{Vec}
+import std.testing.snapshot.prop.{PropCtx, PropError, PropReplay, record_property, replay_property}
+import std.text.{byte_at}
+
+fn generated_shape(ctx: PropCtx) -> bool {
+    let number = ctx.gen_int_range(-20, 20)
+    let flag = ctx.gen_bool()
+    let bytes = ctx.gen_bytes(8) catch |_| { return false }
+    defer bytes.destroy()
+    let text = ctx.gen_ascii(32) catch |_| { return false }
+    let options = Vec[i64].create()
+    defer options.destroy()
+    assert(ctx.gen_pick[i64](options) == None)
+    options.push(11)
+    options.push(22)
+    let picked = ctx.gen_pick[i64](options) orelse { return false }
+    assert(number >= -20 && number <= 20)
+    assert(bytes.len() <= 8)
+    assert(picked == 11 || picked == 22)
+    let mut index = 0
+    while index < text.len {
+        let byte = byte_at(text, index)
+        assert(byte >= 32 && byte <= 126)
+        index += 1
+    }
+    return flag
+}
+
+fn full_range(ctx: PropCtx) -> bool {
+    let minimum: i64 = -9223372036854775807 - 1
+    let maximum: i64 = 9223372036854775807
+    return ctx.gen_int_range(minimum, maximum) == minimum &&
+    ctx.gen_int_range(-12, -4) == -4 &&
+    ctx.gen_int_range(3, 8) == 3
+}
+
+fn one_bool(ctx: PropCtx) -> bool { return ctx.gen_bool() }
+fn no_choices(ctx: PropCtx) -> bool { return true }
+
+fn too_many_choices(ctx: PropCtx) -> bool {
+    let mut index = 0
+    while index < 257 {
+        let _ = ctx.gen_bool()
+        index += 1
+    }
+    return true
+}
+
+test "seed and generated tape replay exactly" {
+    let seed: u64 = 18446744073709551615
+    let first = record_property(seed, generated_shape) catch |_| { assert(false) return }
+    let second = record_property(seed, generated_shape) catch |_| { assert(false) return }
+    let first_passed = first.passed
+    let second_passed = second.passed
+    let first_replay = first.replay
+    defer first_replay.destroy()
+    let second_replay = second.replay
+    defer second_replay.destroy()
+
+    let text = first_replay.serialize()
+    assert(text == second_replay.serialize())
+    assert(first_passed == second_passed)
+    let parsed = PropReplay.parse(text) catch |_| { assert(false) return }
+    defer parsed.destroy()
+    assert(parsed.seed == seed)
+    assert(parsed.serialize() == text)
+    let replayed = replay_property(parsed, generated_shape) catch |_| { assert(false) return }
+    assert(replayed == first_passed)
+}
+
+test "replay supports full-width integers and rejects malformed tapes" {
+    let text = "keel-prop-v1 0\n18446744073709551615 18446744073709551615\n8 0\n5 0\n"
+    let parsed = PropReplay.parse(text) catch |_| { assert(false) return }
+    defer parsed.destroy()
+    assert(parsed.serialize() == text)
+    assert(replay_property(parsed, full_range) catch |_| { false })
+    match PropReplay.parse("keel-prop-v1 18446744073709551616\n") {
+        Err(error) => assert(error == PropError.InvalidReplay),
+        Ok(replay) => { replay.destroy() assert(false) },
+    }
+    match PropReplay.parse("keel-prop-v1 0\n1 2\n") {
+        Err(error) => assert(error == PropError.InvalidReplay),
+        Ok(replay) => { replay.destroy() assert(false) },
+    }
+}
+
+test "strict replay rejects missing, changed, or unused choices" {
+    let empty = PropReplay.parse("keel-prop-v1 7\n") catch |_| { assert(false) return }
+    defer empty.destroy()
+    let other_bound = PropReplay.parse("keel-prop-v1 7\n2 1\n") catch |_| { assert(false) return }
+    defer other_bound.destroy()
+    match replay_property(empty, one_bool) {
+        Err(error) => assert(error == PropError.ReplayMismatch),
+        Ok(_) => assert(false),
+    }
+    match replay_property(other_bound, one_bool) {
+        Err(error) => assert(error == PropError.ReplayMismatch),
+        Ok(_) => assert(false),
+    }
+    match replay_property(other_bound, no_choices) {
+        Err(error) => assert(error == PropError.ReplayMismatch),
+        Ok(_) => assert(false),
+    }
+}
+
+test "oversized property cases return a choice limit error" {
+    match record_property(0, too_many_choices) {
+        Err(error) => assert(error == PropError.ChoiceLimit),
+        Ok(run) => { run.replay.destroy() assert(false) },
+    }
+}

@@ -1,0 +1,255 @@
+//! Deterministic property generators and replay for native tests.
+
+package std.testing.snapshot.prop
+
+import std.bytes.{ByteBuffer, BytesErr}
+import std.collections.{Vec}
+import std.fmt.{FormatWriter, StringWriter, fmt_u64}
+import std.rand.{Rng}
+import std.testing.sim.{DecisionLog, DecisionLogView, PAYLOAD_BYTES}
+import std.text.{byte_at, lines, split_once, strip_prefix}
+
+// The native DecisionLog stores 256 decisions. A sequence uses one decision
+// for its length and one for each element.
+const CHOICE_LIMIT: i64 = 256
+const REPLAY_HEADER: String = "keel-prop-v1 "
+
+pub enum PropError {
+    ChoiceLimit,
+    InvalidReplay,
+    ReplayMismatch,
+}
+
+struct PropState {
+    rng: Rng,
+    invalid_replay: bool,
+    overflow: bool,
+}
+
+// A context borrows the current case. Use it only inside the property callback.
+pub struct PropCtx {
+    state: Vec[PropState],
+    input: Option[DecisionLogView],
+    output: DecisionLog,
+}
+
+pub type Property = fn(PropCtx) -> bool
+
+impl PropCtx {
+    fn choose(self, upper: u64) -> u64 {
+        let index = self.output.len()
+        let mut state = self.state.index_get(0)
+        if index == CHOICE_LIMIT {
+            state.overflow = true
+            self.state.set(0, state)
+            return 0
+        }
+
+        let mut value: u64 = 0
+        match self.input {
+            Some(tape) => match tape.get(index) {
+                Some(decision) => {
+                    if decision.value <= upper { value = decision.value }
+                    if decision.subject != upper || decision.value > upper {
+                        state.invalid_replay = true
+                    }
+                },
+                None => { state.invalid_replay = true },
+            },
+            None => {
+                let span = upper.wrapping_add(1)
+                value = state.rng.next_u64()
+                if span != 0 {
+                    let zero: u64 = 0
+                    let threshold = zero.wrapping_sub(span) % span
+                    while value < threshold {
+                        value = state.rng.next_u64()
+                    }
+                    value = value % span
+                }
+            },
+        }
+
+        // Reuse a payload slot with no bytes. The subject stores the inclusive
+        // upper choice bound, and the value stores the chosen offset.
+        assert_msg(
+            self.output.push(PAYLOAD_BYTES, upper, value),
+            "could not record property choice",
+        )
+        self.state.set(0, state)
+        return value
+    }
+
+    // Both endpoints are inclusive. Choice zero gives the in-range integer
+    // closest to zero. Across zero, positive values precede negative values.
+    pub fn gen_int_range(self, min_value: i64, max_value: i64) -> i64 {
+        assert_msg(min_value <= max_value, "invalid property integer range")
+        let lower = min_value as u64
+        let upper = max_value as u64
+        let choice = self.choose(upper.wrapping_sub(lower))
+        if min_value >= 0 { return lower.wrapping_add(choice) as i64 }
+        if max_value < 0 { return upper.wrapping_sub(choice) as i64 }
+        if choice <= upper { return choice as i64 }
+        return - ((choice - upper - 1) as i64) - 1
+    }
+
+    pub fn gen_bool(self) -> bool {
+        return self.choose(1) != 0
+    }
+
+    fn gen_sequence(self, max_len: i64, first: u8, last: u8) -> Result[ByteBuffer, BytesErr] {
+        assert_msg(max_len >= 0 && max_len < CHOICE_LIMIT, "property sequence limit must be 0..255")
+        let length = self.choose(max_len as u64) as i64
+        let bytes = try ByteBuffer.with_capacity(length)
+        let mut index = 0
+        while index < length {
+            let value = self.choose((last - first) as u64)
+            bytes.push_byte(first + (value as u8)) catch |error| {
+                bytes.destroy()
+                return Err(error)
+            }
+            index += 1
+        }
+        return Ok(bytes)
+    }
+
+    // Generate 0..max_len bytes. Destroy the returned buffer after use.
+    pub fn gen_bytes(self, max_len: i64) -> Result[ByteBuffer, BytesErr] {
+        return self.gen_sequence(max_len, 0, 255)
+    }
+
+    // Generate 0..max_len printable ASCII characters.
+    pub fn gen_ascii(self, max_len: i64) -> Result[String, BytesErr] {
+        let bytes = try self.gen_sequence(max_len, 32, 126)
+        defer bytes.destroy()
+        return bytes.to_str()
+    }
+
+    pub fn gen_pick[T](self, items: Vec[T]) -> Option[T] {
+        if items.is_empty() { return None }
+        let index = self.choose((items.len() - 1) as u64)
+        return items.get(index as i64)
+    }
+}
+
+// Owns a seed and a choice log. Destroy it once after its last use.
+pub struct PropReplay {
+    pub seed: u64,
+    log: DecisionLog,
+}
+
+impl PropReplay {
+    pub fn destroy(self) -> void { self.log.destroy() }
+    pub fn len(self) -> i64 { return self.log.len() }
+
+    pub fn serialize(self) -> String {
+        let mut writer = StringWriter.create()
+        defer writer.close()
+        writer.write_str(REPLAY_HEADER ++ fmt_u64(self.seed) ++ "\n") catch |_| { assert(false) }
+        let tape = self.log.view()
+        let mut index = 0
+        while index < tape.len() {
+            let choice = tape.get(index) orelse {
+                assert(false)
+                break
+            }
+            writer.write_str(fmt_u64(choice.subject) ++ " " ++ fmt_u64(choice.value) ++ "\n") catch |_| { assert(false) }
+            index += 1
+        }
+        return writer.finish()
+    }
+
+    pub fn parse(text: String) -> Result[PropReplay, PropError] {
+        // Each choice line has at most two 20-digit u64 values and two separators.
+        if text.len > (CHOICE_LIMIT + 1) * 42 { return Err(PropError.InvalidReplay) }
+        let records = lines(text)
+        defer records.destroy()
+        if records.len() < 1 || records.len() > CHOICE_LIMIT + 1 {
+            return Err(PropError.InvalidReplay)
+        }
+        let seed_text = strip_prefix(records.index_get(0), REPLAY_HEADER) orelse {
+            return Err(PropError.InvalidReplay)
+        }
+        let seed = try parse_choice_number(seed_text)
+        let log = DecisionLog.create()
+        if !parse_choices(records, log) {
+            log.destroy()
+            return Err(PropError.InvalidReplay)
+        }
+        return Ok(PropReplay { seed: seed, log: log })
+    }
+}
+
+fn parse_choice_number(text: String) -> Result[u64, PropError] {
+    if text.len == 0 || text.len > 20 { return Err(PropError.InvalidReplay) }
+    let limit: u64 = 18446744073709551615
+    let mut value: u64 = 0
+    let mut index = 0
+    while index < text.len {
+        let digit = byte_at(text, index) - 48
+        if digit < 0 || digit > 9 || value > (limit - (digit as u64)) / 10 {
+            return Err(PropError.InvalidReplay)
+        }
+        value = value * 10 + (digit as u64)
+        index += 1
+    }
+    return Ok(value)
+}
+
+fn parse_choices(records: Vec[String], log: DecisionLog) -> bool {
+    let mut index = 1
+    while index < records.len() {
+        let pair = split_once(records.index_get(index), " ") orelse { return false }
+        let upper = parse_choice_number(pair.0) catch |_| { return false }
+        let choice = parse_choice_number(pair.1) catch |_| { return false }
+        if choice > upper || !log.push(PAYLOAD_BYTES, upper, choice) { return false }
+        index += 1
+    }
+    return true
+}
+
+pub struct PropRun {
+    pub passed: bool,
+    pub replay: PropReplay,
+}
+
+fn run_case(
+    seed: u64,
+    input: Option[DecisionLogView],
+    exact: bool,
+    property: Property,
+) -> Result[PropRun, PropError] {
+    let state = Vec[PropState].with_capacity(1)
+    defer state.destroy()
+    state.push(PropState { rng: Rng.seeded(seed), invalid_replay: false, overflow: false })
+    let output = DecisionLog.create()
+    let passed = property(PropCtx { state: state, input: input, output: output })
+    let final_state = state.index_get(0)
+    if final_state.overflow {
+        output.destroy()
+        return Err(PropError.ChoiceLimit)
+    }
+    let input_len = match input {
+        Some(tape) => tape.len(),
+        None => 0,
+    }
+    if exact && (final_state.invalid_replay || input_len != output.len()) {
+        output.destroy()
+        return Err(PropError.ReplayMismatch)
+    }
+    return Ok(PropRun { passed: passed, replay: PropReplay { seed: seed, log: output } })
+}
+
+// Run one generated case. The caller owns the returned replay.
+pub fn record_property(seed: u64, property: Property) -> Result[PropRun, PropError] {
+    return run_case(seed, None, false, property)
+}
+
+// Replay the complete tape. The callback must request the same choice bounds
+// and consume every choice.
+pub fn replay_property(replay: PropReplay, property: Property) -> Result[bool, PropError] {
+    let evaluated = try run_case(replay.seed, Some(replay.log.view()), true, property)
+    let passed = evaluated.passed
+    evaluated.replay.destroy()
+    return Ok(passed)
+}
