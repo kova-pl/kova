@@ -126,7 +126,8 @@ int64_t keel_host_resolve_project(const char* input, const char* command, const 
 int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
                                           int64_t system_libs, int64_t eject, int64_t help,
                                           const char* definitions, const char* cache,
-                                          int64_t fields, int64_t inputs, const char* requested_root);
+                                          int64_t fields, int64_t inputs, const char* root,
+                                          int64_t directory, int64_t layout);
 void keel_host_close_project(int64_t project);
 /* End the frontend cache session belonging to this project and close it. */
 void keel_host_finalize_project(int64_t project);

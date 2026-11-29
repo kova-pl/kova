@@ -1,0 +1,58 @@
+package keelc_stage1
+
+import build_manifest
+
+struct CompilerProjectLocation {
+    input: String = "",
+    root: String = "",
+    directory: bool = false,
+    error: String = "",
+}
+
+fn compiler_project_location(input: String, requested_root: String) -> CompilerProjectLocation {
+    let cwd = build_realpath(".")
+    if cwd == "" { return CompilerProjectLocation { error: "cannot resolve the working directory" } }
+    let path = if input == "" { cwd } else { build_weakly_canonical(build_path(cwd, input)) }
+    let directory = input == "" || build_path_has_kind(path, 2)
+    if requested_root != "" {
+        return CompilerProjectLocation { input: path, root: requested_root, directory: directory }
+    }
+    let mut root = if directory { path } else { path_dirname(path) }
+    while !build_path_has_kind(build_path(root, "keel.mod"), 1) {
+        let parent = path_dirname(root)
+        if parent == root {
+            if directory { return CompilerProjectLocation { error: "no keel.mod found" } }
+            root = ""
+            break
+        }
+        root = parent
+    }
+    return CompilerProjectLocation { input: path, root: root, directory: directory }
+}
+
+// The first two slots are the default executable and library. Tests follow
+// them in path order for projects without an explicit test artifact.
+fn compiler_default_project_layout(root: String, testing: bool) -> i64 {
+    let layout = svec_new()
+    let main = build_path(root, "src/main.keel")
+    let lib = build_path(root, "src/lib.keel")
+    let _main = svec_push(layout, if build_path_has_kind(main, 1) { main } else { "" })
+    let _lib = svec_push(layout, if build_path_has_kind(lib, 1) { lib } else { "" })
+    if testing {
+        let directory = build_path(root, "tests")
+        if build_path_has_kind(directory, 2) {
+            let listing = build_read_directory(directory)
+            let mut i = 0
+            while i < svec_len(listing.names) {
+                let name = svec_get(listing.names, i)
+                let path = build_path(directory, name)
+                if build_ends(name, "_test.keel") && build_manifest_path(name, false, false) &&
+                    build_path_has_kind(path, 1) {
+                    let _test = svec_push(layout, path)
+                }
+                i += 1
+            }
+        }
+    }
+    return layout
+}

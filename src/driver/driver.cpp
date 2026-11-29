@@ -3644,13 +3644,15 @@ void compile_stage1_prerequisite(const HostProject& parent, const build::BuildSt
 
 static int64_t resolve_host_project(const char* input, const char* command, const char* target,
                                     int64_t system_libs, int64_t eject, int64_t help,
-                                    const char* definitions, const char* requested_root) {
+                                    const char* definitions, const char* resolved_root,
+                                    bool resolved_directory = false, int64_t layout_fields = 0) {
     try {
         auto project = std::make_unique<HostProject>();
-        const auto path = *input ? fs::weakly_canonical(fs::absolute(input)) : fs::current_path();
-        const bool directory = !*input || fs::is_directory(path);
-        auto root = *requested_root ? fs::path(requested_root) : directory ? path : path.parent_path();
-        while (!*requested_root && !fs::is_regular_file(root / "keel.mod")) {
+        const auto path = resolved_root ? fs::path(input)
+            : *input ? fs::weakly_canonical(fs::absolute(input)) : fs::current_path();
+        const bool directory = resolved_root ? resolved_directory : !*input || fs::is_directory(path);
+        auto root = resolved_root ? fs::path(resolved_root) : directory ? path : path.parent_path();
+        while (!resolved_root && !fs::is_regular_file(root / "keel.mod")) {
             if (root == root.parent_path()) {
                 root.clear();
                 break;
@@ -3682,7 +3684,13 @@ static int64_t resolve_host_project(const char* input, const char* command, cons
             project->inputs.push_back({path.generic_string()});
         } else {
             project->cwd = project->root;
-            const auto layout = build::synthesize_default_dag(root.string(), manifest);
+            auto layout = layout_fields ? build::DefaultStepDag{} : build::synthesize_default_dag(root.string(), manifest);
+            if (layout_fields) {
+                layout.entry_bin = keel_svec_get(layout_fields, 0);
+                layout.entry_lib = keel_svec_get(layout_fields, 1);
+                for (int64_t i = 2; i < keel_svec_len(layout_fields); ++i)
+                    layout.test_files.emplace_back(keel_svec_get(layout_fields, i));
+            }
             const NativeBuild::Compile compile = [parent = project.get()](const auto& artifact, const auto& source,
                                                                        const auto& output) {
                 compile_stage1_prerequisite(*parent, artifact, source, output);
@@ -3720,20 +3728,22 @@ static int64_t resolve_host_project(const char* input, const char* command, cons
 extern "C" int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
                                              int64_t system_libs, int64_t eject, int64_t help,
                                              const char* definitions) {
-    return resolve_host_project(input, command, target, system_libs, eject, help, definitions, "");
+    return resolve_host_project(input, command, target, system_libs, eject, help, definitions, nullptr);
 }
 
 extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
                                                       int64_t system_libs, int64_t eject, int64_t help,
                                                       const char* definitions, const char* cache,
-                                                      int64_t fields, int64_t inputs, const char* requested_root) {
+                                                      int64_t fields, int64_t inputs, const char* root,
+                                                      int64_t directory, int64_t layout) {
     try {
         if (cache && *cache) build::set_cli_hot_cache(cache);
     } catch (const std::exception& error) {
         keel_svec_push(fields, error.what());
         return 0;
     }
-    const auto handle = resolve_host_project(input, command, target, system_libs, eject, help, definitions, requested_root);
+    const auto handle = resolve_host_project(input, command, target, system_libs, eject, help, definitions,
+                                             root, directory != 0, layout);
     if (!handle) {
         keel_svec_push(fields, host_project_error.c_str());
         return 0;
