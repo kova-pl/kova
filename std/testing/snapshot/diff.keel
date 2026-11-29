@@ -1,0 +1,287 @@
+//! Deterministic unified line diffs for snapshot mismatch reports.
+
+package std.testing.snapshot
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice, ends_with, find_byte_offset}
+
+const MAX_DIFF_LINES: i64 = 2048
+const MAX_DIFF_CELLS: i64 = 1048576
+
+enum DiffOpKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+struct DiffOp {
+    kind: DiffOpKind,
+    text: String,
+}
+
+struct DiffRange {
+    start: i64,
+    end: i64,
+}
+
+// Keep line terminators so the diff also detects a manually edited
+// baseline whose final line is missing its newline.
+fn diff_lines(text: String) -> Vec[String] {
+    let result = Vec[String].create()
+    let mut start = 0
+    while start < text.len {
+        let newline = find_byte_offset(text, "\n", start) orelse {
+            result.push(byte_slice(text, start, text.len))
+            break
+        }
+        let end = newline + 1
+        result.push(byte_slice(text, start, end))
+        start = end
+    }
+    return result
+}
+
+fn diff_ops_destroy(ops: Vec[DiffOp]) -> void {
+    ops.destroy()
+}
+
+fn diff_fallback(before: Vec[String], after: Vec[String]) -> Vec[DiffOp] {
+    let ops = Vec[DiffOp].with_capacity(before.len() + after.len())
+    let mut index = 0
+    while index < before.len() {
+        ops.push(DiffOp { kind: DiffOpKind.Delete, text: before.get(index) orelse "" })
+        index += 1
+    }
+    index = 0
+    while index < after.len() {
+        ops.push(DiffOp { kind: DiffOpKind.Insert, text: after.get(index) orelse "" })
+        index += 1
+    }
+    return ops
+}
+
+fn diff_lcs(before: Vec[String], after: Vec[String]) -> Vec[DiffOp] {
+    let left = before.len()
+    let right = after.len()
+    if left == 0 { return diff_fallback(before, after) }
+    if right == 0 { return diff_fallback(before, after) }
+    if left > MAX_DIFF_LINES || right > MAX_DIFF_LINES ||
+    left * right > MAX_DIFF_CELLS {
+        return diff_fallback(before, after)
+    }
+
+    let stride = right + 1
+    let count = (left + 1) * stride
+    let cells = Vec[i64].with_capacity(count)
+    let mut index = 0
+    while index < count {
+        cells.push(0)
+        index += 1
+    }
+
+    let mut row = left - 1
+    while row >= 0 {
+        let mut column = right - 1
+        while column >= 0 {
+            let current = row * stride + column
+            let before_text = before.get(row) orelse ""
+            let after_text = after.get(column) orelse ""
+            if before_text == after_text {
+                cells.set(current, (cells.get((row + 1) * stride + column + 1) orelse 0) + 1)
+            } else {
+                let down = cells.get((row + 1) * stride + column) orelse 0
+                let across = cells.get(row * stride + column + 1) orelse 0
+                cells.set(current, if down >= across { down } else { across })
+            }
+            column -= 1
+        }
+        row -= 1
+    }
+
+    let ops = Vec[DiffOp].with_capacity(left + right)
+    let mut i = 0
+    let mut j = 0
+    while i < left && j < right {
+        let before_text = before.get(i) orelse ""
+        let after_text = after.get(j) orelse ""
+        if before_text == after_text {
+            ops.push(DiffOp { kind: DiffOpKind.Equal, text: before_text })
+            i += 1
+            j += 1
+        } else {
+            let down = cells.get((i + 1) * stride + j) orelse 0
+            let across = cells.get(i * stride + j + 1) orelse 0
+            if down >= across {
+                ops.push(DiffOp { kind: DiffOpKind.Delete, text: before_text })
+                i += 1
+            } else {
+                ops.push(DiffOp { kind: DiffOpKind.Insert, text: after_text })
+                j += 1
+            }
+        }
+    }
+    while i < left {
+        ops.push(DiffOp { kind: DiffOpKind.Delete, text: before.get(i) orelse "" })
+        i += 1
+    }
+    while j < right {
+        ops.push(DiffOp { kind: DiffOpKind.Insert, text: after.get(j) orelse "" })
+        j += 1
+    }
+    cells.destroy()
+    return ops
+}
+
+fn diff_ranges(changed: Vec[bool], context_size: i64) -> Vec[DiffRange] {
+    let ranges = Vec[DiffRange].create()
+    let count = changed.len()
+    let mut index = 0
+    while index < count {
+        if ! (changed.get(index) orelse false) {
+            index += 1
+            continue
+        }
+        let mut start = index - context_size
+        if start < 0 { start = 0 }
+        let mut end = index + context_size + 1
+        if end > count { end = count }
+
+        if ranges.len() > 0 {
+            let last_index = ranges.len() - 1
+            let last = ranges.get(last_index) orelse DiffRange { start: start, end: end }
+            if start <= last.end {
+                if end > last.end {
+                    ranges.set(last_index, DiffRange { start: last.start, end: end })
+                }
+                index += 1
+                continue
+            }
+        }
+        ranges.push(DiffRange { start: start, end: end })
+        index += 1
+    }
+    return ranges
+}
+
+fn diff_append_range(
+    output: i64,
+    ops: Vec[DiffOp],
+    old_before: Vec[i64],
+    new_before: Vec[i64],
+    range: DiffRange,
+) -> void {
+    let mut old_count = 0
+    let mut new_count = 0
+    let mut index = range.start
+    while index < range.end {
+        let op = ops.get(index) orelse DiffOp { kind: DiffOpKind.Equal, text: "" }
+        if op.kind == DiffOpKind.Equal || op.kind == DiffOpKind.Delete { old_count += 1 }
+        if op.kind == DiffOpKind.Equal || op.kind == DiffOpKind.Insert { new_count += 1 }
+        index += 1
+    }
+
+    let old_prefix = old_before.get(range.start) orelse 0
+    let new_prefix = new_before.get(range.start) orelse 0
+    let old_start = if old_count == 0 { old_prefix } else { old_prefix + 1 }
+    let new_start = if new_count == 0 { new_prefix } else { new_prefix + 1 }
+    unsafe {
+        keel_buf_push_str(output, "@@ -")
+        keel_buf_push_i64(output, old_start)
+        keel_buf_push_str(output, ",")
+        keel_buf_push_i64(output, old_count)
+        keel_buf_push_str(output, " +")
+        keel_buf_push_i64(output, new_start)
+        keel_buf_push_str(output, ",")
+        keel_buf_push_i64(output, new_count)
+        keel_buf_push_str(output, " @@\n")
+    }
+
+    index = range.start
+    while index < range.end {
+        let op = ops.get(index) orelse DiffOp { kind: DiffOpKind.Equal, text: "" }
+        let prefix = match op.kind {
+            DiffOpKind.Equal => " ",
+            DiffOpKind.Delete => "-",
+            DiffOpKind.Insert => "+",
+        }
+        unsafe {
+            keel_buf_push_str(output, prefix)
+            keel_buf_push_str(output, op.text)
+            if !ends_with(op.text, "\n") {
+                keel_buf_push_str(output, "\n\\ No newline at end of file\n")
+            }
+        }
+        index += 1
+    }
+}
+
+// Empty output means the two texts contain the same lines.
+pub fn unified_diff(
+    baseline: String,
+    candidate: String,
+    baseline_label: String,
+    candidate_label: String,
+    context_lines: i64,
+) -> String {
+    if baseline == candidate { return "" }
+    let before = diff_lines(baseline)
+    defer before.destroy()
+    let after = diff_lines(candidate)
+    defer after.destroy()
+    let raw_ops = diff_lcs(before, after)
+    defer diff_ops_destroy(raw_ops)
+
+    let changed = Vec[bool].with_capacity(raw_ops.len())
+    defer changed.destroy()
+    let old_before = Vec[i64].with_capacity(raw_ops.len() + 1)
+    defer old_before.destroy()
+    let new_before = Vec[i64].with_capacity(raw_ops.len() + 1)
+    defer new_before.destroy()
+    let mut old_count = 0
+    let mut new_count = 0
+    let mut index = 0
+    while index < raw_ops.len() {
+        changed.push((raw_ops.get(index) orelse DiffOp { kind: DiffOpKind.Equal, text: "" }).kind !=
+            DiffOpKind.Equal)
+        old_before.push(old_count)
+        new_before.push(new_count)
+        let op = raw_ops.get(index) orelse DiffOp { kind: DiffOpKind.Equal, text: "" }
+        if op.kind == DiffOpKind.Equal || op.kind == DiffOpKind.Delete { old_count += 1 }
+        if op.kind == DiffOpKind.Equal || op.kind == DiffOpKind.Insert { new_count += 1 }
+        index += 1
+    }
+    old_before.push(old_count)
+    new_before.push(new_count)
+
+    let requested_context = if context_lines < 0 { 3 } else { context_lines }
+    let hunk_context = if requested_context < raw_ops.len() { requested_context } else { raw_ops.len() }
+    let ranges = diff_ranges(changed, hunk_context)
+    defer ranges.destroy()
+    if ranges.len() == 0 { return "" }
+
+    let output = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(output) } }
+    unsafe {
+        keel_buf_push_str(output, "--- ")
+        keel_buf_push_str(output, baseline_label)
+        keel_buf_push_byte(output, 10)
+        keel_buf_push_str(output, "+++ ")
+        keel_buf_push_str(output, candidate_label)
+        keel_buf_push_byte(output, 10)
+    }
+    index = 0
+    while index < ranges.len() {
+        let range = ranges.get(index) orelse DiffRange { start: 0, end: 0 }
+        diff_append_range(output, raw_ops, old_before, new_before, range)
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(output) } ++ ""
+}
+
+pub fn diff_line_count(text: String) -> i64 {
+    let values = diff_lines(text)
+    let count = values.len()
+    values.destroy()
+    return count
+}

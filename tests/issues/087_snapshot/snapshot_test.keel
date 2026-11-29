@@ -1,0 +1,496 @@
+package tests.issues.i087_snapshot
+
+import std.fs.{OsFs}
+import std.mem.{ArenaMgr}
+import std.os.{env_get}
+import std.testing.snapshot.{JsonRedactions, SnapshotAction, SnapshotErrorKind,
+    canonicalize_json, expect_json_snapshot_redacted, expect_json_snapshot_with_options,
+    expect_snapshot_with_options, snapshot_options_in, unified_diff,
+}
+import std.text.{byte_slice, contains, ends_with, repeat, starts_with}
+
+const READ_LIMIT: i64 = 1048576
+
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
+
+fn require(label: String, condition: bool) -> void {
+    if !condition {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn make_temp_dir() -> String {
+    let fs = OsFs.open(".") catch |_| {
+        assert(false)
+        return ""
+    }
+    defer fs.destroy()
+    return fs.temp_dir() catch |_| {
+        assert(false)
+        ""
+    }
+}
+
+fn remove_path(path: String) -> void {
+    let fs = OsFs.open(".") catch |_| { return }
+    defer fs.destroy()
+    fs.remove(path) catch |_| {}
+}
+
+fn cleanup_snapshot(directory: String, name: String) -> void {
+    remove_path(directory ++ "/" ++ name ++ ".snap.new")
+    remove_path(directory ++ "/" ++ name ++ ".snap")
+    remove_path(directory ++ "/" ++ name ++ ".lock!")
+    remove_path(directory)
+}
+
+fn read_text(path: String) -> String {
+    let fs = OsFs.open(".") catch |_| {
+        assert(false)
+        return ""
+    }
+    defer fs.destroy()
+    return fs.read_to_string(path, READ_LIMIT) catch |_| {
+        assert(false)
+        ""
+    }
+}
+
+fn write_text(path: String, content: String) -> void {
+    let fs = OsFs.open(".") catch |_| {
+        assert(false)
+        return
+    }
+    defer fs.destroy()
+    fs.write_atomic(path, content) catch |_| {
+        assert(false)
+    }
+}
+
+fn path_exists(path: String) -> bool {
+    let fs = OsFs.open(".") catch |_| { return false }
+    defer fs.destroy()
+    return fs.exists(path)
+}
+
+fn decorate_redaction(value: String) -> String {
+    return "redacted:" ++ value
+}
+
+test "snapshot lifecycle preserves baseline and writes pending candidate" {
+    let directory = make_temp_dir()
+    let name = "lifecycle"
+    let mut options = snapshot_options_in(directory)
+    options = options.with_environment_update(false).with_context_lines(0)
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    let candidate_path = baseline_path ++ ".new"
+
+    let missing = expect_snapshot_with_options(name, "alpha\r\nbeta\r\n", options)
+    let missing_failure = match missing {
+        Err(value) => value,
+        Ok(_) => {
+            options.destroy()
+            assert(false)
+            return
+        },
+    }
+    require("missing kind", missing_failure.kind == SnapshotErrorKind.Missing)
+    require("missing baseline untouched", !path_exists(baseline_path))
+    require("missing candidate exists", path_exists(candidate_path))
+    require("missing diff header", starts_with(missing_failure.diff, "--- "))
+    require("missing diff body", contains(missing_failure.diff, "\n+++ "))
+    require("missing diff hunk", contains(missing_failure.diff, "\n@@ -0,0 +1,"))
+
+    let pending = read_text(candidate_path)
+    require("snapshot header", starts_with(pending, "# keel-snapshot v1\n"))
+    require("snapshot metadata", contains(pending, "name: \"lifecycle\""))
+    require("snapshot normalized body", contains(pending, "\n\nalpha\nbeta\n"))
+    write_text(baseline_path, pending)
+
+    let matched = expect_snapshot_with_options(name, "alpha\nbeta\n", options)
+    let matched_outcome = match matched {
+        Ok(value) => value,
+        Err(_) => {
+            options.destroy()
+            assert(false)
+            return
+        },
+    }
+    require("matching action", matched_outcome.action == SnapshotAction.Matched)
+    require("matching removes stale candidate", !path_exists(candidate_path))
+
+    let mismatch = expect_snapshot_with_options(name, "alpha\ngamma\n", options)
+    let mismatch_failure = match mismatch {
+        Err(value) => value,
+        Ok(_) => {
+            options.destroy()
+            assert(false)
+            return
+        },
+    }
+    require("mismatch kind", mismatch_failure.kind == SnapshotErrorKind.Mismatch)
+    require("baseline preserved", read_text(baseline_path) == pending)
+    let changed = read_text(candidate_path)
+    require("candidate changed", contains(changed, "\n\nalpha\ngamma\n"))
+    let expected_diff = "--- " ++ baseline_path ++ "\n+++ " ++ candidate_path ++
+        "\n@@ -8,1 +8,1 @@\n-beta\n+gamma\n"
+    require("exact unified diff", mismatch_failure.diff == expected_diff)
+
+    let matched_again = expect_snapshot_with_options(name, "alpha\nbeta\n", options) catch |_| {
+        assert(false)
+        return
+    }
+    require("baseline matches again", matched_again.action == SnapshotAction.Matched)
+    require("matching preserves a different pending candidate", read_text(candidate_path) == changed)
+
+    remove_path(candidate_path)
+    let fs = OsFs.open(".") catch |_| { assert(false) return }
+    defer fs.destroy()
+    fs.mkdir_all(candidate_path) catch |_| { assert(false) return }
+    let matched_with_directory = expect_snapshot_with_options(name, "alpha\nbeta\n", options) catch |_| {
+        assert(false)
+        return
+    }
+    require("baseline matches with candidate directory", matched_with_directory.action == SnapshotAction.Matched)
+    require("matching preserves a candidate directory", fs.is_dir(candidate_path))
+
+    options.destroy()
+    cleanup_snapshot(directory, name)
+}
+
+test "snapshot diff shows a missing final newline in the baseline" {
+    let directory = make_temp_dir()
+    let name = "final-newline"
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    defer cleanup_snapshot(directory, name)
+    let options = snapshot_options_in(directory).with_environment_update(false)
+        .with_context_lines(9223372036854775807)
+    defer options.destroy()
+
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => require("snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    let candidate = read_text(baseline_path ++ ".new")
+    let baseline = byte_slice(candidate, 0, candidate.len - 1)
+    write_text(baseline_path, baseline)
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => {
+            require("line ending mismatch", value.kind == SnapshotErrorKind.Mismatch)
+            require("diff marks the missing newline", ends_with(
+                value.diff,
+                "\n-body\n\\ No newline at end of file\n+body\n",
+            ))
+        },
+        Ok(_) => assert(false),
+    }
+    require("manually edited baseline preserved", read_text(baseline_path) == baseline)
+}
+
+test "identical snapshots above the diff line limit have an empty diff" {
+    let baseline = repeat("line\n", 2049)
+    let candidate = repeat("line\n", 2048) ++ "line\n"
+    assert(unified_diff(baseline, candidate, "baseline", "candidate", 3) == "")
+}
+
+test "snapshot rejects invalid names and malformed JSON" {
+    let directory = make_temp_dir()
+    let mut options = snapshot_options_in(directory).with_environment_update(false)
+    let invalid_name = expect_snapshot_with_options("../escape", "body", options)
+    match invalid_name {
+        Err(value) => require(
+            "invalid name kind",
+            value.kind == SnapshotErrorKind.InvalidName,
+        ),
+        Ok(_) => assert(false),
+    }
+    let invalid_json = expect_json_snapshot_with_options("bad-json", "{\"x\":}", options)
+    match invalid_json {
+        Err(value) => {
+            require("invalid JSON kind", value.kind == SnapshotErrorKind.InvalidJson)
+            require("invalid JSON leaves no baseline", !path_exists(
+                directory ++ "/bad-json.snap",
+            ),
+            )
+        },
+        Ok(_) => assert(false),
+    }
+    options.destroy()
+    remove_path(directory)
+}
+
+test "KEEL_UPDATE_SNAPSHOTS exactly 1 accepts the pending baseline" {
+    let directory = make_temp_dir()
+    let name = "environment-update"
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    let previous = env_get("KEEL_UPDATE_SNAPSHOTS")
+    defer restore_update_env(previous)
+    defer cleanup_snapshot(directory, name)
+    let options = snapshot_options_in(directory)
+    defer options.destroy()
+
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+    let seeded = expect_snapshot_with_options(name, "one\n", options) catch |_| {
+        assert(false)
+        return
+    }
+    require("baseline creation requires update environment", seeded.action == SnapshotAction.Created)
+
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "true", 1) }, 0)
+    let not_exact = expect_snapshot_with_options(name, "two\n", options)
+    match not_exact {
+        Err(value) => require(
+            "non-exact update stays pending",
+            value.kind == SnapshotErrorKind.Mismatch && contains(read_text(baseline_path), "one"),
+        ),
+        Ok(_) => assert(false),
+    }
+
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+    let exact = expect_snapshot_with_options(name, "two\n", options)
+    let outcome = match exact {
+        Ok(value) => value,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    require("exact update action", outcome.action == SnapshotAction.Updated)
+    require("exact update replaces baseline", contains(read_text(baseline_path), "\n\ntwo\n"))
+    require("exact update removes candidate", !path_exists(baseline_path ++ ".new"))
+
+}
+
+test "snapshot size limit includes the rendered header in both write modes" {
+    let directory = make_temp_dir()
+    let name = "size-limit"
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    let candidate_path = baseline_path ++ ".new"
+    let previous = env_get("KEEL_UPDATE_SNAPSHOTS")
+    defer restore_update_env(previous)
+    defer cleanup_snapshot(directory, name)
+
+    let suite = repeat(repeat("x", 4096), 4095) ++ repeat("x", 4095)
+    let mut options = snapshot_options_in(directory).with_suite(suite)
+    defer options.destroy()
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => require("oversized baseline is rejected", value.kind == SnapshotErrorKind.Io &&
+            value.path == baseline_path && contains(value.message, "exceeds 16 MiB")),
+        Ok(_) => assert(false),
+    }
+    require("no oversized baseline was written", !path_exists(baseline_path))
+
+    match expect_snapshot_with_options(name, "body", options.with_environment_update(false)) {
+        Err(value) => require("oversized candidate is rejected", value.kind == SnapshotErrorKind.Io &&
+            value.path == candidate_path && contains(value.message, "exceeds 16 MiB")),
+        Ok(_) => assert(false),
+    }
+    require("no oversized candidate was written", !path_exists(candidate_path))
+}
+
+fn restore_update_env(previous: Option[String]) -> void {
+    match previous {
+        Some(value) => assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", value, 1) }, 0),
+        None => assert_eq(unsafe { unsetenv("KEEL_UPDATE_SNAPSHOTS") }, 0),
+    }
+}
+
+test "nested snapshot names create their parent and retain suite metadata" {
+    let directory = make_temp_dir()
+    let parent = directory ++ "/group"
+    let name = "group/nested"
+    defer remove_path(directory)
+    defer cleanup_snapshot(parent, "nested")
+    let options = snapshot_options_in(directory).with_environment_update(false).with_suite("reporting")
+    defer options.destroy()
+    match expect_snapshot_with_options(name, "alpha", options) {
+        Err(failure) => require("nested baseline is missing", failure.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    require("nested baseline untouched", !path_exists(directory ++ "/" ++ name ++ ".snap"))
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
+    require("suite recorded", contains(content, "suite: \"reporting\""))
+}
+
+fn check_nested_lock_names(first: String, second: String) -> void {
+    let directory = make_temp_dir()
+    defer cleanup_snapshot(directory, "foo")
+    defer cleanup_snapshot(directory ++ "/foo.lock", "bar")
+    let options = snapshot_options_in(directory).with_environment_update(false)
+    defer options.destroy()
+
+    for name in [first, second] {
+        match expect_snapshot_with_options(name, name, options) {
+            Err(failure) => require("snapshot should write a pending candidate for " ++ name,
+                failure.kind == SnapshotErrorKind.Missing),
+            Ok(_) => assert(false),
+        }
+    }
+    require("flat candidate exists", ends_with(read_text(directory ++ "/foo.snap.new"), "foo\n"))
+    require("nested candidate exists", ends_with(read_text(directory ++ "/foo.lock/bar.snap.new"), "foo.lock/bar\n"))
+}
+
+test "snapshot sidecars leave nested names available in either order" {
+    check_nested_lock_names("foo", "foo.lock/bar")
+    check_nested_lock_names("foo.lock/bar", "foo")
+}
+
+test "JSON snapshots sort keys, preserve ordered arrays, and redact fields" {
+    let directory = make_temp_dir()
+    let name = "redacted-json"
+    let actual = "{\"z\":\"2026-11-29T10:11:12Z\",\"id\":42,\"user_id\":\"u-1\"," ++
+    "\"nested\":{\"name\":\"keel\",\"keep\":true},\"tags\":[\"z\",\"a\"]," ++
+    "\"uuid\":\"550e8400-e29b-41d4-a716-446655440000\"," ++
+    "\"users\":[{\"id\":\"first\"},{\"id\":\"second\"}]}"
+    let mut redactions = JsonRedactions.create()
+    redactions = redactions.add_path("$.users[0].id", "[first-id]")
+    redactions = redactions.add_field("id", "[id]")
+    redactions = redactions.add_field("*_id", "[id]")
+    redactions = redactions.add_field("uuid", "[uuid]")
+    redactions = redactions.add_path_callback("$.nested.name", decorate_redaction)
+    redactions = redactions.add_unordered_path("$.tags")
+    let mut options = snapshot_options_in(directory)
+    options = options.with_environment_update(false)
+    .with_redactions(redactions)
+
+    match expect_json_snapshot_with_options(name, actual, options) {
+        Err(value) => require("JSON snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
+    require("JSON metadata", contains(content, "kind: \"json\""))
+    require("JSON key sorting", contains(content, "\"id\": \"[id]\"") &&
+        contains(
+            content,
+            "\"nested\": {\n    \"keep\": true,\n    \"name\": \"redacted:keel\"\n  }",
+        ),
+    )
+    require("JSON field redaction", contains(content, "\"user_id\": \"[id]\""))
+    require("JSON UUID redaction", contains(content, "\"uuid\": \"[uuid]\""))
+    require("JSON timestamp redaction", contains(content, "\"z\": \"[timestamp]\""))
+    require("JSON ordered array", contains(content,
+        "\"users\": [\n    {\n      \"id\": \"[first-id]\"\n    },\n    {\n      \"id\": \"[id]\"\n    }\n  ]",
+    ),
+    )
+    require("JSON unordered array", contains(content, "\"tags\": [\n    \"a\",\n    \"z\"\n  ]"))
+    require("JSON secret absent", !contains(content, "550e8400-e29b-41d4-a716-446655440000") &&
+        !contains(content, "2026-11-29T10:11:12Z"),
+    )
+
+    options.destroy()
+    cleanup_snapshot(directory, name)
+}
+
+test "text line sorting is opt-in and deterministic" {
+    let directory = make_temp_dir()
+    let name = "sorted-lines"
+    let mut options = snapshot_options_in(directory)
+    options = options.with_environment_update(false)
+    .with_sort_lines(true)
+    match expect_snapshot_with_options(name, "z\r\na\rm\r", options) {
+        Err(value) => require("sorted snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
+    require("sorted text body", contains(content, "\n\na\nm\nz\n"))
+    options.destroy()
+    cleanup_snapshot(directory, name)
+}
+
+test "redacted unordered JSON is stable across permutations and changing values" {
+    let redactions = JsonRedactions.create()
+        .add_path("$[\"\"]", "[empty-key]")
+        .add_path("$.events[*].trace", "[id]")
+        .add_field("*_secret", "[secret]")
+        .add_unordered_path("$.events")
+        .add_unordered_path("$.deep")
+    defer redactions.destroy()
+
+    match expect_json_snapshot_redacted("../escape", "{}", redactions) {
+        Err(value) => require("assertion borrows redactions", value.kind == SnapshotErrorKind.InvalidName),
+        Ok(_) => assert(false),
+    }
+
+    let left = repeat("[", 45) ++ "1" ++ repeat("]", 45)
+    let right = repeat("[", 45) ++ "2" ++ repeat("]", 45)
+    let first = "{\"\":\"private\",\"*another_secret\":\"hidden\"," ++
+        "\"events\":[{\"name\":\"B\",\"trace\":11},{\"trace\":22,\"name\":\"A\"}]," ++
+        "\"deep\":[" ++ left ++ "," ++ right ++ "," ++ left ++ "]," ++
+        "\"token\":\"550e8400-e29b-41d4-a716-446655440000\",\"sent\":\"2026-11-29T10:11:12Z\"}"
+    let second = "{\"sent\":\"2026-11-29T18:11:12.5+08:00\"," ++
+        "\"token\":\"d9428888-122b-11e1-b85c-61cd3cbb3210\"," ++
+        "\"deep\":[" ++ right ++ "," ++ left ++ "," ++ left ++ "]," ++
+        "\"events\":[{\"name\":\"A\",\"trace\":33},{\"trace\":44,\"name\":\"B\"}]," ++
+        "\"*another_secret\":\"different\",\"\":\"changed\"}"
+    let canonical = canonicalize_json(first, redactions) catch |_| { assert(false) return }
+    let permuted = canonicalize_json(second, redactions) catch |_| { assert(false) return }
+    require("permutations normalize identically", canonical == permuted)
+    require("empty field uses a distinct path", contains(canonical, "\"\": \"[empty-key]\""))
+    require("glob handles a field beginning with an asterisk", contains(canonical, "\"[secret]\""))
+    require("unmatched UUID and timestamp fields are scrubbed", contains(canonical, "\"[uuid]\"") &&
+        contains(canonical, "\"[timestamp]\""))
+}
+
+test "JSON snapshots preserve escaped NUL in keys and values" {
+    let redactions = JsonRedactions.create().add_unordered_path("$.values")
+        .add_path("$[\"private\\u0000key\"]", "[hidden]")
+    defer redactions.destroy()
+
+    let actual = "{\"a\\u0000z\":\"tail\\u0000end\",\"a\\u0000b\":\"\\u0000\",\"a\":true," ++
+        "\"private\\u0000key\":42,\"values\":[\"a\\u0000z\",\"a\\u0000b\"]}"
+    let canonical = canonicalize_json(actual, redactions) catch |_| { assert(false) return }
+    require("NUL bytes survive comparison and emission", canonical ==
+        "{\n  \"a\": true,\n  \"a\\u0000b\": \"\\u0000\",\n  \"a\\u0000z\": \"tail\\u0000end\",\n" ++
+        "  \"private\\u0000key\": \"[hidden]\",\n  \"values\": [\n    \"a\\u0000b\",\n    \"a\\u0000z\"\n  ]\n}\n")
+
+    match canonicalize_json("{\"a\\u0000b\":1,\"\\u0061\\u0000b\":2}", redactions) {
+        Err(message) => require("equivalent NUL keys are duplicates", contains(message, "duplicate object key")),
+        Ok(_) => assert(false),
+    }
+}
+
+test "redaction and unordered paths keep array wildcards within one index" {
+    let redactions = JsonRedactions.create()
+        .add_path("$.events[*].trace", "[hidden]")
+        .add_path("$.events[*][\"a.b[\\\"q\\\"]\"]", "[quoted]")
+        .add_path("$.map[*].trace", "[hidden]")
+        .add_unordered_path("$.events[*].tags")
+    defer redactions.destroy()
+    let actual = "{\"events\":[{\"trace\":\"secret\",\"tags\":[2,1]," ++
+        "\"a.b[\\\"q\\\"]\":0,\"nested\":[{\"trace\":\"keep\",\"tags\":[4,3]}]}]," ++
+        "\"map\":{\"0\":{\"trace\":\"object field\"}}}"
+    let canonical = canonicalize_json(actual, redactions) catch |_| { assert(false) return }
+
+    require("array member is redacted", contains(canonical, "\"trace\": \"[hidden]\""))
+    require("quoted field with delimiters and escapes is redacted", contains(canonical, "\"[quoted]\""))
+    require("deeper field stays visible", contains(canonical, "\"trace\": \"keep\""))
+    require("quoted numeric field stays visible", contains(canonical, "\"trace\": \"object field\""))
+    require("direct array is sorted", contains(canonical, "\"tags\": [\n        1,\n        2\n"))
+    require("deeper array keeps its order", contains(canonical, "\"tags\": [\n            4,\n            3\n"))
+}
+
+test "JSON snapshot nesting allows 64 containers and a scalar at depth 64" {
+    let arena = ArenaMgr.create(1048576)
+    defer arena.destroy()
+    with (mem: arena) {
+        let redactions = JsonRedactions.create()
+        defer redactions.destroy()
+        let prefix = repeat("[", 64)
+        let suffix = repeat("]", 64)
+        match canonicalize_json(prefix ++ "true" ++ suffix, redactions) {
+            Ok(value) => require("scalar at maximum depth is rendered", contains(value, "true")),
+            Err(_) => assert(false),
+        }
+        match canonicalize_json(prefix ++ "[]" ++ suffix, redactions) {
+            Err(message) => require("array at depth 64 is rejected", contains(message, "maximum JSON nesting depth")),
+            Ok(_) => assert(false),
+        }
+        match canonicalize_json(prefix ++ "{}" ++ suffix, redactions) {
+            Err(message) => require("object at depth 64 is rejected", contains(message, "maximum JSON nesting depth")),
+            Ok(_) => assert(false),
+        }
+    }
+}
