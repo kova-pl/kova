@@ -1,0 +1,609 @@
+//! DWU-102 acceptance corpus for the HTTP CORS middleware.
+
+package tests.dwu_102
+
+import std.http.mw_cors.{Cors, CorsConfig}
+import std.http.{
+    HttpErr,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseWithHeaders,
+    format_http_response_with_headers,
+}
+import std.text.{contains, find_byte_offset}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn request(method: String, path: String, headers: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: path,
+        query: "",
+        headers: headers,
+        body: "",
+    }
+}
+
+fn empty_response() -> HttpResponseWithHeaders {
+    return HttpResponseWithHeaders {
+        response: HttpResponse.internal_error("test helper fallback"),
+        extra_headers: "",
+    }
+}
+
+fn preflight_response(cors: Cors, req: HttpRequest, label: String) -> HttpResponseWithHeaders {
+    let pending = cors.preflight(req)
+    return match pending {
+        Some(result) => {
+            match result {
+                Ok(value) => value,
+                Err(_) => {
+                    require(label ++ " succeeds", false)
+                    empty_response()
+                },
+            }
+        },
+        None => {
+            require(label ++ " is recognized as preflight", false)
+            empty_response()
+        },
+    }
+}
+
+fn apply_response(
+    cors: Cors,
+    req: HttpRequest,
+    response: HttpResponse,
+    label: String,
+) -> HttpResponseWithHeaders {
+    return match cors.apply(req, response) {
+        Ok(value) => value,
+        Err(_) => {
+            require(label ++ " succeeds", false)
+            empty_response()
+        },
+    }
+}
+
+fn apply_existing(
+    cors: Cors,
+    req: HttpRequest,
+    response: HttpResponseWithHeaders,
+    label: String,
+) -> HttpResponseWithHeaders {
+    return match cors.apply_with_headers(req, response) {
+        Ok(value) => value,
+        Err(_) => {
+            require(label ++ " succeeds", false)
+            empty_response()
+        },
+    }
+}
+
+fn has_header(response: HttpResponseWithHeaders, name: String, value: String) -> bool {
+    return contains(response.extra_headers, name ++ ": " ++ value ++ "\r\n")
+}
+
+fn has_field(response: HttpResponseWithHeaders, name: String) -> bool {
+    return contains(response.extra_headers, name ++ ":")
+}
+
+fn has_vary(response: HttpResponseWithHeaders, name: String) -> bool {
+    return contains(response.extra_headers, "Vary: " ++ name ++ "\r\n")
+}
+
+fn count_occurrences(text: String, needle: String) -> i64 {
+    let mut count = 0
+    let mut offset = 0
+    while true {
+        let found = find_byte_offset(text, needle, offset) orelse {
+            return count
+        }
+        count += 1
+        offset = found + 1
+    }
+    return count
+}
+
+fn actual_handler(req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    return Ok(HttpResponse.text(200, "handled " ++ req.path))
+}
+
+fn unexpected_handler(_req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    require("preflight must not invoke the handler", false)
+    return Ok(HttpResponse.internal_error("unexpected"))
+}
+
+fn test_actual_request() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET", "POST"]
+    let headers: []String = ["Content-Type", "X-Token"]
+    let exposed: []String = ["X-Trace", "X-RateLimit"]
+    let config = CorsConfig.create(origins, methods, headers)
+    .with_credentials(true)
+    .with_exposed_headers(exposed)
+    .with_max_age(600)
+    let cors = Cors.create(config)
+    let req = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+    let response = apply_response(cors, req, HttpResponse.json("{\"ok\":true}"), "actual")
+
+    require("actual body is preserved", response.response.body == "{\"ok\":true}")
+    require("actual status is preserved", response.response.status == 200)
+    require(
+        "actual allowed origin is reflected with credentials",
+        has_header(response, "Access-Control-Allow-Origin", "https://app.example"),
+    )
+    require(
+        "actual credentials header",
+        has_header(response, "Access-Control-Allow-Credentials", "true"),
+    )
+    require(
+        "actual exposed headers",
+        has_header(response, "Access-Control-Expose-Headers", "X-Trace, X-RateLimit"),
+    )
+    require(
+        "actual request has origin vary",
+        has_vary(response, "Origin"),
+    )
+    require(
+        "actual request omits max age",
+        !has_field(response, "Access-Control-Max-Age"),
+    )
+
+    let wire = match format_http_response_with_headers(response) {
+        Ok(value) => value,
+        Err(_) => {
+            require("actual response formats", false)
+            ""
+        },
+    }
+    require(
+        "actual response exposes wire headers",
+        contains(wire, "Access-Control-Allow-Origin: https://app.example\r\n") &&
+        contains(wire, "Access-Control-Allow-Credentials: true\r\n") &&
+        contains(wire, "Access-Control-Expose-Headers: X-Trace, X-RateLimit\r\n"),
+    )
+}
+
+fn test_origin_policy() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET"]
+    let headers: []String = ["Content-Type"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+
+    let disallowed = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://evil.example\r\n",
+    )
+    let denied = apply_response(cors, disallowed, HttpResponse.ok("public"), "denied origin")
+    require("denied origin preserves body", denied.response.body == "public")
+    require("denied origin has no grant", !has_field(denied, "Access-Control-Allow-Origin"))
+    require("denied origin still varies", has_vary(denied, "Origin"))
+
+    let no_origin = request("GET", "/data", "Host: app.example\r\n")
+    let plain = apply_response(cors, no_origin, HttpResponse.ok("plain"), "no origin")
+    require("no origin has no grant", !has_field(plain, "Access-Control-Allow-Origin"))
+    require("no origin has no vary", !has_field(plain, "Vary"))
+
+    let wildcard_origins: []String = ["*"]
+    let wildcard = Cors.create(CorsConfig.create(wildcard_origins, methods, headers))
+    let wildcard_request = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://any.example\r\n",
+    )
+    let wildcard_response = apply_response(
+        wildcard,
+        wildcard_request,
+        HttpResponse.ok("wild"),
+        "wildcard origin",
+    )
+    require(
+        "wildcard origin emits star without credentials",
+        has_header(wildcard_response, "Access-Control-Allow-Origin", "*"),
+    )
+    require(
+        "wildcard origin does not need origin vary",
+        !has_field(wildcard_response, "Vary"),
+    )
+
+    let credentialed = Cors.create(
+        CorsConfig.create(wildcard_origins, methods, headers).with_credentials(true),
+    )
+    let credentialed_request = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://any.example\r\n",
+    )
+    let credentialed_response = apply_response(
+        credentialed,
+        credentialed_request,
+        HttpResponse.ok("credentialed"),
+        "credentialed wildcard origin",
+    )
+    require(
+        "credentialed wildcard reflects origin",
+        has_header(
+            credentialed_response,
+            "Access-Control-Allow-Origin",
+            "https://any.example",
+        ),
+    )
+    require(
+        "credentialed wildcard keeps credentials",
+        has_header(credentialed_response, "Access-Control-Allow-Credentials", "true"),
+    )
+    require(
+        "credentialed wildcard varies on origin",
+        has_vary(credentialed_response, "Origin"),
+    )
+}
+
+fn test_exposed_wildcard() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET"]
+    let headers: []String = ["Content-Type"]
+    let exposed_all: []String = ["*"]
+    let exposed_mixed: []String = ["*", "X-Trace"]
+    let req = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+
+    let public_cors = Cors.create(
+        CorsConfig.create(origins, methods, headers).with_exposed_headers(exposed_all),
+    )
+    let public = apply_response(public_cors, req, HttpResponse.ok("public"), "exposed wildcard")
+    require(
+        "exposed wildcard is emitted without credentials",
+        has_header(public, "Access-Control-Expose-Headers", "*"),
+    )
+
+    let private_cors = Cors.create(
+        CorsConfig.create(origins, methods, headers)
+        .with_credentials(true)
+        .with_exposed_headers(exposed_mixed),
+    )
+    let private = apply_response(private_cors, req, HttpResponse.ok("private"), "exposed mixed")
+    require(
+        "credentialed exposure drops wildcard",
+        has_header(private, "Access-Control-Expose-Headers", "X-Trace"),
+    )
+}
+
+fn test_preflight_allowed() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET", "POST"]
+    let headers: []String = ["Content-Type", "X-Token"]
+    let cors = Cors.create(
+        CorsConfig.create(origins, methods, headers)
+        .with_credentials(true)
+        .with_max_age(600),
+    )
+    let req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-Token, Content-Type\r\n",
+    )
+    let response = preflight_response(cors, req, "allowed preflight")
+
+    require("preflight status", response.response.status == 204)
+    require("preflight body is empty", response.response.body == "")
+    require(
+        "preflight allows origin",
+        has_header(response, "Access-Control-Allow-Origin", "https://app.example"),
+    )
+    require(
+        "preflight lists methods",
+        has_header(response, "Access-Control-Allow-Methods", "GET, POST"),
+    )
+    require(
+        "preflight lists headers",
+        has_header(response, "Access-Control-Allow-Headers", "Content-Type, X-Token"),
+    )
+    require(
+        "preflight credentials",
+        has_header(response, "Access-Control-Allow-Credentials", "true"),
+    )
+    require(
+        "preflight max age",
+        has_header(response, "Access-Control-Max-Age", "600"),
+    )
+    require("preflight varies on origin", has_vary(response, "Origin"))
+    require(
+        "preflight varies on request method",
+        has_vary(response, "Access-Control-Request-Method"),
+    )
+    require(
+        "preflight varies on request headers",
+        has_vary(response, "Access-Control-Request-Headers"),
+    )
+}
+
+fn test_preflight_denials() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["POST"]
+    let headers: []String = ["X-Token"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+
+    let bad_origin = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://evil.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n",
+    )
+    let denied_origin = preflight_response(cors, bad_origin, "denied origin preflight")
+    require("denied origin status", denied_origin.response.status == 403)
+    require("denied origin body is empty", denied_origin.response.body == "")
+    require(
+        "denied origin has no allow grant",
+        !has_field(denied_origin, "Access-Control-Allow-Origin") &&
+        !has_field(denied_origin, "Access-Control-Allow-Methods"),
+    )
+    require("denied origin varies on origin", has_vary(denied_origin, "Origin"))
+    require(
+        "denied origin varies on request headers",
+        has_vary(denied_origin, "Access-Control-Request-Headers"),
+    )
+
+    let bad_method = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: DELETE\r\n",
+    )
+    let denied_method = preflight_response(cors, bad_method, "denied method preflight")
+    require("denied method status", denied_method.response.status == 403)
+    require(
+        "denied method has no allow grant",
+        !has_field(denied_method, "Access-Control-Allow-Origin"),
+    )
+
+    let bad_header = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-Other\r\n",
+    )
+    let denied_header = preflight_response(cors, bad_header, "denied header preflight")
+    require("denied header status", denied_header.response.status == 403)
+    require(
+        "denied header has no allow grant",
+        !has_field(denied_header, "Access-Control-Allow-Origin"),
+    )
+
+    let missing_origin = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\nAccess-Control-Request-Method: POST\r\n",
+    )
+    let denied_missing = preflight_response(
+        cors,
+        missing_origin,
+        "missing origin preflight",
+    )
+    require("missing origin is denied", denied_missing.response.status == 403)
+
+    let invalid_header_name = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X Token\r\n",
+    )
+    let denied_invalid = preflight_response(
+        cors,
+        invalid_header_name,
+        "invalid header preflight",
+    )
+    require("invalid requested header is denied", denied_invalid.response.status == 403)
+}
+
+fn test_wildcard_headers() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["POST"]
+    let headers: []String = ["*"]
+    let req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-One, X-Two\r\n",
+    )
+
+    let public_cors = Cors.create(CorsConfig.create(origins, methods, headers))
+    let public = preflight_response(public_cors, req, "wildcard header preflight")
+    require(
+        "wildcard requested headers emit star",
+        has_header(public, "Access-Control-Allow-Headers", "*"),
+    )
+
+    let private_cors = Cors.create(
+        CorsConfig.create(origins, methods, headers).with_credentials(true),
+    )
+    let private = preflight_response(private_cors, req, "credentialed wildcard header preflight")
+    require(
+        "credentialed wildcard headers reflect request",
+        has_header(private, "Access-Control-Allow-Headers", "X-One, X-Two"),
+    )
+    require(
+        "credentialed wildcard headers do not emit star",
+        !has_header(private, "Access-Control-Allow-Headers", "*"),
+    )
+
+    let malformed = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X One\r\n",
+    )
+    let denied = preflight_response(private_cors, malformed, "malformed wildcard header preflight")
+    require("wildcard headers still validate field names", denied.response.status == 403)
+}
+
+fn test_non_preflight_options() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET", "OPTIONS"]
+    let headers: []String = ["Content-Type"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+    let req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+    let recognized = match cors.preflight(req) {
+        Some(_) => true,
+        None => false,
+    }
+    require("OPTIONS without request method is not preflight", !recognized)
+
+    let response = apply_response(cors, req, HttpResponse.ok("options"), "plain OPTIONS")
+    require(
+        "plain OPTIONS receives actual CORS headers",
+        has_header(response, "Access-Control-Allow-Origin", "https://app.example") &&
+        has_vary(response, "Origin"),
+    )
+}
+
+fn test_vary_preservation() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET"]
+    let headers: []String = ["Content-Type"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+    let req = request(
+        "GET",
+        "/data",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+    let existing = HttpResponseWithHeaders {
+        response: HttpResponse.ok("cached"),
+        extra_headers: "Vary: Accept-Encoding\r\nX-Existing: yes\r\n",
+    }
+    let response = apply_existing(cors, req, existing, "vary preservation")
+
+    require(
+        "existing vary is preserved",
+        has_vary(response, "Accept-Encoding") && has_vary(response, "Origin"),
+    )
+    require(
+        "existing unrelated header is preserved",
+        has_header(response, "X-Existing", "yes"),
+    )
+
+    let already_origin = HttpResponseWithHeaders {
+        response: HttpResponse.ok("cached"),
+        extra_headers: "Vary: Accept-Encoding, origin\r\n",
+    }
+    let deduplicated = apply_existing(cors, req, already_origin, "vary deduplication")
+    require(
+        "origin vary is not duplicated case-insensitively",
+        count_occurrences(deduplicated.extra_headers, "Vary: Origin\r\n") == 0,
+    )
+    require(
+        "existing origin vary remains",
+        contains(deduplicated.extra_headers, "Vary: Accept-Encoding, origin\r\n"),
+    )
+
+    let preflight_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: GET\r\n",
+    )
+    let preflight = preflight_response(cors, preflight_req, "preflight vary")
+    require(
+        "preflight adds each vary once",
+        count_occurrences(preflight.extra_headers, "Vary: Origin\r\n") == 1 &&
+        count_occurrences(
+            preflight.extra_headers,
+            "Vary: Access-Control-Request-Method\r\n",
+        ) == 1 &&
+        count_occurrences(
+            preflight.extra_headers,
+            "Vary: Access-Control-Request-Headers\r\n",
+        ) == 1,
+    )
+}
+
+fn test_handler_adapter() -> void {
+    let origins: []String = ["https://app.example"]
+    let methods: []String = ["GET", "POST"]
+    let headers: []String = ["X-Token"]
+    let cors = Cors.create(CorsConfig.create(origins, methods, headers))
+
+    let preflight_req = request(
+        "OPTIONS",
+        "/data",
+        "Host: app.example\r\n" ++
+        "Origin: https://app.example\r\n" ++
+        "Access-Control-Request-Method: POST\r\n" ++
+        "Access-Control-Request-Headers: X-Token\r\n",
+    )
+    let preflight = match cors.handle(preflight_req, unexpected_handler) {
+        Ok(value) => value,
+        Err(_) => {
+            require("handler adapter preflight succeeds", false)
+            empty_response()
+        },
+    }
+    require("handler adapter short-circuits preflight", preflight.response.status == 204)
+
+    let actual_req = request(
+        "GET",
+        "/items",
+        "Host: app.example\r\nOrigin: https://app.example\r\n",
+    )
+    let actual = match cors.handle(actual_req, actual_handler) {
+        Ok(value) => value,
+        Err(_) => {
+            require("handler adapter actual succeeds", false)
+            empty_response()
+        },
+    }
+    require(
+        "handler adapter invokes actual handler",
+        actual.response.status == 200 && actual.response.body == "handled /items",
+    )
+    require(
+        "handler adapter decorates actual response",
+        has_header(actual, "Access-Control-Allow-Origin", "https://app.example"),
+    )
+}
+
+fn main() -> i64 {
+    test_actual_request()
+    test_origin_policy()
+    test_exposed_wildcard()
+    test_preflight_allowed()
+    test_preflight_denials()
+    test_wildcard_headers()
+    test_non_preflight_options()
+    test_vary_preservation()
+    test_handler_adapter()
+    println("DWU 102 CORS middleware PASS")
+    println("skipped=0")
+    return 0
+}
