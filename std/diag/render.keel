@@ -166,6 +166,12 @@ struct TextOutput {
 }
 
 impl TextOutput {
+    fn create() -> TextOutput {
+        let buffer = unsafe { keel_buf_new() }
+        assert_msg(buffer != 0, "out of memory creating diagnostic output")
+        return TextOutput { buffer: buffer }
+    }
+
     fn write(self, value: String) -> void {
         self.write_slice(value, 0, value.len())
     }
@@ -247,8 +253,7 @@ impl TextOutput {
 }
 
 fn render_text(diag: SourceDiag, sources: []SourceFile, color: bool) -> String {
-    let out = TextOutput { buffer: unsafe { keel_buf_new() } }
-    assert_msg(out.buffer != 0, "out of memory creating diagnostic output")
+    let out = TextOutput.create()
     defer { unsafe { keel_buf_free(out.buffer) } }
     if color { out.color(diag.severity) }
     out.write(severity_name(diag.severity))
@@ -417,13 +422,62 @@ fn render_marker(
     out.write("\n")
 }
 
+// Consume the longest prefix that could have started a valid scalar.
+// A stray continuation or an out-of-range leading byte consumes one byte.
+fn malformed_end(input: Scanner, pos: i64) -> i64 {
+    let first = input.byte_at(pos)
+    if first < 0xC2 || first > 0xF4 { return pos + 1 }
+    let width = if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 }
+    let second = input.byte_at(pos + 1)
+    let min = if first == 0xE0 { 0xA0 } else if first == 0xF0 { 0x90 } else { 0x80 }
+    let max = if first == 0xED { 0x9F } else if first == 0xF4 { 0x8F } else { 0xBF }
+    if second < min || second > max { return pos + 1 }
+    let mut end = pos + 2
+    while end < pos + width {
+        let next = input.byte_at(end)
+        if next < 0x80 || next > 0xBF { break }
+        end += 1
+    }
+    return end
+}
+
+fn replace_invalid_utf8(input: Scanner, mut pos: i64) -> String {
+    let out = TextOutput.create()
+    defer { unsafe { keel_buf_free(out.buffer) } }
+    let mut run = 0
+    while pos < input.len() {
+        let scalar = input.decode_at(pos)
+        if scalar.valid {
+            pos += scalar.width
+        } else {
+            out.write_slice(input.input, run, pos)
+            out.write("�")
+            pos = malformed_end(input, pos)
+            run = pos
+        }
+    }
+    out.write_slice(input.input, run, pos)
+    return out.finish()
+}
+
+fn json_text(value: String) -> String {
+    let input = Scanner.create(value)
+    let mut pos = 0
+    while pos < input.len() {
+        let scalar = input.decode_at(pos)
+        if !scalar.valid { return replace_invalid_utf8(input, pos) }
+        pos += scalar.width
+    }
+    return value
+}
+
 fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
     let mut out = JsonBuilder.create()
     defer out.close()
     out.begin_object()
-    out.field_str("code", diag.code)
+    out.field_str("code", json_text(diag.code))
     out.field_str("severity", severity_name(diag.severity))
-    out.field_str("message", diag.message)
+    out.field_str("message", json_text(diag.message))
     out.begin_field_array("labels")
     let mut index = 0
     while index < diag.labels.len() {
@@ -434,7 +488,7 @@ fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
         out.field_i64("start", label.span.start)
         out.field_i64("end", label.span.end)
         out.end_object()
-        out.field_str("label", label.label)
+        out.field_str("label", json_text(label.label))
         out.field_str("severity", severity_name(label.severity))
         match source_by_id(sources, label.span.file_id) {
             Some(file) => render_json_location(out, file, label.span),
@@ -454,7 +508,7 @@ fn render_json_list(mut out: JsonBuilder, key: String, items: Vec[String]) -> vo
     out.begin_field_array(key)
     let mut index = 0
     while index < items.len() {
-        out.elem_str(items[index])
+        out.elem_str(json_text(items[index]))
         index += 1
     }
     out.end_array()
@@ -464,7 +518,7 @@ fn render_json_location(mut out: JsonBuilder, file: SourceFile, raw: SourceSpan)
     let input = Scanner.create(file.text)
     let span = display_span(raw, input.len())
     out.begin_field_object("location")
-    out.field_str("file", file.name)
+    out.field_str("file", json_text(file.name))
     render_json_position(out, "start", input, span.start, false)
     render_json_position(out, "end", input, span.end, span.end > span.start)
     out.end_object()
