@@ -3,8 +3,9 @@
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field, replace
 from ipaddress import ip_address
+import logging
 import re
-from threading import Lock
+from threading import Condition, Lock, Thread
 from time import monotonic_ns
 
 from .core import Cancelled, Case, Trap, err, ok
@@ -31,6 +32,7 @@ AUTHORITY = re.compile(r"(?:\[([0-9A-Fa-f:.]+)\]|([^:\[\]]+))(?::([0-9]{1,5}))?"
 FORBIDDEN = frozenset(("connection", "host", "keep-alive", "proxy-connection", "te",
                        "transfer-encoding", "upgrade"))
 TERMINATED = Case("connection-terminated")
+TIMEOUT = Case("HTTP-response-timeout")
 BODY_SIZE = "HTTP-request-body-size"
 INCOMPLETE = Case("HTTP-response-incomplete")
 
@@ -207,23 +209,75 @@ class FutureValue:
         return ok(value())
 
 
+class ResponseDeadlines:
+    """One deadline worker for the component's pending timed requests."""
+
+    def __init__(self):
+        self.condition = Condition()
+        self.pending = set()
+        self.running = False
+
+    def add(self, pending):
+        with self.condition:
+            if not self.running:
+                Thread(target=self._run, daemon=True).start()
+                self.running = True
+            self.pending.add(pending)
+            self.condition.notify()
+
+    def discard(self, pending):
+        with self.condition:
+            self.pending.discard(pending)
+            self.condition.notify()
+
+    def _run(self):
+        while True:
+            with self.condition:
+                if not self.pending:
+                    self.running = False
+                    return
+                pending = min(self.pending, key=lambda item: item.deadline)
+                delay = pending.deadline - monotonic_ns()
+                if delay > 0:
+                    self.condition.wait(min(86400, delay / 1e9))
+                    continue
+                self.pending.remove(pending)
+            try:
+                pending.expire()
+            except Exception:
+                logging.getLogger(__name__).exception("HTTP broker cancellation failed")
+
+
 class Pending:
     """Serializes a broker completion, timeout and cancellation."""
 
-    def __init__(self, wakeup, timeout):
+    def __init__(self, wakeup, deadlines, timeout):
         self.wakeup = wakeup
+        self.deadlines = deadlines
         self.lock = Lock()
         self.deadline = monotonic_ns() + timeout if timeout is not None else None
         self.value = None
         self.transfer = None
+
+    def watch(self):
         self.wakeup.on_cancel(self.cancel)
+        with self.lock:
+            if self.deadline is not None and self.value is None:
+                self.deadlines.add(self)
+
+    def _overdue(self):
+        return self.deadline is not None and monotonic_ns() >= self.deadline
 
     def complete(self, result, *, abort=False):
         with self.lock:
             if self.value is not None:
                 return
+            if self._overdue():
+                result, abort = err(TIMEOUT), True
             self.value = result
             transfer, self.transfer = self.transfer, None
+        if self.deadline is not None:
+            self.deadlines.discard(self)
         self.wakeup.remove_on_cancel(self.cancel)
         self.wakeup.notify()
         if transfer is not None and abort:
@@ -232,16 +286,19 @@ class Pending:
     def cancel(self):
         self.complete(err(TERMINATED), abort=True)
 
+    def expire(self):
+        self.complete(err(TIMEOUT), abort=True)
+
     def _receive(self, response):
         try:
-            value = response.result()
-            self.complete(ok(value))
+            result = ok(response.result())
         except HttpFailure as failure:
-            self.complete(err(failure.variant))
+            result = err(failure.variant)
         except (OSError, CancelledError):
-            self.complete(err(TERMINATED))
+            result = err(TERMINATED)
         except Exception:
-            self.complete(err(Case("internal-error")))
+            result = err(Case("internal-error"))
+        self.complete(result)
 
     def start(self, start):
         if self.ready():
@@ -267,8 +324,8 @@ class Pending:
             transfer.response.add_done_callback(self._receive)
 
     def ready(self):
-        if self.deadline is not None and monotonic_ns() >= self.deadline:
-            self.complete(err(Case("HTTP-response-timeout")), abort=True)
+        if self._overdue():
+            self.expire()
         with self.lock:
             return self.value is not None
 
@@ -281,6 +338,7 @@ class Http:
         self.table = host.resources
         self.transport = transport
         self.body_limit = body_limit
+        self.deadlines = ResponseDeadlines()
         self.active_ingress = False
 
     def fields(self, entries=(), *, parent=None, immutable=False):
@@ -480,12 +538,17 @@ class Http:
             lambda: self.host.permits("net", "resolve", "host", name),
             permits_address,
         )
-        pending = Pending(self.host.wakeup, options.first_byte_timeout)
+        pending = Pending(self.host.wakeup, self.deadlines, options.first_byte_timeout)
 
         def send():
             pending.start(lambda: self.transport(destination, self._assemble(message), options))
 
         handle = self.table.add(RESPONSE_FUTURE, FutureValue(pending), release=pending.cancel)
+        try:
+            pending.watch()
+        except Exception:
+            self.table.drop(handle)
+            raise
         if message.body is None or message.body.finished:
             send()
         else:

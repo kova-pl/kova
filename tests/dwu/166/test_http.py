@@ -1,6 +1,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 import unittest
+from unittest.mock import patch
 
 from support import grant, host
 from p2_host.core import Cancelled, Case, Trap, err, ok
@@ -281,6 +282,42 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(http.incoming_handle("127.0.0.1", 8080, request, guest),
                              err(Case("connection-terminated")))
         self.assertEqual(len(vm.resources), 0)
+
+    def test_response_timeout_cancels_without_guest_polling(self):
+        broker = Broker()
+        with host(grant=grant(AUTHORITY), transport=broker.start) as vm:
+            options = vm.http.options()
+            vm.http.option_set("first_byte_timeout", options, 100_000_000)
+            future = vm.http.outgoing_handle(self.request(vm), options).value
+            self.assertEqual(len(broker.calls), 1)
+            self.assertTrue(broker.stopped.wait(2))
+            self.assertEqual(vm.http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
+
+    def test_broker_completion_and_deadline_are_arbitrated_before_polling(self):
+        for arrival in (9, 10, 11):
+            with self.subTest(arrival=arrival):
+                broker = Broker()
+                with host(grant=grant(AUTHORITY), transport=broker.start) as vm:
+                    http = vm.http
+                    now = 0
+                    # Hold the timer callback to exercise the broker completion path.
+                    with (
+                        patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
+                        patch.object(http.deadlines, "add"),
+                    ):
+                        options = http.options()
+                        http.option_set("first_byte_timeout", options, 10)
+                        future = http.outgoing_handle(self.request(vm), options).value
+                        now = arrival
+                        broker.response.set_result(Response(204))
+                        now = 12
+                        result = http.response_get(future)
+                        if arrival < 10:
+                            self.assertEqual(http.message_get("status", result.value.value), 204)
+                            self.assertFalse(broker.stopped.is_set())
+                        else:
+                            self.assertEqual(result, ok(err(Case("HTTP-response-timeout"))))
+                            self.assertTrue(broker.stopped.is_set())
 
     def test_dropped_body_aborts_deferred_request(self):
         broker = Broker()

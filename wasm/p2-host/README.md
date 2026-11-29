@@ -53,7 +53,8 @@ with instantiate(host, Path("guest.wasm").read_bytes()) as guest:
   For egress, configure `Host(transport=...)`. The transport receives a
   `Destination`, a finalized `Request`, and `RequestOptions` after a scoped
   `net.connect` check. The request and response bodies use bounded buffers and
-  the guest accesses them through WASI streams.
+  the guest accesses them through WASI streams. The host enforces the
+  first-byte deadline and cancels overdue broker work while the guest is idle.
 - **Transport contract.** The transport callable starts work without blocking
   and returns a `Transfer` with a `concurrent.futures.Future` of `Response`
   and an idempotent cancellation callback that releases its work. A broker
