@@ -10,10 +10,18 @@ package std.http.mw_concurrency
 
 import std.collections.{Vec}
 import std.http.{HttpErr, HttpRequest, HttpResponse, HttpServeHandler}
+import std.internal.rt.{ManagedRef}
 import std.sync.{Channel, Mutex, SyncErr}
 
 extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "c" fn keel_pool_mgr_create(object_size: usize) -> usize
+extern "c" fn keel_pool_mgr_alloc_raw(pool: usize) -> ManagedRef
+extern "c" fn keel_pool_mgr_validate(pool: usize, slot: ManagedRef) -> bool
+extern "c" fn keel_pool_mgr_destroy(pool: usize) -> bool
+extern "c" fn keel_borrow_read_begin_ref(reference: ManagedRef) -> bool
+extern "c" fn keel_borrow_read_end(address: usize) -> void
+extern "c" fn keel_coro_yield() -> void
 
 pub enum ConcurrencyRejection {
     Saturated,
@@ -122,13 +130,59 @@ fn leave_internal_shield(previous_deadline_ns: u64) -> void {
     unsafe { keel_cancel_shield_leave(previous_deadline_ns) }
 }
 
-// Copies share the permit channel and diagnostic counters. The owner destroys
-// the limiter after every permit and waiting acquirer has returned.
+// The runtime checks the slot generation in its chunk registry before
+// borrowing. A successful borrow keeps teardown from reclaiming the limiter
+// state until the permit operation finishes.
+struct LimiterLiveness {
+    pool: usize,
+    slot: ManagedRef,
+}
+
+impl LimiterLiveness {
+    fn create() -> LimiterLiveness {
+        let pool = unsafe { keel_pool_mgr_create(1) }
+        assert_msg(pool != 0, "concurrency limiter liveness pool allocation failed")
+        let slot = unsafe { keel_pool_mgr_alloc_raw(pool) }
+        if slot.address == 0 {
+            let _ = unsafe { keel_pool_mgr_destroy(pool) }
+            assert_msg(false, "concurrency limiter liveness slot allocation failed")
+        }
+        return LimiterLiveness { pool: pool, slot: slot }
+    }
+
+    fn try_pin(self) -> bool {
+        while !unsafe { keel_borrow_read_begin_ref(self.slot) } {
+            // The registry treats the pool address as an identity and also
+            // checks the generation. A live slot may be at its reader limit.
+            if !unsafe { keel_pool_mgr_validate(self.pool, self.slot) } {
+                return false
+            }
+            unsafe { keel_coro_yield() }
+        }
+        return true
+    }
+
+    fn unpin(self) -> void {
+        unsafe { keel_borrow_read_end(self.slot.address) }
+    }
+
+    fn destroy(self) -> void {
+        // Destruction invalidates the slot atomically with respect to new
+        // borrows and succeeds only once all existing borrows have ended.
+        while !unsafe { keel_pool_mgr_destroy(self.pool) } {
+            unsafe { keel_coro_yield() }
+        }
+    }
+}
+
+// Copies share the permit channel and diagnostic counters. Before destroying
+// the limiter, finish all acquisitions and return every active permit.
 pub struct ConcurrencyLimit {
     limit: i64,
     permits: Channel,
     stats: Mutex[ConcurrencyStats],
     release_state: Mutex[Vec[i64]],
+    liveness: LimiterLiveness,
 }
 
 pub struct Permit {
@@ -139,20 +193,30 @@ pub struct Permit {
 
 impl Permit {
     // Releasing a copied permit more than once still returns one token.
+    // Releasing a copy after limiter destruction is a no-op.
     pub fn release(self) -> void {
         // Cancellation can arrive while the handler runs. Keep the entire
         // release path immune to the sticky task bit, including the
         // idempotence gate and the bounded token return.
         let previous = enter_internal_shield()
         defer leave_internal_shield(previous)
+        if !self.limiter.liveness.try_pin() {
+            return
+        }
+        defer self.limiter.liveness.unpin()
         if self.limiter.release_slot(self.slot, self.generation) {
             self.limiter.return_permit(self.slot)
         }
     }
 
+    // A permit from a destroyed limiter is considered released.
     pub fn is_released(self) -> bool {
         let previous = enter_internal_shield()
         defer leave_internal_shield(previous)
+        if !self.limiter.liveness.try_pin() {
+            return true
+        }
+        defer self.limiter.liveness.unpin()
         return self.limiter.slot_released(self.slot, self.generation)
     }
 }
@@ -192,11 +256,14 @@ impl ConcurrencyLimit {
             canceled: 0,
         })
         errdefer stats.destroy()
+        let liveness = LimiterLiveness.create()
+        errdefer liveness.destroy()
         return ConcurrencyLimit {
             limit: limit,
             permits: permits,
             stats: stats,
             release_state: Mutex[Vec[i64]].create(release_words),
+            liveness: liveness,
         }
     }
 
@@ -408,6 +475,8 @@ impl ConcurrencyLimit {
         let current = self.current_stats()
         assert_msg(current.active == 0, "concurrency limiter destroyed with active permits")
         assert_msg(current.waiters == 0, "concurrency limiter destroyed with active waiters")
+        let liveness = self.liveness
+        liveness.destroy()
         let permits = self.permits
         let stats = self.stats
         let release_state = self.release_state.with_lock(|state: Vec[i64]| {

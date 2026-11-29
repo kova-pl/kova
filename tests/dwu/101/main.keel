@@ -16,7 +16,7 @@ import std.http.mw_concurrency.{
 }
 import std.http.{HttpErr, HttpRequest, HttpResponse}
 import std.io.{Reactor}
-import std.sync.{Channel, Mutex}
+import std.sync.{Channel, Completion, Mutex}
 import std.task.{
     TaskMgr,
     TaskScope,
@@ -137,6 +137,83 @@ fn test_try_acquire_and_idempotent_release() -> void {
     second.release()
     replacement.release()
     require("all permits returned", limit.active_count() == 0)
+}
+
+fn test_returned_permit_after_teardown() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let limit = ConcurrencyLimit.create(1)
+    let permit = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("permit for teardown", false)
+            return
+        },
+    }
+    let copy = permit
+    permit.release()
+    limit.destroy()
+
+    require("returned copy is released after teardown", copy.is_released())
+    copy.release()
+
+    let replacement = ConcurrencyLimit.create(1)
+    let active = match replacement.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("permit for replacement limiter", false)
+            return
+        },
+    }
+    copy.release()
+    require("returned copy stays released after limiter recreation", copy.is_released())
+    require("returned copy leaves replacement permit active", !active.is_released())
+    active.release()
+    replacement.destroy()
+    require("limiter teardown frees bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
+    require("limiter teardown frees handles", unsafe { keel_rt_audit_live_handles() } == handles)
+}
+
+fn test_returned_permit_during_teardown() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    let permit = match limit.try_acquire() {
+        Some(value) => value,
+        None => {
+            require("permit for concurrent teardown", false)
+            return
+        },
+    }
+    let copy = permit
+    permit.release()
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let destroyed = Completion.create()
+    defer destroyed.destroy()
+
+    match scope.spawn(move || {
+        require("copy starts released", copy.is_released())
+        started.complete()
+        let mut attempts = 0
+        while attempts < 256 {
+            copy.release()
+            require("copy stays released during teardown", copy.is_released())
+            attempts += 1
+        }
+        require("worker observes completed teardown", destroyed.wait() == Ok(void))
+        copy.release()
+        require("copy stays released after concurrent teardown", copy.is_released())
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("spawn permit teardown worker", false) },
+    }
+    require("permit teardown worker started", started.wait() == Ok(void))
+    limit.destroy()
+    destroyed.complete()
+    require("permit teardown worker joined", scope.join() == 0)
 }
 
 fn test_http_success_error_and_rejection() -> void {
@@ -738,6 +815,8 @@ fn test_ambient_cancellation_returns_permit() -> void {
 
 fn main() -> i64 {
     test_try_acquire_and_idempotent_release()
+    test_returned_permit_after_teardown()
+    test_returned_permit_during_teardown()
     test_http_success_error_and_rejection()
     test_repeated_admissions_do_not_leak_release_state()
     test_expired_outer_shield_returns_permit()
