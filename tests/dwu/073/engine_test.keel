@@ -38,6 +38,7 @@ import std.http.h2_connection.{
     H2Settings,
     H2StreamState,
     H2Window,
+    append_byte_string,
     append_bytes,
     append_frame_header,
     destroy_events,
@@ -1686,6 +1687,41 @@ fn test_priority_frame_size() -> Result[void, H2Error] {
     return Ok(void)
 }
 
+fn test_idle_priority_frame_size() -> Result[void, H2Error] {
+    for length in [4, 16385] {
+        let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+        defer client.destroy()
+        defer server.destroy()
+        let wire = Bytes.with_capacity(9 + 4) catch |_| { return Err(h2_out_of_memory()) }
+        defer wire.destroy()
+        try append_frame_header(wire, length, H2_FRAME_PRIORITY, 0, 1)
+        // An oversized frame can be rejected as soon as its header arrives.
+        if length == 4 {
+            try append_byte_string(wire, ByteString.from_str("abcd"))
+        }
+        match server.feed(wire) {
+            Err(error) => require_eq("idle PRIORITY error code", error.code, H2_FRAME_SIZE_ERROR),
+            Ok(events) => {
+                destroy_events(events)
+                require("invalid idle PRIORITY rejected", false)
+            },
+        }
+        require("PRIORITY leaves stream idle", server.stream_state(1) == None)
+        let output = try server.take_output()
+        defer output.destroy()
+        let mut reader = Wire { bytes: output, offset: 0 }
+        let goaway = reader.next_frame() orelse { require(
+            "idle PRIORITY sends GOAWAY",
+            false,
+        ); return Ok(void) }
+        defer goaway.destroy()
+        require_eq("idle PRIORITY GOAWAY kind", goaway.kind, H2_FRAME_GOAWAY)
+        require_eq("idle PRIORITY GOAWAY code", u32_at(goaway.payload, 4), H2_FRAME_SIZE_ERROR)
+        require_eq("idle PRIORITY queues only GOAWAY", reader.offset, output.len())
+    }
+    return Ok(void)
+}
+
 fn test_receive_flow_control() -> void {
     let mut config = H2ConnectionConfig.defaults(H2Role.Server)
     config.local_settings = config.local_settings.with_initial_window_size(100)
@@ -2319,6 +2355,7 @@ fn main() -> void {
     test_frame_and_stream_id_errors()
     test_idle_data()
     test_priority_frame_size() catch |_| { require("stream-scoped PRIORITY exchange", false) }
+    test_idle_priority_frame_size() catch |_| { require("idle PRIORITY exchange", false) }
     test_receive_flow_control()
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     let retirement_memory = ArenaMgr.create(4 * 1024 * 1024)

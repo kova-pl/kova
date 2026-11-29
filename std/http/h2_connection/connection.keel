@@ -568,13 +568,14 @@ impl H2Connection {
                     return Ok(events)
                 },
             }
-            // PRIORITY carries no connection-wide state. Its length errors
-            // are stream-scoped, including lengths above the negotiated limit.
+            // An active stream can receive a PRIORITY length error even
+            // when the frame exceeds the negotiated limit.
             if frame_header.length > self.acknowledged_local_settings.max_frame_size &&
-            (frame_header.kind != H2_FRAME_PRIORITY || frame_header.stream_id == 0) {
-                destroy_events(events)
-                return self.terminate(h2_frame_size_error(0))
-            }
+            (frame_header.kind != H2_FRAME_PRIORITY ||
+                self.find_stream(frame_header.stream_id) == None) {
+                    destroy_events(events)
+                    return self.terminate(h2_frame_size_error(0))
+                }
             if self.continuation_active && frame_header.kind != H2_FRAME_CONTINUATION {
                 destroy_events(events)
                 return self.terminate(h2_protocol_error(frame_header.stream_id))
@@ -638,7 +639,10 @@ impl H2Connection {
                 if let Some(index) = self.find_stream(header.stream_id) {
                     return self.fail_stream(index, H2_FRAME_SIZE_ERROR)
                 }
-                return self.queue_stream_reset(header.stream_id, H2_FRAME_SIZE_ERROR)
+                if !self.closed_stream_id(header.stream_id) {
+                    // RFC 9113 section 6.4 forbids RST_STREAM on idle streams.
+                    return Err(h2_frame_size_error(0))
+                }
             }
             return Ok(void)
         }
