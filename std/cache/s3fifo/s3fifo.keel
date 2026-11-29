@@ -1,0 +1,298 @@
+//! Byte-weighted S3-FIFO with sharded lookups and global eviction budgets.
+
+package std.collections
+
+import std.collections.{HashKey, HashMap, Vec, VecDeque}
+import std.sync.{CoMutex}
+
+struct Resident[V] {
+    value: V,
+    weight: i64,
+    hits: i64,
+}
+
+struct ResidentKey[K] {
+    key: K,
+    hash: i64,
+}
+
+struct CacheShard[K, V] {
+    gate: CoMutex,
+    entries: HashMap[K, Resident[V]],
+}
+
+impl[K: HashKey, V] CacheShard[K, V] {
+    fn get(self, key: K) -> Option[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.hit(key)
+    }
+
+    // Caller holds the shard gate. Hits change only the capped frequency.
+    fn hit(self, key: K) -> Option[V] {
+        let mut entry = self.entries.get(key) orelse { return None }
+        if entry.hits < 3 {
+            entry.hits += 1
+            let _ = self.entries.insert(key, entry)
+        }
+        return Some(entry.value)
+    }
+}
+
+pub struct CacheUsage {
+    pub entries: i64,
+    pub bytes: i64,
+}
+
+struct ByteCounts {
+    total: i64,
+    small: i64,
+}
+
+struct EvictionPolicy[K] {
+    gate: CoMutex,
+    small: VecDeque,
+    main: VecDeque,
+    keys: Vec[Option[ResidentKey[K]]],
+    free: VecDeque,
+    ghost: VecDeque,
+    history: HashSet[i64],
+    counts: Vec[ByteCounts],
+}
+
+impl[K] EvictionPolicy[K] {
+    fn remember(self, hash: i64, capacity: i64) -> void {
+        if self.history.contains(hash) { return }
+        let mut ghost = self.ghost
+        if ghost.len() == capacity {
+            let oldest = ghost.pop_front() orelse { return }
+            let _ = self.history.remove(oldest)
+        }
+        let _ = self.history.insert(hash)
+        ghost.push_back(hash)
+    }
+
+    fn enqueue(self, key: ResidentKey[K], to_main: bool) -> void {
+        let mut free = self.free
+        let slot = free.pop_front() orelse {
+            self.keys.push(None)
+            self.keys.len() - 1
+        }
+        let _ = self.keys.set(slot, Some(key))
+        let mut queue = if to_main { self.main } else { self.small }
+        queue.push_back(slot)
+    }
+
+    fn clear_slot(self, slot: i64) -> void {
+        let _ = self.keys.set(slot, None)
+        let mut free = self.free
+        free.push_back(slot)
+    }
+
+    fn destroy(self) -> void {
+        let gate = self.gate
+        let small = self.small
+        let main = self.main
+        let keys = self.keys
+        let free = self.free
+        let ghost = self.ghost
+        let history = self.history
+        let counts = self.counts
+        small.destroy()
+        main.destroy()
+        keys.destroy()
+        free.destroy()
+        ghost.destroy()
+        history.destroy()
+        counts.destroy()
+        gate.destroy()
+    }
+}
+
+// Construct outside an arena scope. Copies share storage. Destroy once, after
+// all users have joined. Keys and values are shallow copies and must be
+// shareable and live for as long as the cache and its callers use them.
+// HashKey implementations must be stable and must not re-enter the cache.
+pub struct S3FifoCache[K, V] {
+    shards: Vec[CacheShard[K, V]],
+    policy: EvictionPolicy[K],
+    max_bytes: i64,
+    max_entries: i64,
+    weigher: fn(K, V) -> u32,
+}
+
+impl[K: HashKey, V] S3FifoCache[K, V] {
+    pub fn create(max_bytes: i64, max_entries: i64, weigher: fn(K, V) -> u32) -> S3FifoCache[K, V] {
+        assert_msg(max_bytes >= 0 && max_entries >= 0, "cache limits must be nonnegative")
+        let history = HashSet[i64].create()
+        assert_msg(!history.is_arena_backed(), "create S3FifoCache outside a memory scope")
+        let shard_count = 16
+        let shards = Vec[CacheShard[K, V]].with_capacity(shard_count)
+        let mut i = 0
+        while i < shard_count {
+            shards.push(CacheShard[K, V] {
+                gate: CoMutex.create(), entries: HashMap[K, Resident[V]].create(),
+            })
+            i += 1
+        }
+        let counts = Vec[ByteCounts].with_capacity(1)
+        counts.push(ByteCounts { total: 0, small: 0 })
+        let policy = EvictionPolicy[K] {
+            gate: CoMutex.create(),
+            small: VecDeque.create(), main: VecDeque.create(),
+            keys: Vec[Option[ResidentKey[K]]].create(), free: VecDeque.create(),
+            ghost: VecDeque.create(), history: history, counts: counts,
+        }
+        return S3FifoCache[K, V] {
+            shards: shards, policy: policy, max_bytes: max_bytes, max_entries: max_entries,
+            weigher: weigher,
+        }
+    }
+
+    fn hash(self, key: K) -> i64 {
+        return unsafe { keel_collection_mix_hash(key.hash()) }
+    }
+
+    fn shard(self, hash: i64) -> CacheShard[K, V] {
+        return self.shards.index_get(hash & (self.shards.len() - 1))
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        return self.shard(self.hash(key)).get(key)
+    }
+
+    pub fn usage(self) -> CacheUsage {
+        let policy = self.policy
+        policy.gate.lock()
+        defer policy.gate.unlock()
+        return CacheUsage {
+            entries: policy.small.len() + policy.main.len(),
+            bytes: policy.counts.index_get(0).total,
+        }
+    }
+
+    // Return an existing value or admit the supplied one if it fits. The
+    // weigher runs outside both the eviction gate and the shard gates.
+    pub fn get_or_insert(self, key: K, value: V) -> V {
+        if let Some(existing) = self.get(key) { return existing }
+        let weight = self.weigher(key, value) as i64
+        return self.admit(key, self.hash(key), value, weight)
+    }
+
+    fn admit(self, key: K, hash: i64, value: V, weight: i64) -> V {
+        let policy = self.policy
+        policy.gate.lock()
+        defer policy.gate.unlock()
+
+        let shard = self.shard(hash)
+        if let Some(existing) = shard.get(key) { return existing }
+        if self.max_entries == 0 || weight > self.max_bytes { return value }
+
+        let mut counts = policy.counts.index_get(0)
+        let to_main = policy.history.contains(hash)
+        let small_entries = if self.max_entries < 10 { 1 } else { self.max_entries / 10 }
+        let small_bytes = if self.max_bytes < 10 { 1 } else { self.max_bytes / 10 }
+        while policy.small.len() + policy.main.len() >= self.max_entries ||
+              counts.total > self.max_bytes - weight {
+            if !policy.small.is_empty() &&
+               (policy.main.is_empty() || policy.small.len() >= small_entries || counts.small >= small_bytes) {
+                let drained = self.drain_small()
+                counts.small -= drained.weight
+                if drained.evicted { counts.total -= drained.weight }
+            } else {
+                counts.total -= self.evict_main()
+            }
+        }
+
+        policy.enqueue(ResidentKey[K] { key: key, hash: hash }, to_main)
+        if !to_main { counts.small += weight }
+        counts.total += weight
+        let _ = policy.counts.set(0, counts)
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0 })
+        return value
+    }
+
+    fn drain_small(self) -> EvictionStep {
+        let mut small = self.policy.small
+        let slot = small.pop_front() orelse -1
+        let key = self.policy.keys.index_get(slot) orelse {
+            assert_msg(false, "missing S3-FIFO Small entry")
+            return EvictionStep { weight: 0, evicted: false }
+        }
+        let shard = self.shard(key.hash)
+        let drained = self.drain_resident(shard, key.key, true, false)
+        if drained.evicted {
+            self.policy.clear_slot(slot)
+            self.policy.remember(key.hash, self.max_entries)
+        } else {
+            let mut main = self.policy.main
+            main.push_back(slot)
+        }
+        return drained
+    }
+
+    fn evict_main(self) -> i64 {
+        let mut main = self.policy.main
+        let length = main.len()
+        let mut pass = 0
+        let mut visited = 0
+        while true {
+            let slot = main.pop_front() orelse -1
+            let key = self.policy.keys.index_get(slot) orelse {
+                assert_msg(false, "missing S3-FIFO Main entry")
+                return 0
+            }
+            let drained = self.drain_resident(self.shard(key.hash), key.key, false, pass >= 3)
+            if drained.evicted {
+                self.policy.clear_slot(slot)
+                return drained.weight
+            }
+            main.push_back(slot)
+            visited += 1
+            if visited == length {
+                // Concurrent hits can replenish a counter between passes.
+                // Bound the scan so admission always makes progress.
+                visited = 0
+                pass += 1
+            }
+        }
+        return 0
+    }
+
+    fn drain_resident(self, shard: CacheShard[K, V], key: K, small: bool, force: bool) -> EvictionStep {
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let mut entry = shard.entries.index_get(key)
+        let keep = !force && (if small { entry.hits > 1 } else { entry.hits > 0 })
+        if keep {
+            entry.hits = if small { 0 } else { entry.hits - 1 }
+            let _ = shard.entries.insert(key, entry)
+        } else {
+            let _ = shard.entries.remove(key)
+        }
+        return EvictionStep { weight: entry.weight, evicted: !keep }
+    }
+
+    pub fn destroy(self) -> void {
+        let shards = self.shards
+        let policy = self.policy
+        let mut i = 0
+        while i < shards.len() {
+            let shard = shards.index_get(i)
+            let entries = shard.entries
+            let gate = shard.gate
+            entries.destroy()
+            gate.destroy()
+            i += 1
+        }
+        shards.destroy()
+        policy.destroy()
+    }
+}
+
+struct EvictionStep {
+    weight: i64,
+    evicted: bool,
+}
