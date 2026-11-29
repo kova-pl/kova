@@ -10,6 +10,7 @@ package std.rpc.core
 
 import std.bytes.{Bytes}
 import std.collections.{Deque, HashMap}
+import std.math.{min_i64}
 import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback}
 import std.sync.{Channel, CoMutex, Completion, SyncErr}
@@ -22,8 +23,11 @@ extern "c" fn keel_task_current_exec() -> i64
 extern "c" fn keel_exec_retain(task: i64) -> void
 extern "c" fn keel_task_cancel_exec(task: i64) -> void
 extern "c" fn keel_exec_release(task: i64) -> void
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 const RPC_READ_CHUNK_BYTES: i64 = 4096
+const RPC_FIRST_WRITE_WAIT_NS: i64 = 50000000
 
 const RPC_CALL_WAITING: i64 = 0
 const RPC_CALL_RESPONSE: i64 = 1
@@ -1444,22 +1448,10 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                 let mut offset = 0
                 let mut failed = false
                 while offset < data.len() {
-                    let total = data.len()
-                    let chunk = if offset == 0 {
-                        data
-                    } else {
-                        data.slice(offset, total) catch |_| {
-                            failed = true
-                            break
-                        }
-                    }
-                    let result = writer.send_bytes_until(chunk, deadline_ns)
-                    if offset > 0 {
-                        chunk.destroy()
-                    }
-                    let sent = match result {
-                        Ok(count) => count,
-                        Err(TcpHalfErr.TimedOut) => {
+                    let mut wait_until = 0
+                    if deadline_ns != 0 {
+                        let now = monotonic_now_ns()
+                        if now >= deadline_ns {
                             data.destroy()
                             data = server_encode_deadline(address, reply.release_id) catch |error| {
                                 server_stop_transport(address, error, scope)
@@ -1472,8 +1464,48 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             address.gate.unlock()
                             deadline_ns = 0
                             continue
-                        },
-                        Err(_) => {
+                        }
+                        // A shield supplies the reactor's write deadline. Bound
+                        // each wait so session cancellation is checked between waits.
+                        wait_until = now + min_i64(deadline_ns - now, RPC_FIRST_WRITE_WAIT_NS)
+                    }
+                    let total = data.len()
+                    let chunk = if offset == 0 {
+                        data
+                    } else {
+                        data.slice(offset, total) catch |_| {
+                            failed = true
+                            break
+                        }
+                    }
+                    let result = if wait_until == 0 {
+                        writer.send_bytes(chunk)
+                    } else {
+                        if is_canceled() {
+                            failed = true
+                            break
+                        }
+                        let remaining = wait_until - monotonic_now_ns()
+                        if remaining <= 0 {
+                            continue
+                        }
+                        let previous = unsafe { keel_cancel_shield_enter(remaining as u64) }
+                        defer { unsafe { keel_cancel_shield_leave(previous) } }
+                        if monotonic_now_ns() >= deadline_ns {
+                            continue
+                        }
+                        writer.send_bytes(chunk)
+                    }
+                    if offset > 0 {
+                        chunk.destroy()
+                    }
+                    let sent = match result {
+                        Ok(count) => count,
+                        Err(error) => {
+                            if error == TcpHalfErr.IoFailed && wait_until != 0 &&
+                            monotonic_now_ns() >= wait_until {
+                                continue
+                            }
                             failed = true
                             break
                         },

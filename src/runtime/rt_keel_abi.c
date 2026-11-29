@@ -1,5 +1,4 @@
 #include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_audit_internal.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
@@ -769,11 +768,8 @@ void keel_sync_sem_destroy(int64_t semaphore) {
 }
 
 int64_t keel_sync_completion_create(void) {
-    keel_completion_t* completion = keel_rt_audit_malloc(sizeof(*completion));
-    if (completion) {
-        keel_completion_init(completion);
-        keel_rt_audit_change_handles(1);
-    }
+    keel_completion_t* completion = malloc(sizeof(*completion));
+    if (completion) keel_completion_init(completion);
     return (int64_t)(intptr_t)completion;
 }
 
@@ -787,10 +783,8 @@ int64_t keel_sync_completion_wait(int64_t completion) {
 }
 
 void keel_sync_completion_destroy(int64_t completion) {
-    if (!completion) return;
     unshare_sync_handle(completion, KEEL_SYNC_SHARE_COMPLETION);
-    keel_rt_audit_free((void*)(intptr_t)completion, sizeof(keel_completion_t));
-    keel_rt_audit_change_handles(-1);
+    free((void*)(intptr_t)completion);
 }
 
 int64_t keel_io_reactor_create(void) {
