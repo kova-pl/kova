@@ -108,6 +108,20 @@ fn permit_released_word(slot: i64) -> i64 {
     return slot * 2 + 1
 }
 
+// `with_cancel_shield` keeps an inherited deadline. Internal limiter state
+// must remain reachable after an outer shield expires, so install a fresh,
+// deadline-free shield at the new depth and restore the caller on leave.
+fn enter_internal_shield() -> u64 {
+    let previous = unsafe { keel_cancel_shield_enter(0) }
+    let _ = unsafe { keel_cancel_shield_enter(0) }
+    unsafe { keel_cancel_shield_leave(0) }
+    return previous
+}
+
+fn leave_internal_shield(previous_deadline_ns: u64) -> void {
+    unsafe { keel_cancel_shield_leave(previous_deadline_ns) }
+}
+
 // Copies share the permit channel and diagnostic counters. The owner destroys
 // the limiter after every permit and waiting acquirer has returned.
 pub struct ConcurrencyLimit {
@@ -129,16 +143,16 @@ impl Permit {
         // Cancellation can arrive while the handler runs. Keep the entire
         // release path immune to the sticky task bit, including the
         // idempotence gate and the bounded token return.
-        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
-        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         if self.limiter.release_slot(self.slot, self.generation) {
             self.limiter.return_permit(self.slot)
         }
     }
 
     pub fn is_released(self) -> bool {
-        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
-        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         return self.limiter.slot_released(self.slot, self.generation)
     }
 }
@@ -206,14 +220,14 @@ impl ConcurrencyLimit {
     }
 
     fn update_stats(self, change: fn(ConcurrencyStats) -> ConcurrencyStats) -> void {
-        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
-        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         let _ = self.stats.update(change)
     }
 
     fn current_stats(self) -> ConcurrencyStats {
-        let previous = unsafe { keel_cancel_shield_enter(~ (0 as u64)) }
-        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         return self.stats.get()
     }
 
@@ -380,6 +394,8 @@ impl ConcurrencyLimit {
     }
 
     pub fn destroy(self) -> void {
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         let current = self.current_stats()
         assert_msg(current.active == 0, "concurrency limiter destroyed with active permits")
         assert_msg(current.waiters == 0, "concurrency limiter destroyed with active waiters")

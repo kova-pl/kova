@@ -17,7 +17,13 @@ import std.http.mw_concurrency.{
 import std.http.{HttpErr, HttpRequest, HttpResponse}
 import std.io.{Reactor}
 import std.sync.{Channel, Mutex}
-import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.task.{
+    TaskMgr,
+    TaskScope,
+    cancel_current,
+    monotonic_now_ns,
+    with_cancel_shield,
+}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -249,6 +255,56 @@ fn test_repeated_admissions_do_not_leak_release_state() -> void {
         "repeated admissions do not leak release handles",
         unsafe { keel_rt_audit_live_handles() } == handles,
     )
+}
+
+fn test_expired_outer_shield_returns_permit() -> void {
+    let limit = ConcurrencyLimit.create(1)
+    defer limit.destroy()
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+    let status = Mutex[i64].create(0)
+    defer status.destroy()
+    let request = test_request()
+
+    match scope.spawn(move || {
+        let result = with_cancel_shield[Result[HttpResponse, HttpErr]](50, move || {
+            return limit.handle_rejecting(request, |_request| {
+                let deadline = monotonic_now_ns() + 100000000
+                while monotonic_now_ns() < deadline {}
+                return Ok(HttpResponse.ok("late"))
+            },
+            )
+        },
+        )
+        match result {
+            Ok(response) => {
+                status.set(response.status)
+            },
+            Err(_) => {
+                status.set(-1)
+            },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn expired-shield worker", false)
+        },
+    }
+
+    require("expired-shield worker joined", scope.join() == 0)
+    require("expired-shield handler completed", status.get() == 200)
+    require("expired-shield release returned permit", limit.active_count() == 0)
+    let replacement = limit.try_acquire()
+    match replacement {
+        Some(permit) => {
+            permit.release()
+        },
+        None => {
+            require("expired-shield capacity is reusable", false)
+        },
+    }
 }
 
 fn test_concurrent_saturation() -> void {
@@ -644,6 +700,7 @@ fn main() -> i64 {
     test_try_acquire_and_idempotent_release()
     test_http_success_error_and_rejection()
     test_repeated_admissions_do_not_leak_release_state()
+    test_expired_outer_shield_returns_permit()
     test_concurrent_saturation()
     test_backpressure_releases_capacity()
     test_http_waiting_policy()

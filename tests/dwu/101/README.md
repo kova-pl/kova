@@ -19,6 +19,7 @@ idempotent, and both HTTP entry points hold the permit with `defer`.
 - concurrent holder saturation with a 429 response;
 - blocking backpressure waking when capacity returns;
 - cancellation while waiting for a permit;
+- permit return after an outer cancellation shield deadline expires;
 - permit return after arithmetic traps, panics and request cancellation;
 - idempotent permit release and balanced limiter counters.
 
