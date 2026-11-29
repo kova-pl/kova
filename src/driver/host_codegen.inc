@@ -406,7 +406,7 @@ void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
 // The Stage-1 snapshot describes the same inputs as KIR, including the resolved import paths.
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
                         const ProjectImportContext& project, std::string_view kir,
-                        const WasmSplitBuild* split) {
+                        const WasmSplitBuild* split, std::string_view stage1_snapshot) {
     if (kir.empty()) {
         const auto compiler = wasm_stage1_compiler();
         const auto opt = opts.opt_level == build::opt_size ? "s" : opts.opt_level == build::opt_min_size ? "z" :
@@ -423,7 +423,8 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
         return static_cast<int>(keel_backend_run(compiler.c_str(), argv.data(), argv.size()));
     }
 
-    const auto snapshot = analyze_with_stage1(opts.input_path, overlay, false);
+    const auto snapshot = stage1_snapshot.empty() ? analyze_with_stage1(opts.input_path, overlay, false)
+                                                  : parse_stage1_snapshot(stage1_snapshot);
     if (!snapshot || snapshot->files.empty()) throw std::runtime_error("cannot resolve Stage-1 WASM package graph");
     const auto input = fs::weakly_canonical(fs::absolute(opts.input_path));
     const auto resolve = [&](const fs::path& path) { return fs::weakly_canonical(input.parent_path() / path); };

@@ -3833,64 +3833,58 @@ extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan
     return !project.wasm_split ? 1 : dry_run ? -1 : 0;
 }
 
-extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, const char* target,
-                                         int64_t opt_level, const char* output, int64_t emit,
-                                         const char* manifest, const char* base_url, int64_t wasm_debug,
-                                         const char* stage1_kir) {
-    Options options;
-    options.command = emit ? Options::Command::Build : Options::Command::Check;
-    options.input_path = input;
-    options.target_triple = target;
-    options.opt_level = static_cast<int>(opt_level);
-    options.wasm_static_manifest = manifest;
-    options.wasm_base_url = base_url;
-    options.wasm_debug = wasm_debug != 0;
-    if (*output) {
-        options.output_path = output;
-        options.output_specified = true;
-    }
-    const auto& project = host_project(handle);
-    if (options.target_triple != wasm32_target_triple) {
-        std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
-        return 2;
-    }
-    if (!options.wasm_base_url.empty() && options.wasm_static_manifest.empty()) {
-        std::cerr << "--wasm-base-url requires a manifest\n";
-        return 2;
-    }
+extern "C" int64_t keel_host_build_wasm_package(int64_t handle, const char* input, const char* target,
+    int64_t opt_level, const char* output, int64_t emit, const char* manifest, const char* base_url,
+    int64_t wasm_debug, const char* kir, const char* snapshot, int64_t trace, const char* keep_object,
+    const char* libraries) {
     try {
-        if (!stage1_kir || !*stage1_kir) throw std::runtime_error("missing Stage-1 KIR for layered WASM");
-        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, stage1_kir,
-                                  project.wasm_split ? &*project.wasm_split : nullptr);
+        Options options;
+        options.command = emit ? Options::Command::Build : Options::Command::Check;
+        options.input_path = input;
+        options.target_triple = target;
+        options.opt_level = static_cast<int>(opt_level);
+        options.output_path = output;
+        options.output_specified = *output != '\0';
+        options.wasm_static_manifest = manifest;
+        options.wasm_base_url = base_url;
+        options.wasm_debug = wasm_debug != 0;
+        options.wasm_trace = trace != 0;
+        options.keep_object = keep_object;
+        std::istringstream input_libraries(libraries);
+        for (std::string library; std::getline(input_libraries, library);)
+            if (!library.empty()) options.extra_libs.push_back(std::move(library));
+
+        const auto& project = host_project(handle);
+        if (!kir || !*kir) throw std::runtime_error("missing Stage-1 KIR for WASM packaging");
+        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir,
+                                  !trace && project.wasm_split ? &*project.wasm_split : nullptr, snapshot);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
 }
 
-extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
-                                        int64_t opt_level, const char* output, const char* keep_object,
-                                        int64_t wasm_debug, const char* libraries, const char* kir) {
-    Options options;
-    options.command = Options::Command::Build;
-    options.wasm_trace = true;
-    options.input_path = input;
-    options.target_triple = target;
-    options.opt_level = static_cast<int>(opt_level);
-    options.output_path = output;
-    options.output_specified = true;
-    options.keep_object = keep_object;
-    options.wasm_debug = wasm_debug != 0;
-    std::istringstream input_libraries(libraries);
-    for (std::string library; std::getline(input_libraries, library);)
-        if (!library.empty()) options.extra_libs.push_back(std::move(library));
-    const auto& project = host_project(handle);
-    try {
-        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir);
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 1;
+// These entry points remain available to the checked-in bootstrap KIR.
+extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, const char* target,
+    int64_t opt_level, const char* output, int64_t emit, const char* manifest, const char* base_url,
+    int64_t wasm_debug, const char* kir) {
+    if (std::string_view(target) != wasm32_target_triple) {
+        std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
+        return 2;
     }
+    if (*base_url && !*manifest) {
+        std::cerr << "--wasm-base-url requires a manifest\n";
+        return 2;
+    }
+    return keel_host_build_wasm_package(handle, input, target, opt_level, output, emit, manifest, base_url,
+                                       wasm_debug, kir, "", 0, "", "");
+}
+
+extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
+    int64_t opt_level, const char* output, const char* keep_object, int64_t wasm_debug,
+    const char* libraries, const char* kir) {
+    return keel_host_build_wasm_package(handle, input, target, opt_level, output, 1, "", "",
+                                       wasm_debug, kir, "", 1, keep_object, libraries);
 }
 
 extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,

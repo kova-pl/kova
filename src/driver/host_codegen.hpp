@@ -82,7 +82,8 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error);
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay, const ProjectImportContext& project,
-                        std::string_view kir, const WasmSplitBuild* split = nullptr);
+                        std::string_view kir, const WasmSplitBuild* split = nullptr,
+                        std::string_view stage1_snapshot = {});
 
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
