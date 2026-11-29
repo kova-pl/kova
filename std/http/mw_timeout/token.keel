@@ -1,0 +1,60 @@
+//! Sticky request cancellation for timeout middleware.
+
+package std.http.mw_timeout
+
+import std.sync.{Mutex, Once}
+
+// Copies share one publication gate and reason cell. The owner destroys the
+// token once after every handler and borrowed copy has stopped using it.
+pub struct TimeoutToken {
+    published: Once,
+    reason: Mutex[i64],
+}
+
+impl TimeoutToken {
+    pub fn create() -> TimeoutToken {
+        return TimeoutToken {
+            published: Once.create(),
+            reason: Mutex[i64].create(0),
+        }
+    }
+
+    // Returns true only for the first cancellation. Later calls leave the
+    // original reason unchanged.
+    pub fn cancel(self, reason: i64) -> bool {
+        let published = self.published
+        let cell = self.reason
+        return published.call_once(|| {
+            cell.set(reason)
+        })
+    }
+
+    pub fn cancel_default(self) -> bool {
+        return self.cancel(0)
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return self.published.is_done()
+    }
+
+    pub fn canceled_reason(self) -> Option[i64] {
+        if !self.is_canceled() {
+            return None
+        }
+        return Some(self.reason.get())
+    }
+
+    pub fn reason(self) -> i64 {
+        return match self.canceled_reason() {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let published = self.published
+        let reason = self.reason
+        published.destroy()
+        reason.destroy()
+    }
+}

@@ -1,0 +1,289 @@
+//! Deterministic HTTP request deadline enforcement.
+//!
+//! The middleware injects an absolute deadline and a sticky cancellation token
+//! into the handler, then samples the injected clock again after handler
+//! cleanup. A handler that outlives its deadline cannot publish a successful
+//! response: its result is discarded, the token is canceled, and a 504
+//! response is returned.
+
+package std.http.mw_timeout
+
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.task.{is_canceled}
+
+import clock
+import token
+
+// Timeout cancellation uses a reserved reason so the middleware can
+// distinguish its own deadline cancellation from caller cancellation.
+pub const TIMEOUT_CANCEL_REASON: i64 = -100
+pub const AMBIENT_CANCEL_REASON: i64 = -1
+pub const TIMEOUT_STATUS: i64 = 504
+
+pub struct TimeoutConfig {
+    timeout_ns: i64,
+    clock: Clock,
+}
+
+impl TimeoutConfig {
+    // Zero disables the deadline. Positive values are relative to the instant
+    // sampled when a request enters the middleware.
+    pub fn create(timeout_ns: i64) -> TimeoutConfig {
+        assert_msg(timeout_ns >= 0, "HTTP timeout must be nonnegative")
+        return TimeoutConfig { timeout_ns: timeout_ns, clock: Clock.monotonic() }
+    }
+
+    pub fn with_clock(timeout_ns: i64, clock: Clock) -> TimeoutConfig {
+        assert_msg(timeout_ns >= 0, "HTTP timeout must be nonnegative")
+        return TimeoutConfig { timeout_ns: timeout_ns, clock: clock }
+    }
+
+    pub fn timeout_ns(self) -> i64 {
+        return self.timeout_ns
+    }
+
+    pub fn clock(self) -> Clock {
+        return self.clock
+    }
+
+    pub fn deadline_from(self, now_ns: i64) -> i64 {
+        if self.timeout_ns == 0 {
+            return 0
+        }
+        if now_ns > 0 && self.timeout_ns > 9223372036854775807 - now_ns {
+            return 9223372036854775807
+        }
+        return now_ns + self.timeout_ns
+    }
+}
+
+// The deadline view passed to an HTTP handler. `expired` lets cooperative
+// handlers stop before doing more work, while `cancel` lets them publish a
+// handler-specific cancellation reason.
+pub struct TimeoutRequest {
+    pub request: HttpRequest,
+    pub deadline_ns: i64,
+    clock: Clock,
+    token: TimeoutToken,
+}
+
+impl TimeoutRequest {
+    pub fn now_ns(self) -> i64 {
+        return self.clock.now_ns()
+    }
+
+    pub fn expired(self) -> bool {
+        if self.deadline_ns == 0 {
+            return false
+        }
+        return self.clock.now_ns() >= self.deadline_ns
+    }
+
+    pub fn remaining_ns(self) -> i64 {
+        if self.deadline_ns == 0 {
+            return 9223372036854775807
+        }
+        let remaining = self.deadline_ns - self.clock.now_ns()
+        return if remaining > 0 { remaining } else { 0 }
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return self.token.is_canceled()
+    }
+
+    pub fn canceled_reason(self) -> Option[i64] {
+        return self.token.canceled_reason()
+    }
+
+    // The middleware owns the token. Background work must not retain this copy
+    // beyond the handler's return.
+    pub fn token(self) -> TimeoutToken {
+        return self.token
+    }
+
+    pub fn cancel(self, reason: i64) -> bool {
+        return self.token.cancel(reason)
+    }
+}
+
+pub type TimeoutHandler = fn(TimeoutRequest) -> Result[HttpResponse, HttpErr]
+
+pub enum TimeoutOutcome {
+    Completed(HttpResponse),
+    TimedOut(HttpResponse),
+    Canceled(i64),
+    HandlerFailed(HttpErr),
+}
+
+impl TimeoutOutcome {
+    pub fn is_completed(self) -> bool {
+        return match self {
+            TimeoutOutcome.Completed(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_timed_out(self) -> bool {
+        return match self {
+            TimeoutOutcome.TimedOut(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return match self {
+            TimeoutOutcome.Canceled(_) => true,
+            _ => false,
+        }
+    }
+
+    // Completed and timeout outcomes carry a response. Cancellation and handler
+    // failures deliberately do not, so callers cannot mistake them for a normal
+    // reply.
+    pub fn response(self) -> Option[HttpResponse] {
+        return match self {
+            TimeoutOutcome.Completed(response) => Some(response),
+            TimeoutOutcome.TimedOut(response) => Some(response),
+            _ => None,
+        }
+    }
+}
+
+pub fn timeout_response() -> HttpResponse {
+    return HttpResponse {
+        status: TIMEOUT_STATUS,
+        content_type: "text/plain; charset=utf-8",
+        body: "Gateway Timeout",
+    }
+}
+
+pub struct TimeoutMiddleware {
+    config: TimeoutConfig,
+}
+
+impl TimeoutMiddleware {
+    pub fn create(timeout_ns: i64) -> TimeoutMiddleware {
+        return TimeoutMiddleware { config: TimeoutConfig.create(timeout_ns) }
+    }
+
+    pub fn with_clock(timeout_ns: i64, clock: Clock) -> TimeoutMiddleware {
+        return TimeoutMiddleware { config: TimeoutConfig.with_clock(timeout_ns, clock) }
+    }
+
+    pub fn config(self) -> TimeoutConfig {
+        return self.config
+    }
+
+    // Convenience entry point for requests without an external cancellation
+    // source. The middleware still supplies the handler its deadline token.
+    pub fn handle(self, request: HttpRequest, handler: TimeoutHandler) -> TimeoutOutcome {
+        let caller = TimeoutToken.create()
+        defer caller.destroy()
+        return self.handle_cancelable(request, caller, handler)
+    }
+
+    // `caller` is a borrowed cancellation source. The caller keeps ownership
+    // and must not destroy it until this function returns.
+    pub fn handle_cancelable(
+        self,
+        request: HttpRequest,
+        caller: TimeoutToken,
+        handler: TimeoutHandler,
+    ) -> TimeoutOutcome {
+        let now_ns = self.config.clock.now_ns()
+        let deadline_ns = self.config.deadline_from(now_ns)
+        return self.execute(request, deadline_ns, now_ns, caller, handler)
+    }
+
+    // Absolute-deadline entry point used by deterministic tests and callers
+    // that already derived an earlier deadline. Zero disables the deadline.
+    pub fn handle_at(
+        self,
+        request: HttpRequest,
+        deadline_ns: i64,
+        caller: TimeoutToken,
+        handler: TimeoutHandler,
+    ) -> TimeoutOutcome {
+        let now_ns = self.config.clock.now_ns()
+        return self.execute(request, deadline_ns, now_ns, caller, handler)
+    }
+
+    fn execute(
+        self,
+        request: HttpRequest,
+        deadline_ns: i64,
+        now_ns: i64,
+        caller: TimeoutToken,
+        handler: TimeoutHandler,
+    ) -> TimeoutOutcome {
+        let token = TimeoutToken.create()
+        defer token.destroy()
+
+        if let Some(reason) = caller.canceled_reason() {
+            return TimeoutOutcome.Canceled(reason)
+        }
+        if is_canceled() {
+            return TimeoutOutcome.Canceled(AMBIENT_CANCEL_REASON)
+        }
+
+        let active = deadline_ns != 0
+        if active && now_ns >= deadline_ns {
+            let _ = token.cancel(TIMEOUT_CANCEL_REASON)
+            return TimeoutOutcome.TimedOut(timeout_response())
+        }
+
+        let deadline_request = TimeoutRequest {
+            request: request,
+            deadline_ns: deadline_ns,
+            clock: self.config.clock,
+            token: token,
+        }
+        let result = handler(deadline_request)
+
+        // Explicit caller and ambient cancellation override any handler result.
+        let mut cancel_reason = caller.canceled_reason()
+        if cancel_reason == None && is_canceled() {
+            cancel_reason = Some(AMBIENT_CANCEL_REASON)
+        }
+
+        let mut timed_out = active && self.config.clock.now_ns() >= deadline_ns
+        if timed_out {
+            let _ = token.cancel(TIMEOUT_CANCEL_REASON)
+        }
+        if let Some(reason) = token.canceled_reason() {
+            if reason != TIMEOUT_CANCEL_REASON {
+                if cancel_reason == None {
+                    cancel_reason = Some(reason)
+                }
+            } else {
+                timed_out = true
+            }
+        }
+
+        match result {
+            Ok(response) => {
+                if let Some(reason) = cancel_reason {
+                    return TimeoutOutcome.Canceled(reason)
+                } else if timed_out {
+                    return TimeoutOutcome.TimedOut(timeout_response())
+                }
+                return TimeoutOutcome.Completed(response)
+            },
+            Err(error) => {
+                if let Some(reason) = cancel_reason {
+                    return TimeoutOutcome.Canceled(reason)
+                } else if timed_out {
+                    return TimeoutOutcome.TimedOut(timeout_response())
+                }
+                match error {
+                    HttpErr.TimedOut => {
+                        return TimeoutOutcome.TimedOut(timeout_response())
+                    },
+                    _ => {
+                        return TimeoutOutcome.HandlerFailed(error)
+                    },
+                }
+            },
+        }
+    }
+}
