@@ -4,6 +4,8 @@ package std.collections
 
 import std.collections.{HashKey, HashMap, Vec}
 import std.sync.{CoMutex}
+import std.task.{is_canceled}
+import gate.{lock_upsert_gate}
 import swap_box
 
 extern "c" fn keel_mem_has_scoped_arena() -> bool
@@ -20,6 +22,11 @@ struct MapBucket[K, V] {
     first: MapRecord[K, V],
     collisions: Option[Vec[MapRecord[K, V]]],
     revision: i64,
+}
+
+enum MapUpsertStep[K, V] {
+    Finished,
+    Retry(Option[MapBucket[K, V]]),
 }
 
 struct MapObservation[K, V] {
@@ -50,9 +57,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         }
     }
 
-    fn copy_bucket(self, hash: i64) -> Option[MapBucket[K, V]] {
-        self.gate.lock()
-        defer self.gate.unlock()
+    fn copy_bucket_locked(self, hash: i64) -> Option[MapBucket[K, V]] {
         let mut bucket = self.buckets.get(hash) orelse { return None }
         if let Some(collisions) = bucket.collisions {
             let copy = collisions.try_clone_owned() orelse {
@@ -65,7 +70,16 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 
     fn observe(self, hash: i64, key: K) -> MapObservation[K, V] {
-        let bucket = self.copy_bucket(hash) orelse {
+        let copy = {
+            self.gate.lock()
+            defer self.gate.unlock()
+            self.copy_bucket_locked(hash)
+        }
+        return self.observe_bucket(copy, key)
+    }
+
+    fn observe_bucket(self, copy: Option[MapBucket[K, V]], key: K) -> MapObservation[K, V] {
+        let bucket = copy orelse {
             return MapObservation[K, V] { record: None, index: -1, bucket_revision: 0 }
         }
         let mut observation = MapObservation[K, V] {
@@ -95,6 +109,19 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn commit(self, hash: i64, key: K, seen: MapObservation[K, V], next: Option[V]) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
+        return self.commit_locked(hash, key, seen, next)
+    }
+
+    fn commit_upsert(self, hash: i64, key: K, seen: MapObservation[K, V], next: V) -> MapUpsertStep[K, V] {
+        if !lock_upsert_gate(self.gate) { return MapUpsertStep[K, V].Finished }
+        defer self.gate.unlock()
+        if is_canceled() || self.commit_locked(hash, key, seen, Some(next)) {
+            return MapUpsertStep[K, V].Finished
+        }
+        return MapUpsertStep[K, V].Retry(self.copy_bucket_locked(hash))
+    }
+
+    fn commit_locked(self, hash: i64, key: K, seen: MapObservation[K, V], next: Option[V]) -> bool {
         let current = self.buckets.get(hash)
         let revision = match current { Some(bucket) => bucket.revision, None => 0 }
         if revision != seen.bucket_revision { return false }
@@ -257,6 +284,8 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
 
     // The callback may suspend or access this map. If it changes the same
     // key, or another task does so, it can run again with the newer value.
+    // If cancellation interrupts the commit, return the callback's last
+    // candidate without publishing it.
     pub fn upsert_with(self, key: K, update: fn(Option[V]) -> V) -> V {
         let hash = self.hash(key)
         let shard = self.shard(hash)
@@ -266,9 +295,12 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
             let next = update(old)
             let revision = seen.revision()
             while seen.revision() == revision {
-                if shard.commit(hash, key, seen, Some(next)) { return next }
-                seen = shard.observe(hash, key)
+                match shard.commit_upsert(hash, key, seen, next) {
+                    MapUpsertStep.Finished => { return next },
+                    MapUpsertStep.Retry(bucket) => { seen = shard.observe_bucket(bucket, key) },
+                }
             }
+            if is_canceled() { return next }
         }
         return update(None)
     }

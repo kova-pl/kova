@@ -3,7 +3,8 @@ package issue_077_concurrent_map
 import std.collections.{HashKey}
 import std.collections.cmap.{ConcurrentMap}
 import std.err.{isolate}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.sync.{Completion, SyncErr}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
 pub struct CollisionKey { id: i64 }
 
@@ -100,4 +101,38 @@ test "retain destroys its partial snapshot when collision copying runs out of me
     map.retain(keep_all)
     assert_eq(map.get_cloned(first) orelse -1, 10)
     assert_eq(map.get_cloned(second) orelse -1, 20)
+}
+
+test "upsert returns its callback result without publishing after a canceled wait" {
+    let map = ConcurrentMap[i64, i64].with_shards(1)
+    defer map.destroy()
+    let _ = map.insert(1, 10)
+    let started = Completion.create()
+    defer started.destroy()
+    let blocked = Completion.create()
+    defer blocked.destroy()
+    let returned = Completion.create()
+    defer returned.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let scope = TaskScope.create(tasks, 0)
+    defer scope.destroy()
+
+    let spawned = scope.spawn(move || {
+        let value = map.upsert_with(1, |old: Option[i64]| -> i64 {
+            started.complete()
+            assert(match blocked.wait() { Err(SyncErr.Canceled) => true, _ => false })
+            return (old orelse 0) + 1
+        })
+        assert_eq(value, 11)
+        returned.complete()
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    let until = monotonic_now_ns() + 10000000000
+    assert(match started.wait_until(until) { Ok(_) => true, Err(_) => false })
+    scope.cancel()
+    assert(match returned.wait_until(until) { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(until))
+    assert_eq(map.get_cloned(1) orelse -1, 10)
+    assert_eq(map.upsert_with(1, increment), 11)
 }
