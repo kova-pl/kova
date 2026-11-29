@@ -238,6 +238,34 @@ test "KEEL_UPDATE_SNAPSHOTS exactly 1 accepts the pending baseline" {
 
 }
 
+test "snapshot size limit includes the rendered header in both write modes" {
+    let directory = make_temp_dir()
+    let name = "size-limit"
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    let candidate_path = baseline_path ++ ".new"
+    let previous = env_get("KEEL_UPDATE_SNAPSHOTS")
+    defer restore_update_env(previous)
+    defer cleanup_snapshot(directory, name)
+
+    let suite = repeat(repeat("x", 4096), 4095) ++ repeat("x", 4095)
+    let mut options = snapshot_options_in(directory).with_suite(suite)
+    defer options.destroy()
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => require("oversized baseline is rejected", value.kind == SnapshotErrorKind.Io &&
+            value.path == baseline_path && contains(value.message, "exceeds 16 MiB")),
+        Ok(_) => assert(false),
+    }
+    require("no oversized baseline was written", !path_exists(baseline_path))
+
+    match expect_snapshot_with_options(name, "body", options.with_environment_update(false)) {
+        Err(value) => require("oversized candidate is rejected", value.kind == SnapshotErrorKind.Io &&
+            value.path == candidate_path && contains(value.message, "exceeds 16 MiB")),
+        Ok(_) => assert(false),
+    }
+    require("no oversized candidate was written", !path_exists(candidate_path))
+}
+
 fn restore_update_env(previous: Option[String]) -> void {
     match previous {
         Some(value) => assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", value, 1) }, 0),
