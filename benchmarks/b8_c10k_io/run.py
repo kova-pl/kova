@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, measure, and verify native macOS arm64 C10K benchmarks."""
+"""Build, measure, and verify native macOS and Linux C10K benchmarks."""
 
 import argparse
 from contextlib import contextmanager
@@ -30,12 +30,23 @@ WARMUP = 1
 FD_TARGET = 32768
 FD_RESERVE = 64
 SPAWN_WORKERS = 4
-DARWIN_TIME = "/usr/bin/time"
+TIME_COMMANDS = {
+    "Darwin": ("/usr/bin/time", "-l"),
+    "Linux": ("/usr/bin/time", "-f", "b8_peak_rss_kib %M"),
+}
+GO_ARCHITECTURES = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64"}
 HTTP_MEASURES = (
     "server_peak_rss_bytes", "rss_kib_per_connection", "qps", "active_qps",
     "p50_us", "p99_us", "p999_us", "max_us", "heartbeats", "missed_heartbeat_ticks",
 )
 SPAWN_MEASURES = ("wall_ms", "peak_rss_bytes")
+FILE_MEASURES = ("wall_ms", "reads_per_second", "mib_per_second")
+FILE_BACKENDS = {"Darwin": ("kqueue",), "Linux": ("epoll", "io_uring")}
+FILE_BLOCK_BYTES = 4096
+FILE_BLOCKS = 256
+FILE_BATCH_DEPTH = 16
+FILE_READS = 16_384
+SMOKE_FILE_READS = 1_024
 ACTIVE_PROCESS_GROUPS = {}
 TERMINATION_REQUESTED = False
 SPAWN_SCHEDULING = {
@@ -53,11 +64,23 @@ def positive_rounds(value):
     return count
 
 
+def io_backend_mode(value):
+    backends = value.split(",")
+    if value != "auto" and (len(set(backends)) != len(backends)
+                            or any(backend not in ("kqueue", "epoll", "io_uring") for backend in backends)):
+        raise argparse.ArgumentTypeError("use auto or a comma-separated list of kqueue, epoll, io_uring")
+    return value
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keelc", type=Path, help="path to a prebuilt native keelc")
     parser.add_argument("--rounds", type=positive_rounds, default=3)
     parser.add_argument("--smoke", action="store_true", help="run one measured round at reduced widths")
+    parser.add_argument(
+        "--io-backends", type=io_backend_mode, default="auto",
+        help="Keel file I/O backends: auto (native defaults) or a comma-separated list",
+    )
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing JSON and Markdown pair")
     parser.add_argument("--out-dir", type=Path, default=SUITE)
     args = parser.parse_args(argv)
@@ -173,6 +196,7 @@ def compiler_artifacts(explicit):
     candidates = [explicit] if explicit is not None else [
         ROOT / "build/keelc",
         ROOT / "build/macos-arm64-release/keelc",
+        ROOT / "build/linux-x64-release/keelc",
         Path("/Users/jihuayu/code/keel/build/keelc"),
     ]
     for candidate in candidates:
@@ -211,10 +235,14 @@ def extract_stdlib(work, env, head, toolchain):
     require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
 
-def descriptor_budget():
+def descriptor_budget(system=None):
+    system = system or platform.system()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    kernel_max = int(value("sysctl", "-n", "kern.maxfilesperproc"))
-    target = min(FD_TARGET, hard, kernel_max)
+    if system == "Darwin":
+        kernel_max = int(value("sysctl", "-n", "kern.maxfilesperproc"))
+    else:
+        kernel_max = int(Path("/proc/sys/fs/nr_open").read_text())
+    target = min(FD_TARGET, kernel_max, kernel_max if hard == resource.RLIM_INFINITY else hard)
     note = ""
     if soft < target:
         try:
@@ -235,7 +263,7 @@ def descriptor_budget():
     }
 
 
-def environment(work, cores):
+def environment(work, cores, system):
     return {
         **os.environ,
         "LC_ALL": "C",
@@ -247,8 +275,8 @@ def environment(work, cores):
         "GOTOOLCHAIN": "local",
         "GO111MODULE": "off",
         "GOWORK": "off",
-        "GOOS": "darwin",
-        "GOARCH": "arm64",
+        "GOOS": system.lower(),
+        "GOARCH": GO_ARCHITECTURES[platform.machine()],
         "GOFLAGS": "",
         "CGO_ENABLED": "0",
         "GOGC": "100",
@@ -257,11 +285,12 @@ def environment(work, cores):
         "GODEBUG": "",
         "KEEL_BENCH_BUILD": "",
         "KEEL_CRASH_OUT": "",
+        "KEEL_IO_URING": "0",
     }
 
 
 def provenance(args, source_compiler, source_runtime, source_compact, compiler, runtime, compact,
-               toolchain, cores, work, env):
+               toolchain, cores, work, env, system):
     # Older compilers identify themselves through the binary digest.
     keel_version = subprocess.run(
         [compiler, "--version"], cwd=work, env=env, capture_output=True, text=True, timeout=10,
@@ -270,6 +299,17 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
     repo_stdlib_tree = value("git", "-C", ROOT, "rev-parse", f"{head}:std")
     stdlib = toolchain / "std"
     installed_stdlib = source_compiler.parent.parent / "std"
+    if system == "Darwin":
+        cpu = value("sysctl", "-n", "machdep.cpu.brand_string")
+        memory = int(value("sysctl", "-n", "hw.memsize"))
+        host_build = {"macos_build": value("sw_vers", "-buildVersion")}
+    else:
+        # Linux aarch64 need not expose a model name.
+        cpu = next((line.split(":", 1)[1].strip()
+                    for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")), platform.machine())
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        host_build = {"linux_kernel": platform.release()}
     return {
         "git_head_sha": head,
         "git_dirty": bool(value("git", "-C", ROOT, "status", "--porcelain")),
@@ -287,9 +327,9 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
             ),
         },
         "platform": platform.platform(),
-        "cpu": value("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cpu": cpu,
         "logical_cpus": cores,
-        "memory_bytes": int(value("sysctl", "-n", "hw.memsize")),
+        "memory_bytes": memory,
         "rounds": args.rounds,
         "warmup": WARMUP,
         "smoke": args.smoke,
@@ -308,19 +348,22 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
             "go": value("go", "version", cwd=work, env=env),
             "rustc": value("rustc", "-vV", cwd=work, env=env),
             "clang": value("clang", "--version", cwd=work, env=env),
-            "macos_build": value("sw_vers", "-buildVersion"),
+            **host_build,
         },
     }
 
 
-def build(work, env, compiler):
+def build(work, env, compiler, system):
     loadgen = work / "loadgen"
     command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], cwd=work, env=env)
 
     binaries = {}
     for profile, extension in PROFILES.items():
         print(f"build {profile}", file=sys.stderr, flush=True)
-        for workload in ("server", "spawn"):
+        workloads = ("server", "spawn")
+        if system == "Linux" and profile in ("rust-release", "clang-o3"):
+            workloads = ("spawn",)
+        for workload in workloads:
             output = work / f"{profile}-{workload}"
             if profile == "keel-o3":
                 stage = work / workload
@@ -337,18 +380,25 @@ def build(work, env, compiler):
                 ]
             else:
                 args = [
-                    "clang", "-std=c17", "-D_DARWIN_C_SOURCE", "-O3", "-Wall", "-Wextra", "-Werror",
+                    "clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror",
                     "-pthread", SUITE / f"c/{workload}.{extension}", "-o", output,
                 ]
+                if system == "Darwin":
+                    args.insert(2, "-D_DARWIN_C_SOURCE")
             command(args, cwd=work, env=env)
             binaries[profile, workload] = output
     return binaries, loadgen
 
 
-def rss_bytes(stderr):
-    match = re.search(r"^\s*(\d+)\s+maximum resident set size$", stderr, re.MULTILINE)
-    require(match and int(match[1]) > 0, f"missing Darwin time(1) peak RSS\n{stderr[-4000:]}")
-    return int(match[1])
+def rss_bytes(stderr, system):
+    if system == "Darwin":
+        match = re.search(r"^\s*(\d+)\s+maximum resident set size$", stderr, re.MULTILINE)
+        scale = 1
+    else:
+        match = re.search(r"^b8_peak_rss_kib (\d+)$", stderr, re.MULTILINE)
+        scale = 1024
+    require(match and int(match[1]) > 0, f"missing {system} time(1) peak RSS\n{stderr[-4000:]}")
+    return int(match[1]) * scale
 
 
 def stop_server(timer, pidfile):
@@ -371,13 +421,13 @@ def http_checksum(active):
     return active * (REQUESTS_PER_ACTIVE // 8) * checksum_cycle
 
 
-def measure_connections(binary, loadgen, width, work, env):
+def measure_connections(binary, loadgen, width, work, env, system):
     pidfile, trace = work / "server.pid", work / "server.time"
     pidfile.unlink(missing_ok=True)
     # The shell writes its PID then execs the server. time(1) only accounts
     # for that child. The client runs in a separate process group.
     cmd = [
-        DARWIN_TIME, "-l", "/bin/sh", "-c",
+        *TIME_COMMANDS[system], "/bin/sh", "-c",
         'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "b8-server", pidfile, binary,
     ]
     with trace.open("w", encoding="utf-8") as stderr:
@@ -405,7 +455,8 @@ def measure_connections(binary, loadgen, width, work, env):
         finally:
             timer.stdout.close()
             unregister_process(timer)
-    require(timer.returncode == -signal.SIGTERM, f"unexpected server exit {timer.returncode}")
+    expected_exit = -signal.SIGTERM if system == "Darwin" else 128 + signal.SIGTERM
+    require(timer.returncode == expected_exit, f"unexpected server exit {timer.returncode}")
 
     active = (width + 4) // 5
     idle = width - active
@@ -419,14 +470,14 @@ def measure_connections(binary, loadgen, width, work, env):
             and 0 < result["active_qps"] <= result["qps"]
             and 5000 <= result["p50_us"] <= result["p99_us"] <= result["p999_us"] <= result["max_us"],
             f"invalid HTTP timing: {result}")
-    rss = rss_bytes(trace.read_text(errors="replace"))
+    rss = rss_bytes(trace.read_text(errors="replace"), system)
     result.update(server_peak_rss_bytes=rss, rss_kib_per_connection=rss / (1024 * width))
     return result
 
 
-def measure_spawn(binary, tasks, work, env):
+def measure_spawn(binary, tasks, work, env, system):
     stdout, stderr = command(
-        [DARWIN_TIME, "-l", binary], cwd=work, env={
+        [*TIME_COMMANDS[system], binary], cwd=work, env={
             **env, "B8_TASKS": str(tasks), "GOMAXPROCS": str(SPAWN_WORKERS),
         }, timeout=45,
     )
@@ -437,7 +488,91 @@ def measure_spawn(binary, tasks, work, env):
     require(elapsed > 0 and count == tasks and checksum == expected,
             f"spawn count or checksum mismatch: {stdout.strip()!r}")
     return {"tasks": count, "checksum": checksum, "wall_ms": elapsed / 1e6,
-            "peak_rss_bytes": rss_bytes(stderr)}
+            "peak_rss_bytes": rss_bytes(stderr, system)}
+
+
+def probe_file_backends(system, requested, binary, work, env):
+    results = {}
+    for backend in ("kqueue", "epoll", "io_uring"):
+        if backend not in FILE_BACKENDS[system]:
+            results[backend] = {"status": "skipped", "reason": f"{backend} is not applicable on {system}"}
+            continue
+        if backend not in requested:
+            results[backend] = {"status": "skipped", "reason": "backend was not selected"}
+            continue
+        setting = "1" if backend == "io_uring" else "0"
+        selected = value(binary, "--probe", cwd=work, env={**env, "KEEL_IO_URING": setting})
+        probe = {"selected_backend": selected, "environment": {"KEEL_IO_URING": setting}}
+        # The actual runtime probes the kernel via raw syscalls and falls back
+        # to epoll if ring setup, op probing or registration is unavailable.
+        if backend == "io_uring" and selected == "epoll":
+            results[backend] = {
+                **probe, "status": "skipped",
+                "reason": "Keel selected epoll because the required io_uring kernel operations or setup "
+                          "are unavailable, possibly blocked by the container",
+            }
+        else:
+            require(selected == backend, f"Keel selected {selected!r} while probing {backend}")
+            results[backend] = {**probe, "status": "ok"}
+    return results
+
+
+def measure_file_read(backend, binary, fixture, reads, work, env):
+    output = value(binary, fixture, str(reads), cwd=work, env=env)
+    match = re.fullmatch(r"file (\w+) (\d+) (\d+) (\d+)", output)
+    require(match, f"invalid file I/O output: {output!r}")
+    selected = match[1]
+    count, elapsed, checksum = map(int, match.groups()[1:])
+    require(selected == backend, f"Keel selected {selected!r} during the {backend} file benchmark")
+    cycles, remainder = divmod(reads, FILE_BLOCKS)
+    expected = (cycles * sum(range(FILE_BLOCKS)) + sum(range(remainder))) * FILE_BLOCK_BYTES
+    require(count == reads and elapsed > 0 and checksum == expected,
+            f"file I/O count, duration or checksum mismatch: {output!r}")
+    return {
+        "backend": backend, "reads": count, "checksum": checksum, "wall_ms": elapsed / 1e6,
+        "reads_per_second": reads * 1e9 / elapsed,
+        "mib_per_second": reads * FILE_BLOCK_BYTES * 1e9 / (elapsed * 1024**2),
+    }
+
+
+def file_comparison(args, work, env, runtime, system):
+    native = FILE_BACKENDS[system]
+    requested = native if args.io_backends == "auto" else args.io_backends.split(",")
+    binary = work / "file_io"
+    if any(backend in native for backend in requested):
+        libraries = ["-ldl", "-lm"] if system == "Linux" else []
+        command([
+            "clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "-I", ROOT / "include", SUITE / "c/file_io.c", runtime, *libraries, "-o", binary,
+        ], cwd=work, env=env)
+    backends = probe_file_backends(system, requested, binary, work, env)
+    profiles = [backend for backend in requested if backends[backend]["status"] == "ok"]
+    samples = {backend: [] for backend in profiles}
+    reads = SMOKE_FILE_READS if args.smoke else FILE_READS
+    if profiles:
+        fixture = work / "file-io.bin"
+        fixture.write_bytes(b"".join(bytes([byte]) * FILE_BLOCK_BYTES for byte in range(FILE_BLOCKS)))
+        for index in range(-WARMUP, args.rounds):
+            offset = max(0, index) % len(profiles)
+            for backend in profiles[offset:] + profiles[:offset]:
+                label = "warmup" if index < 0 else f"round {index + 1}/{args.rounds}"
+                print(f"C {reads} {backend} {label}", file=sys.stderr, flush=True)
+                row = measure_file_read(
+                    backend, binary, fixture, reads, work, {**env, **backends[backend]["environment"]},
+                )
+                if index >= 0:
+                    samples[backend].append(row)
+    return {
+        "mode": args.io_backends,
+        "requested_backends": list(requested),
+        "block_bytes": FILE_BLOCK_BYTES,
+        "fixture_blocks": FILE_BLOCKS,
+        "batch_depth": FILE_BATCH_DEPTH,
+        "reads_per_round": reads,
+        "backends": backends,
+    }, {
+        backend: summarize(rows, FILE_MEASURES) for backend, rows in samples.items()
+    }
 
 
 def summarize(rows, names):
@@ -451,9 +586,10 @@ def summarize(rows, names):
     }
 
 
-def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env):
+def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env, system):
     profiles = list(PROFILES)
-    network = {profile: {str(width): [] for width in widths} for profile in profiles}
+    network = {profile: {str(width): [] for width in widths}
+               for profile in profiles if (profile, "server") in binaries}
     spawn = {profile: [] for profile in profiles}
     for index in range(-WARMUP, rounds):
         offset = max(0, index) % len(profiles)
@@ -461,13 +597,15 @@ def measure_rounds(rounds, widths, tasks, binaries, loadgen, work, env):
         label = "warmup" if index < 0 else f"round {index + 1}/{rounds}"
         for width in widths:
             for profile in order:
+                if profile not in network:
+                    continue
                 print(f"A {width} {profile} {label}", file=sys.stderr, flush=True)
-                row = measure_connections(binaries[profile, "server"], loadgen, width, work, env)
+                row = measure_connections(binaries[profile, "server"], loadgen, width, work, env, system)
                 if index >= 0:
                     network[profile][str(width)].append(row)
         for profile in order:
             print(f"B {tasks} {profile} {label}", file=sys.stderr, flush=True)
-            row = measure_spawn(binaries[profile, "spawn"], tasks, work, env)
+            row = measure_spawn(binaries[profile, "spawn"], tasks, work, env, system)
             if index >= 0:
                 spawn[profile].append(row)
     return {
@@ -507,6 +645,8 @@ def render_markdown(report, digest):
         skipped = ", ".join(map(str, config["skipped_connection_counts"]))
         maximum = config["nofile"]["max_supported_connections"]
         lines.extend(["", f"Skipped widths {skipped} because the per-process fd budget supports at most {maximum} connections."])
+    for profile, reason in config.get("skipped_http_profiles", {}).items():
+        lines.extend(["", f"Skipped HTTP profile `{profile}`. {reason}"])
     lines.extend([
         "",
         "## Task spawn, barrier and teardown",
@@ -521,11 +661,39 @@ def render_markdown(report, digest):
             f"| {profile} | {scheduling} | {first['tasks']:,} | {m['wall_ms']:.3f} | "
             f"{m['peak_rss_bytes']:,.0f} | {first['checksum']} |"
         )
+    if "file_io" in config:
+        lines.extend(render_file_comparison(config["file_io"], report["metrics"]["file_io"]))
     lines.extend([
         "", "## Provenance", "", "```json", json.dumps(meta, indent=2), "```", "",
         f"Report JSON SHA-256 `{digest}`", "",
     ])
     return "\n".join(lines)
+
+
+def render_file_comparison(config, metrics):
+    lines = [
+        "", "## Keel positional file I/O", "",
+        f"Buffered reads of {config['block_bytes']:,} bytes with up to {config['batch_depth']} in flight. "
+        "Timings include submission and completion of each batch.",
+        "",
+        "| Backend | Actual backend | Status | Reads | Wall (ms) | Reads/s | MiB/s | Checksum |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for backend, probe in config["backends"].items():
+        selected = probe.get("selected_backend", "—")
+        if probe["status"] == "skipped":
+            lines.append(f"| {backend} | {selected} | Skipped | — | — | — | — | — |")
+        else:
+            data = metrics[backend]
+            m, first = data["median"], data["rounds"][0]
+            lines.append(
+                f"| {backend} | {selected} | Measured | {first['reads']:,} | {m['wall_ms']:.3f} | "
+                f"{m['reads_per_second']:,.1f} | {m['mib_per_second']:,.1f} | {first['checksum']} |"
+            )
+    for backend, probe in config["backends"].items():
+        if probe["status"] == "skipped":
+            lines.extend(["", f"`{backend}` skipped. {probe['reason']}."])
+    return lines
 
 
 @contextmanager
@@ -587,10 +755,11 @@ def verify_sync(directory):
 
 
 def run(args):
-    require(platform.system() == "Darwin" and platform.machine() == "arm64",
-            "measurements require native macOS arm64")
+    system = platform.system()
+    require(system in TIME_COMMANDS and platform.machine() in GO_ARCHITECTURES,
+            "measurements require native macOS or Linux on arm64 or x86_64")
     source_compiler, source_runtime, source_compact = compiler_artifacts(args.keelc)
-    nofile = descriptor_budget()
+    nofile = descriptor_budget(system)
     requested = SMOKE_WIDTHS if args.smoke else WIDTHS
     widths = [width for width in requested if width <= nofile["max_supported_connections"]]
     skipped = [width for width in requested if width not in widths]
@@ -602,7 +771,7 @@ def run(args):
     cores = os.cpu_count() or 1
     with tempfile.TemporaryDirectory(prefix="b8-c10k-") as temp:
         work = Path(temp)
-        env = environment(work, cores)
+        env = environment(work, cores, system)
         toolchain, compiler, runtime, compact = isolate_toolchain(
             work, source_compiler, source_runtime, source_compact,
         )
@@ -610,10 +779,11 @@ def run(args):
         extract_stdlib(work, env, head, toolchain)
         meta = provenance(
             args, source_compiler, source_runtime, source_compact,
-            compiler, runtime, compact, toolchain, cores, work, env,
+            compiler, runtime, compact, toolchain, cores, work, env, system,
         )
-        binaries, loadgen = build(work, env, compiler)
-        metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env)
+        binaries, loadgen = build(work, env, compiler, system)
+        metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env, system)
+        file_config, metrics["file_io"] = file_comparison(args, work, env, runtime, system)
     report = {
         "schema_version": "1.0", "suite": SUITE.name,
         "provenance": meta,
@@ -621,12 +791,17 @@ def run(args):
             "requested_connection_counts": requested,
             "measured_connection_counts": widths,
             "skipped_connection_counts": skipped,
+            "skipped_http_profiles": {
+                profile: "The HTTP baseline uses Darwin kqueue."
+                for profile in PROFILES if (profile, "server") not in binaries
+            },
             "requests_per_active_connection": REQUESTS_PER_ACTIVE,
             "heartbeat_period_ms": 100,
             "upstream_delay_ms": 5,
             "spawn_tasks": tasks,
             "spawn_workers": SPAWN_WORKERS,
             "nofile": nofile,
+            "file_io": file_config,
         },
         "metrics": metrics,
     }

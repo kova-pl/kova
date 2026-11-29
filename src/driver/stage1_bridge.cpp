@@ -11,8 +11,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using keel::sema::Json;
-using keel::sema::JsonReader;
+using keel::common::Json;
+using keel::common::JsonReader;
 
 std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 
@@ -349,9 +349,7 @@ bool has_stage1_analyzer() {
 }
 
 std::string_view stage1_analysis_error() {
-#if KEEL_HOST_ONLY
     if (!has_stage1_analyzer()) return "Stage-1 analyzer is not linked";
-#endif
     return "Stage-1 analysis did not return a semantic snapshot";
 }
 

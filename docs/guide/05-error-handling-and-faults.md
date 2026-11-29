@@ -91,6 +91,34 @@ pub fn map_error_to_http_status(err: OrderErr | DbErr) -> u16 {
 
 如果联合内的两个枚举恰好都有同名变体 `.Timeout`（例如 `RpcErr.Timeout | DbErr.Timeout`），写无前缀 `.Timeout` 会被编译器静态拦截，强制写成 `RpcErr.Timeout` 与 `DbErr.Timeout` 消除歧义。
 
+### 选择性错误联合消解（`catch match`）与零隐式流上下文策略
+
+当底层调用返回 `Result[T, OrderErr | DbErr | CacheErr]`，而中间层只想就地消化其中一类错误（如 `CacheErr` 降级默认值，或将 `DbErr` 转换为领域错误 `PaymentErr`），其余错误继续沿当前函数签名冒泡时，可使用 **`catch match`**——编译器会在编译期对已覆盖成员执行**错误联合集合相减（Error-Union Subtraction）**，对剩余未覆盖分支自动按 `try` 规则拓宽并执行 `errdefer` / `defer`：
+
+```keel
+import std.resilience.{RESILIENCE_POLICY, ResiliencePolicy, execute_with_policy}
+
+// 1. 子集消解：CacheErr 被局部完整消费，OrderErr | DbErr 自动向函数返回类型拓宽冒泡
+pub fn load_feed(uid: u64) -> Result[i64, OrderErr | DbErr] {
+    let base = query_feed_with_cache(uid) catch match {
+        CacheErr(.Miss) => 0,
+        CacheErr(.Offline) => 0,
+    }
+    return Ok(base + 1)
+}
+
+// 2. 机制与策略分离（零隐式控制流）：with 仅传递只读 ResiliencePolicy 数据，调用点显式组合
+pub fn payment_checkout(uid: u64) -> Result[i64, OrderErr | PaymentErr] {
+    return with (RESILIENCE_POLICY: ResiliencePolicy.fail_fast()) {
+        let tier = fetch_tier_with_policy(uid) catch match {
+            DbErr(.Timeout) => { return Err(PaymentErr.ServiceUnavailable) },
+            DbErr(_) => { return Err(PaymentErr.RetryableConflict) },
+        }
+        Ok(tier)
+    }
+}
+```
+
 ## 5.4 应用边界错误链：`@error`、零 RC 冷 Slab `AnyError` 与 `.ctx(...)`
 
 - **库层精确，入口层收口**：底层库与领域模块始终返回精确的代数错误联合（零堆分配、可静态穷尽匹配）；而在 CLI `main`、HTTP Handler 顶层或后台任务入口，可收口至标准库 `AnyError`（对标 Rust `thiserror` + `anyhow` 的黄金分工，但无需过程宏）。

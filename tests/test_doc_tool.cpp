@@ -1,6 +1,6 @@
 #include "doc_tool.hpp"
 
-#include "keel/sema/json.hpp"
+#include "keel/common/json.hpp"
 
 #include <chrono>
 #include <cstdint>

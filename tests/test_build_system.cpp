@@ -969,8 +969,8 @@ void test_cache_root_resolution() {
     EnvGuard explicit_env("KEEL_GLOBAL_CACHE_DIR", nullptr);
     EnvGuard explicit_local("KEEL_LOCAL_CACHE_DIR", nullptr);
     const auto defaults = resolve_cache_roots(project);
-    check(defaults.local == (project / ".keel-cache").lexically_normal(),
-          "project-local cache is the default");
+    check(defaults.local == resolve_cache_zones(project).local_cache,
+          "workspace-specific scratch holds local cache state");
 }
 
 void test_stat_only_hit_and_integrity_audit() {
@@ -1008,28 +1008,34 @@ void test_workspace_hash_index() {
     const auto local = tmp.path / "local";
     const auto source = tmp.path / "src/lib.keel";
     write_file(source, "package lib\npub fn answer() -> i64 { 42 }\n");
+    fs::last_write_time(source, fs::file_time_type::clock::now() - std::chrono::seconds(10));
+#ifndef _WIN32
+    std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+#endif
     WorkspaceHashIndex index = WorkspaceHashIndex::for_local_cache(local);
     std::string error;
     const auto first = index.hash_file(source, error);
     check(first && *first == blake3_hex("package lib\npub fn answer() -> i64 { 42 }\n"), error);
     check(index.full_reads() == 1 && index.hits() == 0, "first hash reads the file");
     const auto second = index.hash_file(source, error);
+#ifdef _WIN32
+    check(second == first && index.hits() == 0 && index.full_reads() == 2,
+          "unchanged file is rehashed without change metadata");
+#else
     check(second == first && index.hits() == 1 && index.full_reads() == 1,
           "unchanged file hits the stat index without a read");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    write_file(source, "package lib\npub fn answer() -> i64 { 43 }\n");
-    const auto third = index.hash_file(source, error);
-    check(third && *third != *first && index.full_reads() == 2,
-          "same-size content edit invalidates via mtime");
     check(index.save(error), error);
 
     WorkspaceHashIndex reopened = WorkspaceHashIndex::for_local_cache(local);
     check(reopened.load(error), error);
-    const auto fourth = reopened.hash_file(source, error);
-    check(fourth == third && reopened.hits() == 1 && reopened.full_reads() == 0,
+    check(reopened.hash_file(source, error) == first && reopened.hits() == 1 && reopened.full_reads() == 0,
           "persistent stat index survives reopening");
-    check(fs::is_regular_file(local / "stat-index.v1"), "stat index persisted in the local cache");
+    check(fs::is_regular_file(local / "stat-index.v2"), "stat index persisted in the local cache");
+#endif
+    write_file(source, "package lib\npub fn answer() -> i64 { 43 }\n");
+    fs::last_write_time(source, fs::file_time_type::clock::now() - std::chrono::seconds(5));
+    check(index.hash_file(source, error) == blake3_hex("package lib\npub fn answer() -> i64 { 43 }\n"),
+          "same-size content edit invalidates the cached digest");
     check(save_step_dag_snapshot(local, "dag-snapshot-bytes", error), error);
     std::string snapshot;
     check(load_step_dag_snapshot(local, snapshot, error) && snapshot == "dag-snapshot-bytes",

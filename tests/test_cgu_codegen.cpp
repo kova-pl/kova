@@ -2,7 +2,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/target_abi.hpp"
-#include "keel/ir/analysis.hpp"
+#include "keel/codegen/kir_analysis.hpp"
 #include "keel/common/target.hpp"
 #if KEEL_TEST_LEGACY_STAGE0
 #include "keel/frontend/lexer.hpp"
@@ -155,7 +155,7 @@ RET (int 0)
 ENDFN
 )";
     for (const auto& declarations : {word + typed, typed + word}) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         std::string error;
         const bool parsed = keel::codegen::deserialize_kir_module("KIR 2\n" + declarations +
@@ -170,7 +170,7 @@ ENDFN
     }
 
     const auto rejected = [&](const std::string& kir, std::string_view message) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         std::string error;
         return !keel::codegen::deserialize_kir_module("KIR 2\n" + kir, types, module, error) &&
@@ -197,7 +197,7 @@ RET (int 0)
 ENDFN
 )KIR";
     const auto validate = [](std::string_view kir, std::string_view expected_error, std::string_view label) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         std::string error;
         const bool parsed = keel::codegen::deserialize_kir_module(kir, types, module, error);
@@ -404,7 +404,7 @@ bool has_global_symbol(const std::filesystem::path& object, std::string_view suf
 void test_semantic_ids_and_open_world() {
     using keel::codegen::keel_semantic_type_id_64;
     const auto emit = [](const std::string& kir) {
-        keel::sema::TypePool types;
+        keel::kir::TypePool types;
         keel::ir::IrModule module;
         std::string llvm, error;
         const bool ok = keel::codegen::deserialize_kir_module(kir, types, module, error) &&
@@ -460,7 +460,7 @@ FN public_call i64 value:dyn:Published
 RET (dyn_call Published 0 i64 (var value))
 ENDFN
 )KIR";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     keel::codegen::KirModuleContracts contracts;
     std::string error;
@@ -516,7 +516,7 @@ EXPR (call print_i64 (bin + (var x) (int 1)))
 RET (int 0)
 ENDFN
 )";
-    keel::sema::TypePool types;
+    keel::kir::TypePool types;
     keel::ir::IrModule module;
     keel::codegen::KirSourceLocationTable locations;
     std::string error;

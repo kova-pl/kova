@@ -15,12 +15,18 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
 void keel_vthread_destroy(int64_t manager);
 
-/* Spawn returns a KEEL_SPAWN_* status. The dispatch variant links against
- * one top-level Keel function in the application:
+/* Spawn returns a KEEL_SPAWN_* status. Keel code binds its module's
+ * dispatcher at submission when it defines the top-level function:
  *     fn keel_vthread_entry(entry: i64, arg: i64) void
- * Both compilers emit keel_fn_keel_vthread_entry for that definition. The
- * caller must keep any resources referenced by arg alive until tasks drain. */
+ * Callers must keep the dispatcher and any resources referenced by arg
+ * alive until tasks drain. */
+typedef void (*keel_vthread_dispatch_fn)(int64_t entry, int64_t arg);
+/* Sets the dispatcher captured by subsequent submissions without an explicit
+ * dispatcher. Passing NULL restores the runtime's fallback. */
+void keel_vthread_set_dispatch(keel_vthread_dispatch_fn dispatch);
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
+int64_t keel_vthread_spawn_dispatch_with(int64_t manager, int64_t entry, int64_t arg,
+                                        keel_vthread_dispatch_fn dispatch);
 int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg);
 /* Tier 4 spawn: drives an LLVM switched-resume coroutine on the
  * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */
@@ -61,6 +67,8 @@ void keel_vthread_slot_destroy(int64_t slot);
  * with the manager's owner or join from a task running on that manager. */
 int64_t keel_vthread_scope_create(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg);
+int64_t keel_vthread_scope_spawn_dispatch_with(int64_t scope, int64_t entry, int64_t arg,
+                                              keel_vthread_dispatch_fn dispatch);
 void keel_vthread_scope_cancel(int64_t scope);
 int64_t keel_vthread_scope_join(int64_t scope);
 void keel_vthread_scope_destroy(int64_t scope);

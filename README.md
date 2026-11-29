@@ -1,6 +1,6 @@
 # Keel (`keelc` v1.0 — Self-Hosted Stage-1 + Static LLVM 23 + Embedded LLD)
 
-**Keel（龙骨）** 是一门面向高吞吐后端服务与 AI 协同开发时代的静态编译型系统编程语言。对外 `keelc` 已是**自举后的 Stage-1 单前端纯 Keel 编译器**（链接 LLVM 23 并内嵌 `lld` 支持 ELF / Mach-O / COFF / WebAssembly 多目标链接，零外部 `cc`/`ld` 依赖；C++ `keelc-bootstrap` 冻结为只读源码自举种子）。
+**Keel（龙骨）** 是一门面向高吞吐后端服务与 AI 协同开发时代的静态编译型系统编程语言。对外 `keelc` 已是**自举后的 Stage-1 单前端纯 Keel 编译器**（链接 LLVM 23 并内嵌 `lld` 支持 ELF / Mach-O / COFF / WebAssembly 多目标链接，零外部 `cc`/`ld` 依赖；原 C++ Stage-0 管线已归档至 `archive/stage0/`，不再参与构建）。
 
 > **[Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](docs/DESIGN_GOALS.md)** & **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](docs/design/v1-modal-kernel.md)** —— 所有语言、标准库、运行时、缓存构建与工具链演进的最高准则与定稿契约：
 > 1. **无全局 GC 尾延迟抖动**：基于世界分级模态 `MemManager` 孤岛（`MutIsland`/`FrozenIsland`/`SlotMap` + 0%-RC 24B German `String` SSO `<= 23B` 零分配），确保高负载高吞吐后端可预测的微秒级尾延迟；
@@ -15,7 +15,7 @@
 > **外围生态独立仓库**：脚本扩展（`jihuayu/keel-script`）、数据库驱动（`jihuayu/keel-data`）与 UI/View/Dev 预览栈（`jihuayu/keel-ui`）已从核心编译器仓库拆分为独立项目。
 
 ### 默认 v1.0 核心 vs 可选按需模块（消融收敛）
-- **默认 v1.0 核心（零额外体积/构建税）**：可变值语义（MVS）+ Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程运行时 + 24B German `String`（`<= 23B` SSO 零分配）+ Stage-1 自举单前端（冻结 Stage-0 C++ 自举种子）+ 零开销全命中全局 CAS（跳过文本 KIR 物化：500 包 Worktree-2 **16/16 CGU 命中，`kir_deserialize_us = 0`**，9/9 缓存自测通过）。
+- **默认 v1.0 核心（零额外体积/构建税）**：可变值语义（MVS）+ Tier 1 `Arena` + Tier 4 `Shared` + 有栈纤程运行时 + 24B German `String`（`<= 23B` SSO 零分配）+ Stage-1 自举单前端（KIR 种子引导，Stage-0 已归档）+ 零开销全命中全局 CAS（跳过文本 KIR 物化：500 包 Worktree-2 **16/16 CGU 命中，`kir_deserialize_us = 0`**，9/9 缓存自测通过）。
 - **按需启用配置与模块（Opt-in）**：Tier 2 `Region` / Tier 3 `Pinned` / Slab / `io_uring`；`keel-obsd` 独立 mTLS TLS 1.3 观测守护进程；基于真实轨迹的 AI 辅助 WASM 分块 `--apply-plan`（带首载净收益门禁）。
 
 ### 核心语言与工具链
@@ -90,11 +90,8 @@ cmake --build --preset macos-arm64-release
 # 运行全部 CTest 测试套件（前端、管线、构建系统/fetch、虚拟线程/同步/异步 TCP&UDP/OsFs/公网 DNS&TLS/Arena 内存/内嵌 WAL SQL/崩溃符号化、FFI 与 LSP）
 ctest --preset macos-arm64-release --output-on-failure
 
-# 验证 Stage-0 -> Stage-1 -> Stage-2 == Stage-3 字节级自举不动点（5/5）
+# 验证 Stage-1 -> Stage-2 == Stage-3 KIR、对象与可执行文件字节级自举不动点（5/5）
 bash scripts/verify_bootstrap.sh build/macos-arm64-release
-
-# 验证 Stage-0 与 Stage-1 全量一致性门禁
-bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=all
 
 # 验证零依赖 VS Code 插件的 stdio JSON-RPC 2.0 LSP 握手与诊断
 node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/keelc

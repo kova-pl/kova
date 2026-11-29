@@ -449,6 +449,141 @@ fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selec
     return buf_as_str(out)
 }
 
+fn member_pattern_has_parens(st: CompilerState, pos: i64) -> bool {
+    if ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN { return true }
+    if ivec_get(st.tok_kinds, pos + 1) != TOK_LBRACKET { return false }
+    let mut i: i64 = pos + 2
+    let mut depth: i64 = 1
+    let end: i64 = ivec_len(st.tok_kinds)
+    while i < end && depth > 0 {
+        let k: i64 = ivec_get(st.tok_kinds, i)
+        if k == TOK_LBRACKET { depth += 1 }
+        if k == TOK_RBRACKET { depth -= 1 }
+        i += 1
+    }
+    return depth == 0 && i < end && ivec_get(st.tok_kinds, i) == TOK_LPAREN
+}
+
+fn lift_member_coverage_node(st: CompilerState, owner: i64, node: i64) -> i64 {
+    if node != 0 {
+        let kind: i64 = ivec_get(node, 0)
+        if kind == PATTERN_NODE_ALTERNATIVE {
+            let children: i64 = ivec_get(node, 2)
+            let lifted: i64 = ivec_new()
+            let mut i: i64 = 0
+            while i < ivec_len(children) {
+                let _item: i64 = ivec_push(lifted, lift_member_coverage_node(st, owner, ivec_get(children, i)))
+                i += 1
+            }
+            return coverage_node(PATTERN_NODE_ALTERNATIVE, coverage_label(node), lifted, 0, -1, 0)
+        }
+        return node
+    }
+    let names: i64 = member_names(st, owner)
+    let types: i64 = member_types(st, owner)
+    let alternatives: i64 = ivec_new()
+    let mut v: i64 = 0
+    while v < svec_len(names) {
+        let v_label: String = aggregate_name(st, owner) ++ "." ++ svec_get(names, v)
+        let payloads: i64 = ivec_get(types, v)
+        let wildcards: i64 = ivec_new()
+        let mut p: i64 = 0
+        while p < ivec_len(payloads) {
+            let _zero: i64 = ivec_push(wildcards, 0)
+            p += 1
+        }
+        let _alt: i64 = ivec_push(alternatives, coverage_node(PATTERN_NODE_VARIANT, v_label, wildcards, 0, -1, 0))
+        v += 1
+    }
+    if ivec_len(alternatives) == 1 {
+        return ivec_get(alternatives, 0)
+    }
+    return coverage_node(PATTERN_NODE_ALTERNATIVE, aggregate_name(st, owner), alternatives, 0, -1, 0)
+}
+
+fn error_union_is_member_kir(st: CompilerState, union_ty: i64, owner: i64, subject: String) -> String {
+    let tag: i64 = error_member_index(st, union_ty, owner)
+    let name: String = aggregate_name(st, owner)
+    let variants: i64 = member_types(st, owner)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(match_expr bool " ++ subject)
+    let mut v: i64 = 0
+    while v < ivec_len(variants) {
+        let payloads: i64 = ivec_get(variants, v)
+        let prefix: String = "errunion:" ++ i64_text(tag) ++ ":" ++ name ++ ":" ++ i64_text(v)
+        let pat: String = variant_pattern_record(st, prefix, payloads, -1, "")
+        buf_push_str(out, " (arm " ++ pat ++ " (bool 1))")
+        v += 1
+    }
+    buf_push_str(out, " (default (bool 0)))")
+    return buf_as_str(out)
+}
+
+fn error_union_extract_member_kir(st: CompilerState, union_ty: i64, owner: i64, subject: String) -> String {
+    let tag: i64 = error_member_index(st, union_ty, owner)
+    let name: String = aggregate_name(st, owner)
+    let names: i64 = member_names(st, owner)
+    let variants: i64 = member_types(st, owner)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(match_expr " ++ ty_to_kir(st, owner) ++ " " ++ subject)
+    let mut v: i64 = 0
+    while v < ivec_len(variants) {
+        let payloads: i64 = ivec_get(variants, v)
+        let mut pat: String = "errunion:" ++ i64_text(tag) ++ ":" ++ name ++ ":" ++ i64_text(v)
+        let body: i64 = buf_new()
+        buf_push_str(body, "(enum " ++ name ++ " " ++ svec_get(names, v) ++ " " ++ i64_text(v))
+        let mut p: i64 = 0
+        while p < ivec_len(payloads) {
+            let binder: String = new_temporary(st)
+            let sep: String = if p == 0 { ":" } else { "," }
+            pat = pat ++ sep ++ binder ++ ":" ++ ty_to_kir(st, ivec_get(payloads, p))
+            buf_push_str(body, " (var " ++ binder ++ ")")
+            p += 1
+        }
+        buf_push_str(out, " (arm " ++ pat ++ " " ++ buf_as_str(body) ++ "))")
+        v += 1
+    }
+    buf_push_str(out, " (default " ++ pattern_unreachable_value(st, owner) ++ "))")
+    return buf_as_str(out)
+}
+
+fn parse_error_member_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let pos: i64 = cur_pos(st)
+    let word: String = peek_text(st)
+    advance(st)
+    let mut owner: i64 = lookup_aggregate(st, word)
+    if peek_kind(st) == TOK_LBRACKET {
+        owner = instantiate_aggregate(st, pos, word, parse_type_arguments(st))
+    }
+    let _open: bool = expect_kind(st, TOK_LPAREN, "`(` after enum member pattern")
+    let direct_enum: bool = aggregate_kind(st, ty) == AGG_ENUM && owner == ty
+    let union_member: bool = aggregate_kind(st, ty) == AGG_ERROR_UNION && error_member_index(st, ty, owner) >= 0
+    if owner < 0 || aggregate_kind(st, owner) != AGG_ENUM || (!direct_enum && !union_member) {
+        report_error_at(st, pos, "E0844", "enum `" ++ word ++ "` is incompatible with " ++ type_name(st, ty))
+        if peek_kind(st) != TOK_RPAREN {
+            let _ignored: PatternPlan = parse_nested_pattern(st, -1, "(void)")
+        }
+        let _close_err: bool = expect_kind(st, TOK_RPAREN, "`)` after enum member pattern")
+        return pattern_plan("(bool 0)", "")
+    }
+    if direct_enum {
+        let sub_direct: PatternPlan = parse_nested_pattern(st, owner, subject)
+        let _close_direct: bool = expect_kind(st, TOK_RPAREN, "`)` after enum member pattern")
+        return sub_direct
+    }
+    let is_member: String = error_union_is_member_kir(st, ty, owner, subject)
+    let extracted: String = error_union_extract_member_kir(st, ty, owner, subject)
+    let sub: PatternPlan = parse_nested_pattern(st, owner, extracted)
+    let _close: bool = expect_kind(st, TOK_RPAREN, "`)` after enum member pattern")
+    let mut key: String = aggregate_name(st, owner)
+    if !str_eq(sub.key, "_") {
+        key = key ++ "(" ++ sub.key ++ ")"
+    }
+    let condition: String = pattern_and(is_member, sub.condition)
+    let node: i64 = lift_member_coverage_node(st, owner, sub.node)
+    return PatternPlan { condition: condition, key: key, bindings: sub.bindings, node: node }
+}
+
 fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos = cur_pos(st)
     let kind = peek_kind(st)
@@ -460,6 +595,14 @@ fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     if kind == TOK_LBRACKET { return parse_slice_pattern(st, ty, subject) }
     if kind == TOK_IDENT && peek_kind_at(st, 1) == TOK_LBRACE {
         return parse_struct_pattern(st, ty, subject)
+    }
+    if kind == TOK_IDENT &&
+        (aggregate_kind(st, ty) == AGG_ERROR_UNION ||
+         (aggregate_kind(st, ty) == AGG_ENUM && str_eq(aggregate_base_name(st, ty), peek_text(st)))) &&
+        !str_eq(peek_text(st), "None") && !str_eq(peek_text(st), "Some") &&
+        !str_eq(peek_text(st), "Ok") && !str_eq(peek_text(st), "Err") &&
+        member_pattern_has_parens(st, pos) {
+        return parse_error_member_pattern(st, ty, subject)
     }
     if at_kw(st, "true") || at_kw(st, "false") || kind == TOK_INT || kind == TOK_CHAR ||
         (kind == TOK_MINUS && peek_kind_at(st, 1) == TOK_INT) {

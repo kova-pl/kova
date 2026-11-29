@@ -1,7 +1,13 @@
 # Stage-0 C++ Frontend Retirement
 
-> **Status**: Phase 1 completed with the Stage-0-free default in `v0.2.0`. The legacy compiler remains available for source bootstrap and parity tests.
-> **Scope**: `stage1/`, `src/frontend/`, `src/sema/`, `src/ir/`, `keel_build`, and the Stage-0 bootstrap path
+> **Status**: Milestone 5 completed for `v0.3.0`. The C++ Stage-0 frontend,
+> semantic checker, comptime evaluator, and lowerer are archived under
+> `archive/stage0/` for one release cycle and no longer have build targets.
+> **Scope**: `stage1/`, the retained KIR backend, `keel_build`, and the archived
+> Stage-0 tree
+
+Historical Stage-0 commands retained below document the retirement process and
+are no longer supported build modes.
 
 ---
 
@@ -11,13 +17,11 @@ The freeze starts at the Architecture Ablation Report §6 baseline, `8cb2111`.
 All new language and UI features target Stage-1 exclusively, including syntax,
 type checking, lowering, diagnostics, formatting, and tooling support.
 
-- Preserve the seed language and formatter in `src/{frontend,sema,ir}/` and
-  the corresponding headers. Limit changes there to fixes that keep the
-  frozen seed able to compile Stage-1.
-- Use `keelc-bootstrap` for a source cold start and seed verification.
-  Configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF -DKEEL_LEGACY_STAGE0=ON` for this mode.
-  To build Stage-1 with a prebuilt compiler, configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF`
-  and `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc`. Verify the Stage-2/Stage-3 fixed
+- The seed language and formatter formerly preserved in `src/{frontend,sema,ir}/`
+  and the corresponding headers are now read-only under `archive/stage0/`.
+- Use the default `-DKEEL_BOOTSTRAP_FROM_SEED=ON` KIR seed path. To build Stage-1
+  with a prebuilt compiler, configure `-DKEEL_BOOTSTRAP_FROM_SEED=OFF` and
+  `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc`. Verify the Stage-2/Stage-3 fixed
   point when replacing a seed.
 - Use Stage-1 snapshots as the source of semantic body facts. Stage-1 emits
   calls, context uses, manager scopes and retention edges, allocation sites,
@@ -57,16 +61,16 @@ the CLI/tool shells.
 
 | Surface | Stage-1 implementation | Remaining C++ shell | State |
 | :--- | :--- | :--- | :--- |
-| `keelc check` | `stage1/lexer.keel`, `parser.keel`, `sema_json.keel` | Multi-file/watch checks and legacy fallbacks route through `run_check_cli` | Self-hosted |
+| `keelc check` | `stage1/lexer.keel`, `parser.keel`, `sema_json.keel` | Multi-file and watch checks route through `run_check_cli` | Self-hosted |
 | `keelc build` | `stage1/keelc_s1.keel` frontend to KIR | Project resolution (`keel.mod`), LLVM/LLD backend | Self-hosted frontend |
 | `keelc run` | Same KIR path as `build` | Host process launch | Self-hosted frontend |
 | `keelc test` | Same KIR path plus Stage-1 test synthesis | Host process launch; doctest dispatch remains in C++ tools | Self-hosted frontend |
-| `keelc emit-header` | Stage-1 KIR generation | C header emission in `keel_driver` | Self-hosted frontend |
+| `keelc emit-header` | Stage-1 KIR generation | Public C-header emission in `keel_codegen` | Self-hosted frontend |
 | LSP analysis | `stage1_analyze_snapshot` | JSON-RPC framing and protocol state in `src/driver/lsp.hpp` | Self-hosted analysis |
 | LSP formatting | `stage1_format_source` | LSP edit/range plumbing | Self-hosted formatter |
 | `keelc fmt` | `stage1/fmt.keel`, `fmt_layout.keel`, `fmt_rules.keel` | File walking, `--check`/`--stdin`, atomic replacement | Self-hosted formatter |
-| `keelc lint` | Stage-1 snapshot is preferred | Stage-0 fallback and C++ tool policy still linked | Stage-1-first, not retired |
-| `keelc doc` | Stage-1 snapshot is preferred | Documentation model and renderer remain C++ | Stage-1-first, not retired |
+| `keelc lint` | Stage-1 semantic snapshots and candidate validation | C++ lint policy and rendering | Self-hosted analysis |
+| `keelc doc` | Stage-1 semantic snapshots | C++ documentation model and rendering | Self-hosted analysis |
 
 Key formatter files:
 
@@ -80,49 +84,42 @@ Key formatter files:
 - `src/driver/stage1_bridge.cpp` - weak-linked formatter bridge using
   `KEELFMT1\n` for success and `KEELFMTE1\n` for errors.
 
-The self-hosted formatter never calls `keel::Formatter::format`. The C++ fallback
-in `src/driver/fmt_tool.hpp` and `src/driver/lsp.hpp` is selected only when no
-Stage-1 formatter is linked, which is the `keelc-bootstrap` case.
+Public `keelc` uses the Stage-1 formatter for both CLI and LSP formatting.
+The historical C++ formatter fallback was removed from `src/driver/fmt_tool.hpp`
+and `src/driver/lsp.hpp` when Stage-0 was archived.
 
 ---
 
 ## 2. Checkpoint 2 — Decouple the Public Compiler Link Graph
 
-Current target graph:
+The production backend response file is generated from `keelc-seed-boot` in
+all three bootstrap modes. It supplies the host and backend libraries for
+self-linking. The relevant direct link edges are:
 
 ```text
-keel_frontend -> keel_common
-keel_comptime -> keel_frontend
-keel_sema -> keel_frontend keel_build
-keel_ir_analysis -> keel_common
-keel_ir -> keel_ir_analysis keel_sema
-keel_codegen -> keel_ir_analysis keel_build keel_rt
-keel_build -> keel_frontend
-keel_driver -> keel_codegen keel_build keel_ir keel_comptime
-keelc-bootstrap -> keel_driver
-keelc-seed-boot -> keel_driver
+keelc-seed-boot -> keel_host_driver
+keel_host_driver -> keel_codegen keel_build keel_obs
+keel_codegen -> keel_kir_analysis keel_build keel_rt
+keel_build -> keel_common
+keel_kir_analysis -> keel_common
 ```
 
-The public `keelc` self-link path obtains `keel_backend_libs.rsp` from the
-`keelc-bootstrap` link line via `scripts/gen_backend_rsp.py`. Give the public
-compiler its own host/backend response file and remove these paths from its
-link closure.
-
-| Current link path | Checkpoint 2 target |
+| Boundary | Implementation |
 | :--- | :--- |
-| `keel_build -> keel_frontend` | Route manifest, dependency, import discovery, and `build_cfg` readers through Stage-1 |
-| `keel_driver -> keel_comptime -> keel_frontend` and driver/tool fallbacks | Keep the C++ evaluator, loader, and lexer/parser/checker/lowerer entry points in the private seed link closure |
-| `keel_codegen -> keel_ir_analysis` | Link IR analysis independently of the legacy lowering archive |
-| JSON and C ABI readers in the shared host libraries | Extract the JSON reader and the KIR/ABI metadata they need into neutral targets |
+| Build readers | `keel_build` uses independent readers for manifests, dependency data, imports, and `build_cfg`. |
+| Driver and tooling | `keel_host_driver` is the only driver target. Stage-1 supplies parsing, semantic snapshots, and formatting. |
+| JSON | `keel::common::Json` and `JsonReader` serve the Stage-1 bridge, build metadata, and tooling. |
+| KIR and C ABI | `include/keel/kir/` owns the shared type pool, pattern plans, and IR; the retained analysis lives in `include/keel/codegen/kir_analysis.hpp` and `src/codegen/kir_analysis.cpp`. The LLVM backend API forward-declares the KIR module and type pool. |
 
-Exit when public `keelc` built via `-DKEELC_BOOTSTRAP` links without
-`keel_frontend`, `keel_sema`, `keel_ir`, or `keel_comptime`, and the private
-source seed still passes the sentinel corpus and bootstrap fixed point.
+The host driver, build library, codegen, and KIR analysis compile without
+`keel/frontend/`, `keel/sema/`, or `keel/ir/` headers. The C++ backend reads
+textual KIR into the shared model, which remains in use until pure-Keel LLVM
+IR emission replaces that path.
 
-Run the production audit on the backend response file and each self-hosted
-artifact after the host and build libraries are decoupled. The response-file
-audit catches legacy archives even when the linker extracts no members.
-Run the symbol audit on executables with their symbol tables intact.
+Run the audit on the backend response file and each self-hosted artifact.
+The response-file audit catches legacy archives even when the linker extracts
+no members. The executable audit checks defined symbols, including any in the
+`keel::sema` namespace, and requires intact symbol tables.
 
 ```bash
 python3 scripts/verify_stage2_no_stage0.py \
@@ -130,73 +127,15 @@ python3 scripts/verify_stage2_no_stage0.py \
   build/seed-release/keelc-stage2 build/seed-release/keelc-stage3
 ```
 
-Audit commands:
+Keep the legacy source seed covered by the parity corpus and bootstrap fixed
+point. For source-level audits, account for Stage-0-only conditional includes
+in shared driver files and inspect their compiled dependencies in host mode.
 
 ```bash
 rg -n '#include "keel/(frontend|sema|ir)/' src include
 rg -n 'Lexer|Parser|AstContext|Checker|Lowerer|IrModule' src/build src/driver src/codegen
 rg -n 'keel_frontend|keel_sema|keel_ir' CMakeLists.txt
 ```
-
-### 2.1 `keel_frontend`
-
-Source inventory: `src/frontend/lexer.cpp`, `parser.cpp`, `formatter.cpp`;
-headers in `include/keel/frontend/`.
-
-Production callers that still need migration:
-
-| Caller | Use | Required replacement |
-| :--- | :--- | :--- |
-| `src/build/manifest.cpp` (`KeelReader::KeelReader`, line 124) | Lexes `keel.mod`, `keel.work`, and lock data | Stage-1 manifest bridge or a pure-Keel manifest reader |
-| `src/build/fetch.inc` (`parse_fetch_manifest`, line 52) | Tokenizes dependency manifests | Share the same manifest bridge |
-| `src/build/step_dag.cpp` (lines 369-660, 985-1007) | Parses and interprets `build_cfg` with `AstContext` | Stage-1 `build_cfg` evaluator or a Stage-1 snapshot/JSON bridge |
-| `include/keel/build/tidy.hpp` (`scan_keel_file`, line 199) | Lexes every project file to discover imports | Use Stage-1 file/import data from `stage1_analyze_snapshot` |
-| `src/driver/loader.cpp` | Lexer and FFI syntax for the Stage-0 semantic pipeline | Delete with the Stage-0 module loader |
-| `src/comptime/eval.cpp`, `recipes.hpp`, `annotation_pipeline.hpp` | C++ comptime and annotation pipeline over the AST | Retire with Stage-0 sema, or port missing consumers to Stage-1 metadata |
-| `src/sema/bmeta.cpp` | Lexer/parser for FFI declaration syntax | Keep only until `.bmeta` import/emit is fully Stage-1 |
-| `src/driver/driver.cpp` (Stage-0 pipeline) | `SourceFile`/lexer/parser/sema/IR for bootstrap build/check | Split behind `keelc-bootstrap`; remove from the self-hosted driver |
-| `src/driver/fmt_tool.hpp`, `src/driver/lsp.hpp` | C++ formatter fallback | Keep for bootstrap/tests; must never be selected in self-hosted `keelc` |
-| `tests/test_frontend.cpp`, `tests/test_pipeline.cpp`, `tests/test_build_system.cpp` | Legacy lexer/parser/formatter/sema tests | Keep until Stage-0 archive; replace with Stage-1 conformance coverage |
-
-### 2.2 `keel_sema`
-
-Source inventory: `src/sema/checker.cpp`, `bmeta.cpp`, and headers including
-`checker.hpp`, `type.hpp`, `bmeta.hpp`, `json.hpp`, `query_engine.hpp`, and
-`ownership.hpp`.
-
-Production callers that still need migration:
-
-| Caller | Use | Required replacement |
-| :--- | :--- | :--- |
-| `src/driver/driver.cpp` (`SemanticQuerySession`, `Checker`) | Stage-0 type checking and Stage-0 tooling | Remove the Stage-0 branch from the self-hosted driver |
-| `src/driver/loader.cpp`, `semantic_tooling.hpp`, `query_session.hpp`, `baseline.hpp` | Loaded-program and semantic query model | Replace with Stage-1 snapshot APIs; split reusable JSON helpers out of `keel_sema` |
-| `src/driver/lint_tool.hpp` (`snapshot_from_stage0`) | Stage-0 lint fallback | Delete the fallback; require `stage1_analyze_snapshot` |
-| `src/driver/doc_tool.hpp`, `lsp.hpp` | `sema::Json` parsing plus Stage-0 fallback policy | Extract `sema::Json` into a neutral JSON utility or keep a narrow JSON-only target |
-| `src/driver/stage1_bridge.cpp` | `sema::JsonReader` for snapshot decoding | Same JSON utility extraction; this is not a semantic-checking dependency |
-| `src/build/bmeta_bin.cpp`, `src/build/fetch.inc` | `sema::Json` parsing | Same JSON utility extraction |
-| `src/ir/lower.cpp`, `src/ir/analysis.cpp` | AST, `Checker` result, semantic types | Delete with C++ AST/IR lowering; not needed by Stage-1 KIR production |
-| `src/codegen/llvm_backend.cpp` | `sema::TypePool`, `SemTypeId`, semantic type layout | KIR backend must own or import serialized type info without linking `keel_sema` |
-| `src/driver/c_interop.hpp` | Semantic types and IR expressions | Move the required ABI/type model into the KIR/backend boundary |
-| `tests/test_pipeline.cpp`, `test_lint_check.cpp`, `test_doc_tool.cpp`, `test_llvm_perf.cpp`, `test_tooling_ffi.cpp` | Legacy sema/tool expectations | Keep until target retirement; add Stage-1 equivalents |
-
-### 2.3 `keel_ir`
-
-Source inventory: `src/ir/lower.cpp`, `src/ir/analysis.cpp`; headers under
-`include/keel/ir/`.
-
-Production callers that still need migration:
-
-| Caller | Use | Required replacement |
-| :--- | :--- | :--- |
-| `src/driver/driver.cpp` | Stage-0 `ir::Lowerer`, `TirAnalyzer`, IR dumping | Remove from self-hosted driver; Stage-1 emits KIR directly |
-| `src/codegen/llvm_backend.cpp` | Deserializes KIR into `ir::IrModule` and LLVM-lowers it | Replace with a KIR-native codegen IR, or move the retained IR type model into a backend-owned KIR module |
-| `src/driver/c_interop.hpp` | IR expression traversal for C headers | Move the required expression model to the KIR backend boundary |
-| `tests/test_pipeline.cpp`, `test_llvm_perf.cpp`, `test_dwarf_debug.cpp` | IR lowering/codegen tests | Keep until Stage-0 archive; retain backend-only coverage after the split |
-
-**Deletion blocker:** `src/ir/` cannot be deleted while `keel_codegen` still
-depends on `ir::IrModule` and `sema::TypePool`. Milestone 5 must either introduce
-a KIR-native backend representation or explicitly retain a small backend-owned
-IR extracted out of `src/ir/` and `src/sema/`.
 
 ---
 
@@ -249,36 +188,22 @@ build/ws1-fmt-prevboot/keelc --version
 
 ### Milestone 3 - Migrate Remaining AST Readers
 
-1. Define Stage-1 host entry points for manifest and build-script data:
-   - `stage1_parse_manifest` for `keel.mod`, `keel.work`, and lock data.
-   - `stage1_evaluate_build_cfg` for `src/build/step_dag.cpp`.
-   - Both return schema-versioned JSON or a compact typed response; do not expose
-     C++ AST pointers across the bridge.
-2. Replace `src/build/manifest.cpp`, `src/build/fetch.inc`, and the `Lexer` loop
-   in `include/keel/build/tidy.hpp` with those entry points.
-3. Replace the `AstContext` evaluator in `src/build/step_dag.cpp`; after this,
-   `keel_build` no longer links `keel_frontend`.
-4. Remove Stage-0 lint fallbacks:
-   - Delete `snapshot_from_stage0` and the C++ candidate-validation branch from
-     `src/driver/lint_tool.hpp`.
-   - Make `doc_tool.hpp` and `lsp.hpp` use Stage-1 snapshots unconditionally.
-5. Split the C++ Stage-0 driver pipeline from the self-hosted host services:
-   - Keep `src/driver/driver.cpp`'s compile/check/build/run path only in the
-     `keelc-bootstrap` target.
-   - Build a slim self-hosted driver that owns only tool dispatch, project
-     resolution, LSP framing, and Stage-1 host callbacks.
-6. Extract neutral utilities before deleting libraries:
-   - Move `sema::Json`/`JsonReader` to a small JSON target used by the Stage-1
-     bridge and build metadata.
-   - Move or serialize the semantic type metadata consumed by codegen.
+- [x] Remove the legacy lexer and AST from `keel_build`. Its standalone
+  readers handle manifests, dependency fetching, import discovery, and
+  `build_cfg` evaluation.
+- [x] Compile the public host driver with Stage-1-only lint candidate
+  validation, semantic analysis, and formatting. Keep the legacy fallback
+  path for the optional source seed and its tests.
+- [x] Use neutral JSON and KIR metadata in the Stage-1 bridge, build readers,
+  LLVM backend, and C header emitter. Keep legacy AST-based header emission
+  in the source driver.
+- [ ] Port the remaining build readers and build-script evaluator to pure Keel
+  as part of the CLI and tooling migration. If these readers still cross
+  the host boundary during migration, return schema-versioned data.
 
-Exit criteria:
-
-- `rg '#include "keel/frontend/' src/build src/driver` returns no production
-  hits other than the bootstrap-only target.
-- `keel_build` has no `keel_frontend` link dependency.
-- `keelc lint`, `keelc doc`, LSP, `keelc fmt`, and `keelc build` all run with
-  Stage-1-only parsing and analysis.
+The Stage-0 dependency exit criteria are the host-mode header audit, a
+`keel_build` link graph free of `keel_frontend`, and Stage-1 parsing and
+analysis for public `lint`, `doc`, LSP, `fmt`, and `build`.
 
 ### Milestone 4 - Prebuilt Bootstrap Release And Checksums
 
@@ -315,24 +240,33 @@ Requirements:
 - Pin the bootstrap archive used by CI by version and SHA256, not by a moving
   "latest" URL.
 
+Set the GitHub Actions repository variables `KEEL_BOOTSTRAP_VERSION` to the
+published tag and `KEEL_BOOTSTRAP_LINUX_X64_SHA256` to the Linux x86_64 archive's
+digest from that release's `SHA256SUMS`. Update both variables together when
+rotating the pin. Release CI verifies the freshly packaged Linux and macOS
+archives before publishing the merged checksum manifest.
+
 ### Milestone 5 - Archive And Delete The Stage-0 Frontend
 
 Do not delete source until all gates are green:
 
-- [ ] All production callers listed in Section 2 are migrated or explicit
-  backend-only utilities.
-- [ ] `keelc-bootstrap` is no longer needed to produce a release from the
+- [x] All production callers in Section 2 use Stage-1, standalone host
+  readers, or retained KIR backend utilities.
+- [x] `keelc-bootstrap` is no longer needed to produce a release from the
   published bootstrap archive.
-- [ ] Stage-1 to Stage-2 to Stage-3 KIR/object outputs are byte-identical.
-- [ ] Full `ctest` is green.
-- [ ] LSP test is `13/13 PASS`.
-- [ ] Formatter corpus parity and idempotency are green.
+- [x] Stage-1 to Stage-2 to Stage-3 KIR/object outputs are byte-identical.
+- [x] Full `ctest` is green.
+- [x] LSP test is `13/13 PASS`.
+- [x] Formatter corpus parity and idempotency are green.
 - [ ] Release bootstrap checksum verification is green on every supported host.
 
 Deletion order:
 
 1. Remove `keel_frontend`, `keel_sema`, and `keel_ir` from self-hosted targets.
-2. Split or relocate backend-owned KIR/type/metadata code.
+   Completed with the host-only response file.
+2. Relocate backend-owned KIR, type, and pattern metadata. Completed under
+   `include/keel/kir/`, with the retained analysis moved to
+   `include/keel/codegen/kir_analysis.hpp` and `src/codegen/kir_analysis.cpp`.
 3. Remove `keelc-bootstrap` and the C++ formatter fallback from production
    builds; keep `keelc_frontend_tests` only if it still tests retained code.
 4. Move the retired tree to `archive/stage0/` for one release cycle:
@@ -486,12 +420,12 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
    - `keel_driver` 保留旧编译与格式化路径，需通过 `KEEL_LEGACY_STAGE0=ON` 启用。生产工具通过 `keel_host_driver` 使用 Stage-1。
 
 2. **`keel_sema` 与 `keel_comptime`（`src/sema/checker.cpp`, `bmeta.cpp`, `src/comptime/eval.cpp`）**
-   - 生产构建中的 lint、doc 和 LSP 使用 Stage-1 语义快照。通用 JSON 解析由 `keel/common/json.hpp` 提供。
-   - 后端反序列化 KIR 时仍构造 `sema::TypePool`，随 Phase 3 纯 Keel `.ll` 发射器落地一并退役。
+   - 生产构建中的 lint、doc 和 LSP 使用 Stage-1 语义快照。通用 JSON 解析由 `keel/common/json.hpp` 中的 `keel::common::JsonReader` 提供。
+   - 后端反序列化 KIR 时仍构造 `kir::TypePool`，随 Phase 3 纯 Keel `.ll` 发射器落地一并退役。
 
-3. **`keel_ir` 与重型 `keel_codegen`（`src/ir/*.cpp`, `src/codegen/llvm_backend.cpp`, `llvm_stackless.cpp`）**
-   - 当前 `llvm_backend.cpp`（~7,900 行）将文本 KIR 反序列化回 C++ `ir::IrModule` 再调用 C++ `IRBuilder` 生成 LLVM IR。
-   - 在 `stage1/` 升级为纯 Keel 内存态 Typed KIR 并新增 `stage1/emit_llvm.keel` 直接向内存缓冲发射 LLVM 23 `.ll` 后，`src/ir/`、`llvm_backend.cpp` 与 `llvm_stackless.cpp` 将整体替换为 ~200 行的 `src/shim/llvm_lld_shim.cpp`。
+3. **`keel_ir` 与 `keel_codegen`**
+   - 当前 `llvm_backend.cpp` 将文本 KIR 反序列化为 C++ `ir::IrModule` 再调用 C++ `IRBuilder` 生成 LLVM IR。
+   - 在 `stage1/` 升级为纯 Keel 内存态 Typed KIR 并新增 `stage1/emit_llvm.keel` 直接向内存缓冲发射 LLVM 23 `.ll` 后，共享 C++ KIR（`include/keel/kir/`、`src/kir/`）、`llvm_backend.cpp` 与 `llvm_stackless.cpp` 将替换为 ~200 行的 `src/shim/llvm_lld_shim.cpp`。
 
 ### 5. 分阶段去 C++ 路线图与删除门禁（P0–P4）
 
@@ -501,7 +435,7 @@ grep -rn 'keel_frontend\|keel_sema\|keel_ir' CMakeLists.txt
   - [x] 提取并通过洁净室盲测固化 `bootstrap/stage1_seed.kir`（SHA-256: `05587919...8f5875c`）。
 - **Phase 1（`v0.2.0` 已完成）—— 生产构建移除 Stage-0 C++ 前端、语义检查与降级依赖**
   - [x] `keel_build` 使用独立的构建脚本解析器。宿主工具通过 Stage-1 获取语义、诊断及格式化结果，`keel_codegen` 使用独立的 `keel_ir_analysis`。
-  - [x] 默认设置 `KEEL_BOOTSTRAP_FROM_SEED=ON` 和 `KEEL_LEGACY_STAGE0=OFF`。两种构建均从 `keelc-seed-boot` 提取后端链接响应文件，CTest 审计响应文件和 `keelc` 的已定义符号。
+  - [x] 默认设置 `KEEL_BOOTSTRAP_FROM_SEED=ON` 和 `KEEL_LEGACY_STAGE0=OFF`。三种引导模式均从 `keelc-seed-boot` 提取后端链接响应文件，CTest 审计响应文件和 `keelc` 的已定义符号。
   - [x] 通过 `KEEL_LEGACY_STAGE0=ON` 保留 C++ 前端、语义检查、编译期求值和 IR 降级管线，供源码刷种及对照测试使用。
 - **Phase 2（目标 `v0.3.0`）—— 升级 `stage1/` 纯 Keel 内存态 Typed KIR 中枢并下沉 CLI/工具链**
   - [ ] 在 `stage1/` 中完善内存态 Typed KIR 数据结构与分析 Pass（模态孤岛校验、清理链展开、CGU 哈希切分），并将 `lint` / `doc` / LSP 协议壳层迁入纯 Keel。

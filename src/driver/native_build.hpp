@@ -45,6 +45,7 @@ struct NativeProject {
     build::Manifest manifest;
     std::map<std::string, std::pair<std::filesystem::path, std::filesystem::path>> overlay_sources;
     std::map<std::filesystem::path, build::Manifest> dependency_manifests;
+    std::map<std::filesystem::path, std::string> dependency_lock_digests;
     std::map<std::string, std::string> flags;
     std::unique_ptr<NativeBuild> script;
 };

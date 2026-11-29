@@ -22,6 +22,11 @@ inline constexpr int opt_min_size = 5;
 [[nodiscard]] std::optional<int> parse_opt_flag(std::string_view flag);
 [[nodiscard]] std::optional<uint64_t> parse_cli_uint(std::string_view value);
 
+enum class LinkageMode { Auto, Dynamic, Static };
+enum class NativeLinker { Lld, Mold };
+[[nodiscard]] std::optional<LinkageMode> parse_linkage_mode(std::string_view value);
+[[nodiscard]] std::optional<NativeLinker> parse_native_linker(std::string_view value);
+
 enum class ReleaseSymbols { None, LineTables };
 [[nodiscard]] std::optional<ReleaseSymbols> parse_release_symbols(std::string_view value);
 

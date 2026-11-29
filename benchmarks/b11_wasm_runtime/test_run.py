@@ -3,7 +3,9 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
@@ -370,21 +372,149 @@ class FairnessTest(unittest.TestCase):
                 )
                 self.assertEqual(result["samples"][0]["value"], checksum)
 
-    def test_wasmtime_requires_matching_single_checksum(self):
-        toolchains = {"wasmtime": {"available": True, "path": "/usr/bin/wasmtime"}}
-        artifacts = {
-            "keel-o3": {"compute": Path("keel.wasm")},
-            "rust-o3": {"compute": Path("rust.wasm")},
+class WasmtimeTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.directory / "calls.jsonl"
+        self.enterContext(mock.patch.dict(RUN.os.environ, {
+            "PATH": str(self.directory),
+            "B11_MOCK_LOG": str(self.log),
+        }))
+        self.keelc = self.directory / "keelc"
+        self.keelc.touch()
+        self.fixture = sample_report()
+        metrics = self.fixture["metrics"]
+        self.b_reference = metrics["b_crypto_automata"][0]
+        self.c_reference = metrics["c_math_kernel"][0]
+        self.artifacts = {
+            profile: {kind: self.directory / f"{profile}-{kind}.wasm" for kind in ("minimal", "compute")}
+            for profile in RUN.WASM_PROFILES
         }
-        with mock.patch.object(RUN, "run_capture", return_value="-7\n"):
-            result = RUN.wasmtime_checks(toolchains, artifacts, 100, "-7")
-        self.assertEqual([check["status"] for check in result["checks"]], ["ok", "ok"])
+        for artifacts in self.artifacts.values():
+            for path in artifacts.values():
+                path.write_bytes(b"mock wasm")
+        self.enterContext(mock.patch.object(RUN, "build_artifacts", return_value=self.artifacts))
+        self.enterContext(mock.patch.object(RUN, "measure_cold", return_value=[
+            {**metrics["a_cold_start"][0], "profile": profile, "artifact": kind}
+            for profile in RUN.WASM_PROFILES for kind in ("minimal", "compute")
+        ]))
+        self.enterContext(mock.patch.object(
+            RUN, "measure_execution", side_effect=lambda workload, *args: {
+                "b": [self.b_reference], "c": [self.c_reference],
+            }[workload],
+        ))
+        self.enterContext(mock.patch.object(RUN, "toolchain_provenance", side_effect=lambda keelc: {
+            **self.fixture["provenance"]["toolchains"], "wasmtime": RUN.optional_tool("wasmtime"),
+        }))
+        self.enterContext(mock.patch.object(RUN, "provenance", side_effect=lambda keelc, tools, *args: {
+            **self.fixture["provenance"], "toolchains": tools,
+        }))
 
-        for output in ("-8\n", "checksum: -7\n", ""):
-            with self.subTest(output=output):
-                with mock.patch.object(RUN, "run_capture", return_value=output):
-                    with self.assertRaises(ValueError):
-                        RUN.wasmtime_checks(toolchains, artifacts, 100, "-7")
+    def install_mock(self):
+        script = self.directory / "wasmtime"
+        script.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+            import json
+            import os
+            from pathlib import Path
+            import sys
+
+            args = sys.argv[1:]
+            if args == ["--version"]:
+                print("wasmtime mock")
+                sys.exit(0)
+            assert args[:4] == ["run", "-C", "cache=n", "--invoke"], args
+            export, module, *params = args[4:]
+            assert Path(module).is_file(), args
+            with open(os.environ["B11_MOCK_LOG"], "a") as log:
+                print(json.dumps([export, Path(module).name, *params]), file=log)
+            if export == "run":
+                assert not params
+                print("42")
+            elif export == "compute":
+                assert params == ["100"]
+                print(os.environ.get("B11_MOCK_B", "-828574509080201277"))
+            else:
+                assert export == "math_kernel" and params in (["0"], ["20000"]), args
+                print("0" if params == ["0"] else os.environ.get("B11_MOCK_C", "8772.838272"))
+            """), encoding="utf-8")
+        script.chmod(0o755)
+
+    def publish_and_check_sync(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(RUN.main(["--keelc", str(self.keelc), "--smoke",
+                                       "--out-dir", str(self.directory)]), 0)
+        self.assertEqual(RUN.main(["--verify-sync", "--out-dir", str(self.directory)]), 0)
+        report = json.loads((self.directory / "results.json").read_bytes())
+        markdown = (self.directory / "results.md").read_text(encoding="utf-8")
+        return report, markdown
+
+    def test_all_profiles_and_workloads_are_measured_and_rendered(self):
+        self.install_mock()
+        report, markdown = self.publish_and_check_sync()
+        comparison = report["wasmtime"]
+        self.assertEqual(comparison["status"], "ok")
+        self.assertEqual(report["provenance"]["toolchains"]["wasmtime"]["version"], "wasmtime mock")
+        self.assertIn("## Wasmtime", markdown)
+        self.assertIn("Wasmtime cold invocation ms", markdown)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertCountEqual(calls, [
+            [export, f"{profile}-{kind}.wasm", *params]
+            for profile in RUN.WASM_PROFILES
+            for export, kind, params in (
+                ("run", "minimal", []), ("math_kernel", "compute", ["0"]),
+                ("compute", "compute", ["100"]), ("math_kernel", "compute", ["20000"]),
+            )
+        ])
+        metrics = comparison["metrics"]
+        self.assertEqual(len(metrics["a_cold_start"]), 8)
+        for workload in ("b_crypto_automata", "c_math_kernel"):
+            rows = metrics[workload]
+            self.assertEqual([row["profile"] for row in rows], list(RUN.WASM_PROFILES))
+            for row in rows:
+                self.assertGreater(row["subprocess_wall_ms"]["median"], 0)
+                self.assertGreater(row["iterations_per_second"]["median"], 0)
+                self.assertIn(RUN.PROFILE_LABELS[row["profile"]], markdown)
+        verification = comparison["verification"]
+        self.assertTrue(verification["workload_b"]["exact_parity"])
+        self.assertEqual(verification["workload_b"]["checksum"], self.b_reference["checksum"])
+        self.assertFalse(verification["workload_c"]["bit_exact"])
+        self.assertLess(verification["workload_c"]["max_relative_error"], RUN.MATH_TOLERANCE)
+
+        markdown_path = self.directory / "results.md"
+        markdown_path.write_text(markdown.replace("Wasmtime cold invocation ms", "Edited"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "deterministic render"):
+            RUN.main(["--verify-sync", "--out-dir", str(self.directory)])
+
+    def test_wrong_and_invalid_results_fail(self):
+        self.install_mock()
+        tool = RUN.optional_tool("wasmtime")
+        for variable, value, error in (
+            ("B11_MOCK_B", "-8", "checksum mismatch"),
+            ("B11_MOCK_B", "checksum: -7", "single signed integer"),
+            ("B11_MOCK_C", "8772.84", "workload C mismatch"),
+            ("B11_MOCK_C", "NaN", "non-finite binary64"),
+        ):
+            with self.subTest(variable=variable, value=value), (
+                mock.patch.dict(RUN.os.environ, {variable: value})
+            ), redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, error):
+                RUN.measure_wasmtime(tool, self.artifacts, 1, 0, self.b_reference, self.c_reference)
+
+    def test_warmups_are_excluded_from_metrics(self):
+        self.install_mock()
+        with redirect_stderr(io.StringIO()):
+            comparison = RUN.measure_wasmtime(
+                RUN.optional_tool("wasmtime"), self.artifacts, 2, 1, self.b_reference, self.c_reference,
+            )
+        self.assertEqual(len(self.log.read_text().splitlines()), 4 * 4 * 3)
+        for rows in comparison["metrics"].values():
+            for row in rows:
+                self.assertEqual(len(row["subprocess_wall_ms"]["rounds"]), 2)
+
+    def test_missing_wasmtime_is_skipped(self):
+        report, markdown = self.publish_and_check_sync()
+        self.assertEqual(report["wasmtime"], {"status": "skipped", "reason": "wasmtime not found in PATH"})
+        self.assertIn("## Wasmtime\n\nSkipped: wasmtime not found in PATH", markdown)
+        self.assertFalse(self.log.exists())
 
 
 class ParityTest(unittest.TestCase):

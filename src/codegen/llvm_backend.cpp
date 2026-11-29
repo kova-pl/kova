@@ -5,6 +5,8 @@
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/build/global_cache.hpp"
+#include "keel/build/step_dag.hpp"
+#include "keel/build/cache_storage.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
@@ -16,8 +18,8 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-#include "keel/ir/analysis.hpp"
-#include "keel/ir/templates.hpp"
+#include "keel/codegen/kir_analysis.hpp"
+#include "keel/kir/template_ir.hpp"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
@@ -25,6 +27,7 @@
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -35,6 +38,9 @@
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
+#include <llvm/Object/COFF.h>
+#include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/MachO.h>
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -107,11 +113,11 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace {
-std::string g_keel_cgu_cache_override;
+
 }
 
 extern "C" void keel_backend_set_global_cache_dir(const char* path) {
-    g_keel_cgu_cache_override = path ? path : "";
+    keel::build::set_cli_hot_cache(path ? path : "");
 }
 
 namespace keel::codegen {
@@ -250,6 +256,10 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
     return {};
 }
 
+bool is_numeric_task_submission(std::string_view symbol) {
+    return symbol == "keel_vthread_spawn_dispatch" || symbol == "keel_vthread_scope_spawn_dispatch";
+}
+
 template<class Type, class Ptr, class Declare>
 void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_create", i64, {i64});
@@ -273,12 +283,14 @@ public:
                 const KirSourceLocationTable* locations = nullptr,
                 std::string split_dwarf_file = {},
                 bool line_tables = false,
-                const build::PathVirtualizer* path_virtualizer = nullptr)
+                const build::PathVirtualizer* path_virtualizer = nullptr,
+                const std::unordered_set<std::string>* native_dylib_symbols = nullptr)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
           shard_count_(shard_count), locations_(locations), contracts_(contracts),
-          line_tables_(line_tables), path_virtualizer_(path_virtualizer) {
+          line_tables_(line_tables), path_virtualizer_(path_virtualizer),
+          native_dylib_symbols_(native_dylib_symbols) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -298,9 +310,10 @@ public:
         declare_runtime();
         declare_types();
         declare_functions();
+        const auto task_adapters = bind_numeric_task_dispatch();
         emit_vtables();
         bool has_main = false;
-        sema::SemTypeId main_ret = tp_.void_type();
+        kir::SemTypeId main_ret = tp_.void_type();
         for (const auto& fn : mod_.functions) {
             if (fn.name == "main") {
                 has_main = true;
@@ -308,6 +321,8 @@ public:
             }
             if (!function_is_external(fn)) emit_function(fn);
         }
+        for (auto* adapter : task_adapters)
+            if (adapter->use_empty()) adapter->eraseFromParent();
 
         if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
             emit_c_main_wrapper(main_ret);
@@ -329,14 +344,14 @@ public:
 
     // Layout follows the same physical types and logical field paths as codegen.
     // The result is size/alignment followed by offset/size/alignment per field.
-    std::string type_layout(sema::SemTypeId id) {
+    std::string type_layout(kir::SemTypeId id) {
         auto* type = llvm_type(id);
         const auto& layout = llvm_mod_->getDataLayout();
         if (type->isVoidTy()) return "0 1";
         std::string result = std::to_string(layout.getTypeAllocSize(type).getFixedValue()) +
             " " + std::to_string(layout.getABITypeAlign(type).value());
         if (auto* structure = llvm::dyn_cast<llvm::StructType>(type)) {
-            const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind);
+            const auto* record = std::get_if<kir::StructTypeSem>(&tp_.get(id).kind);
             const auto paths = field_paths_.find(type);
             const auto count = record ? record->fields.size() : structure->getNumElements();
             for (unsigned i = 0; i < count; ++i) {
@@ -369,7 +384,7 @@ private:
     }
 
     const ir::IrModule& mod_;
-    const sema::TypePool& tp_;
+    const kir::TypePool& tp_;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     std::string_view current_package_;
@@ -383,6 +398,7 @@ private:
     const KirModuleContracts* contracts_;
     bool line_tables_;
     const build::PathVirtualizer* path_virtualizer_;
+    const std::unordered_set<std::string>* native_dylib_symbols_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -401,7 +417,7 @@ private:
     };
     std::vector<ArrayInitialization> read_only_arrays_;
 
-    std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
+    std::unordered_map<kir::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
@@ -410,7 +426,7 @@ private:
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_map<llvm::Function*, llvm::Function*> trap_deciders_;
     llvm::Function* island_unpin_ = nullptr;
-    std::unordered_map<llvm::Function*, std::vector<sema::SemTypeId>> borrowed_functions_;
+    std::unordered_map<llvm::Function*, std::vector<kir::SemTypeId>> borrowed_functions_;
     std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -431,19 +447,19 @@ private:
     std::unordered_map<std::string, llvm::Value*> cleanup_nodes_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
-    using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
+    using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, kir::SemTypeId>>;
     std::vector<LocalScope> scopes_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
 
     llvm::Function* cur_llvm_fn_ = nullptr;
-    sema::SemTypeId cur_fn_ret_ = sema::kInvalidType;
+    kir::SemTypeId cur_fn_ret_ = kir::kInvalidType;
     struct ActivationReturn {
         llvm::BasicBlock* exit;
         llvm::Value* value;
     };
     std::optional<ActivationReturn> activation_return_;
     std::vector<llvm::Value*> evacuation_destinations_;
-    std::unordered_map<sema::SemTypeId, llvm::Function*> evacuation_helpers_;
+    std::unordered_map<kir::SemTypeId, llvm::Function*> evacuation_helpers_;
 
     llvm::PointerType* ptr_ty() { return llvm::PointerType::get(ctx_, 0); }
     llvm::IntegerType* i1_ty() { return llvm::Type::getInt1Ty(ctx_); }
@@ -470,7 +486,7 @@ private:
         return german_text_ty_;
     }
 
-    bool german_text(sema::SemTypeId type) {
+    bool german_text(kir::SemTypeId type) {
         return type == tp_.string_type() || type == tp_.bytes_type();
     }
 
@@ -684,8 +700,8 @@ private:
         return file;
     }
 
-    llvm::DIType* debug_type(sema::SemTypeId type) {
-        if (!dib_ || type == sema::kInvalidType) return nullptr;
+    llvm::DIType* debug_type(kir::SemTypeId type) {
+        if (!dib_ || type == kir::kInvalidType) return nullptr;
         auto* llvm_type_id = llvm_type(type);
         if (!llvm_type_id || llvm_type_id->isVoidTy()) return nullptr;
         if (!llvm_type_id->isIntegerTy() && !llvm_type_id->isFloatingPointTy()) return nullptr;
@@ -780,7 +796,7 @@ private:
         return slot;
     }
 
-    std::pair<llvm::Value*, sema::SemTypeId>* lookup_var(const std::string& name) {
+    std::pair<llvm::Value*, kir::SemTypeId>* lookup_var(const std::string& name) {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             if (auto f = it->find(name); f != it->end()) return &f->second;
         }
@@ -796,13 +812,13 @@ private:
         if (alignment > 1) fields.push_back(llvm::ArrayType::get(llvm::FixedVectorType::get(i8_ty(), alignment), 0));
     }
 
-    void define_struct_layout(llvm::StructType* type, const sema::StructTypeSem& st) {
+    void define_struct_layout(llvm::StructType* type, const kir::StructTypeSem& st) {
         const auto& layout = llvm_mod_->getDataLayout();
         // These two records mirror the runtime's keel_trap_info_t.
         const bool native_trap = st.is_repr_c && (st.name == "$isolate.native_trap" ||
             (st.name == "NativeTrapInfo" && st.defining_pkg == "std.err"));
         if (native_trap) native_trap_layouts_.insert(type);
-        const auto field_layout = [&](const sema::StructFieldSem& field) -> llvm::Type* {
+        const auto field_layout = [&](const kir::StructFieldSem& field) -> llvm::Type* {
             if (native_trap && field.name == "message") return ptr_ty();
             return llvm_type(field.type);
         };
@@ -890,52 +906,52 @@ private:
         builder_.CreateCondBr(condition, yes, no, weights);
     }
 
-    llvm::Type* llvm_type(sema::SemTypeId id) {
+    llvm::Type* llvm_type(kir::SemTypeId id) {
         if (id >= tp_.size()) return i64_ty();
         if (auto it = type_cache_.find(id); it != type_cache_.end()) return it->second;
 
         llvm::Type* t = std::visit(
             [&](const auto& v) -> llvm::Type* {
                 using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, sema::PrimType>) {
+                if constexpr (std::is_same_v<T, kir::PrimType>) {
                     switch (v.kind) {
-                        case sema::PrimType::Kind::Void: return void_ty();
-                        case sema::PrimType::Kind::Bool: return i1_ty();
-                        case sema::PrimType::Kind::I8:
-                        case sema::PrimType::Kind::U8: return i8_ty();
-                        case sema::PrimType::Kind::I16:
-                        case sema::PrimType::Kind::U16: return llvm::Type::getInt16Ty(ctx_);
-                        case sema::PrimType::Kind::I32:
-                        case sema::PrimType::Kind::U32:
-                        case sema::PrimType::Kind::Char: return i32_ty();
-                        case sema::PrimType::Kind::I64:
-                        case sema::PrimType::Kind::U64: return i64_ty();
-                        case sema::PrimType::Kind::ISize:
-                        case sema::PrimType::Kind::USize:
+                        case kir::PrimType::Kind::Void: return void_ty();
+                        case kir::PrimType::Kind::Bool: return i1_ty();
+                        case kir::PrimType::Kind::I8:
+                        case kir::PrimType::Kind::U8: return i8_ty();
+                        case kir::PrimType::Kind::I16:
+                        case kir::PrimType::Kind::U16: return llvm::Type::getInt16Ty(ctx_);
+                        case kir::PrimType::Kind::I32:
+                        case kir::PrimType::Kind::U32:
+                        case kir::PrimType::Kind::Char: return i32_ty();
+                        case kir::PrimType::Kind::I64:
+                        case kir::PrimType::Kind::U64: return i64_ty();
+                        case kir::PrimType::Kind::ISize:
+                        case kir::PrimType::Kind::USize:
                             return intptr_ty();
-                        case sema::PrimType::Kind::I128:
-                        case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
-                        case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
-                        case sema::PrimType::Kind::F64: return f64_ty();
-                        case sema::PrimType::Kind::String:
-                        case sema::PrimType::Kind::Bytes: return german_text_type();
-                        case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
+                        case kir::PrimType::Kind::I128:
+                        case kir::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
+                        case kir::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
+                        case kir::PrimType::Kind::F64: return f64_ty();
+                        case kir::PrimType::Kind::String:
+                        case kir::PrimType::Kind::Bytes: return german_text_type();
+                        case kir::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
-                } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::SliceTypeSem>) {
                     return llvm::StructType::get(ctx_, {ptr_ty(), intptr_ty()});
-                } else if constexpr (std::is_same_v<T, sema::FixedArraySem>) {
+                } else if constexpr (std::is_same_v<T, kir::FixedArraySem>) {
                     return llvm::ArrayType::get(llvm_type(v.element), v.length);
-                } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
+                } else if constexpr (std::is_same_v<T, kir::HeapRefSem>) {
                     return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
+                } else if constexpr (std::is_same_v<T, kir::RawPointerSem>) {
                     return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::StructTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "struct." + v.name);
                     type_cache_[id] = st;
                     define_struct_layout(st, v);
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::EnumTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
                     type_cache_[id] = st;
                     uint64_t max_payload = v.explicit_repr ? 0 : 32;
@@ -953,7 +969,7 @@ private:
                     if (v.alignment) explicit_alignment_[st] = v.alignment;
                     st->setBody(fields);
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::ErrorUnionTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
                     type_cache_[id] = st;
                     uint64_t max_payload = 40;
@@ -964,23 +980,23 @@ private:
                     }
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
-                } else if constexpr (std::is_same_v<T, sema::KeyTypeSem> ||
-                                     std::is_same_v<T, sema::FnTypeSem>) {
-                    if constexpr (std::is_same_v<T, sema::KeyTypeSem>) return i64_ty();
+                } else if constexpr (std::is_same_v<T, kir::KeyTypeSem> ||
+                                     std::is_same_v<T, kir::FnTypeSem>) {
+                    if constexpr (std::is_same_v<T, kir::KeyTypeSem>) return i64_ty();
                     else return ptr_ty();
-                } else if constexpr (std::is_same_v<T, sema::OptionTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::OptionTypeSem>) {
                     if (tp_.is_heap_ref(v.inner)) return ptr_ty();
                     if (tp_.is_dyn_trait(v.inner)) return llvm_type(v.inner);
                     llvm::Type* inner = (tp_.is_unknown(v.inner) || tp_.is_error(v.inner) || v.inner == tp_.void_type())
                                             ? static_cast<llvm::Type*>(i8_ty())
                                             : llvm_type(v.inner);
                     return llvm::StructType::get(ctx_, {i1_ty(), inner});
-                } else if constexpr (std::is_same_v<T, sema::DynTraitSem>) {
+                } else if constexpr (std::is_same_v<T, kir::DynTraitSem>) {
                     if (!dyn_trait_ty_) {
                         dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
                     }
                     return dyn_trait_ty_;
-                } else if constexpr (std::is_same_v<T, sema::ResultTypeSem>) {
+                } else if constexpr (std::is_same_v<T, kir::ResultTypeSem>) {
                     llvm::Type* ok = (tp_.is_unknown(v.ok) || tp_.is_error(v.ok) || v.ok == tp_.void_type())
                                          ? static_cast<llvm::Type*>(i8_ty())
                                          : llvm_type(v.ok);
@@ -1045,7 +1061,7 @@ private:
         const auto& dl = llvm_mod_->getDataLayout();
         for (auto tid : mod_.struct_types) {
             llvm::Type* st = llvm_type(tid);
-            const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
+            const auto* sem = std::get_if<kir::StructTypeSem>(&tp_.get(tid).kind);
             if (!sem) continue;
             const auto fingerprint = sem->package_fingerprint.empty()
                 ? build::package_fingerprint(sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg)
@@ -1053,6 +1069,7 @@ private:
             const uint64_t type_id = keel_semantic_type_id_64(fingerprint, tp_.mangle(tid));
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
             uint64_t al = std::max<uint64_t>(sem->alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
+            // The i64 TypeId is the identity. Metadata addresses are local to an image.
             auto* init = llvm::ConstantStruct::get(
                 meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
                           llvm::ConstantInt::get(i64_ty(), al),
@@ -1074,8 +1091,8 @@ private:
         if (expr.type == tp_.arena_mgr_type()) return value;
         if (expr.type == tp_.i64_type()) return builder_.CreateIntToPtr(value, ptr_ty());
         if (tp_.island(expr.type)) return island_manager(extract_field(value, 0));
-        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
-        const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
+        const auto& fields = std::get<kir::StructTypeSem>(tp_.get(expr.type).kind).fields;
+        const auto handle = std::ranges::find(fields, "handle", &kir::StructFieldSem::name);
         return builder_.CreateIntToPtr(
             extract_field(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
     }
@@ -1234,11 +1251,11 @@ private:
         return llvm::StructType::get(ctx_, {i32_ty(), ptr_ty(), llvm::ArrayType::get(word, 8), i32_ty(), i8_ty()});
     }
 
-    llvm::Value* trap_kind(llvm::Value* kind, sema::SemTypeId type) {
+    llvm::Value* trap_kind(llvm::Value* kind, kir::SemTypeId type) {
         if (tp_.is_int(type)) return builder_.CreateZExtOrTrunc(kind, llvm_type(type));
         constexpr std::string_view names[] = {"RuntimeTrap", "QuotaExceeded", "BoundsOutOfRange",
             "ArithmeticOverflow", "DivByZero", "PoisonedLock", "ReentrantIter", "IslandViolation", "ExplicitPanic"};
-        const auto& enumeration = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+        const auto& enumeration = std::get<kir::EnumTypeSem>(tp_.get(type).kind);
         auto* layout = llvm::cast<llvm::StructType>(llvm_type(type));
         auto* tag_type = llvm::cast<llvm::IntegerType>(layout->getElementType(0));
         llvm::Value* tag = llvm::ConstantInt::get(tag_type, 0);
@@ -1253,10 +1270,10 @@ private:
         return builder_.CreateInsertValue(llvm::Constant::getNullValue(layout), tag, 0);
     }
 
-    llvm::Value* materialize_trap_info(llvm::Value* raw, sema::SemTypeId type, bool copy_message) {
+    llvm::Value* materialize_trap_info(llvm::Value* raw, kir::SemTypeId type, bool copy_message) {
         auto* abi = trap_info_layout();
         auto* layout = llvm_type(type);
-        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(type).kind).fields;
+        const auto& fields = std::get<kir::StructTypeSem>(tp_.get(type).kind).fields;
         const auto load = [&](unsigned index) {
             return builder_.CreateLoad(abi->getElementType(index), builder_.CreateStructGEP(abi, raw, index));
         };
@@ -1304,7 +1321,7 @@ private:
             return string_from_c(builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1)));
         };
         llvm::CallInst* action;
-        if (policy.trap_info == sema::kInvalidType) {
+        if (policy.trap_info == kir::kInvalidType) {
             action = builder_.CreateCall(method, {receiver, load_message()});
         } else {
             if (!policy.trap_observer.empty())
@@ -1313,7 +1330,7 @@ private:
             action = builder_.CreateCall(method, {receiver, info, thunk->getArg(2)});
         }
         auto* tag = builder_.CreateExtractValue(action, 0);
-        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(policy.decision_type).kind).variants;
+        const auto& variants = std::get<kir::EnumTypeSem>(tp_.get(policy.decision_type).kind).variants;
         llvm::Value* decision = builder_.getInt32(KEEL_TRAP_DECISION_POISON_AND_ABORT);
         for (size_t i = 0; i < variants.size(); ++i) {
             const auto& name = variants[i].name;
@@ -1372,8 +1389,8 @@ private:
         legacy_error_evidence_.push_back(push_evidence(0, "err", manager));
     }
 
-    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, sema::SemTypeId type, bool capture_trap = true) {
-        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, kir::SemTypeId type, bool capture_trap = true) {
+        const auto& result = std::get<kir::ResultTypeSem>(tp_.get(type).kind);
         auto* body = fn_map_.at(isolate.target);
         std::vector<llvm::Type*> elements;
         auto* value_type = llvm_type(result.ok);
@@ -1540,7 +1557,7 @@ private:
             return german_text(param.type) && !param.borrowed;
         });
         const bool path_view = fn.name == "keel_osfs_read_at" && fn.params.size() == 6 &&
-            std::holds_alternative<sema::StructTypeSem>(tp_.get(fn.params[1].type).kind);
+            std::holds_alternative<kir::StructTypeSem>(tp_.get(fn.params[1].type).kind);
         if (!wasm && !text_result && !text_param && !path_view) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
@@ -1627,6 +1644,10 @@ private:
                 {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
+        } else if (fn.name == "keel_bytes_to_str" && text_result &&
+                   kir_type->getNumParams() == 1 && kir_type->getParamType(0) == i64_ty()) {
+            // Construct the String directly, avoiding an owning C string temporary.
+            builder_.CreateRet(string_result("keel_bytes_to_text_value", {adapter->getArg(0)}));
         } else {
             llvm::SmallVector<llvm::Value*> args, scratch;
             for (auto& arg : adapter->args()) {
@@ -1652,14 +1673,14 @@ private:
         return adapter;
     }
 
-    bool can_compact_result_return(sema::SemTypeId type) const {
+    bool can_compact_result_return(kir::SemTypeId type) const {
         const auto& triple = llvm_mod_->getTargetTriple();
         if (!release_opt_ || shard_count_ > 1 ||
             (triple.getArch() != llvm::Triple::aarch64 &&
              (triple.getArch() != llvm::Triple::x86_64 || triple.isOSWindows()))) return false;
-        const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind);
+        const auto* result = std::get_if<kir::ResultTypeSem>(&tp_.get(type).kind);
         if (!result || !tp_.is_int_type(result->ok)) return false;
-        const auto* enumeration = std::get_if<sema::EnumTypeSem>(&tp_.get(result->err).kind);
+        const auto* enumeration = std::get_if<kir::EnumTypeSem>(&tp_.get(result->err).kind);
         return enumeration && enumeration->tag_width <= 32 &&
             std::ranges::all_of(enumeration->variants, [](const auto& variant) {
                 return variant.payload_types.empty();
@@ -1733,7 +1754,7 @@ private:
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
-            std::vector<sema::SemTypeId> borrowed(fn.params.size(), sema::kInvalidType);
+            std::vector<kir::SemTypeId> borrowed(fn.params.size(), kir::kInvalidType);
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 const auto& p = fn.params[i];
                 if (p.borrowed || (i == 0 && fn.borrow_mut_self)) {
@@ -1763,11 +1784,15 @@ private:
             const bool shared_runtime_entry = shared_library_ && fn.name == "keel_vthread_entry";
             const bool external = function_is_external(fn);
             const bool chunk_export = wasm_chunk() && wasm_chunk()->exports.contains(fn.name);
-            const bool internal = internalize_ && !external && !chunk_export &&
+            const bool native_export = native_dylib_symbols_ && native_dylib_symbols_->contains(fn.name);
+            // A native package archive also exposes hidden definitions to the
+            // other archives in the same merged image.
+            const bool native_package = native_dylib_symbols_ && shared_library_;
+            const bool internal = internalize_ && !external && !chunk_export && !native_package &&
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
             const bool has_borrowed_params = std::ranges::any_of(borrowed, [](auto type) {
-                return type != sema::kInvalidType;
+                return type != kir::kInvalidType;
             });
             const auto string_type = tp_.string_type();
             const auto i64_type = tp_.i64_type();
@@ -1785,7 +1810,7 @@ private:
                 if (tp_.is_heap_ref(fn.params[i].type))
                     lfn->addParamAttr(static_cast<unsigned>(i), llvm::Attribute::NonNull);
             }
-            const bool hide_definition = !internal && !chunk_export && (shared_library_
+            const bool hide_definition = !internal && !chunk_export && !native_export && (shared_library_
                 ? !external
                 : shard_count_ > 1 && fn.export_symbol.empty() && (!external || fn.from_metadata));
             if (hide_definition) {
@@ -1793,6 +1818,8 @@ private:
                 // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
             }
+            if (native_package && native_export && !external && llvm_mod_->getTargetTriple().isOSWindows())
+                lfn->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
             if (has_borrowed_params)
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
@@ -1811,6 +1838,32 @@ private:
         }
     }
 
+
+    std::vector<llvm::Function*> bind_numeric_task_dispatch() {
+        std::vector<llvm::Function*> adapters;
+        if (llvm_mod_->getTargetTriple().isWasm() || (shared_library_ && native_dylib_symbols_))
+            return adapters;
+        const auto dispatcher = fn_map_.find("keel_vthread_entry");
+        if (dispatcher == fn_map_.end() ||
+            dispatcher->second->getFunctionType() != llvm::FunctionType::get(void_ty(), {i64_ty(), i64_ty()}, false))
+            return adapters;
+
+        const auto submission_type = llvm::FunctionType::get(i64_ty(), {i64_ty(), i64_ty(), i64_ty()}, false);
+        for (auto& [symbol, function] : fn_map_) {
+            if (!is_numeric_task_submission(symbol) || function->getName() != symbol ||
+                function->getFunctionType() != submission_type) continue;
+            const auto submit = llvm_mod_->getOrInsertFunction(symbol + "_with",
+                llvm::FunctionType::get(i64_ty(), {i64_ty(), i64_ty(), i64_ty(), ptr_ty()}, false));
+            auto* adapter = llvm::Function::Create(submission_type, llvm::GlobalValue::InternalLinkage,
+                                                   symbol + ".module", llvm_mod_.get());
+            llvm::IRBuilder<> build(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+            build.CreateRet(build.CreateCall(submit,
+                {adapter->getArg(0), adapter->getArg(1), adapter->getArg(2), dispatcher->second}));
+            function = adapter;
+            adapters.push_back(adapter);
+        }
+        return adapters;
+    }
 
     void emit_vtables() {
         const bool sharded = shard_count_ > 1;
@@ -1876,7 +1929,7 @@ private:
         }
     }
 
-    void emit_c_main_wrapper(sema::SemTypeId main_ret) {
+    void emit_c_main_wrapper(kir::SemTypeId main_ret) {
         auto* ft = llvm::FunctionType::get(i32_ty(), {i32_ty(), ptr_ty()}, false);
         auto* main_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "main", llvm_mod_.get());
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
@@ -1896,6 +1949,11 @@ private:
         }
         builder_.CreateCall(fn_map_["keel_rt_set_args"], {main_fn->getArg(0), main_fn->getArg(1)});
         builder_.CreateCall(fn_map_["keel_rt_domain_boot"], {});
+        if (const auto dispatch = fn_map_.find("keel_vthread_entry"); dispatch != fn_map_.end()) {
+            const auto setter = llvm_mod_->getOrInsertFunction("keel_vthread_set_dispatch",
+                llvm::FunctionType::get(void_ty(), {ptr_ty()}, false));
+            builder_.CreateCall(setter, {dispatch->second});
+        }
         if (main_ret == tp_.i64_type()) {
             llvm::Value* r = builder_.CreateCall(keel_main, {});
             builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
@@ -1919,8 +1977,8 @@ private:
         }
     }
 
-    void emit_function_error(llvm::Value* error, sema::SemTypeId type) {
-        const auto target = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
+    void emit_function_error(llvm::Value* error, kir::SemTypeId type) {
+        const auto target = std::get<kir::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
         auto* widened = coerce_value(error, type, target);
         auto* layout = llvm_type(cur_fn_ret_);
         auto* result = llvm::Constant::getNullValue(layout);
@@ -2002,7 +2060,7 @@ private:
             return slice_element_address(*index);
         } else if (auto* f = std::get_if<ir::IrField>(&e.kind)) {
             if (tp_.is_heap_ref(f->base->type)) {
-                sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(f->base->type).kind).inner;
+                kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(f->base->type).kind).inner;
                 llvm::Value* heap_ptr = emit_expr(*f->base);
                 return field_address(llvm_type(inner), heap_ptr, f->field_index, f->field + "_hptr");
             }
@@ -2014,7 +2072,7 @@ private:
         return nullptr;
     }
 
-    llvm::LoadInst* managed_load(sema::SemTypeId type, llvm::Value* address, llvm::Align alignment,
+    llvm::LoadInst* managed_load(kir::SemTypeId type, llvm::Value* address, llvm::Align alignment,
                                  const llvm::Twine& name = "") {
         auto* load = builder_.CreateAlignedLoad(llvm_type(type), address, alignment, name);
         if (tp_.is_heap_ref(type))
@@ -2022,9 +2080,9 @@ private:
         return load;
     }
 
-    llvm::Value* reusable_struct_slot(const ir::IrExpr& source, sema::SemTypeId type) {
+    llvm::Value* reusable_struct_slot(const ir::IrExpr& source, kir::SemTypeId type) {
         if (source.type != type || !last_uses_.contains(&source)) return nullptr;
-        const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+        const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind);
         if (!structure || structure->is_unique || structure->is_view || tp_.is_mem_manager(type)) return nullptr;
         auto* slot = emit_lvalue_ptr(source);
         if (slot && borrowed_array_slots_.contains(llvm::getUnderlyingObject(slot))) return nullptr;
@@ -2280,7 +2338,7 @@ private:
             stmt.kind);
     }
 
-    llvm::Value* coerce_value(llvm::Value* v, sema::SemTypeId from_ty, sema::SemTypeId to_ty) {
+    llvm::Value* coerce_value(llvm::Value* v, kir::SemTypeId from_ty, kir::SemTypeId to_ty) {
         if (!v || from_ty == to_ty) return v;
         llvm::Type* dst_t = llvm_type(to_ty);
         if (v->getType() == dst_t) return v;
@@ -2288,7 +2346,7 @@ private:
             int idx = tp_.error_union_member_index(to_ty, from_ty);
             if (idx >= 0) return pack_error_union(to_ty, idx, v);
             if (tp_.is_error_union(from_ty) && tp_.compatible(to_ty, from_ty)) {
-                const auto& members = std::get<sema::ErrorUnionTypeSem>(tp_.get(from_ty).kind).members;
+                const auto& members = std::get<kir::ErrorUnionTypeSem>(tp_.get(from_ty).kind).members;
                 auto* slot = create_entry_alloca(dst_t, "err_union.widen");
                 builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
                 auto* source_tag = builder_.CreateExtractValue(v, 0);
@@ -2305,8 +2363,8 @@ private:
             }
         }
         if (tp_.is_option(to_ty) && tp_.is_option(from_ty)) {
-            const auto source = std::get<sema::OptionTypeSem>(tp_.get(from_ty).kind).inner;
-            const auto destination = std::get<sema::OptionTypeSem>(tp_.get(to_ty).kind).inner;
+            const auto source = std::get<kir::OptionTypeSem>(tp_.get(from_ty).kind).inner;
+            const auto destination = std::get<kir::OptionTypeSem>(tp_.get(to_ty).kind).inner;
             auto* zero = llvm::Constant::getNullValue(dst_t);
             if (tp_.is_unknown(source)) return zero;
             auto* payload = coerce_value(option_payload(v), source, destination);
@@ -2315,8 +2373,8 @@ private:
             return builder_.CreateInsertValue(wrapped, payload, 1);
         }
         if (tp_.is_result(to_ty) && tp_.is_result(from_ty)) {
-            const auto& r_from = std::get<sema::ResultTypeSem>(tp_.get(from_ty).kind);
-            const auto& r_to = std::get<sema::ResultTypeSem>(tp_.get(to_ty).kind);
+            const auto& r_from = std::get<kir::ResultTypeSem>(tp_.get(from_ty).kind);
+            const auto& r_to = std::get<kir::ResultTypeSem>(tp_.get(to_ty).kind);
             auto* slot = create_entry_alloca(dst_t, "res_coerce");
             builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
             llvm::Value* is_ok = builder_.CreateExtractValue(v, 0);
@@ -2349,7 +2407,7 @@ private:
         return v;
     }
 
-    llvm::Value* pack_error_union(sema::SemTypeId union_ty, int32_t member_idx, llvm::Value* inner_val) {
+    llvm::Value* pack_error_union(kir::SemTypeId union_ty, int32_t member_idx, llvm::Value* inner_val) {
         llvm::Type* ut = llvm_type(union_ty);
         auto* slot = create_entry_alloca(ut, "err_union");
         builder_.CreateStore(llvm::Constant::getNullValue(ut), slot);
@@ -2367,7 +2425,7 @@ private:
     }
 
     llvm::Value* tagged_equal(llvm::Value* lhs, llvm::Value* rhs,
-                              const std::vector<std::vector<sema::SemTypeId>>& variants) {
+                              const std::vector<std::vector<kir::SemTypeId>>& variants) {
         auto* type = lhs->getType();
         auto* left = create_entry_alloca(type, "eq.left");
         auto* right = create_entry_alloca(type, "eq.right");
@@ -2409,7 +2467,7 @@ private:
     }
 
     llvm::Value* tagged_wrappers_equal(llvm::Value* lhs, llvm::Value* rhs,
-                                       sema::SemTypeId yes, sema::SemTypeId no, bool has_no_payload) {
+                                       kir::SemTypeId yes, kir::SemTypeId no, bool has_no_payload) {
         auto* yes_block = llvm::BasicBlock::Create(ctx_, "eq.some", cur_llvm_fn_);
         auto* no_block = llvm::BasicBlock::Create(ctx_, "eq.none", cur_llvm_fn_);
         auto* end = llvm::BasicBlock::Create(ctx_, "eq.end", cur_llvm_fn_);
@@ -2419,7 +2477,7 @@ private:
         builder_.CreateCondBr(builder_.CreateICmpEQ(tag, builder_.CreateExtractValue(rhs, 0)), same, end);
         builder_.SetInsertPoint(same);
         builder_.CreateCondBr(tag, yes_block, no_block);
-        const auto compare = [&](llvm::BasicBlock* block, sema::SemTypeId payload, unsigned field) {
+        const auto compare = [&](llvm::BasicBlock* block, kir::SemTypeId payload, unsigned field) {
             builder_.SetInsertPoint(block);
             llvm::Value* equal = builder_.getTrue();
             if (payload != tp_.void_type() && !tp_.is_unknown(payload)) {
@@ -2440,11 +2498,11 @@ private:
         return result;
     }
 
-    llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, sema::SemTypeId type) {
+    llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, kir::SemTypeId type) {
         if (german_text(type)) {
             return equal_strings(lhs, rhs);
         }
-        if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+        if (const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) {
             llvm::Value* equal = builder_.getTrue();
             for (size_t i = 0; i < structure->fields.size(); ++i) {
                 const auto field_type = structure->fields[i].type;
@@ -2455,21 +2513,21 @@ private:
             }
             return equal;
         }
-        if (const auto* en = std::get_if<sema::EnumTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
+        if (const auto* en = std::get_if<kir::EnumTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<kir::SemTypeId>> variants;
             for (const auto& variant : en->variants) variants.push_back(variant.payload_types);
             return tagged_equal(lhs, rhs, variants);
         }
-        if (const auto* error_union = std::get_if<sema::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
+        if (const auto* error_union = std::get_if<kir::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<kir::SemTypeId>> variants;
             for (auto member : error_union->members) variants.push_back({member});
             return tagged_equal(lhs, rhs, variants);
         }
-        if (const auto* option = std::get_if<sema::OptionTypeSem>(&tp_.get(type).kind);
+        if (const auto* option = std::get_if<kir::OptionTypeSem>(&tp_.get(type).kind);
             option && !tp_.is_niche_option(type)) {
             return tagged_wrappers_equal(lhs, rhs, option->inner, tp_.void_type(), true);
         }
-        if (const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind)) {
+        if (const auto* result = std::get_if<kir::ResultTypeSem>(&tp_.get(type).kind)) {
             return tagged_wrappers_equal(lhs, rhs, result->ok, result->err, false);
         }
         if (tp_.is_float_type(type)) return builder_.CreateFCmpOEQ(lhs, rhs);
@@ -2517,7 +2575,7 @@ private:
         return phi;
     }
 
-    llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
+    llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, kir::SemTypeId ty) {
         const bool is_fp = tp_.is_float_type(ty);
         const bool signed_int = tp_.is_signed_int(ty);
         auto* operand_ty = l->getType();
@@ -2592,7 +2650,7 @@ private:
         }
     }
 
-    llvm::Value* emit_intop(const ir::IrIntOp& op, sema::SemTypeId result_type) {
+    llvm::Value* emit_intop(const ir::IrIntOp& op, kir::SemTypeId result_type) {
         auto* l = emit_expr(*op.lhs);
         auto* r = emit_expr(*op.rhs);
         auto* ty = l->getType();
@@ -2732,8 +2790,17 @@ private:
                          "slice range is not on UTF-8 character boundary");
     }
 
-    llvm::Value* emit_typed_storage(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_typed_storage(const ir::IrCall& call, kir::SemTypeId result) {
         const auto& layout = llvm_mod_->getDataLayout();
+        if (call.callee == "$kir.storage.stack") {
+            // Each call site reinitializes its own slot before borrowing it.
+            // The caller consumes writeback before the site can execute again.
+            auto* value = emit_expr(*call.args.front());
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            auto* slot = create_entry_alloca(value->getType(), "stack.slot");
+            builder_.CreateStore(value, slot);
+            return builder_.CreatePtrToInt(slot, i64_ty());
+        }
         if (call.callee == "$kir.storage.align" || call.callee == "$kir.storage.alloc") {
             auto* subject = llvm_type(std::get<ir::IrSizeOf>(call.args[0]->kind).subject);
             const auto alignment = layout.getABITypeAlign(subject);
@@ -2782,7 +2849,7 @@ private:
         return wrapper;
     }
 
-    llvm::Value* emit_closure(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_closure(const ir::IrCall& call, kir::SemTypeId result) {
         auto* entry = llvm::cast<llvm::Function>(emit_expr(*call.args.front()));
         llvm::Value* env = llvm::ConstantPointerNull::get(ptr_ty());
         if (call.args.size() == 2) {
@@ -2794,7 +2861,7 @@ private:
         return slice_pair(llvm_type(result), entry, env);
     }
 
-    llvm::Value* invoke_closure(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* invoke_closure(const ir::IrCall& call, kir::SemTypeId result) {
         auto* closure = emit_expr(*call.args.front());
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         auto* entry = builder_.CreateExtractValue(closure, 0);
@@ -2812,7 +2879,7 @@ private:
         return signature->getReturnType()->isVoidTy() ? nullptr : value;
     }
 
-    llvm::Value* emit_range(const ir::IrCall& range, sema::SemTypeId result) {
+    llvm::Value* emit_range(const ir::IrCall& range, kir::SemTypeId result) {
         const auto& base = *range.args[0];
         const bool string = result == tp_.string_type();
         llvm::Value* data = string ? emit_expr(base) : emit_lvalue_ptr(base);
@@ -2854,19 +2921,19 @@ private:
         }
         if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
             auto base = field->base->type;
-            if (tp_.is_heap_ref(base)) base = std::get<sema::HeapRefSem>(tp_.get(base).kind).inner;
-            if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(base).kind); structure && structure->packed)
+            if (tp_.is_heap_ref(base)) base = std::get<kir::HeapRefSem>(tp_.get(base).kind).inner;
+            if (const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(base).kind); structure && structure->packed)
                 return true;
             return packed_place(*field->base);
         }
         if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
             if (packed_place(*index->base)) return true;
             if (const auto* array = tp_.fixed_array(index->base->type)) {
-                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(array->element).kind);
+                const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(array->element).kind);
                 return structure && structure->packed;
             }
             if (const auto* slice = tp_.slice(index->base->type)) {
-                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(slice->element).kind);
+                const auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(slice->element).kind);
                 return structure && structure->packed;
             }
         }
@@ -2900,7 +2967,7 @@ private:
             {builder_.getInt64(0), index}, "array.element");
     }
 
-    llvm::Value* emit_array_lit(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_lit(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != array->length) return nullptr;
         auto* array_type = llvm_type(type);
@@ -2932,7 +2999,7 @@ private:
         return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
     }
 
-    llvm::Value* emit_array_repeat(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_repeat(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != 1) return nullptr;
         auto* array_type = llvm_type(type);
@@ -2970,7 +3037,7 @@ private:
         return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
     }
 
-    llvm::Value* emit_array_get(const ir::IrCall& call, sema::SemTypeId result) {
+    llvm::Value* emit_array_get(const ir::IrCall& call, kir::SemTypeId result) {
         if (call.args.size() != 2) return nullptr;
         const auto* array = tp_.fixed_array(call.args[0]->type);
         if (!array) return nullptr;
@@ -2984,7 +3051,7 @@ private:
             place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
-    llvm::Value* emit_array_with(const ir::IrCall& call, sema::SemTypeId type) {
+    llvm::Value* emit_array_with(const ir::IrCall& call, kir::SemTypeId type) {
         const auto* array = tp_.fixed_array(type);
         if (!array || call.args.size() != 3) return nullptr;
         auto* array_type = llvm_type(type);
@@ -3021,7 +3088,7 @@ private:
             place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
-    llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
+    llvm::Value* emit_heap_box(const ir::IrHeapBox& box, kir::SemTypeId type) {
         using Operation = ir::IrHeapBox::Operation;
         auto* value = emit_expr(*box.operand);
         if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -3187,7 +3254,7 @@ private:
         return nullptr;
     }
 
-    llvm::Value* select_delay_ns(llvm::Value* delay, sema::SemTypeId type) {
+    llvm::Value* select_delay_ns(llvm::Value* delay, kir::SemTypeId type) {
         constexpr int64_t ns_per_ms = 1'000'000;
         auto* wide = llvm::Type::getInt128Ty(ctx_);
         const bool signed_delay = tp_.is_signed_int(type);
@@ -3202,8 +3269,8 @@ private:
     }
 
     void emit_select_recv_impl(llvm::Value* selection, llvm::Value* received, llvm::Value* status,
-                               const std::string& name, sema::SemTypeId type) {
-        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+                               const std::string& name, kir::SemTypeId type) {
+        const auto& result = std::get<kir::ResultTypeSem>(tp_.get(type).kind);
         const auto error_type = result.err;
         auto* result_layout = llvm_type(type);
         auto* error_layout = llvm::cast<llvm::StructType>(llvm_type(error_type));
@@ -3225,9 +3292,9 @@ private:
         builder_.CreateBr(done);
 
         builder_.SetInsertPoint(failure);
-        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(error_type).kind).variants;
+        const auto& variants = std::get<kir::EnumTypeSem>(tp_.get(error_type).kind).variants;
         const auto tag = [&](std::string_view name) {
-            const auto found = std::ranges::find(variants, name, &sema::EnumVariantSem::name);
+            const auto found = std::ranges::find(variants, name, &kir::EnumVariantSem::name);
             return llvm::ConstantInt::get(error_layout->getElementType(0), found - variants.begin());
         };
         llvm::Value* error = tag("Other");
@@ -3240,11 +3307,11 @@ private:
         builder_.SetInsertPoint(done);
     }
 
-    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, sema::SemTypeId type) {
+    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, kir::SemTypeId type) {
         emit_select_recv_impl(selection, nullptr, status, name, type);
     }
 
-    llvm::Value* emit_select_inline(const ir::IrSelect& select, sema::SemTypeId type) {
+    llvm::Value* emit_select_inline(const ir::IrSelect& select, kir::SemTypeId type) {
         using Kind = ir::IrSelectArm::Kind;
         const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
             return builder_.CreateCall(fn_map_.at(name), args);
@@ -3352,7 +3419,7 @@ private:
         return slot ? builder_.CreateLoad(layout, slot) : nullptr;
     }
 
-    llvm::Value* emit_select(const ir::IrSelect& select, sema::SemTypeId type) {
+    llvm::Value* emit_select(const ir::IrSelect& select, kir::SemTypeId type) {
         if (!select.arms.empty() && select.arms.size() <= 16) return emit_select_inline(select, type);
         using Kind = ir::IrSelectArm::Kind;
         const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
@@ -3441,7 +3508,7 @@ private:
 
 #include "llvm_evacuate.inc"
 
-    llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, sema::SemTypeId type) {
+    llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, kir::SemTypeId type) {
         const auto& island = expression.island;
         auto* handle = emit_expr(*expression.island_handle);
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -3691,7 +3758,7 @@ private:
                     for (size_t i = 0; i < e.args.size(); ++i) {
                         const auto& operand = *e.args[i];
                         if (borrowed != borrowed_functions_.end() && i < borrowed->second.size() &&
-                            borrowed->second[i] != sema::kInvalidType) {
+                            borrowed->second[i] != kir::kInvalidType) {
                             const auto parameter = borrowed->second[i];
                             const bool borrow = e.borrow_args.empty() || (i < e.borrow_args.size() && e.borrow_args[i]);
                             const auto* ref = tp_.heap_ref(operand.type);
@@ -3715,7 +3782,7 @@ private:
                         // Auto-deref HeapRefSem if method takes value `self`
                         if (i == 0 && tp_.is_heap_ref(e.args[i]->type) &&
                             callee->arg_size() > 0 && !callee->getArg(0)->getType()->isPointerTy()) {
-                            sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
+                            kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
                             av = builder_.CreateLoad(llvm_type(inner), av);
                         }
                         if (arena_ffi_name(target) && callee->getArg(i)->getType()->isPointerTy() &&
@@ -3762,7 +3829,7 @@ private:
                     return callee->getReturnType()->isVoidTy() ? nullptr : static_cast<llvm::Value*>(ci);
                 } else if constexpr (std::is_same_v<T, ir::IrField>) {
                     if (tp_.is_heap_ref(e.base->type)) {
-                        sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
+                        kir::SemTypeId inner = std::get<kir::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
                         llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
                         return managed_load(expr.type, gep, place_alignment(expr, llvm_type(expr.type)));
@@ -3779,10 +3846,10 @@ private:
                         builder_.CreateStore(e.spread_base ? emit_expr(*e.spread_base)
                                                            : llvm::Constant::getNullValue(st), slot);
                     }
-                    const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
+                    const auto& st_sem = std::get<kir::StructTypeSem>(tp_.get(expr.type).kind);
                     for (const auto& f : e.fields) {
                         uint32_t fidx = 0;
-                        sema::SemTypeId fty = tp_.i64_type();
+                        kir::SemTypeId fty = tp_.i64_type();
                         for (size_t i = 0; i < st_sem.fields.size(); ++i) {
                             if (st_sem.fields[i].name == f.first) {
                                 fidx = static_cast<uint32_t>(i);
@@ -3810,7 +3877,7 @@ private:
                     if (e.kind == ir::IrWrap::Kind::Ok) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
+                            const auto& rs = std::get<kir::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(rs.ok) && rs.ok != tp_.void_type()) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, rs.ok),
@@ -3820,7 +3887,7 @@ private:
                     } else if (e.kind == ir::IrWrap::Kind::Err) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
+                            const auto& rs = std::get<kir::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(rs.err) && rs.err != tp_.void_type()) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, rs.err),
@@ -3830,7 +3897,7 @@ private:
                     } else if (e.kind == ir::IrWrap::Kind::Some) {
                         builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
-                            const auto& os = std::get<sema::OptionTypeSem>(tp_.get(expr.type).kind);
+                            const auto& os = std::get<kir::OptionTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
                             if (v && !tp_.is_unknown(os.inner)) {
                                 builder_.CreateStore(coerce_value(v, e.value->type, os.inner),
@@ -3852,7 +3919,7 @@ private:
 
                     builder_.SetInsertPoint(err_bb);
                     emit_stmts(e.cleanup_on_err);
-                    const auto& in_r = std::get<sema::ResultTypeSem>(tp_.get(e.expr->type).kind);
+                    const auto& in_r = std::get<kir::ResultTypeSem>(tp_.get(e.expr->type).kind);
                     if (!builder_.GetInsertBlock()->hasTerminator())
                         emit_function_error(builder_.CreateExtractValue(rv, 2, "try.err_val"), in_r.err);
 
@@ -3898,7 +3965,7 @@ private:
                         : emit_expr(*e.lhs);
                     if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "catch.is_ok");
-                    const auto& res_sem = std::get<sema::ResultTypeSem>(tp_.get(e.lhs->type).kind);
+                    const auto& res_sem = std::get<kir::ResultTypeSem>(tp_.get(e.lhs->type).kind);
                     llvm::Type* ok_t = llvm_type(expr.type);
                     llvm::Value* res_slot = ok_t->isVoidTy() ? nullptr : create_entry_alloca(ok_t, "catch.res");
 
@@ -4945,7 +5012,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
-                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
+                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer,
+                             opts.native_dylib_symbols).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
@@ -5150,7 +5218,8 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (*level == llvm::OptimizationLevel::O0 && !normalized_target(opts.target_triple).isWasm()) {
+    if (*level == llvm::OptimizationLevel::O0 && !normalized_target(opts.target_triple).isWasm() &&
+        !(opts.shared_library && opts.native_dylib_symbols)) {
         split = split_dwarf_file.empty() ? (obj_path + ".dwo") : split_dwarf_file;
         split_out = split_dwarf_output.empty() ? split : split_dwarf_output;
     }
@@ -5200,8 +5269,32 @@ std::string LlvmBackend::executable_directory() {
     return std::filesystem::path(executable).parent_path().string();
 }
 
+static int execute_native_program(llvm::StringRef path, llvm::ArrayRef<llvm::StringRef> arguments,
+                                  std::string& error) {
+#if defined(_WIN32)
+    std::ifstream sidecar(path.str() + ".keel-dll-paths");
+    if (sidecar) {
+        std::string search = "PATH=";
+        for (std::string directory; std::getline(sidecar, directory);) search += directory + ";";
+        std::vector<std::string> entries;
+        if (auto* environment = GetEnvironmentStringsA()) {
+            for (const char* entry = environment; *entry; entry += std::strlen(entry) + 1) {
+                const llvm::StringRef value(entry);
+                if (value.starts_with_insensitive("PATH=")) search += value.drop_front(5).str();
+                else entries.emplace_back(entry);
+            }
+            FreeEnvironmentStringsA(environment);
+        }
+        entries.push_back(std::move(search));
+        const std::vector<llvm::StringRef> environment(entries.begin(), entries.end());
+        return llvm::sys::ExecuteAndWait(path, arguments, environment, {}, 0, 0, &error);
+    }
+#endif
+    return llvm::sys::ExecuteAndWait(path, arguments, std::nullopt, {}, 0, 0, &error);
+}
+
 int LlvmBackend::run_executable(const std::string& path, std::string& error_out) {
-    return llvm::sys::ExecuteAndWait(path, {path}, std::nullopt, {}, 0, 0, &error_out);
+    return execute_native_program(path, {path}, error_out);
 }
 
 bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
@@ -5307,6 +5400,205 @@ static std::vector<std::string> native_runtime_libraries() {
     return {native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a"),
             native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
 }
+
+std::string LlvmBackend::shared_library_suffix() {
+#if defined(__APPLE__)
+    return ".dylib";
+#elif defined(_WIN32)
+    return ".dll";
+#else
+    return ".so";
+#endif
+}
+
+std::string LlvmBackend::shared_runtime_library() {
+    namespace fs = std::filesystem;
+    const auto executable = fs::path(executable_directory());
+    const auto filename = fs::path(KEEL_RT_SHARED_PATH).filename();
+    const auto cache = build::GlobalCacheLayout(build::resolve_global_cache_root());
+    for (const auto& directory : {executable, executable.parent_path() / "lib",
+                                 cache.runtime_path(llvm::sys::getDefaultTargetTriple()),
+                                 cache.root() / "rt", fs::path(KEEL_RT_SHARED_PATH).parent_path()}) {
+        std::error_code error;
+        const auto candidate = directory / filename;
+        if (!directory.empty() && fs::is_regular_file(candidate, error)) {
+#if defined(_WIN32)
+            const auto import = directory / fs::path(KEEL_RT_SHARED_LINK_PATH).filename();
+            if (!fs::is_regular_file(import, error)) continue;
+#endif
+            return fs::absolute(candidate).string();
+        }
+    }
+    return {};
+}
+
+bool LlvmBackend::wants_dynamic_runtime(const CodegenOptions& opts) noexcept {
+    return opts.linkage != LinkageMode::Static && !opts.release_opt && opts.opt_level <= 0;
+}
+
+namespace {
+
+bool validate_dynamic_inputs(const std::vector<std::string>& inputs, std::string& error) {
+    namespace fs = std::filesystem;
+    for (const auto& input : inputs) {
+        const auto filename = fs::path(input).filename().string();
+        const bool runtime_name = filename.starts_with("libkeel_rt.") ||
+            filename.starts_with("keel_rt.") || filename.starts_with("libkeel_rt_core.") ||
+            filename.starts_with("libkeel_rt_sys.") || filename.starts_with("libkeel_rt_compact.") ||
+            input == "-lkeel_rt";
+        if (!runtime_name && filename == std::filesystem::path(KEEL_RT_SHARED_LINK_PATH).filename()) {
+            std::error_code error;
+            if (fs::equivalent(input, (fs::path(LlvmBackend::shared_runtime_library()).parent_path() /
+                                     filename), error)) continue;
+        }
+        // Also reject copied/renamed archives by their defined runtime ABI.
+        bool contains_runtime = false;
+        if (!runtime_name) {
+            llvm::file_magic magic;
+            if (llvm::identify_magic(input, magic) || magic != llvm::file_magic::archive) continue;
+            const auto buffer = llvm::MemoryBuffer::getFile(input, false, false);
+            if (!buffer) {
+                error = "cannot inspect dynamic link archive: " + input;
+                return false;
+            }
+            auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
+            if (!archive) {
+                error = llvm::toString(archive.takeError());
+                return false;
+            }
+            for (const auto& symbol : (*archive)->symbols()) {
+                const auto name = symbol.getName();
+                if (name == "keel_rt_domain_boot" || name == "_keel_rt_domain_boot" ||
+                    name == "keel_chunk_mgr_create" || name == "_keel_chunk_mgr_create") {
+                    contains_runtime = true;
+                    break;
+                }
+            }
+        }
+        if (runtime_name || contains_runtime) {
+            error = "dynamic link cannot embed the static Keel runtime: " + input +
+                    " (use libkeel_rt_shared to share runtime state and TLS)";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::string> native_rpaths(const CodegenOptions& opts, const std::string& shared_runtime,
+                                       const std::vector<std::string>& libraries) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> paths;
+    const auto add = [&](std::string path) {
+        if (!path.empty() && std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
+    };
+    if (!shared_runtime.empty()) {
+#if defined(__APPLE__)
+        add("@loader_path");
+#elif !defined(_WIN32)
+        add("$ORIGIN");
+#endif
+        add(fs::path(shared_runtime).parent_path().string());
+        const auto executable = fs::path(LlvmBackend::executable_directory());
+        if (!executable.empty()) add((executable.parent_path() / "lib").string());
+        const auto cache = build::resolve_global_cache_root();
+        add(fs::absolute(cache / "rt").string());
+        add(fs::absolute(cache / "cas").string());
+        for (const auto& library : libraries) {
+            const auto path = fs::path(library);
+            const auto extension = path.extension().string();
+            if (extension == LlvmBackend::shared_library_suffix() || extension == ".lib" ||
+                path.filename().string().find(".so.") != std::string::npos) {
+                std::error_code error;
+                if (fs::is_regular_file(path, error)) add(fs::absolute(path).parent_path().string());
+            }
+        }
+    }
+    for (const auto& path : opts.rpaths) add(path);
+    return paths;
+}
+
+[[maybe_unused]] void append_native_rpaths(std::vector<std::string>& args, const std::vector<std::string>& paths) {
+    for (const auto& path : paths) args.insert(args.end(), {"-rpath", path});
+}
+
+std::vector<std::string> dynamic_runtime_libraries(const std::string& shared_runtime) {
+#if defined(_WIN32)
+    const auto runtime = (std::filesystem::path(shared_runtime).parent_path() /
+                          std::filesystem::path(KEEL_RT_SHARED_LINK_PATH).filename()).string();
+#else
+    const auto& runtime = shared_runtime;
+#endif
+    return {runtime, native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
+}
+
+#if defined(_WIN32)
+bool stage_native_dlls(const std::string& executable, const std::vector<std::string>& paths,
+                       std::string& error) {
+    namespace fs = std::filesystem;
+    const auto output = fs::path(executable).parent_path();
+    std::vector<fs::path> images{executable};
+    std::unordered_set<std::string> seen;
+    while (!images.empty()) {
+        const auto image = std::move(images.back());
+        images.pop_back();
+        const auto buffer = llvm::MemoryBuffer::getFile(image.string());
+        if (!buffer) {
+            error = image.string() + ": " + buffer.getError().message();
+            return false;
+        }
+        auto binary = llvm::object::COFFObjectFile::create((*buffer)->getMemBufferRef());
+        if (!binary) {
+            error = image.string() + ": " + llvm::toString(binary.takeError());
+            return false;
+        }
+        for (const auto& import : (*binary)->import_directories()) {
+            llvm::StringRef name;
+            if (auto failure = import.getName(name)) {
+                error = image.string() + ": " + llvm::toString(std::move(failure));
+                return false;
+            }
+            if (!seen.insert(name.lower()).second) continue;
+            const auto filename = fs::path(name.str()).filename();
+            const auto destination = output / filename;
+            std::error_code ec;
+            fs::path source;
+            for (const auto& directory : paths) {
+                const auto candidate = fs::path(directory) / filename;
+                if (fs::is_regular_file(candidate, ec)) {
+                    source = candidate;
+                    break;
+                }
+            }
+            if (source.empty() && fs::is_regular_file(destination, ec)) source = destination;
+            // DLLs outside the link's search directories are resolved by Windows.
+            if (source.empty()) continue;
+            if (!fs::equivalent(source, destination, ec) &&
+                !fs::copy_file(source, destination, fs::copy_options::overwrite_existing, ec)) {
+                error = "cannot stage " + source.string() + " beside " + executable + ": " + ec.message();
+                return false;
+            }
+            images.push_back(std::move(source));
+        }
+    }
+    return true;
+}
+
+bool write_native_dll_paths(const std::string& executable, const std::vector<std::string>& paths,
+                            std::string& error) {
+    const auto sidecar = executable + ".keel-dll-paths";
+    std::error_code ignored;
+    std::filesystem::remove(sidecar, ignored);
+    if (paths.empty()) return true;
+    std::ofstream file(sidecar);
+    for (const auto& path : paths) file << path << '\n';
+    file.close();
+    if (file) return true;
+    error = "cannot write DLL search paths for " + executable;
+    return false;
+}
+#endif
+
+}  // namespace
 
 static std::string find_wasm_archive(std::string_view name) {
     namespace fs = std::filesystem;
@@ -5518,11 +5810,42 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
+    if (opts.use_mold) {
+#if defined(__linux__)
+        const bool supported = !wants_dynamic_runtime(opts) || shared_runtime_library().empty();
+#else
+        const bool supported = false;
+#endif
+        if (!supported) {
+            error_out = "--linker=mold requires a Linux static executable link";
+            return false;
+        }
+    }
+    const auto shared_runtime = wants_dynamic_runtime(opts) ? shared_runtime_library() : std::string{};
+    if (wants_dynamic_runtime(opts) && shared_runtime.empty() && opts.linkage == LinkageMode::Dynamic) {
+        error_out = "dynamic link requires libkeel_rt_shared";
+        return false;
+    }
+    if (!shared_runtime.empty() &&
+        (!validate_dynamic_inputs(obj_paths, error_out) || !validate_dynamic_inputs(extra_libs, error_out)))
+        return false;
+    if (shared_runtime.empty()) {
+        for (const auto& library : extra_libs) {
+            const auto name = std::filesystem::path(library).filename().string();
+            if (name.starts_with("libkeel_rt_shared.") || name.starts_with("keel_rt_shared.") ||
+                name.starts_with("libkeel_deps_")) {
+                error_out = "static link requires static Keel libraries: " + library;
+                return false;
+            }
+        }
+    }
+    const auto runtime = shared_runtime.empty() ? native_runtime_libraries()
+                                                : dynamic_runtime_libraries(shared_runtime);
+    const auto rpaths = native_rpaths(opts, shared_runtime, extra_libs);
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
     std::string compact_runtime;
-    if (optimized && !release_sidecar) {
+    if (shared_runtime.empty() && optimized && !release_sidecar) {
         const char* crash_output = std::getenv("KEEL_CRASH_OUT");
         const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
         if ((!crash_output || !*crash_output) && (!collect_counters || std::string_view(collect_counters) != "1")) {
@@ -5568,6 +5891,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         }
     }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5637,7 +5961,8 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "embedded lld (COFF) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
-    return true;
+    return (shared_runtime.empty() || stage_native_dlls(exe_path, rpaths, error_out)) &&
+           write_native_dll_paths(exe_path, rpaths, error_out);
 #else
     const std::string scrt1 = find_first_existing({
         "/usr/lib/x86_64-linux-gnu/Scrt1.o",
@@ -5670,6 +5995,24 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     });
 
     std::vector<std::string> arg_storage;
+    if (opts.use_mold) {
+        const auto clang = llvm::sys::findProgramByName("clang", {KEEL_LLVM_TOOLS_DIR});
+        if (!clang) {
+            error_out = "mold linking requires clang";
+            return false;
+        }
+        arg_storage = {*clang, "-fuse-ld=mold", "-pie", "-Wl,--gc-sections", "-o", exe_path};
+        if (release_sidecar) arg_storage.push_back("-Wl,--build-id=sha1");
+        arg_storage.insert(arg_storage.end(), obj_paths.begin(), obj_paths.end());
+        if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+        arg_storage.insert(arg_storage.end(), extra_libs.begin(), extra_libs.end());
+        arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+        for (const auto& path : rpaths) arg_storage.push_back("-Wl,-rpath," + path);
+        arg_storage.insert(arg_storage.end(), {"-pthread", "-ldl"});
+        std::vector<llvm::StringRef> args(arg_storage.begin(), arg_storage.end());
+        return llvm::sys::ExecuteAndWait(*clang, args, std::nullopt, {}, 0, 0, &error_out) == 0 &&
+               (!release_sidecar || write_release_sidecar(exe_path, error_out));
+    }
     arg_storage.push_back("ld.lld");
     arg_storage.push_back("-pie");
     arg_storage.push_back("--eh-frame-hdr");
@@ -5685,13 +6028,32 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
-    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    for (const auto& lib : extra_libs) {
+        if (lib.starts_with("-Wl,-rpath,")) arg_storage.insert(arg_storage.end(), {"-rpath", lib.substr(11)});
+        else arg_storage.push_back(lib);
+    }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
 #endif
+    arg_storage.push_back("--as-needed");
+    arg_storage.push_back("-lm");
     arg_storage.push_back("-lc");
+    const std::string libgcc_s = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "/lib/aarch64-linux-gnu/libgcc_s.so.1",
+        "/usr/lib64/libgcc_s.so.1",
+        "/lib64/libgcc_s.so.1",
+        "/usr/lib/libgcc_s.so.1",
+    });
+    if (!libgcc_s.empty()) {
+        arg_storage.push_back("--as-needed");
+        arg_storage.push_back(libgcc_s);
+    }
     if (!crtn.empty()) arg_storage.push_back(crtn);
 
     std::vector<const char*> args;
@@ -5722,12 +6084,41 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
                                       const std::string& lib_path,
                                       std::string& error_out,
                                       const std::vector<std::string>& extra_libs) {
+    return link_shared_library(obj_paths, lib_path, error_out, extra_libs, {});
+}
+
+bool LlvmBackend::link_shared_library(const std::string& obj_path,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs,
+                                      const CodegenOptions& opts) {
+    return link_shared_library(std::vector<std::string>{obj_path}, lib_path, error_out, extra_libs, opts);
+}
+
+bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
+                                      const std::string& lib_path,
+                                      std::string& error_out,
+                                      const std::vector<std::string>& extra_libs,
+                                      const CodegenOptions& opts) {
     if (obj_paths.empty()) {
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
-    const std::string basename = std::filesystem::path(lib_path).filename().string();
+    if (opts.linkage == LinkageMode::Static || opts.use_mold) {
+        error_out = "shared library outputs require dynamic linkage with lld";
+        return false;
+    }
+    if (!validate_dynamic_inputs(obj_paths, error_out) || !validate_dynamic_inputs(extra_libs, error_out))
+        return false;
+    const auto shared_runtime = shared_runtime_library();
+    if (shared_runtime.empty()) {
+        error_out = "shared library link requires libkeel_rt_shared";
+        return false;
+    }
+    const auto runtime = dynamic_runtime_libraries(shared_runtime);
+    const auto rpaths = native_rpaths(opts, shared_runtime, extra_libs);
+    const std::string install_name = opts.shared_install_name.empty()
+        ? std::filesystem::path(lib_path).filename().string() : opts.shared_install_name;
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -5755,11 +6146,16 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         arg_storage.push_back(sdk_path);
     }
     arg_storage.push_back("-install_name");
-    arg_storage.push_back("@rpath/" + basename);
+    arg_storage.push_back(install_name.starts_with('@') ? install_name : "@rpath/" + install_name);
     arg_storage.push_back("-dead_strip");
     arg_storage.push_back("-o");
     arg_storage.push_back(lib_path);
-    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& obj : obj_paths) {
+        if (opts.merge_package_archives)
+            arg_storage.insert(arg_storage.end(), {"-force_load", obj});
+        else
+            arg_storage.push_back(obj);
+    }
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -5769,6 +6165,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         }
     }
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    append_native_rpaths(arg_storage, rpaths);
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5805,7 +6202,9 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
             start = sep + 1;
         }
     }
-    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    for (const auto& obj : obj_paths) {
+        arg_storage.push_back(opts.merge_package_archives ? "/WHOLEARCHIVE:" + obj : obj);
+    }
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
@@ -5861,14 +6260,21 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-shared");
     arg_storage.push_back("--eh-frame-hdr");
     arg_storage.push_back("--gc-sections");
-    arg_storage.push_back("--exclude-libs=ALL");
+    if (!opts.merge_package_archives) arg_storage.push_back("--exclude-libs=ALL");
     arg_storage.push_back("-soname");
-    arg_storage.push_back(basename);
+    arg_storage.push_back(install_name);
     arg_storage.push_back("-o");
     arg_storage.push_back(lib_path);
     if (!crti.empty()) arg_storage.push_back(crti);
+    if (opts.merge_package_archives) arg_storage.push_back("--whole-archive");
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    if (opts.merge_package_archives) arg_storage.push_back("--no-whole-archive");
+    for (const auto& lib : extra_libs) {
+        if (lib.starts_with("-Wl,-rpath,")) arg_storage.insert(arg_storage.end(), {"-rpath", lib.substr(11)});
+        else arg_storage.push_back(lib);
+    }
+    append_native_rpaths(arg_storage, rpaths);
+    if (opts.merge_package_archives) arg_storage.insert(arg_storage.end(), {"-z", "defs"});
     arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
@@ -5976,7 +6382,7 @@ private:
 };
 
 class KirDeserializer {
-    using Type = sema::SemTypeId;
+    using Type = kir::SemTypeId;
     using Body = std::vector<ir::IrStmtPtr>;
     using PatKind = ir::IrMatchArm::PatKind;
 
@@ -6031,7 +6437,7 @@ class KirDeserializer {
     };
 
 public:
-    KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+    KirDeserializer(std::string_view text, kir::TypePool& types, ir::IrModule& module,
                     KirModuleSource* source)
         : tp_(types), mod_(module), source_(source) {
         for (size_t number = 1; !text.empty(); ++number) {
@@ -6176,12 +6582,12 @@ public:
         // Only flat declarations become native [N]T values. The legacy tree
         // keeps its recursive struct layout for Stage-0/Stage-1 compatibility.
         for (const auto& [type, array] : c_arrays_) {
-            auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+            auto* structure = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind);
             if (structure && structure->fields.empty()) tp_.get(type).kind = array;
         }
     }
 
-    sema::TypePool c_layout_types() const {
+    kir::TypePool c_layout_types() const {
         auto types = tp_;
         for (const auto& [id, array] : c_arrays_) types.get(id).kind = array;
         return types;
@@ -6350,7 +6756,7 @@ private:
         }
     }
 
-    sema::TypePool& tp_;
+    kir::TypePool& tp_;
     ir::IrModule& mod_;
     KirModuleSource* source_;
     std::vector<Line> lines_;
@@ -6368,11 +6774,11 @@ private:
     std::unordered_map<std::string, bool> trait_visibility_;
     std::unordered_map<std::string, bool> suspension_contracts_;
     bool has_package_ = false;
-    std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
+    std::unordered_map<Type, kir::FixedArraySem> c_arrays_;
     bool legacy_ = false;
     bool cleanup_push_compatibility_ = false;
-    Type return_type_ = sema::kInvalidType;
-    sema::TemplateTypes template_types_{};
+    Type return_type_ = kir::kInvalidType;
+    kir::TemplateTypes template_types_{};
     std::vector<Type> parameter_types_;
     size_t next_binding_ = 0;
     std::vector<std::string> assignments_;
@@ -6457,10 +6863,10 @@ private:
                 if (sig.ret == result && sig.params == params) return type;
             }
             const auto ptr = tp_.make_raw_pointer(tp_.void_type(), false);
-            auto shape = sema::StructTypeSem{};
+            auto shape = kir::StructTypeSem{};
             shape.name = "$kir.closure." + std::to_string(tp_.size());
             shape.fields = {{"entry", ptr}, {"env", ptr}};
-            const auto type = tp_.add(sema::SemType{std::move(shape)});
+            const auto type = tp_.add(kir::SemType{std::move(shape)});
             closures_.emplace(type, Signature{result, std::move(params)});
             return type;
         }
@@ -6504,7 +6910,7 @@ private:
                 return tp_.make_result(inner, parse_ty(line));
             }
             if (line.take(':')) return tp_.make_result(inner, parse_error_union(line, parse_error_member(line)));
-            if (!as<sema::EnumTypeSem>(inner)) line.fail("expected error enum members");
+            if (!as<kir::EnumTypeSem>(inner)) line.fail("expected error enum members");
             return parse_error_union(line, inner);
         }
         if (const auto it = structs_.find(name); it != structs_.end()) return it->second;
@@ -6541,8 +6947,8 @@ private:
     bool assignable(Type expected, Type actual) const {
         if (expected == actual || tp_.error_union_member_index(expected, actual) >= 0) return true;
         if (tp_.is_error_union(expected) && tp_.is_error_union(actual)) return tp_.compatible(expected, actual);
-        if (const auto* dst = as<sema::ResultTypeSem>(expected)) {
-            if (const auto* src = as<sema::ResultTypeSem>(actual)) {
+        if (const auto* dst = as<kir::ResultTypeSem>(expected)) {
+            if (const auto* src = as<kir::ResultTypeSem>(actual)) {
                 return assignable(dst->ok, src->ok) && assignable(dst->err, src->err);
             }
         }
@@ -6563,7 +6969,7 @@ private:
         auto type = parse_ty(line);
         if (tp_.is_error_union(expected)) {
             // An error binding can use the error component of a Result descriptor.
-            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+            if (const auto* result = as<kir::ResultTypeSem>(type)) type = result->err;
         }
         check_type(expected, type, line);
         return type;
@@ -6598,14 +7004,14 @@ private:
         }
         if (structs_.contains(name) || enums_.contains(name)) line.fail("duplicate aggregate " + name);
         if (key == "ENUM") {
-            const auto type = tp_.add(sema::SemType{sema::EnumTypeSem{.name = name}});
+            const auto type = tp_.add(kir::SemType{kir::EnumTypeSem{.name = name}});
             enums_.emplace(name, type);
             mod_.enum_types.push_back(type);
         } else {
-            sema::StructTypeSem type;
+            kir::StructTypeSem type;
             type.name = name;
             type.is_repr_c = key == "STRUCT_C";
-            const auto id = tp_.add(sema::SemType{std::move(type)});
+            const auto id = tp_.add(kir::SemType{std::move(type)});
             structs_.emplace(name, id);
             mod_.struct_types.push_back(id);
         }
@@ -6614,7 +7020,7 @@ private:
     void define_type(const std::string& key, KirLine& line) {
         const auto name = line.word(":,");
         if (key == "ENUM") {
-            std::vector<sema::EnumVariantSem> variants;
+            std::vector<kir::EnumVariantSem> variants;
             declaration_list(line, [&] {
                 auto variant = line.word();
                 if (std::ranges::any_of(variants, [&](const auto& v) { return v.name == variant; })) {
@@ -6623,7 +7029,7 @@ private:
                 auto payload = line.peek() == '(' ? parameter_types(line) : std::vector<Type>{};
                 variants.push_back({std::move(variant), std::move(payload)});
             });
-            std::get<sema::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
+            std::get<kir::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
         } else if (key == "TRAIT") {
             auto& methods = traits_.at(name);
             declaration_list(line, [&] {
@@ -6638,7 +7044,7 @@ private:
                 methods.emplace_back(std::move(method), Signature{parse_ty(line), std::move(params)});
             });
         } else {
-            std::vector<sema::StructFieldSem> fields;
+            std::vector<kir::StructFieldSem> fields;
             declaration_list(line, [&] {
                 auto field = line.word(":");
                 line.expect(':');
@@ -6649,7 +7055,7 @@ private:
                 require_value(type, line);
                 fields.push_back({std::move(field), type});
             });
-            std::get<sema::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
+            std::get<kir::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
         }
     }
 
@@ -6661,7 +7067,7 @@ private:
             template_types_ = {param->second, query->second, command->second};
             return;
         }
-        template_types_ = sema::register_template_types(tp_);
+        template_types_ = kir::register_template_types(tp_);
         // Legacy KIR can carry arbitrary user-defined aggregate names. Template opcodes
         // check the intrinsic shapes before operating on an explicitly declared name.
         template_types_.sql_param = enums_.try_emplace("SqlParam", template_types_.sql_param).first->second;
@@ -6670,7 +7076,7 @@ private:
     }
 
     void require_template_shape(bool sql, KirLine& line) {
-        const auto* aggregate = as<sema::StructTypeSem>(sql ? template_types_.sql_query : template_types_.command);
+        const auto* aggregate = as<kir::StructTypeSem>(sql ? template_types_.sql_query : template_types_.command);
         const auto& fields = aggregate->fields;
         if (fields.size() != 2 || fields[0].type != tp_.string_type() ||
             fields[0].name != (sql ? "sql" : "program") || fields[1].name != (sql ? "params" : "argv")) {
@@ -6684,7 +7090,7 @@ private:
             {"Signed", tp_.i64_type()}, {"Unsigned", tp_.u64_type()}, {"Real", tp_.f64_type()},
             {"Bool", tp_.bool_type()}, {"Text", tp_.string_type()}, {"Character", tp_.char_type()},
         };
-        const auto* parameter = as<sema::EnumTypeSem>(template_types_.sql_param);
+        const auto* parameter = as<kir::EnumTypeSem>(template_types_.sql_param);
         if (parameter->variants.size() != std::size(expected)) line.fail("incompatible SqlParam variants");
         for (size_t i = 0; i < std::size(expected); ++i) {
             const auto& variant = parameter->variants[i];
@@ -6715,7 +7121,7 @@ private:
                     line.fail("duplicate suspension contract " + name);
             } else if (attribute == "borrow_mut_self") {
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
-                    !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
+                    !as<kir::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
                 functions_.at(name).borrow_mut_self = true;
             } else if (attribute == "wasm_math_intrinsic") {
@@ -6728,8 +7134,8 @@ private:
                         return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
                     })) line.fail("invalid or duplicate export symbol");
                 const auto c_types = c_layout_types();
-                if (!sema::c_abi_type(c_types, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
-                        return sema::c_abi_type(c_types, param.type);
+                if (!kir::c_abi_type(c_types, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
+                        return kir::c_abi_type(c_types, param.type);
                     })) line.fail("export signature does not use C ABI types");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
@@ -6740,8 +7146,8 @@ private:
                 line.fail("invalid or duplicate trait visibility " + name);
             if (attribute == "private" && source_) source_->contracts.private_traits.insert(name);
         } else if (subject == "field") {
-            auto& aggregate = std::get<sema::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
-            const auto field = std::ranges::find(aggregate.fields, attribute, &sema::StructFieldSem::name);
+            auto& aggregate = std::get<kir::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
+            const auto field = std::ranges::find(aggregate.fields, attribute, &kir::StructFieldSem::name);
             if (field == aggregate.fields.end() || line.word() != "align") line.fail("invalid field attribute");
             const auto alignment = unsigned_int(line, line.word());
             if (!std::has_single_bit(alignment) || alignment > 4096 || field->alignment)
@@ -6751,7 +7157,7 @@ private:
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");
             if (attribute == "package_fingerprint" && subject == "struct") {
-                auto& structure = std::get<sema::StructTypeSem>(tp_.get(type).kind);
+                auto& structure = std::get<kir::StructTypeSem>(tp_.get(type).kind);
                 if (!structure.package_fingerprint.empty()) line.fail("duplicate type package fingerprint");
                 structure.package_fingerprint = line.quoted();
                 if (structure.package_fingerprint.empty()) line.fail("empty type package fingerprint");
@@ -6763,17 +7169,17 @@ private:
             } else if (attribute == "align") {
                 auto alignment = unsigned_int(line, line.word());
                 if (!std::has_single_bit(alignment) || alignment > 4096) line.fail("invalid alignment");
-                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
-                else std::get<sema::EnumTypeSem>(tp_.get(type).kind).alignment = alignment;
+                if (auto* st = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
+                else std::get<kir::EnumTypeSem>(tp_.get(type).kind).alignment = alignment;
             } else if (attribute == "repr") {
                 const auto mode = line.word();
-                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+                if (auto* st = std::get_if<kir::StructTypeSem>(&tp_.get(type).kind)) {
                     if (mode != "c" && mode != "packed" && mode != "transparent") line.fail("invalid representation");
                     st->is_repr_c = mode == "c";
                     st->packed = mode == "packed";
                     st->transparent = mode == "transparent";
                 } else {
-                    auto& en = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+                    auto& en = std::get<kir::EnumTypeSem>(tp_.get(type).kind);
                     en.explicit_repr = true;
                     if (mode == "u8") en.tag_width = 8;
                     else if (mode == "u16") en.tag_width = 16;
@@ -6788,7 +7194,7 @@ private:
     }
 
     void register_c_array(Type type, Type element, uint64_t count, KirLine& line) {
-        const auto& record = *as<sema::StructTypeSem>(type);
+        const auto& record = *as<kir::StructTypeSem>(type);
         const auto& fields = record.fields;
         const auto branch = [&](const auto& field, std::string_view name, uint64_t size) {
             const auto found = c_arrays_.find(field.type);
@@ -6803,7 +7209,7 @@ private:
              fields.size() == 2 && branch(fields[0], "left", count / 2) &&
                  branch(fields[1], "right", count - count / 2));
         if (!valid || record.is_repr_c || type == element ||
-            !c_arrays_.emplace(type, sema::FixedArraySem{element, count}).second)
+            !c_arrays_.emplace(type, kir::FixedArraySem{element, count}).second)
             line.fail("invalid or duplicate C array layout");
     }
 
@@ -6811,18 +7217,18 @@ private:
         if (done[id]) return;
         if (active[id]) throw KirError{"recursive by-value type " + tp_.to_string(id)};
         active[id] = true;
-        if (const auto* st = as<sema::StructTypeSem>(id)) {
+        if (const auto* st = as<kir::StructTypeSem>(id)) {
             for (const auto& field : st->fields) validate_layout(field.type, active, done);
-        } else if (const auto* en = as<sema::EnumTypeSem>(id)) {
+        } else if (const auto* en = as<kir::EnumTypeSem>(id)) {
             for (const auto& variant : en->variants) {
                 for (const auto type : variant.payload_types) validate_layout(type, active, done);
             }
-        } else if (const auto* opt = as<sema::OptionTypeSem>(id)) {
+        } else if (const auto* opt = as<kir::OptionTypeSem>(id)) {
             validate_layout(opt->inner, active, done);
-        } else if (const auto* res = as<sema::ResultTypeSem>(id)) {
+        } else if (const auto* res = as<kir::ResultTypeSem>(id)) {
             validate_layout(res->ok, active, done);
             validate_layout(res->err, active, done);
-        } else if (const auto* error_union = as<sema::ErrorUnionTypeSem>(id)) {
+        } else if (const auto* error_union = as<kir::ErrorUnionTypeSem>(id)) {
             for (const auto member : error_union->members) validate_layout(member, active, done);
         }
         active[id] = false;
@@ -6831,7 +7237,7 @@ private:
 
     void validate_aggregate_layouts() const {
         for (const auto& [type, _] : c_arrays_) {
-            const auto& record = *as<sema::StructTypeSem>(type);
+            const auto& record = *as<kir::StructTypeSem>(type);
             if (record.alignment || record.is_repr_c || record.packed || record.transparent ||
                 std::ranges::any_of(record.fields, [](const auto& field) { return field.alignment != 0; }))
                 throw KirError{"C array layout cannot have representation or alignment overrides"};
@@ -6977,7 +7383,7 @@ private:
     }
 
     Type unwrap_ref(Type type) const {
-        if (const auto* ref = as<sema::HeapRefSem>(type)) return ref->inner;
+        if (const auto* ref = as<kir::HeapRefSem>(type)) return ref->inner;
         return type;
     }
 
@@ -7220,10 +7626,15 @@ private:
     }
 
     ir::IrExprPtr typed_storage(const std::string& head, KirLine& line, const Scope& scope) {
-        const auto type = parse_ty(line);
-        require_value(type, line);
         const auto i64 = tp_.i64_type();
         std::vector<ir::IrExprPtr> args;
+        if (head == "STACK_SLOT") {
+            args.push_back(parse_expr(line, scope));
+            require_value(args.back()->type, line);
+            return expr(i64, ir::IrCall{"$kir.storage.stack", std::move(args)});
+        }
+        const auto type = parse_ty(line);
+        require_value(type, line);
         if (head == "ALIGNOF" || head == "TYPED_ALLOC") {
             // An unevaluated layout operand carries the type through the shared IR.
             args.push_back(expr(i64, ir::IrSizeOf{type}));
@@ -7302,8 +7713,8 @@ private:
             auto field = line.word("=");
             line.expect('=');
             auto value = parse_expr(line, scope);
-            const auto& fields = as<sema::StructTypeSem>(type)->fields;
-            const auto it = std::ranges::find(fields, field, &sema::StructFieldSem::name);
+            const auto& fields = as<kir::StructTypeSem>(type)->fields;
+            const auto it = std::ranges::find(fields, field, &kir::StructFieldSem::name);
             if (it == fields.end()) line.fail("unknown field " + field + " on " + literal.struct_name);
             if (std::ranges::any_of(literal.fields, [&](const auto& f) { return f.first == field; })) {
                 line.fail("duplicate initializer for field " + field);
@@ -7314,35 +7725,35 @@ private:
         return expr(type, std::move(literal));
     }
 
-    const sema::EnumVariantSem& variant(Type type, uint64_t tag, KirLine& line) const {
-        const auto& en = *as<sema::EnumTypeSem>(type);
+    const kir::EnumVariantSem& variant(Type type, uint64_t tag, KirLine& line) const {
+        const auto& en = *as<kir::EnumTypeSem>(type);
         if (tag >= en.variants.size() || tag > INT32_MAX) {
             line.fail("invalid variant index " + std::to_string(tag) + " on " + en.name);
         }
         return en.variants[tag];
     }
 
-    const sema::ResultTypeSem& result_type(Type type, KirLine& line) const {
-        if (const auto* result = as<sema::ResultTypeSem>(type)) return *result;
+    const kir::ResultTypeSem& result_type(Type type, KirLine& line) const {
+        if (const auto* result = as<kir::ResultTypeSem>(type)) return *result;
         line.fail("expected a Result, got " + tp_.to_string(type));
     }
 
-    const sema::OptionTypeSem& option_type(Type type, KirLine& line) const {
-        if (const auto* opt = as<sema::OptionTypeSem>(type)) return *opt;
+    const kir::OptionTypeSem& option_type(Type type, KirLine& line) const {
+        if (const auto* opt = as<kir::OptionTypeSem>(type)) return *opt;
         line.fail("expected an Option, got " + tp_.to_string(type));
     }
 
     Type error_member(Type type, uint64_t index, KirLine& line) const {
-        const auto* error_union = as<sema::ErrorUnionTypeSem>(type);
+        const auto* error_union = as<kir::ErrorUnionTypeSem>(type);
         if (!error_union || index >= error_union->members.size() || index > INT32_MAX) {
             line.fail("invalid error union member index " + std::to_string(index));
         }
         return error_union->members[index];
     }
 
-    const sema::FixedArraySem& native_array(Type type, KirLine& line) const {
+    const kir::FixedArraySem& native_array(Type type, KirLine& line) const {
         const auto found = c_arrays_.find(type);
-        const auto* structure = as<sema::StructTypeSem>(type);
+        const auto* structure = as<kir::StructTypeSem>(type);
         if (found == c_arrays_.end() || !structure || !structure->fields.empty())
             line.fail("expected a flat native fixed-array struct");
         return found->second;
@@ -7428,12 +7839,12 @@ private:
         if (!legacy_ && head == "ISOLATE") {
             const auto type = parse_ty(line);
             const auto& result = result_type(type, line);
-            const auto* info = as<sema::StructTypeSem>(result.err);
+            const auto* info = as<kir::StructTypeSem>(result.err);
             if (!info || info->fields.size() != 5) line.fail("expected an isolate trap record");
             const auto& fields = info->fields;
-            const auto* kind = as<sema::EnumTypeSem>(fields[0].type);
+            const auto* kind = as<kir::EnumTypeSem>(fields[0].type);
             const auto pcs = c_arrays_.find(fields[2].type);
-            const auto* array = as<sema::StructTypeSem>(fields[2].type);
+            const auto* array = as<kir::StructTypeSem>(fields[2].type);
             if (fields[0].name != "kind" || !kind ||
                 fields[1].name != "message" || fields[1].type != tp_.string_type() ||
                 fields[2].name != "pcs" || pcs == c_arrays_.end() || !array || !array->fields.empty() ||
@@ -7502,7 +7913,7 @@ private:
             while (line.peek() != ')') {
                 const auto spec = line.quoted();
                 auto value = parse_expr(line, scope);
-                if ((!spec.empty() && !valid_format_spec(spec)) || !sema::template_accepts(tp_, value->type, spec))
+                if ((!spec.empty() && !valid_format_spec(spec)) || !kir::template_accepts(tp_, value->type, spec))
                     line.fail("invalid format specification or value type");
                 format.specs.push_back(spec);
                 format.values.push_back(std::move(value));
@@ -7517,7 +7928,7 @@ private:
             auto values = arguments(line, scope);
             if (text.empty()) line.fail("expected a SQL template or command program");
             for (const auto& value : values) {
-                if (sql ? !sema::template_accepts(tp_, value->type, "") : value->type != tp_.string_type())
+                if (sql ? !kir::template_accepts(tp_, value->type, "") : value->type != tp_.string_type())
                     line.fail("invalid SQL parameter or command argument type");
             }
             if (sql) return ir::sql_query(tp_, template_types_, std::move(text), std::move(values));
@@ -7560,7 +7971,8 @@ private:
             for (const auto& item : items) check_type(element, item->type, line);
             return expr(type, ir::IrSliceLit{std::move(items)});
         }
-        if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE")) {
+        if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "STACK_SLOT" ||
+                         head == "PTR_LOAD" || head == "PTR_STORE")) {
             return typed_storage(head, line, scope);
         }
         if (!legacy_ && (head == "CLOSURE" || head == "FN_ADDR")) return callable_address(head, line, scope);
@@ -7648,7 +8060,7 @@ private:
             auto base = parse_expr(line, scope);
             auto name = line.word();
             const auto index = unsigned_int(line, line.word());
-            const auto* st = as<sema::StructTypeSem>(unwrap_ref(base->type));
+            const auto* st = as<kir::StructTypeSem>(unwrap_ref(base->type));
             if (!st) line.fail("field base must be a struct or struct reference");
             if (index >= st->fields.size() || index > UINT32_MAX || st->fields[index].name != name) {
                 line.fail("invalid field index " + std::to_string(index) + " for " + st->name + "." + name);
@@ -7687,7 +8099,7 @@ private:
         if (head == "wrap") return wrap(line, scope);
         if (head == "widen") {
             auto type = parse_ty(line);
-            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+            if (const auto* result = as<kir::ResultTypeSem>(type)) type = result->err;
             const auto member = unsigned_int(line, line.word());
             const auto expected = error_member(type, member, line);
             auto inner = parse_expr(line, scope);
@@ -7901,17 +8313,17 @@ private:
         };
         const auto type = match.scrutinee->type;
         if (type == tp_.bool_type()) return covers(PatKind::Bool, 0) && covers(PatKind::Bool, 1);
-        if (as<sema::OptionTypeSem>(type)) return covers(PatKind::Some) && covers(PatKind::None);
-        if (as<sema::ResultTypeSem>(type)) return covers(PatKind::Ok) && covers(PatKind::Err);
-        if (const auto* en = as<sema::EnumTypeSem>(type)) {
+        if (as<kir::OptionTypeSem>(type)) return covers(PatKind::Some) && covers(PatKind::None);
+        if (as<kir::ResultTypeSem>(type)) return covers(PatKind::Ok) && covers(PatKind::Err);
+        if (const auto* en = as<kir::EnumTypeSem>(type)) {
             for (size_t tag = 0; tag < en->variants.size(); ++tag) {
                 if (!covers(PatKind::EnumVariant, tag)) return false;
             }
             return true;
         }
-        if (const auto* eu = as<sema::ErrorUnionTypeSem>(type)) {
+        if (const auto* eu = as<kir::ErrorUnionTypeSem>(type)) {
             for (size_t member = 0; member < eu->members.size(); ++member) {
-                const auto* en = as<sema::EnumTypeSem>(eu->members[member]);
+                const auto* en = as<kir::EnumTypeSem>(eu->members[member]);
                 for (size_t tag = 0; tag < en->variants.size(); ++tag) {
                     if (!covers(PatKind::ErrorUnionVariant, tag, member)) return false;
                 }
@@ -7986,7 +8398,7 @@ private:
         if (tp_.is_mem_manager(operand.type)) return true;
         if (operand.type != tp_.i64_type()) return false;
         const auto* field = std::get_if<ir::IrField>(&operand.kind);
-        const auto* structure = field ? as<sema::StructTypeSem>(unwrap_ref(field->base->type)) : nullptr;
+        const auto* structure = field ? as<kir::StructTypeSem>(unwrap_ref(field->base->type)) : nullptr;
         return structure && field->field == "handle" &&
             (structure->name == "ArenaMgr" || structure->name == "std.mem.ArenaMgr");
     }
@@ -8373,8 +8785,8 @@ private:
     }
 };
 
-bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::IrModule& mod,
-                                 std::string& err, sema::TypePool* c_types,
+bool deserialize_kir_module_impl(std::string_view text, kir::TypePool& tp, ir::IrModule& mod,
+                                 std::string& err, kir::TypePool* c_types,
                                  KirModuleSource* source) {
     try {
         KirDeserializer parser(text, tp, mod, source);
@@ -8388,7 +8800,7 @@ bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::
 }
 
 struct KirLayoutQuery {
-    sema::TypePool types;
+    kir::TypePool types;
     ir::IrModule module;
     llvm::LLVMContext context;
     KirDeserializer parser;
@@ -8731,7 +9143,7 @@ ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool de
     return copy;
 }
 
-std::string function_abi_signature(const ir::IrFunction& fn, const sema::TypePool& types) {
+std::string function_abi_signature(const ir::IrFunction& fn, const kir::TypePool& types) {
     std::string text = fn.name;
     text.push_back(' ');
     text += types.to_string(fn.ret_type);
@@ -8925,13 +9337,297 @@ std::string kir_codegen_fingerprint(const CodegenOptions& opts) {
     material += "verify=" + std::to_string(opts.verify_llvm) + "\n";
     material += "coro=" + std::string(coro_mode_name(effective_coro_mode(opts.coro_mode))) + "\n";
     material += "shared=" + std::to_string(opts.shared_library) + "\n";
+    if (opts.native_dylib_symbols) {
+        std::vector<std::string_view> symbols(opts.native_dylib_symbols->begin(), opts.native_dylib_symbols->end());
+        std::ranges::sort(symbols);
+        for (const auto symbol : symbols) material += "native-symbol=" + std::string(symbol) + "\n";
+    }
     material += "symbols=" + std::to_string(static_cast<int>(opts.release_symbols)) + "\n";
     material += "wasm-debug=" + std::to_string(opts.wasm_debug) + "\n";
+    if (build::current_cache_zones().low_io()) material += "low-io=1\n";
     for (const char* name : {"KEEL_SANITIZE_MEM", "KEEL_SANITIZE_QUARANTINE"}) {
         const char* value = std::getenv(name);
         if (value) material += std::string(name) + "=" + kir_cache_digest(value) + "\n";
     }
     return kir_cache_digest(material);
+}
+
+struct NativePackageGroup {
+    std::string name;
+    std::vector<size_t> definitions;
+    std::unordered_set<std::string> vtables;
+    std::string archive_key;
+};
+
+struct NativeDependencyPartition {
+    std::map<std::string, NativePackageGroup> packages;
+    std::unordered_set<std::string> exports;
+    std::unordered_set<std::string> workspace_vtables;
+    std::vector<std::string> owners;
+};
+
+llvm::Expected<std::unordered_set<std::string>> native_runtime_exports(llvm::StringRef path) {
+    auto binary = llvm::object::ObjectFile::createObjectFile(path);
+    if (!binary) return binary.takeError();
+
+    // The native link also supplies the separate crypto archive.
+    std::unordered_set<std::string> symbols{
+        "keel_ed25519_public_key_from_seed", "keel_ed25519_sign",
+        "keel_ed25519_verify", "keel_ed25519_verify_parts"};
+    const auto* image = binary->getBinary();
+    if (const auto* macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(image)) {
+        llvm::Error error = llvm::Error::success();
+        for (const auto& symbol : macho->exports(error)) {
+            auto name = symbol.name();
+            if (name.consume_front("_")) symbols.insert(name.str());
+        }
+        if (error) return error;
+    } else if (const auto* elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(image)) {
+        using llvm::object::SymbolRef;
+        for (const auto& symbol : elf->getDynamicSymbolIterators()) {
+            auto flags = symbol.getFlags();
+            if (!flags) return flags.takeError();
+            if (!(*flags & SymbolRef::SF_Exported) || (*flags & SymbolRef::SF_Undefined)) continue;
+            auto name = symbol.getName();
+            if (!name) return name.takeError();
+            symbols.insert(name->str());
+        }
+    } else if (const auto* coff = llvm::dyn_cast<llvm::object::COFFObjectFile>(image)) {
+        for (const auto& symbol : coff->export_directories()) {
+            llvm::StringRef name;
+            if (auto error = symbol.getSymbolName(name)) return error;
+            if (!name.empty()) symbols.insert(name.str());
+        }
+    }
+    return symbols;
+}
+
+NativeDependencyPartition partition_native_dependencies(const ir::IrModule& module, const KirModuleSource& source,
+                                                         const NativeDependencyLink& inputs,
+                                                         bool has_native_inputs, llvm::StringRef shared_runtime) {
+    NativeDependencyPartition partition;
+    const auto count = module.functions.size();
+    partition.owners.resize(count);
+    std::unordered_map<std::string, size_t> definitions;
+    std::unordered_set<std::string> foreign_symbols;
+    std::unordered_set<std::string> runtime_symbols;
+    if (has_native_inputs) {
+        auto exports = native_runtime_exports(shared_runtime);
+        if (exports) runtime_symbols = std::move(*exports);
+        // Keep foreign calls in the executable when the ABI cannot be read.
+        else llvm::consumeError(exports.takeError());
+    }
+    std::unordered_map<std::string, const ir::IrVtable*> vtables;
+    for (const auto& vt : module.vtables) vtables.emplace(vt.trait_name + "::" + vt.concrete_struct, &vt);
+
+    std::vector<size_t> work;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& fn = module.functions[i];
+        if (fn.is_extern) {
+            if (has_native_inputs && !fn.from_metadata && !runtime_symbols.contains(fn.name))
+                foreign_symbols.insert(fn.name);
+            continue;
+        }
+        definitions.emplace(fn.name, i);
+        if (!fn.export_symbol.empty()) definitions.emplace(fn.export_symbol, i);
+        const auto loc = source.locations.functions.find(fn.name);
+        if (loc == source.locations.functions.end() || fn.name == "main" || fn.name == "keel_vthread_entry") continue;
+        const auto file = inputs.sources.find(loc->second.file);
+        if (file == inputs.sources.end()) continue;
+        const auto& owner = file->second.lock_digest;
+        partition.owners[i] = owner;
+        partition.packages[owner].name = file->second.package;
+        work.push_back(i);
+    }
+    if (work.empty()) return partition;
+
+    std::vector<ir::FunctionReferences> references(count);
+    std::vector<bool> requires_native_input(count);
+    std::vector<std::vector<size_t>> callees(count), callers(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& fn = module.functions[i];
+        if (fn.is_extern) continue;
+        auto& refs = references[i];
+        refs = ir::function_references(fn);
+        for (const auto& name : refs.vtables) {
+            const auto vt = vtables.find(name);
+            if (vt != vtables.end()) refs.symbols.insert(vt->second->method_fns.begin(), vt->second->method_fns.end());
+        }
+        // Numeric submissions implicitly reference the executable's dispatcher.
+        if (std::ranges::any_of(refs.symbols, is_numeric_task_submission))
+            refs.symbols.insert("keel_vthread_entry");
+        for (const auto& name : refs.symbols) {
+            const auto target = definitions.find(name);
+            if (target == definitions.end()) {
+                // These declarations may resolve to workspace-owned C/C++
+                // objects or libraries. Keep that binding in the executable.
+                if (foreign_symbols.contains(name)) requires_native_input[i] = true;
+                continue;
+            }
+            callees[i].push_back(target->second);
+            callers[target->second].push_back(i);
+        }
+    }
+
+    // Standard libraries and compiler-generated helpers used by a package
+    // travel with the merged image. Application code remains in the CGUs.
+    const std::string support = "@support";
+    for (size_t next = 0; next < work.size(); ++next) {
+        for (const auto callee : callees[work[next]]) {
+            if (!partition.owners[callee].empty() || requires_native_input[callee]) continue;
+            const auto& fn = module.functions[callee];
+            const auto loc = source.locations.functions.find(fn.name);
+            const bool bundled = loc == source.locations.functions.end() || loc->second.file.empty() ||
+                (loc->second.file.starts_with("../") && !inputs.workspace_sources.contains(loc->second.file)) ||
+                loc->second.file.starts_with("<");
+            if (fn.name == "main" || fn.name == "keel_vthread_entry" || !bundled) continue;
+            partition.owners[callee] = support;
+            work.push_back(callee);
+        }
+    }
+
+    // A specialization that directly calls application code belongs in L2,
+    // along with any package functions that need it. L1 has no upward imports.
+    std::vector<size_t> workspace;
+    for (size_t i = 0; i < count; ++i) {
+        if (requires_native_input[i]) partition.owners[i].clear();
+        if (partition.owners[i].empty()) workspace.push_back(i);
+    }
+    for (size_t next = 0; next < workspace.size(); ++next) {
+        for (const auto caller : callers[workspace[next]]) {
+            if (partition.owners[caller].empty()) continue;
+            partition.owners[caller].clear();
+            workspace.push_back(caller);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& owner = partition.owners[i];
+        const auto& refs = references[i];
+        if (owner.empty()) {
+            partition.workspace_vtables.insert(refs.vtables.begin(), refs.vtables.end());
+            for (const auto callee : callees[i])
+                if (!partition.owners[callee].empty()) partition.exports.insert(module.functions[callee].name);
+            continue;
+        }
+        auto& package = partition.packages[owner];
+        package.definitions.push_back(i);
+        package.vtables.insert(refs.vtables.begin(), refs.vtables.end());
+        const auto& name = module.functions[i].name;
+        const auto loc = source.locations.functions.find(name);
+        if (owner != support && loc != source.locations.functions.end() && loc->second.is_pub)
+            partition.exports.insert(name);
+    }
+    if (const auto found = partition.packages.find(support); found != partition.packages.end())
+        found->second.name = "keel.native_support";
+    std::erase_if(partition.packages, [](const auto& entry) { return entry.second.definitions.empty(); });
+    return partition;
+}
+
+void keep_native_vtables(ir::IrModule& module, const std::unordered_set<std::string>& tables) {
+    std::erase_if(module.vtables, [&](const auto& vt) {
+        return !tables.contains(vt.trait_name + "::" + vt.concrete_struct);
+    });
+}
+
+bool prepare_native_dependencies(ir::IrModule& module, const KirModuleSource& source,
+                                 CodegenOptions& opts, NativeDependencyPartition& partition,
+                                 std::vector<std::string>& libraries, std::string& error) {
+    namespace fs = std::filesystem;
+    const auto& inputs = *opts.native_dependencies;
+    const auto shared_runtime = LlvmBackend::shared_runtime_library();
+    partition = partition_native_dependencies(module, source, inputs, !libraries.empty(), shared_runtime);
+    if (partition.packages.empty()) return true;
+
+    auto package_opts = opts;
+    package_opts.shared_library = true;
+    package_opts.native_dylib_symbols = &partition.exports;
+    // Archive keys include the exported ABI and declarations used to lower
+    // cross-package calls. Full aggregate layouts are conservative inputs.
+    const auto abi = kir_codegen_fingerprint(package_opts) + "\n" + normalize_kir_key_text(source.global_text);
+    auto merge_key = "keel-native-deps-v1\n" + cache_file_digest(shared_runtime) + "\n";
+    std::vector<std::string> signatures;
+    for (const auto& fn : module.functions) {
+        if (fn.name != "main") signatures.push_back(function_abi_signature(fn, *module.types));
+    }
+    std::ranges::sort(signatures);
+    for (auto& [pin, package] : partition.packages) {
+        std::string material = abi + "\n" + pin + "\n";
+        for (const auto index : package.definitions) {
+            const auto& fn = module.functions[index];
+            material += function_abi_signature(fn, *module.types) + "\n" + source.function_text.at(fn.name) + "\n";
+            if (const auto loc = source.locations.functions.find(fn.name); loc != source.locations.functions.end())
+                material += loc->second.file + ":" + std::to_string(loc->second.first.line) + "\n";
+        }
+        // Call and declaration ABI can change independently of the body text.
+        for (const auto& signature : signatures) material += signature + "\n";
+        package.archive_key = kir_cache_digest(material);
+        merge_key += pin + " " + package.archive_key + "\n";
+    }
+
+    const build::GlobalCacheLayout layout(inputs.cache_root);
+    build::ActionCache cache(inputs.cache_root);
+    const auto link = [&](const fs::path& library, std::string& failure) {
+        std::vector<std::string> archives;
+        const auto scratch = library.parent_path();
+        for (const auto& [pin, package] : partition.packages) {
+            const auto compile = [&](build::ActionOutputs& outputs, std::string& message) {
+                CguShard shard;
+                std::vector<int> assignment(module.functions.size(), -1);
+                for (auto index : package.definitions) assignment[index] = 0;
+                materialize_cgu_shard(module, assignment, shard);
+                keep_native_vtables(shard.module, package.vtables);
+                const auto object = (scratch / "package.o").string();
+                const auto archive = (scratch / "package.a").string();
+                LlvmBackend backend;
+                if (!backend.compile_object(shard.module, object, message, package_opts, &source.locations) ||
+                    !LlvmBackend::archive_objects({object}, archive, message)) return false;
+                const auto bytes = llvm::MemoryBuffer::getFile(archive, false, false);
+                if (!bytes) {
+                    message = "cannot read PIC archive: " + bytes.getError().message();
+                    return false;
+                }
+                build::HostBmeta bmeta{.pkg_name = package.name, .semantic_fingerprint = {},
+                    .link_fingerprint = {}, .symbols = {}, .json_payload = {}};
+                for (auto index : package.definitions) {
+                    const auto& fn = module.functions[index];
+                    if (partition.exports.contains(fn.name))
+                        bmeta.symbols.push_back(build::make_exported_symbol(build::ExportKind::Function, fn.name,
+                            function_abi_signature(fn, *module.types), false, false));
+                }
+                outputs.artifacts.emplace("package.a", (*bytes)->getBuffer().str());
+                outputs.public_bmeta = build::encode_bmeta_bin(
+                    build::finalize_bmeta(std::move(bmeta), kir_cache_digest((*bytes)->getBuffer())));
+                std::error_code ignored;
+                fs::remove(object, ignored);
+                fs::remove(archive, ignored);
+                return true;
+            };
+            build::CachedActionResult artifact;
+            if (!cache.run_native_package(package.archive_key, compile, artifact, failure)) return false;
+            archives.push_back(layout.cas_path(artifact.artifacts.at("package.a")).string());
+        }
+        package_opts.merge_package_archives = true;
+        return LlvmBackend::link_shared_library(archives, library.string(), failure, {}, package_opts);
+    };
+
+    fs::path library;
+    if (!build::cache_native_dylib(layout, kir_cache_digest(merge_key), LlvmBackend::shared_library_suffix(),
+                                  link, library, error)) return false;
+#if defined(_WIN32)
+    library.replace_extension(".lib");
+#endif
+    libraries.push_back(library.string());
+    opts.native_dylib_symbols = &partition.exports;
+    for (size_t i = 0; i < module.functions.size(); ++i) {
+        if (partition.owners[i].empty()) continue;
+        // Keep the original Keel calling convention and symbol spelling.
+        auto& fn = module.functions[i];
+        fn.body.clear();
+        fn.is_extern = true;
+        fn.from_metadata = true;
+    }
+    keep_native_vtables(module, partition.workspace_vtables);
+    return true;
 }
 
 bool cgu_split_dwarf(const CodegenOptions& opts) {
@@ -8943,18 +9639,28 @@ bool cgu_split_dwarf(const CodegenOptions& opts) {
 #endif
 }
 
-std::filesystem::path cgu_cache_root(bool enabled) {
-    if (!enabled || kir_compiler_digest().empty()) return {};
-    if (!g_keel_cgu_cache_override.empty()) return g_keel_cgu_cache_override;
-    if (const char* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache) return cache;
-    return build::resolve_global_cache_root();
+// The checksummed index records the version of each artifact observed by the
+// publisher. Legacy digest-only sidecars remain usable with full verification.
+std::string cgu_stat_digest(const std::filesystem::path& path) {
+    llvm::sys::fs::file_status status;
+    if (llvm::sys::fs::status(path.string(), status) || !llvm::sys::fs::is_regular_file(status)) return {};
+    return kir_cache_digest(std::to_string(status.getSize()) + ":" +
+        std::to_string(status.getLastModificationTime().time_since_epoch().count()));
 }
 
 class CguObjectCache {
 public:
     CguObjectCache(const CodegenOptions& opts, bool shardable)
-        : layout_(cgu_cache_root(shardable && opts.enable_cgu_cache)),
-          split_dwarf_(enabled() && cgu_split_dwarf(opts)) {}
+        : zones_(build::current_cache_zones()),
+          layout_(shardable && opts.enable_cgu_cache && !kir_compiler_digest().empty()
+                      ? zones_.hot_exec : std::filesystem::path{}),
+          split_dwarf_(enabled() && !zones_.low_io() && cgu_split_dwarf(opts)),
+          full_verify_(std::getenv("KEEL_CACHE_FULL_VERIFY") &&
+                       std::string_view(std::getenv("KEEL_CACHE_FULL_VERIFY")) == "1") {}
+
+    [[nodiscard]] std::filesystem::path lock_path(std::string_view key) const {
+        return build::cache_lock_path(layout_.lock_path(key), zones_.scratch);
+    }
 
     [[nodiscard]] bool enabled() const noexcept { return !layout_.root().empty(); }
     [[nodiscard]] bool split_dwarf() const noexcept { return split_dwarf_; }
@@ -8969,38 +9675,57 @@ public:
     [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
         if (!enabled()) return std::nullopt;
         const auto path = layout_.cgu_object_path(key);
-        const auto digests = build::read_cgu_cache_index(digest_path_for(key));
-        if (digests.size() != (split_dwarf_ ? 2u : 1u) || cache_file_digest(path) != digests[0])
-            return std::nullopt;
-        if (split_dwarf_ && cache_file_digest(dwo_path_for(key), /*allow_empty=*/true) != digests[1])
-            return std::nullopt;
+        const auto index = digest_path_for(key);
+        const auto digests = build::read_cgu_cache_index(index);
+        const size_t count = split_dwarf_ ? 2 : 1;
+        if (digests.size() != count && digests.size() != 2 * count) return lookup_base(key);
+        const bool indexed = digests.size() == 2 * count;
+        bool refresh = !indexed;
+        const auto dwo = dwo_path_for(key);
+        std::string metadata[2];
+        const auto valid = [&](const auto& artifact, size_t i, bool allow_empty) {
+            metadata[i] = cgu_stat_digest(artifact);
+            if (metadata[i].empty()) return false;
+            const bool matches = indexed && metadata[i] == digests[count + i];
+            if (!full_verify_ && matches) return true;
+            if (cache_file_digest(artifact, allow_empty) != digests[i] ||
+                cgu_stat_digest(artifact) != metadata[i]) return false;
+            refresh |= !matches;
+            return true;
+        };
+        if (!valid(path, 0, false) || (split_dwarf_ && !valid(dwo, 1, true)))
+            return lookup_base(key);
+        if (refresh) {
+            // Pulling a bundle or copying an older cache changes file metadata.
+            // Recheck content once, then reuse the normalized local metadata.
+            std::vector<std::string> updated(digests.begin(), digests.begin() + count);
+            updated.insert(updated.end(), metadata, metadata + count);
+            build::write_cgu_cache_index(index, updated);
+        }
         return path;
     }
 
     [[nodiscard]] std::filesystem::path make_temp_path(const std::filesystem::path& final_path,
                                                         std::string& error) const {
         namespace fs = std::filesystem;
-        llvm::SmallString<256> temp;
-        if (enabled()) {
-            const auto parent = final_path.parent_path();
-            std::error_code ec;
-            fs::create_directories(parent, ec);
-            if (ec) {
-                error = "cannot create CGU cache shard `" + parent.string() + "`: " + ec.message();
-                return {};
-            }
-            const auto model = final_path.string() + ".tmp.%%%%%%";
+        try {
+            const auto parent = enabled() ? final_path.parent_path() : zones_.scratch;
+            build::ensure_cache_directory(parent);
+            const auto name = enabled() ? final_path.filename().string() : "keel-cgu.o";
+            const auto path = parent / (name + "." + build::cache_random_suffix() +
+                                        (enabled() ? ".tmp" : ".tmp.o"));
             int fd = -1;
-            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, temp)) {
+            if (const auto result = llvm::sys::fs::openFileForWrite(
+                    path.string(), fd, llvm::sys::fs::CD_CreateNew)) {
                 error = "cannot create CGU temp file: " + result.message();
                 return {};
             }
             llvm::sys::fs::closeFile(fd);
-        } else if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
-            error = "cannot create CGU scratch object: " + result.message();
+            return path;
+        } catch (const std::exception& failure) {
+            error = failure.what();
             return {};
         }
-        return fs::path(std::string(temp));
     }
 
     [[nodiscard]] bool publish(const std::filesystem::path& object, const std::filesystem::path& dwo,
@@ -9017,15 +9742,40 @@ public:
             error = "cannot verify newly compiled CGU artifacts";
             return false;
         }
-        if (!publish_file(object, final_path, error) ||
-            (split_dwarf_ && !publish_file(dwo, dwo_path_for(key), error))) {
+        std::string object_stat, dwo_stat;
+        if (!publish_file(object, final_path, object_stat, error) ||
+            (split_dwarf_ && !publish_file(dwo, dwo_path_for(key), dwo_stat, error))) {
             return false;
         }
+        digests.push_back(std::move(object_stat));
+        if (split_dwarf_) digests.push_back(std::move(dwo_stat));
         build::write_cgu_cache_index(digest_path_for(key), digests);
         return true;
     }
 
 private:
+    [[nodiscard]] std::optional<std::filesystem::path> lookup_base(const std::string& key) const {
+        const auto object = layout_.cgu_object_path(key);
+        try {
+            auto base = build::find_base_cgu(object.lexically_relative(layout_.root()), split_dwarf_,
+                                             zones_.read_only_base_dirs);
+            if (!base) return std::nullopt;
+            const auto hydrate = [&](const auto& path, std::string_view bytes) {
+                build::CacheTempFile temp(path);
+                temp.write(bytes);
+                base->digests.push_back(cgu_stat_digest(temp.path()));
+                temp.commit(path, false);
+                build::cache_io_stats().sequential_bytes += bytes.size();
+            };
+            hydrate(object, base->object);
+            if (base->dwo) hydrate(dwo_path_for(key), *base->dwo);
+            build::write_cgu_cache_index(digest_path_for(key), base->digests);
+            return object;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
     [[nodiscard]] std::filesystem::path digest_path_for(std::string_view key) const {
         auto path = layout_.cgu_object_path(key);
         path += ".digests";
@@ -9033,34 +9783,24 @@ private:
     }
 
     static bool publish_file(const std::filesystem::path& temp, const std::filesystem::path& path,
-                             std::string& error) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
-                        fs::perm_options::replace, ec);
-        if (ec) {
-            error = "cannot seal CGU file: " + ec.message();
+                             std::string& stat, std::string& error) {
+        try {
+            build::sync_cache_file(temp);
+            stat = cgu_stat_digest(temp);
+            // CGUs are keyed by compilation inputs. Atomic replacement
+            // supports repair without invalidating readers of the old inode.
+            build::install_cache_file(temp, path, false);
+            return true;
+        } catch (const std::exception& failure) {
+            error = failure.what();
             return false;
         }
-        fs::rename(temp, path, ec);
-#ifdef _WIN32
-        // Windows cannot replace a read-only file. The per-key writer lock
-        // serializes repairs of corrupt entries.
-        if (ec) {
-            std::error_code ignored;
-            fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
-            fs::rename(temp, path, ec);
-        }
-#endif
-        if (ec) {
-            error = "cannot publish CGU file: " + ec.message();
-            return false;
-        }
-        return true;
     }
 
+    build::CacheZones zones_;
     build::GlobalCacheLayout layout_;
     bool split_dwarf_;
+    bool full_verify_;
 };
 
 struct CguBuildResult {
@@ -9142,7 +9882,7 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                 std::optional<build::SingleflightLock> lock;
                 if (cache.enabled()) {
                     try {
-                        lock.emplace(cache.layout().lock_path(key));
+                        lock.emplace(cache.lock_path(key));
                     } catch (const std::exception& failure) {
                         std::lock_guard guard(error_mutex);
                         if (result.error.empty()) result.error = failure.what();
@@ -9192,7 +9932,7 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
 
 }  // namespace
 
-bool deserialize_kir_module(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+bool deserialize_kir_module(std::string_view text, kir::TypePool& types, ir::IrModule& module,
                             std::string& error, KirSourceLocationTable* locations, KirModuleContracts* contracts) {
     KirModuleSource source;
     if (!deserialize_kir_module_impl(text, types, module, error, nullptr, &source)) return false;
@@ -9347,7 +10087,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool shared_library, std::string_view target_triple = {},
                              bool wasm_debug = false,
                              CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
-                             bool archive = false) {
+                             bool archive = false, const CodegenOptions* native_options = nullptr) {
     g_last_kir_link_timings = {};
     const bool require_materialization = std::exchange(g_require_kir_materialization, false);
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
@@ -9368,8 +10108,9 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
 
     const bool keep_object = keep_obj_path && *keep_obj_path;
-    CodegenOptions opts;
+    CodegenOptions opts = native_options ? *native_options : CodegenOptions{};
     opts.opt_level = static_cast<int>(opt_level);
+    if (link_self_backend) opts.linkage = LinkageMode::Static;
     opts.verify_llvm = verify_llvm != 0;
     opts.shared_library = shared_library;
     opts.target_triple = target_triple;
@@ -9377,17 +10118,61 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.release_symbols = release_symbols;
     const bool wasm = normalized_target(target_triple).isWasm();
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
+    const auto zones = build::current_cache_zones();
+#if defined(__APPLE__) || defined(__linux__)
+    const auto libraries = zones.hot_exec / "lib";
+    std::error_code lib_error;
+    if (!wasm && !archive && std::filesystem::is_directory(libraries, lib_error)) {
+#ifdef __APPLE__
+        extra_libs.push_back("-Wl,-rpath," + libraries.string());
+#else
+        extra_libs.push_back("--rpath=" + libraries.string());
+#endif
+    }
+#endif
     const auto link = [&](const std::vector<std::string>& objects) {
+        namespace fs = std::filesystem;
         const int64_t start = monotonic_now_ns();
-        auto members = archive ? objects : std::vector<std::string>{};
-        if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
-        const bool ok = archive ? LlvmBackend::archive_objects(members, out_exe_path, err)
-            : wasm ? LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs)
-            : shared_library
-            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
-            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs, opts);
-        g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
-        return ok;
+        struct Scratch {
+            fs::path path;
+            ~Scratch() {
+                std::error_code ignored;
+                if (!path.empty()) fs::remove_all(path, ignored);
+            }
+        } scratch;
+        try {
+            const auto output = fs::absolute(out_exe_path).lexically_normal();
+            const auto relative = output.lexically_relative(zones.scratch);
+            const bool transient = !relative.empty() && *relative.begin() != "..";
+            if (!transient) scratch.path = build::create_cache_scratch_directory(zones.scratch, "link-");
+            const auto staged = transient ? output : scratch.path / output.filename();
+            const auto name = staged.string();
+            auto members = archive ? objects : std::vector<std::string>{};
+            if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
+            const bool ok = archive ? LlvmBackend::archive_objects(members, name, err)
+                : wasm ? LlvmBackend::link_wasm(objects, name, err, opts, extra_libs)
+                : shared_library ? LlvmBackend::link_shared_library(objects, name, err, extra_libs, opts)
+                : LlvmBackend::link_executable(objects, name, err, extra_libs, opts);
+            g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(start));
+            if (!ok) return false;
+            if (!transient) {
+                auto& bytes = build::cache_io_stats().sequential_bytes;
+                bytes += build::deliver_cache_file(staged, output);
+                // Keep link-generated sidecars beside the delivered artifact.
+                for (const auto& item : fs::directory_iterator(scratch.path)) {
+                    if (item.path() == staged) continue;
+                    const auto destination = output.parent_path() / item.path().filename();
+                    if (item.is_regular_file()) bytes += build::deliver_cache_file(item.path(), destination);
+                    else if (item.is_directory())
+                        fs::copy(item.path(), destination, fs::copy_options::recursive |
+                                 fs::copy_options::overwrite_existing);
+                }
+            }
+            return true;
+        } catch (const std::exception& failure) {
+            err = failure.what();
+            return false;
+        }
     };
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
@@ -9412,10 +10197,11 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     const bool shardable = opt_level == 0 && !keep_object && !stackless_enabled &&
         (!shared_library || requested_cgu >= 2) && !cgu_explicitly_disabled;
     const CguObjectCache cache(opts, shardable);
-    const auto fingerprint = cache.enabled() ? kir_codegen_fingerprint(opts) : std::string{};
+    std::string fingerprint = cache.enabled() ? kir_codegen_fingerprint(opts) : std::string{};
+    const bool partition_dependencies = opts.native_dependencies && !LlvmBackend::shared_runtime_library().empty();
 
     std::filesystem::path manifest;
-    if (cache.enabled() && !require_materialization) {
+    if (cache.enabled() && !require_materialization && !partition_dependencies) {
         // The raw KIR includes source locations and the entry point. Libraries
         // and other linker inputs are resolved afresh by the caller above.
         const auto key = kir_cache_digest("keel-kir-module-v1\n" + fingerprint + "\n" +
@@ -9442,14 +10228,14 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
 
     const int64_t deserialize_start = monotonic_now_ns();
-    sema::TypePool tp;
+    kir::TypePool tp;
     ir::IrModule mod;
     KirModuleSource source;
     std::optional<KirDeserializer> pending;
     try {
         pending.emplace(kir, tp, mod, &source);
         pending->parse_declarations();
-        if (!cache.enabled() || require_materialization || !pending->can_defer_bodies()) {
+        if (!cache.enabled() || require_materialization || partition_dependencies || !pending->can_defer_bodies()) {
             pending->parse_bodies();
             pending.reset();
         }
@@ -9459,6 +10245,15 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     }
     g_last_kir_link_timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
     opts.contracts = &source.contracts;
+
+    NativeDependencyPartition partition;
+    if (partition_dependencies) {
+        if (!prepare_native_dependencies(mod, source, opts, partition, extra_libs, err)) {
+            fprintf(stderr, "kir native dependency link error: %s\n", err.c_str());
+            return 4;
+        }
+        if (cache.enabled()) fingerprint = kir_codegen_fingerprint(opts);
+    }
 
     int shard_count = 0;
     if (shardable) {
@@ -9534,15 +10329,21 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     } else if (retain_debug_obj != 0 && opt_level == 0) {
         // Debug symbols in Mach-O objects record the absolute N_OSO path.
         // Persisting the object keeps LLDB source mapping valid after link.
-        obj_path = std::string(out_exe_path) + ".o";
+        const auto artifact = build::blake3_hex(
+            std::filesystem::absolute(out_exe_path).generic_string());
+        const auto directory = zones.local_cache / "obj" / artifact.substr(0, 16);
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error) return 3;
+        obj_path = (directory / (std::filesystem::path(out_exe_path).filename().string() + ".o")).string();
         retain_object = true;
     } else {
-        llvm::SmallString<128> temp;
-        if (const auto error = llvm::sys::fs::createTemporaryFile("keel-kir", "o", temp)) {
-            fprintf(stderr, "error creating scratch object: %s\n", error.message().c_str());
+        const auto temp = cache.make_temp_path(zones.scratch / "keel-kir.o", err);
+        if (temp.empty()) {
+            fprintf(stderr, "error creating scratch object: %s\n", err.c_str());
             return 3;
         }
-        obj_path = std::string(temp);
+        obj_path = temp.string();
     }
     const auto remove_scratch = [&] {
         if (!retain_object) {
@@ -9567,6 +10368,13 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         return 4;
     }
     return 0;
+}
+
+int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
+                        const char* libraries, bool retain_debug_object, const CodegenOptions& options) {
+    return link_kir_impl(kir, output, object, options.opt_level, self_link, libraries, options.verify_llvm,
+                         retain_debug_object, options.shared_library, {}, false, options.release_symbols,
+                         false, &options);
 }
 
 extern "C" int64_t keel_backend_archive_kir(const char* kir_text, const char* output, const char* keep_object,
@@ -9648,8 +10456,8 @@ extern "C" int64_t keel_backend_inspect_kir_ex(const char* kir_text, int64_t opt
 extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                                    const char* graph_format, const char* header_path, int64_t dump_ir,
                                                    const char* target_triple, int64_t wasm_debug) {
-    sema::TypePool types;
-    std::optional<sema::TypePool> c_types;
+    kir::TypePool types;
+    std::optional<kir::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
     ir::IrModule module;
     KirModuleSource source;
@@ -9699,7 +10507,7 @@ extern "C" int64_t keel_backend_run(const char* executable, const char* const* a
     std::vector<llvm::StringRef> arguments{executable};
     for (int64_t i = 0; i < argc; ++i) arguments.emplace_back(args[i]);
     std::string error;
-    const auto code = llvm::sys::ExecuteAndWait(executable, arguments, std::nullopt, {}, 0, 0, &error);
+    const auto code = execute_native_program(executable, arguments, error);
     if (code < 0 && !error.empty()) std::cerr << "error: " << error << '\n';
     return code < 0 ? 1 : code;
 }

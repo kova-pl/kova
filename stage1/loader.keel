@@ -7,6 +7,7 @@ import bmeta
 import annotations
 import kinds
 
+extern "c" fn keel_host_source_read_failed() -> i64
 extern "c" fn keel_host_frontend_bmeta(path: String) -> String
 extern "c" fn keel_host_frontend_imports(path: String) -> String
 extern "c" fn keel_host_frontend_record_imports(path: String, display: String, imports: String)
@@ -44,10 +45,10 @@ fn find_indexed_loaded_path(index: i64, paths: i64, path: String) -> i64 {
     return sym_index_find(index, path)
 }
 
-fn resolve_ancestor_path(st: CompilerState, dir: String, suffix: String) -> String {
+fn resolve_ancestor_path(st: CompilerState, project: i64, dir: String, suffix: String) -> String {
     let mut ancestor = dir
     while true {
-        let candidate = overlay_candidate(st, path_join(ancestor, suffix))
+        let candidate = source_candidate(st, project, path_join(ancestor, suffix))
         if !str_eq(candidate, "") {
             return candidate
         }
@@ -61,34 +62,36 @@ fn resolve_ancestor_path(st: CompilerState, dir: String, suffix: String) -> Stri
 }
 
 // Resolve each bundled layout through installed, ancestor, project and source roots.
-fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_root: String) -> String {
+fn resolve_bundled_path(st: CompilerState, project: i64, dir: String, suffix: String, project_root: String) -> String {
     let installed = unsafe { keel_backend_installed_root() }
     if !str_eq(installed, "") {
-        let candidate = overlay_candidate(st, path_join(installed, suffix))
+        let candidate = source_candidate(st, project, path_join(installed, suffix))
         if !str_eq(candidate, "") { return candidate }
     }
-    let resolved = resolve_ancestor_path(st, dir, suffix)
+    let resolved = resolve_ancestor_path(st, project, dir, suffix)
     if !str_eq(resolved, "") { return resolved }
-    let local = if str_eq(project_root, "") { overlay_candidate(st, suffix) }
-                else { resolve_ancestor_path(st, project_root, suffix) }
+    let local = if str_eq(project_root, "") { source_candidate(st, project, suffix) }
+                else { resolve_ancestor_path(st, project, project_root, suffix) }
     if !str_eq(local, "") {
         return local
     }
     let source_root = unsafe { keel_backend_source_root() }
-    return overlay_candidate(st, path_join(source_root, suffix))
+    return source_candidate(st, project, path_join(source_root, suffix))
 }
 
-fn resolve_bundled_import(st: CompilerState, dir: String, relative: String, leaf: String,
+fn resolve_bundled_import(st: CompilerState, project: i64, dir: String, relative: String, leaf: String,
                           extension: String, project_root: String) -> String {
     let nested = relative ++ "/" ++ leaf ++ extension
-    let resolved = resolve_bundled_path(st, dir, nested, project_root)
+    let resolved = resolve_bundled_path(st, project, dir, nested, project_root)
     if !str_eq(resolved, "") { return resolved }
-    return resolve_bundled_path(st, dir, relative ++ extension, project_root)
+    return resolve_bundled_path(st, project, dir, relative ++ extension, project_root)
 }
 
 fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
-    let local = overlay_candidate(st, path)
-    if !str_eq(local, "") { return local }
+    let overlay_handle = read_state_cell(st.overlay_handle)
+    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, path) } != 0 {
+        return path
+    }
     let virtual_path = unsafe { keel_host_source_path(project, path) }
     return str_slice(virtual_path, 0, str_len(virtual_path))
 }
@@ -99,14 +102,6 @@ fn resolve_x_dependency(st: CompilerState, project: i64, root: String, relative:
     let flat = source_candidate(st, project, base ++ extension)
     if !str_eq(flat, "") { return flat }
     return source_candidate(st, project, path_join(base, leaf ++ extension))
-}
-
-fn overlay_candidate(st: CompilerState, path: String) -> String {
-    let overlay_handle = read_state_cell(st.overlay_handle)
-    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, path) } != 0 {
-        return path
-    }
-    return canonical_file(path)
 }
 
 fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
@@ -200,7 +195,10 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     }
     if from_metadata == 0 && from_overlay == 0 {
         source = unsafe { keel_host_source_text(project, file) }
-        if str_eq(source, "") { source = unsafe { keel_read_file(file) } }
+        if unsafe { keel_host_source_read_failed() } != 0 {
+            report_error(st, "E0151", display, 1, 1, "cannot read a stable source file")
+            return false
+        }
     }
     // Deserialized metadata only parses when its token file carries the
     // `.bmeta` suffix; that suffix is what permits `extern "keel"`.
@@ -256,7 +254,9 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
     if read_state_cell(st.frontend_caching) != 0 {
-        let _source = svec_push(st.frontend_sources, if from_metadata == 0 { source } else { "" })
+        let source_index = svec_push(st.frontend_sources, if from_metadata == 0 { source } else { "" })
+        // Recursive imports can reuse the host reader's buffer.
+        if from_metadata == 0 { source = svec_get(st.frontend_sources, source_index) }
         let _path = svec_push(st.frontend_sources, file)
     }
     if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {
@@ -343,15 +343,15 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
                 }
             }
             if str_eq(resolved, "") {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", project_root)
+                resolved = resolve_bundled_import(st, project, dir, relative, leaf, ".keel", project_root)
                 if str_eq(resolved, "") {
-                    resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
+                    resolved = resolve_bundled_import(st, project, dir, relative, leaf, ".bmeta", project_root)
                 }
             }
         } else {
             resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
-                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
+                resolved = resolve_bundled_import(st, project, dir, "std/mem", "mem", ".keel", "")
             }
             if str_eq(resolved, "") {
                 resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".bmeta")
@@ -444,7 +444,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
 
 fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,
                       relative: String, leaf: String, logical: String) -> bool {
-    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel", "")
+    let path: String = resolve_bundled_import(st, 0, root, relative, leaf, ".keel", "")
     if str_eq(path, "") {
         report_error_at(st, token, "E0151", recipe ++ " derive requires the bundled " ++ logical ++ " module")
         return false
