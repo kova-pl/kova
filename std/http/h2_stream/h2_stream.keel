@@ -2,12 +2,12 @@
 package std.http.h2_stream
 
 import std.bytes.{Bytes}
-import std.collections.{Deque, Vec}
+import std.collections.{Vec}
 import std.http.h2_connection.{
     H2Connection, H2ConnectionConfig, H2Error, H2Event, H2StreamState,
     H2_DEFAULT_MAX_FRAME_SIZE,
     H2_STREAM_CLOSED,
-    destroy_events,
+    destroy_event, destroy_events,
     h2_out_of_memory,
     h2_protocol_error,
 }
@@ -34,7 +34,8 @@ pub struct H2BodyStatus {
 
 struct H2BodyState {
     id: i64,
-    chunks: Deque[Bytes],
+    chunks: Vec[Bytes],
+    head: i64,
     offset: i64,
     unread: i64,
     local_end: bool,
@@ -43,17 +44,35 @@ struct H2BodyState {
 }
 
 impl H2BodyState {
-    fn create(id: i64, local_end: bool, remote_end: bool) -> H2BodyState {
-        return H2BodyState {
-            id: id, chunks: Deque[Bytes].create(), offset: 0, unread: 0,
+    fn create(id: i64, local_end: bool, remote_end: bool) -> Result[H2BodyState, H2Error] {
+        let chunks = Vec[Bytes].try_owned_with_capacity(0) orelse { return Err(h2_out_of_memory()) }
+        return Ok(H2BodyState {
+            id: id, chunks: chunks, head: 0, offset: 0, unread: 0,
             local_end: local_end, remote_end: remote_end, reset_code: None,
+        })
+    }
+
+    fn advance(mut self) -> void {
+        self.head += 1
+        let remaining = self.chunks.len() - self.head
+        // Compact only when the consumed prefix is at least half the queue.
+        if self.head < remaining { return }
+        let mut index = 0
+        while index < remaining {
+            let _ = self.chunks.set(index, self.chunks.index_get(self.head + index))
+            index += 1
         }
+        while self.chunks.len() > remaining { let _ = self.chunks.pop() }
+        self.head = 0
     }
 
     fn clear(mut self) -> void {
-        while let Some(chunk) = self.chunks.pop_front() {
+        while let Some(chunk) = self.chunks.get(self.head) {
             chunk.destroy()
+            self.head += 1
         }
+        self.chunks.clear()
+        self.head = 0
         self.offset = 0
         self.unread = 0
     }
@@ -182,13 +201,19 @@ impl H2Multiplexer {
         let mut state = self.current()
         if let Some(error) = state.failure { return Err(error) }
         if !self.bodies.try_reserve(self.bodies.len() + 1) { return Err(h2_out_of_memory()) }
-        let id = if end_stream {
-            try state.connection.open_stream_ends(headers)
+        let mut body = try H2BodyState.create(0, end_stream, false)
+        let opened = if end_stream {
+            state.connection.open_stream_ends(headers)
         } else {
-            try state.connection.open_stream(headers)
+            state.connection.open_stream(headers)
         }
+        let id = opened catch |error| {
+            body.chunks.destroy()
+            return Err(error)
+        }
+        body.id = id
         let _ = self.state.set(0, state)
-        self.bodies.push(H2BodyState.create(id, end_stream, false))
+        self.bodies.push(body)
         self.wake(0)
         return Ok(id)
     }
@@ -258,11 +283,21 @@ impl H2Multiplexer {
                         body.remote_end = body.remote_end || headers.end_stream
                         let _ = self.bodies.set(index, body)
                     } else {
-                        self.bodies.push(H2BodyState.create(
+                        if !self.bodies.try_reserve(self.bodies.len() + 1) {
+                            destroy_event(event)
+                            destroy_events(control)
+                            return Err(h2_out_of_memory())
+                        }
+                        let body = H2BodyState.create(
                             headers.stream_id,
                             false,
                             headers.end_stream,
-                        ))
+                        ) catch |error| {
+                            destroy_event(event)
+                            destroy_events(control)
+                            return Err(error)
+                        }
+                        self.bodies.push(body)
                     }
                     control.push(event)
                 },
@@ -277,7 +312,12 @@ impl H2Multiplexer {
                     let length = data.data.len()
                     let ended = data.end_stream
                     if length > 0 {
-                        body.chunks.push_back(data.data)
+                        if !body.chunks.try_reserve(body.chunks.len() + 1) {
+                            data.data.destroy()
+                            destroy_events(control)
+                            return Err(h2_out_of_memory())
+                        }
+                        body.chunks.push(data.data)
                         body.unread += length
                     } else {
                         data.data.destroy()
@@ -442,7 +482,7 @@ impl H2Multiplexer {
         while true {
             let index = try self.body_index(stream_id)
             let mut body = try self.live_body(index)
-            if let Some(head) = body.chunks.front() {
+            if let Some(head) = body.chunks.get(body.head) {
                 let count = h2_body_min(max_bytes, head.len() - body.offset)
                 let chunk = head.slice(body.offset, body.offset + count) catch |_| {
                     return Err(H2BodyError.Connection(h2_out_of_memory()))
@@ -461,8 +501,8 @@ impl H2Multiplexer {
                 body.unread -= count
                 body.offset += count
                 if body.offset == head.len() {
-                    let _ = body.chunks.pop_front()
                     head.destroy()
+                    body.advance()
                     body.offset = 0
                 }
                 let _ = self.bodies.set(index, body)

@@ -8,6 +8,7 @@ import std.http.h2_connection.{
 import std.http.h2_stream.{H2BodyError, H2Multiplexer}
 import std.http.hpack.{HeaderField}
 import std.io.{Reactor}
+import std.mem.{ArenaMgr}
 import std.sync.{Mutex, SyncErr}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{repeat}
@@ -52,6 +53,45 @@ fn mux_reset[T](result: Result[T, H2BodyError], expected: i64) -> bool {
         Err(H2BodyError.Reset(code)) => code == expected,
         _ => false,
     }
+}
+
+fn scoped_open() -> Result[void, H2BodyError] {
+    let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    try mux_handshake(client, server)
+
+    let id = {
+        let arena = ArenaMgr.create(65536)
+        defer arena.destroy()
+        let mut id = 0
+        with (mem: arena) {
+            id = try mux_open(client, false)
+        }
+        id
+    }
+    try mux_flush(client, server)
+
+    let data = try mux_bytes(Bytes.from_str("body"))
+    defer data.destroy()
+    let received = try mux_bytes(Bytes.create())
+    defer received.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    assert_eq(try client.write(id, data, 0, deadline), 4)
+    try mux_flush(client, server)
+    assert_eq(try server.read(id, received, 4, deadline), 4)
+    try server.send_headers(id, [HeaderField.new(":status", "200")], false)
+    assert_eq(try server.write(id, data, 0, deadline), 4)
+    try mux_flush(server, client)
+    received.clear()
+    assert_eq(try client.read(id, received, 4, deadline), 4)
+    assert_msg(received.eq(data), "both stream queues survive arena destruction")
+
+    try client.reset(id, H2_CANCEL)
+    try client.release(id)
+    try mux_flush(client, server)
+    return Ok(void)
 }
 
 fn mux_await_waiters(mux: H2Multiplexer, stream_id: i64, count: i64) -> void {
@@ -274,6 +314,10 @@ fn connection_credit_after_reset() -> Result[void, H2BodyError] {
 }
 
 fn main() -> i32 {
+    scoped_open() catch |_| {
+        assert_msg(false, "stream opened inside temporary memory scope")
+        return 1
+    }
     multiplex_and_reset() catch |_| {
         assert_msg(false, "multiplexing and stream reset scenario")
         return 1
