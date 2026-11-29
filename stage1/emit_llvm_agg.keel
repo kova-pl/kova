@@ -650,12 +650,16 @@ fn llvm_kir_aggregate(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, ar
     if op == KIR_OP_ARRAY { return llvm_array_value(body, result, args) }
     let target = body.out.target
     if op == KIR_OP_SLICE {
-        let array = llvm_array_type(llvm_lower_type(types, kir_get_type(types.kir, inst.ty).args.index_get(0)), args.len())
+        let element = llvm_lower_type(types, kir_get_type(types.kir, inst.ty).args.index_get(0))
+        let count = i64_text(args.len())
         let pointer = if args.len() == 0 { "null" } else {
-            llvm_spill(body, LlvmValue { ty: array, value: llvm_array_value(body, array, args) })
+            let array = llvm_array_type(element, args.len())
+            let slot = llvm_kir_allocate(body, element, LlvmValue { ty: llvm_scalar(target, "i64"), value: count })
+            llvm_store(body, array, llvm_array_value(body, array, args), slot, array.align)
+            slot
         }
         return llvm_pair(body, result, LlvmValue { ty: llvm_scalar(target, "ptr"), value: pointer },
-            LlvmValue { ty: llvm_scalar(target, "usize"), value: i64_text(args.len()) })
+            LlvmValue { ty: llvm_scalar(target, "usize"), value: count })
     }
     let input_id = kir_op_type(inst, 0)
     let input = kir_get_type(types.kir, input_id)
@@ -667,9 +671,18 @@ fn llvm_kir_aggregate(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, ar
         if referent { return llvm_load(body, result, llvm_field_address(body, shape, base.value, inst.index), 1) }
         return llvm_field_value(body, shape, base.value, inst.index)
     }
-    if op == KIR_OP_SLICE_LEN {
-        let word = llvm_scalar(target, "usize")
-        return llvm_cast(body, LlvmValue { ty: word, value: llvm_extract(body, base.ty.ir, base.value, "1") }, result)
+    if op == KIR_OP_SLICE_LEN || (op == KIR_OP_ARRAY_GET && input.kind != KIR_T_ARRAY) {
+        let view = if input.kind == KIR_T_STRING { llvm_text_view(body, base.value) } else {
+            LlvmTextView { data: llvm_extract(body, base.ty.ir, base.value, "0"),
+                length: LlvmValue { ty: llvm_scalar(target, "usize"), value: llvm_extract(body, base.ty.ir, base.value, "1") } }
+        }
+        if op == KIR_OP_SLICE_LEN { return llvm_cast(body, view.length, result) }
+        let index = args.index_get(1)
+        let length = llvm_cast(body, view.length, index.ty)
+        let invalid = llvm_binary_instruction(body, "icmp uge", index.ty.ir, index.value, length)
+        llvm_guard(body, invalid, 0, "slice index out of bounds")
+        let address = llvm_gep(body, result, view.data, index, true)
+        return llvm_load(body, result, address, result.align)
     }
     if op == KIR_OP_SLICE_RANGE {
         return llvm_kir_slice_range(body, args, llvm_lower_type(types, input.args.index_get(0)))
@@ -743,12 +756,16 @@ fn llvm_kir_memory(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, args:
     }
     let ptr = kir_get_type(types.kir, inst.ty)
     let element = llvm_lower_type(types, ptr.args.index_get(0))
+    return llvm_kir_allocate(body, element, first)
+}
+
+fn llvm_kir_allocate(body: LlvmBody, element: LlvmType, count: LlvmValue) -> String {
     let target = body.out.target
     let unsigned_word = llvm_scalar(target, "u64")
-    let negative = llvm_binary_instruction(body, "icmp slt", first.ty.ir, first.value, "0")
+    let negative = llvm_binary_instruction(body, "icmp slt", count.ty.ir, count.value, "0")
     llvm_guard(body, negative, 2, "negative allocation count")
-    let count = llvm_cast(body, first, unsigned_word)
-    let bytes = llvm_integer_math(body, "mul", "trap", unsigned_word, count, i64_text(element.size))
+    let elements = llvm_cast(body, count, unsigned_word)
+    let bytes = llvm_integer_math(body, "mul", "trap", unsigned_word, elements, i64_text(element.size))
     let empty = llvm_binary_instruction(body, "icmp eq", "i64", bytes, "0")
     let nonzero = llvm_select_value(body, empty, "i64", "1", bytes)
     let slop = if element.align > 16 { element.align - 1 } else { 0 }

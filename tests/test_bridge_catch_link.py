@@ -128,6 +128,29 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
             assert 'source_filename = "module.kova"' in ir
         assert run(output, cwd=work, status=5) == "1\n2\n3\n3\nreturn\nnested\n9\n"
 
+    slices = work / "slices.kova"
+    slices.write_text(
+        'fn texts() -> []String { return ["a\\0b", "right"] }\n'
+        'fn main() -> i64 {\n'
+        '    let values = texts()\n'
+        '    print_i64(values.len())\n'
+        '    let text = values[0]\n'
+        '    print_i64(text.len())\n'
+        '    print_i64(text[1] as i64)\n'
+        '    print_i64(text[2] as i64)\n'
+        '    println(values[1])\n'
+        '    return 0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    for linker in ("lld", "stage1"):
+        output = work / (linker + suffix)
+        ir = run(compiler, "build", slices, "-o", output, "--opt=0",
+                 f"--linker={linker}", "--emit-llvm", "--verify-llvm", cwd=work)
+        if linker == "stage1":
+            assert 'source_filename = "module.kova"' in ir
+        assert run(output, cwd=work) == "2\n3\n0\n98\nright\n"
+
     exported = work / "exported.kova"
     exported.write_text(
         '@export(symbol: "bridge_answer")\n'

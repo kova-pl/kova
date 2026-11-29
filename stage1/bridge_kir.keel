@@ -72,6 +72,14 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         ref.args.push(item)
         return kir_intern_type(types, ref)
     }
+    let slice_mut = str_starts_with(name, "slice_mut:")
+    if slice_mut || str_starts_with(name, "slice:") {
+        let item = bridge_kir_type(module, build_tail(name, if slice_mut { 10 } else { 6 }))
+        if !kir_value_type(types, item) { return TypeId {} }
+        let slice = KirType { ..kir_type(KIR_T_SLICE), mode: if slice_mut { KIR_MODE_MUT } else { KIR_MODE_NONE } }
+        slice.args.push(item)
+        return kir_intern_type(types, slice)
+    }
     let writable = str_starts_with(name, "ptr_mut:")
     if writable || str_starts_with(name, "ptr:") {
         let item = bridge_kir_type(module, build_tail(name, if writable { 8 } else { 4 }))
@@ -88,7 +96,7 @@ fn bridge_kir_type_end(text: String, start: i64, depth: i64) -> i64 {
     if build_one_of(head, "struct|dyn") {
         return build_find_byte(text, 58, end + 1)
     }
-    if build_one_of(head, "opt|ptr|ptr_mut|ref") {
+    if build_one_of(head, "opt|ptr|ptr_mut|ref|slice|slice_mut") {
         return bridge_kir_type_end(text, end + 1, depth + 1)
     }
     if head == "res" {
@@ -529,17 +537,20 @@ fn bridge_kir_string(token: String) -> Option[String] {
         let mut byte = str_at(token, i)
         i += 1
         if byte == 92 {
-            if i == end { return None }
+            if i == end {
+                unsafe { keel_buf_free(out) }
+                return None
+            }
             byte = str_at(token, i)
             i += 1
-            if byte == 48 { return None }
-            if byte == 110 { byte = 10 }
+            if byte == 48 { byte = 0 }
+            else if byte == 110 { byte = 10 }
             else if byte == 116 { byte = 9 }
             else if byte == 114 { byte = 13 }
         }
         buf_push_byte(out, byte)
     }
-    return Some(buf_as_str(out))
+    return Some(llvm_take_buffer(out))
 }
 
 fn bridge_kir_field(body: BridgeKirBody, block: KirBlockId, base: KirOperand, index: i64, ty: TypeId) -> KirOperand {
@@ -876,6 +887,40 @@ fn bridge_kir_trap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, a
     return Some(BridgeKirValue { block: passed })
 }
 
+fn bridge_kir_slice(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, op: String,
+                     first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let types = body.module.types
+    let mut block = entry
+    let mut cursor = first
+    let mut ty = TypeId {}
+    let inst = kir_instruction(if op == "SLICE_LITERAL" { KIR_OP_SLICE }
+        else if op == "SLICE_LEN" || op == "slice_len" { KIR_OP_SLICE_LEN } else { KIR_OP_ARRAY_GET })
+    if inst.opcode == KIR_OP_SLICE {
+        let parsed = bridge_kir_type_at(body.module, form, first, 0) orelse { return None }
+        ty = parsed.ty
+        if kir_type_kind(types, ty) != KIR_T_SLICE { return None }
+        cursor = parsed.next
+    }
+    while cursor < end {
+        let item = bridge_kir_expr(body, block, form, cursor, depth + 1) orelse { return None }
+        if item.block.slot < 0 { return Some(item) }
+        block = item.block
+        inst.operands.push(item.operand)
+        cursor = body_next(form, cursor)
+    }
+    if cursor != end { return None }
+    if inst.opcode != KIR_OP_SLICE {
+        let length = inst.opcode == KIR_OP_SLICE_LEN
+        if inst.operands.len() != (if length { 1 } else { 2 }) { return None }
+        let input = kir_get_type(types, kir_op_type(inst, 0))
+        if input.kind != KIR_T_SLICE && input.kind != KIR_T_STRING { return None }
+        ty = if length { bridge_kir_type(body.module, "i64") }
+            else if input.kind == KIR_T_STRING { bridge_kir_type(body.module, "u8") } else { input.args.index_get(0) }
+    }
+    let value = kir_emit_value(body.cfg, block, inst, KirValue { ty: ty })
+    return Some(BridgeKirValue { block: block, operand: value })
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -894,6 +939,9 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     if op == "INVOKE" { return bridge_kir_invoke(body, block, form, first, end, depth) }
     if op == "orelse" || op == "try" { return bridge_kir_unwrap(body, block, form, op, first, end, depth) }
     if op == "match_expr" { return bridge_kir_match(body, block, form, first, end, depth + 1) }
+    if build_one_of(op, "SLICE_LITERAL|SLICE_LEN|slice_len|SLICE_BYTE|slice_byte") {
+        return bridge_kir_slice(body, block, form, op, first, end, depth)
+    }
     if op == "ifexpr" {
         return bridge_kir_ifexpr(body, block, form, first, end, depth + 1)
     }
