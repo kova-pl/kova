@@ -1,0 +1,77 @@
+//! DWU 098 TLS ALPN wire-list boundary.
+
+import std.net.{tcp_connect_loopback, tcp_listen_loopback}
+import std.text.{repeat}
+import std.tls.{TlsAlpnErr, TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+const CERT: String = "tests/dwu/098/localhost-cert.pem"
+const KEY: String = "tests/dwu/098/localhost-key.pem"
+
+// The C runtime validates the same 255-byte name sequence at the wire level:
+// 255 * (1 + 255) + (1 + 248) = 65529, the largest valid two-byte list.
+fn offers(final_name_size: i64) -> [256]String {
+    let mut protocols: [256]String = [""; 256]
+    let mut index = 0
+    while index < 255 {
+        protocols[index] = repeat("x", 255)
+        index += 1
+    }
+    protocols[255] = repeat("x", final_name_size)
+    return protocols
+}
+
+fn require_alpn_error(result: Result[TlsStream, TlsAlpnErr], expected: TlsErr, message: String) {
+    match result {
+        Ok(stream) => {
+            stream.abort()
+            assert_msg(false, message)
+        },
+        Err(error) => assert_msg(error == TlsAlpnErr.Tls(expected), message),
+    }
+}
+
+fn main() -> i32 {
+    assert_msg(backend_available(), "OpenSSL 3 is required")
+    let mut listener = tcp_listen_loopback() catch |_| {
+        assert_msg(false, "listen")
+        return 1
+    }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch |_| {
+        assert_msg(false, "connect")
+        return 1
+    }
+    defer client.close()
+    let mut server = listener.accept() catch |_| {
+        assert_msg(false, "accept")
+        return 1
+    }
+    defer server.close()
+
+    let client_config = TlsClientConfig { hostname: "localhost", ca_file: "", deadline_ns: 1 }
+    let server_config = TlsServerConfig { cert_file: CERT, key_file: KEY, deadline_ns: 1 }
+
+    // A valid list reaches the runtime and expires before the handshake starts.
+    let boundary = offers(248)
+    require_alpn_error(TlsStream.connect_with_alpn(client, client_config, boundary[..]),
+        TlsErr.TimedOut,
+        "client accepts a 65529-byte ALPN list",
+    )
+    require_alpn_error(TlsStream.accept_with_alpn(server, server_config, boundary[..]),
+        TlsErr.TimedOut,
+        "server accepts a 65529-byte ALPN list",
+    )
+
+    // One more byte exceeds the TLS extensions vector and must be rejected by
+    // the Keel encoder before any runtime call.
+    let oversized = offers(249)
+    require_alpn_error(TlsStream.connect_with_alpn(client, client_config, oversized[..]),
+        TlsErr.BadConfig,
+        "client rejects a 65530-byte ALPN list",
+    )
+    require_alpn_error(TlsStream.accept_with_alpn(server, server_config, oversized[..]),
+        TlsErr.BadConfig,
+        "server rejects a 65530-byte ALPN list",
+    )
+    return 0
+}
