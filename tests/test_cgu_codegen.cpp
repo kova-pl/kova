@@ -207,6 +207,8 @@ ENDFN
     validate(kir, "", "KIR ISOLATE accepts a by-value receiver and unit trap kinds");
     validate(kir + "ATTR fn body borrow_mut_self\n", "incompatible isolate body signature body",
              "KIR ISOLATE rejects a borrowed mutable receiver");
+    validate("KIR 2\nENUM TrapKind RuntimeTrap ExplicitPanic(ref:Receiver)\n" + body,
+             "isolate trap kind variants must be payload-free", "KIR ISOLATE rejects a trap kind with a payload");
 }
 
 std::string build_synthetic_kir(bool mutate_helper) {

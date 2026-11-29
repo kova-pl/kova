@@ -7442,6 +7442,11 @@ private:
                 fields[4].name != "holding_shared_lock" || fields[4].type != tp_.bool_type()) {
                 line.fail("invalid isolate trap record layout");
             }
+            if (std::ranges::any_of(kind->variants, [](const auto& variant) {
+                    return !variant.payload_types.empty();
+                })) {
+                line.fail("isolate trap kind variants must be payload-free");
+            }
             auto target = line.word();
             const auto& signature = lookup(functions_, target, line, "isolate body");
             if (signature.runtime || signature.borrow_mut_self || signature.ret != result.ok)
