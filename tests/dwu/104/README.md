@@ -16,6 +16,9 @@ verify:
 - one event on cancellation with status `499`, zero bytes, and `canceled`;
 - a mixed three-request sequence whose events retain independent durations and
   statuses, proving accounting does not leak across requests;
+- a backwards clock reading (`1` to `i64.MIN`) reports zero duration without
+  trapping, and a wide positive delta (`i64.MIN` to `0`) saturates at
+  `i64.MAX`;
 - structured `std.obs.LogFields` and text rendering include every required
   access field.
 

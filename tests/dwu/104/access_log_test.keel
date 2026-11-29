@@ -339,12 +339,77 @@ fn test_per_request_accounting() -> void {
     )
 }
 
+fn test_clock_delta(
+    label: String,
+    start_ns: i64,
+    finish_ns: i64,
+    expected_ns: i64,
+) -> void {
+    let readings = Mutex[i64].create(0)
+    let events = Mutex[Vec[AccessEvent]].create(Vec[AccessEvent].create())
+    defer readings.destroy()
+    defer events.destroy()
+
+    let clock: AccessClock = || {
+        let reading = readings.get()
+        let _ = readings.update(|count| count + 1)
+        return if reading == 0 { start_ns } else { finish_ns }
+    }
+    let sink: AccessSink = |event: AccessEvent| {
+        let _ = events.update(|values| {
+            values.push(event)
+            return values
+        })
+    }
+
+    let outcome = AccessLogger.create(clock, sink).observe(
+        request("GET", "/clock"),
+        || -> Result[HttpResponse, HttpErr] {
+            return Ok(HttpResponse.text(200, "ok"))
+        },
+    )
+    match outcome {
+        RequestOutcome.Ok(response) => {
+            require(label ++ " handler completes", response.status == 200)
+        },
+        _ => { require(label ++ " outcome", false) },
+    }
+
+    let recorded = events.get()
+    require(label ++ " emits one event", recorded.len() == 1)
+    let event = recorded.get(0) orelse AccessEvent {
+        method: "",
+        path: "",
+        status: 0,
+        duration_ns: -1,
+        bytes: 0,
+        outcome: AccessOutcome.Completed,
+    }
+    require(label ++ " duration", event.duration_ns == expected_ns)
+}
+
+fn test_clock_edges() -> void {
+    test_clock_delta(
+        "backwards clock",
+        1,
+        -9223372036854775807 - 1,
+        0,
+    )
+    test_clock_delta(
+        "wide clock",
+        -9223372036854775807 - 1,
+        0,
+        9223372036854775807,
+    )
+}
+
 fn main() -> i64 {
     test_success_event()
     test_handler_error_event()
     test_fault_event()
     test_canceled_event()
     test_per_request_accounting()
+    test_clock_edges()
     println("DWU 104 access log PASS")
     return 0
 }
