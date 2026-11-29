@@ -2,6 +2,7 @@ package issue086_diag_render
 
 import std.diag.{LabeledSpan, RenderFormat, Scanner, Severity, SourceDiag, SourceFile, SourceSpan}
 import std.internal.rt.{byte_slice_raw}
+import std.json.{JsonCursor}
 
 extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
 extern "c" fn unsetenv(name: String) -> i32
@@ -82,10 +83,28 @@ test "invalid UTF-8 and terminal controls occupy replacement cells" {
     assert_msg(output == expected, output)
 }
 
+test "plain text replaces caller controls and preserves text after NUL" {
+    let esc = JsonCursor.create("\"\\u001B\"").read_string() catch |_| { "" }
+    let sources = [SourceFile { id: 1, name: "test\0.keel" ++ esc ++ "[31m", text: "x" }]
+    let diag = SourceDiag.create("E\0Code", Severity.Error, "before\0after" ++ esc ++ "[0m")
+    defer diag.destroy()
+    diag.labels.push(label(1, 0, 1, "label\0tail", Severity.Error))
+    diag.labels.push(label(2, 0, 1, esc ++ "[31m missing", Severity.Error))
+    diag.notes.push("note\rline")
+    diag.help.push("help\nline")
+
+    let expected = "error[E�Code]: before�after�[0m\n  --> test�.keel�[31m:1:1\n  |\n" ++
+        "1 | x\n  | ^ label�tail\n  --> file 2 (bytes 0..1) �[31m missing\n" ++
+        "  = note: note�line\n  = help: help�line\n"
+    let output = diag.render(sources, RenderFormat.Plain)
+    assert_msg(output == expected, output)
+}
+
 test "ANSI colors the diagnostic and markers and honors NO_COLOR" {
     assert_eq(unsafe { unsetenv("NO_COLOR") }, 0)
-    let sources = [SourceFile { id: 1, name: "test", text: "x" }]
-    let diag = SourceDiag.create("W086", Severity.Warning, "example")
+    let esc = JsonCursor.create("\"\\u001B\"").read_string() catch |_| { "" }
+    let sources = [SourceFile { id: 1, name: "test" ++ esc ++ "[34m", text: "x" }]
+    let diag = SourceDiag.create("W086", Severity.Warning, "example\0" ++ esc ++ "[32m")
     defer diag.destroy()
     diag.labels.push(label(1, 0, 1, "here", Severity.Error))
 
@@ -93,7 +112,7 @@ test "ANSI colors the diagnostic and markers and honors NO_COLOR" {
     assert(output.eat_byte(27).is_ok())
     assert(output.eat_lit("[33mwarning[W086]").is_ok())
     assert(output.eat_byte(27).is_ok())
-    assert(output.eat_lit("[0m: example\n  --> test:1:1\n  |\n1 | x\n  | ").is_ok())
+    assert(output.eat_lit("[0m: example��[32m\n  --> test�[34m:1:1\n  |\n1 | x\n  | ").is_ok())
     assert(output.eat_byte(27).is_ok())
     assert(output.eat_lit("[31m^ here").is_ok())
     assert(output.eat_byte(27).is_ok())

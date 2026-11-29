@@ -6,9 +6,11 @@ import std.cli.term.{Ansi}
 import std.collections.{Vec}
 import std.diag.display.{next_display_cluster}
 import std.diag.scanner.{ByteSpan, Scanner}
-import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_str,
-                        keel_buf_push_byte, keel_buf_push_i64, keel_buf_as_str}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_i64}
 import std.json.builder.{JsonBuilder}
+
+@pure extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
+extern "c" fn keel_buf_take_text_value(h: i64) -> i64
 
 pub enum Severity {
     Error,
@@ -165,7 +167,31 @@ struct TextOutput {
 
 impl TextOutput {
     fn write(self, value: String) -> void {
-        unsafe { keel_buf_push_str(self.buffer, value) }
+        self.write_slice(value, 0, value.len())
+    }
+
+    fn write_slice(self, value: String, start: i64, end: i64) -> void {
+        unsafe { keel_buf_push_text_slice(self.buffer, value, start, end) }
+    }
+
+    fn finish(self) -> String {
+        return unsafe { ptr_load[String](keel_buf_take_text_value(self.buffer), 0) }
+    }
+
+    fn caller_text(self, value: String) -> void {
+        let input = Scanner.create(value)
+        let mut pos = 0
+        let mut run = 0
+        while pos < input.len() {
+            let scalar = input.decode_at(pos)
+            if !scalar.valid || scalar.code < 0x20 || (scalar.code >= 0x7F && scalar.code <= 0x9F) {
+                self.write_slice(value, run, pos)
+                self.write("�")
+                run = pos + scalar.width
+            }
+            pos += scalar.width
+        }
+        self.write_slice(value, run, pos)
     }
 
     fn number(self, value: i64) -> void {
@@ -205,7 +231,7 @@ impl TextOutput {
         while pos < line.end {
             let cluster = next_display_cluster(input, pos, line.end, column)
             if cluster.replacement || input.byte_at(pos) == 9 {
-                self.write(input.slice(ByteSpan { start: run, end: pos }))
+                self.write_slice(input.input, run, pos)
                 if cluster.replacement {
                     self.write("�")
                 } else {
@@ -216,7 +242,7 @@ impl TextOutput {
             pos = cluster.end
             column += cluster.width
         }
-        self.write(input.slice(ByteSpan { start: run, end: line.end }))
+        self.write_slice(input.input, run, line.end)
     }
 }
 
@@ -228,12 +254,12 @@ fn render_text(diag: SourceDiag, sources: []SourceFile, color: bool) -> String {
     out.write(severity_name(diag.severity))
     if diag.code != "" {
         out.write("[")
-        out.write(diag.code)
+        out.caller_text(diag.code)
         out.write("]")
     }
     if color { out.reset_color() }
     out.write(": ")
-    out.write(diag.message)
+    out.caller_text(diag.message)
     out.write("\n")
 
     let mut index = 0
@@ -251,7 +277,7 @@ fn render_text(diag: SourceDiag, sources: []SourceFile, color: bool) -> String {
     }
     render_text_list(out, "  = note: ", diag.notes)
     render_text_list(out, "  = help: ", diag.help)
-    return unsafe { keel_buf_as_str(out.buffer) } ++ ""
+    return out.finish()
 }
 
 fn render_missing(out: TextOutput, label: LabeledSpan) -> void {
@@ -264,7 +290,7 @@ fn render_missing(out: TextOutput, label: LabeledSpan) -> void {
     out.write(")")
     if label.label != "" {
         out.write(" ")
-        out.write(label.label)
+        out.caller_text(label.label)
     }
     out.write("\n")
 }
@@ -273,7 +299,7 @@ fn render_text_list(out: TextOutput, prefix: String, items: Vec[String]) -> void
     let mut index = 0
     while index < items.len() {
         out.write(prefix)
-        out.write(items[index])
+        out.caller_text(items[index])
         out.write("\n")
         index += 1
     }
@@ -311,7 +337,7 @@ fn render_file(out: TextOutput, file: SourceFile, labels: Vec[LabeledSpan], colo
     let gutter = decimal_digits(last_line)
     out.repeat(32, gutter + 1)
     out.write("--> ")
-    out.write(file.name)
+    out.caller_text(file.name)
     out.write(":")
     out.number(line.number)
     out.write(":")
@@ -385,7 +411,7 @@ fn render_marker(
     out.repeat(marker, count)
     if last_line && label.label != "" {
         out.write(" ")
-        out.write(label.label)
+        out.caller_text(label.label)
     }
     if color { out.reset_color() }
     out.write("\n")
