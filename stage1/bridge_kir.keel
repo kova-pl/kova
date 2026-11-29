@@ -134,6 +134,28 @@ fn bridge_kir_lookup(module: KirModule, name: String) -> Option[KirDecl] {
     return if index < 0 { None } else { Some(module.declarations.index_get(index)) }
 }
 
+fn bridge_kir_vtable(module: KirModule, form: SnapshotForm, borrowed: HashMap[String, i64]) -> bool {
+    let name = body_token(form, 1)
+    let trait_symbol = bridge_kir_trait_symbol(module, body_token(form, 2))
+    let concrete = bridge_kir_type(module, "struct:" ++ body_token(form, 3))
+    let bracketed = body_token(form, 4) == "["
+    let count = svec_len(form.tokens)
+    let end = if bracketed { count - 1 } else { count }
+    if !form.valid || count < 4 || (bracketed && body_token(form, end) != "]") { return false }
+    let table = KirDecl { ..kir_decl(bridge_kir_symbol(module, name), name, KIR_DECL_VTABLE),
+        ty: concrete, trait_symbol: trait_symbol }
+    let mut i = if bracketed { 5 } else { 4 }
+    while i < end {
+        let target_name = body_token(form, i)
+        let target = bridge_kir_lookup(module, target_name) orelse { return false }
+        if target.signature.params.len() == 0 || (!borrowed.contains(target_name) &&
+            kir_type_kind(module.types, target.signature.params.index_get(0)) == KIR_T_PTR) { return false }
+        table.vtable_entries.push(target.symbol)
+        i += 1
+    }
+    return kir_add_decl(module, table)
+}
+
 fn bridge_kir_builtin(module: KirModule, name: String, param: String) -> bool {
     let mut decl = kir_decl(bridge_kir_symbol(module, name), "keel_" ++ name, KIR_DECL_EXTERN)
     decl.linkage = KIR_LINK_EXTERNAL
@@ -945,6 +967,7 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
         !bridge_kir_builtin(module, "print_i64", "i64") { return None }
     let records = Vec[SnapshotForm].new()
     let traits = Vec[SnapshotForm].new()
+    let vtables = Vec[SnapshotForm].new()
     let functions = Vec[BridgeKirFunction].new()
     let function_headers = ivec_new()
     let function_ends = ivec_new()
@@ -971,6 +994,10 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
                 return None
             }
             traits.push(form)
+            continue
+        }
+        if str_starts_with(line, "VTABLE ") {
+            vtables.push(snapshot_form(line))
             continue
         }
         if str_starts_with(line, "ATTR struct ") {
@@ -1034,6 +1061,11 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
         i += 1
     }
     if exported != exports.len() || receivers != borrowed.len() { return None }
+    i = 0
+    while i < vtables.len() {
+        if !bridge_kir_vtable(module, vtables.index_get(i), borrowed) { return None }
+        i += 1
+    }
     if kir_decl_slot(module, bridge_kir_symbol(module, "keel_vthread_entry")) >= 0 { return None }
     let program = kir_program(module)
     i = 0

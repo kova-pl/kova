@@ -8,6 +8,7 @@ const KIR_DECL_EXTERN: i64 = 2
 const KIR_DECL_GLOBAL: i64 = 3
 const KIR_DECL_TYPE: i64 = 4
 const KIR_DECL_TRAIT: i64 = 5
+const KIR_DECL_VTABLE: i64 = 6
 
 const KIR_LINK_LOCAL: i64 = 0
 const KIR_LINK_PUBLIC: i64 = 1
@@ -106,7 +107,7 @@ struct KirDecl {
     linkage: i64 = KIR_LINK_LOCAL,
     span: KirSpan = KirSpan {},
     signature: KirSignature,
-    // Nominal type ID or global element type.
+    // Nominal type ID, global element type, or vtable receiver type.
     ty: TypeId = TypeId {},
     initializer: KirConstant = KirConstant {},
     writable: bool = false,
@@ -114,6 +115,8 @@ struct KirDecl {
     bridge_address: SymbolId = SymbolId {},
     catches: Vec[KirCatchMatch],
     methods: Vec[KirMethod],
+    trait_symbol: SymbolId = SymbolId {},
+    vtable_entries: Vec[SymbolId],
 }
 
 // Target and runtime ABI metadata come from target_layout and runtime_abi
@@ -156,6 +159,7 @@ fn kir_decl(symbol: SymbolId, bridge_name: String, kind: i64) -> KirDecl {
         symbol: symbol, bridge_name: bridge_name, kind: kind,
         link_name: if kind == KIR_DECL_EXTERN { bridge_name } else { "" },
         signature: kir_signature(), catches: Vec[KirCatchMatch].new(), methods: Vec[KirMethod].new(),
+        vtable_entries: Vec[SymbolId].new(),
     }
 }
 
@@ -339,6 +343,9 @@ fn kir_decl_valid(mod: KirModule, decl: KirDecl) -> bool {
         KIR_SYMBOL_TRAIT
     } else { KIR_SYMBOL_VALUE }
     if decl.symbol.namespace != ns { return false }
+    if decl.kind != KIR_DECL_VTABLE && (!kir_symbol_absent(decl.trait_symbol) || decl.vtable_entries.len() != 0) {
+        return false
+    }
     if kir_callable(decl) {
         if (decl.kind == KIR_DECL_EXTERN) != (decl.linkage == KIR_LINK_EXTERNAL) ||
             !kir_signature_valid(mod.types, decl.signature) || decl.methods.len() != 0 ||
@@ -357,6 +364,7 @@ fn kir_decl_valid(mod: KirModule, decl: KirDecl) -> bool {
         return decl.methods.len() == 0 && kir_is_nominal(kind) &&
             kir_symbol_eq(kir_get_type(mod.types, decl.ty).symbol, decl.symbol)
     }
+    if decl.kind == KIR_DECL_VTABLE { return kir_vtable_valid(mod, decl) }
     if decl.kind != KIR_DECL_TRAIT { return false }
     let mut i = 0
     while i < decl.methods.len() {
@@ -365,6 +373,39 @@ fn kir_decl_valid(mod: KirModule, decl: KirDecl) -> bool {
         let mut j = 0
         while j < i {
             if str_eq(decl.methods.index_get(j).name, method.name) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn kir_vtable_valid(mod: KirModule, decl: KirDecl) -> bool {
+    let trait_slot = kir_decl_slot(mod, decl.trait_symbol)
+    if decl.linkage != KIR_LINK_LOCAL || decl.methods.len() != 0 ||
+        kir_type_kind(mod.types, decl.ty) != KIR_T_RECORD || trait_slot < 0 { return false }
+    let trait_decl = mod.declarations.index_get(trait_slot)
+    let entries = decl.vtable_entries
+    if trait_decl.kind != KIR_DECL_TRAIT || entries.len() != trait_decl.methods.len() { return false }
+    let mut i = 0
+    while i < entries.len() {
+        let slot = kir_decl_slot(mod, entries.index_get(i))
+        if slot < 0 { return false }
+        let target = mod.declarations.index_get(slot)
+        let actual = target.signature
+        let expected = trait_decl.methods.index_get(i).signature
+        if target.kind != KIR_DECL_FUNCTION || actual.abi.convention != KIR_ABI_KOVAR ||
+            actual.coroutine != KIR_CORO_NONE || actual.params.len() != expected.params.len() + 1 ||
+            !kir_type_eq(actual.result, expected.result) { return false }
+        let receiver_id = actual.params.index_get(0)
+        let receiver = kir_get_type(mod.types, receiver_id)
+        let concrete = if receiver.kind == KIR_T_REF || receiver.kind == KIR_T_PTR {
+            receiver.args.index_get(0)
+        } else { receiver_id }
+        if !kir_type_eq(concrete, decl.ty) { return false }
+        let mut j = 0
+        while j < expected.params.len() {
+            if !kir_type_eq(actual.params.index_get(j + 1), expected.params.index_get(j)) { return false }
             j += 1
         }
         i += 1

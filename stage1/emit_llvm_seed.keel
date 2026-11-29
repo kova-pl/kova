@@ -129,6 +129,45 @@ fn llvm_kir_global(module: LlvmModuleLowering, decl: KirDecl, define: bool) {
         " " ++ literal ++ ", align " ++ i64_text(ty.align))
 }
 
+fn llvm_kir_vtable(module: LlvmModuleLowering, table: KirDecl) {
+    let out = module.types.out
+    let ptr = llvm_scalar(out.target, "ptr")
+    let array = llvm_array(table.vtable_entries.len(), ptr.ir)
+    if !llvm_reserve_symbol(out, table.bridge_name, "global " ++ array) {
+        llvm_error(out, "duplicate LLVM vtable " ++ table.bridge_name)
+        return
+    }
+    let entries = svec_new()
+    let mut i = 0
+    while i < table.vtable_entries.len() {
+        let target = llvm_kir_lookup(module, table.vtable_entries.index_get(i))
+        let signature = llvm_kir_signature(module.types, target)
+        let thunk = table.bridge_name ++ "." ++ i64_text(i)
+        let body = llvm_body(out)
+        let receiver = signature.parameters.index_get(0)
+        let params = Vec[LlvmType].new()
+        params.push(ptr)
+        let args = Vec[LlvmValue].new()
+        let self = if receiver.ir == ptr.ir { "%arg.0" } else { llvm_load(body, receiver, "%arg.0", 1) }
+        args.push(LlvmValue { ty: receiver, value: self })
+        let mut j = 1
+        while j < signature.parameters.len() {
+            let ty = signature.parameters.index_get(j)
+            params.push(ty)
+            args.push(LlvmValue { ty: ty, value: "%arg." ++ i64_text(j) })
+            j += 1
+        }
+        let value = llvm_call(body, llvm_global(llvm_kir_symbol(out, target)), signature, args)
+        llvm_return(body, LlvmValue { ty: signature.result, value: value })
+        llvm_define_function(out, body, thunk, LlvmSignature { result: signature.result, parameters: params }, "internal ", "")
+        let _entry = svec_push(entries, "ptr " ++ llvm_global(thunk))
+        i += 1
+    }
+    let initializer = if svec_len(entries) == 0 { "zeroinitializer" } else { "[" ++ llvm_join(entries, ", ") ++ "]" }
+    llvm_line(out.globals, llvm_global(table.bridge_name) ++ " = internal constant " ++ array ++
+        " " ++ initializer ++ ", align " ++ i64_text(ptr.align))
+}
+
 struct LlvmKirFunction {
     module: LlvmModuleLowering,
     decl: KirDecl,
@@ -653,6 +692,7 @@ fn llvm_emit_buffer(verified: KirVerified, options: LlvmEmitOptions, unit: Optio
         let owned = plan.definitions.contains(kir_symbol_key(symbol))
         if decl.kind == KIR_DECL_EXTERN { llvm_kir_extern(module, decl, llvm_kir_signature(type_table, decl)) }
         if decl.kind == KIR_DECL_GLOBAL { llvm_kir_global(module, decl, owned) }
+        if decl.kind == KIR_DECL_VTABLE && owned { llvm_kir_vtable(module, decl) }
         if decl.kind == KIR_DECL_FUNCTION && !owned {
             llvm_kir_import_definition(module, decl, llvm_kir_signature(type_table, decl))
         }
