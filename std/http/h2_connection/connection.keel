@@ -517,14 +517,19 @@ impl H2Connection {
         return Ok(true)
     }
 
-    fn terminate(mut self, error: H2Error) -> Result[Vec[H2Event], H2Error] {
+    fn terminate(mut self, error: H2Error) -> Result[void, H2Error] {
         self.queue_goaway(error.code) catch |_| {}
         self.failed = true
         return Err(error)
     }
 
     pub fn feed(mut self, input: Bytes) -> Result[Vec[H2Event], H2Error] {
-        return self.feed_inner(input)
+        let events = Vec[H2Event].with_capacity(0)
+        self.feed_into(input, events) catch |error| {
+            destroy_events(events)
+            return Err(error)
+        }
+        return Ok(events)
     }
 
     pub fn feed_text(mut self, input: String) -> Result[Vec[H2Event], H2Error] {
@@ -535,37 +540,36 @@ impl H2Connection {
         return self.feed(bytes)
     }
 
-    fn feed_inner(mut self, input: Bytes) -> Result[Vec[H2Event], H2Error] {
+    // The caller owns every event appended, including the prefix produced
+    // before an error. This lets a body driver observe already applied resets.
+    pub fn feed_into(mut self, input: Bytes, events: Vec[H2Event]) -> Result[void, H2Error] {
         if self.failed {
             return Err(h2_error(H2Err.Protocol, H2_PROTOCOL_ERROR, 0))
         }
         self.inbound.append_bytes(input) catch |_| {
             return self.terminate(h2_out_of_memory())
         }
-        let events = Vec[H2Event].with_capacity(0)
         if self.preface_required && !self.preface_received {
             let ready = self.consume_preface() catch |error| {
-                destroy_events(events)
                 if error.kind == H2Err.BadPreface {
                     return Err(error)
                 }
                 return self.terminate(error)
             }
             if !ready {
-                return Ok(events)
+                return Ok(void)
             }
         }
 
         while true {
             let view = ByteString.from_bytes(self.inbound)
             let header = parse_frame_header(view, 0, H2_MAX_FRAME_SIZE) catch |error| {
-                destroy_events(events)
                 return self.terminate(error)
             }
             let frame_header = match header {
                 Some(value) => value,
                 None => {
-                    return Ok(events)
+                    return Ok(void)
                 },
             }
             // Retired streams still receive stream-scoped PRIORITY length
@@ -577,11 +581,9 @@ impl H2Connection {
                 self.closed_stream_id(frame_header.stream_id))
             if frame_header.length > self.acknowledged_local_settings.max_frame_size &&
             !stream_scoped_priority {
-                destroy_events(events)
                 return self.terminate(h2_frame_size_error(0))
             }
             if self.continuation_active && frame_header.kind != H2_FRAME_CONTINUATION {
-                destroy_events(events)
                 return self.terminate(h2_protocol_error(frame_header.stream_id))
             }
             let total = 9 + frame_header.length
@@ -589,12 +591,10 @@ impl H2Connection {
                 break
             }
             let payload = self.inbound.slice(9, total) catch |_| {
-                destroy_events(events)
                 return self.terminate(h2_out_of_memory())
             }
             let prefix = self.consume_prefix(total) catch |_| {
                 payload.destroy()
-                destroy_events(events)
                 return self.terminate(h2_out_of_memory())
             }
             prefix.destroy()
@@ -603,7 +603,6 @@ impl H2Connection {
             match result {
                 Ok(_) => {},
                 Err(error) => {
-                    destroy_events(events)
                     if self.failed {
                         return Err(error)
                     }
@@ -611,7 +610,7 @@ impl H2Connection {
                 },
             }
         }
-        return Ok(events)
+        return Ok(void)
     }
 
     fn process_frame(
@@ -899,14 +898,14 @@ impl H2Connection {
         if !allowed {
             return Err(h2_enhance_your_calm())
         }
-        stream.close()
-        self.store_stream(index, stream)
         try connection_push_event(events, H2Event.StreamReset(H2ResetEvent {
             stream_id: header.stream_id,
             error_code: error_code,
             rapid: rapid,
         }),
         )
+        stream.close()
+        self.store_stream(index, stream)
         return Ok(void)
     }
 

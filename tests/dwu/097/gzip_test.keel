@@ -4,7 +4,8 @@ import std.bytes.{Bytes, BytesErr}
 import std.compress.bounded_stream.gzip_stream.{BoundedLimits, GzipMemberPolicy}
 import std.encoding.{ByteString}
 import std.http.h2_connection.{
-    H2_CANCEL, H2_DEFAULT_WINDOW, H2ConnectionConfig, H2Error, H2Role, destroy_events,
+    H2_CANCEL, H2_DEFAULT_WINDOW, H2_FRAME_WINDOW_UPDATE, H2_PROTOCOL_ERROR,
+    H2ConnectionConfig, H2Error, H2Role, append_frame_header, destroy_events,
 }
 import std.http.h2_stream.content.{H2CodingError}
 import std.http.h2_stream.gzip.{gzip_body_reader, gzip_body_writer}
@@ -213,6 +214,84 @@ fn main() -> i32 {
         assert_msg(false, "gzip streaming and reset scenario")
         return 1
     }
+    gzip_reset_before_feed_error() catch |_| {
+        assert_msg(false, "gzip reset before fatal frame")
+        return 1
+    }
     println("DWU 097 gzip PASS")
     return 0
+}
+
+fn gzip_reset_before_feed_error() -> Result[void, H2CodingError] {
+    let server = try gzip_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    let client = try gzip_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    try gzip_flush(client, server)
+    try gzip_flush(server, client)
+    try gzip_flush(client, server)
+
+    let victim = try gzip_request(client)
+    let sibling = try gzip_request(client)
+    try gzip_flush(client, server)
+    try gzip_stream_void(server.send_headers(victim, [HeaderField.new(":status", "200")], false))
+    let prefix = try gzip_bytes(Bytes.with_capacity(2))
+    defer prefix.destroy()
+    prefix.push_byte(31 as u8) catch |_| { return Err(H2CodingError.OutOfMemory) }
+    prefix.push_byte(139 as u8) catch |_| { return Err(H2CodingError.OutOfMemory) }
+    let deadline = monotonic_now_ns() + 5000000000
+    assert_eq(try gzip_stream(server.write(victim, prefix, 0, deadline)), 2)
+    try gzip_flush(server, client)
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    scope.spawn(move || {
+        let mut reader = gzip_body_reader(
+            client, victim, BoundedLimits.new(), GzipMemberPolicy.SingleMember,
+        ) catch |_| {
+            assert_msg(false, "create gzip reader for reset")
+            return
+        }
+        defer reader.close()
+        let dst = Bytes.create() catch |_| {
+            assert_msg(false, "create gzip destination")
+            return
+        }
+        defer dst.destroy()
+        assert_msg(gzip_canceled(reader.read(dst, 16, deadline)), "applied reset wakes gzip reader")
+        assert_msg(gzip_canceled(reader.read(dst, 16, deadline)), "gzip reader stays canceled")
+        assert_eq(dst.len(), 0)
+    }) catch |_| { assert_msg(false, "spawn gzip reader for reset") }
+    gzip_paused(client, victim, 1, reactor, deadline)
+    assert_eq((try gzip_stream(client.status(victim))).unread_bytes, 0)
+
+    try gzip_stream_void(server.reset(victim, H2_CANCEL))
+    let wire = try gzip_http(server.take_output())
+    defer wire.destroy()
+    append_frame_header(wire, 4, H2_FRAME_WINDOW_UPDATE, 0, 0) catch |error| {
+        return Err(H2CodingError.Body(H2BodyError.Connection(error)))
+    }
+    let mut offset = 0
+    while offset < 4 {
+        wire.push_byte(0 as u8) catch |_| { return Err(H2CodingError.OutOfMemory) }
+        offset += 1
+    }
+    match client.feed(wire) {
+        Err(error) => assert_eq(error.code, H2_PROTOCOL_ERROR),
+        Ok(events) => {
+            destroy_events(events)
+            assert_msg(false, "connection WINDOW_UPDATE with zero increment is fatal")
+        },
+    }
+    assert_eq(scope.join(), 0)
+    assert_msg((try gzip_stream(client.status(victim))).reset_code == Some(H2_CANCEL), "reset survives")
+    match client.check_body(sibling) {
+        Err(H2BodyError.Connection(error)) => assert_eq(error.code, H2_PROTOCOL_ERROR),
+        _ => assert_msg(false, "sibling sees the connection failure"),
+    }
+    return Ok(void)
 }

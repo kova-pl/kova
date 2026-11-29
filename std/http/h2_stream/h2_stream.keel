@@ -246,9 +246,19 @@ impl H2Multiplexer {
         defer self.gate.unlock()
         let mut state = self.current()
         if let Some(error) = state.failure { return Err(error) }
-        let events = state.connection.feed(input) catch |error| {
+        let events = Vec[H2Event].try_owned_with_capacity(0) orelse {
+            return Err(h2_out_of_memory())
+        }
+        state.connection.feed_into(input, events) catch |error| {
+            for event in events {
+                if let H2Event.StreamReset(reset) = event {
+                    self.publish_reset(reset.stream_id, reset.error_code)
+                }
+            }
+            destroy_events(events)
             state.failure = Some(error)
             let _ = self.state.set(0, state)
+            self.reap_closed() catch |_| {}
             self.wake_all()
             return Err(error)
         }
@@ -326,17 +336,23 @@ impl H2Multiplexer {
                     let _ = self.bodies.set(index, body)
                 },
                 H2Event.StreamReset(reset) => {
-                    if let Some(index) = self.find_body(reset.stream_id) {
-                        let mut body = self.bodies.index_get(index)
-                        body.reset_code = Some(reset.error_code)
-                        let _ = self.bodies.set(index, body)
-                    }
+                    self.publish_reset(reset.stream_id, reset.error_code)
                     control.push(event)
                 },
                 _ => control.push(event),
             }
         }
         return Ok(control)
+    }
+
+    fn publish_reset(self, stream_id: i64, code: i64) -> void {
+        if let Some(index) = self.find_body(stream_id) {
+            let mut body = self.bodies.index_get(index)
+            if body.reset_code == None {
+                body.reset_code = Some(code)
+                let _ = self.bodies.set(index, body)
+            }
+        }
     }
 
     fn reap_closed(self) -> Result[void, H2Error] {
