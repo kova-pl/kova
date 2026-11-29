@@ -1,0 +1,366 @@
+//! Negotiated, bounded HTTP response compression.
+//!
+//! The bootstrap compiler flattens package declarations into one namespace, so
+//! the gzip and Deflate bounded adapters cannot be imported into one
+//! compilation unit. This middleware uses the bounded Deflate writer for both
+//! codings and adds RFC 1952 framing for gzip.
+
+package std.http.mw_compress
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.bounded_stream.deflate_stream.{
+    BoundedError,
+    BoundedLimits,
+    DeflateWriter,
+}
+import std.encoding.{ByteString, crc32_str}
+import std.http.{HttpRequest, HttpResponse}
+import std.text
+
+import policy
+
+const MWC_GZIP_HEADER_BYTES: i64 = 10
+const MWC_GZIP_TRAILER_BYTES: i64 = 8
+const MWC_GZIP_OVERHEAD_BYTES: i64 =
+MWC_GZIP_HEADER_BYTES + MWC_GZIP_TRAILER_BYTES
+
+// Identity responses retain the original text and use an empty byte buffer.
+// Compressed responses use the byte buffer because HTTP payload bytes may
+// contain NUL, which the bootstrap String ABI cannot carry.
+@unique
+pub struct CompressedResponse {
+    pub status: i64,
+    pub content_type: String,
+    pub extra_headers: String,
+    pub coding: ContentCoding,
+    text_body: String,
+    binary_body: ByteBuffer,
+}
+
+impl CompressedResponse {
+    pub fn body_bytes(self) -> ByteString {
+        if self.coding == ContentCoding.Identity {
+            return ByteString.from_str(self.text_body)
+        }
+        return ByteString.from_bytes(self.binary_body)
+    }
+
+    pub fn body_len(self) -> i64 {
+        if self.coding == ContentCoding.Identity {
+            return byte_len(self.text_body)
+        }
+        return self.binary_body.len()
+    }
+
+    pub fn text_body(self) -> Option[String] {
+        if self.coding == ContentCoding.Identity {
+            return Some(self.text_body)
+        }
+        return None
+    }
+
+    pub fn is_compressed(self) -> bool {
+        return self.coding != ContentCoding.Identity
+    }
+
+    pub fn close(move self) -> void {
+        self.destroy()
+    }
+
+    fn destroy(self) -> void {
+        let body = self.binary_body
+        body.destroy()
+    }
+}
+
+pub struct Compress {
+    limits: CompressionLimits,
+}
+
+impl Compress {
+    pub fn new() -> Compress {
+        return Compress { limits: CompressionLimits.new() }
+    }
+
+    pub fn create(limits: CompressionLimits) -> Result[Compress, CompressError] {
+        try limits.validate()
+        return Ok(Compress { limits: limits })
+    }
+
+    pub fn limits(self) -> CompressionLimits {
+        return self.limits
+    }
+
+    pub fn apply(
+        self,
+        request: HttpRequest,
+        response: HttpResponse,
+        extra_headers: String,
+    ) -> Result[CompressedResponse, CompressError] {
+        return self.apply_parts(
+            request.method,
+            request.headers,
+            response,
+            extra_headers,
+        )
+    }
+
+    pub fn apply_parts(
+        self,
+        method: String,
+        request_headers: String,
+        response: HttpResponse,
+        extra_headers: String,
+    ) -> Result[CompressedResponse, CompressError] {
+        try self.limits.validate()
+        let original_size = byte_len(response.body)
+        if !is_eligible(
+            method,
+            response.status,
+            response.content_type,
+            original_size,
+            extra_headers,
+            self.limits.min_bytes,
+        ) {
+            return mwc_identity(response, extra_headers)
+        }
+
+        let coding = negotiate_headers(request_headers) orelse {
+            return Err(CompressError.NotAcceptable)
+        }
+        if coding == ContentCoding.Identity {
+            return mwc_identity(response, vary_accept_encoding(extra_headers))
+        }
+        if original_size > self.limits.max_input_bytes {
+            return Err(CompressError.InputLimitExceeded)
+        }
+
+        let encoded = try mwc_encode(response.body, coding, self.limits)
+        if encoded.len() >= original_size {
+            let discard = encoded
+            discard.destroy()
+            return mwc_identity(response, vary_accept_encoding(extra_headers))
+        }
+
+        let mut headers = mwc_append_header(
+            extra_headers,
+            "Content-Encoding: " ++ coding.token() ++ "\r\n",
+        )
+        headers = vary_accept_encoding(headers)
+        return Ok(CompressedResponse {
+            status: response.status,
+            content_type: response.content_type,
+            extra_headers: headers,
+            coding: coding,
+            text_body: "",
+            binary_body: encoded,
+        })
+    }
+}
+
+pub fn default_middleware() -> Compress {
+    return Compress.new()
+}
+
+pub fn middleware(limits: CompressionLimits) -> Result[Compress, CompressError] {
+    return Compress.create(limits)
+}
+
+pub fn compress_response(
+    request: HttpRequest,
+    response: HttpResponse,
+    extra_headers: String,
+    limits: CompressionLimits,
+) -> Result[CompressedResponse, CompressError] {
+    let middleware = try Compress.create(limits)
+    return middleware.apply(request, response, extra_headers)
+}
+
+fn mwc_identity(
+    response: HttpResponse,
+    extra_headers: String,
+) -> Result[CompressedResponse, CompressError] {
+    let empty = Bytes.owned_with_capacity(0) catch |_| {
+        return Err(CompressError.AllocationFailed)
+    }
+    return Ok(CompressedResponse {
+        status: response.status,
+        content_type: response.content_type,
+        extra_headers: extra_headers,
+        coding: ContentCoding.Identity,
+        text_body: response.body,
+        binary_body: empty,
+    })
+}
+
+fn mwc_append_header(headers: String, line: String) -> String {
+    if byte_len(headers) == 0 || ends_with(headers, "\r\n") {
+        return headers ++ line
+    }
+    return headers ++ "\r\n" ++ line
+}
+
+fn mwc_push_byte(output: ByteBuffer, value: i64) -> Result[void, CompressError] {
+    output.push_byte(value as u8) catch |_| {
+        return Err(CompressError.AllocationFailed)
+    }
+    return Ok(void)
+}
+
+fn mwc_push_u32_le(output: ByteBuffer, value: u32) -> Result[void, CompressError] {
+    try mwc_push_byte(output, (value & 255) as i64)
+    try mwc_push_byte(output, ((value >> 8) & 255) as i64)
+    try mwc_push_byte(output, ((value >> 16) & 255) as i64)
+    try mwc_push_byte(output, ((value >> 24) & 255) as i64)
+    return Ok(void)
+}
+
+fn mwc_push_gzip_header(output: ByteBuffer) -> Result[void, CompressError] {
+    try mwc_push_byte(output, 0x1f)
+    try mwc_push_byte(output, 0x8b)
+    try mwc_push_byte(output, 8)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 0)
+    try mwc_push_byte(output, 255)
+    return Ok(void)
+}
+
+fn mwc_push_gzip_trailer(
+    output: ByteBuffer,
+    body: String,
+) -> Result[void, CompressError] {
+    try mwc_push_u32_le(output, crc32_str(body) as u32)
+    try mwc_push_u32_le(output, byte_len(body) as u32)
+    return Ok(void)
+}
+
+fn mwc_map_error(error: BoundedError) -> CompressError {
+    return match error {
+        BoundedError.InvalidLimit => CompressError.InvalidLimit,
+        BoundedError.ExpandedLimitExceeded => CompressError.InputLimitExceeded,
+        BoundedError.CompressedLimitExceeded => CompressError.OutputLimitExceeded,
+        BoundedError.ChunkLimitExceeded => CompressError.ChunkLimitExceeded,
+        BoundedError.AllocationFailed => CompressError.AllocationFailed,
+        _ => CompressError.EncodeFailed,
+    }
+}
+
+fn mwc_payload_limit(
+    source_bytes: i64,
+    coding: ContentCoding,
+    limits: CompressionLimits,
+) -> Result[i64, CompressError] {
+    let overhead = if coding == ContentCoding.Gzip {
+        MWC_GZIP_OVERHEAD_BYTES
+    } else {
+        0
+    }
+    if limits.max_output_bytes < overhead {
+        return Err(CompressError.OutputLimitExceeded)
+    }
+    let wire_limit = limits.max_output_bytes - overhead
+    if source_bytes > limits.max_memory_bytes {
+        return Err(CompressError.MemoryLimitExceeded)
+    }
+    // The caller already owns the source String. The middleware additionally
+    // holds one encoder input copy, one encoder output buffer, and one drained
+    // output buffer.
+    let memory_available = limits.max_memory_bytes - source_bytes
+    if memory_available < overhead {
+        return Err(CompressError.MemoryLimitExceeded)
+    }
+    let payload_memory = (memory_available - overhead) / 2
+    if payload_memory <= 0 {
+        if wire_limit <= 0 {
+            return Err(CompressError.OutputLimitExceeded)
+        }
+        return Err(CompressError.MemoryLimitExceeded)
+    }
+    return Ok(if wire_limit < payload_memory { wire_limit } else { payload_memory })
+}
+
+fn mwc_wire_limits(
+    source_bytes: i64,
+    payload_limit: i64,
+    limits: CompressionLimits,
+) -> BoundedLimits {
+    let mut wire = BoundedLimits.new()
+    wire.max_compressed_bytes = payload_limit
+    wire.max_expanded_bytes = source_bytes
+    wire.max_window_bytes = limits.max_window_bytes
+    wire.max_chunk_bytes = limits.max_chunk_bytes
+    wire.max_expansion_ratio = 0
+    return wire
+}
+
+fn mwc_encode(
+    body: String,
+    coding: ContentCoding,
+    limits: CompressionLimits,
+) -> Result[ByteBuffer, CompressError] {
+    let source_bytes = byte_len(body)
+    let payload_limit = try mwc_payload_limit(source_bytes, coding, limits)
+    let output = Bytes.owned_with_capacity(0) catch |_| {
+        return Err(CompressError.AllocationFailed)
+    }
+    if coding == ContentCoding.Gzip {
+        mwc_push_gzip_header(output) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+
+    let mut writer = DeflateWriter.create(mwc_wire_limits(
+        source_bytes,
+        payload_limit,
+        limits,
+    )) catch |error| {
+        output.destroy()
+        return Err(mwc_map_error(error))
+    }
+
+    let mut offset = 0
+    while offset < source_bytes {
+        let remaining = source_bytes - offset
+        let chunk_size = if limits.max_chunk_bytes > 0 && limits.max_chunk_bytes < remaining {
+            limits.max_chunk_bytes
+        } else {
+            remaining
+        }
+        writer.write_str(byte_slice(body, offset, offset + chunk_size)) catch |error| {
+            writer.close()
+            output.destroy()
+            return Err(mwc_map_error(error))
+        }
+        offset += chunk_size
+    }
+    writer.finish() catch |error| {
+        writer.close()
+        output.destroy()
+        return Err(mwc_map_error(error))
+    }
+    while true {
+        match writer.read(output, 4096) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(error) => {
+                writer.close()
+                output.destroy()
+                return Err(mwc_map_error(error))
+            },
+        }
+    }
+    writer.close()
+
+    if coding == ContentCoding.Gzip {
+        mwc_push_gzip_trailer(output, body) catch |error| {
+            output.destroy()
+            return Err(error)
+        }
+    }
+    return Ok(output)
+}
