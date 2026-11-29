@@ -4,12 +4,19 @@ import std.config.{SecretString}
 import std.err.{AnyError, err_new}
 import std.text.{contains}
 
+struct Credentials {
+    @sensitive token: String,
+}
+
 fn test_tree() -> void {
     let disk = AnyError.coded("DISK", "disk full").with_field("device", "data")
     let read = disk.context_coded("READ", "read failed")
     let db = AnyError.from_report(err_new("DB", "bad \"value\"").with_ctx("attempt", "2"))
+    let credentials = Credentials { token: "annotated-secret" }
     let auth = AnyError.coded("AUTH", "denied")
-        .with_sensitive_field("token", SecretString.create("never-export-this"))
+        .with_sensitive_field("explicit", "explicit-secret")
+        .with_field("typed", SecretString.create("typed-secret"))
+        .with_field("token", credentials.token)
     let network = AnyError.aggregate("NET", "upstreams failed", [db, auth])
     let err = AnyError.aggregate("JOB", "restore failed", [read, network]).context("startup")
     defer err.destroy()
@@ -52,10 +59,11 @@ fn test_tree() -> void {
         Some(_) => { assert_msg(false, "cursor must end at the last cause") },
         None => {},
     }
-    assert_eq(contains(err.format_chain(), "      [AUTH] denied (token=[REDACTED]) @ "), true)
+    assert_eq(contains(err.format_chain(), "      [AUTH] denied (token=[REDACTED], typed=[REDACTED], explicit=[REDACTED]) @ "), true)
     assert_eq(contains(err.format_json(), "\"message\":\"bad \\\"value\\\"\""), true)
     assert_eq(contains(err.format_json(), "\"value\":\"[REDACTED]\",\"opaque\":true"), true)
-    assert_eq(contains(err.format_json(), "never-export-this"), false)
+    assert_eq(contains(err.format_json(), "-secret"), false)
+    assert_eq(contains(err.format_chain(), "-secret"), false)
 }
 
 fn main() -> void {

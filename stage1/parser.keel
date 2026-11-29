@@ -1174,6 +1174,11 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     check_named_type_access(st, pos, ty)
     let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+    if read_state_cell(st.cold_error_field) == 1 &&
+        (sensitive_annotation(st, ivec_get(field_info, 0)) ||
+         sensitive_annotation(st, ivec_get(aggregate_entry(st, ty), 0) - 1)) {
+        write_state_cell(st.cold_error_field, 2)
+    }
     record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
         ivec_get(member_types(st, ty), index))
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
@@ -2809,7 +2814,17 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
-    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    let opaque_field = if id >= 0 && instance && str_eq(name, "with_field") &&
+        declaration_in_package(st, owner, "std.err", "AnyError") {
+        lookup_fn(st, method_name(st, owner, "__with_field"))
+    } else { -1 }
+    let args: String = if opaque_field < 0 {
+        parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    } else {
+        let count = collect_effect_arguments(st, name, params, ivec_get(st.fn_moves, id), operands, false, -1, true)
+        check_call_arity(st, pos, name, ivec_len(params), count)
+        emit_arguments(st, operands)
+    }
     write_state_cell(st.receiver_loans, previous)
     if instance {
         check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
@@ -2829,6 +2844,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     set_last_ty(st, ret_ty)
     if place_call { target = target ++ ".$place" }
+    if opaque_field >= 0 {
+        return finish_mutable_call(st, pos, opaque_field, svec_get(st.fn_names, opaque_field), args, operands)
+    }
     if id >= 0 && ret_ty == owner {
         let stamped = cold_error_site_method(st, owner, name)
         if stamped >= 0 {
@@ -3093,7 +3111,7 @@ fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves
 
 fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64,
                           operands: i64, effect_param: i64) -> String {
-    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param)
+    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, false)
     if params != 0 {
         check_call_arity(st, pos, name, ivec_len(params), argc)
     }
@@ -3112,7 +3130,7 @@ fn parameter_use(moves: i64, index: i64) -> i64 {
 }
 
 fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, operands: i64, defer_numbers: bool) -> i64 {
-    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1)
+    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1, false)
 }
 
 fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expected: i64,
@@ -3257,18 +3275,36 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
 }
 
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
-                            operands: i64, defer_numbers: bool, effect_param: i64) -> i64 {
+                            operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool) -> i64 {
     let loans = read_state_cell(st.receiver_loans)
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
+    let mut opaque = false
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let arg_pos: i64 = cur_pos(st)
         let mut expected: i64 = -1
         if argc < arity {
             expected = ivec_get(params, argc)
         }
+        let track = cold_field && argc == 2
+        let enclosing = if track { read_state_cell(st.cold_error_field) } else { 0 }
+        if track { write_state_cell(st.cold_error_field, 1) }
         capture_borrowed_argument(st, arg_pos, operands, expected, defer_numbers, argc, effect_param)
-        flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), argc), get_last_ty(st), parameter_use(moves, argc))
+        let values = ivec_get(operands, 0)
+        let value = svec_get(values, argc)
+        let actual = get_last_ty(st)
+        flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
+        if track {
+            let secret = declaration_in_package(st, actual, "std.config", "SecretString")
+            opaque = secret || read_state_cell(st.cold_error_field) == 2
+            write_state_cell(st.cold_error_field, enclosing)
+            if secret || (opaque && actual == TY_STRING) {
+                // Evaluate the original expression exactly once without
+                // passing its bytes through the foreign call adapter.
+                svec_set(values, argc, "(with_expr str none (block (expr " ++ value ++ ") (tail (str \"\"))))")
+                ivec_set(ivec_get(operands, 2), argc, TY_STRING)
+            }
+        }
         if expected >= 0 {
             coerce_operand(st, operands, argc, arg_pos, expected, name)
         }
@@ -3279,6 +3315,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
     }
     write_state_cell(st.receiver_loans, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
+    if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
     return argc
 }
 
