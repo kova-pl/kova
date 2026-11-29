@@ -1,0 +1,376 @@
+package issue73_config
+
+import std.config
+import std.time.{Duration}
+import std.text.{contains}
+
+pub struct Server {
+    pub read_timeout: Duration,
+    @json(rename: "workers", aliases: ["threads"])
+    pub worker_count: u8 = 3,
+}
+
+pub struct Cache {
+    pub quota: u64 = 44,
+    pub enabled: bool = true,
+}
+
+@derive(Json)
+pub enum Mode {
+    @json(rename: "strict", aliases: ["old"])
+    Strict,
+    Relaxed,
+}
+
+@derive(Json)
+pub struct SensitiveMessage {
+    @sensitive pub mode: Mode,
+}
+
+pub struct Credentials {
+    pub user: String = "admin",
+    pub password: String = "plain-default",
+}
+
+pub struct Options {
+    @json(aliases: ["http"]) pub server: Server,
+    pub cache: Cache = Cache { quota: 64 },
+    pub mode: Mode = Mode.Relaxed,
+    pub token: SecretString,
+    @sensitive pub password: String = "password-default",
+    @sensitive pub credentials: Credentials,
+    pub label: Option[String],
+    @json(skip_deserializing: true) pub sample: i64 = 11,
+    private_state: i64 = 7,
+}
+
+pub struct ObjectServer {
+    pub port: i64,
+    pub host: String = "object-default",
+}
+
+pub struct ObjectOptions {
+    pub server: ObjectServer,
+}
+
+pub struct LayeredValues {
+    pub first: i64,
+    pub second: i64,
+}
+
+pub struct LayeredOptions {
+    pub nested: LayeredValues,
+}
+
+pub struct NestedLeafOptions {
+    pub leaf: i64,
+}
+
+pub struct NestedBranchOptions {
+    pub b: NestedLeafOptions,
+}
+
+pub struct NestedRootOptions {
+    pub a: NestedBranchOptions,
+}
+
+pub struct ReportPart {
+    pub value: i64 = 0,
+}
+
+pub struct ReportOptions {
+    @json(skip_serializing: true) pub input_only: i64 = 0,
+    @json(skip_serializing: true) pub hidden_part: ReportPart = ReportPart { value: 0 },
+    pub visible: i64 = 0,
+}
+
+pub struct IntegerOptions {
+    pub signed: i64 = 0,
+    pub unsigned: u64 = 0,
+}
+
+fn layers() -> Config {
+    let empty = ConfigLayer.create()
+    let defaults = empty.set("server.workers", .Int(2)).set("token", .Text("default-token"))
+    let file = empty.set("http.threads", .Int(4)).set("cache.enabled", .Bool(false)).set("label", .Text("file-label"))
+    let env = empty.set("APP_SERVER_READ_TIMEOUT", .Text("250ms")).set("APP_SERVER_WORKERS", .Text("5"))
+        .set("APP_CREDENTIALS_PASSWORD", .Text("env-password")).set("APP_MODE", .Text("old"))
+    let cli = empty.set("server.workers", .Int(6)).set("label", .Null).set("sample", .Int(99))
+    return resolve(defaults, file, env, cli)
+}
+
+test "typed config binds nested paths with provenance and redaction" {
+    let effective = load[Options](layers()) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.server.read_timeout.as_ns(), 250000000)
+    assert_eq(effective.value.server.worker_count as i64, 6)
+    assert_eq(effective.value.cache.quota as i64, 64)
+    assert(!effective.value.cache.enabled)
+    assert(effective.value.mode == Mode.Strict)
+    assert(effective.value.token.expose() == "default-token")
+    assert(effective.value.password == "password-default")
+    assert(effective.value.credentials.password == "env-password")
+    assert(effective.value.label == None)
+    assert_eq(effective.value.sample, 11)
+    assert_eq(effective.value.private_state, 7)
+
+    assert(effective.source("server.read_timeout") == Some(ConfigSource.Env))
+    assert(effective.source("server.workers") == Some(ConfigSource.Cli))
+    assert(effective.source("cache.enabled") == Some(ConfigSource.File))
+    assert(effective.source("cache.quota") == Some(ConfigSource.Default))
+    assert(effective.source("token") == Some(ConfigSource.Default))
+    assert(effective.source("sample") == None)
+    let report = effective.effective_json()
+    assert(contains(report, "\"password\":{\"source\":\"Default\",\"value\":\"[REDACTED]\"}"))
+    assert(contains(report, "\"credentials.password\":{\"source\":\"Env\",\"value\":\"[REDACTED]\"}"))
+    assert(!contains(report, "default-token") && !contains(report, "env-password"))
+}
+
+test "descriptions are deterministic and do not expose sensitive defaults" {
+    let docs = describe[Options]()
+    assert(docs.json == describe[Options]().json)
+    assert(docs.markdown == describe[Options]().markdown)
+    assert(contains(docs.json, "\"env\":\"APP_SERVER_READ_TIMEOUT\""))
+    assert(contains(docs.json, "\"http.threads\""))
+    assert(contains(docs.markdown, "| cache.quota | APP_CACHE_QUOTA | u64 | 64 |\n"))
+    assert(contains(docs.markdown, "| credentials.password | APP_CREDENTIALS_PASSWORD | String | [REDACTED] |\n"))
+    assert(!contains(docs.markdown, "\\n"))
+    assert(!contains(docs.json, "password-default") && !contains(docs.markdown, "plain-default"))
+    assert(!contains(docs.json, "private_state") && !contains(docs.markdown, "sample"))
+}
+
+test "failed inputs identify only their path and provenance" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("server.read_timeout", .Text("40ms"))
+    let env = empty.set("APP_SERVER_WORKERS", .Text("300"))
+    let err = match load[Options](resolve(empty, file, env, empty)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(err.path == "server.workers" && err.source == Some(ConfigSource.Env))
+    assert(err.reason == "invalid configuration value")
+}
+
+test "parent JSON objects participate in layer precedence" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("server.port", .Int(1)).set("server.host", .Text("file-host"))
+    let cli = empty.set("server", .Json("{\"port\": 9}"))
+    let effective = load[ObjectOptions](resolve(empty, file, empty, cli)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.server.port, 9)
+    assert(effective.value.server.host == "file-host")
+    assert(effective.source("server.port") == Some(ConfigSource.Cli))
+    assert(effective.source("server.host") == Some(ConfigSource.File))
+
+    let env = empty.set("APP_SERVER", .Json("{\"host\": \"env-host\"}"))
+    let second = load[ObjectOptions](resolve(empty, file, env, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(second.value.server.port, 1)
+    assert(second.value.server.host == "env-host")
+    assert(second.source("server.port") == Some(ConfigSource.File))
+    assert(second.source("server.host") == Some(ConfigSource.Env))
+
+    let malformed = empty.set("server", .Json("{"))
+    let failed = match load[ObjectOptions](resolve(empty, empty, empty, malformed)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(failed.path == "server" && failed.source == Some(ConfigSource.Cli))
+}
+
+test "invalid lower parents are skipped when higher layers cover every field" {
+    let empty = ConfigLayer.create()
+    let malformed = empty.set("nested", .Json("{"))
+    let env = empty.set("nested.first", .Int(10))
+    let cli = empty.set("nested.second", .Int(20))
+    let effective = load[LayeredOptions](resolve(malformed, empty, env, cli)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.nested.first, 10)
+    assert_eq(effective.value.nested.second, 20)
+    assert(effective.source("nested.first") == Some(ConfigSource.Env))
+    assert(effective.source("nested.second") == Some(ConfigSource.Cli))
+
+    let partial = match load[LayeredOptions](resolve(malformed, empty, env, empty)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(partial.path == "nested" && partial.source == Some(ConfigSource.Default))
+
+    let valid = empty.set("nested", .Json("{\"first\": 1, \"second\": 2}"))
+    let higher = empty.set("nested", .Json("{"))
+    let failed = match load[LayeredOptions](resolve(empty, valid, empty, higher)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(failed.path == "nested" && failed.source == Some(ConfigSource.Cli))
+}
+
+test "invalid ancestor paths survive nested lookup" {
+    let empty = ConfigLayer.create()
+    let scalar = empty.set("a", .Int(1))
+    let scalar_error = match load[NestedRootOptions](resolve(empty, empty, empty, scalar)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(scalar_error.path == "a" && scalar_error.source == Some(ConfigSource.Cli))
+
+    let malformed = empty.set("a", .Json("{"))
+    let malformed_error = match load[NestedRootOptions](resolve(empty, empty, empty, malformed)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(malformed_error.path == "a" && malformed_error.source == Some(ConfigSource.Cli))
+}
+
+test "effective report omits skip_serializing fields" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("input_only", .Int(987654)).set("hidden_part.value", .Int(321))
+        .set("visible", .Int(7))
+    let effective = load[ReportOptions](resolve(empty, file, empty, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.input_only, 987654)
+    assert_eq(effective.value.hidden_part.value, 321)
+    assert(effective.source("input_only") == Some(ConfigSource.File))
+    assert(effective.source("hidden_part.value") == Some(ConfigSource.File))
+    let report = effective.effective_json()
+    assert(!contains(report, "input_only") && !contains(report, "987654"))
+    assert(!contains(report, "hidden_part") && !contains(report, "321"))
+    assert(contains(report, "\"visible\":{\"source\":\"File\",\"value\":7}"))
+}
+
+fn integer_rejected(raw: String) -> bool {
+    let empty = ConfigLayer.create()
+    let file = empty.set("signed", .Json(raw))
+    return match load[IntegerOptions](resolve(empty, file, empty, empty)) {
+        Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+test "JSON integers reject invalid tokens and accept surrounding whitespace" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("signed", .Json(" \t-42\n")).set("unsigned", .Json("18446744073709551615"))
+    let effective = load[IntegerOptions](resolve(empty, file, empty, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.signed, -42)
+    assert(effective.value.unsigned == 18446744073709551615)
+    assert(integer_rejected("+1"))
+    assert(integer_rejected("01"))
+    assert(integer_rejected("1.0"))
+    assert(integer_rejected("1e2"))
+    assert(integer_rejected("1 2"))
+    assert(integer_rejected(""))
+}
+
+test "sensitive enum errors do not echo unknown tags" {
+    let failed = match SensitiveMessage.from_json("{\"mode\":[\"leaky-tag\"]}") {
+        Err(message) => message,
+        Ok(_) => { assert(false); return },
+    }
+    assert(!contains(failed, "leaky-tag"))
+}
+
+test "layers stay immutable and preserve string bytes" {
+    let empty = ConfigLayer.create()
+    let older = empty.set("a:è", .Text("abc\0def")).set("b", .Int(-9223372036854775807 - 1))
+    let newer = older.set("a:è", .Text("changed"))
+    let a = resolve(older, empty, empty, empty).get("a:è") orelse { assert(false); return }
+    let b = resolve(newer, empty, empty, empty).get("b") orelse { assert(false); return }
+    assert(a.value == ConfigValue.Text("abc\0def"))
+    assert(b.value == ConfigValue.Int(-9223372036854775807 - 1))
+}
+
+pub struct CustomValue {
+    raw: String,
+}
+
+impl CustomValue {
+    pub fn decode(raw: String) -> Result[CustomValue, String] {
+        if raw != "123" { return Err(raw) }
+        return Ok(CustomValue { raw: raw })
+    }
+}
+
+pub struct ExtraOptions {
+    @json(aliases: ["size"]) pub count: u64,
+}
+
+pub struct MoreOptions {
+    @json(flatten: true) pub extra: ExtraOptions,
+    @sensitive @json(decoder: "decode") pub custom: CustomValue,
+    pub secret_input: String,
+}
+
+pub struct OpaqueValue {
+    pub value: i64,
+}
+
+impl OpaqueValue {
+    pub fn decode(raw: String) -> Result[OpaqueValue, String] {
+        if raw != "123" { return Err(raw) }
+        return Ok(OpaqueValue { value: 77 })
+    }
+}
+
+pub struct DecodedOptions {
+    @json(decoder: "decode") pub endpoint: OpaqueValue,
+    pub endpoint_value: i64 = 91,
+}
+
+test "flat aliases, opaque decoders and secret sources use typed binding" {
+    let empty = ConfigLayer.create()
+    let files = empty.set("size", .Text("18446744073709551615")).set("custom", .Json("123"))
+        .set("secret_input", .Secret(SecretString.create("secret-input-value")))
+    let effective = load[MoreOptions](resolve(empty, files, empty, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert(effective.value.extra.count == 18446744073709551615)
+    assert(effective.value.custom.raw == "123")
+    assert(effective.value.secret_input == "secret-input-value")
+    assert(effective.source("count") == Some(ConfigSource.File))
+    assert(!contains(effective.effective_json(), "secret-input-value"))
+    assert(contains(effective.effective_json(), "\"secret_input\":{\"source\":\"File\",\"value\":\"[REDACTED]\"}"))
+    assert(contains(describe[MoreOptions]().json, "\"env\":\"APP_COUNT\""))
+    let cli = empty.set("custom", .Json("\"sensitive-error-text\""))
+    let failed = match load[MoreOptions](resolve(empty, files, empty, cli)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(failed.path == "custom" && failed.source == Some(ConfigSource.Cli))
+    assert(!contains(failed.reason, "sensitive-error-text"))
+}
+
+test "field decoders make object environment keys leaves" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("endpoint", .Json("123")).set("endpoint_value", .Int(9))
+    let effective = load[DecodedOptions](resolve(empty, file, empty, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.endpoint.value, 77)
+    assert_eq(effective.value.endpoint_value, 9)
+    assert(effective.source("endpoint") == Some(ConfigSource.File))
+    assert(effective.source("endpoint_value") == Some(ConfigSource.File))
+    assert(contains(describe[DecodedOptions]().json, "\"env\":\"APP_ENDPOINT\""))
+}
+
+fn main() {
+    let effective = load[Options](layers()) catch |err| {
+        assert_msg(false, err.reason)
+        return
+    }
+    println(effective.effective_json())
+}

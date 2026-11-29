@@ -3,8 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 
-// The generated readers share std.json's cursor. These adapters extend only
-// the two scalar operations the public cursor/builder pair does not expose.
+// Adapters used by the generated codecs in addition to the public JSON cursor.
 fn json_recipe_support(st: CompilerState) {
     let source: String =
         "pub fn __keel_json_read_unsigned(cursor: JsonCursor) -> Result[u64, JsonDecodeErr] {\n" ++
@@ -25,6 +24,21 @@ fn json_recipe_support(st: CompilerState) {
         "pub fn __keel_json_elem_f64(builder: JsonBuilder, value: f64) {\n" ++
         "  builder.start_value(false)\n" ++
         "  json_push_f64(builder.buf, value)\n" ++
+        "}\n" ++
+        "pub fn __keel_json_read_raw(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {\n" ++
+        "  let start = try cursor.value_start()\n" ++
+        "  try cursor.skip_value()\n" ++
+        "  return Ok(json_span_text(cursor.source, JsonSpan { start: start, end: cursor.state[0].pos }))\n" ++
+        "}\n" ++
+        "pub fn __keel_json_flatten(mut builder: JsonBuilder, raw: String) {\n" ++
+        "  let cursor = JsonCursor.create(raw)\n" ++
+        "  cursor.expect_object_start() catch |_| { return }\n" ++
+        "  while true {\n" ++
+        "    let next = cursor.next_object_key() catch |_| { return }\n" ++
+        "    let key = next orelse { return }\n" ++
+        "    let value = __keel_json_read_raw(cursor) catch |_| { return }\n" ++
+        "    builder.field_raw(key, value)\n" ++
+        "  }\n" ++
         "}\n" ++
         "pub fn __keel_json_problem(error: JsonDecodeErr, path: String) -> String {\n" ++
         "  let reason = match error {\n" ++
@@ -50,29 +64,106 @@ fn json_vec_element(st: CompilerState, ty: i64) -> i64 {
     return ivec_get(args, 0)
 }
 
-fn json_recipe_type(st: CompilerState, ty: i64) -> bool {
+fn json_recipe_type(st: CompilerState, ty: i64, direction: i64) -> bool {
     if ty >= 0 && ty <= 4 && ty != 3 { return true }
-    if ty >= 6 && ty <= 15 && ty != 17 && ty != 18 { return true }
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 4 { return json_recipe_type(st, type_component(st, ty, 0)) }
-    let element: i64 = json_vec_element(st, ty)
-    if element >= 0 { return json_recipe_type(st, element) }
-    return kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) == 0 &&
+    if ty >= 6 && ty <= 15 { return true }
+    if wire_secret_string(st, ty) || (direction == WIRE_WRITE && wire_sensitive_type(st, ty)) { return true }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION { return json_recipe_type(st, type_component(st, ty, 0), direction) }
+    let element = json_vec_element(st, ty)
+    if element >= 0 { return json_recipe_type(st, element, direction) }
+    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return true }
+    if wire_is_nominal(st, ty) && str_eq(wire_decoder(st, ty), "") && wire_derived_json(st, ty) { return true }
+    return wire_is_nominal(st, ty) && aggregate_arguments(st, ty) == 0 &&
         has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json")
 }
 
-fn json_recipe_fields(st: CompilerState, pos: i64, fields: i64) -> bool {
-    let mut valid: bool = true
-    let mut i: i64 = 0
-    while i < ivec_len(fields) {
-        let ty: i64 = ivec_get(fields, i)
-        if !json_recipe_type(st, ty) {
-            report_error_at(st, pos, "E0827", "Json derive has no codec for " ++ bmeta_type(st, ty))
-            valid = false
+fn json_wire_keys(st: CompilerState, owner: i64, direction: i64, keys: i64, depth: i64) -> bool {
+    if depth >= 64 { return false }
+    if metadata_declaration(st, ivec_get(aggregate_entry(st, owner), 0)) {
+        let indices = wire_member_indices(st, owner, direction)
+        let count = svec_len(member_names(st, owner))
+        if ivec_len(indices) != count { return false }
+        let mut i = 0
+        while i < ivec_len(indices) {
+            if !meta_field_is_pub(st, owner, ivec_get(indices, i)) { return false }
+            i += 1
+        }
+    }
+    let mut i = 0
+    while i < svec_len(member_names(st, owner)) {
+        let member = wire_member(st, owner, i, direction)
+        if !member.skipped {
+            if member.flatten {
+                if !is_struct_type(st, member.ty) || wire_transparent(st, member.ty) ||
+                    member.sensitive || !str_eq(member.decoder, "") || !str_eq(wire_decoder(st, member.ty), "") ||
+                    !wire_derived_json(st, member.ty) ||
+                    !json_wire_keys(st, member.ty, direction, keys, depth + 1) { return false }
+            } else {
+                if pattern_keys_have(keys, member.wire_name) { return false }
+                let _key = svec_push(keys, member.wire_name)
+                let mut j = 0
+                while j < svec_len(member.aliases) {
+                    let alias = svec_get(member.aliases, j)
+                    if pattern_keys_have(keys, alias) { return false }
+                    let _alias = svec_push(keys, alias)
+                    j += 1
+                }
+            }
         }
         i += 1
     }
-    return valid
+    return true
+}
+
+fn json_validate_shape(st: CompilerState, ty: i64, pos: i64, direction: i64) -> bool {
+    if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { return true }
+    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return true }
+    let variant = aggregate_kind(st, ty) == AGG_ENUM
+    let transparent = wire_transparent(st, ty)
+    if transparent && svec_len(member_names(st, ty)) != 1 {
+        report_error_at(st, pos, "E0827", "transparent JSON requires exactly one field")
+        return false
+    }
+    if !json_wire_keys(st, ty, direction, svec_new(), 0) {
+        report_error_at(st, pos, "E0827", "duplicate JSON wire name or invalid flattened field")
+        return false
+    }
+    let mut i = 0
+    while i < svec_len(member_names(st, ty)) {
+        let field = wire_member(st, ty, i, direction)
+        if transparent && (field.skipped || field.flatten || field.omit_none) {
+            report_error_at(st, field.subject, "E0827", "transparent JSON fields cannot be skipped, flattened, or omitted")
+            return false
+        }
+        if field.omit_none && !field.optional {
+            report_error_at(st, field.subject, "E0827", "omit_none requires an Option field")
+            return false
+        }
+        if direction == WIRE_READ && field.skipped && !field.defaulted && !field.optional {
+            report_error_at(st, field.subject, "E0827", "a skipped JSON input field requires a default")
+            return false
+        }
+        if !field.skipped && !(direction == WIRE_WRITE && field.sensitive) && str_eq(field.decoder, "") {
+            if variant {
+                let types = ivec_get(member_types(st, ty), i)
+                let mut j = 0
+                while j < ivec_len(types) {
+                    let item = ivec_get(types, j)
+                    if !json_recipe_type(st, item, direction) {
+                        report_error_at(st, pos, "E0827", "Json derive has no codec for " ++ bmeta_type(st, item))
+                        return false
+                    }
+                    j += 1
+                }
+            } else if !json_recipe_type(st, field.ty, direction) {
+                report_error_at(st, pos, "E0827", "Json derive has no codec for " ++ bmeta_type(st, field.ty))
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
 }
 
 fn json_write_call(key: String, field: String, element: String, value: String) -> String {
@@ -97,7 +188,9 @@ fn json_write_vec(st: CompilerState, out: i64, element: i64, key: String, value:
 
 fn json_write_value(st: CompilerState, out: i64, ty: i64, key: String, value: String, depth: i64) {
     let vec_element: i64 = json_vec_element(st, ty)
-    if aggregate_kind(st, ty) == 4 {
+    if wire_sensitive_type(st, ty) {
+        buf_push_str(out, json_write_call(key, "str", "str", "\"[REDACTED]\""))
+    } else if aggregate_kind(st, ty) == 4 {
         let binding: String = "__json_item" ++ i64_text(depth)
         buf_push_str(out, "match " ++ value ++ " {\nSome(" ++ binding ++ ") => {\n")
         json_write_value(st, out, type_component(st, ty, 0), key, binding, depth + 1)
@@ -127,34 +220,72 @@ fn json_write_value(st: CompilerState, out: i64, ty: i64, key: String, value: St
     }
 }
 
+fn json_write_field(st: CompilerState, out: i64, member: WireMember, key: String) {
+    if member.skipped { return }
+    let value = "self." ++ member.name
+    if member.flatten {
+        buf_push_str(out, "__keel_json_flatten(builder, " ++ value ++ ".to_json())\n")
+        return
+    }
+    if member.omit_none {
+        buf_push_str(out, "if let Some(__json_present) = " ++ value ++ " {\n")
+    }
+    if member.sensitive {
+        buf_push_str(out, json_write_call(key, "str", "str", "\"[REDACTED]\""))
+    } else if member.omit_none {
+        json_write_value(st, out, type_component(st, member.ty, 0), key, "__json_present", 0)
+    } else {
+        json_write_value(st, out, member.ty, key, value, 0)
+    }
+    if member.omit_none { buf_push_str(out, "}\n") }
+}
+
 fn json_recipe_write(st: CompilerState, ty: i64, out: i64) {
-    let fields: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
+    let fields = member_names(st, ty)
+    let types = member_types(st, ty)
     buf_push_str(out, "pub fn to_json(self) -> String {\nlet mut builder = JsonBuilder.create()\ndefer builder.close()\n")
-    if aggregate_kind(st, ty) == 3 {
+    if wire_sensitive_type(st, ty) {
+        buf_push_str(out, "builder.elem_str(\"[REDACTED]\")\n")
+    } else if aggregate_kind(st, ty) == AGG_ENUM {
         buf_push_str(out, "match self {\n")
-        let mut tag: i64 = 0
+        let mut tag = 0
         while tag < svec_len(fields) {
-            let variant: String = svec_get(fields, tag)
-            let payload: i64 = ivec_get(types, tag)
-            buf_push_str(out, "." ++ variant)
-            append_recipe_payload_bindings(out, payload)
-            buf_push_str(out, " => {\nbuilder.begin_array()\nbuilder.elem_str(" ++ kir_quote(variant) ++ ")\n")
-            let mut i: i64 = 0
-            while i < ivec_len(payload) {
-                json_write_value(st, out, ivec_get(payload, i), "", recipe_payload_name(i), 0)
-                i += 1
+            let variant = wire_member(st, ty, tag, WIRE_WRITE)
+            let payload = ivec_get(types, tag)
+            buf_push_str(out, "." ++ variant.name)
+            if variant.sensitive {
+                if ivec_len(payload) != 0 {
+                    buf_push_str(out, "(")
+                    let mut j = 0
+                    while j < ivec_len(payload) {
+                        if j != 0 { buf_push_str(out, ", ") }
+                        buf_push_str(out, "_")
+                        j += 1
+                    }
+                    buf_push_str(out, ")")
+                }
+                buf_push_str(out, " => { builder.elem_str(\"[REDACTED]\") },\n")
+            } else {
+                append_recipe_payload_bindings(out, payload)
+                buf_push_str(out, " => {\nbuilder.begin_array()\nbuilder.elem_str(" ++ kir_quote(variant.wire_name) ++ ")\n")
+                let mut i = 0
+                while i < ivec_len(payload) {
+                    json_write_value(st, out, ivec_get(payload, i), "", recipe_payload_name(i), 0)
+                    i += 1
+                }
+                buf_push_str(out, "builder.end_array()\n},\n")
             }
-            buf_push_str(out, "builder.end_array()\n},\n")
             tag += 1
         }
         buf_push_str(out, "}\n")
+    } else if wire_transparent(st, ty) {
+        json_write_field(st, out, wire_member(st, ty, 0, WIRE_WRITE), "")
     } else {
         buf_push_str(out, "builder.begin_object()\n")
-        let mut i: i64 = 0
+        let mut i = 0
         while i < svec_len(fields) {
-            let field: String = svec_get(fields, i)
-            json_write_value(st, out, ivec_get(types, i), field, "self." ++ field, 0)
+            let field = wire_member(st, ty, i, WIRE_WRITE)
+            json_write_field(st, out, field, field.wire_name)
             i += 1
         }
         buf_push_str(out, "builder.end_object()\n")
@@ -174,7 +305,20 @@ fn json_read_range(st: CompilerState, ty: i64, path: String, read: String, condi
     return json_read_checked(read, path) ++ " as " ++ bmeta_type(st, ty)
 }
 
+fn json_read_custom(st: CompilerState, ty: i64, path: String, decoder: String) -> String {
+    // Keep custom diagnostics out of generated messages. The decoder may
+    // include input data in its error, including a credential.
+    return "(" ++ bmeta_type(st, ty) ++ "." ++ decoder ++ "(" ++
+        json_read_checked("__keel_json_read_raw(cursor)", path) ++ ") catch |_| { return Err(" ++
+        kir_quote(path ++ ": custom JSON decoder rejected value") ++ ") })"
+}
+
 fn json_read_value(st: CompilerState, ty: i64, path: String) -> String {
+    let decoder = wire_decoder(st, ty)
+    if !str_eq(decoder, "") { return json_read_custom(st, ty, path, decoder) }
+    if wire_secret_string(st, ty) {
+        return "SecretString.create(" ++ json_read_checked("cursor.read_string()", path) ++ ")"
+    }
     if ty == 0 { return json_read_checked("cursor.read_i64()", path) }
     if ty == 1 { return json_read_checked("cursor.read_string()", path) }
     if ty == 2 { return json_read_checked("cursor.read_bool()", path) }
@@ -207,33 +351,101 @@ fn json_read_value(st: CompilerState, ty: i64, path: String) -> String {
 
 fn json_field_local(index: i64) -> String { return "__json_field" ++ i64_text(index) }
 
+fn json_read_member(st: CompilerState, field: WireMember, path: String) -> String {
+    return if str_eq(field.decoder, "") { json_read_value(st, field.ty, path) }
+        else { json_read_custom(st, field.ty, path, field.decoder) }
+}
+
+fn json_matches_names(names: i64, local: String) -> String {
+    let mut text = "false"
+    let mut i = 0
+    while i < svec_len(names) {
+        let term = local ++ " == " ++ kir_quote(svec_get(names, i))
+        text = if i == 0 { term } else { text ++ " || " ++ term }
+        i += 1
+    }
+    return text
+}
+
+fn json_matches(field: WireMember, local: String) -> String {
+    let aliases = json_matches_names(field.aliases, local)
+    let primary = local ++ " == " ++ kir_quote(field.wire_name)
+    return if svec_len(field.aliases) == 0 { primary } else { primary ++ " || " ++ aliases }
+}
+
+fn json_flatten_local(index: i64) -> String { return "__json_flat" ++ i64_text(index) }
+
 fn json_read_struct(st: CompilerState, ty: i64, name: String, out: i64) {
-    let fields: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
+    if wire_transparent(st, ty) {
+        let field = wire_member(st, ty, 0, WIRE_READ)
+        buf_push_str(out, "return Ok(" ++ name ++ " { " ++ field.name ++ ": " ++ json_read_member(st, field, name) ++ " })\n")
+        return
+    }
+    let count = svec_len(member_names(st, ty))
     buf_push_str(out, json_read_checked("cursor.expect_object_start()", name) ++ "\n")
-    let mut i: i64 = 0
-    while i < svec_len(fields) {
-        buf_push_str(out, "let mut " ++ json_field_local(i) ++ ": Option[" ++ bmeta_type(st, ivec_get(types, i)) ++ "] = None\n")
+    let mut i = 0
+    while i < count {
+        let field = wire_member(st, ty, i, WIRE_READ)
+        if !field.skipped {
+            if field.flatten {
+                let local = json_flatten_local(i)
+                buf_push_str(out, "let mut " ++ local ++ " = JsonBuilder.create()\ndefer " ++ local ++ ".close()\n" ++
+                    local ++ ".begin_object()\nlet mut " ++ local ++ "_seen = false\n")
+            } else {
+                buf_push_str(out, "let mut " ++ json_field_local(i) ++ ": Option[" ++ bmeta_type(st, field.ty) ++ "] = None\n")
+            }
+        }
         i += 1
     }
     buf_push_str(out, "while true {\nlet key = " ++ json_read_checked("cursor.next_object_key()", name) ++ " orelse { break }\n")
     i = 0
-    while i < svec_len(fields) {
-        let field: String = svec_get(fields, i)
-        let local: String = json_field_local(i)
-        let path: String = name ++ "." ++ field
-        buf_push_str(out, "if key == " ++ kir_quote(field) ++ " {\nif let Some(_) = " ++ local ++ " { return Err(" ++
-            kir_quote(path ++ ": duplicate JSON field") ++ ") }\n" ++ local ++ " = Some(" ++
-            json_read_value(st, ivec_get(types, i), path) ++ ")\ncontinue\n}\n")
+    while i < count {
+        let field = wire_member(st, ty, i, WIRE_READ)
+        let path = name ++ "." ++ field.wire_name
+        if !field.skipped {
+            if field.flatten {
+                let keys = svec_new()
+                let _valid = json_wire_keys(st, field.ty, WIRE_READ, keys, 0)
+                let local = json_flatten_local(i)
+                buf_push_str(out, "if " ++ json_matches_names(keys, "key") ++ " {\n" ++
+                    local ++ ".field_raw(key, " ++ json_read_checked("__keel_json_read_raw(cursor)", path) ++ ")\n" ++
+                    local ++ "_seen = true\ncontinue\n}\n")
+            } else {
+                let local = json_field_local(i)
+                buf_push_str(out, "if " ++ json_matches(field, "key") ++ " {\nif let Some(_) = " ++ local ++ " { return Err(" ++
+                    kir_quote(path ++ ": duplicate JSON field") ++ ") }\n" ++ local ++ " = Some(" ++
+                    json_read_member(st, field, path) ++ ")\ncontinue\n}\n")
+            }
+        }
         i += 1
     }
-    buf_push_str(out, json_read_checked("cursor.skip_value()", name) ++ "\n}\nreturn Ok(" ++ name ++ " {")
+    buf_push_str(out, json_read_checked("cursor.skip_value()", name) ++ "\n}\n")
     i = 0
-    while i < svec_len(fields) {
-        let field: String = svec_get(fields, i)
-        let mut fallback: String = "{ return Err(" ++ kir_quote(name ++ "." ++ field ++ ": missing required field") ++ ") }"
-        if aggregate_kind(st, ivec_get(types, i)) == 4 { fallback = "None" }
-        buf_push_str(out, "\n" ++ field ++ ": " ++ json_field_local(i) ++ " orelse " ++ fallback ++ ",")
+    while i < count {
+        let field = wire_member(st, ty, i, WIRE_READ)
+        if field.flatten && !field.skipped { buf_push_str(out, json_flatten_local(i) ++ ".end_object()\n") }
+        i += 1
+    }
+    buf_push_str(out, "return Ok(" ++ name ++ " {")
+    i = 0
+    while i < count {
+        let field = wire_member(st, ty, i, WIRE_READ)
+        let local = json_flatten_local(i)
+        let mut fallback = "{ return Err(" ++ kir_quote(name ++ "." ++ field.wire_name ++ ": missing required field") ++ ") }"
+        if field.optional { fallback = "None" }
+        if field.defaulted {
+            let info = meta_field_info(st, ty, i)
+            fallback = "comptime (" ++ bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2)) ++ ")"
+        }
+        if field.flatten && !field.skipped {
+            let read = "try " ++ bmeta_type(st, field.ty) ++ ".from_json(" ++ local ++ ".finish())"
+            let value = if field.defaulted { "if " ++ local ++ "_seen { " ++ read ++ " } else { " ++ fallback ++ " }" } else { read }
+            buf_push_str(out, "\n" ++ field.name ++ ": " ++ value ++ ",")
+        } else if !field.skipped {
+            buf_push_str(out, "\n" ++ field.name ++ ": " ++ json_field_local(i) ++ " orelse " ++ fallback ++ ",")
+        } else if !field.defaulted {
+            buf_push_str(out, "\n" ++ field.name ++ ": None,")
+        }
         i += 1
     }
     buf_push_str(out, "\n})\n")
@@ -247,10 +459,10 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: i64) {
         "let tag = " ++ json_read_checked("cursor.read_string()", name) ++ "\n")
     let mut tag: i64 = 0
     while tag < svec_len(variants) {
-        let variant: String = svec_get(variants, tag)
+        let variant = wire_member(st, ty, tag, WIRE_READ)
         let payload: i64 = ivec_get(types, tag)
-        let path: String = name ++ "." ++ variant
-        buf_push_str(out, "if tag == " ++ kir_quote(variant) ++ " {\n")
+        let path: String = name ++ "." ++ variant.wire_name
+        buf_push_str(out, "if " ++ json_matches(variant, "tag") ++ " {\n")
         let mut i: i64 = 0
         while i < ivec_len(payload) {
             let item: String = path ++ "[" ++ i64_text(i) ++ "]"
@@ -261,31 +473,27 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: i64) {
             i += 1
         }
         buf_push_str(out, "if " ++ json_read_checked("cursor.next_array_elem()", path) ++ " { return Err(" ++
-            kir_quote(path ++ ": extra variant payload") ++ ") }\nreturn Ok(" ++ path)
+            kir_quote(path ++ ": extra variant payload") ++ ") }\nreturn Ok(" ++ name ++ "." ++ variant.name)
         append_recipe_payload_bindings(out, payload)
         buf_push_str(out, ")\n}\n")
         tag += 1
     }
-    buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant ") ++ " ++ tag)\n")
+    // A sensitive parent field can wrap an ordinary enum, and the reader has
+    // no sensitivity context here. Never echo the supplied tag.
+    buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant") ++ ")\n")
 }
 
 fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, body: i64, methods: i64) {
-    let types: i64 = member_types(st, ty)
-    if aggregate_kind(st, ty) == 3 {
-        let mut i: i64 = 0
-        while i < ivec_len(types) {
-            if !json_recipe_fields(st, pos, ivec_get(types, i)) { return }
-            i += 1
-        }
-    } else if !json_recipe_fields(st, pos, types) {
-        return
-    }
+    if !json_validate_shape(st, ty, pos, WIRE_WRITE) || !json_validate_shape(st, ty, pos, WIRE_READ) { return }
     if !recipe_method(st, ty, pos, "to_json", methods) || !recipe_method(st, ty, pos, "from_json", methods) ||
         !recipe_method(st, ty, pos, "__keel_json_read", methods) { return }
     let name: String = aggregate_name(st, ty)
     json_recipe_write(st, ty, body)
     buf_push_str(body, "pub fn __keel_json_read(cursor: JsonCursor) -> Result[" ++ name ++ ", String] {\n")
-    if aggregate_kind(st, ty) == 3 { json_read_enum(st, ty, name, body) }
+    let decoder = wire_decoder(st, ty)
+    if !str_eq(decoder, "") {
+        buf_push_str(body, "return Ok(" ++ json_read_custom(st, ty, name, decoder) ++ ")\n")
+    } else if aggregate_kind(st, ty) == AGG_ENUM { json_read_enum(st, ty, name, body) }
     else { json_read_struct(st, ty, name, body) }
     buf_push_str(body, "}\npub fn from_json(raw: String) -> Result[" ++ name ++ ", String] {\n" ++
         "let cursor = JsonCursor.create(raw)\nlet value = try " ++ name ++ ".__keel_json_read(cursor)\n" ++

@@ -361,6 +361,10 @@ fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> Strin
 }
 
 fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
+    return bmeta_annotations(st, subject, false)
+}
+
+fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String {
     let annotations = annotations_at(st, subject)
     if ivec_len(annotations) == 0 { return "" }
     let records = svec_new()
@@ -373,7 +377,7 @@ fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
             str_eq(name, "deprecated") || str_eq(name, "must_use") ||
             str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "annotation") ||
             str_eq(name, "unique") || str_eq(name, "view")
-        if !encoded {
+        if !encoded && (!wire_only || bmeta_wire_annotation(name)) {
             let args = svec_new()
             let mut pos = ivec_get(entry, 1)
             let mut end = ivec_get(entry, 2)
@@ -444,10 +448,16 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
     let types = ivec_get(entry, 3)
     let variants = svec_new()
     let payloads = svec_new()
+    let wire_annotations = svec_new()
     let mut i = 0
     while i < svec_len(names) {
         let variant = bmeta_quote(svec_get(names, i))
         let _variant = svec_push(variants, variant)
+        let pos = ivec_get(ivec_get(ivec_get(entry, 12), i), 0)
+        let annotations = bmeta_annotations(st, pos, true)
+        if !str_eq(annotations, "") {
+            let _wire = svec_push(wire_annotations, variant ++ ":{" ++ str_slice(annotations, 1, str_len(annotations)) ++ "}")
+        }
         let payload = svec_new()
         let payload_types = ivec_get(types, i)
         let spans = ivec_get(ivec_get(entry, 9), i)
@@ -459,11 +469,13 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         let _payload = svec_push(payloads, variant ++ ":[" ++ bmeta_join(payload, ",") ++ "]")
         i += 1
     }
+    let wire = if svec_len(wire_annotations) == 0 { "" }
+        else { ",\"variant_wire_annotations\":{" ++ bmeta_join(wire_annotations, ",") ++ "}" }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
         bmeta_nominal_fields(st, entry, parameters) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"variants\":[" ++ bmeta_join(variants, ",") ++
-        "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}" ++
+        "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}" ++ wire ++
         bmeta_layout_annotations(st, entry) ++ bmeta_policy(st, ivec_get(entry, 0) - 1) ++
         bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) ++ "}"
 }
@@ -1714,6 +1726,68 @@ fn bmeta_read_alias(meta: CompilerState, out: i64, node: i64) {
     buf_push_str(out, " = " ++ target ++ ";\n")
 }
 
+fn bmeta_wire_annotation(name: String) -> bool {
+    return str_eq(name, "json") || snapshot_annotation_matches(name, "sensitive")
+}
+
+// Restore only the lexical tokens allowed by the wire annotation grammar.
+// The declaration parser checks target, argument kinds and duplicates.
+fn bmeta_wire_token(meta: CompilerState, node: i64) -> String {
+    let text = bmeta_decoded(meta, node)
+    if bmeta_identifier(text, false) || str_eq(text, ":") || str_eq(text, "=") ||
+        str_eq(text, ",") || str_eq(text, "[") || str_eq(text, "]") { return text }
+    let length = str_len(text)
+    if length < 2 || str_at(text, 0) != BYTE_DQUOTE || str_at(text, length - 1) != BYTE_DQUOTE { return "" }
+    let mut i = 1
+    while i < length - 1 {
+        let byte = str_at(text, i)
+        if byte == BYTE_DQUOTE || byte < BYTE_SPACE { return "" }
+        if byte == BYTE_BACKSLASH {
+            i += 1
+            if i >= length - 1 || char_escape(str_at(text, i)) < 0 { return "" }
+        }
+        i += 1
+    }
+    return text
+}
+
+fn bmeta_read_wire_annotations(meta: CompilerState, out: i64, node: i64) {
+    let annotations = bmeta_array(bmeta_field(meta, node, "annotations"))
+    let mut i = 0
+    while i < ivec_len(annotations) {
+        let annotation = ivec_get(annotations, i)
+        let name = bmeta_decoded(meta, bmeta_field(meta, annotation, "name"))
+        if snapshot_annotation_matches(name, "sensitive") {
+            buf_push_str(out, "@sensitive ")
+        } else if str_eq(name, "json") {
+            let args = bmeta_array(bmeta_field(meta, annotation, "args"))
+            let tokens = svec_new()
+            let mut j = 0
+            while j < ivec_len(args) {
+                let token = bmeta_wire_token(meta, ivec_get(args, j))
+                if str_eq(token, "") { break }
+                let _token = svec_push(tokens, token)
+                j += 1
+            }
+            if j == ivec_len(args) {
+                buf_push_str(out, "@json(" ++ bmeta_join(tokens, " ") ++ ") ")
+            }
+        }
+        i += 1
+    }
+}
+
+fn bmeta_public_field(meta: CompilerState, owner: i64, name: String) -> i64 {
+    let fields = bmeta_array(bmeta_field(meta, owner, "pub_fields"))
+    let mut i = 0
+    while i < ivec_len(fields) {
+        let field = ivec_get(fields, i)
+        if str_eq(bmeta_string(meta, bmeta_field(meta, field, "name")), name) { return field }
+        i += 1
+    }
+    return 0
+}
+
 fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
@@ -1721,6 +1795,7 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
     bmeta_read_layout(meta, out, node, true)
     bmeta_read_new_policies(meta, out, node)
+    bmeta_read_wire_annotations(meta, out, node)
     let schema = bmeta_field(meta, node, "annotation_schema")
     if schema != 0 { bmeta_read_schema(meta, out, schema) }
     buf_push_str(out, "pub struct " ++ name)
@@ -1743,7 +1818,11 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
             if align >= 0 { buf_push_str(out, "@align(" ++ i64_text(align) ++ ") ") }
             if bmeta_identifier(field_name, false) {
                 let visibility = bmeta_field(meta, field, "public")
-                if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
+                if visibility == 0 || bmeta_flag(meta, visibility) {
+                    let wire = if layout != 0 { bmeta_public_field(meta, node, field_name) } else { field }
+                    bmeta_read_wire_annotations(meta, out, wire)
+                    buf_push_str(out, "pub ")
+                }
                 buf_push_str(out, field_name ++ ": " ++ ty)
                 let value = bmeta_field(meta, field, "default")
                 if value != 0 {
@@ -1769,15 +1848,18 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     bmeta_read_layout(meta, out, node, false)
     bmeta_read_new_policies(meta, out, node)
+    bmeta_read_wire_annotations(meta, out, node)
     buf_push_str(out, "pub enum " ++ name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
     let variants = bmeta_array(bmeta_field(meta, node, "variants"))
     let payloads = bmeta_field(meta, node, "variant_payloads")
+    let wire = bmeta_field(meta, node, "variant_wire_annotations")
     let mut i = 0
     while i < ivec_len(variants) {
         let variant = bmeta_string(meta, ivec_get(variants, i))
         if bmeta_identifier(variant, false) {
+            bmeta_read_wire_annotations(meta, out, bmeta_field(meta, wire, variant))
             buf_push_str(out, variant)
             let payload = bmeta_array(bmeta_field(meta, payloads, variant))
             let mut j = 0
