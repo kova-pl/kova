@@ -16,8 +16,9 @@ extern "c" fn keel_vthread_spawned(manager: i64) -> i64
 extern "c" fn keel_vthread_completed(manager: i64) -> i64
 extern "c" fn keel_vthread_active(manager: i64) -> i64
 extern "c" fn keel_vthread_destroy(manager: i64) -> void
-extern "c" fn keel_vthread_worker_index() -> i64
-extern "c" fn keel_monotonic_now_ns() -> u64
+extern "c" fn keel_vthread_offload_cpu(manager: i64, entry: extern "c" fn(i64) -> i64, arg: i64) -> i64
+@no_suspend extern "c" fn keel_vthread_worker_index() -> i64
+@no_suspend extern "c" fn keel_monotonic_now_ns() -> u64
 
 extern "c" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
 extern "c" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
@@ -51,6 +52,11 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
 type TaskManagerWord = i64
 type TaskScopeWord = i64
 
+struct CpuJob[T] {
+    body: @no_suspend fn() -> T,
+    output: Option[T],
+}
+
 // The owner destroys the manager once, after all of its scopes are destroyed.
 pub struct TaskMgr {
     handle: TaskManagerWord,
@@ -73,6 +79,24 @@ impl TaskMgr {
     // Requires the application to define keel_vthread_entry(entry, arg).
     pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
+    }
+
+    // Runs a CPU callback on this manager's separate, bounded OS thread
+    // pool. Once admitted, the caller waits until the callback completes.
+    pub fn offload_cpu[T](self, body: @no_suspend fn() -> T) -> Result[T, SpawnErr] {
+        let job = __alloc_state(sizeof[CpuJob[T]]())
+        if job == 0 { return Err(SpawnErr.Overloaded) }
+        defer __free_state(job)
+        unsafe { ptr_store[CpuJob[T]](job, 0, CpuJob[T] { body: body, output: None }) }
+        let run: extern "c" fn(i64) -> i64 = |address: i64| {
+            let work = unsafe { ptr_load[CpuJob[T]](address, 0) }
+            let value = work.body()
+            unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Some(value) }) }
+            return 0
+        }
+        try spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })
+        let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
+        return match work.output { Some(value) => Ok(value), None => Err(SpawnErr.Other) }
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
@@ -165,11 +189,11 @@ impl TaskScope {
     }
 }
 
-pub fn worker_index() -> i64 {
+@no_suspend pub fn worker_index() -> i64 {
     return unsafe { keel_vthread_worker_index() }
 }
 
-pub fn monotonic_now_ns() -> i64 {
+@no_suspend pub fn monotonic_now_ns() -> i64 {
     return unsafe { keel_monotonic_now_ns() as i64 }
 }
 

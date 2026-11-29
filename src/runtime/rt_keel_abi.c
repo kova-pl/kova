@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -26,6 +27,8 @@ typedef struct {
         keel_local_sched_t* local;
     } sched;
     _Atomic(keel_sl_sched_t*) stackless;
+    keel_os_mutex_t cpu_gate;
+    keel_offload_pool_t* cpu;
 } vthread_manager_t;
 
 static atomic_flag stackless_gate = ATOMIC_FLAG_INIT;
@@ -137,6 +140,11 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     if (!fits_size(workers) || !fits_size(max_tasks)) return 0;
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
+    if (!keel_os_mutex_init(&manager->cpu_gate)) {
+        free(manager);
+        return 0;
+    }
+    manager->cpu = NULL;
     manager->isolated = true;
     manager->workers = (size_t)workers;
     manager->max_tasks = (size_t)max_tasks;
@@ -144,6 +152,7 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     atomic_init(&manager->stackless, NULL);
     manager->sched.ws = keel_ws_sched_create((size_t)workers, (size_t)max_tasks);
     if (!manager->sched.ws) {
+        keel_os_mutex_destroy(&manager->cpu_gate);
         free(manager);
         return 0;
     }
@@ -154,6 +163,11 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     if (!fits_size(max_tasks)) return 0;
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
+    if (!keel_os_mutex_init(&manager->cpu_gate)) {
+        free(manager);
+        return 0;
+    }
+    manager->cpu = NULL;
     manager->isolated = false;
     manager->workers = 0;
     manager->max_tasks = (size_t)max_tasks;
@@ -161,6 +175,7 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     atomic_init(&manager->stackless, NULL);
     manager->sched.local = keel_local_sched_create((size_t)max_tasks);
     if (!manager->sched.local) {
+        keel_os_mutex_destroy(&manager->cpu_gate);
         free(manager);
         return 0;
     }
@@ -185,7 +200,57 @@ void keel_vthread_destroy(int64_t handle) {
     }
     if (manager->isolated) keel_ws_sched_destroy(manager->sched.ws);
     else keel_local_sched_destroy(manager->sched.local);
+    keel_offload_pool_destroy(manager->cpu);
+    keel_os_mutex_destroy(&manager->cpu_gate);
     free(manager);
+}
+
+typedef struct {
+    keel_cpu_entry_fn_t entry;
+    int64_t arg;
+    keel_domain_t* domain;
+    keel_attenuation_cap_t cap;
+} cpu_call_t;
+
+static int64_t run_cpu_call(void* arg) {
+    const cpu_call_t* call = arg;
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_context_frame_t* previous = *slot;
+    keel_context_frame_t frame = {.domain = call->domain};
+    *slot = &frame;
+    keel_cap_scope_t cap;
+    keel_cap_scope_push(&cap, call->cap);
+    const int64_t result = call->entry(call->arg);
+    keel_cap_scope_pop(&cap);
+    *slot = previous;
+    return result;
+}
+
+int64_t keel_vthread_offload_cpu(int64_t handle, keel_cpu_entry_fn_t entry, int64_t arg) {
+    vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
+    if (!manager || !entry || keel_task_is_canceled() ||
+        keel_cancel_is_canceled(keel_task_ambient_cancel()) ||
+        atomic_load_explicit(&manager->shutting_down, memory_order_acquire)) {
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+
+    keel_os_mutex_lock(&manager->cpu_gate);
+    if (!manager->cpu) {
+        size_t workers = manager->isolated ? keel_ws_sched_num_workers(manager->sched.ws) : 2;
+        manager->cpu = keel_offload_pool_create(workers, manager->max_tasks ? manager->max_tasks : 64);
+    }
+    keel_offload_pool_t* cpu = manager->cpu;
+    keel_os_mutex_unlock(&manager->cpu_gate);
+    if (!cpu) return KEEL_SPAWN_OVERLOADED;
+
+    /* Once admitted, a CPU callback runs to completion. Its caller can lend
+     * the job storage until offload_pool_run has drained it. */
+    cpu_call_t call = {entry, arg, keel_current_frame()->domain, keel_cap_snapshot()};
+    keel_io_err_t status = keel_offload_pool_run(cpu, run_cpu_call, &call, NULL, NULL);
+    if (status == KEEL_IO_OK) return KEEL_SPAWN_OK;
+    if (status == KEEL_IO_WOULD_BLOCK) return KEEL_SPAWN_OVERLOADED;
+    if (status == KEEL_IO_CLOSED) return KEEL_SPAWN_SHUTTING_DOWN;
+    return -1;
 }
 
 int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) {

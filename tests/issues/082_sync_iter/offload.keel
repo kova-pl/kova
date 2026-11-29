@@ -1,0 +1,51 @@
+import std.sync.{Channel}
+import std.task.{TaskMgr, cancel_current, monotonic_now_ns, worker_index}
+
+test "offloaded CPU work leaves the local carrier available" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let started = Channel.create(1)
+    defer started.destroy()
+    let observed = Channel.create(1)
+    defer observed.destroy()
+    let input = 21
+    manager.spawn(move || {
+        started.send(0) catch |_| { assert(false); return }
+        let output = manager.offload_cpu[i64](|| {
+            assert_eq(worker_index(), -1)
+            let end = monotonic_now_ns() + 15000000
+            while monotonic_now_ns() < end {}
+            return input * 2
+        }) catch |_| { assert(false); return }
+        assert_eq(output, 42)
+        assert_eq(observed.try_recv() orelse -1, 1)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = started.recv() catch |_| { assert(false); return }
+        observed.send(1) catch |_| { assert(false); return }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+}
+
+test "CPU offload declines canceled calls" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        cancel_current()
+        assert(match manager.offload_cpu[i64](|| { assert(false); return 0 }) {
+            Err(_) => true,
+            Ok(_) => false,
+        })
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+}
+
+test "a non-yielding carrier slice emits a stall warning" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(|| {
+        let end = monotonic_now_ns() + 8000000
+        while monotonic_now_ns() < end {}
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+}

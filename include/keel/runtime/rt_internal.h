@@ -552,6 +552,7 @@ keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
 /* Returns true when the task has terminated, granting permission to dispose.
  * On a nonterminal return another worker may already have acquired the stack. */
+void keel_carrier_warn_stall(uint64_t started_ns);
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);

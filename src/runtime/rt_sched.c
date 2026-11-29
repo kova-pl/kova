@@ -1033,6 +1033,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
     bool finished = keel_exec_dispatch(rec, machine);
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
+    keel_carrier_warn_stall(now);
     obs_task = previous_obs_task;
     obs_running = previous_obs_running;
     if (owner) {
