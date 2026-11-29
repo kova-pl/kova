@@ -79,10 +79,43 @@ fn llvm_kir_linkage(out: LlvmOutput, decl: KirDecl) -> String {
     return ""
 }
 
+fn llvm_bridge_arena_handle(out: LlvmOutput, name: String, signature: LlvmSignature) -> bool {
+    return out.bridge_abi && name == "keel_arena_alloc" && signature.result.ir == "i64" &&
+        signature.parameters.len() == 2 && signature.parameters.index_get(0).ir == "i64" &&
+        signature.parameters.index_get(1).ir == "i64"
+}
+
+fn llvm_bridge_arena_call(body: LlvmBody, handle: LlvmValue, size: LlvmValue, result: LlvmType) -> String {
+    let ptr = llvm_scalar(body.out.target, "ptr")
+    let manager = llvm_cast(body, handle, ptr)
+    let pointer = llvm_kir_arena_alloc(body, manager, size)
+    return llvm_cast(body, LlvmValue { ty: ptr, value: pointer }, result)
+}
+
+fn llvm_bridge_arena_entry(out: LlvmOutput, signature: LlvmSignature) -> String {
+    let name = ".keel.arena_alloc.handle"
+    if sym_index_find(out.symbols, name) < 0 {
+        let body = llvm_body(out)
+        let value = llvm_bridge_arena_call(body,
+            LlvmValue { ty: signature.parameters.index_get(0), value: "%arg.0" },
+            LlvmValue { ty: signature.parameters.index_get(1), value: "%arg.1" }, signature.result)
+        llvm_return(body, LlvmValue { ty: signature.result, value: value })
+        llvm_define_function(out, body, name, signature, "internal ", "")
+    }
+    return name
+}
+
 fn llvm_kir_extern(module: LlvmModuleLowering, decl: KirDecl, signature: LlvmSignature) {
     let out = module.types.out
     let abi = decl.signature.abi
     let name = llvm_kir_symbol(out, decl)
+    if abi.convention == KIR_ABI_C && llvm_bridge_arena_handle(out, name, signature) {
+        let params = svec_new()
+        let _handle = svec_push(params, "ptr")
+        let _size = svec_push(params, "i64")
+        llvm_declare(out, name, "ptr", params, "")
+        return
+    }
     if abi.variadic {
         llvm_error(out, "variadic C calls need an explicit fixed-signature adapter for " ++ name)
         return
@@ -216,6 +249,9 @@ fn llvm_kir_direct(function: LlvmKirFunction, body: LlvmBody, decl: KirDecl, ope
     }
     let name = llvm_kir_symbol(body.out, decl)
     if decl.kind == KIR_DECL_EXTERN && decl.signature.abi.convention == KIR_ABI_C {
+        if llvm_bridge_arena_handle(body.out, name, sig) {
+            return llvm_bridge_arena_call(body, args.index_get(0), args.index_get(1), sig.result)
+        }
         let foreign = llvm_foreign_signature(types, sig)
         return llvm_foreign_call(body, name, foreign, args)
     }
@@ -362,8 +398,14 @@ fn llvm_kir_instruction(function: LlvmKirFunction, body: LlvmBody, inst: KirInst
     if op == KIR_OP_FN_ADDR || op == KIR_OP_CLOSURE {
         let callee = llvm_kir_lookup(function.module, inst.symbol)
         let name = llvm_kir_symbol(body.out, callee)
-        if op == KIR_OP_FN_ADDR { return llvm_global(name) }
         let signature = llvm_kir_signature(types, callee)
+        if callee.kind == KIR_DECL_EXTERN && callee.signature.abi.convention == KIR_ABI_C &&
+            llvm_bridge_arena_handle(body.out, name, signature) {
+            let adapter = llvm_bridge_arena_entry(body.out, signature)
+            if op == KIR_OP_FN_ADDR { return llvm_global(adapter) }
+            return llvm_closure(body, llvm_closure_entry(body.out, adapter, signature), "null")
+        }
+        if op == KIR_OP_FN_ADDR { return llvm_global(name) }
         // Closures use the Keel calling convention, including those wrapping C externs.
         let symbol = if callee.kind == KIR_DECL_EXTERN && callee.signature.abi.convention == KIR_ABI_C {
             llvm_foreign_entry(body.out, name, llvm_foreign_signature(types, signature))
