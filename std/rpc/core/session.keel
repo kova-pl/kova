@@ -10,24 +10,21 @@ package std.rpc.core
 
 import std.bytes.{Bytes}
 import std.collections.{Deque, HashMap}
-import std.math.{min_i64}
-import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
+import std.net.tcp_halves.{TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback}
 import std.sync.{Channel, CoMutex, Completion, SyncErr}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.time.{unix_now_ms}
 
 import frame
+import reply_io
 
 extern "c" fn keel_task_current_exec() -> i64
 extern "c" fn keel_exec_retain(task: i64) -> void
 extern "c" fn keel_task_cancel_exec(task: i64) -> void
 extern "c" fn keel_exec_release(task: i64) -> void
-extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
-extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 const RPC_READ_CHUNK_BYTES: i64 = 4096
-const RPC_REPLY_WRITE_POLL_NS: i64 = 1000000
 
 const RPC_CALL_WAITING: i64 = 0
 const RPC_CALL_RESPONSE: i64 = 1
@@ -1465,117 +1462,52 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                 let mut offset = 0
                 let mut failed = false
                 while offset < data.len() {
-                    if deadline_ns != 0 {
-                        let now = monotonic_now_ns()
-                        if now >= deadline_ns {
-                            data = server_expire_reply(
-                                address,
-                                reply.release_id,
-                                data,
-                            ) catch |error| {
-                                server_stop_transport(address, error, scope)
-                                return
-                            }
-                            deadline_ns = 0
-                            continue
-                        }
-                    }
-                    if deadline_ns != 0 {
-                        // Recheck immediately before the first send. A writable
-                        // poll or scheduler delay since the loop-entry check
-                        // must not leak a stale prefix of an expired reply.
-                        let now = monotonic_now_ns()
-                        if now >= deadline_ns {
-                            data = server_expire_reply(
-                                address,
-                                reply.release_id,
-                                data,
-                            ) catch |error| {
-                                server_stop_transport(address, error, scope)
-                                return
-                            }
-                            deadline_ns = 0
-                            continue
-                        }
-                    }
                     let total = data.len()
-                    let chunk = if offset == 0 {
-                        data
-                    } else {
-                        data.slice(offset, total) catch |_| {
-                            failed = true
-                            break
-                        }
-                    }
-                    let mut wait_until = 0
-                    let result = if deadline_ns == 0 {
-                        writer.send_bytes(chunk)
-                    } else {
-                        if is_canceled() {
-                            failed = true
-                            break
-                        }
-                        let now = monotonic_now_ns()
-                        let wait_ns = min_i64(
-                            deadline_ns - now,
-                            RPC_REPLY_WRITE_POLL_NS,
-                        )
-                        if wait_ns <= 0 {
-                            continue
-                        }
-                        wait_until = now + wait_ns
-                        // A short positive shield makes send_bytes wait for a
-                        // writable wake without ignoring session teardown for
-                        // longer than one poll interval.
-                        let previous = unsafe { keel_cancel_shield_enter(wait_ns as u64) }
-                        if monotonic_now_ns() >= deadline_ns {
-                            unsafe { keel_cancel_shield_leave(previous) }
-                            data = server_expire_reply(
-                                address,
-                                reply.release_id,
-                                data,
-                            ) catch |error| {
-                                server_stop_transport(address, error, scope)
-                                return
-                            }
-                            deadline_ns = 0
-                            continue
-                        }
-                        let attempted = writer.send_bytes(chunk)
-                        unsafe { keel_cancel_shield_leave(previous) }
-                        attempted
-                    }
-                    if offset > 0 {
-                        chunk.destroy()
-                    }
-                    let sent = match result {
-                        Ok(count) => count,
-                        Err(error) => {
-                            // TcpHalfErr folds WouldBlock/timeout and permanent
-                            // socket failures into IoFailed. A call that
-                            // consumed its full short wait budget was blocked
-                            // on writability, or failed after a wait; retry it
-                            // so the next attempt can observe the socket state.
-                            // An earlier failure is a dead socket and must not
-                            // stall the queue until the reply deadline.
-                            if error == TcpHalfErr.IoFailed && wait_until != 0 &&
-                            monotonic_now_ns() >= wait_until {
+                    let sent = if deadline_ns != 0 {
+                        match writer.send_rpc_reply_start(data, deadline_ns) {
+                            Ok(count) => count,
+                            Err(RpcFirstWriteError.Deadline) => {
+                                data = server_expire_reply(
+                                    address,
+                                    reply.release_id,
+                                    data,
+                                ) catch |error| {
+                                    server_stop_transport(address, error, scope)
+                                    return
+                                }
+                                deadline_ns = 0
                                 continue
+                            },
+                            Err(RpcFirstWriteError.Failed) => {
+                                failed = true
+                                break
+                            },
+                        }
+                    } else {
+                        let chunk = if offset == 0 {
+                            data
+                        } else {
+                            data.slice(offset, total) catch |_| {
+                                failed = true
+                                break
                             }
+                        }
+                        let result = writer.send_bytes(chunk)
+                        if offset > 0 {
+                            chunk.destroy()
+                        }
+                        result catch |_| {
                             failed = true
                             break
-                        },
+                        }
                     }
                     if sent <= 0 || sent > total - offset {
                         failed = true
                         break
                     }
                     offset += sent
-                    if deadline_ns != 0 {
-                        // Once the first bytes are sent, complete this frame.
-                        // A later deadline cannot tear down a partial frame.
-                        deadline_ns = 0
-                    }
+                    // Once the first bytes are sent, complete the frame.
+                    deadline_ns = 0
                 }
                 data.destroy()
                 if failed {

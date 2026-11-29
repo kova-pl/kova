@@ -1,0 +1,134 @@
+//! RPC-only first write for a deadline-bound reply.
+
+// Use the TCP half's typed I/O pin while borrowing its nonblocking socket.
+package std.net.tcp_halves
+
+import std.bytes.{Bytes}
+import std.net.tcp_halves.{TcpWriteHalf}
+import std.task.{is_canceled, monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_cancel_current() -> *mut void
+extern "c" fn keel_reactor_wait_fd(
+    reactor: i64, fd: i64, events: u32, cancel: *mut void, deadline_ns: u64,
+) -> i32
+
+@cfg(target_os: "macos")
+extern "c" fn send(fd: i32, data: *mut u8, length: i64, flags: i32) -> i64
+@cfg(target_os: "linux")
+extern "c" fn send(fd: i32, data: *mut u8, length: i64, flags: i32) -> i64
+@cfg(target_os: "windows")
+extern "c" fn send(fd: i64, data: *mut u8, length: i32, flags: i32) -> i32
+
+@cfg(target_os: "macos")
+extern "c" fn __error() -> *mut i32
+@cfg(target_os: "linux")
+extern "c" fn __errno_location() -> *mut i32
+@cfg(target_os: "windows")
+extern "c" fn WSAGetLastError() -> i32
+
+pub enum RpcReplyProbeError {
+    Interrupted,
+    WouldBlock,
+    Failed,
+}
+
+pub enum RpcFirstWriteError {
+    Deadline,
+    Failed,
+}
+
+fn rpc_reply_socket_error(code: i32, interrupted: i32, would_block: i32) -> RpcReplyProbeError {
+    if code == interrupted { return RpcReplyProbeError.Interrupted }
+    if code == would_block { return RpcReplyProbeError.WouldBlock }
+    return RpcReplyProbeError.Failed
+}
+
+// TcpHalves sets O_NONBLOCK / FIONBIO before publishing a half. The POSIX
+// sends use MSG_NOSIGNAL, and each branch reads the socket error immediately.
+@cfg(target_os: "macos")
+pub fn rpc_probe_reply_write(
+    fd: i64,
+    data: *mut u8,
+    length: i64,
+) -> Result[i64, RpcReplyProbeError] {
+    let count = unsafe { send(fd as i32, data, length, 0x80000) }
+    if count >= 0 { return Ok(count) }
+    return Err(rpc_reply_socket_error(unsafe { *__error() }, 4, 35))
+}
+
+@cfg(target_os: "linux")
+pub fn rpc_probe_reply_write(
+    fd: i64,
+    data: *mut u8,
+    length: i64,
+) -> Result[i64, RpcReplyProbeError] {
+    let count = unsafe { send(fd as i32, data, length, 0x4000) }
+    if count >= 0 { return Ok(count) }
+    return Err(rpc_reply_socket_error(unsafe { *__errno_location() }, 4, 11))
+}
+
+@cfg(target_os: "windows")
+pub fn rpc_probe_reply_write(
+    fd: i64,
+    data: *mut u8,
+    length: i64,
+) -> Result[i64, RpcReplyProbeError] {
+    // RPC frame sizes fit in the Winsock int length.
+    let count = unsafe { send(fd, data, length as i32, 0) }
+    if count >= 0 { return Ok(count as i64) }
+    return Err(rpc_reply_socket_error(unsafe { WSAGetLastError() }, 10004, 10035))
+}
+
+fn rpc_wait_reply_writable(fd: i64, deadline_ns: i64) -> Result[void, RpcFirstWriteError] {
+    // KEEL_REACTOR_WRITE, KEEL_IO_OK, and KEEL_IO_WOULD_BLOCK in rt_io.h.
+    let status = unsafe {
+        keel_reactor_wait_fd(
+            keel_default_reactor(), fd, 2, keel_cancel_current(), deadline_ns as u64,
+        )
+    }
+    if status == 0 { return Ok(void) }
+    if status == 9 && monotonic_now_ns() >= deadline_ns {
+        return Err(RpcFirstWriteError.Deadline)
+    }
+    return Err(RpcFirstWriteError.Failed)
+}
+
+pub fn rpc_write_reply_start(
+    fd: i64,
+    data: Bytes,
+    deadline_ns: i64,
+    now: fn() -> i64,
+    probe: fn(i64, *mut u8, i64) -> Result[i64, RpcReplyProbeError],
+    wait_writable: fn(i64, i64) -> Result[void, RpcFirstWriteError],
+) -> Result[i64, RpcFirstWriteError] {
+    let pointer = data.as_mut_ptr()
+    let length = data.len()
+    while true {
+        if is_canceled() { return Err(RpcFirstWriteError.Failed) }
+        // Readiness is advisory. Recheck after each wake or interrupted send,
+        // immediately before a syscall that cannot park for writability.
+        if now() >= deadline_ns { return Err(RpcFirstWriteError.Deadline) }
+        match probe(fd, pointer, length) {
+            Ok(count) => { return Ok(count) },
+            Err(RpcReplyProbeError.Interrupted) => {},
+            Err(RpcReplyProbeError.WouldBlock) => { try wait_writable(fd, deadline_ns) },
+            Err(RpcReplyProbeError.Failed) => { return Err(RpcFirstWriteError.Failed) },
+        }
+    }
+    return Err(RpcFirstWriteError.Failed)
+}
+
+impl TcpWriteHalf {
+    pub fn send_rpc_reply_start(
+        self,
+        data: Bytes,
+        deadline_ns: i64,
+    ) -> Result[i64, RpcFirstWriteError] {
+        let fd = self.control.begin_io(false) catch |_| { return Err(RpcFirstWriteError.Failed) }
+        defer { let _ = self.control.end_io(false) }
+        return rpc_write_reply_start(
+            fd, data, deadline_ns, monotonic_now_ns, rpc_probe_reply_write, rpc_wait_reply_writable,
+        )
+    }
+}
