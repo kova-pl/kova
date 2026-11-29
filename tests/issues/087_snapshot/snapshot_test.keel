@@ -356,3 +356,21 @@ test "redacted unordered JSON is stable across permutations and changing values"
     require("unmatched UUID and timestamp fields are scrubbed", contains(canonical, "\"[uuid]\"") &&
         contains(canonical, "\"[timestamp]\""))
 }
+
+test "JSON snapshots preserve escaped NUL in keys and values" {
+    let redactions = JsonRedactions.create().add_unordered_path("$.values")
+        .add_path("$[\"private\\u0000key\"]", "[hidden]")
+    defer redactions.destroy()
+
+    let actual = "{\"a\\u0000z\":\"tail\\u0000end\",\"a\\u0000b\":\"\\u0000\",\"a\":true," ++
+        "\"private\\u0000key\":42,\"values\":[\"a\\u0000z\",\"a\\u0000b\"]}"
+    let canonical = canonicalize_json(actual, redactions) catch |_| { assert(false) return }
+    require("NUL bytes survive comparison and emission", canonical ==
+        "{\n  \"a\": true,\n  \"a\\u0000b\": \"\\u0000\",\n  \"a\\u0000z\": \"tail\\u0000end\",\n" ++
+        "  \"private\\u0000key\": \"[hidden]\",\n  \"values\": [\n    \"a\\u0000b\",\n    \"a\\u0000z\"\n  ]\n}\n")
+
+    match canonicalize_json("{\"a\\u0000b\":1,\"\\u0061\\u0000b\":2}", redactions) {
+        Err(message) => require("equivalent NUL keys are duplicates", contains(message, "duplicate object key")),
+        Ok(_) => assert(false),
+    }
+}

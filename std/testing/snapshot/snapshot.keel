@@ -19,6 +19,8 @@ import std.text.{byte_at, byte_slice, ends_with, join, lines, split_vec, starts_
 
 import diff.{unified_diff}
 
+extern "c" fn keel_buf_take_text_value(buffer: i64) -> i64
+
 const SNAPSHOT_FORMAT: String = "keel-snapshot v1"
 const SNAPSHOT_MAX_BYTES: i64 = 16777216
 const JSON_MAX_DEPTH: i64 = 64
@@ -310,8 +312,9 @@ fn json_quote_text(value: String) -> String {
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe { keel_buf_push_byte(buffer, 34) }
     let mut index = 0
-    while index < value.len {
-        let ch = byte_at(value, index)
+    let length = value.len
+    while index < length {
+        let ch = value[index] as i64
         if ch == 34 || ch == 92 {
             unsafe {
                 keel_buf_push_byte(buffer, 92)
@@ -355,15 +358,17 @@ fn snapshot_header_sorted(name: String, suite: String, kind: String, sort_lines:
 }
 
 fn text_less(left: String, right: String) -> bool {
-    let limit = if left.len < right.len { left.len } else { right.len }
+    let left_length = left.len
+    let right_length = right.len
+    let limit = if left_length < right_length { left_length } else { right_length }
     let mut index = 0
     while index < limit {
-        let a = byte_at(left, index)
-        let b = byte_at(right, index)
+        let a = left[index] as i64
+        let b = right[index] as i64
         if a != b { return a < b }
         index += 1
     }
-    return left.len < right.len
+    return left_length < right_length
 }
 
 fn normalize_newlines(actual: String) -> String {
@@ -502,7 +507,7 @@ fn snapshot_json_parse_string(source: String, start: i64) -> Result[JsonParseRes
             return Ok(JsonParseResult {
                 node: SnapshotJsonNode {
                     kind: SnapshotJsonKind.String,
-                    scalar: byte_buffer_text(buffer),
+                    scalar: unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) },
                     children: Vec[JsonEntry].create(),
                 },
                 next: pos + 1,
@@ -909,14 +914,14 @@ fn glob_match(pattern: String, value: String) -> bool {
     let mut star_value = 0
     while value_index < value.len {
         if pattern_index < pattern.len {
-            let expected = byte_at(pattern, pattern_index)
+            let expected = pattern[pattern_index] as i64
             if expected == 42 {
                 star = pattern_index
                 pattern_index += 1
                 star_value = value_index
                 continue
             }
-            if expected == 63 || expected == byte_at(value, value_index) {
+            if expected == 63 || expected == value[value_index] as i64 {
                 pattern_index += 1
                 value_index += 1
                 continue
@@ -930,7 +935,7 @@ fn glob_match(pattern: String, value: String) -> bool {
             return false
         }
     }
-    while pattern_index < pattern.len && byte_at(pattern, pattern_index) == 42 {
+    while pattern_index < pattern.len && pattern[pattern_index] as i64 == 42 {
         pattern_index += 1
     }
     return pattern_index == pattern.len
@@ -1042,7 +1047,7 @@ fn json_path_for_key(parent: String, key: String) -> String {
     let mut identifier = key.len > 0
     let mut index = 0
     while index < key.len {
-        let ch = byte_at(key, index)
+        let ch = key[index] as i64
         if index == 0 {
             if ! (ascii_letter(ch) || ch == 95) { identifier = false }
         } else if ! (ascii_letter(ch) || ascii_digit(ch) || ch == 95) {
