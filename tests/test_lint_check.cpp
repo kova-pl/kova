@@ -1,8 +1,11 @@
 #include "../src/driver/lint_tool.hpp"
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1587,6 +1590,50 @@ void test_check_stage1_result_validation() {
             "check must accept a check_only snapshot with an empty diagnostics array");
 }
 
+void test_stage1_analyzer_arena_cleanup() {
+    static keel_managed_ref_t request_ref;
+    static constexpr char json[] = R"({"diagnostics":[]})";
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        request_ref = keel_chunk_mgr_alloc(static_cast<keel_chunk_mgr_t*>(keel_mem_current()),
+                                          sizeof(json));
+        require(request_ref.ptr, "could not allocate analyzer response");
+        const std::string_view path(entry);
+        if (path == "trap.keel") keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer test trap");
+        if (path == "throw.keel") throw std::runtime_error("analyzer test exception");
+        return static_cast<const char*>(std::memcpy(request_ref.ptr, json, sizeof(json)));
+    });
+
+    auto* caller_arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    require(caller_arena, "could not allocate the caller's arena");
+    keel_mem_push(caller_arena);
+    const auto* caller_cleanup = keel_cleanup_top();
+    const auto scope_restored = [&] {
+        return keel_mem_current() == caller_arena && keel_cleanup_top() == caller_cleanup;
+    };
+
+    const auto trapped = keel::driver::check_with_stage1("trap.keel");
+    require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer test trap",
+            "the analyzer trap must fail the check");
+    require(scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "trap recovery must restore the caller scope and retire the request allocation");
+
+    bool threw = false;
+    try {
+        (void)keel::driver::check_with_stage1("throw.keel");
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()) == "analyzer test exception";
+    }
+    require(threw && scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "analyzer exceptions must propagate after restoring the caller and retiring the request");
+
+    const std::string_view result(keel_host_analyze_with_stage1_json("ok.keel", 0, 0));
+    require(result == json && scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
+            "the copied analyzer JSON must survive disposal of its request arena");
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(caller_arena);
+    keel_host_register_stage1_analyzer(nullptr);
+}
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"watch\"}\n");
@@ -1672,6 +1719,7 @@ int main(int argc, char** argv) {
         }
         test_check_stage1_result();
         test_check_stage1_result_validation();
+        test_stage1_analyzer_arena_cleanup();
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
