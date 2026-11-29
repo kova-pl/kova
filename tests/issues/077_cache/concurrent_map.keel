@@ -2,6 +2,7 @@ package issue_077_concurrent_map
 
 import std.collections.{HashKey}
 import std.collections.cmap.{ConcurrentMap}
+import std.err.{isolate}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 pub struct CollisionKey { id: i64 }
@@ -67,4 +68,36 @@ test "contended upserts preserve all increments across workers" {
         assert_eq(map.get_cloned(key) orelse -1, 200)
         key += 1
     }
+}
+
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+fn keep_all(_key: CollisionKey, _value: i64) -> bool { return true }
+
+test "retain destroys its partial snapshot when collision copying runs out of memory" {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    let first = CollisionKey { id: 1 }
+    let second = CollisionKey { id: 2 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let handles = unsafe { keel_rt_audit_live_handles() }
+
+    let attempted = isolate(|| -> i64 {
+        // The snapshot has room for one bucket head. Fail growth when it
+        // copies the second record from the same bucket.
+        unsafe { keel_rt_audit_oom_arm(2) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        map.retain(keep_all)
+        return 0
+    })
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert(match attempted { Err(_) => true, Ok(_) => false })
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    map.retain(keep_all)
+    assert_eq(map.get_cloned(first) orelse -1, 10)
+    assert_eq(map.get_cloned(second) orelse -1, 20)
 }
