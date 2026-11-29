@@ -139,6 +139,7 @@ typedef struct {
 
 struct cold_err_packet {
     cold_err_view_t root;
+    cold_err_packet_t* owner; /* The aggregate now owning this packet's blocks. */
     cold_err_block_t* blocks;
     cold_err_block_t* tail;
     int64_t pins;
@@ -153,6 +154,11 @@ typedef struct cold_err_branch {
 
 static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
+}
+
+static cold_err_packet_t* cold_err_owner(cold_err_packet_t* packet) {
+    while (packet->owner) packet = packet->owner;
+    return packet;
 }
 
 #if !defined(KEEL_WASM_MINIMAL)
@@ -183,11 +189,11 @@ static bool cold_err_test_allow_alloc(void) {
 #endif
 
 KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right) {
-    return left && right && cold_err_view(left)->packet == cold_err_view(right)->packet;
+    return left && right && cold_err_owner(cold_err_view(left)->packet) == cold_err_owner(cold_err_view(right)->packet);
 }
 
 KEEL_WASM_ABI bool keel_cold_err_packet_pinned(keel_cold_err_t h) {
-    return h && cold_err_view(h)->packet->pins > 0;
+    return h && cold_err_owner(cold_err_view(h)->packet)->pins > 0;
 }
 
 /* Pin the packet while a compiler enrichment guard owns the receiver. Every
@@ -195,7 +201,7 @@ KEEL_WASM_ABI bool keel_cold_err_packet_pinned(keel_cold_err_t h) {
  * cleanup frees the packet exactly once. */
 KEEL_WASM_ABI bool keel_cold_err_pin_packet(keel_cold_err_t h) {
     if (!h) return false;
-    cold_err_packet_t* packet = cold_err_view(h)->packet;
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
     if (packet->pins == INT64_MAX) return false;
     ++packet->pins;
     return true;
@@ -203,12 +209,13 @@ KEEL_WASM_ABI bool keel_cold_err_pin_packet(keel_cold_err_t h) {
 
 KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
     if (!h) return;
-    cold_err_packet_t* packet = cold_err_view(h)->packet;
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
     if (packet->pins == 0) keel_rt_fatal_trap("cold error packet unpin underflow");
     --packet->pins;
 }
 
 static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
+    if (packet) packet = cold_err_owner(packet);
 #if !defined(KEEL_WASM_MINIMAL)
     if (!cold_err_test_allow_alloc()) return NULL;
 #endif
@@ -217,6 +224,7 @@ static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     cold_err_block_t* next = packet ? packet->blocks : NULL;
     if (!packet) {
         packet = (void*)block->data;
+        packet->owner = NULL;
         packet->tail = block;
         packet->pins = 0;
         packet->aggregate_seen = false;
@@ -359,6 +367,16 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
     cold_err_packet_t* packet = root->packet;
     cold_err_branch_t* copies = NULL;
     cold_err_branch_t** next_copy = &copies;
+    int64_t pins = 0;
+    const char* failure = "cold error branch allocation failed";
+    // Resolve all inputs before transferring any packet, including guarded
+    // views whose storage has already passed through another aggregate.
+    for (size_t j = 0; j < count; ++j) {
+        if (children[j]) {
+            cold_err_view_t* child = cold_err_view(children[j]);
+            child->packet = cold_err_owner(child->packet);
+        }
+    }
     size_t i = 0;
     // Prepare copies before changing any of the input frame links or block lists.
     for (; i < count; ++i) {
@@ -371,16 +389,23 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
             if (!copy) break;
             *next_copy = copy;
             next_copy = &copy->next;
+        } else {
+            if (source->pins > INT64_MAX - pins) {
+                failure = "cold error pin count overflow";
+                break;
+            }
+            pins += source->pins;
         }
         source->aggregate_seen = true;
     }
     if (i != count) {
         cold_err_clear_seen(children, i);
         keel_cold_err_free(handle);
-        keel_trap("cold error branch allocation failed");
+        keel_trap(failure);
         return 0;
     }
 
+    packet->pins = pins;
     int64_t moved = 0;
     for (i = 0; i < count; ++i) {
         if (!children[i]) continue;
@@ -391,6 +416,8 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
             packet->tail->next = source->blocks;
             packet->tail = source->tail;
             source->blocks = NULL;
+            source->owner = packet;
+            source->pins = 0;
             ++moved;
         } else {
             child = &copies->view;
@@ -628,8 +655,9 @@ KEEL_WASM_ABI const char* keel_cold_err_format_json(keel_cold_err_t h) { return 
 
 KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     if (!h) return;
-    if (cold_err_view(h)->packet->pins > 0) return;
-    cold_err_block_t* block = cold_err_view(h)->packet->blocks;
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
+    if (packet->pins > 0) return;
+    cold_err_block_t* block = packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;
 #if !defined(KEEL_WASM_MINIMAL)

@@ -441,6 +441,41 @@ struct ColdGuardFaultScene {
     keel_cold_err_t right;
 };
 
+void test_cold_error_guard_aggregate_transfer() {
+    // Dedicated blocks make an early free visible to ASan, even with slab reuse.
+    const std::string message(512, 'g');
+    auto guarded = keel_cold_err_new("GUARDED", message.c_str(), 40);
+    auto other = keel_cold_err_new("OTHER", message.c_str(), 41);
+    check(keel_cold_err_pin_packet(guarded) && keel_cold_err_pin_packet(guarded) &&
+              keel_cold_err_pin_packet(other), "pin shared and independent aggregate children");
+    auto left = keel_cold_err_context(guarded, "LEFT", "left view", 42);
+    auto right = keel_cold_err_context(guarded, "RIGHT", "right view", 43);
+    const keel_cold_err_t children[] = {left, other, right};
+    auto tree = keel_cold_err_aggregate("TREE", "aggregate", 44, children, 3);
+    auto nested = keel_cold_err_aggregate("NESTED", "aggregate", 45, &tree, 1);
+    check(keel_cold_err_packet_pinned(nested) && keel_cold_err_same_packet(guarded, nested),
+          "nested aggregation transfers pins and preserves guarded packet identity");
+    keel_cold_err_free(nested);
+    check(keel_cold_err_live_count() == 1 &&
+              std::strcmp(keel_cold_err_message(guarded), message.c_str()) == 0,
+          "destroying an aggregate cannot release armed guard storage");
+    auto enriched = keel_cold_err_context(guarded, "AFTER", "still live", 46);
+    check(std::strstr(keel_cold_err_format_chain(enriched), "[GUARDED]") != nullptr,
+          "guarded views allocate and format through the current owner");
+    auto again = keel_cold_err_aggregate("AGAIN", "guarded child", 47, &enriched, 1);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_has_code(again, "AFTER"),
+          "a surviving guarded view can be aggregated again");
+    keel_cold_err_unpin_packet(guarded);
+    keel_cold_err_free(guarded);
+    keel_cold_err_unpin_packet(other);
+    keel_cold_err_free(other);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_packet_pinned(again),
+          "every transferred pin protects the current aggregate");
+    keel_cold_err_unpin_packet(guarded);
+    keel_cold_err_free(guarded);
+    check(keel_cold_err_live_count() == 0, "the final guard releases all aggregate storage");
+}
+
 int64_t aggregate_shared_views_with_fault(void* arg) {
     auto* scene = static_cast<ColdGuardFaultScene*>(arg);
     scene->root = keel_cold_err_new("SHARED", "original packet", 40);
@@ -1066,6 +1101,7 @@ int main() {
     test_german_text();
     test_collection_versions_and_pins();
     test_cold_error_packet();
+    test_cold_error_guard_aggregate_transfer();
     test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
 

@@ -102,7 +102,9 @@ keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, con
 bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right);
 /* An armed compiler guard pins the packet while an enrichment expression may
  * aggregate views of it. Child cleanup cannot free a pinned packet; the
- * guard's unpin-and-destroy cleanup releases it once the pin count is zero. */
+ * guard's unpin-and-destroy cleanup releases it once the pin count is zero.
+ * Aggregation transfers pins with storage; consumed handles resolve to the
+ * owning aggregate for pinning, allocation, packet comparison and release. */
 bool keel_cold_err_packet_pinned(keel_cold_err_t h);
 bool keel_cold_err_pin_packet(keel_cold_err_t h);
 void keel_cold_err_unpin_packet(keel_cold_err_t h);

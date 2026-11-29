@@ -39,8 +39,67 @@ fn check_failure(fail_after: i64, message: String) -> void {
     assert_eq(AnyError.live_count(), 0)
 }
 
+fn destroy_aggregate(error: AnyError, trap: bool) -> String {
+    let children = [error.context("left"), error.context("right")]
+    let tree = AnyError.aggregate("ARG", "aggregate", children)
+    let nested = AnyError.aggregate("NESTED", "nested", [tree])
+    nested.destroy()
+    assert_eq(AnyError.live_count(), 1)
+    assert_eq(error.code() == "SHARED", true)
+    assert_msg(!trap, "trap after aggregate destruction")
+    return "after aggregate destruction"
+}
+
+fn enrich_after_destroy(trap: bool) -> Result[i64, AnyError] {
+    let error = AnyError.coded("SHARED", "a guarded packet with a message long enough to require a dedicated allocation rather than a cached slab cell and expose premature storage release to the native address sanitizer")
+    let result: Result[i64, AnyError] = Err(error)
+    return Ok(result.context(destroy_aggregate(error, trap))?)
+}
+
+fn aggregate_message(error: AnyError) -> Result[String, AnyError] {
+    return Err(AnyError.aggregate("RETURNED", "returned aggregate", [error]))
+}
+
+fn return_guarded_aggregate() -> Result[i64, AnyError] {
+    let error = AnyError.coded("SHARED", "original packet")
+    let result: Result[i64, AnyError] = Err(error)
+    return Ok(result.context(aggregate_message(error)?)?)
+}
+
+fn check_aggregate_destruction() -> void {
+    match enrich_after_destroy(false) {
+        Err(error) => {
+            assert_eq(error.message() == "after aggregate destruction", true)
+            error.destroy()
+        },
+        Ok(_) => { assert_msg(false, "expected enriched error") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match isolate(|| -> i64 {
+        match enrich_after_destroy(true) {
+            Err(error) => { error.destroy() },
+            Ok(_) => {},
+        }
+        return 0
+    }) {
+        Err(trap) => { assert_eq(trap.message == "trap after aggregate destruction", true) },
+        Ok(_) => { assert_msg(false, "expected trap after aggregate destruction") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match return_guarded_aggregate() {
+        Err(error) => {
+            assert_eq(error.code() == "RETURNED", true)
+            assert_eq(error.root_code() == "SHARED", true)
+            error.destroy()
+        },
+        Ok(_) => { assert_msg(false, "expected returned aggregate") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+}
+
 fn main() -> void {
     assert_eq(AnyError.live_count(), 0)
+    check_aggregate_destruction()
     check_failure(0, "cold error allocation failed")
     check_failure(1, "cold error branch allocation failed")
     assert_eq(AnyError.live_count(), 0)
