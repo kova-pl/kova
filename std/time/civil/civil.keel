@@ -1,0 +1,242 @@
+//! Gregorian civil time and Unix timestamps at nanosecond precision.
+//! Fixed UTC offsets require no time zone database.
+
+package std.time.civil
+
+pub enum TimeErr {
+    Overflow,
+    InvalidSyntax,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+}
+
+const NANOS_PER_SECOND: i64 = 1000000000
+const SECONDS_PER_DAY: i64 = 86400
+
+// Exact signed nanoseconds. Coarser unit accessors truncate toward zero.
+pub struct CheckedDuration {
+    nanos: i64,
+}
+
+impl CheckedDuration {
+    @no_alloc pub fn from_ns(nanos: i64) -> CheckedDuration {
+        return CheckedDuration { nanos: nanos }
+    }
+
+    @no_alloc pub fn from_ms(millis: i64) -> Result[CheckedDuration, TimeErr] {
+        return CheckedDuration.from_ns(millis).mul(1000000)
+    }
+
+    @no_alloc pub fn from_secs(seconds: i64) -> Result[CheckedDuration, TimeErr] {
+        return CheckedDuration.from_ns(seconds).mul(NANOS_PER_SECOND)
+    }
+
+    @no_alloc pub fn add(self, other: CheckedDuration) -> Result[CheckedDuration, TimeErr] {
+        let nanos = self.nanos.checked_add(other.nanos) orelse { return Err(TimeErr.Overflow) }
+        return Ok(CheckedDuration.from_ns(nanos))
+    }
+
+    @no_alloc pub fn sub(self, other: CheckedDuration) -> Result[CheckedDuration, TimeErr] {
+        let nanos = self.nanos.checked_sub(other.nanos) orelse { return Err(TimeErr.Overflow) }
+        return Ok(CheckedDuration.from_ns(nanos))
+    }
+
+    @no_alloc pub fn mul(self, factor: i64) -> Result[CheckedDuration, TimeErr] {
+        let nanos = self.nanos.checked_mul(factor) orelse { return Err(TimeErr.Overflow) }
+        return Ok(CheckedDuration.from_ns(nanos))
+    }
+
+    @no_alloc pub fn as_ns(self) -> i64 { return self.nanos }
+    @no_alloc pub fn as_ms(self) -> i64 { return self.nanos / 1000000 }
+    @no_alloc pub fn as_secs(self) -> i64 { return self.nanos / NANOS_PER_SECOND }
+}
+
+// Seconds round down; subsec_ns is always in 0..=999999999.
+pub struct Timestamp {
+    epoch_s: i64,
+    subsec_ns: i32,
+}
+
+impl Timestamp {
+    @no_alloc pub fn from_parts(epoch_s: i64, subsec_ns: i32) -> Result[Timestamp, TimeErr] {
+        if subsec_ns < 0 || subsec_ns >= 1000000000 { return Err(TimeErr.InvalidTime) }
+        return Ok(Timestamp { epoch_s: epoch_s, subsec_ns: subsec_ns })
+    }
+
+    @no_alloc pub fn from_secs(epoch_s: i64) -> Timestamp {
+        return Timestamp { epoch_s: epoch_s, subsec_ns: 0 }
+    }
+
+    @no_alloc pub fn from_ms(millis: i64) -> Timestamp {
+        return Timestamp {
+            epoch_s: floor_div(millis, 1000),
+            subsec_ns: (positive_remainder(millis, 1000) * 1000000) as i32,
+        }
+    }
+
+    @no_alloc pub fn epoch_s(self) -> i64 { return self.epoch_s }
+    @no_alloc pub fn subsec_ns(self) -> i32 { return self.subsec_ns }
+
+    @no_alloc pub fn add(self, duration: CheckedDuration) -> Result[Timestamp, TimeErr] {
+        let nanos = duration.as_ns()
+        return self.shift(nanos / NANOS_PER_SECOND, nanos % NANOS_PER_SECOND)
+    }
+
+    @no_alloc pub fn sub(self, duration: CheckedDuration) -> Result[Timestamp, TimeErr] {
+        let nanos = duration.as_ns()
+        return self.shift(-(nanos / NANOS_PER_SECOND), -(nanos % NANOS_PER_SECOND))
+    }
+
+    @no_alloc fn shift(self, seconds: i64, nanos: i64) -> Result[Timestamp, TimeErr] {
+        // Normalize before checking the sum so a subsecond carry can cancel a
+        // whole-second delta at either end of the timestamp range.
+        let fraction = self.subsec_ns as i64 + nanos
+        let delta = seconds + floor_div(fraction, NANOS_PER_SECOND)
+        let epoch_s = self.epoch_s.checked_add(delta) orelse { return Err(TimeErr.Overflow) }
+        return Ok(Timestamp { epoch_s: epoch_s, subsec_ns: positive_remainder(fraction, NANOS_PER_SECOND) as i32 })
+    }
+}
+
+pub struct UtcOffset {
+    seconds: i32,
+}
+
+impl UtcOffset {
+    @no_alloc pub fn from_secs(seconds: i32) -> Result[UtcOffset, TimeErr] {
+        if seconds <= -86400 || seconds >= 86400 { return Err(TimeErr.InvalidOffset) }
+        return Ok(UtcOffset { seconds: seconds })
+    }
+
+    @no_alloc pub fn utc() -> UtcOffset { return UtcOffset { seconds: 0 } }
+    @no_alloc pub fn as_secs(self) -> i32 { return self.seconds }
+}
+
+pub struct CivilDate {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+impl CivilDate {
+    @no_alloc pub fn new(year: i32, month: u8, day: u8) -> Result[CivilDate, TimeErr] {
+        if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+            return Err(TimeErr.InvalidDate)
+        }
+        return Ok(CivilDate { year: year, month: month, day: day })
+    }
+
+    @no_alloc pub fn year(self) -> i32 { return self.year }
+    @no_alloc pub fn month(self) -> u8 { return self.month }
+    @no_alloc pub fn day(self) -> u8 { return self.day }
+}
+
+pub struct CivilTime {
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanosecond: u32,
+}
+
+impl CivilTime {
+    @no_alloc pub fn new(hour: u8, minute: u8, second: u8, nanosecond: u32) -> Result[CivilTime, TimeErr] {
+        if hour > 23 || minute > 59 || second > 59 || nanosecond >= 1000000000 {
+            return Err(TimeErr.InvalidTime)
+        }
+        return Ok(CivilTime { hour: hour, minute: minute, second: second, nanosecond: nanosecond })
+    }
+
+    @no_alloc pub fn hour(self) -> u8 { return self.hour }
+    @no_alloc pub fn minute(self) -> u8 { return self.minute }
+    @no_alloc pub fn second(self) -> u8 { return self.second }
+    @no_alloc pub fn nanosecond(self) -> u32 { return self.nanosecond }
+}
+
+pub struct CivilDateTime {
+    pub date: CivilDate,
+    pub time: CivilTime,
+}
+
+pub struct OffsetDateTime {
+    civil: CivilDateTime,
+    offset: UtcOffset,
+    unknown_offset: bool,
+}
+
+impl OffsetDateTime {
+    @no_alloc pub fn new(civil: CivilDateTime, offset: UtcOffset) -> OffsetDateTime {
+        return OffsetDateTime { civil: civil, offset: offset, unknown_offset: false }
+    }
+
+    @no_alloc pub fn civil(self) -> CivilDateTime { return self.civil }
+    @no_alloc pub fn offset(self) -> UtcOffset { return self.offset }
+    @no_alloc pub fn has_unknown_offset(self) -> bool { return self.unknown_offset }
+
+    @no_alloc pub fn to_timestamp(self) -> Timestamp {
+        // Every i32 civil year fits in i64 Unix seconds, including the offset.
+        let time = self.civil.time
+        let seconds = days_from_civil(self.civil.date) * SECONDS_PER_DAY +
+            time.hour as i64 * 3600 + time.minute as i64 * 60 + time.second as i64
+        return Timestamp { epoch_s: seconds - self.offset.seconds as i64, subsec_ns: time.nanosecond as i32 }
+    }
+
+    @no_alloc pub fn from_timestamp(timestamp: Timestamp, offset: UtcOffset) -> Result[OffsetDateTime, TimeErr] {
+        let days = floor_div(timestamp.epoch_s, SECONDS_PER_DAY)
+        let local = positive_remainder(timestamp.epoch_s, SECONDS_PER_DAY) + offset.seconds as i64
+        let date = try civil_from_days(days + floor_div(local, SECONDS_PER_DAY))
+        let seconds = positive_remainder(local, SECONDS_PER_DAY)
+        let time = CivilTime {
+            hour: (seconds / 3600) as u8, minute: (seconds / 60 % 60) as u8, second: (seconds % 60) as u8,
+            nanosecond: timestamp.subsec_ns as u32,
+        }
+        return Ok(OffsetDateTime.new(CivilDateTime { date: date, time: time }, offset))
+    }
+}
+
+@no_alloc fn floor_div(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+@no_alloc fn positive_remainder(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    return if remainder < 0 { remainder + divisor } else { remainder }
+}
+
+@no_alloc fn days_in_month(year: i32, month: u8) -> u8 {
+    return match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+// The same March-based Gregorian conversion used by std.time, with i32
+// civil years and a bounds check before narrowing the inverse conversion.
+@no_alloc fn days_from_civil(date: CivilDate) -> i64 {
+    let month = date.month as i64
+    let year = date.year as i64 - (if month <= 2 { 1 } else { 0 })
+    let era = floor_div(year, 400)
+    let year_of_era = year - era * 400
+    let march_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * march_month + 2) / 5 + date.day as i64 - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+@no_alloc fn civil_from_days(days: i64) -> Result[CivilDate, TimeErr] {
+    let shifted = days + 719468
+    let era = floor_div(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    if year < -2147483648 || year > 2147483647 { return Err(TimeErr.Overflow) }
+    return Ok(CivilDate { year: year as i32, month: month as u8, day: day as u8 })
+}
