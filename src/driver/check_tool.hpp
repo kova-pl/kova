@@ -216,13 +216,6 @@ inline std::vector<std::string> changed_paths(const std::map<std::string, FileSt
 inline std::set<std::string> initial_watch_paths(const std::vector<std::string>& targets,
                                                  const std::string& project_root) {
     std::set<std::string> paths(targets.begin(), targets.end());
-    std::set<std::string> directories;
-    for (const auto& target : targets) directories.insert(fs::path(target).parent_path().generic_string());
-    for (const auto& directory : directories) {
-        std::vector<fs::path> found;
-        collect_keel_files(directory, found);
-        for (const auto& path : found) paths.insert(canonical_string(path));
-    }
     if (!project_root.empty()) {
         const auto mod = fs::path(project_root) / "keel.mod";
         std::error_code error;
@@ -467,31 +460,50 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
         return outcomes;
     };
 
+    if (!watch) {
+        const auto outcomes = run_cycle(discovery.files, true);
+        return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
+    }
+
     auto watch_paths = detail::initial_watch_paths(discovery.files, discovery.project_root);
     std::set<std::string> watch_directories;
-    if (!discovery.project_root.empty()) {
-        watch_directories.insert(discovery.project_root);
+    const auto watch_root = discovery.project_root.empty()
+        ? detail::canonical_string(".") : discovery.project_root;
+    if (all_targets || inputs.empty()) {
+        watch_directories.insert(watch_root);
     } else {
-        for (const auto& file : discovery.files)
-            watch_directories.insert(std::filesystem::path(file).parent_path().generic_string());
+        for (std::string_view input : inputs) {
+            if (input == "." || input == "..." || input == "./...") {
+                watch_directories.insert(watch_root);
+                continue;
+            }
+            if (input.ends_with("/...")) input.remove_suffix(4);
+            std::filesystem::path path(input.empty() ? "." : input);
+            std::error_code error;
+            if (!std::filesystem::is_directory(path, error)) {
+                path = path.parent_path();
+                if (path.empty()) path = ".";
+            }
+            watch_directories.insert(detail::canonical_string(path));
+        }
     }
+    // Existing neighbors establish the watch baseline. The initial cycle uses
+    // the targets selected by discovery.
+    watch_paths.merge(detail::discover_watch_files(watch_directories));
+    auto stamps = detail::collect_stamps(watch_paths);
+
     const auto refresh_watch_files = [&] {
         std::vector<std::string> added;
-        for (auto& path : detail::discover_watch_files(watch_directories)) {
-            if (watch_paths.insert(path).second) added.push_back(path);
-        }
-        for (const auto& path : added) {
-            if (std::filesystem::path(path).extension() == ".keel" &&
-                std::ranges::find(discovery.files, path) == discovery.files.end())
-                discovery.files.push_back(path);
+        for (const auto& path : detail::discover_watch_files(watch_directories)) {
+            if (!watch_paths.insert(path).second) continue;
+            if (std::filesystem::path(path).extension() != ".keel") continue;
+            discovery.files.push_back(path);
+            added.push_back(path);
         }
         return added;
     };
-    refresh_watch_files();
-    auto stamps = detail::collect_stamps(watch_paths);
 
     auto outcomes = run_cycle(discovery.files, true);
-    if (!watch) return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
 
     std::signal(SIGINT, [](int) { detail::watch_stop_requested = 1; });
     std::signal(SIGTERM, [](int) { detail::watch_stop_requested = 1; });

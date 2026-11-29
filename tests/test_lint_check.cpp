@@ -1213,6 +1213,53 @@ void test_check_recursive_targets(const std::string& compiler) {
                 after_separator.out + after_separator.err);
 }
 
+void test_check_explicit_targets(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"checkdemo\"}\n");
+    const auto first = fixture.write("sub/a.keel",
+        "package checkdemo.a\n"
+        "pub fn a() -> i64 { let unused: i64 = 42; return 0 }\n");
+    const auto second = fixture.write("sub/b.keel",
+        "package checkdemo.b\n"
+        "pub fn b() -> i64 { return 1 }\n");
+    fixture.write("other/bad.keel",
+        "package checkdemo.bad\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+
+    ScopedDirectory cwd(fixture.path);
+    for (const auto& inputs : {std::vector<std::string>{"sub"}, {"sub/a.keel", "sub/b.keel"}}) {
+        const auto human = run_check(compiler, inputs);
+        require(human.code == 0 &&
+                    human.out.find("checked 2 target(s): 2 passed, 0 failed") != std::string::npos &&
+                    human.out.find("checking sub/a.keel\n") != std::string::npos &&
+                    human.out.find("checking sub/b.keel\n") != std::string::npos,
+                "check must run only the requested targets: " + human.out + human.err);
+    }
+
+    const auto json = run_check(compiler, {"sub", "--format=json"});
+    require(json.code == 0, "JSON check must ignore the broken sibling: " + json.out + json.err);
+    const auto document = JsonReader(json.out).read();
+    require(document.at("schema_version").number<int>() == 1 &&
+                document.at("command").text() == "check" &&
+                document.at("checked").number<int>() == 2 &&
+                document.at("passed").number<int>() == 2 &&
+                document.at("failed").number<int>() == 0,
+            "JSON check must report its schema, command, and target counts: " + json.out);
+    const auto& targets = document.at("targets").items();
+    require(targets.size() == 2 && targets[0].at("path").text() == canonical_path(first) &&
+                targets[1].at("path").text() == canonical_path(second),
+            "JSON check must report both requested targets: " + json.out);
+    for (const auto& target : targets) {
+        require(target.at("status").text() == "pass" &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("diagnostics").value) &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("lints").value),
+                "JSON check must report diagnostic and lint arrays for each target: " + json.out);
+    }
+    require(std::ranges::any_of(targets[0].at("lints").items(), [](const auto& lint) {
+                return lint.at("rule").text() == "unused_variables";
+            }), "JSON check must keep target lints: " + json.out);
+}
+
 void test_check_all_targets(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"demo\"}\n");
@@ -1511,17 +1558,26 @@ void test_check_stage1_result() {
 
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
-    const auto source = fixture.path / "main.keel";
-    const auto added = fixture.path / "added.keel";
-    fixture.write("main.keel",
+    fixture.write("keel.mod", ".{name: \"watch\"}\n");
+    const auto untargeted = fixture.write("sub/untargeted.keel",
+        "package watch.untargeted\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+    const auto added = fixture.path / "sub/added.keel";
+    const auto ignored = fixture.path / "other/ignored.keel";
+    fs::create_directories(ignored.parent_path());
+    const auto source = fixture.write("sub/main.keel",
         "package watch.main\n"
         "pub fn main() -> i64 {\n"
         "    let value: i64 = \"broken\"\n"
         "    return value\n"
         "}\n");
 
-    std::thread writer([source, added] {
+    std::thread writer([source, added, ignored] {
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        std::ofstream ignored_file(ignored, std::ios::binary | std::ios::trunc);
+        ignored_file << "package watch.ignored\n"
+                        "pub fn broken() -> i64 { return \"text\" }\n";
+        ignored_file.close();
         std::ofstream added_file(added, std::ios::binary | std::ios::trunc);
         added_file << "package watch.added\n"
                       "pub fn added() -> i64 { return 1 }\n";
@@ -1547,6 +1603,9 @@ void test_check_watch(const std::string& compiler) {
             "watch must report the initial failing check: " + watched.out);
     require(watched.out.find(canonical_path(added)) != std::string::npos,
             "watch must discover a newly created .keel file: " + watched.out);
+    require(watched.out.find(canonical_path(untargeted)) == std::string::npos &&
+                watched.out.find(canonical_path(ignored)) == std::string::npos,
+            "watch must skip existing neighbors and files created in sibling directories: " + watched.out);
     require(watched.out.find("checked 2 target(s): 1 passed, 1 failed") != std::string::npos &&
                 watched.out.find("1 passed, 0 failed") != std::string::npos,
             "watch must re-check the discovered target and its repaired sibling: " + watched.out);
@@ -1599,6 +1658,7 @@ int main(int argc, char** argv) {
         test_large_value_copy_lint(compiler);
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
+        test_check_explicit_targets(compiler);
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler, {});
         test_stage1_body_snapshot(compiler);
