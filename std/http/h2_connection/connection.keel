@@ -166,12 +166,17 @@ fn connection_u32_value(value: i64) -> Result[Bytes, H2Error] {
     return Ok(output)
 }
 
-fn connection_push_event(events: Vec[H2Event], event: H2Event) -> Result[void, H2Error] {
-    if !events.try_reserve(events.len() + 1) {
+struct H2FeedEvents {
+    items: Vec[H2Event],
+    report_local_resets: bool,
+}
+
+fn connection_push_event(events: H2FeedEvents, event: H2Event) -> Result[void, H2Error] {
+    if !events.items.try_reserve(events.items.len() + 1) {
         destroy_event(event)
         return Err(h2_out_of_memory())
     }
-    events.push(event)
+    events.items.push(event)
     return Ok(void)
 }
 
@@ -525,7 +530,7 @@ impl H2Connection {
 
     pub fn feed(mut self, input: Bytes) -> Result[Vec[H2Event], H2Error] {
         let events = Vec[H2Event].with_capacity(0)
-        self.feed_into(input, events) catch |error| {
+        self.feed_inner(input, H2FeedEvents { items: events, report_local_resets: false }) catch |error| {
             destroy_events(events)
             return Err(error)
         }
@@ -541,8 +546,13 @@ impl H2Connection {
     }
 
     // The caller owns every event appended, including the prefix produced
-    // before an error. This lets a body driver observe already applied resets.
+    // before an error. StreamReset includes resets generated while processing
+    // an inbound frame, with rapid set only for resets received from the peer.
     pub fn feed_into(mut self, input: Bytes, events: Vec[H2Event]) -> Result[void, H2Error] {
+        return self.feed_inner(input, H2FeedEvents { items: events, report_local_resets: true })
+    }
+
+    fn feed_inner(mut self, input: Bytes, events: H2FeedEvents) -> Result[void, H2Error] {
         if self.failed {
             return Err(h2_error(H2Err.Protocol, H2_PROTOCOL_ERROR, 0))
         }
@@ -617,7 +627,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: Bytes,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if self.expect_peer_settings && header.kind != H2_FRAME_SETTINGS {
             return Err(h2_protocol_error(0))
@@ -638,7 +648,7 @@ impl H2Connection {
             }
             if header.length != 5 {
                 if let Some(index) = self.find_stream(header.stream_id) {
-                    return self.fail_stream(index, H2_FRAME_SIZE_ERROR)
+                    return self.fail_stream_from_frame(index, events, H2_FRAME_SIZE_ERROR)
                 }
                 if !self.closed_stream_id(header.stream_id) {
                     // RFC 9113 section 6.4 forbids RST_STREAM on idle streams.
@@ -677,7 +687,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id != 0 {
             return Err(h2_protocol_error(header.stream_id))
@@ -754,7 +764,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id != 0 {
             return Err(h2_protocol_error(header.stream_id))
@@ -788,7 +798,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id != 0 {
             return Err(h2_protocol_error(header.stream_id))
@@ -835,7 +845,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.length != 4 {
             return Err(h2_frame_size_error(header.stream_id))
@@ -854,11 +864,11 @@ impl H2Connection {
                 return Err(h2_protocol_error(header.stream_id))
             }
             if increment == 0 {
-                return self.fail_stream(index, H2_PROTOCOL_ERROR)
+                return self.fail_stream_from_frame(index, events, H2_PROTOCOL_ERROR)
             }
             let mut stream = self.streams.get(index) orelse { return Ok(void) }
             stream.send_window.increase(increment) catch |_| {
-                return self.fail_stream(index, H2_FLOW_CONTROL_ERROR)
+                return self.fail_stream_from_frame(index, events, H2_FLOW_CONTROL_ERROR)
             }
             let _ = self.streams.set(index, stream)
         }
@@ -874,7 +884,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
@@ -913,7 +923,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
@@ -945,13 +955,13 @@ impl H2Connection {
             return Err(h2_protocol_error(header.stream_id))
         }
         if stream.remote_closed() {
-            return self.discard_stream_data(index, header.length, H2_STREAM_CLOSED)
+            return self.discard_stream_data(index, events, header.length, H2_STREAM_CLOSED)
         }
         if self.role == H2Role.Client && !stream.initial_headers_received {
-            return self.discard_stream_data(index, header.length, H2_PROTOCOL_ERROR)
+            return self.discard_stream_data(index, events, header.length, H2_PROTOCOL_ERROR)
         }
         stream.recv_window.receive(header.length) catch |_| {
-            return self.discard_stream_data(index, header.length, H2_FLOW_CONTROL_ERROR)
+            return self.discard_stream_data(index, events, header.length, H2_FLOW_CONTROL_ERROR)
         }
         let complete = payload.to_bytes() catch |_| { return Err(h2_out_of_memory()) }
         let data = complete.slice(start, end) catch |_| {
@@ -995,8 +1005,10 @@ impl H2Connection {
         return Ok(void)
     }
 
-    fn discard_stream_data(mut self, index: i64, length: i64, code: i64) -> Result[void, H2Error] {
-        try self.fail_stream(index, code)
+    fn discard_stream_data(
+        mut self, index: i64, events: H2FeedEvents, length: i64, code: i64,
+    ) -> Result[void, H2Error] {
+        try self.fail_stream_from_frame(index, events, code)
         return self.return_receive_credit(0, length)
     }
 
@@ -1032,14 +1044,14 @@ impl H2Connection {
         return self.max_local_streams
     }
 
-    fn admit_headers(mut self, stream_id: i64, events: Vec[H2Event]) -> Result[void, H2Error] {
+    fn admit_headers(mut self, stream_id: i64, events: H2FeedEvents) -> Result[void, H2Error] {
         if self.above_sent_goaway_cutoff(stream_id) {
             return Ok(void)
         }
         if let Some(index) = self.find_stream(stream_id) {
             let stream = self.streams.get(index) orelse { return Ok(void) }
             if stream.remote_closed() {
-                try self.fail_stream(index, H2_STREAM_CLOSED)
+                try self.fail_stream_from_frame(index, events, H2_STREAM_CLOSED)
             }
             return Ok(void)
         }
@@ -1073,7 +1085,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
@@ -1102,7 +1114,7 @@ impl H2Connection {
         mut self,
         header: H2FrameHeader,
         payload: ByteString,
-        events: Vec[H2Event],
+        events: H2FeedEvents,
     ) -> Result[void, H2Error] {
         if header.stream_id == 0 {
             return Err(h2_protocol_error(0))
@@ -1121,7 +1133,7 @@ impl H2Connection {
         return Ok(void)
     }
 
-    fn complete_headers(mut self, events: Vec[H2Event]) -> Result[void, H2Error] {
+    fn complete_headers(mut self, events: H2FeedEvents) -> Result[void, H2Error] {
         let block = self.continuation_block
         let replacement = Bytes.create() catch |_| {
             return Err(h2_out_of_memory())
@@ -1153,7 +1165,7 @@ impl H2Connection {
         if accepted.is_present(H2_SETTING_MAX_HEADER_LIST_SIZE_BIT) &&
         !headers_fit_list_limit(fields, accepted.max_header_list_size) {
             destroy_decoded_headers(fields)
-            return self.fail_stream(index, H2_ENHANCE_YOUR_CALM)
+            return self.fail_stream_from_frame(index, events, H2_ENHANCE_YOUR_CALM)
         }
         let trailers = stream.initial_headers_received
         let request = self.role == H2Role.Server
@@ -1165,7 +1177,7 @@ impl H2Connection {
         }
         if !valid {
             destroy_decoded_headers(fields)
-            return self.fail_stream(index, H2_PROTOCOL_ERROR)
+            return self.fail_stream_from_frame(index, events, H2_PROTOCOL_ERROR)
         }
         if !informational {
             stream.initial_headers_received = true
@@ -1185,6 +1197,23 @@ impl H2Connection {
         if closed {
             try connection_push_event(events, H2Event.StreamClosed(stream_id))
         }
+        return Ok(void)
+    }
+
+    fn fail_stream_from_frame(
+        mut self, index: i64, events: H2FeedEvents, code: i64,
+    ) -> Result[void, H2Error] {
+        if !events.report_local_resets { return self.fail_stream(index, code) }
+        let stream = self.streams.get(index) orelse {
+            return Err(h2_error(H2Err.StreamNotFound, H2_PROTOCOL_ERROR, 0))
+        }
+        if !events.items.try_reserve(events.items.len() + 1) {
+            return Err(h2_out_of_memory())
+        }
+        try self.fail_stream(index, code)
+        events.items.push(H2Event.StreamReset(H2ResetEvent {
+            stream_id: stream.id, error_code: code, rapid: false,
+        }))
         return Ok(void)
     }
 

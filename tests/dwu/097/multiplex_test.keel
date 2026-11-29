@@ -1,9 +1,11 @@
 package dwu_097_multiplex
 
 import std.bytes.{Bytes, BytesErr}
+import std.encoding.{u32_encode_be}
 import std.http.h2_connection.{
-    H2_CANCEL, H2_DEFAULT_WINDOW, H2ConnectionConfig, H2Error, H2Role, H2StreamState,
-    destroy_events, h2_out_of_memory,
+    H2_CANCEL, H2_DEFAULT_WINDOW, H2_FRAME_WINDOW_UPDATE, H2_PROTOCOL_ERROR,
+    H2ConnectionConfig, H2Error, H2Role, H2StreamState,
+    destroy_events, encode_frame, h2_out_of_memory,
 }
 import std.http.h2_stream.{H2BodyError, H2Multiplexer}
 import std.http.hpack.{HeaderField}
@@ -102,6 +104,47 @@ fn mux_await_waiters(mux: H2Multiplexer, stream_id: i64, count: i64) -> void {
         assert_msg(monotonic_now_ns() < limit, "tasks must register before reset")
         reactor.sleep_ns(1000000) catch |_| { assert_msg(false, "timer failed") }
     }
+}
+
+fn engine_generated_reset() -> Result[void, H2BodyError] {
+    let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    try mux_handshake(client, server)
+    let victim = try mux_open(client, false)
+    let sibling = try mux_open(client, false)
+    try mux_flush(client, server)
+
+    let deadline = monotonic_now_ns() + 5000000000
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let dst = Bytes.create() catch |_| {
+            assert_msg(false, "create destination for blocked reader")
+            return
+        }
+        defer dst.destroy()
+        assert_msg(
+            mux_reset(client.read(victim, dst, 1, deadline), H2_PROTOCOL_ERROR),
+            "reader wakes with the engine reset code",
+        )
+    }) catch |_| { assert_msg(false, "spawn reader for engine reset") }
+    mux_await_waiters(client, victim, 1)
+
+    let frame = try mux_http(encode_frame(H2_FRAME_WINDOW_UPDATE, 0, victim, u32_encode_be(0 as u32)))
+    defer frame.destroy()
+    destroy_events(try mux_http(client.feed(frame)))
+    assert_eq(scope.join(), 0)
+    assert_msg((try client.status(victim)).reset_code == Some(H2_PROTOCOL_ERROR), "local reset code")
+    try mux_flush(client, server)
+    assert_msg((try server.status(victim)).reset_code == Some(H2_PROTOCOL_ERROR), "wire reset code")
+    assert_eq(client.active_stream_count(), 1)
+    assert_eq(server.active_stream_count(), 1)
+    assert_msg((try client.wait_send_window(sibling, deadline)) > 0, "sibling remains writable")
+    return Ok(void)
 }
 
 fn multiplex_and_reset() -> Result[void, H2BodyError] {
@@ -316,6 +359,10 @@ fn connection_credit_after_reset() -> Result[void, H2BodyError] {
 fn main() -> i32 {
     scoped_open() catch |_| {
         assert_msg(false, "stream opened inside temporary memory scope")
+        return 1
+    }
+    engine_generated_reset() catch |_| {
+        assert_msg(false, "engine-generated stream reset")
         return 1
     }
     multiplex_and_reset() catch |_| {
