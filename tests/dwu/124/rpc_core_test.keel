@@ -15,10 +15,12 @@ import std.rpc.core.{
     RpcClient,
     RpcConfig,
     RpcError,
+    RpcHandler,
     RpcServer,
     RPC_DEFAULT_MAX_FRAME_BYTES,
     RPC_HEADER_BYTES,
     RPC_MAGIC,
+    RPC_MAX_FRAME_BYTES,
     RPC_PROTOCOL_VERSION,
     decode_frame,
     decode_header,
@@ -370,6 +372,9 @@ fn test_handler(payload: Bytes, state: i64) -> Result[Bytes, RpcError] {
         let order = unsafe { ptr_load[Mutex[String]](state, 0) }
         let _ = order.update(|value| { return value ++ body ++ "," })
     }
+    if body == text {
+        return Ok(payload)
+    }
     let reply = Bytes.from_str(body) catch |_| { return Err(RpcError.OutOfMemory) }
     return Ok(reply)
 }
@@ -482,8 +487,8 @@ fn send_all(stream: TcpStream, data: Bytes) -> bool {
     return true
 }
 
-fn open_pair_with_state(config: RpcConfig,
-    handler_state: i64,
+fn open_pair_with_handler(config: RpcConfig,
+    handler: RpcHandler, handler_state: i64,
 ) -> Result[(RpcClient, RpcServer), RpcError] {
     let (mut client_stream, mut server_stream) = try loopback_pair()
     let server_halves = TcpHalves.split(move server_stream) catch |_| {
@@ -493,7 +498,7 @@ fn open_pair_with_state(config: RpcConfig,
     let server = RpcServer.open(
         move server_halves,
         config,
-        test_handler,
+        handler,
         handler_state,
     ) catch |error| {
         client_stream.close()
@@ -508,6 +513,13 @@ fn open_pair_with_state(config: RpcConfig,
         return Err(error)
     }
     return Ok((client, server))
+}
+
+fn open_pair_with_state(
+    config: RpcConfig,
+    handler_state: i64,
+) -> Result[(RpcClient, RpcServer), RpcError] {
+    return open_pair_with_handler(config, test_handler, handler_state)
 }
 
 fn open_pair(config: RpcConfig) -> Result[(RpcClient, RpcServer), RpcError] {
@@ -529,13 +541,74 @@ fn test_loopback_echo() -> void {
     require("echo response", text_of(reply) == "hello")
     reply.destroy()
     require("echo leaves no waiter", client.inflight_count() == 0)
-    require("echo server drains slot", server.active_count() == 0)
+    require("echo server drains slot", wait_server_active(server, 0, 1000))
     require("handler error maps to the wire error", match client.call_text("fail") {
         Err(RpcError.HandlerFailed) => true,
         _ => false,
     },
     )
     require("handler error leaves no waiter", client.inflight_count() == 0)
+}
+
+fn sized_reply(_payload: Bytes, size: i64) -> Result[Bytes, RpcError] {
+    let result = Bytes.with_capacity(size) catch |_| { return Err(RpcError.OutOfMemory) }
+    result.set_len(size)
+    return Ok(result)
+}
+
+fn test_oversized_reply() -> void {
+    let (client, server) = open_pair_with_handler(RpcConfig.new(0, 1), sized_reply, 1) catch |_| {
+        require("open zero-body session", false)
+        return
+    }
+    defer client.destroy()
+    defer server.destroy()
+    require("unencodable reply sends a bounded error even with a zero data limit",
+        match client.call_text("") {
+            Err(RpcError.PayloadTooLarge) => true,
+            _ => false,
+        },
+    )
+    require("oversized reply completes the waiter", client.inflight_count() == 0)
+    require("oversized reply releases the reservation", wait_server_active(server, 0, 1000))
+    require("bounded error leaves the session open", !client.is_closed() && !server.is_closed())
+}
+
+fn test_request_id_reserved_during_write() -> void {
+    let (mut raw, stream) = loopback_pair() catch |_| {
+        require("open stalled-reply pair", false)
+        return
+    }
+    defer raw.close()
+    let config = RpcConfig.new(RPC_MAX_FRAME_BYTES, 4)
+    let server = RpcServer.from_stream(stream, config, sized_reply, RPC_MAX_FRAME_BYTES) catch |_| {
+        require("start stalled-reply server", false)
+        return
+    }
+    defer server.destroy()
+    let request = Frame.request(7, 0, bytes_of(""))
+    defer request.destroy()
+    let wire = encode_frame(request, config.max_frame_bytes) catch |_| {
+        require("encode stalled-reply request", false)
+        return
+    }
+    defer wire.destroy()
+    require("send stalled-reply request", send_all(raw, wire))
+    let deadline = monotonic_now_ns() + 3000000000
+    while server.handled_count() == 0 && monotonic_now_ns() < deadline {
+        sleep_ms(1)
+    }
+    // The peer hasn't read any of the 16 MiB response.
+    require("completed handler keeps the ID reserved", server.handled_count() == 1 &&
+        server.active_count() == 1,
+    )
+    require("send duplicate while the first reply is stalled", send_all(raw, wire))
+    while server.rejected_count() == 0 && monotonic_now_ns() < deadline {
+        sleep_ms(1)
+    }
+    require("stalled reply still rejects duplicate IDs", server.rejected_count() == 1 &&
+        server.handled_count() == 1,
+    )
 }
 
 fn test_concurrent_out_of_order() -> void {
@@ -1062,6 +1135,8 @@ fn main() {
     test_partial_and_truncated()
     test_incremental_multiplex_order()
     test_loopback_echo()
+    test_oversized_reply()
+    test_request_id_reserved_during_write()
     test_concurrent_out_of_order()
     test_deadline_expiration()
     test_deadline_with_stalled_writer()
