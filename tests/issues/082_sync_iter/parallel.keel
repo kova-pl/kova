@@ -3,7 +3,7 @@ import std.fmt.{fmt_i64}
 import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.sync.{Channel}
-import std.task.{TaskMgr}
+import std.task.{SpawnErr, TaskMgr, cancel_current}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 
@@ -21,6 +21,20 @@ test "parallel chunks mutate disjoint slices and release scratch" {
         }
     }) catch |_| { assert(false); return }
     for index in 0..values.len { assert_eq(values[index], (index + 1) * 2) }
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
+
+test "parallel chunks report cancellation before all chunks run" {
+    let items: []mut i64 = [1, 2, 3]
+    let settings = ParOptions { workers: 1, chunk_size: 1, scratch_bytes: 65536 }
+    let result = par_for_each_chunk[i64](items, settings, |chunk| {
+        chunk[0] = 42
+        cancel_current()
+    })
+    assert(match result { Err(ParErr.Spawn(SpawnErr.ShuttingDown)) => true, _ => false })
+    assert_eq(items[0], 42)
+    assert_eq(items[1], 2)
+    assert_eq(items[2], 3)
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
