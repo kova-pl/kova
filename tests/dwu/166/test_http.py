@@ -370,6 +370,46 @@ class HttpTests(unittest.TestCase):
                 self.assertTrue(broker.stopped.wait(2))
                 self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
 
+    def test_cancellation_worker_start_races_with_component_cancel(self):
+        start_thread = Thread.start
+        for first in ("cancel", "worker"):
+            with self.subTest(first=first):
+                broker = Broker()
+                with (
+                    patch.object(broker, "cancel", wraps=broker.cancel) as cancel,
+                    host(grant=grant(AUTHORITY), transport=broker.start) as vm,
+                ):
+                    http = vm.http
+                    now = 0
+                    worker = None
+
+                    def start_with_cancel(thread):
+                        nonlocal worker
+                        if first == "cancel":
+                            vm.cancel()
+                        start_thread(thread)
+                        worker = thread
+                        worker.join(2)
+                        if first == "worker":
+                            vm.cancel()
+
+                    with (
+                        patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
+                        patch.object(http.deadlines, "add"),
+                    ):
+                        options = http.options()
+                        http.option_set("first_byte_timeout", options, 10)
+                        future = http.outgoing_handle(self.request(vm), options).value
+                        now = 10
+                        # Cancel before Thread.start returns control to Pending.
+                        with patch.object(Thread, "start", start_with_cancel):
+                            broker.response.set_result(Response(204))
+                    self.assertIsNotNone(worker)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
+                    cancel.assert_called_once_with()
+                cancel.assert_called_once_with()
+
     def test_cancellation_worker_start_failure_retains_cleanup(self):
         for action in ("cancel", "drop", "teardown"):
             with self.subTest(action=action):
@@ -384,6 +424,7 @@ class HttpTests(unittest.TestCase):
                         options = http.options()
                         http.option_set("first_byte_timeout", options, 10)
                         future = http.outgoing_handle(self.request(vm), options).value
+                        pending = vm.resources.get(future).value
                         now = 10
                         with (
                             patch.object(Thread, "start", side_effect=RuntimeError("thread exhaustion")),
@@ -391,11 +432,16 @@ class HttpTests(unittest.TestCase):
                         ):
                             broker.response.set_result(Response(204))
                     self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
+                    self.assertIn(pending.cancel, vm.wakeup._on_cancel)
+                    self.assertFalse(broker.stopped.is_set())
                     if action == "cancel":
                         vm.cancel()
                     elif action == "drop":
                         vm.resources.drop(future)
-                self.assertTrue(broker.stopped.wait(2))
+                    if action != "teardown":
+                        self.assertTrue(broker.stopped.is_set())
+                        self.assertNotIn(pending.cancel, vm.wakeup._on_cancel)
+                self.assertTrue(broker.stopped.is_set())
                 self.assertEqual(len(vm.resources), 0)
 
     def test_timeout_during_transport_startup_reclaims_response_future(self):

@@ -277,38 +277,34 @@ class Pending:
 
     def complete(self, result, *, abort=False, defer_cancel=False):
         transfer = None
-        deferred = False
         with self.lock:
             if self.value is not None:
                 return
             if self._overdue():
                 result, abort = err(TIMEOUT), True
             self.value = result
-            if not abort or not defer_cancel:
+            deferred = abort and defer_cancel and self.transfer is not None
+            if not deferred:
                 transfer, self.transfer = self.transfer, None
-            else:
-                transfer = self.transfer
-                deferred = transfer is not None
         if self.deadline is not None:
             self.deadlines.discard(self)
         self.wakeup.notify()
         if deferred:
             try:
-                Thread(target=_cancel_transfer, args=(transfer,), daemon=True).start()
+                # The worker and resource cleanup share the same transfer claim.
+                Thread(target=self.cancel, daemon=True).start()
             except Exception:
                 logging.getLogger(__name__).exception("HTTP broker cancellation worker failed")
-                return
-            with self.lock:
-                if self.transfer is transfer:
-                    self.transfer = None
-        elif transfer is not None and abort:
-            transfer.cancel()
+            return
         self.wakeup.remove_on_cancel(self.cancel)
+        if transfer is not None and abort:
+            transfer.cancel()
 
     def cancel(self):
         self.complete(err(TERMINATED), abort=True)
         with self.lock:
             transfer, self.transfer = self.transfer, None
+        self.wakeup.remove_on_cancel(self.cancel)
         if transfer is not None:
             _cancel_transfer(transfer)
 
