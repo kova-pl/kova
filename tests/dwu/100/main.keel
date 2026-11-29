@@ -26,7 +26,8 @@ const SCENARIO: Key[i64] = Key[i64] {}
 const INVOCATIONS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
 const CLEANUPS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
 const CALLER: Key[TimeoutToken] = Key[TimeoutToken] {}
-const FINAL_CLOCK_CALLS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
+const CLOCK_CALLS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
+const PROBE: Key[i64] = Key[i64] {}
 
 const SCENARIO_NORMAL: i64 = 0
 const SCENARIO_ADVANCE_OK: i64 = 1
@@ -57,16 +58,16 @@ fn manual_now() -> i64 {
     return 0
 }
 
-fn canceling_final_now() -> i64 {
-    if let Some(calls) = context.get(FINAL_CLOCK_CALLS) {
+fn canceling_now() -> i64 {
+    if let Some(calls) = context.get(CLOCK_CALLS) {
         let call = calls.get()
         calls.set(call + 1)
         if call == 1 {
             if let Some(caller) = context.get(CALLER) {
                 let _ = caller.cancel(55)
             }
-            return 150
         }
+        return if call == 0 { 100 } else { 150 }
     }
     return 100
 }
@@ -421,7 +422,7 @@ fn test_cancellation() -> void {
 fn test_final_sample_precedes_cancellation() -> void {
     let calls = Mutex[i64].create(0)
     defer calls.destroy()
-    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(canceling_final_now))
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(canceling_now))
     let caller = TimeoutToken.create()
     defer caller.destroy()
     let invocations = Mutex[i64].create(0)
@@ -434,7 +435,7 @@ fn test_final_sample_precedes_cancellation() -> void {
         INVOCATIONS: invocations,
         CLEANUPS: cleanups,
         CALLER: caller,
-        FINAL_CLOCK_CALLS: calls,
+        CLOCK_CALLS: calls,
     ) {
         middleware.handle_cancelable(request("/final-sample"), caller, scenario_handler)
     }
@@ -442,6 +443,42 @@ fn test_final_sample_precedes_cancellation() -> void {
     require("final sample invoked once", invocations.get() == 1)
     require("final sample cleanup once", cleanups.get() == 1)
     require("final sample clock calls", calls.get() == 2)
+}
+
+fn clock_cancellation_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
+    match context.get(PROBE) orelse - 1 {
+        0 => require("clock callback cancels probe", req.is_canceled()),
+        1 => require("clock callback reason", req.canceled_reason() == Some(55)),
+        2 => require("clock callback expiry", req.expired()),
+        3 => require("clock callback remaining", req.remaining_ns() == 0),
+        4 => require("clock callback prevents handler cancellation", !req.cancel(23)),
+        _ => require("handler probe selected", false),
+    }
+    require("clock callback publishes caller reason", req.token().canceled_reason() == Some(55))
+    return Ok(HttpResponse.text(200, "handler-ok"))
+}
+
+fn test_handler_sample_precedes_cancellation() -> void {
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(canceling_now))
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+
+    let mut probe = 0
+    while probe < 5 {
+        let caller = TimeoutToken.create()
+        calls.set(0)
+        let outcome = with (CALLER: caller, CLOCK_CALLS: calls, PROBE: probe) {
+            middleware.handle_cancelable(
+                request("/handler-sample"),
+                caller,
+                clock_cancellation_handler,
+            )
+        }
+        caller.destroy()
+        expect_canceled(outcome, 55)
+        require("handler probe samples clock once", calls.get() == 3)
+        probe += 1
+    }
 }
 
 fn test_ambient_cancellation() -> void {
@@ -668,6 +705,7 @@ fn main() -> i64 {
     test_already_expired()
     test_cancellation()
     test_final_sample_precedes_cancellation()
+    test_handler_sample_precedes_cancellation()
     test_ambient_cancellation()
     test_handler_outcomes()
     test_zero_deadline_active()

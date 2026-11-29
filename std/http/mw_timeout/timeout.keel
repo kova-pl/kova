@@ -74,14 +74,15 @@ impl TimeoutRequest {
         return self.clock.now_ns()
     }
 
+    fn deadline_elapsed(self) -> bool {
+        return self.has_deadline && self.clock.now_ns() >= self.deadline_ns
+    }
+
     pub fn expired(self) -> bool {
-        if !self.has_deadline {
+        if !self.deadline_elapsed() {
             return false
         }
-        if self.clock.now_ns() < self.deadline_ns {
-            return false
-        }
-        let _ = self.token.cancel(TIMEOUT_CANCEL_REASON)
+        let _ = self.observe_cancellation(true)
         return true
     }
 
@@ -91,7 +92,7 @@ impl TimeoutRequest {
         }
         let now_ns = self.clock.now_ns()
         if now_ns >= self.deadline_ns {
-            let _ = self.token.cancel(TIMEOUT_CANCEL_REASON)
+            let _ = self.observe_cancellation(true)
             return 0
         }
         if now_ns < 0 && self.deadline_ns > 9223372036854775807 + now_ns {
@@ -100,31 +101,30 @@ impl TimeoutRequest {
         return self.deadline_ns - now_ns
     }
 
-    fn observe_cancellation(self) -> Option[i64] {
+    // The clock sample can itself trigger cancellation. Read the cancellation
+    // sources after the sample and before publishing a timeout reason.
+    fn observe_cancellation(self, elapsed: bool) -> Option[i64] {
         if let Some(reason) = self.token.canceled_reason() {
             return Some(reason)
         }
         if let Some(reason) = self.caller.canceled_reason() {
             let _ = self.token.cancel(reason)
-            return Some(reason)
-        }
-        if is_canceled() {
+        } else if is_canceled() {
             let _ = self.token.cancel(AMBIENT_CANCEL_REASON)
-            return Some(AMBIENT_CANCEL_REASON)
+        } else if elapsed {
+            let _ = self.token.cancel(TIMEOUT_CANCEL_REASON)
+        } else {
+            return None
         }
-        if self.expired() {
-            return Some(TIMEOUT_CANCEL_REASON)
-        }
-        return None
+        return self.token.canceled_reason()
     }
 
     pub fn is_canceled(self) -> bool {
-        return self.observe_cancellation() != None
+        return self.canceled_reason() != None
     }
 
     pub fn canceled_reason(self) -> Option[i64] {
-        let _ = self.observe_cancellation()
-        return self.token.canceled_reason()
+        return self.observe_cancellation(self.deadline_elapsed())
     }
 
     // The middleware owns the token. Background work must not retain this copy
@@ -134,7 +134,7 @@ impl TimeoutRequest {
     }
 
     pub fn cancel(self, reason: i64) -> bool {
-        let _ = self.observe_cancellation()
+        let _ = self.canceled_reason()
         return self.token.cancel(reason)
     }
 }
