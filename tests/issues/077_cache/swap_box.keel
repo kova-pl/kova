@@ -1,0 +1,166 @@
+package std.mem
+
+import std.collections.cmap.{SwapBox}
+import std.err.{isolate}
+import std.mem.{MutIsland}
+import std.sync.{Completion, SyncErr}
+import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
+import std.testing.{TestDomain}
+import std.text.{contains}
+
+pub struct Snapshot {
+    pub generation: i64,
+    pub check: i64,
+}
+
+fn snapshot(generation: i64) -> Snapshot {
+    return Snapshot { generation: generation, check: -generation }
+}
+
+test "retained frozen snapshots outlive publication and cell destruction" {
+    let domain = TestDomain.create(77)
+    defer domain.destroy()
+    let initial = MutIsland[Snapshot].create(65536, snapshot(1))
+    let box = SwapBox[Snapshot].from_frozen(initial.freeze())
+    let retained = box.load_frozen()
+    let next = MutIsland[Snapshot].create(65536, snapshot(2))
+    let previous = box.swap_frozen(next.freeze())
+    assert_eq(previous.root().generation, 1)
+    previous.destroy()
+    assert_eq(box.load().generation, 2)
+    box.destroy()
+    assert_eq(retained.root().generation, 1)
+    retained.destroy()
+    assert(domain.audit())
+}
+
+test "concurrent snapshot readers see complete monotonic generations" {
+    let domain = TestDomain.create(78)
+    defer domain.destroy()
+    let box = SwapBox[Snapshot].create(snapshot(0))
+    let start = Completion.create()
+    let done = Completion.create()
+    let tasks = TaskMgr.isolated(4, 8)
+    let mut reader = 0
+    while reader < 3 {
+        let spawned = tasks.spawn(move || {
+            assert(match start.wait() { Ok(_) => true, Err(_) => false })
+            let mut previous = 0
+            let mut reads = 0
+            while previous < 600 || reads < 1000 {
+                let value = box.load()
+                assert_eq(value.check, 0 - value.generation)
+                assert(value.generation >= previous)
+                previous = value.generation
+                reads += 1
+            }
+            assert(match done.wait() { Ok(_) => true, Err(_) => false })
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        reader += 1
+    }
+    let spawned = tasks.spawn(move || {
+        start.complete()
+        let mut generation = 1
+        while generation <= 600 {
+            assert_eq(box.swap(snapshot(generation)).generation, generation - 1)
+            generation += 1
+        }
+        done.complete()
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+    done.destroy()
+    start.destroy()
+    assert_eq(box.load().generation, 600)
+    box.destroy()
+    assert(domain.audit())
+}
+
+pub struct Settings {
+    pub label: String,
+}
+
+test "retained snapshots keep island-owned buffers alive" {
+    let domain = TestDomain.create(79)
+    defer domain.destroy()
+    let island = MutIsland[Settings].create(65536, Settings { label: "" })
+    island.with_mut(|root: ref mut Settings| -> void {
+        root.label = "label stored in the " ++ "frozen settings island"
+    })
+    let box = SwapBox[Settings].from_frozen(island.freeze())
+    let retained = box.load_frozen()
+    box.destroy()
+    let matches = retained.with_ref(|root: ref Settings| -> bool {
+        return root.label == "label stored in the frozen settings island"
+    })
+    assert(matches)
+    retained.destroy()
+    assert(domain.audit())
+}
+
+test "a canceled swap releases its unpublished frozen island" {
+    let domain = TestDomain.create(80)
+    defer domain.destroy()
+    assert(domain.track_alloc("island"))
+    defer domain.stop_tracking()
+    let box = SwapBox[Snapshot].create(snapshot(1))
+    let tasks = TaskMgr.isolated(2, 4)
+    let spawned = tasks.spawn(move || {
+        cancel_current()
+        assert(is_canceled())
+        let attempted = isolate(|| -> i64 {
+            let next = MutIsland[Snapshot].create(65536, snapshot(2))
+            let previous = box.swap_frozen(next.freeze())
+            previous.destroy()
+            return 0
+        })
+        assert(match attempted { Err(_) => true, Ok(_) => false })
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+    assert_eq(box.load().generation, 1)
+    box.destroy()
+    let audit = domain.audit_json()
+    assert_msg(contains(audit, "\"clean\":true"), audit)
+}
+
+test "a reader of the new snapshot does not delay retired reclamation" {
+    let box = SwapBox[Snapshot].create(snapshot(1))
+    defer box.destroy()
+    let reclaimed = Completion.create()
+    defer reclaimed.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+
+    // Hold participation across publication at the same points as load().
+    let old_slot = box.pin()
+    let mut old_pinned = true
+    defer {
+        if old_pinned { box.unpin(old_slot) }
+    }
+    let spawned = tasks.spawn(move || {
+        assert_eq(box.swap(snapshot(2)).generation, 1)
+        reclaimed.complete()
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    let until = monotonic_now_ns() + 10000000000
+    while box.load().generation != 2 {
+        assert_msg(monotonic_now_ns() < until, "new snapshot was not published")
+    }
+    let new_slot = box.pin()
+    defer box.unpin(new_slot)
+    assert(match reclaimed.wait_until(monotonic_now_ns() + 1000000) {
+        Err(SyncErr.TimedOut) => true,
+        _ => false,
+    })
+    box.unpin(old_slot)
+    old_pinned = false
+
+    assert_msg(match reclaimed.wait_until(until) { Ok(_) => true, Err(_) => false },
+               "new reader blocked retired reclamation")
+    assert(tasks.join(until))
+    assert_eq(box.load().generation, 2)
+}

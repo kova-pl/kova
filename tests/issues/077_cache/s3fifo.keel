@@ -1,0 +1,244 @@
+package issue_077_s3fifo
+
+import std.cache.s3fifo.{S3FifoCache}
+import std.collections.{HashKey, Vec}
+import std.err.{isolate}
+import std.rand.{Rng}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn unit_weight(_key: i64, _value: i64) -> u32 { return 1 }
+fn byte_weight(_key: i64, value: i64) -> u32 { return value as u32 }
+
+fn count_hit(value: Option[i64]) -> i64 {
+    return match value { Some(_) => 1, None => 0 }
+}
+
+fn s3fifo_touch(cache: S3FifoCache[i64, i64], key: i64) -> i64 {
+    if let Some(_) = cache.get(key) { return 1 }
+    let _ = cache.get_or_insert(key, key)
+    return 0
+}
+
+// Plain LRU reference policy over the same trace and entry budget.
+fn lru_touch(lru: Vec[i64], key: i64, capacity: i64) -> i64 {
+    let mut i = 0
+    while i < lru.len() {
+        if lru.index_get(i) == key {
+            let _ = lru.remove(i)
+            lru.push(key)
+            return 1
+        }
+        i += 1
+    }
+    if lru.len() == capacity { let _ = lru.remove(0) }
+    lru.push(key)
+    return 0
+}
+
+test "BatchScan and skewed mixed traffic retain more hot hits than plain LRU" {
+    let capacity = 100
+    let cache = S3FifoCache[i64, i64].create(capacity, capacity, unit_weight)
+    defer cache.destroy()
+    let lru = Vec[i64].create()
+    defer lru.destroy()
+    let mut key = 0
+    while key < 40 {
+        let _ = cache.get_or_insert(key, key)
+        let _ = cache.get(key)
+        let _ = cache.get(key)
+        let _ = lru_touch(lru, key, capacity)
+        key += 1
+    }
+
+    let mut scan_hits = 0
+    let mut lru_scan_hits = 0
+    let mut mixed_hits = 0
+    let mut lru_mixed_hits = 0
+    let mut rng = Rng.seeded(77)
+    let mut zipf_total = 0
+    key = 1
+    while key <= 40 {
+        zipf_total += 1000 / key
+        key += 1
+    }
+    let mut round = 0
+    while round < 10 {
+        let mut scan = 0
+        while scan < 300 {
+            let cold = 1000 + round * 300 + scan
+            let _ = cache.get_or_insert(cold, cold)
+            let _ = lru_touch(lru, cold, capacity)
+            scan += 1
+        }
+        let mut hot = 0
+        while hot < 40 {
+            scan_hits += s3fifo_touch(cache, hot)
+            lru_scan_hits += lru_touch(lru, hot, capacity)
+            hot += 1
+        }
+
+        // Sample the 40 hot keys with probability proportional to 1 / rank.
+        let mut mixed = 0
+        while mixed < 300 {
+            let mut ticket = (rng.next_u64() % (zipf_total as u64)) as i64
+            let mut rank = 1
+            while ticket >= 1000 / rank {
+                ticket -= 1000 / rank
+                rank += 1
+            }
+            let selected = rank - 1
+            let cold = 10000 + round * 300 + mixed
+            let _ = cache.get_or_insert(cold, cold)
+            let _ = lru_touch(lru, cold, capacity)
+            mixed_hits += s3fifo_touch(cache, selected)
+            lru_mixed_hits += lru_touch(lru, selected, capacity)
+            mixed += 1
+        }
+        round += 1
+    }
+    assert_eq(scan_hits, 400)
+    assert_eq(lru_scan_hits, 0)
+    assert(mixed_hits > lru_mixed_hits)
+}
+
+test "weighted admission respects both caps and bypasses oversized entries" {
+    let cache = S3FifoCache[i64, i64].create(100, 4, byte_weight)
+    defer cache.destroy()
+    assert_eq(cache.get_or_insert(0, 75), 75)
+    assert_eq(cache.usage().bytes, 75)
+    assert_eq(cache.get_or_insert(1, 101), 101)
+    assert_eq(count_hit(cache.get(1)), 0)
+    assert_eq(cache.usage().bytes, 75)
+
+    let mut key = 2
+    while key < 90 {
+        let weight = if key < 30 { 1 } else { 11 + key % 44 }
+        assert_eq(cache.get_or_insert(key, weight), weight)
+        assert(cache.usage().entries <= 4)
+        assert(cache.usage().bytes <= 100)
+        key += 1
+    }
+    let mut resident = 0
+    let mut total = 0
+    key = 0
+    while key < 90 {
+        if let Some(value) = cache.get(key) {
+            resident += 1
+            total += value
+        }
+        key += 1
+    }
+    assert_eq(cache.usage().entries, resident)
+    assert_eq(cache.usage().bytes, total)
+
+    let disabled = S3FifoCache[i64, i64].create(100, 0, byte_weight)
+    defer disabled.destroy()
+    assert_eq(disabled.get_or_insert(0, 1), 1)
+    assert_eq(disabled.usage().entries, 0)
+}
+
+test "a Small eviction records a hash and admits a returning key to Main" {
+    let cache = S3FifoCache[i64, i64].create(3, 3, unit_weight)
+    defer cache.destroy()
+    let mut key = 1
+    while key <= 4 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
+    }
+    assert_eq(count_hit(cache.get(1)), 0)
+    let _ = cache.get_or_insert(1, 1)
+    while key < 40 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
+    }
+    assert_eq(cache.get(1) orelse -1, 1)
+}
+
+test "concurrent admissions maintain one byte and entry budget across shards" {
+    let cache = S3FifoCache[i64, i64].create(150, 12, byte_weight)
+    let tasks = TaskMgr.isolated(4, 8)
+    let mut worker = 0
+    while worker < 4 {
+        let start = worker * 100
+        let spawned = tasks.spawn(move || {
+            let mut key = start
+            while key < start + 100 {
+                let value = 1 + key % 35
+                assert_eq(cache.get_or_insert(key, value), value)
+                let usage = cache.usage()
+                assert(usage.entries <= 12 && usage.bytes <= 150)
+                key += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        worker += 1
+    }
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+
+    let mut entries = 0
+    let mut bytes = 0
+    let mut key = 0
+    while key < 400 {
+        if let Some(value) = cache.get(key) {
+            entries += 1
+            bytes += value
+        }
+        key += 1
+    }
+    let usage = cache.usage()
+    assert_eq(usage.entries, entries)
+    assert_eq(usage.bytes, bytes)
+    cache.destroy()
+}
+
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+pub struct SameShardKey { id: i64 }
+
+impl HashKey for SameShardKey {
+    pub fn hash(self) -> i64 { return 0 }
+    pub fn equal(self, other: SameShardKey) -> bool { return self.id == other.id }
+}
+
+fn same_shard_weight(_key: SameShardKey, _value: i64) -> u32 { return 1 }
+
+fn fail_admission(cache: S3FifoCache[SameShardKey, i64], key: SameShardKey, fail_after: i64) -> void {
+    let attempted = isolate(|| -> i64 {
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return cache.get_or_insert(key, key.id)
+    })
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert(match attempted { Err(_) => true, Ok(_) => false })
+}
+
+test "resident allocation failure leaves no phantom entry and permits retry" {
+    let cache = S3FifoCache[SameShardKey, i64].create(1, 1, same_shard_weight)
+    defer cache.destroy()
+    let first = SameShardKey { id: 1 }
+    let second = SameShardKey { id: 2 }
+
+    // Allow the key-slot allocation, then fail the first resident allocation.
+    fail_admission(cache, first, 1)
+    assert_eq(cache.usage().entries, 0)
+    assert_eq(cache.usage().bytes, 0)
+    assert_eq(count_hit(cache.get(first)), 0)
+    assert_eq(cache.get_or_insert(first, 1), 1)
+
+    // Both the ghost record and the resident reservation can grow before
+    // eviction. A failure in either allocation must preserve the old entry.
+    fail_admission(cache, second, 0)
+    fail_admission(cache, second, 1)
+    assert_eq(cache.usage().entries, 1)
+    assert_eq(cache.usage().bytes, 1)
+    assert_eq(count_hit(cache.get(second)), 0)
+    assert_eq(cache.get(first) orelse -1, 1)
+    assert_eq(cache.get_or_insert(second, 2), 2)
+    assert_eq(count_hit(cache.get(first)), 0)
+    assert_eq(cache.get(second) orelse -1, 2)
+    assert_eq(cache.usage().entries, 1)
+    assert_eq(cache.usage().bytes, 1)
+}

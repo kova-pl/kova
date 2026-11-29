@@ -1,0 +1,131 @@
+//! Atomic publication of immutable frozen-island snapshots.
+
+package std.mem
+
+import std.mem.{FrozenIsland, MutIsland, __alloc_state, __free_state}
+import std.sync.{CoMutex}
+
+// These C functions take pointers to naturally aligned native i64 words.
+// The state allocation ABI represents their addresses as machine words.
+@no_suspend extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+extern "c" fn keel_coro_yield() -> void
+
+const SWAP_SEQ_CST: i32 = 4
+const SWAP_ROOT_BUDGET: i64 = 65536
+
+// Copies share the cell. Destroy it once after all loads and swaps finish.
+// load() copies a ModeCrossing root without island-owned buffers.
+// Use load_frozen() to keep an island alive across a later swap.
+pub struct SwapBox[T] {
+    words: i64,
+    writers: CoMutex,
+}
+
+impl[T] SwapBox[T] {
+    pub fn create(initial: T) -> SwapBox[T] {
+        let island = MutIsland[T].create(SWAP_ROOT_BUDGET + sizeof[T](), initial)
+        return SwapBox[T].from_frozen(island.freeze())
+    }
+
+    pub fn from_frozen(move initial: FrozenIsland[T]) -> SwapBox[T] {
+        // Active epoch, followed by two slots of (island handle, reader count).
+        let words = __alloc_state(40)
+        assert_msg(words != 0, "could not allocate SwapBox")
+        let FrozenIsland { handle: handle } = move initial
+        unsafe {
+            ptr_store[*mut void](words + 8, 0, handle)
+            keel_atomic_i64_store(words as usize, 0, SWAP_SEQ_CST)
+            keel_atomic_i64_store((words + 16) as usize, 0, SWAP_SEQ_CST)
+            keel_atomic_i64_store((words + 32) as usize, 0, SWAP_SEQ_CST)
+        }
+        return SwapBox[T] { words: words, writers: CoMutex.create() }
+    }
+
+    @no_suspend fn active_epoch(self) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
+    }
+
+    @no_suspend fn slot(self, epoch: i64) -> i64 {
+        return self.words + 8 + epoch * 16
+    }
+
+    @no_suspend fn pin(self) -> i64 {
+        while true {
+            let epoch = self.active_epoch()
+            let slot = self.slot(epoch)
+            unsafe { keel_atomic_i64_fetch_add((slot + 8) as usize, 1, SWAP_SEQ_CST) }
+            // Validate after registering. If the epoch cycled back, this
+            // pins its current publication. No handle is read before this check.
+            if self.active_epoch() == epoch { return slot }
+            self.unpin(slot)
+        }
+        return 0
+    }
+
+    @no_suspend fn unpin(self, slot: i64) -> void {
+        unsafe { keel_atomic_i64_fetch_add((slot + 8) as usize, -1, SWAP_SEQ_CST) }
+    }
+
+    pub fn load(self) -> T {
+        let slot = self.pin()
+        defer self.unpin(slot)
+        let handle = unsafe { ptr_load[*mut void](slot, 0) }
+        // The reader pin keeps the cell's reference alive. Destructuring
+        // ends this temporary view without releasing that reference.
+        let island = FrozenIsland[T] { handle: handle }
+        let root = island.root()
+        let FrozenIsland { handle: _ } = move island
+        return root
+    }
+
+    // Owning read. Release the returned island when finished with it.
+    pub fn load_frozen(self) -> FrozenIsland[T] {
+        let slot = self.pin()
+        defer self.unpin(slot)
+        let island = unsafe { ptr_load[*mut void](slot, 0) }
+        return FrozenIsland[T] { handle: unsafe { keel_island_retain_frozen(island) } }
+    }
+
+    pub fn swap(self, next: T) -> T {
+        let island = MutIsland[T].create(SWAP_ROOT_BUDGET + sizeof[T](), next)
+        let previous = self.swap_frozen(island.freeze())
+        defer previous.destroy()
+        return previous.root()
+    }
+
+    // Publish immediately, then wait for readers of the retired epoch
+    // before transferring ownership of its island.
+    pub fn swap_frozen(self, move next: FrozenIsland[T]) -> FrozenIsland[T] {
+        let FrozenIsland { handle: next_handle } = move next
+        let mut published = false
+        defer {
+            if !published { unsafe { keel_island_release_frozen(next_handle) } }
+        }
+        self.writers.lock()
+        defer self.writers.unlock()
+        let epoch = self.active_epoch()
+        let previous = self.slot(epoch)
+        let next_epoch = 1 - epoch
+        unsafe {
+            ptr_store[*mut void](self.slot(next_epoch), 0, next_handle)
+            keel_atomic_i64_store(self.words as usize, next_epoch, SWAP_SEQ_CST)
+        }
+        published = true
+        // Serialize writers through the drain so a slot cannot be reused
+        // until readers of its old publication have finished.
+        while unsafe { keel_atomic_i64_load((previous + 8) as usize, SWAP_SEQ_CST) } != 0 {
+            unsafe { keel_coro_yield() }
+        }
+        return FrozenIsland[T] { handle: unsafe { ptr_load[*mut void](previous, 0) } }
+    }
+
+    pub fn destroy(self) -> void {
+        let slot = self.slot(self.active_epoch())
+        let island = unsafe { ptr_load[*mut void](slot, 0) }
+        unsafe { keel_island_release_frozen(island) }
+        __free_state(self.words)
+        self.writers.destroy()
+    }
+}

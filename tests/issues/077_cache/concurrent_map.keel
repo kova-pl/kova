@@ -1,0 +1,138 @@
+package issue_077_concurrent_map
+
+import std.collections.{HashKey}
+import std.collections.cmap.{ConcurrentMap}
+import std.err.{isolate}
+import std.sync.{Completion, SyncErr}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+pub struct CollisionKey { id: i64 }
+
+impl HashKey for CollisionKey {
+    pub fn hash(self) -> i64 { return 0 }
+    pub fn equal(self, other: CollisionKey) -> bool { return self.id == other.id }
+}
+
+test "upsert and retain re-enter the same shard, including full hash collisions" {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    let first = CollisionKey { id: 1 }
+    let second = CollisionKey { id: 2 }
+    let third = CollisionKey { id: 3 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let _ = map.insert(third, 30)
+    let updated = map.upsert_with(first, move |old: Option[i64]| -> i64 {
+        assert_eq(map.get_cloned(second) orelse -1, 20)
+        let _ = map.insert(third, 31)
+        return (old orelse 0) + 1
+    })
+    assert_eq(updated, 11)
+    map.retain(move |key: CollisionKey, value: i64| -> bool {
+        if key.id == 1 {
+            assert_eq(map.remove(second) orelse -1, 20)
+            let _ = map.insert(first, value + 1)
+        }
+        return false
+    })
+    assert_eq(map.get_cloned(first) orelse -1, 12)
+    assert(match map.get_cloned(second) { None => true, Some(_) => false })
+    assert(match map.get_cloned(third) { None => true, Some(_) => false })
+    assert_eq(map.remove(first) orelse -1, 12)
+}
+
+fn increment(old: Option[i64]) -> i64 { return (old orelse 0) + 1 }
+
+test "contended upserts preserve all increments across workers" {
+    let map = ConcurrentMap[i64, i64].create()
+    defer map.destroy()
+    let tasks = TaskMgr.isolated(4, 16)
+    defer tasks.destroy()
+    let mut worker = 0
+    while worker < 8 {
+        let key = worker + 1
+        let spawned = tasks.spawn(move || {
+            let mut i = 0
+            while i < 200 {
+                let _ = map.upsert_with(0, increment)
+                let _ = map.upsert_with(key, increment)
+                i += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        worker += 1
+    }
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    assert_eq(map.get_cloned(0) orelse -1, 1600)
+    let mut key = 1
+    while key <= 8 {
+        assert_eq(map.get_cloned(key) orelse -1, 200)
+        key += 1
+    }
+}
+
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+fn keep_all(_key: CollisionKey, _value: i64) -> bool { return true }
+
+test "retain destroys its partial snapshot when collision copying runs out of memory" {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    let first = CollisionKey { id: 1 }
+    let second = CollisionKey { id: 2 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let handles = unsafe { keel_rt_audit_live_handles() }
+
+    let attempted = isolate(|| -> i64 {
+        // The snapshot has room for one bucket head. Fail growth when it
+        // copies the second record from the same bucket.
+        unsafe { keel_rt_audit_oom_arm(2) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        map.retain(keep_all)
+        return 0
+    })
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert(match attempted { Err(_) => true, Ok(_) => false })
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    map.retain(keep_all)
+    assert_eq(map.get_cloned(first) orelse -1, 10)
+    assert_eq(map.get_cloned(second) orelse -1, 20)
+}
+
+test "upsert returns its callback result without publishing after a canceled wait" {
+    let map = ConcurrentMap[i64, i64].with_shards(1)
+    defer map.destroy()
+    let _ = map.insert(1, 10)
+    let started = Completion.create()
+    defer started.destroy()
+    let blocked = Completion.create()
+    defer blocked.destroy()
+    let returned = Completion.create()
+    defer returned.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let scope = TaskScope.create(tasks, 0)
+    defer scope.destroy()
+
+    let spawned = scope.spawn(move || {
+        let value = map.upsert_with(1, |old: Option[i64]| -> i64 {
+            started.complete()
+            assert(match blocked.wait() { Err(SyncErr.Canceled) => true, _ => false })
+            return (old orelse 0) + 1
+        })
+        assert_eq(value, 11)
+        returned.complete()
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    let until = monotonic_now_ns() + 10000000000
+    assert(match started.wait_until(until) { Ok(_) => true, Err(_) => false })
+    scope.cancel()
+    assert(match returned.wait_until(until) { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(until))
+    assert_eq(map.get_cloned(1) orelse -1, 10)
+    assert_eq(map.upsert_with(1, increment), 11)
+}

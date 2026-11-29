@@ -1,0 +1,65 @@
+//! Per-key load coalescing and cancellation.
+
+package std.collections
+
+import std.collections.{Vec}
+import std.sync.{Completion}
+
+pub enum CacheLoadErr {
+    Failed(String),
+    Canceled,
+    Aborted,
+}
+
+enum FlightOutcome[V] {
+    Pending,
+    Value(V),
+    Error(CacheLoadErr),
+}
+
+impl[V] FlightOutcome[V] {
+    fn result(self) -> Result[V, CacheLoadErr] {
+        return match self {
+            FlightOutcome.Pending => Err(CacheLoadErr.Aborted),
+            FlightOutcome.Value(value) => Ok(value),
+            FlightOutcome.Error(error) => Err(error),
+        }
+    }
+}
+
+struct CacheFlightState[V] {
+    users: i64,
+    outcome: FlightOutcome[V],
+}
+
+struct CacheFlight[V] {
+    signal: Completion,
+    state: Vec[CacheFlightState[V]],
+}
+
+impl[V] CacheFlight[V] {
+    fn try_create() -> Option[CacheFlight[V]] {
+        let state = Vec[CacheFlightState[V]].try_owned_with_capacity(1) orelse { return None }
+        let signal = Completion.try_create() orelse {
+            state.destroy()
+            return None
+        }
+        state.push(CacheFlightState[V] { users: 1, outcome: FlightOutcome[V].Pending })
+        return Some(CacheFlight[V] { signal: signal, state: state })
+    }
+
+    // After registration, the shard gate serializes state and reference
+    // counts. Only the last caller can destroy the completion.
+    fn leave(self) -> void {
+        let mut state = self.state.index_get(0)
+        if state.users == 1 {
+            let signal = self.signal
+            let cell = self.state
+            signal.destroy()
+            cell.destroy()
+        } else {
+            state.users -= 1
+            let _ = self.state.set(0, state)
+        }
+    }
+}
