@@ -73,12 +73,23 @@ fn json_recipe_type(st: CompilerState, ty: i64, direction: i64) -> bool {
     let element = json_vec_element(st, ty)
     if element >= 0 { return json_recipe_type(st, element, direction) }
     if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return true }
+    if wire_is_nominal(st, ty) && str_eq(wire_decoder(st, ty), "") && wire_derived_json(st, ty) { return true }
     return wire_is_nominal(st, ty) && aggregate_arguments(st, ty) == 0 &&
         has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json")
 }
 
 fn json_wire_keys(st: CompilerState, owner: i64, direction: i64, keys: i64, depth: i64) -> bool {
     if depth >= 64 { return false }
+    if metadata_declaration(st, ivec_get(aggregate_entry(st, owner), 0)) {
+        let indices = wire_member_indices(st, owner, direction)
+        let count = svec_len(member_names(st, owner))
+        if ivec_len(indices) != count { return false }
+        let mut i = 0
+        while i < ivec_len(indices) {
+            if !meta_field_is_pub(st, owner, ivec_get(indices, i)) { return false }
+            i += 1
+        }
+    }
     let mut i = 0
     while i < svec_len(member_names(st, owner)) {
         let member = wire_member(st, owner, i, direction)
@@ -86,7 +97,7 @@ fn json_wire_keys(st: CompilerState, owner: i64, direction: i64, keys: i64, dept
             if member.flatten {
                 if !is_struct_type(st, member.ty) || wire_transparent(st, member.ty) ||
                     member.sensitive || !str_eq(member.decoder, "") || !str_eq(wire_decoder(st, member.ty), "") ||
-                    !has_derive_recipe(st, ivec_get(aggregate_entry(st, member.ty), 0) - 1, "Json") ||
+                    !wire_derived_json(st, member.ty) ||
                     !json_wire_keys(st, member.ty, direction, keys, depth + 1) { return false }
             } else {
                 if pattern_keys_have(keys, member.wire_name) { return false }
@@ -467,11 +478,9 @@ fn json_read_enum(st: CompilerState, ty: i64, name: String, out: i64) {
         buf_push_str(out, ")\n}\n")
         tag += 1
     }
-    if wire_sensitive_type(st, ty) {
-        buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant") ++ ")\n")
-    } else {
-        buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant ") ++ " ++ tag)\n")
-    }
+    // A sensitive parent field can wrap an ordinary enum, and the reader has
+    // no sensitivity context here. Never echo the supplied tag.
+    buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant") ++ ")\n")
 }
 
 fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, body: i64, methods: i64) {
