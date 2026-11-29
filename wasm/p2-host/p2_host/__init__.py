@@ -12,12 +12,14 @@ finally:
 
 from .cli import Cli, CliConfig
 from .clocks import Clocks
+from .filesystem import Filesystem
 from .io import Io
 
 
 class Host(HostState):
-    def __init__(self, *, grant, manifest=None, auditor=None, cli=None):
+    def __init__(self, *, grant, manifest=None, auditor=None, cli=None, preopens=()):
         super().__init__(grant=grant, manifest=manifest, auditor=auditor)
         self.io = Io(self)
         self.cli = Cli(self, cli if cli is not None else CliConfig())
         self.clocks = Clocks(self.io)
+        self.fs = Filesystem(self, preopens)
