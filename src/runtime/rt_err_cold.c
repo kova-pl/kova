@@ -162,12 +162,13 @@ static cold_err_packet_t* cold_err_owner(cold_err_packet_t* packet) {
 }
 
 #if !defined(KEEL_WASM_MINIMAL)
-static KEEL_RT_ATOMIC(int64_t) cold_err_test_fail;
+static KEEL_RT_ATOMIC(uint64_t) cold_err_test_fail;
 static KEEL_RT_ATOMIC(int64_t) cold_err_test_failures;
 
 void keel_cold_err_test_fail_alloc(int64_t fail_after_allocs) {
     keel_rt_atomic_store(&cold_err_test_failures, 0, memory_order_relaxed);
-    keel_rt_atomic_store(&cold_err_test_fail, fail_after_allocs + 1, memory_order_release);
+    uint64_t state = fail_after_allocs < 0 ? 0 : (uint64_t)fail_after_allocs + 1;
+    keel_rt_atomic_store(&cold_err_test_fail, state, memory_order_release);
 }
 
 int64_t keel_cold_err_test_alloc_failures(void) {
@@ -175,7 +176,7 @@ int64_t keel_cold_err_test_alloc_failures(void) {
 }
 
 static bool cold_err_test_allow_alloc(void) {
-    int64_t state = keel_rt_atomic_load(&cold_err_test_fail, memory_order_relaxed);
+    uint64_t state = keel_rt_atomic_load(&cold_err_test_fail, memory_order_relaxed);
     while (state > 0) {
         if (keel_rt_atomic_cas_weak(&cold_err_test_fail, &state, state - 1,
                                     memory_order_acq_rel, memory_order_relaxed)) {

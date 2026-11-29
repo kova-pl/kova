@@ -441,6 +441,35 @@ struct ColdGuardFaultScene {
     keel_cold_err_t right;
 };
 
+int64_t allocate_cold_error(void*) {
+    auto error = keel_cold_err_new("COUNTER", "allocation counter", 0);
+    keel_cold_err_free(error);
+    return 1;
+}
+
+void test_cold_error_allocation_counter() {
+    const int64_t limits[] = {INT64_MAX, INT64_MAX - 1, INT64_MIN, -1};
+    for (auto limit : limits) {
+        keel_cold_err_test_fail_alloc(limit);
+        allocate_cold_error(nullptr);
+        allocate_cold_error(nullptr);
+        check(keel_cold_err_test_alloc_failures() == 0,
+              "large and disabled allocation counters allow allocations without overflow");
+    }
+    for (int64_t limit = 0; limit <= 1; ++limit) {
+        keel_cold_err_test_fail_alloc(limit);
+        if (limit) allocate_cold_error(nullptr);
+        int64_t trapped = 0;
+        keel_rt_trap_try_call(allocate_cold_error, nullptr, nullptr, nullptr, &trapped);
+        check(trapped == 1 && keel_cold_err_test_alloc_failures() == 1,
+              "allocation countdown still injects exactly the requested failure");
+        allocate_cold_error(nullptr);
+        check(keel_cold_err_test_alloc_failures() == 1, "allocation failures are one-shot");
+    }
+    keel_cold_err_test_fail_alloc(-1);
+    check(keel_cold_err_live_count() == 0, "counter boundary tests release every packet");
+}
+
 void test_cold_error_guard_aggregate_transfer() {
     // Dedicated blocks make an early free visible to ASan, even with slab reuse.
     const std::string message(512, 'g');
@@ -1101,6 +1130,7 @@ int main() {
     test_german_text();
     test_collection_versions_and_pins();
     test_cold_error_packet();
+    test_cold_error_allocation_counter();
     test_cold_error_guard_aggregate_transfer();
     test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
