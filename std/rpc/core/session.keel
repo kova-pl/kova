@@ -27,7 +27,7 @@ extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 const RPC_READ_CHUNK_BYTES: i64 = 4096
-const RPC_FIRST_WRITE_WAIT_NS: i64 = 50000000
+const RPC_REPLY_WRITE_POLL_NS: i64 = 1000000
 
 const RPC_CALL_WAITING: i64 = 0
 const RPC_CALL_RESPONSE: i64 = 1
@@ -1419,6 +1419,11 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
         None => { return },
     }
     using let writer = move write_half
+    let write_waiter = Completion.try_create() orelse {
+        server_stop_transport(address, RpcError.OutOfMemory, scope)
+        return
+    }
+    defer write_waiter.destroy()
     while true {
         let sequence = match outbox.recv() {
             Ok(value) => value,
@@ -1450,7 +1455,6 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                 let mut offset = 0
                 let mut failed = false
                 while offset < data.len() {
-                    let mut wait_until = 0
                     if deadline_ns != 0 {
                         let now = monotonic_now_ns()
                         if now >= deadline_ns {
@@ -1467,9 +1471,6 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             deadline_ns = 0
                             continue
                         }
-                        // A shield supplies the reactor's write deadline. Bound
-                        // each wait so session cancellation is checked between waits.
-                        wait_until = now + min_i64(deadline_ns - now, RPC_FIRST_WRITE_WAIT_NS)
                     }
                     let total = data.len()
                     let chunk = if offset == 0 {
@@ -1480,23 +1481,20 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             break
                         }
                     }
-                    let result = if wait_until == 0 {
+                    let result = if deadline_ns == 0 {
                         writer.send_bytes(chunk)
                     } else {
                         if is_canceled() {
                             failed = true
                             break
                         }
-                        let remaining = wait_until - monotonic_now_ns()
-                        if remaining <= 0 {
-                            continue
-                        }
-                        let previous = unsafe { keel_cancel_shield_enter(remaining as u64) }
-                        defer { unsafe { keel_cancel_shield_leave(previous) } }
-                        if monotonic_now_ns() >= deadline_ns {
-                            continue
-                        }
-                        writer.send_bytes(chunk)
+                        // An immediately expiring shield turns send_bytes into
+                        // one nonblocking attempt, so a writable wake cannot
+                        // bypass the deadline check above.
+                        let previous = unsafe { keel_cancel_shield_enter(0) }
+                        let attempted = writer.send_bytes(chunk)
+                        unsafe { keel_cancel_shield_leave(previous) }
+                        attempted
                     }
                     if offset > 0 {
                         chunk.destroy()
@@ -1504,8 +1502,22 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                     let sent = match result {
                         Ok(count) => count,
                         Err(error) => {
-                            if error == TcpHalfErr.IoFailed && wait_until != 0 &&
-                            monotonic_now_ns() >= wait_until {
+                            if error == TcpHalfErr.IoFailed && deadline_ns != 0 {
+                                let now = monotonic_now_ns()
+                                if now >= deadline_ns {
+                                    continue
+                                }
+                                let wait_ns = min_i64(
+                                    deadline_ns - now,
+                                    RPC_REPLY_WRITE_POLL_NS,
+                                )
+                                match write_waiter.wait_until(now + wait_ns) {
+                                    Err(SyncErr.Canceled) => {
+                                        failed = true
+                                        break
+                                    },
+                                    _ => {},
+                                }
                                 continue
                             }
                             failed = true
@@ -1517,8 +1529,16 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                         break
                     }
                     offset += sent
-                    // Once the first bytes are sent, complete this frame.
-                    deadline_ns = 0
+                    if deadline_ns != 0 {
+                        // The first send completed after expiry. A prefix may
+                        // already be on the wire, so retire the connection.
+                        if monotonic_now_ns() >= deadline_ns {
+                            failed = true
+                            break
+                        }
+                        // Once the first bytes are sent, complete this frame.
+                        deadline_ns = 0
+                    }
                 }
                 data.destroy()
                 if failed {
