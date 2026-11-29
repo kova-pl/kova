@@ -1,0 +1,509 @@
+//! Accept-Encoding negotiation and response eligibility for HTTP compression.
+
+package std.http.mw_compress
+
+import std.text
+
+const MWC_Q_MAX: i64 = 1000
+const MWC_Q_UNSET: i64 = -1
+
+pub const DEFAULT_MIN_BYTES: i64 = 1024
+pub const DEFAULT_MAX_INPUT_BYTES: i64 = 8388608
+pub const DEFAULT_MAX_OUTPUT_BYTES: i64 = 8388608
+pub const DEFAULT_MAX_MEMORY_BYTES: i64 = 16777216
+pub const DEFAULT_MAX_CHUNK_BYTES: i64 = 1048576
+pub const DEFAULT_MAX_WINDOW_BYTES: i64 = 32768
+
+pub enum ContentCoding {
+    Identity,
+    Gzip,
+    Deflate,
+}
+
+impl ContentCoding {
+    pub fn token(self) -> String {
+        return match self {
+            ContentCoding.Identity => "identity",
+            ContentCoding.Gzip => "gzip",
+            ContentCoding.Deflate => "deflate",
+        }
+    }
+}
+
+pub enum CompressError {
+    InvalidLimit,
+    NotAcceptable,
+    InputLimitExceeded,
+    MemoryLimitExceeded,
+    OutputLimitExceeded,
+    ChunkLimitExceeded,
+    AllocationFailed,
+    EncodeFailed,
+}
+
+pub struct CompressionLimits {
+    pub min_bytes: i64,
+    pub max_input_bytes: i64,
+    pub max_output_bytes: i64,
+    pub max_memory_bytes: i64,
+    pub max_chunk_bytes: i64,
+    pub max_window_bytes: i64,
+}
+
+// Both spellings are exported so callers can use the shorter policy name or
+// the full middleware configuration name.
+pub type CompressLimits = CompressionLimits
+pub type CompressConfig = CompressionLimits
+
+impl CompressionLimits {
+    pub fn new() -> CompressionLimits {
+        return CompressionLimits {
+            min_bytes: DEFAULT_MIN_BYTES,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+            max_window_bytes: DEFAULT_MAX_WINDOW_BYTES,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, CompressError] {
+        if self.min_bytes < 0 ||
+        self.max_input_bytes < 0 ||
+        self.max_output_bytes < 0 ||
+        self.max_memory_bytes < 0 ||
+        self.max_chunk_bytes < 0 ||
+        self.max_window_bytes < 0 ||
+        self.max_window_bytes > DEFAULT_MAX_WINDOW_BYTES {
+            return Err(CompressError.InvalidLimit)
+        }
+        return Ok(void)
+    }
+}
+
+struct MwcWeights {
+    gzip: i64,
+    deflate: i64,
+    identity: i64,
+    wildcard: i64,
+}
+
+fn mwc_weights() -> MwcWeights {
+    return MwcWeights {
+        gzip: MWC_Q_UNSET,
+        deflate: MWC_Q_UNSET,
+        identity: MWC_Q_UNSET,
+        wildcard: MWC_Q_UNSET,
+    }
+}
+
+fn mwc_fold(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn mwc_byte_at(text: String, index: i64) -> i64 {
+    return byte_at(text, index)
+}
+
+fn mwc_trim_ows(text: String) -> String {
+    let size = byte_len(text)
+    let mut start = 0
+    let mut end = size
+    while start < end && (mwc_byte_at(text, start) == 32 || mwc_byte_at(text, start) == 9) {
+        start += 1
+    }
+    while end > start && (mwc_byte_at(text, end - 1) == 32 || mwc_byte_at(text, end - 1) == 9) {
+        end -= 1
+    }
+    if start == 0 && end == size {
+        return text
+    }
+    return byte_slice(text, start, end)
+}
+
+fn mwc_ci_equal(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if mwc_fold(mwc_byte_at(left, index)) != mwc_fold(mwc_byte_at(right, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn mwc_ci_starts_with(text: String, prefix: String) -> bool {
+    let size = byte_len(prefix)
+    if size > byte_len(text) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if mwc_fold(mwc_byte_at(text, index)) != mwc_fold(mwc_byte_at(prefix, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn mwc_ci_ends_with(text: String, suffix: String) -> bool {
+    let suffix_size = byte_len(suffix)
+    let size = byte_len(text)
+    if suffix_size > size {
+        return false
+    }
+    let start = size - suffix_size
+    let mut index = 0
+    while index < suffix_size {
+        if mwc_fold(mwc_byte_at(text, start + index)) != mwc_fold(mwc_byte_at(suffix, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn mwc_raise(weight: i64, value: i64) -> i64 {
+    return if weight > value { weight } else { value }
+}
+
+fn mwc_q_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    return -1
+}
+
+// Parse an RFC 9110 qvalue into thousandths. Reject values outside 0..=1 and
+// fractions longer than three digits instead of rounding them silently.
+fn mwc_parse_q(text: String) -> Option[i64] {
+    let size = byte_len(text)
+    if size == 0 {
+        return None
+    }
+    let dot = find_byte_offset(text, ".", 0)
+    let whole_end = match dot {
+        Some(value) => value,
+        None => size,
+    }
+    let whole = byte_slice(text, 0, whole_end)
+    if whole != "0" && whole != "1" {
+        return None
+    }
+    if dot == None {
+        return Some(if whole == "1" { MWC_Q_MAX } else { 0 })
+    }
+    let fraction_start = whole_end + 1
+    let fraction_size = size - fraction_start
+    if fraction_size == 0 || fraction_size > 3 {
+        return None
+    }
+    let mut fraction = 0
+    let mut index = 0
+    while index < 3 {
+        fraction *= 10
+        if index < fraction_size {
+            let digit = mwc_q_digit(mwc_byte_at(text, fraction_start + index))
+            if digit < 0 {
+                return None
+            }
+            fraction += digit
+        }
+        index += 1
+    }
+    if whole == "1" {
+        if fraction != 0 {
+            return None
+        }
+        return Some(MWC_Q_MAX)
+    }
+    return Some(fraction)
+}
+
+fn mwc_parse_weight(parameters: String) -> Option[i64] {
+    let size = byte_len(parameters)
+    let mut offset = 0
+    let mut weight = MWC_Q_MAX
+    let mut found_q = false
+    while offset < size {
+        let end = find_byte_offset(parameters, ";", offset) orelse size
+        let parameter = mwc_trim_ows(byte_slice(parameters, offset, end))
+        if parameter != "" {
+            if found_q {
+                return None
+            }
+            let equals = find_byte_offset(parameter, "=", 0) orelse { return None }
+            let name = mwc_trim_ows(byte_slice(parameter, 0, equals))
+            if !mwc_ci_equal(name, "q") {
+                return None
+            }
+            let value = mwc_trim_ows(byte_slice(parameter, equals + 1, byte_len(parameter)))
+            weight = mwc_parse_q(value) orelse { return None }
+            found_q = true
+        }
+        offset = end + 1
+    }
+    return Some(weight)
+}
+
+fn mwc_observe_entry(mut weights: MwcWeights, entry: String) -> MwcWeights {
+    let text = mwc_trim_ows(entry)
+    if text == "" {
+        return weights
+    }
+    let semicolon = find_byte_offset(text, ";", 0) orelse byte_len(text)
+    let token = mwc_trim_ows(byte_slice(text, 0, semicolon))
+    if token == "" {
+        return weights
+    }
+    let parameters = if semicolon == byte_len(text) {
+        ""
+    } else {
+        byte_slice(text, semicolon + 1, byte_len(text))
+    }
+    let weight = mwc_parse_weight(parameters) orelse { return weights }
+    if token == "*" {
+        weights.wildcard = mwc_raise(weights.wildcard, weight)
+    } else if mwc_ci_equal(token, "gzip") || mwc_ci_equal(token, "x-gzip") {
+        weights.gzip = mwc_raise(weights.gzip, weight)
+    } else if mwc_ci_equal(token, "deflate") {
+        weights.deflate = mwc_raise(weights.deflate, weight)
+    } else if mwc_ci_equal(token, "identity") {
+        weights.identity = mwc_raise(weights.identity, weight)
+    }
+    return weights
+}
+
+fn mwc_observe_value(mut weights: MwcWeights, value: String) -> MwcWeights {
+    let size = byte_len(value)
+    let mut offset = 0
+    while offset <= size {
+        let end = find_byte_offset(value, ",", offset) orelse size
+        weights = mwc_observe_entry(weights, byte_slice(value, offset, end))
+        if end == size {
+            break
+        }
+        offset = end + 1
+    }
+    return weights
+}
+
+fn mwc_choose(weights: MwcWeights) -> Option[ContentCoding] {
+    let wildcard = weights.wildcard
+    let gzip = if weights.gzip != MWC_Q_UNSET {
+        weights.gzip
+    } else if wildcard != MWC_Q_UNSET {
+        wildcard
+    } else {
+        0
+    }
+    let deflate = if weights.deflate != MWC_Q_UNSET {
+        weights.deflate
+    } else if wildcard != MWC_Q_UNSET {
+        wildcard
+    } else {
+        0
+    }
+    let identity = if weights.identity != MWC_Q_UNSET {
+        weights.identity
+    } else if wildcard != MWC_Q_UNSET {
+        wildcard
+    } else {
+        MWC_Q_MAX
+    }
+    if gzip > 0 && gzip >= deflate && gzip >= identity {
+        return Some(ContentCoding.Gzip)
+    }
+    if deflate > 0 && deflate >= identity {
+        return Some(ContentCoding.Deflate)
+    }
+    if identity > 0 {
+        return Some(ContentCoding.Identity)
+    }
+    return None
+}
+
+pub fn negotiate(accept_encoding: String) -> Option[ContentCoding] {
+    return mwc_choose(mwc_observe_value(mwc_weights(), accept_encoding))
+}
+
+pub fn negotiate_headers(headers: String) -> Option[ContentCoding] {
+    let mut weights = mwc_weights()
+    let size = byte_len(headers)
+    let mut offset = 0
+    while offset < size {
+        let line_end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse size
+        if colon < line_end &&
+        mwc_ci_equal(byte_slice(headers, offset, colon), "accept-encoding") {
+            weights = mwc_observe_value(weights, mwc_trim_ows(
+                byte_slice(headers, colon + 1, line_end),
+            ),
+            )
+        }
+        if line_end == size {
+            break
+        }
+        offset = line_end + 2
+    }
+    return mwc_choose(weights)
+}
+
+pub fn negotiate_request(method: String, headers: String) -> Option[ContentCoding] {
+    if method == "HEAD" {
+        return Some(ContentCoding.Identity)
+    }
+    return negotiate_headers(headers)
+}
+
+pub fn status_allows_compression(status: i64) -> bool {
+    return status >= 200 && status != 204 && status != 205 && status != 206 && status != 304
+}
+
+pub fn content_type_is_compressible(content_type: String) -> bool {
+    let size = byte_len(content_type)
+    let semicolon = find_byte_offset(content_type, ";", 0) orelse size
+    let media_type = mwc_trim_ows(byte_slice(content_type, 0, semicolon))
+    if media_type == "" || mwc_ci_equal(media_type, "text/event-stream") {
+        return false
+    }
+    if mwc_ci_starts_with(media_type, "text/") {
+        return true
+    }
+    if mwc_ci_ends_with(media_type, "+json") || mwc_ci_ends_with(media_type, "+xml") {
+        return true
+    }
+    return mwc_ci_equal(media_type, "application/json") ||
+    mwc_ci_equal(media_type, "application/xml") ||
+    mwc_ci_equal(media_type, "application/javascript") ||
+    mwc_ci_equal(media_type, "application/ecmascript") ||
+    mwc_ci_equal(media_type, "application/x-javascript") ||
+    mwc_ci_equal(media_type, "application/x-www-form-urlencoded") ||
+    mwc_ci_equal(media_type, "application/graphql") ||
+    mwc_ci_equal(media_type, "application/wasm") ||
+    mwc_ci_equal(media_type, "image/svg+xml") ||
+    mwc_ci_equal(media_type, "font/ttf") ||
+    mwc_ci_equal(media_type, "font/otf")
+}
+
+struct MwcHeaderField {
+    value_start: i64,
+    value_end: i64,
+    next: i64,
+}
+
+fn mwc_find_header(headers: String, name: String, start: i64) -> Option[MwcHeaderField] {
+    let size = byte_len(headers)
+    let mut offset = start
+    while offset < size {
+        let line_end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse size
+        if colon < line_end && mwc_ci_equal(byte_slice(headers, offset, colon), name) {
+            return Some(MwcHeaderField {
+                value_start: colon + 1,
+                value_end: line_end,
+                next: if line_end == size { size } else { line_end + 2 },
+            })
+        }
+        if line_end == size {
+            break
+        }
+        offset = line_end + 2
+    }
+    return None
+}
+
+fn mwc_list_contains(value: String, wanted: String) -> bool {
+    let size = byte_len(value)
+    let mut offset = 0
+    while offset <= size {
+        let end = find_byte_offset(value, ",", offset) orelse size
+        if mwc_ci_equal(mwc_trim_ows(byte_slice(value, offset, end)), wanted) {
+            return true
+        }
+        if end == size {
+            break
+        }
+        offset = end + 1
+    }
+    return false
+}
+
+pub fn is_already_encoded(extra_headers: String) -> bool {
+    return mwc_find_header(extra_headers, "content-encoding", 0) != None
+}
+
+pub fn vary_has_accept_encoding(extra_headers: String) -> bool {
+    let mut offset = 0
+    while true {
+        let field = mwc_find_header(extra_headers, "vary", offset) orelse { return false }
+        let value = byte_slice(extra_headers, field.value_start, field.value_end)
+        if mwc_list_contains(value, "accept-encoding") {
+            return true
+        }
+        offset = field.next
+    }
+    return false
+}
+
+pub fn vary_accept_encoding(extra_headers: String) -> String {
+    let size = byte_len(extra_headers)
+    let mut first: Option[MwcHeaderField] = None
+    let mut offset = 0
+    while true {
+        let field = mwc_find_header(extra_headers, "vary", offset) orelse { break }
+        if first == None {
+            first = Some(field)
+        }
+        let value = mwc_trim_ows(byte_slice(extra_headers, field.value_start, field.value_end))
+        if mwc_list_contains(value, "*") || mwc_list_contains(value, "accept-encoding") {
+            return extra_headers
+        }
+        offset = field.next
+    }
+    match first {
+        Some(field) => {
+            let existing = mwc_trim_ows(byte_slice(
+                extra_headers,
+                field.value_start,
+                field.value_end,
+            ))
+            let suffix = if existing == "" {
+                "Accept-Encoding"
+            } else {
+                ", Accept-Encoding"
+            }
+            return byte_slice(extra_headers, 0, field.value_end) ++ suffix ++
+            byte_slice(extra_headers, field.value_end, size)
+        },
+        None => {
+            let separator = if size == 0 || ends_with(extra_headers, "\r\n") {
+                ""
+            } else {
+                "\r\n"
+            }
+            return extra_headers ++ separator ++ "Vary: Accept-Encoding\r\n"
+        },
+    }
+}
+
+pub fn is_eligible(
+    method: String,
+    status: i64,
+    content_type: String,
+    body_bytes: i64,
+    extra_headers: String,
+    min_bytes: i64,
+) -> bool {
+    return method != "HEAD" &&
+    status_allows_compression(status) &&
+    body_bytes > 0 &&
+    body_bytes >= min_bytes &&
+    !is_already_encoded(extra_headers) &&
+    content_type_is_compressible(content_type)
+}
