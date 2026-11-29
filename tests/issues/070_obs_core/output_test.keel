@@ -8,6 +8,7 @@ import std.obs.logging.output.{
     LogSink, LogSinkErr, LogfmtLayout, StreamSink,
 }
 import std.obs.logging.types.{LogLevel, LogValue}
+import std.text.{byte_at, byte_len}
 
 extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
 extern "c" fn keel_rt_audit_oom_disarm() -> void
@@ -213,6 +214,66 @@ fn byte_text(first: u8, second: u8, third: u8, size: i64) -> String {
     return buffer.to_str() catch |_| { "" }
 }
 
+fn is_hex_digit(byte: i64) -> bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+}
+
+// Check that every \x and \u escape carries all of its hex digits.
+fn escapes_are_complete(text: String) -> bool {
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        if byte_at(text, index) == 92 && index + 1 < size {
+            let marker = byte_at(text, index + 1)
+            if marker == 120 {
+                if index + 3 >= size {
+                    return false
+                }
+                if !is_hex_digit(byte_at(text, index + 2)) ||
+                    !is_hex_digit(byte_at(text, index + 3)) {
+                    return false
+                }
+                index += 4
+                continue
+            }
+            if marker == 117 {
+                if index + 5 >= size {
+                    return false
+                }
+                let mut offset = 2
+                while offset < 6 {
+                    if !is_hex_digit(byte_at(text, index + offset)) {
+                        return false
+                    }
+                    offset += 1
+                }
+                index += 6
+                continue
+            }
+        }
+        index += 1
+    }
+    return true
+}
+
+// Advance the one-shot allocation failure across the render until it succeeds,
+// then require that the emitted frame contains no truncated escape.
+fn oom_render_is_complete(layout: dyn LogLayout, record: LogRecord, sink: BufferSink) -> bool {
+    let mut fail_after = 0
+    while fail_after < 64 {
+        sink.clear()
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        let result = layout.write_record(record, sink)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Ok(_) => { return escapes_are_complete(sink.text() catch |_| { "" }) },
+            Err(_) => {},
+        }
+        fail_after += 1
+    }
+    return false
+}
+
 test "human layout escapes unicode line separators in keys and target" {
     let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
     let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
@@ -227,6 +288,22 @@ test "human layout escapes unicode line separators in keys and target" {
     assert_eq(render_human(record),
         "INFO \"bad\\xc2\\x85\\xe2\\x80\\xa8\\xe2\\x80\\xa9target\"#7 msg=\"hi\" " ++
         "\"\\xc2\\x85key\"=1 \"\\xe2\\x80\\xa8key\"=2 \"\\xe2\\x80\\xa9key\"=3\n")
+}
+
+test "allocation failure never truncates hex escapes" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let sink = BufferSink.create() catch |_| { return }
+    defer sink.destroy()
+
+    let human_record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ "target", 7 as u32, "hi", LogFields.empty())
+    assert_msg(oom_render_is_complete(HumanLayout.create(), human_record, sink),
+        "human layout emitted a truncated hex escape after allocation failure")
+
+    let json_record = LogRecord.create(LogLevel.Info,
+        "bad\ntarget", 7 as u32, "hi", LogFields.empty())
+    assert_msg(oom_render_is_complete(JsonLayout.create(), json_record, sink),
+        "json layout emitted a truncated unicode escape after allocation failure")
 }
 
 test "logfmt escapes unicode line separators in target" {
