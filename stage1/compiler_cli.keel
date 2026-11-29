@@ -32,6 +32,7 @@ import build_wasm_split
 import compiler_timings
 import compiler_probe
 import compiler_project
+import compiler_native
 import compiler_c_header
 import compiler_fmt
 import driver_c_bindgen
@@ -1196,14 +1197,28 @@ fn append_native_link_paths(out: i64, paths: i64) -> bool {
     return true
 }
 
-fn prepare_native_libraries(project: SourceProject, index: i64, opts: CliOptions, testing: bool, archive: bool,
+fn prepare_native_libraries(resolved: CompilerProject, index: i64, opts: CliOptions, testing: bool, archive: bool,
                             paths: i64) -> Option[String] {
     let objects = svec_new()
     let libraries = svec_new()
-    if project.root != "" || compiler_loads_extension_package(paths) {
+    let project = resolved.source
+    let roots = compiler_native_roots(project.root, paths)
+    let mut scripted = project.root != "" && build_path_has_kind(build_path(project.root, "build.keel"), 1)
+    let mut i = 0
+    while i < svec_len(roots) && !scripted {
+        scripted = build_path_has_kind(build_path(svec_get(roots, i), "build.keel"), 1)
+        i += 1
+    }
+    if scripted || svec_len(project.dependencies) != 0 {
         let status = unsafe { keel_host_prepare_native_inputs(project.handle, index, opts.target, flag(testing),
             opts.global_cache_dir, flag(archive), objects, libraries, paths) }
         if status != 0 { return None }
+    } else if project.root != "" || svec_len(roots) != 0 {
+        let cache = build_path(if project.root == "" { resolved.zones.hot_exec } else { resolved.zones.local_cache }, "native")
+        let error = compiler_native_default(
+            CompilerNativeInputs { objects: objects, libraries: libraries, names: svec_new(), owners: svec_new() },
+            project.root, roots, cache)
+        if error != "" { cli_error(error); return None }
     }
     let out = buf_new()
     if !append_native_link_paths(out, objects) { return None }
@@ -1387,7 +1402,7 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
     let shared: bool = opts.shared || library_output == 2
     let workspace = if project_root == "" { path_dirname(input) } else { project_root }
     let libraries = if wasm_target(opts.target) { buf_as_str(opts.libraries) }
-        else { prepare_native_libraries(source, index, opts, testing, archive, paths) orelse { return 1 } }
+        else { prepare_native_libraries(resolved, index, opts, testing, archive, paths) orelse { return 1 } }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         return run_compiler_probe(resolved, input, kir, libraries, workspace, opts, testing)

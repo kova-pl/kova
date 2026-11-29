@@ -1,0 +1,246 @@
+package keelc_stage1
+
+import bridge_paths
+import build_linker
+import build_manifest
+import build_step_dag
+import compiler_project
+
+struct CompilerNativeInputs {
+    objects: i64,
+    libraries: i64,
+    names: i64,
+    owners: i64,
+}
+
+fn compiler_native_library(libraries: i64, name: String) -> String {
+    if name == "" { return "" }
+    let framework = str_starts_with(name, "framework:") || build_ends(name, ".framework")
+    let leaf = if str_starts_with(name, "framework:") { build_tail(name, 10) }
+        else if framework { str_slice(name, 0, str_len(name) - 10) } else { name }
+    let mut i = 0
+    while i < str_len(leaf) {
+        let byte = str_at(leaf, i)
+        if !build_word_byte(byte) && byte != 43 && byte != 45 && byte != 46 {
+            return "invalid native library " ++ name
+        }
+        i += 1
+    }
+    if leaf == "" || str_starts_with(leaf, "-") { return "invalid native library " ++ name }
+    let os = build_native_os()
+    if framework {
+        if os != "macos" { return "Apple framework requires a macOS target: " ++ name }
+        i = 1
+        while i < svec_len(libraries) {
+            if svec_get(libraries, i - 1) == "-framework" && svec_get(libraries, i) == leaf { return "" }
+            i += 1
+        }
+        let _flag = svec_push(libraries, "-framework")
+        let _framework = svec_push(libraries, leaf)
+    } else {
+        let flag = if os == "windows" {
+            if build_ends(name, ".lib") { name } else { name ++ ".lib" }
+        } else { "-l" ++ name }
+        build_wasm_append_once(libraries, flag)
+    }
+    return ""
+}
+
+fn compiler_native_claim(inputs: CompilerNativeInputs, manifest: BuildDocument, root: String) -> String {
+    let node = build_field(manifest.data, manifest.root, "links_native")
+    let name = if build_kind(manifest.data, node) == BUILD_DATA_OPTION {
+        build_value(manifest.data, ivec_get(build_children(manifest.data, node), 0))
+    } else { build_value(manifest.data, node) }
+    if name == "" || name == "None" { return "" }
+    let prior = build_string_index(inputs.names, name)
+    if prior >= 0 && svec_get(inputs.owners, prior) != root {
+        return "duplicate links_native '" ++ name ++ "' in " ++ svec_get(inputs.owners, prior) ++ " and " ++ root
+    }
+    if prior < 0 {
+        let _name = svec_push(inputs.names, name)
+        let _root = svec_push(inputs.owners, root)
+    }
+    return compiler_native_library(inputs.libraries, name)
+}
+
+fn compiler_native_tool(args: i64, root: String) -> String {
+    let status = build_run_tool(args, root, -1)
+    if status == 0 { return "" }
+    let tool = svec_get(args, 0)
+    return if status < 0 { build_host_error("cannot execute " ++ tool) } else { tool ++ " failed (exit " ++ i64_text(status) ++ ")" }
+}
+
+fn compiler_native_capture(tool: String, argument: String, root: String) -> String {
+    let args = svec_new()
+    build_link_pair(args, tool, argument)
+    let output = build_tool_output(args, svec_new(), root, 1048576)
+    if output == 0 { return "" }
+    defer build_bytes_drop(output)
+    return build_byte_text(output, 0, build_bytes_len(output))
+}
+
+fn compiler_native_key_part(key: i64, value: String) {
+    buf_push_i64(key, str_len(value))
+    buf_push_byte(key, 58)
+    buf_push_str(key, value)
+}
+
+fn compiler_native_object(inputs: CompilerNativeInputs, source: String, flags: i64, includes: i64,
+    root: String, cache: String, scratch: String) -> String {
+    let cxx = build_ends(source, ".cpp") || build_ends(source, ".cc") || build_ends(source, ".mm")
+    let objc = build_ends(source, ".m") || build_ends(source, ".mm")
+    let tool = if cxx { "clang++" } else { "clang" }
+    let version = compiler_native_capture(tool, "--version", root)
+    if version == "" { return "cannot execute " ++ tool }
+    let os = build_native_os()
+    let args = svec_new()
+    build_link_pair(args, tool, if os == "windows" { "-fms-runtime-lib=dll" } else { "-fPIC" })
+    if os == "macos" {
+        let target = build_parse_target(bridge_codegen_target().triple, false)
+        if str_starts_with(target.os, "macosx") {
+            let _minimum = svec_push(args, "-mmacosx-version-min=" ++ build_tail(target.os, 6))
+        }
+        if objc { let _objc = compiler_native_library(inputs.libraries, "objc") }
+        if cxx { let _cxx = compiler_native_library(inputs.libraries, "c++") }
+    } else if os == "linux" && cxx {
+        let names = build_strings("stdc++|gcc_s", 124)
+        let mut i = 0
+        while i < svec_len(names) {
+            let name = svec_get(names, i)
+            let library = build_trim(compiler_native_capture(tool, "-print-file-name=lib" ++ name ++ ".so", root))
+            if build_absolute(library) { build_wasm_append_once(inputs.libraries, library) }
+            else { let _library = compiler_native_library(inputs.libraries, name) }
+            i += 1
+        }
+        let _math = compiler_native_library(inputs.libraries, "m")
+    }
+    let installed = build_path(bridge_installed_root(), "include")
+    let bundled = build_path(unsafe { keel_host_configured_source_root() }, "include")
+    let headers = if build_path_has_kind(build_path(installed, "keel/runtime/rt_types.h"), 1) { installed } else { bundled }
+    if build_path_has_kind(build_path(headers, "keel/runtime/rt_types.h"), 1) {
+        let _headers = svec_push(args, "-I" ++ headers)
+    }
+    let mut i = 0
+    while i < svec_len(includes) {
+        let _include = svec_push(args, "-I" ++ svec_get(includes, i))
+        i += 1
+    }
+    build_link_add(args, flags)
+    let expanded = build_path(scratch, "preprocessed")
+    let preprocess = svec_new()
+    build_link_add(preprocess, args)
+    build_link_pair(preprocess, "-E", source)
+    build_link_pair(preprocess, "-o", expanded)
+    let error = compiler_native_tool(preprocess, root)
+    if error != "" { return error }
+    let content = build_read_file(expanded, BUILD_CACHE_MAX_FILE)
+    if content == 0 { return "cannot read " ++ expanded }
+    defer build_bytes_drop(content)
+    let key = buf_new()
+    buf_push_str(key, "keel.stage1.native.v1")
+    compiler_native_key_part(key, version)
+    compiler_native_key_part(key, source)
+    i = 0
+    while i < svec_len(args) {
+        compiler_native_key_part(key, svec_get(args, i))
+        i += 1
+    }
+    compiler_native_key_part(key, build_blake3(content))
+    let object = build_path(cache, build_blake3_text(buf_as_str(key)) ++ ".o")
+    if !build_path_has_kind(object, 1) {
+        let temporary = build_path(scratch, "native.o")
+        let language = if objc { if cxx { "objective-c++-cpp-output" } else { "objective-c-cpp-output" } }
+            else if cxx { "c++-cpp-output" } else { "cpp-output" }
+        let _unclaimed = svec_push(args, "-Qunused-arguments")
+        build_link_pair(args, "-x", language)
+        build_link_pair(args, "-c", expanded)
+        build_link_pair(args, "-o", temporary)
+        let compile_error = compiler_native_tool(args, root)
+        if compile_error != "" { return compile_error }
+        if unsafe { keel_host_rename(temporary, object) } != 0 && !build_path_has_kind(object, 1) {
+            return build_host_error("cannot publish native object " ++ object)
+        }
+    }
+    build_wasm_append_once(inputs.objects, object)
+    return ""
+}
+
+fn compiler_native_scratch(cache: String) -> String {
+    if unsafe { keel_host_mkdir_p(cache) } != 0 { return "" }
+    let suffix = build_random_suffix()
+    if suffix == "" { return "" }
+    let scratch = build_path(cache, "tmp-" ++ suffix)
+    return if build_create_directory(scratch) { scratch } else { "" }
+}
+
+fn compiler_native_directory(inputs: CompilerNativeInputs, root: String, cache: String) -> String {
+    let directory = build_path(root, "native")
+    if !build_path_has_kind(directory, 2) { return "" }
+    let files = build_read_directory(directory)
+    if files.error != "" { return files.error }
+    let mut scratch = ""
+    defer { if scratch != "" { let _removed = build_remove_tree(scratch) } }
+    let mut i = 0
+    while i < svec_len(files.names) {
+        let path = build_path(directory, svec_get(files.names, i))
+        if build_ends(path, ".c") && build_path_has_kind(path, 1) {
+            if scratch == "" {
+                scratch = compiler_native_scratch(cache)
+                if scratch == "" { return build_host_error("cannot allocate native build scratch directory") }
+            }
+            let error = compiler_native_object(inputs, path, 0, 0, root, cache, scratch)
+            if error != "" { return error }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn compiler_native_extension(path: String) -> String {
+    let mut directory = path_dirname(path)
+    let mut parent = path_dirname(directory)
+    while parent != directory {
+        if path_basename(parent) == "x" &&
+            (build_path_has_kind(build_path(directory, "keel.mod"), 1) ||
+            build_path_has_kind(build_path(directory, "build.keel"), 1) ||
+            build_path_has_kind(build_path(directory, "native"), 2)) {
+            return directory
+        }
+        directory = parent
+        parent = path_dirname(directory)
+    }
+    return ""
+}
+
+fn compiler_native_roots(root: String, paths: i64) -> i64 {
+    let roots = svec_new()
+    let mut i = 0
+    while i < svec_len(paths) {
+        let candidate = compiler_native_extension(svec_get(paths, i))
+        if candidate != "" && candidate != root && build_string_index(roots, candidate) < 0 {
+            build_sorted_insert(roots, candidate)
+        }
+        i += 1
+    }
+    return roots
+}
+
+fn compiler_native_default(inputs: CompilerNativeInputs, root: String, dependencies: i64, cache: String) -> String {
+    let roots = svec_new()
+    if root != "" { let _root = svec_push(roots, root) }
+    build_link_add(roots, dependencies)
+    let mut i = 0
+    while i < svec_len(roots) {
+        let directory = svec_get(roots, i)
+        if build_path_has_kind(build_path(directory, "keel.mod"), 1) {
+            let manifest = build_read_keel_manifest(directory)
+            if manifest.error != "" { return manifest.error }
+            let error = compiler_native_claim(inputs, manifest, directory)
+            if error != "" { return error }
+        }
+        let error = compiler_native_directory(inputs, directory, cache)
+        if error != "" { return error }
+        i += 1
+    }
+    return ""
+}
