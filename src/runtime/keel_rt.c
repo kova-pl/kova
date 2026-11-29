@@ -112,28 +112,6 @@ void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
 
 void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
 
-static void cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason,
-                              bool allow_detached_pop) {
-    keel_cleanup_node_t** slot = cleanup_slot();
-    while (*slot != target_top) {
-        keel_cleanup_node_t* node = *slot;
-        if (!node) keel_rt_fatal_trap("cleanup mark is outside the current chain");
-        *slot = node->prev;
-        /* Mark the detached node before its callback can release its storage. */
-        if (allow_detached_pop) node->prev = node;
-        bool armed = node->armed;
-        node->armed = 0;
-        if (armed && node->fn &&
-            (node->kind != KEEL_CLEANUP_KIND_ERRDEFER || reason != KEEL_CLEANUP_NORMAL)) {
-            node->fn(node->ctx, reason);
-        }
-    }
-}
-
-void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason) {
-    cleanup_unwind_to(target_top, reason, false);
-}
-
 typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
     keel_cleanup_node_t cleanup_mark;
@@ -144,12 +122,54 @@ typedef struct keel_isolation_frame {
     void* handler_ctx;
     keel_trap_info_t* trap_out;
     keel_trap_unwind_fn unwind;
+    uintptr_t detached_inline[8];
+    uintptr_t* detached_nodes;
+    size_t detached_count;
+    size_t detached_capacity;
     bool trapped;
     keel_trap_regs_t regs;
 #if defined(_WIN32)
     volatile bool recovering;
 #endif
 } keel_isolation_frame_t;
+
+static void remember_detached_cleanup(keel_isolation_frame_t* frame, uintptr_t address) {
+    if (frame->detached_count == frame->detached_capacity) {
+        if (frame->detached_capacity > SIZE_MAX / sizeof(address) / 2)
+            keel_rt_fatal_trap("too many detached cleanup nodes");
+        size_t capacity = frame->detached_capacity * 2;
+        const bool using_inline = frame->detached_nodes == frame->detached_inline;
+        uintptr_t* nodes = realloc(using_inline ? NULL : frame->detached_nodes,
+                                   capacity * sizeof(*nodes));
+        if (!nodes) keel_rt_fatal_trap("cannot record detached cleanup nodes");
+        if (using_inline) memcpy(nodes, frame->detached_inline, sizeof(frame->detached_inline));
+        frame->detached_nodes = nodes;
+        frame->detached_capacity = capacity;
+    }
+    frame->detached_nodes[frame->detached_count++] = address;
+}
+
+static void cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason,
+                              keel_isolation_frame_t* unwind_frame) {
+    keel_cleanup_node_t** slot = cleanup_slot();
+    while (*slot != target_top) {
+        keel_cleanup_node_t* node = *slot;
+        if (!node) keel_rt_fatal_trap("cleanup mark is outside the current chain");
+        const keel_cleanup_node_t detached = *node;
+        *slot = detached.prev;
+        node->armed = 0;
+        /* The callback may release the node's storage before its owner unwinds. */
+        if (unwind_frame) remember_detached_cleanup(unwind_frame, (uintptr_t)node);
+        if (detached.armed && detached.fn &&
+            (detached.kind != KEEL_CLEANUP_KIND_ERRDEFER || reason != KEEL_CLEANUP_NORMAL)) {
+            detached.fn(detached.ctx, reason);
+        }
+    }
+}
+
+void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason) {
+    cleanup_unwind_to(target_top, reason, NULL);
+}
 
 bool keel_cleanup_try_remove(keel_cleanup_node_t* node) {
     keel_cleanup_node_t** link = cleanup_slot();
@@ -181,10 +201,17 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
         node->armed = 0;
         return;
     }
-    const keel_isolation_frame_t* frame = current_isolation_state()->isolation_top;
-    if (node && frame && frame->trapped && node->prev == node) {
-        node->prev = NULL;
-        return;
+    keel_isolation_frame_t* frame = current_isolation_state()->isolation_top;
+    if (node && frame && frame->trapped) {
+        for (size_t i = 0; i < frame->detached_count; ++i) {
+            if (frame->detached_nodes[i] != (uintptr_t)node) continue;
+            /* Reused storage can also name a live node, which must pop in order. */
+            for (const keel_cleanup_node_t* live = *slot; live; live = live->prev) {
+                if (live == node) keel_rt_fatal_trap("cleanup pop out of order");
+            }
+            frame->detached_nodes[i] = frame->detached_nodes[--frame->detached_count];
+            return;
+        }
     }
     keel_rt_fatal_trap("cleanup pop out of order");
 }
@@ -226,6 +253,9 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     frame.handler_ctx = ctx;
     frame.trap_out = trap_out;
     frame.unwind = unwind;
+    frame.detached_nodes = frame.detached_inline;
+    frame.detached_count = 0;
+    frame.detached_capacity = sizeof(frame.detached_inline) / sizeof(frame.detached_inline[0]);
     frame.trapped = false;
     if (!unwind) {
 #if defined(_WIN32)
@@ -242,7 +272,10 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     int64_t result = fn(arg);
     state->isolation_top = frame.prev;
     keel_cleanup_remove(&frame.cleanup_mark);
-    if (frame.trapped) return false;
+    if (frame.trapped) {
+        if (frame.detached_nodes != frame.detached_inline) free(frame.detached_nodes);
+        return false;
+    }
     if (result_out) *result_out = result;
     return true;
 }
@@ -406,7 +439,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 
     state->unwinding_trap = true;
     cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP,
-                      recover && target->unwind);
+                      recover && target->unwind ? target : NULL);
     state->unwinding_trap = false;
     if (recover) {
         keel_current_frame()->mem_mgr = target->mem_mgr;
