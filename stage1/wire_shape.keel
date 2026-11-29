@@ -13,6 +13,7 @@ struct WireMember {
     aliases: i64,
     sensitive: bool,
     skipped: bool,
+    skip_serializing: bool,
     omit_none: bool,
     flatten: bool,
     decoder: String,
@@ -100,6 +101,7 @@ fn wire_member(st: CompilerState, owner: i64, index: i64, direction: i64) -> Wir
         aliases: aliases,
         sensitive: wire_sensitive_type(st, owner) || snapshot_sensitive(st, subject) || wire_sensitive_type(st, ty),
         skipped: wire_json_flag(st, annotation, if read { "skip_deserializing" } else { "skip_serializing" }),
+        skip_serializing: wire_json_flag(st, annotation, "skip_serializing"),
         omit_none: !read && wire_json_flag(st, annotation, "omit_none"),
         flatten: wire_json_flag(st, annotation, "flatten"),
         decoder: if read { wire_json_string(st, annotation, "decoder") } else { "" },
@@ -229,8 +231,10 @@ fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -
                 ",\"flatten\":" ++ bmeta_bool(member.flatten))
         }
     } else {
-        buf_push_str(out, ",\"aliases\":" ++ wire_aliases_json(member.aliases))
-        if !variant {
+        if !transparent {
+            buf_push_str(out, ",\"aliases\":" ++ wire_aliases_json(member.aliases))
+        }
+        if !variant && !transparent {
             buf_push_str(out, ",\"required\":" ++ bmeta_bool(wire_required(st, member, 0)) ++
                 ",\"flatten\":" ++ bmeta_bool(member.flatten) ++
                 ",\"custom_decoder\":" ++ bmeta_bool(!str_eq(member.decoder, "")))
@@ -283,31 +287,37 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
     let st = vm.st
     let field = wire_member(st, owner, index, direction)
     let variant = aggregate_kind(st, owner) == AGG_ENUM
+    let transparent = wire_transparent(st, owner)
     let public = variant || meta_field_is_pub(st, owner, index)
-    let hidden_name = wire_transparent(st, owner) || (direction == WIRE_WRITE && variant && field.sensitive)
+    let hidden_name = transparent || (direction == WIRE_WRITE && variant && field.sensitive)
     if str_eq(property, "name") { return comptime_value(TY_STRING, 0, if public && !hidden_name { field.name } else { "" }) }
     if str_eq(property, "wire_name") {
         return comptime_value(TY_STRING, 0, if hidden_name { "" } else { field.wire_name })
     }
-    if str_eq(property, "aliases_json") { return comptime_value(TY_STRING, 0, wire_aliases_json(field.aliases)) }
+    if str_eq(property, "aliases_json") {
+        return comptime_value(TY_STRING, 0, if transparent { "[]" } else { wire_aliases_json(field.aliases) })
+    }
     if str_eq(property, "sensitive") { return comptime_bool(field.sensitive) }
     if str_eq(property, "is_pub") { return comptime_bool(public) }
     if !variant && str_eq(property, "type_name") { return comptime_value(TY_STRING, 0, wire_type_name(st, field.ty)) }
     if !variant && str_eq(property, "nested") {
-        return comptime_bool(wire_config_kind(st, field.ty) == 0 && str_eq(wire_kind(st, field.ty, WIRE_READ), "object") &&
-            str_eq(field.decoder, ""))
+        return comptime_bool(str_eq(field.decoder, "") && wire_config_nested(st, field.ty))
     }
     if str_eq(property, "skipped") { return comptime_bool(field.skipped) }
+    if str_eq(property, "skip_serializing") { return comptime_bool(field.skip_serializing) }
     if str_eq(property, "flatten") { return comptime_bool(field.flatten) }
     if str_eq(property, "omit_none") { return comptime_bool(field.omit_none) }
     if str_eq(property, "optional") { return comptime_bool(field.optional) }
     if str_eq(property, "custom_decoder") { return comptime_bool(!str_eq(field.decoder, "")) }
     if str_eq(property, "arity") && variant { return comptime_value(0, meta_variant_arity(st, owner, index), "") }
     if !variant && direction == WIRE_READ {
-        if str_eq(property, "required") { return comptime_bool(wire_required(st, field, 0)) }
-        if str_eq(property, "has_default") { return comptime_bool(field.defaulted) }
+        if str_eq(property, "required") {
+            return comptime_bool(if transparent { true } else { wire_required(st, field, 0) })
+        }
+        if str_eq(property, "has_default") { return comptime_bool(!transparent && field.defaulted) }
         if str_eq(property, "default_summary") {
-            return comptime_value(TY_STRING, 0, wire_default_summary(st, owner, index, field))
+            return comptime_value(TY_STRING, 0, if transparent { "" }
+                else { wire_default_summary(st, owner, index, field) })
         }
         if str_eq(property, "default_value") && public && (!field.sensitive || str_eq(package_name(st, pos), "std.config")) {
             return comptime_field_default(vm, owner, index, depth)
@@ -400,6 +410,128 @@ fn wire_config_kind(st: CompilerState, ty: i64) -> i64 {
     if aggregate_kind(st, ty) == AGG_ENUM { return 7 }
     if declaration_in_package(st, ty, "std.time", "Duration") { return 8 }
     return 0
+}
+
+fn wire_config_nested(st: CompilerState, ty: i64) -> bool {
+    return wire_config_kind(st, ty) == 0 && str_eq(wire_kind(st, ty, WIRE_READ), "object") &&
+        str_eq(wire_decoder(st, ty), "")
+}
+
+fn wire_config_child_path(parent: String, name: String) -> String {
+    return if str_eq(parent, "") { name } else { parent ++ "." ++ name }
+}
+
+fn wire_config_child_aliases(st: CompilerState, parent_path: String, parent_aliases: i64,
+                             name: String, aliases: i64) -> i64 {
+    let out = svec_new()
+    if svec_len(parent_aliases) == 0 && svec_len(aliases) == 0 { return out }
+    let mut i = 0
+    while i < svec_len(parent_aliases) {
+        let alternate = svec_get(parent_aliases, i)
+        let _name = svec_push(out, wire_config_child_path(alternate, name))
+        let mut j = 0
+        while j < svec_len(aliases) {
+            let _alias = svec_push(out, wire_config_child_path(alternate, svec_get(aliases, j)))
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(aliases) {
+        let _alias = svec_push(out, wire_config_child_path(parent_path, svec_get(aliases, i)))
+        i += 1
+    }
+    return out
+}
+
+fn wire_config_env_key(path: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "APP_")
+    let mut i = 0
+    while i < str_len(path) {
+        let ch = str_at(path, i)
+        if ch == BYTE_DOT || ch == 45 {
+            buf_push_byte(out, 95)
+        } else if ch >= 97 && ch <= 122 {
+            buf_push_byte(out, ch - 32)
+        } else {
+            buf_push_byte(out, ch)
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn wire_config_add_env(st: CompilerState, path: String, aliases: i64,
+                       keys: i64, paths: i64, root_pos: i64) -> bool {
+    let count = 1 + svec_len(aliases)
+    let mut i = 0
+    while i < count {
+        let candidate = if i == 0 { path } else { svec_get(aliases, i - 1) }
+        let key = wire_config_env_key(candidate)
+        let mut prior = -1
+        let mut j = 0
+        while j < svec_len(keys) {
+            if str_eq(svec_get(keys, j), key) { prior = j }
+            j += 1
+        }
+        if prior >= 0 {
+            if !str_eq(svec_get(paths, prior), path) {
+                report_error_at(st, root_pos, "E0828",
+                    "ambiguous environment key `" ++ key ++ "` for configuration paths `" ++
+                    svec_get(paths, prior) ++ "` and `" ++ path ++ "`")
+                return false
+            }
+        } else {
+            let _key = svec_push(keys, key)
+            let _path = svec_push(paths, path)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn wire_config_collect_env(st: CompilerState, ty: i64, parent_path: String, parent_aliases: i64,
+                           keys: i64, paths: i64, root_pos: i64, depth: i64) -> bool {
+    if depth >= 64 { return true }
+    let mut i = 0
+    while i < svec_len(member_names(st, ty)) {
+        let member = wire_member(st, ty, i, WIRE_READ)
+        if !member.skipped && meta_field_is_pub(st, ty, i) {
+            let mut path = parent_path
+            let mut aliases = parent_aliases
+            if !member.flatten {
+                path = wire_config_child_path(parent_path, member.wire_name)
+                aliases = wire_config_child_aliases(st, parent_path, parent_aliases, member.wire_name, member.aliases)
+            }
+            if wire_config_nested(st, member.ty) {
+                if !wire_config_collect_env(st, member.ty, path, aliases, keys, paths, root_pos, depth + 1) {
+                    return false
+                }
+            } else if !wire_config_add_env(st, path, aliases, keys, paths, root_pos) {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn wire_config_env_conflicts(st: CompilerState, ty: i64) -> i64 {
+    if !wire_is_nominal(st, ty) || aggregate_kind(st, ty) != AGG_STRUCT { return 0 }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    if !wire_config_collect_env(st, ty, "", svec_new(), svec_new(), svec_new(), pos, 0) { return 1 }
+    return 0
+}
+
+fn wire_config_root_decoder(st: CompilerState, ty: i64) -> i64 {
+    if !wire_is_nominal(st, ty) || aggregate_kind(st, ty) != AGG_STRUCT { return 0 }
+    if str_eq(wire_decoder(st, ty), "") { return 0 }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    report_error_at(st, pos, "E0828",
+        "configuration root `" ++ wire_type_name(st, ty) ++
+        "` has a type-level @json decoder; load and describe require an object shape")
+    return 1
 }
 
 fn wire_derived_json(st: CompilerState, ty: i64) -> bool {
