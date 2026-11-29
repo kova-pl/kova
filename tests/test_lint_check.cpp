@@ -146,11 +146,8 @@ std::string canonical_path(const fs::path& path) {
     return result.generic_string();
 }
 
-fs::path repository_root(const std::string& compiler) {
-    auto root = fs::path(compiler).parent_path();
-    while (!fs::is_directory(root / "tests/fixtures") && root.has_parent_path()) root = root.parent_path();
-    require(fs::is_directory(root / "tests/fixtures"), "could not locate repository fixtures from " + compiler);
-    return root;
+fs::path test_source_directory() {
+    return fs::path(__FILE__).parent_path();
 }
 
 std::set<std::string> warning_rules(std::string_view json) {
@@ -321,6 +318,11 @@ void test_lint_detection_and_exit_codes(const std::string& compiler) {
 
 void test_split_stdlib_import_usage(const std::string& compiler) {
     FixtureDirectory fixture;
+    // Exercise fixture lookup for a compiler installed outside the source tree.
+    const auto bin = fixture.path / "bin";
+    fs::create_directory(bin);
+    const auto relocated_compiler = (bin / fs::path(compiler).filename()).string();
+    fs::copy_file(compiler, relocated_compiler);
     const auto main = fixture.write("main.keel",
         "package split_lint\n"
         "\n"
@@ -331,16 +333,15 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
         "    let _inserted = counts.insert(\"a\", 1)\n"
         "    println(\"ok\")\n"
         "}\n");
-    const auto result = run_lint(compiler, {main.string(), "--format=json"});
+    const auto result = run_lint(relocated_compiler, {main.string(), "--format=json"});
     require(result.code == 0, "split stdlib lint must succeed: " + result.err);
     require(!warning_rules(result.out).contains("unused_imports"),
             "a member re-exported from a split stdlib module must count as a used import: " + result.out);
 
-    const auto root = repository_root(compiler);
+    const auto fixtures = test_source_directory() / "fixtures";
     for (const std::string_view name : {"std_http_sse_test_demo.keel", "std_sync_col_demo.keel",
                                         "std_ux_core_demo.keel"}) {
-        const auto fixture = root / "tests/fixtures" / name;
-        const auto demo = run_lint(compiler, {fixture.string(), "--format=json"});
+        const auto demo = run_lint(relocated_compiler, {(fixtures / name).string(), "--format=json"});
         require(demo.code == 0, "split stdlib demo lint must succeed for " + std::string(name) + ": " + demo.err);
         require(!warning_rules(demo.out).contains("unused_imports"),
                 "split stdlib imports in " + std::string(name) + " must not be reported as unused: " + demo.out);
@@ -349,7 +350,7 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
     // This fixture imports `Channel` but never references it. Only that genuine
     // unused member may survive; its package-root path must not poison the rest.
     const auto backend = run_lint(
-        compiler, {(root / "tests/fixtures/std_ux_backend_demo.keel").string(), "--format=json"});
+        relocated_compiler, {(fixtures / "std_ux_backend_demo.keel").string(), "--format=json"});
     require(backend.code == 0, "split stdlib backend demo lint must succeed: " + backend.err);
     const auto backend_document = JsonReader(backend.out).read();
     size_t unused_imports = 0;
@@ -364,16 +365,14 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
 }
 
 void test_stage1_cross_package_generic_static(const std::string& compiler) {
-    const auto main = repository_root(compiler) /
-        "tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel";
+    const auto main = test_source_directory() / "stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel";
     const auto result = run_check(compiler, {main.string()});
     require(result.code == 0,
             "a cross-package T::combine[U](...) call must trust the trait contract: " + result.err + result.out);
 }
 
 void test_stage1_private_static_type_access(const std::string& compiler) {
-    const auto main = repository_root(compiler) /
-        "tests/stage1_conformance/wfix_stage1_private_static_types/main.keel";
+    const auto main = test_source_directory() / "stage1_conformance/wfix_stage1_private_static_types/main.keel";
     const auto result = run_check(compiler, {main.string()});
     const auto diagnostics = result.err + result.out;
     require(result.code == 1, "private types used through `::` must be rejected");
@@ -385,8 +384,7 @@ void test_stage1_private_static_type_access(const std::string& compiler) {
 }
 
 void test_stage1_generic_type_parameter_escapes(const std::string& compiler) {
-    const auto source = repository_root(compiler) /
-        "tests/stage1_conformance/wfix_stage1_generic_type_parameter_escape.keel";
+    const auto source = test_source_directory() / "stage1_conformance/wfix_stage1_generic_type_parameter_escape.keel";
     const auto result = run_check(compiler, {source.string()});
     const auto diagnostics = result.err + result.out;
     require(result.code == 1, "generic type parameters must not escape through concrete expression syntax");
@@ -407,10 +405,10 @@ void test_stage1_generic_type_parameter_escapes(const std::string& compiler) {
 }
 
 void test_stage1_with_err_suspend_transitive(const std::string& compiler) {
-    const auto root = repository_root(compiler);
+    const auto tests = test_source_directory();
 
     const auto transitive = run_check(
-        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_suspend_helpers.keel").string()});
+        compiler, {(tests / "stage1_conformance/wfix_stage1_with_err_suspend_helpers.keel").string()});
     const auto diagnostics = transitive.err + transitive.out;
     require(transitive.code == 1,
             "suspension reachable through helpers or methods must be rejected inside with (err: ...)");
@@ -421,17 +419,17 @@ void test_stage1_with_err_suspend_transitive(const std::string& compiler) {
     }
 
     const auto direct_select = run_check(
-        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_direct_select.keel").string()});
+        compiler, {(tests / "stage1_conformance/wfix_stage1_with_err_direct_select.keel").string()});
     const auto select_diagnostics = direct_select.err + direct_select.out;
     require(direct_select.code == 1 && select_diagnostics.find("cannot use `select`") != std::string::npos,
             "a direct select inside with (err: ...) must report E0220: " + select_diagnostics);
 
     const auto pure = run_check(
-        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_pure_helpers.keel").string()});
+        compiler, {(tests / "stage1_conformance/wfix_stage1_with_err_pure_helpers.keel").string()});
     require(pure.code == 0,
             "pure helpers and println must remain valid inside with (err: ...): " + pure.err + pure.out);
 
-    const auto managers = run_check(compiler, {(root / "tests/fixtures/custom_managers_demo.keel").string()});
+    const auto managers = run_check(compiler, {(tests / "fixtures/custom_managers_demo.keel").string()});
     require(managers.code == 0,
             "manager calls used by custom_managers_demo must not be treated as coroutine suspension: " +
                 managers.err + managers.out);
@@ -1401,7 +1399,7 @@ test "memory sanitizer flag reaches tests" {
 }
 
 void test_stage1_body_snapshot(const std::string& compiler) {
-    const auto fixture = fs::path(__FILE__).parent_path() / "stage1_conformance/v1_p1_bmeta_snapshot.keel";
+    const auto fixture = test_source_directory() / "stage1_conformance/v1_p1_bmeta_snapshot.keel";
     const auto result = keel::driver::detail::run_process(
         compiler, {"check", fixture.string(), "--emit-sema-json"});
     require(result.status == 0, result.out + result.err);
