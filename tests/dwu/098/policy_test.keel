@@ -1,0 +1,61 @@
+import std.http.alpn.{HttpAlpnConfig, HttpAlpnErr, HttpAlpnPreference, HttpAlpnProtocol}
+
+fn require_protocol(result: Result[HttpAlpnProtocol, HttpAlpnErr], expected: HttpAlpnProtocol) {
+    match result {
+        Ok(protocol) => assert_msg(protocol == expected, "unexpected HTTP protocol"),
+        Err(_) => assert_msg(false, "expected an HTTP protocol"),
+    }
+}
+
+fn require_error(result: Result[HttpAlpnProtocol, HttpAlpnErr], expected: HttpAlpnErr) {
+    match result {
+        Ok(_) => assert_msg(false, "expected ALPN rejection"),
+        Err(error) => assert_msg(error == expected, "unexpected ALPN rejection"),
+    }
+}
+
+fn main() -> i32 {
+    let defaults = HttpAlpnConfig.defaults()
+    assert_msg(defaults.first() == "h2", "client offers h2 first")
+    assert_msg(defaults.second() == Some("http/1.1"), "client offers http/1.1 second")
+    require_protocol(defaults.select(["http/1.1", "h2"]), HttpAlpnProtocol.H2)
+    require_protocol(defaults.select(["unknown", "http/1.1"]), HttpAlpnProtocol.Http11)
+    require_protocol(defaults.validate(Some("h2")), HttpAlpnProtocol.H2)
+    require_protocol(defaults.validate(Some("http/1.1")), HttpAlpnProtocol.Http11)
+    require_error(defaults.select([]), HttpAlpnErr.MissingAlpn)
+    require_error(defaults.validate(None), HttpAlpnErr.MissingAlpn)
+
+    let reversed = HttpAlpnConfig {
+        preference: HttpAlpnPreference.Http11First,
+        allow_http11_fallback: true,
+    }
+    require_protocol(reversed.select(["h2", "http/1.1"]), HttpAlpnProtocol.Http11)
+    require_protocol(reversed.select(["h2"]), HttpAlpnProtocol.H2)
+    require_protocol(reversed.select([]), HttpAlpnProtocol.Http11Fallback)
+    require_protocol(reversed.validate(None), HttpAlpnProtocol.Http11Fallback)
+    require_error(reversed.select(["unsupported"]), HttpAlpnErr.NoCommonProtocol)
+    require_error(reversed.validate(Some("unsupported")), HttpAlpnErr.NoCommonProtocol)
+    require_error(reversed.validate(Some("")), HttpAlpnErr.NoCommonProtocol)
+    require_error(reversed.validate(Some("H2")), HttpAlpnErr.NoCommonProtocol)
+
+    let h2_only = HttpAlpnConfig {
+        preference: HttpAlpnPreference.H2Only,
+        allow_http11_fallback: true,
+    }
+    assert_msg(h2_only.second() == None, "h2-only has one offer")
+    require_error(h2_only.select(["http/1.1"]), HttpAlpnErr.NoCommonProtocol)
+    require_error(h2_only.validate(Some("http/1.1")), HttpAlpnErr.NoCommonProtocol)
+    require_error(h2_only.validate(None), HttpAlpnErr.MissingAlpn)
+
+    let http11_only = HttpAlpnConfig {
+        preference: HttpAlpnPreference.Http11Only,
+        allow_http11_fallback: true,
+    }
+    require_error(http11_only.select(["h2"]), HttpAlpnErr.NoCommonProtocol)
+    require_protocol(http11_only.validate(None), HttpAlpnProtocol.Http11Fallback)
+
+    assert_msg(HttpAlpnProtocol.H2.negotiated() == Some("h2"), "h2 token")
+    assert_msg(HttpAlpnProtocol.Http11.negotiated() == Some("http/1.1"), "http/1.1 token")
+    assert_msg(HttpAlpnProtocol.Http11Fallback.negotiated() == None, "fallback has no ALPN token")
+    return 0
+}
