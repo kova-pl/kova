@@ -3,6 +3,7 @@
 package std.obs.logging.fields
 
 import std.collections.{HashMap}
+import std.mem.{__alloc_state, __free_state}
 import std.obs.logging.types.{LogValue}
 
 pub const INLINE_CAPACITY: i64 = 8
@@ -26,6 +27,7 @@ pub struct LogFields {
     inline: [8]InlineField,
     count: i64,
     spill: Option[HashMap[String, LogValue]],
+    spill_count_address: i64,
 }
 
 impl LogFields {
@@ -38,14 +40,17 @@ impl LogFields {
             }; 8],
             count: 0,
             spill: None,
+            spill_count_address: 0,
         }
     }
 
-    pub fn len(self) -> i64 {
-        return match self.spill {
-            Some(map) => map.len(),
-            None => self.count,
+    // Copies alias spill storage. Read the shared count instead of a copy's
+    // stale inline count, without calling an allocating map operation.
+    @no_alloc pub fn len(self) -> i64 {
+        if self.spill_count_address == 0 {
+            return self.count
         }
+        return unsafe { ptr_load[i64](self.spill_count_address, 0) }
     }
 
     @no_alloc pub fn capacity(self) -> i64 {
@@ -110,7 +115,8 @@ impl LogFields {
         let inserted = !map.contains(key)
         map.insert(key, value)
         if inserted {
-            self.count += 1
+            self.count = map.len()
+            unsafe { ptr_store[i64](self.spill_count_address, 0, self.count) }
         }
         return true
     }
@@ -136,7 +142,11 @@ impl LogFields {
             }
             index += 1
         }
+        let spill_count_address = __alloc_state(sizeof[i64]())
+        assert_eq(if spill_count_address != 0 { 1 } else { 0 }, 1)
+        unsafe { ptr_store[i64](spill_count_address, 0, self.count) }
         self.spill = Some(map)
+        self.spill_count_address = spill_count_address
         return true
     }
 
@@ -194,6 +204,10 @@ impl LogFields {
         if let Some(map) = self.spill {
             map.destroy()
             self.spill = None
+        }
+        if self.spill_count_address != 0 {
+            __free_state(self.spill_count_address)
+            self.spill_count_address = 0
         }
         self.count = 0
     }

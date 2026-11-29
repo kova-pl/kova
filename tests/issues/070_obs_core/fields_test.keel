@@ -5,6 +5,9 @@ import std.fmt.{fmt_i64}
 import std.obs.logging.fields.{INLINE_CAPACITY, LogFields, LogFieldView}
 import std.obs.logging.types.{LogValue}
 
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
 fn key(index: i64) -> String {
     return "key-" ++ fmt_i64(index)
 }
@@ -48,9 +51,14 @@ fn fill_inline() -> LogFields {
     return fields
 }
 
+@no_alloc fn measured_len(fields: LogFields) -> i64 {
+    return fields.len()
+}
+
 @no_alloc fn exercise_inline_path() {
     let names: [8]String = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
     let mut fields = LogFields.empty()
+    assert_eq(fields.len(), 0)
     assert_eq(fields.inline_used(), 0)
     assert_eq(fields.has_spilled(), false)
     let mut index = 0
@@ -58,10 +66,12 @@ fn fill_inline() -> LogFields {
         assert_eq(fields.set_inline(names[index], LogValue.Int(index)), true)
         index += 1
     }
+    assert_eq(fields.len(), INLINE_CAPACITY)
     assert_eq(fields.inline_used(), INLINE_CAPACITY)
     assert_eq(fields.has_spilled(), false)
     assert_eq(fields.set_inline(names[0], LogValue.Int(99)), true)
     assert_eq(fields.set_inline("overflow", LogValue.Int(9)), false)
+    assert_eq(fields.len(), INLINE_CAPACITY)
     assert_eq(fields.inline_used(), INLINE_CAPACITY)
 }
 
@@ -176,11 +186,15 @@ test "spilled copies read the shared map length" {
     let mut fields = fill_inline()
     assert_eq(fields.set("key-8", LogValue.Int(8)), true)
     let copy = fields
-    assert_eq(copy.len(), 9)
+    assert_eq(measured_len(copy), 9)
     assert_eq(copy.spill_len(), 9)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let measured = measured_len(copy)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(measured, 9)
     assert_eq(fields.set("key-9", LogValue.Int(9)), true)
-    assert_eq(fields.len(), 10)
-    assert_eq(copy.len(), 10)
+    assert_eq(measured_len(fields), 10)
+    assert_eq(measured_len(copy), 10)
     assert_eq(copy.spill_len(), 10)
     let last = copy.entry_at(9) orelse {
         assert_msg(false, "shared map entry missing from stale copy")
@@ -196,5 +210,20 @@ test "spilled copies read the shared map length" {
         index += 1
     }
     assert_order(copy, expected)
+    fields.destroy()
+}
+
+test "spilled copy inserts update the shared length" {
+    let mut fields = fill_inline()
+    assert_eq(fields.set("key-8", LogValue.Int(8)), true)
+    let mut copy = fields
+    assert_eq(copy.set("key-9", LogValue.Int(9)), true)
+    assert_eq(measured_len(copy), 10)
+    assert_eq(measured_len(fields), 10)
+    assert_eq(fields.spill_len(), 10)
+    assert_eq(fields.set("key-10", LogValue.Int(10)), true)
+    assert_eq(measured_len(fields), 11)
+    assert_eq(measured_len(copy), 11)
+    assert_eq(copy.spill_len(), 11)
     fields.destroy()
 }
