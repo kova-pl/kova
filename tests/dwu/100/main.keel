@@ -14,7 +14,7 @@ import std.http.mw_timeout.{
     TimeoutToken,
 }
 import std.http.{HttpErr, HttpRequest, HttpResponse}
-import std.sync.{Completion, Mutex}
+import std.sync.{Completion, Mutex, SyncErr, WaitGroup}
 import std.task.{TaskMgr, cancel_current, with_cancel_shield}
 import std.testing.{ManualClock}
 
@@ -295,6 +295,66 @@ fn test_token_semantics() -> void {
     require("token default cancel", second.cancel_default())
     require("token default reason", second.canceled_reason() == Some(0))
     second.destroy()
+}
+
+// A shielded read must never park on another task's publication.
+@no_suspend fn require_token_publication(
+    token: TimeoutToken,
+    reason: i64,
+    published: bool,
+) -> void {
+    let observed = token.canceled_reason()
+    assert_msg(token.is_canceled() && observed != None, "shielded cancellation is visible")
+    assert_msg(published == (observed == Some(reason)), "shielded cancellation publishes once")
+}
+
+fn test_token_shield_deadline(first_reason: i64, second_reason: i64) -> void {
+    let token = TimeoutToken.create()
+    defer token.destroy()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+    ready.add(2)
+
+    let mut contender = 0
+    while contender < 2 {
+        let reason = if contender == 0 { first_reason } else { second_reason }
+        match manager.spawn(move || {
+            ready.done()
+            match start.wait() {
+                Ok(_) => {},
+                Err(_) => { require("start shielded contender", false) },
+            }
+            with_cancel_shield[void](0, move || {
+                let published = token.cancel(reason)
+                require_token_publication(token, reason, published)
+                // A completed wait still observes the expired shield deadline.
+                match start.wait() {
+                    Err(SyncErr.TimedOut) => {},
+                    _ => { require("token preserves shield deadline", false) },
+                }
+            },
+            )
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("spawn shielded contender", false) },
+        }
+        contender += 1
+    }
+    match ready.wait() {
+        Ok(_) => {},
+        Err(_) => { require("shielded contenders ready", false) },
+    }
+    start.complete()
+    require("shielded contenders join", manager.join(0))
+    let observed = token.canceled_reason()
+    require(
+        "shielded reason is sticky",
+        observed == Some(first_reason) || observed == Some(second_reason),
+    )
 }
 
 fn test_completion_before_deadline() -> void {
@@ -700,6 +760,9 @@ fn test_repeated_lifecycle() -> void {
 
 fn main() -> i64 {
     test_token_semantics()
+    test_token_shield_deadline(0, 1)
+    test_token_shield_deadline(-9223372036854775807 - 1, 9223372036854775807)
+    test_token_shield_deadline(0, -1)
     test_completion_before_deadline()
     test_deadline_expiry()
     test_already_expired()

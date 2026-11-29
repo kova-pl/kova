@@ -2,72 +2,76 @@
 
 package std.http.mw_timeout
 
-import std.sync.{Mutex, Once}
+extern "c" fn keel_collection_words_create(count: i64) -> i64
+extern "c" fn keel_collection_words_destroy(address: i64) -> void
+@no_suspend extern "c" fn keel_collection_word_load(address: i64, index: i64) -> i64
+@no_suspend extern "c" fn keel_collection_word_store(address: i64, index: i64, value: i64) -> void
+@no_suspend extern "c" fn keel_atomic_i64_load(word: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_cas(
+    word: usize,
+    expected: usize,
+    desired: i64,
+    order: i32,
+) -> bool
 
-extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
-extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+// Memory orders from keel_mem_order_t.
+const TOKEN_ACQUIRE: i32 = 1
+const TOKEN_RELEASE: i32 = 2
 
-fn with_token_cancel_shield[T](body: fn() -> T) -> T {
-    let previous = unsafe { keel_cancel_shield_enter(0) }
-    defer { unsafe { keel_cancel_shield_leave(previous) } }
-    let _ = unsafe { keel_cancel_shield_enter(0) }
-    unsafe { keel_cancel_shield_leave(0) }
-    return body()
-}
-
-// Copies share one publication gate and reason cell. The owner destroys the
+// Copies share an atomic pointer to the published reason. The owner destroys the
 // token once after every handler and borrowed copy has stopped using it.
 pub struct TimeoutToken {
-    published: Once,
-    reason: Mutex[i64],
+    state: i64,
 }
 
 impl TimeoutToken {
     pub fn create() -> TimeoutToken {
-        return TimeoutToken {
-            published: Once.create(),
-            reason: Mutex[i64].create(0),
-        }
+        let state = unsafe { keel_collection_words_create(1) }
+        assert_msg(state != 0, "timeout token allocation failed")
+        return TimeoutToken { state: state }
+    }
+
+    @no_suspend fn reason_address(self) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.state as usize, TOKEN_ACQUIRE) }
     }
 
     // Returns true only for the first cancellation. Later calls leave the
     // original reason unchanged.
     pub fn cancel(self, reason: i64) -> bool {
-        let published = self.published
-        let cell = self.reason
-        return with_token_cancel_shield[bool](|| {
-            return published.call_once(|| {
-                cell.set(reason)
-            })
-        },
-        )
+        if self.is_canceled() {
+            return false
+        }
+        // Publish an initialized reason in one CAS, including when the reason
+        // is zero. The second word is private scratch for the zeroed expected
+        // value, which the native CAS can overwrite on failure.
+        let candidate = unsafe { keel_collection_words_create(2) }
+        assert_msg(candidate != 0, "timeout cancellation reason allocation failed")
+        unsafe { keel_collection_word_store(candidate, 0, reason) }
+        let expected = (candidate + sizeof[i64]()) as usize
+        if unsafe { keel_atomic_i64_cas(self.state as usize, expected, candidate, TOKEN_RELEASE) } {
+            return true
+        }
+        unsafe { keel_collection_words_destroy(candidate) }
+        return false
     }
 
     pub fn cancel_default(self) -> bool {
         return self.cancel(0)
     }
 
-    pub fn is_canceled(self) -> bool {
-        let published = self.published
-        return with_token_cancel_shield[bool](|| {
-            return published.is_done()
-        },
-        )
+    @no_suspend pub fn is_canceled(self) -> bool {
+        return self.reason_address() != 0
     }
 
-    pub fn canceled_reason(self) -> Option[i64] {
-        let published = self.published
-        let cell = self.reason
-        return with_token_cancel_shield[Option[i64]](|| {
-            if !published.is_done() {
-                return None
-            }
-            return Some(cell.get())
-        },
-        )
+    @no_suspend pub fn canceled_reason(self) -> Option[i64] {
+        let address = self.reason_address()
+        if address == 0 {
+            return None
+        }
+        return Some(unsafe { keel_collection_word_load(address, 0) })
     }
 
-    pub fn reason(self) -> i64 {
+    @no_suspend pub fn reason(self) -> i64 {
         return match self.canceled_reason() {
             Some(value) => value,
             None => 0,
@@ -75,9 +79,9 @@ impl TimeoutToken {
     }
 
     pub fn destroy(self) -> void {
-        let published = self.published
-        let reason = self.reason
-        published.destroy()
-        reason.destroy()
+        unsafe {
+            keel_collection_words_destroy(self.reason_address())
+            keel_collection_words_destroy(self.state)
+        }
     }
 }
