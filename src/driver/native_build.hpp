@@ -28,6 +28,8 @@ public:
     std::filesystem::path source(build::StepId artifact);
     void prepare(build::StepId artifact, NativeLinkInputs& inputs);
     void run_commands(build::StepId target);
+    std::filesystem::path publication_path(build::StepId artifact);
+    void complete(build::StepId artifact);
     void finish(build::StepId artifact, const std::filesystem::path& output);
 
 private:

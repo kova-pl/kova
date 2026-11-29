@@ -35,10 +35,11 @@ import compiler_project
 import frontend_cache
 import driver_analysis
 import std.mem.{__alloc_state, __free_state}
+import std.collections.{Vec}
 
 extern "c" fn keel_host_with_project_snapshot(path: String, command: String, target: String,
     system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64,
-    root: String, directory: i64, layout: i64, split_request: i64, context_address: i64, visit: fn(i64, i64) -> i64) -> i64
+    root: String, directory: i64, layout: i64, split_request: i64, publication: i64, context_address: i64, visit: fn(i64, i64) -> i64) -> i64
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64, paths: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
@@ -761,19 +762,21 @@ struct CompilerProject {
     cwd: String,
     library_output: i64,
     native_dependencies: bool,
+    publication: i64,
     error: String,
 }
 
 struct CompilerProjectScope {
     fields: i64,
     inputs: i64,
+    publication: i64,
     visit: fn(CompilerProject) -> i64,
 }
 
 fn visit_compiler_project(address: i64, handle: i64) -> i64 {
     let scope = unsafe { ptr_load[CompilerProjectScope](address, 0) }
     let visit = scope.visit
-    return visit(read_compiler_project(handle, scope.fields, scope.inputs, svec_get(scope.fields, 0)))
+    return visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, svec_get(scope.fields, 0)))
 }
 
 fn with_compiler_project(command: String, opts: CliOptions, root: String, visit: fn(CompilerProject) -> i64) -> i64 {
@@ -781,7 +784,7 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     let inputs = svec_new()
     let location = compiler_project_location(opts.input, root)
     if location.error != "" {
-        return visit(read_compiler_project(0, fields, inputs, location.error))
+        return visit(read_compiler_project(0, fields, inputs, 0, location.error))
     }
     let layout = if location.directory && !opts.eject {
         compiler_default_project_layout(location.root, command == "test")
@@ -795,18 +798,20 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     }
     let address = __alloc_state(sizeof[CompilerProjectScope]())
     if address == 0 {
-        return visit(read_compiler_project(0, fields, inputs, "cannot allocate project scope"))
+        return visit(read_compiler_project(0, fields, inputs, 0, "cannot allocate project scope"))
     }
     defer __free_state(address)
+    let publication = if command == "build" { svec_new() } else { 0 }
     unsafe {
-        ptr_store[CompilerProjectScope](address, 0, CompilerProjectScope { fields: fields, inputs: inputs, visit: visit })
+        ptr_store[CompilerProjectScope](address, 0, CompilerProjectScope {
+            fields: fields, inputs: inputs, publication: publication, visit: visit })
         return keel_host_with_project_snapshot(location.input, command, opts.target, flag(opts.system_libs), flag(opts.eject),
             flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs,
-            location.root, flag(location.directory), layout, split, address, visit_compiler_project)
+            location.root, flag(location.directory), layout, split, publication, address, visit_compiler_project)
     }
 }
 
-fn read_compiler_project(handle: i64, fields: i64, inputs: i64, message: String) -> CompilerProject {
+fn read_compiler_project(handle: i64, fields: i64, inputs: i64, publication: i64, message: String) -> CompilerProject {
     let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
     let bases = svec_new()
     let overlays = svec_new()
@@ -845,6 +850,7 @@ fn read_compiler_project(handle: i64, fields: i64, inputs: i64, message: String)
             dependency_sources: overlays, local_cache: zones.local_cache },
         inputs: inputs, output: svec_get(fields, 3), cwd: svec_get(fields, 4),
         library_output: build_uint(svec_get(fields, 5), 2), native_dependencies: svec_get(fields, 6) == "1",
+        publication: publication,
         error: error,
     }
 }
@@ -1132,6 +1138,23 @@ fn prepare_native_libraries(project: i64, index: i64, opts: CliOptions, testing:
     return Some(buf_as_str(out))
 }
 
+fn publish_project_artifact(publication: i64, output: String) -> i64 {
+    if svec_len(publication) == 0 { return 0 }
+    let destination = svec_get(publication, 0)
+    if destination != "" {
+        if unsafe { keel_host_mkdir_p(path_dirname(destination)) } != 0 ||
+            unsafe { keel_host_copy_file(output, destination) } != 0 {
+            unsafe { keel_eprintln("error: " ++ build_host_error("cannot stage " ++ output)) }
+            return 1
+        }
+    }
+    if svec_push(publication, output) < 0 {
+        cli_error("cannot record the published project artifact")
+        return 1
+    }
+    return 0
+}
+
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
     let source = SourceProject { ..resolved.source, cache_stats: cache_stats, loaded_paths: build_int_buffer(1, 0) }
     let project = source.handle
@@ -1287,7 +1310,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings)
         }
-        if rc == 0 { return unsafe { keel_host_finish_project_build(project, index, output) } }
+        if rc == 0 { return publish_project_artifact(resolved.publication, output) }
         return rc
     }
     let directory: String = scratch_directory(workspace)
@@ -1496,12 +1519,27 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
     let timings = if opts.timings {
         timings_new(command == "build" && (opts.timings_json || opts.timings_chrome != ""))
     } else { 0 }
-    return with_compiler_project(command, opts, "", |resolved: CompilerProject| -> i64 {
-        return compile_project(command, opts, resolved, timings)
+    let report: Option[Vec[CompilerCacheTimings]] = if timings != 0 { Some(Vec[CompilerCacheTimings].new()) } else { None }
+    let result = with_compiler_project(command, opts, "", |resolved: CompilerProject| -> i64 {
+        return compile_project(command, opts, resolved, timings, report)
     })
+    if let Some(cache_rows) = report {
+        if let Some(cache) = cache_rows.get(0) {
+            let now = unsafe { keel_monotonic_now_ns() }
+            ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+            if command == "build" {
+                let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
+                let timing_status = finish_build_timings(timings, cache, opts.timings_chrome, format)
+                if format == 0 { print_timings(timings, cache, true) }
+                if result == 0 { return timing_status }
+            } else { print_timings(timings, cache, opts.json_diagnostics) }
+        }
+    }
+    return result
 }
 
-fn compile_project(command: String, opts: CliOptions, resolved: CompilerProject, timings: i64) -> i64 {
+fn compile_project(command: String, opts: CliOptions, resolved: CompilerProject, timings: i64,
+                   report: Option[Vec[CompilerCacheTimings]]) -> i64 {
     let project = resolved.source.handle
     if project == 0 {
         if opts.help { return 0 }
@@ -1535,16 +1573,8 @@ fn compile_project(command: String, opts: CliOptions, resolved: CompilerProject,
         if status != 0 { result = status }
         i += 1
     }
-    if timings != 0 {
-        let now: i64 = unsafe { keel_monotonic_now_ns() }
-        ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
-        let cache = compiler_cache_timings(cache_stats, resolved.zones, timings, opts.timings_json || opts.json_diagnostics)
-        if str_eq(command, "build") {
-            let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
-            let timing_status = finish_build_timings(timings, cache, opts.timings_chrome, format)
-            if format == 0 { print_timings(timings, cache, true) }
-            if result == 0 { result = timing_status }
-        } else { print_timings(timings, cache, opts.json_diagnostics) }
+    if let Some(cache_rows) = report {
+        cache_rows.push(compiler_cache_timings(cache_stats, resolved.zones, timings, opts.timings_json || opts.json_diagnostics))
     }
     return result
 }

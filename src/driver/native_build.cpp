@@ -410,18 +410,29 @@ void NativeBuild::run_commands(build::StepId target) {
     execute(target);
 }
 
-void NativeBuild::finish(build::StepId id, const fs::path& output) {
+fs::path NativeBuild::publication_path(build::StepId id) {
     const auto target = evaluation.default_target;
-    if (target == build::kInvalidStep || target == id) return;
+    if (target == build::kInvalidStep || target == id) return {};
     const auto order = dag.prune_and_schedule(target);
     if (std::ranges::any_of(order, [&](auto consumer) {
             return std::ranges::any_of(dag.steps()[consumer].inputs, [&](const auto& path) { return path.producer == id; });
         })) {
-        const auto emitted = state().generated / dag.steps()[id].output_path;
-        fs::create_directories(emitted.parent_path());
-        fs::copy_file(output, emitted);
+        return state().generated / dag.steps()[id].output_path;
     }
-    execute(target, id);
+    return {};
+}
+
+void NativeBuild::complete(build::StepId id) {
+    const auto target = evaluation.default_target;
+    if (target != build::kInvalidStep && target != id) execute(target, id);
+}
+
+void NativeBuild::finish(build::StepId id, const fs::path& output) {
+    if (const auto staged = publication_path(id); !staged.empty()) {
+        fs::create_directories(staged.parent_path());
+        fs::copy_file(output, staged);
+    }
+    complete(id);
 }
 
 int native_artifact_opt_level(const build::BuildStep& artifact) {

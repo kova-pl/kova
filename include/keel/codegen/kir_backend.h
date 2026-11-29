@@ -135,12 +135,14 @@ int64_t keel_host_resolve_project_snapshot(const char* input, const char* comman
                                           int64_t directory, int64_t layout);
 /* Visit synchronously with a borrowed project handle, or zero on discovery failure.
  * If present, split_request holds plan path, apply flag, and dry-run flag.
- * A split dry-run or validation failure returns before calling the visitor. */
+ * A split dry-run or validation failure returns before calling the visitor.
+ * For a scripted build, publication receives the staging path (or an empty
+ * path if unused). Append a field after publishing to run downstream steps. */
 int64_t keel_host_with_project_snapshot(const char* input, const char* command, const char* target,
                                        int64_t system_libs, int64_t eject, int64_t help,
                                        const char* definitions, const char* cache,
                                        int64_t fields, int64_t inputs, const char* root,
-                                       int64_t directory, int64_t layout, int64_t split_request, int64_t context,
+                                       int64_t directory, int64_t layout, int64_t split_request, int64_t publication, int64_t context,
                                        int64_t (*visit)(int64_t context, int64_t project));
 void keel_host_close_project(int64_t project);
 /* End the frontend cache session belonging to this project and close it. */
