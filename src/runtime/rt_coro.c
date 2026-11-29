@@ -3,6 +3,9 @@
 #endif
 #include "keel/runtime/rt_internal.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +76,7 @@ int64_t keel_execution_stack_remaining(void) {
     return sp > native_low ? (int64_t)(sp - native_low) : 0;
 }
 
-void keel_coro_check_recursion(const char* symbol) {
+void keel_trap_if_stack_budget_exceeded(const char* symbol) {
     size_t remaining = keel_coro_stack_remaining();
     if (remaining < KEEL_CORO_GUARD_SIZE)
         keel_debug_stack_budget_exceeded(symbol, remaining);

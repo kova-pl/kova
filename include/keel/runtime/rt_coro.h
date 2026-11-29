@@ -31,7 +31,7 @@ void keel_coro_stack_check(size_t frame_bytes);
 size_t keel_coro_stack_remaining(void);
 /* Includes native threads. Returns -1 if their bounds are unavailable. */
 int64_t keel_execution_stack_remaining(void);
-void keel_coro_check_recursion(const char* symbol);
+void keel_trap_if_stack_budget_exceeded(const char* symbol);
 
 /* Run a synchronous C callback on this thread's native stack. The callback
  * must return normally and may call systemstack recursively. It may not
