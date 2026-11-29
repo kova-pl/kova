@@ -1,10 +1,12 @@
 #include "keel/driver/stage1_bridge.hpp"
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
@@ -74,27 +76,52 @@ public:
     AnalyzerArena()
         : arena_(keel_chunk_mgr_create(std::numeric_limits<int64_t>::max())) {
         if (!arena_) throw std::bad_alloc();
-        keel_mem_push(arena_);
     }
 
-    ~AnalyzerArena() {
-        keel_mem_pop();
-        keel_chunk_mgr_dispose(arena_);
-    }
+    ~AnalyzerArena() { keel_chunk_mgr_dispose(arena_); }
 
     AnalyzerArena(const AnalyzerArena&) = delete;
     AnalyzerArena& operator=(const AnalyzerArena&) = delete;
+
+    keel_chunk_mgr_t* get() const { return arena_; }
 
 private:
     keel_chunk_mgr_t* arena_;
 };
 
+struct AnalyzerCall {
+    keel_stage1_analyze_fn analyzer;
+    const char* entry_path;
+    int64_t overlay_handle;
+    int64_t flags;
+    keel_chunk_mgr_t* arena;
+    const char* json = nullptr;
+    std::exception_ptr exception{};
+};
+
+int64_t invoke_analyzer(void* context) {
+    auto& call = *static_cast<AnalyzerCall*>(context);
+    keel_mem_push(call.arena);
+    try {
+        call.json = call.analyzer(call.entry_path, call.overlay_handle, call.flags);
+    } catch (...) {
+        // Let the runtime finish removing its isolation frame before rethrowing.
+        call.exception = std::current_exception();
+    }
+    keel_mem_pop();
+    return 0;
+}
+
 std::string analyzer_json(keel_stage1_analyze_fn analyzer, const char* entry_path,
                           int64_t overlay_handle, int64_t flags) {
     if (!analyzer) return {};
+    // A trap unwinds the pushed scope inside the boundary. Keep the arena
+    // owner outside it so it also lives through the copy of successful JSON.
     AnalyzerArena arena;
-    const auto* json = analyzer(entry_path, overlay_handle, flags);
-    return json ? std::string(json) : std::string{};
+    AnalyzerCall call{analyzer, entry_path, overlay_handle, flags, arena.get()};
+    if (!keel_rt_isolate_call(invoke_analyzer, &call, nullptr, nullptr, nullptr, nullptr)) return {};
+    if (call.exception) std::rethrow_exception(call.exception);
+    return call.json ? std::string(call.json) : std::string{};
 }
 
 struct OverlayView {
