@@ -30,6 +30,7 @@ struct BuildFetchState {
     versions: i64,
     roots: i64,
     records: i64,
+    compiler_mounts: i64 = 0,
 }
 
 struct BuildFetchEntry {
@@ -50,20 +51,22 @@ fn build_fetch_enabled(policy: BuildFetchPolicy) -> bool {
     return !policy.cold_start && !policy.offline
 }
 
-fn build_package_files(root: String, relative: String, files: i64, source_only: bool) -> bool {
+fn build_package_files(root: String, relative: String, files: i64, source_only: bool, keel_layout: bool) -> bool {
     let list = build_read_directory(build_path(root, relative))
     if !str_eq(list.error, "") { return false }
+    let excluded = if keel_layout { ".git|.keel-cache|keel-out" } else { ".git|.kovar-cache|.keel-cache|kovar-out|keel-out" }
     let mut i = 0
     while i < svec_len(list.names) {
         let base = svec_get(list.names, i)
         let name = build_path(relative, base)
-        if !source_only || !build_one_of(base, ".git|.kovar-cache|.keel-cache|kovar-out|keel-out") {
+        if !source_only || !build_one_of(base, excluded) {
             if !build_workspace_name(name) { return false }
             let kind = build_file_stat(build_path(root, name)).kind
             if kind == 2 {
-                if !build_package_files(root, name, files, source_only) { return false }
+                if !build_package_files(root, name, files, source_only, keel_layout) { return false }
             } else if kind != 1 { return false }
-            else if !source_only || build_one_of(base, "kovar.mod|keel.mod") || build_ends(base, ".kova") || build_ends(base, ".keel") {
+            else if !source_only || base == "keel.mod" || build_ends(base, ".keel") ||
+                (!keel_layout && (base == "kovar.mod" || build_ends(base, ".kova"))) {
                 build_sorted_insert(files, name)
             }
         }
@@ -72,10 +75,10 @@ fn build_package_files(root: String, relative: String, files: i64, source_only: 
     return true
 }
 
-fn build_package_hash(root: String, source_only: bool) -> String {
+fn build_package_hash(root: String, source_only: bool, keel_layout: bool) -> String {
     if build_file_stat(root).kind != 2 { return "" }
     let files = svec_new()
-    if !build_package_files(root, "", files, source_only) { return "" }
+    if !build_package_files(root, "", files, source_only, keel_layout) { return "" }
     // These domains are part of the v1 lock checksum ABI.
     let prefix = if source_only { "keel.fetch.path.v1" } else { "keel.package.tree.v1" }
     let bytes = unsafe { keel_bytes_from_str_owned(prefix) }
@@ -222,7 +225,7 @@ fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: Strin
                 hash: pinned, root: "", error: "" }
         }
         if build_file_stat(path).kind != 0 {
-            if !build_package_real(path) || !str_eq(build_package_hash(path, false), pinned) {
+            if !build_package_real(path) || !str_eq(build_package_hash(path, false, false), pinned) {
                 return build_fetch_error("cached Git digest mismatch for " ++ name)
             }
             return BuildFetchEntry { name: name, version: "", url: url, revision: revision, hash: pinned, root: path, error: "" }
@@ -260,7 +263,7 @@ fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: Strin
     let mut target = ""
     if str_eq(error, "") {
         if build_remove_tree(build_path(checkout, ".git")) && build_package_real(checkout) {
-            hash = build_package_hash(checkout, false)
+            hash = build_package_hash(checkout, false, false)
         }
         if str_eq(hash, "") || (pin > 0 && !str_eq(hash, pinned)) { error = "Git tree digest mismatch for " ++ name }
         let expected = build_integrity_hash(build_field_text(d, dep, "hash"))
@@ -270,7 +273,7 @@ fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: Strin
         target = build_fetch_cache_path(state, name, revision, hash)
         if unsafe { keel_host_mkdir_p(build_parent(target)) } != 0 { error = "cannot prepare Git cache" }
         else if unsafe { keel_host_rename(checkout, target) } != 0 &&
-            (!build_package_real(target) || !str_eq(build_package_hash(target, false), hash)) { error = "Git cache collision for " ++ name }
+            (!build_package_real(target) || !str_eq(build_package_hash(target, false, false), hash)) { error = "Git cache collision for " ++ name }
     }
     let _removed = build_remove_tree(stage)
     return BuildFetchEntry { name: name, version: "", url: url, revision: revision, hash: hash, root: target, error: error }
@@ -283,10 +286,16 @@ fn build_local_checkout(state: BuildFetchState, declaring: String, git_root: Str
     if !str_eq(git_root, "") && str_eq(build_relative(git_root, root), "") {
         return build_fetch_error("path dependency escapes its Git checkout: " ++ relative)
     }
-    if !build_package_real(root) { return build_fetch_error("expected package directory with a regular manifest: " ++ root) }
+    let keel_layout = state.compiler_mounts != 0
+    let valid = if keel_layout {
+        build_file_stat(root).kind == 2 && build_realpath(root) == root && build_file_stat(build_path(root, "keel.mod")).kind == 1
+    } else { build_package_real(root) }
+    if !valid {
+        return build_fetch_error("expected package directory with a regular manifest: " ++ root)
+    }
     let url = "path:" ++ normalized
     let pin = build_fetch_pin(state, name, url, minimum)
-    let hash = build_package_hash(root, true)
+    let hash = build_package_hash(root, true, keel_layout)
     if pin < 0 || str_eq(hash, "") { return build_fetch_error("ambiguous pin or invalid package tree for " ++ name) }
     if !state.tidy && (state.policy.offline || state.policy.cold_start) && (pin == 0 ||
         !str_eq(hash, build_integrity_hash(build_field_text(state.prior.data, pin, "hash")))) {
@@ -379,6 +388,8 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let min_version = build_field_text(d, dep, "version")
             let relative = build_field_text(d, dep, "path")
             let git = build_field_text(d, dep, "git")
+            if state.compiler_mounts != 0 && (relative == "" || build_field(d, dep, "options") != 0 ||
+                build_field(d, dep, "fingerprint") != 0) { return "dependency requires host resolution: " ++ alias }
             let mut entry = build_fetch_error("fetch supports path and Git dependencies: " ++ alias)
             if !str_eq(relative, "") { entry = build_local_checkout(state, root, git_root, name, min_version, relative) }
             if !str_eq(git, "") { entry = build_git_checkout(state, root, git_root, d, dep, name, min_version) }
@@ -402,7 +413,8 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
                 j += 1
                 continue
             }
-            let nested = build_read_manifest(entry.root, "mod")
+            let nested = if state.compiler_mounts != 0 { build_read_keel_manifest(entry.root) }
+                else { build_read_manifest(entry.root, "mod") }
             if !str_eq(nested.error, "") { return nested.error }
             let p = nested.data
             let raw_version = build_field_text(p, nested.root, "version")
@@ -415,6 +427,10 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let key = name ++ "@" ++ build_compat_family(version)
             let found = build_string_index(state.identities, key)
             if build_string_index(state.active, entry.root) >= 0 { return "cyclic dependency at " ++ entry.root }
+            if state.compiler_mounts != 0 {
+                if svec_push(state.compiler_mounts, alias) < 0 || svec_push(state.compiler_mounts, name) < 0 ||
+                    svec_push(state.compiler_mounts, entry.root) < 0 { return "cannot record dependency " ++ alias }
+            }
             if found >= 0 {
                 if !str_eq(svec_get(state.roots, found), entry.root) || !str_eq(svec_get(state.versions, found), version) {
                     return "conflicting dependency selections for " ++ name
@@ -429,7 +445,9 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
                 if !str_eq(error, "") { return error }
                 let record = BuildFetchEntry { name: name, version: version, url: entry.url, revision: entry.revision,
                     hash: entry.hash, root: entry.root, error: "" }
-                build_sorted_insert(state.records, build_fetch_record(record, nested, d, dep, build_fetch_join(child_deps, ",")))
+                if state.compiler_mounts == 0 {
+                    build_sorted_insert(state.records, build_fetch_record(record, nested, d, dep, build_fetch_join(child_deps, ",")))
+                }
             }
             let previous = build_string_index(aliases, alias)
             if previous >= 0 {
@@ -574,7 +592,7 @@ pub fn build_tidy(directory: String, check_only: bool) -> BuildTidyResult {
     let imports = svec_new()
     let locals = svec_new()
     let files = svec_new()
-    if !build_package_files(root, "", files, true) {
+    if !build_package_files(root, "", files, true, false) {
         return BuildTidyResult { added: added, removed: removed, unresolved: unresolved, changed: false, pruned: svec_new(), error: "cannot scan package sources" }
     }
     let mut i = 0

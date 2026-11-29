@@ -1,6 +1,8 @@
 package keelc_stage1
 
 import build_manifest
+import build_fetch
+import loader
 import process
 
 struct CompilerProjectLocation {
@@ -58,13 +60,6 @@ fn compiler_default_project_layout(root: String, testing: bool) -> i64 {
     return layout
 }
 
-fn compiler_project_manifest(root: String) -> BuildDocument {
-    let path = build_path(root, "keel.mod")
-    let text = if build_file_stat(path).kind == 1 { build_read_text_file(path, 16777216) } else { "" }
-    let doc = build_parse_data(text, path, false)
-    return BuildDocument { ..doc, error: build_manifest_validate(doc) }
-}
-
 fn compiler_check_local_cache(root: String) -> String {
     let cwd = build_realpath(".")
     let config = build_zone_config("")
@@ -73,6 +68,92 @@ fn compiler_check_local_cache(root: String) -> String {
     let base = if local == "" { compiler_scratch_root("") } else { local }
     if base == "" { return "" }
     return build_path(base, "workspaces/" ++ build_blake3_text(root))
+}
+
+fn compiler_mount_file(project: SourceProject, origins: i64, target: String, path: String, import_path: String) -> bool {
+    if build_path_has_kind(target, 1) { return true }
+    let mounted = build_weakly_canonical(target)
+    let prior = source_dependency_slot(project, mounted)
+    if prior >= 0 { return svec_get(origins, prior) == path }
+    let size = build_file_stat(path).size
+    let text = if import_path == "" { build_read_text_file(path, BUILD_CACHE_MAX_FILE) } else { "import " ++ import_path ++ "\n" }
+    if text == "" && size != 0 { return false }
+    let slot = svec_push(project.dependency_sources, text)
+    if slot < 0 || svec_push(origins, path) < 0 || svec_push(project.dependencies, mounted) < 0 { return false }
+    sym_index_insert(project.dependency_index, mounted, slot)
+    return true
+}
+
+fn compiler_mount_tree(project: SourceProject, origins: i64, target: String, source: String) -> bool {
+    let listing = build_read_directory(source)
+    if listing.error != "" { return false }
+    let mut i = 0
+    while i < svec_len(listing.names) {
+        let leaf = svec_get(listing.names, i)
+        let path = build_path(source, leaf)
+        let destination = build_path(target, leaf)
+        let kind = build_file_stat(path).kind
+        if kind == 2 && !compiler_mount_tree(project, origins, destination, path) { return false }
+        if kind == 1 && build_ends(leaf, ".keel") && !compiler_mount_file(project, origins, destination, path, "") { return false }
+        if kind == 3 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn compiler_mount_dependency(project: SourceProject, origins: i64, alias: String, name: String, root: String) -> bool {
+    let target = build_path(project.root, "src/" ++ alias)
+    let source = build_path(root, "src")
+    if build_path_has_kind(source, 2) && !compiler_mount_tree(project, origins, target, source) { return false }
+    let entries = svec_new()
+    let _lib = svec_push(entries, build_path(source, "lib.keel"))
+    let _named = svec_push(entries, build_path(source, name ++ ".keel"))
+    let _root = svec_push(entries, build_path(root, name ++ ".keel"))
+    let _main = svec_push(entries, build_path(source, "main.keel"))
+    let mut i = 0
+    while i < svec_len(entries) {
+        let entry = svec_get(entries, i)
+        if build_path_has_kind(entry, 1) {
+            let leaf = if i == 2 { "__keel_fetch_entry" } else { path_stem(entry) }
+            return compiler_mount_file(project, origins, build_path(target, leaf ++ ".keel"), entry, "") &&
+                compiler_mount_file(project, origins, target ++ ".keel", entry, alias ++ "." ++ leaf)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn compiler_check_sources(root: String, local_cache: String, manifest: BuildDocument) -> Option[SourceProject] {
+    let data = manifest.data
+    let deps = build_field(data, manifest.root, "deps")
+    let build_deps = build_field(data, manifest.root, "build_deps")
+    let dev_deps = build_field(data, manifest.root, "dev_deps")
+    let x_dependency = build_field(data, deps, "x") != 0 || build_field(data, build_deps, "x") != 0 || build_field(data, dev_deps, "x") != 0
+    let base = SourceProject { root: root, local_cache: local_cache, x_dependency: x_dependency }
+    if deps == 0 && build_deps == 0 && dev_deps == 0 { return Some(base) }
+
+    let lock = build_path(root, "keel.lock")
+    if build_file_stat(lock).kind != 1 { return None }
+    let prior = build_read_manifest_file(lock, "lock")
+    if prior.error != "" || !prior.data.json { return None }
+    let mounts = svec_new()
+    if mounts == 0 { return None }
+    let state = BuildFetchState { root: root, cache: "", global: false,
+        policy: BuildFetchPolicy { offline: true, cold_start: false, update: false }, tidy: false, prior: prior,
+        active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(),
+        versions: svec_new(), roots: svec_new(), records: 0, compiler_mounts: mounts }
+    if build_fetch_visit(state, root, "", manifest, svec_new(), 0) != "" { return None }
+    if svec_len(mounts) == 0 { return Some(base) }
+    let project = SourceProject { ..base, dependencies: svec_new(), dependency_index: sym_index_new(), dependency_sources: svec_new() }
+    let origins = svec_new()
+    let mut i = 0
+    while i < svec_len(mounts) {
+        if !compiler_mount_dependency(project, origins, svec_get(mounts, i), svec_get(mounts, i + 1), svec_get(mounts, i + 2)) {
+            return None
+        }
+        i += 3
+    }
+    return Some(project)
 }
 
 // A standalone source can still load a native extension from an x package.

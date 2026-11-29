@@ -24,6 +24,36 @@ def run(args, cwd, env, expect=0):
     return result
 
 
+def test_check_locked_dependencies(work, env):
+    app = work / "check-app"
+    write(app / "keel.mod", '.{name: "app", deps: .{util: .{package: "library", path: "../check-library"}}}\n')
+    write(app / "src/main.keel", "import util.{answer}\nfn main() -> i64 { return answer() }\n")
+    library = work / "check-library"
+    write(library / "keel.mod", '.{name: "library", deps: .{nested: .{path: "../check-nested"}}}\n')
+    write(library / "src/lib.keel", "import nested.{number}\npub fn answer() -> i64 { return number() }\n")
+    nested = work / "check-nested"
+    write(nested / "keel.mod", '.{name: "nested"}\n')
+    nested_entry = nested / "nested.keel"
+    write(nested_entry, "pub fn number() -> i64 { return 42 }\n")
+
+    env = {**env, "KEEL_IO_PROFILE": ""}
+    run([compiler, "fetch", app], work, env)
+    kir = work / "dependencies.kir"
+    check = [compiler, "check", app, f"--emit-kir={kir}"]
+    run(check, work, env)
+    initial = kir.read_bytes()
+    assert b"RET (scalar i64 42)" in initial
+    run([*check, "--io-profile=auto"], work, env)
+    assert kir.read_bytes() == initial
+
+    write(app / "src/util.keel", "pub fn answer() -> i64 { return 1 }\n")
+    run(check, work, env)
+    assert b"RET (scalar i64 1)" in kir.read_bytes()
+    write(nested_entry, "pub fn number() -> i64 { return 43 }\n")
+    stale = run(check, work, env, expect=1)
+    assert "offline path dependency does not match keel.lock: nested" in stale.stderr
+
+
 def test_compiler_timings(work, env):
     source = work / "timed.keel"
     trace = work / "timings" / "trace.json"
@@ -565,6 +595,7 @@ pub fn {name}_value() -> i64 {{ return 1 }}
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
+    test_check_locked_dependencies(work, env)
     test_compiler_timings(work, env)
     test_native_project(work, env)
     test_imported_native_package(work, env)
