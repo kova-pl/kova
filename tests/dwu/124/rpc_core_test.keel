@@ -1051,6 +1051,68 @@ fn test_session_truncated_frame() -> void {
     require("truncated frame leaves no client waiter", client.inflight_count() == 0)
 }
 
+fn send_test_frame(raw: TcpStream, frame: Frame, limit: i64) -> Result[void, RpcError] {
+    defer frame.destroy()
+    let wire = try encode_frame(frame, limit)
+    defer wire.destroy()
+    require("send loopback fixture frame", send_all(raw, wire))
+    return Ok(void)
+}
+
+fn test_clean_half_close_drains_replies() -> Result[void, RpcError] {
+    let (mut raw, stream) = try loopback_pair()
+    defer raw.close()
+    let limit = 128
+    let server = try RpcServer.from_stream(stream, RpcConfig.new(limit, 4), test_handler, 0)
+    defer server.destroy()
+
+    try send_test_frame(raw, Frame.request(21, 0, bytes_of("120|first")), limit)
+    try send_test_frame(raw, Frame.request(22, 0, bytes_of("60|second")), limit)
+    try send_test_frame(raw, Frame.ping(23), limit)
+    require("peer half-closes its write direction", unsafe { shutdown(raw.fd, 1) } == 0)
+
+    let decoder = try FrameDecoder.create(limit)
+    defer decoder.destroy()
+    let mut received = 0
+    let mut seen = 0
+    while true {
+        let chunk = raw.recv_bytes(4096) catch |_| { return Err(RpcError.Disconnected) }
+        defer chunk.destroy()
+        if chunk.is_empty() {
+            break
+        }
+        let mut offset = 0
+        while offset < chunk.len() {
+            offset += try decoder.feed_from(chunk, offset)
+            if let Some(frame) = try decoder.next() {
+                received += 1
+                if frame.header.msg_kind == MsgKind.Response && frame.header.request_id == 21 &&
+                text_of(frame.payload) == "first" {
+                    seen |= 1
+                }
+                if frame.header.msg_kind == MsgKind.Response && frame.header.request_id == 22 &&
+                text_of(frame.payload) == "second" {
+                    seen |= 2
+                }
+                if frame.header.msg_kind == MsgKind.Ping && frame.header.request_id == 23 {
+                    seen |= 4
+                }
+                frame.destroy()
+            }
+        }
+    }
+    try decoder.finish()
+    require(
+        "clean half-close drains both replies and the pong before EOF",
+        received == 3 && seen == 7,
+    )
+    require(
+        "server closes after draining the terminal writes",
+        server.is_closed() && server.active_count() == 0,
+    )
+    return Ok(void)
+}
+
 fn test_duplicate_and_unknown_ids() -> void {
     let config = RpcConfig.new(4096, 8)
     let (mut raw, mut server_stream) = loopback_pair() catch |_| {
@@ -1225,6 +1287,9 @@ fn main() {
     test_inflight_limit()
     test_session_version_mismatch()
     test_session_truncated_frame()
+    test_clean_half_close_drains_replies() catch |_| {
+        require("clean half-close fixture", false)
+    }
     test_duplicate_and_unknown_ids()
     println("DWU 124 RPC core PASS")
 }

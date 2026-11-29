@@ -80,6 +80,7 @@ struct ServerState {
     next_outbound_id: i64,
     max_inflight: i64,
     closed: i64,
+    read_eof: bool,
     terminal_error: i64,
     stale_frames: i64,
     handled: i64,
@@ -87,6 +88,9 @@ struct ServerState {
     canceled: i64,
 }
 
+// The request buffer is borrowed for the duration of the handler. Returning
+// it as the response is allowed. A different response buffer transfers its
+// ownership to the session.
 pub type RpcHandler = fn(Bytes, i64) -> Result[Bytes, RpcError]
 
 fn client_state(address: SessionState) -> ClientState {
@@ -330,6 +334,7 @@ fn rpc_channel_capacity(max_inflight: i64) -> i64 {
 
 fn client_clear_outbound_locked(state: ClientState) -> void {
     let keys = state.outbound.keys()
+    defer keys.destroy()
     let mut index = 0
     while index < keys.len() {
         match state.outbound.remove(keys.index_get(index)) {
@@ -342,6 +347,7 @@ fn client_clear_outbound_locked(state: ClientState) -> void {
 
 fn server_clear_outbound_locked(state: ServerState) -> void {
     let keys = state.outbound.keys()
+    defer keys.destroy()
     let mut index = 0
     while index < keys.len() {
         match state.outbound.remove(keys.index_get(index)) {
@@ -354,6 +360,7 @@ fn server_clear_outbound_locked(state: ServerState) -> void {
 
 fn client_fail_all_locked(state: ClientState, status: i64) -> void {
     let keys = state.pending.keys()
+    defer keys.destroy()
     let mut index = 0
     while index < keys.len() {
         let key = keys.index_get(index)
@@ -369,23 +376,6 @@ fn client_fail_all_locked(state: ClientState, status: i64) -> void {
                     )
                     call.completion.complete()
                 }
-            },
-            None => {},
-        }
-        index += 1
-    }
-}
-
-fn server_fail_active_locked(state: ServerState, status: i64) -> void {
-    let keys = state.active.keys()
-    let mut index = 0
-    while index < keys.len() {
-        let key = keys.index_get(index)
-        match state.active.get(key) {
-            Some(entry) => {
-                let mut call = entry
-                call.status = status
-                let _ = state.active.insert(key, call)
             },
             None => {},
         }
@@ -416,7 +406,7 @@ fn server_mark_closed(address: SessionState, error: RpcError) -> bool {
         current.closed = 1
         current.terminal_error = rpc_error_code(error)
         server_store(address, current)
-        server_fail_active_locked(current, RPC_CALL_DISCONNECTED)
+        current.active.clear()
         server_clear_outbound_locked(current)
     }
     address.gate.unlock()
@@ -912,6 +902,28 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
     }
 }
 
+// Once the peer ends its request stream, the last reservation closes the
+// queue. Channel receivers can still drain every admitted frame after close.
+fn server_remove_request_locked(address: SessionState, current: ServerState, id: u64) -> void {
+    let _ = current.active.remove(id)
+    if current.read_eof && current.active.is_empty() {
+        address.outbox.close()
+    }
+}
+
+fn server_read_eof(address: SessionState) -> void {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    let mut current = server_state(address)
+    if current.closed == 0 {
+        current.read_eof = true
+        server_store(address, current)
+        if current.active.is_empty() {
+            address.outbox.close()
+        }
+    }
+}
+
 fn server_begin_handler(
     address: SessionState,
     id: u64,
@@ -923,7 +935,7 @@ fn server_begin_handler(
     let current = server_state(address)
     let mut call = current.active.get(id) orelse { return false }
     if current.closed != 0 || call.status != RPC_CALL_WAITING {
-        let _ = current.active.remove(id)
+        server_remove_request_locked(address, current, id)
         return false
     }
     call.task_exec = task_exec
@@ -948,7 +960,7 @@ fn server_claim_reply(address: SessionState, id: u64, deadline_ns: i64, handled:
     }
     call.task_exec = 0
     if current.closed != 0 || call.status == RPC_CALL_CANCELED || call.reply_written {
-        let _ = current.active.remove(id)
+        server_remove_request_locked(address, current, id)
     } else if call.status == RPC_CALL_WAITING {
         let expired = deadline_ns != 0 && monotonic_now_ns() >= deadline_ns
         call.status = if expired { RPC_CALL_DEADLINE } else { RPC_SERVER_REPLYING }
@@ -1223,13 +1235,10 @@ fn server_reader(address: SessionState, read_slot: Bytes, handler: RpcHandler,
         let chunk = match reader.recv_bytes(RPC_READ_CHUNK_BYTES) {
             Ok(Some(data)) => data,
             Ok(None) => {
-                let clean = match decoder.finish() {
-                    Ok(_) => true,
-                    Err(_) => false,
+                match decoder.finish() {
+                    Ok(_) => server_read_eof(address),
+                    Err(error) => server_stop_transport(address, error, scope),
                 }
-                server_stop_transport(address,
-                    if clean { RpcError.PeerClosed } else { RpcError.Truncated }, scope,
-                )
                 return
             },
             Err(_) => {
@@ -1277,7 +1286,7 @@ fn server_finish_write(address: SessionState, id: u64) -> void {
     let current = server_state(address)
     let mut call = current.active.get(id) orelse { return }
     if call.task_exec == 0 {
-        let _ = current.active.remove(id)
+        server_remove_request_locked(address, current, id)
     } else {
         call.reply_written = true
         let _ = current.active.insert(id, call)
@@ -1296,7 +1305,14 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
     while true {
         let sequence = match outbox.recv() {
             Ok(value) => value,
-            Err(_) => { return },
+            Err(SyncErr.Closed) => {
+                server_stop_transport(address, RpcError.PeerClosed, scope)
+                return
+            },
+            Err(_) => {
+                server_stop_transport(address, RpcError.WriteFailed, scope)
+                return
+            },
         }
         rpc_lock(address.gate)
         let current = server_state(address)
@@ -1409,7 +1425,6 @@ impl RpcClient {
             max_frame_bytes: config.max_frame_bytes,
         }
         client_store(address, ClientState {
-
             pending: pending,
             outbound: outbound,
             next_request_id: 1,
@@ -1445,7 +1460,7 @@ impl RpcClient {
         match writer {
             Ok(_) => {},
             Err(_) => {
-                scope.cancel()
+                client_stop_transport(address, RpcError.Disconnected, scope)
                 let _ = scope.join()
                 rpc_close_write_slot(write_slot)
                 write_slot.destroy()
@@ -1668,6 +1683,7 @@ impl RpcClient {
         let _ = scope.join()
         let state = client_state(address)
         let keys = state.pending.keys()
+        defer keys.destroy()
         let mut index = 0
         while index < keys.len() {
             let key = keys.index_get(index)
@@ -1747,12 +1763,12 @@ impl RpcServer {
             max_frame_bytes: config.max_frame_bytes,
         }
         server_store(address, ServerState {
-
             active: active,
             outbound: outbound,
             next_outbound_id: 1,
             max_inflight: config.max_inflight,
             closed: 0,
+            read_eof: false,
             terminal_error: 0,
             stale_frames: 0,
             handled: 0,
@@ -1785,7 +1801,7 @@ impl RpcServer {
         match writer {
             Ok(_) => {},
             Err(_) => {
-                scope.cancel()
+                server_stop_transport(address, RpcError.Disconnected, scope)
                 let _ = scope.join()
                 rpc_close_write_slot(write_slot)
                 write_slot.destroy()
@@ -1874,14 +1890,6 @@ impl RpcServer {
         let manager = self.manager
         let owns_manager = self.owns_manager
         let _ = scope.join()
-        let state = server_state(address)
-        let keys = state.active.keys()
-        let mut index = 0
-        while index < keys.len() {
-            let _ = state.active.remove(keys.index_get(index))
-            index += 1
-        }
-        server_clear_outbound_locked(state)
         server_release_state(address)
         scope.destroy()
         if owns_manager {
