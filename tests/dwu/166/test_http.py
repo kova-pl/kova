@@ -142,8 +142,9 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(http.finish_outgoing_body(body, None), ok())
 
         with host(grant=grant(AUTHORITY)) as vm:
-            self.assertEqual(vm.http.incoming_handle("127.0.0.1", 8081, request, guest),
-                             err(Case("HTTP-request-denied")))
+            for listener, port in (("127.0.0.1", 8081), ("127.0.0.1", 0), ("not/a/host", 8080)):
+                self.assertEqual(vm.http.incoming_handle(listener, port, request, guest),
+                                 err(Case("HTTP-request-denied")))
             self.assertEqual(vm.http.incoming_handle("127.0.0.1", 8080, request, guest),
                              ok(Response(202, body=b"reply")))
             self.assertEqual(len(vm.resources), 0)
@@ -209,6 +210,22 @@ class HttpTests(unittest.TestCase):
                 self.assertTrue(broker.stopped.is_set())
                 self.assertTrue(broker.response.cancelled())
                 self.assertEqual(len(vm.resources), 0)
+
+    def test_cancellation_keeps_already_completed_trailers(self):
+        with host(grant=grant(AUTHORITY)) as vm:
+            http = vm.http
+
+            def guest(request, _):
+                body = http.incoming_body(request).value
+                trailers = http.finish_incoming_body(body)
+                vm.cancel()
+                fields = http.trailers_get(trailers).value.value
+                self.assertEqual(http.fields_entries(fields), [("x-end", b"sent")])
+
+            request = Request(trailers=(("x-end", b"sent"),))
+            self.assertEqual(http.incoming_handle("127.0.0.1", 8080, request, guest),
+                             err(Case("connection-terminated")))
+        self.assertEqual(len(vm.resources), 0)
 
     def test_dropped_body_aborts_deferred_request(self):
         broker = Broker()

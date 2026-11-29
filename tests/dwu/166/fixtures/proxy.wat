@@ -26,6 +26,7 @@
 (core func $stream (canon lower (func @stream@) (memory $memory)))
 (core func $read (canon lower (func @read@) (memory $memory) (realloc $realloc)))
 (core func $finish (canon lower (func @finish@)))
+(core func $trailers (canon lower (func @trailers@) (memory $memory) (realloc $realloc)))
 (core func $body (canon lower (func @body@) (memory $memory)))
 (core func $output (canon lower (func @output@) (memory $memory)))
 (core func $write (canon lower (func @write@) (memory $memory)))
@@ -34,6 +35,7 @@
 (core func $drop-input (canon resource.drop @input-stream@))
 (core func $drop-output (canon resource.drop @output-stream@))
 (core func $drop-trailers (canon resource.drop @future-trailers@))
+(core func $drop-fields (canon resource.drop @fields-type@))
 (core func $drop-poll (canon resource.drop @pollable@))
 (core func $drop-future (canon resource.drop @future-response@))
 (core func $drop-response (canon resource.drop @incoming-response@))
@@ -54,6 +56,7 @@
   (import "host" "stream" (func $stream (param i32 i32)))
   (import "host" "read" (func $read (param i32 i64 i32)))
   (import "host" "finish" (func $finish (param i32) (result i32)))
+  (import "host" "trailers" (func $trailers (param i32 i32)))
   (import "host" "body" (func $body (param i32 i32)))
   (import "host" "output" (func $output (param i32 i32)))
   (import "host" "write" (func $write (param i32 i32 i32 i32)))
@@ -62,6 +65,7 @@
   (import "host" "drop-input" (func $drop-input (param i32)))
   (import "host" "drop-output" (func $drop-output (param i32)))
   (import "host" "drop-trailers" (func $drop-trailers (param i32)))
+  (import "host" "drop-fields" (func $drop-fields (param i32)))
   (import "host" "drop-poll" (func $drop-poll (param i32)))
   (import "host" "drop-future" (func $drop-future (param i32)))
   (import "host" "drop-response" (func $drop-response (param i32)))
@@ -83,7 +87,14 @@
     (local.set $data (i32.load (i32.const 4)))
     (local.set $length (i32.load (i32.const 8)))
     (call $drop-input (local.get $stream))
-    (call $drop-trailers (call $finish (local.get $body)))
+    (local.set $future (call $finish (local.get $body)))
+    (call $trailers (local.get $future) (i32.const 0))
+    (call $expect (i32.eq (i32.load8_u (i32.const 0)) (i32.const 1)))
+    (call $expect (i32.eqz (i32.load8_u (i32.const 8))))
+    (call $expect (i32.eqz (i32.load8_u (i32.const 16))))
+    (if (i32.load8_u (i32.const 24))
+      (then (call $drop-fields (i32.load (i32.const 28)))))
+    (call $drop-trailers (local.get $future))
 
     (local.set $request (call $request (call $fields)))
     (call $expect (i32.eqz (call $authority (local.get $request) (i32.const 1) (i32.const 256) (i32.const 8))))
@@ -96,10 +107,14 @@
         (call $get (local.get $future) (i32.const 0))
         (call $expect (i32.eq (i32.load8_u (i32.const 0)) (i32.const 1))) ;; some
         (call $expect (i32.eqz (i32.load8_u (i32.const 8))))  ;; result.ok
-        (call $expect (i32.eqz (i32.load8_u (i32.const 16)))) ;; result.ok
-        (local.set $response (i32.load (i32.const 24)))
-        (local.set $status (call $status (local.get $response)))
-        (call $drop-response (local.get $response))
+        (if (i32.eqz (i32.load8_u (i32.const 16)))
+          (then
+            (local.set $response (i32.load (i32.const 24)))
+            (local.set $status (call $status (local.get $response)))
+            (call $drop-response (local.get $response)))
+          (else
+            (call $expect (i32.eq (i32.load8_u (i32.const 24)) (i32.const 1))) ;; DNS-error
+            (local.set $status (i32.const 502))))
         (call $drop-poll (local.get $poll))
         (call $drop-future (local.get $future)))
       (else
@@ -137,6 +152,7 @@
   (export "stream" (func $stream))
   (export "read" (func $read))
   (export "finish" (func $finish))
+  (export "trailers" (func $trailers))
   (export "body" (func $body))
   (export "output" (func $output))
   (export "write" (func $write))
@@ -145,6 +161,7 @@
   (export "drop-input" (func $drop-input))
   (export "drop-output" (func $drop-output))
   (export "drop-trailers" (func $drop-trailers))
+  (export "drop-fields" (func $drop-fields))
   (export "drop-poll" (func $drop-poll))
   (export "drop-future" (func $drop-future))
   (export "drop-response" (func $drop-response))))))

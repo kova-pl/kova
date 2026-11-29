@@ -11,7 +11,7 @@ from p2_host.contract import contracts
 from p2_host.core import Cancelled, Case, Trap, err, ok
 from p2_host.engine import instantiate
 from p2_host.filesystem import Preopen, Root
-from p2_host.http import Request, Response, Transfer
+from p2_host.http import HttpFailure, Request, Response, Transfer
 from p2_host.imports import bind_imports
 from p2_host.io import Output
 
@@ -173,6 +173,8 @@ def proxy():
         "stream": (HTTP, "[method]incoming-body.stream"),
         "read": (STREAMS, "[method]input-stream.blocking-read"),
         "finish": (HTTP, "[static]incoming-body.finish"),
+        "trailers": (HTTP, "[method]future-trailers.get"),
+        "fields-type": (HTTP, "type:fields"),
         "body": (HTTP, "[method]outgoing-response.body"),
         "output": (HTTP, "[method]outgoing-body.write"),
         "write": (STREAMS, "[method]output-stream.blocking-write-and-flush"),
@@ -211,7 +213,21 @@ class ProxyTests(unittest.TestCase):
                 self.assertEqual(guest.handle("127.0.0.1", 8081, request), err(Case("HTTP-request-denied")))
                 expected = Response(201 if granted else 403, body=b"echo")
                 self.assertEqual(guest.handle("127.0.0.1", 8080, request), ok(expected))
+                request = Request(body=b"echo", trailers=(("x-end", b"yes"),))
+                self.assertEqual(guest.handle("127.0.0.1", 8080, request), ok(expected))
                 self.assertEqual(len(vm.resources), 0)
+            self.assertEqual(len(vm.resources), 0)
+
+    def test_proxy_receives_typed_broker_failure(self):
+        def transport(*_):
+            response = Future()
+            response.set_exception(HttpFailure(Case("DNS-error", {"rcode": "SERVFAIL", "info-code": 2})))
+            return Transfer(response, response.cancel)
+
+        vm = host(grant=grant({"net": [self.listen, self.connect]}), transport=transport)
+        with instantiate(vm, proxy()) as guest:
+            self.assertEqual(guest.handle("127.0.0.1", 8080, Request(body=b"x")),
+                             ok(Response(502, body=b"x")))
             self.assertEqual(len(vm.resources), 0)
 
     def test_cancels_proxy_wait_and_reclaims_live_resources(self):

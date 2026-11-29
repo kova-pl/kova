@@ -399,8 +399,8 @@ class Http:
         future = self.table.get(handle, TRAILERS_FUTURE)
 
         def trailers():
-            if self.host.wakeup.cancelled:
-                return err(TERMINATED)
+            # Buffered ingress has already completed by the time finish
+            # exposes its trailers, even if the component later cancels.
             value = future.value
             return ok(None if value is None else self.fields(value, immutable=True))
 
@@ -509,7 +509,11 @@ class Http:
     def incoming_handle(self, listener, port, request, guest):
         if self.host.wakeup.cancelled:
             return err(TERMINATED)
-        if not self.host.permits("net", "listen", "host", host_name(listener), port):
+        try:
+            listener = host_name(listener)
+        except ValueError:
+            return err(Case("HTTP-request-denied"))
+        if not 1 <= port <= 65535 or not self.host.permits("net", "listen", "host", listener, port):
             return err(Case("HTTP-request-denied"))
         if len(request.body) > self.body_limit:
             return err(Case(BODY_SIZE, self.body_limit))
