@@ -342,6 +342,8 @@ void keel_trap(const char* msg);
 
 /* Terminal runtime faults that must bypass user trap handlers. */
 void keel_rt_fatal_trap(const char* msg);
+void keel_debug_stack_budget_exceeded(const char* symbol, size_t remaining);
+void keel_rt_fatal_stack_budget(const keel_trap_info_t* info);
 
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
  * Resource predicates and membership share the resource lock. Acquire it

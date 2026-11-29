@@ -17,6 +17,30 @@ typedef struct legacy_drain {
 
 static KEEL_THREAD_LOCAL legacy_drain_t* current_drain;
 
+size_t keel_coro_stack_remaining(void) {
+#if defined(_MSC_VER)
+    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
+#else
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+#endif
+#if defined(_WIN32)
+    if (!keel_carrier_on_coro_stack()) return SIZE_MAX;
+    MEMORY_BASIC_INFORMATION region;
+    if (!VirtualQuery((void*)sp, &region, sizeof(region))) return 0;
+    uintptr_t limit = (uintptr_t)region.AllocationBase + KEEL_CORO_GUARD_SIZE;
+#else
+    uintptr_t limit = keel_coro_current_stack_limit();
+    if (!limit) return SIZE_MAX;
+#endif
+    return sp > limit ? sp - limit : 0;
+}
+
+void keel_coro_check_recursion(const char* symbol) {
+    size_t remaining = keel_coro_stack_remaining();
+    if (remaining < KEEL_CORO_GUARD_SIZE)
+        keel_debug_stack_budget_exceeded(symbol, remaining);
+}
+
 static legacy_drain_t* find_drain(const keel_task_mgr_t* mgr) {
     for (legacy_drain_t* drain = current_drain; drain; drain = drain->parent) {
         if (drain->mgr == mgr) return drain;

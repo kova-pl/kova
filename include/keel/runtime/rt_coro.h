@@ -27,6 +27,10 @@ bool keel_coro_set_slab_stack_size(size_t bytes);
 uintptr_t keel_coro_current_stack_limit(void);
 void keel_coro_stack_check(size_t frame_bytes);
 
+/* Bytes above the coroutine's reserved emergency margin, SIZE_MAX off-fiber. */
+size_t keel_coro_stack_remaining(void);
+void keel_coro_check_recursion(const char* symbol);
+
 /* Run a synchronous C callback on this thread's native stack. The callback
  * must return normally and may call systemstack recursively. It may not
  * suspend the requesting coroutine or unwind across the call boundary. */

@@ -394,6 +394,13 @@ void keel_rt_fatal_trap(const char* msg) {
     fatal_trap("RuntimeTrap", msg ? msg : "unknown trap", NULL, default_domain_id(), 0, NULL);
 }
 
+void keel_rt_fatal_stack_budget(const keel_trap_info_t* info) {
+    const keel_context_frame_t* ctx = keel_current_frame();
+    fatal_trap("STACK_BUDGET_EXCEEDED", info->message, info,
+               ctx->domain ? ctx->domain->domain_id : default_domain_id(),
+               (uintptr_t)keel_carrier_bound(), NULL);
+}
+
 static const char* trap_kind_name(keel_trap_kind_t kind) {
     switch (kind) {
         case KEEL_TRAP_KIND_RUNTIME: return "RuntimeTrap";
@@ -405,6 +412,7 @@ static const char* trap_kind_name(keel_trap_kind_t kind) {
         case KEEL_TRAP_KIND_REENTRANT_ITER: return "ReentrantIter";
         case KEEL_TRAP_KIND_ISLAND_VIOLATION: return "IslandViolation";
         case KEEL_TRAP_KIND_EXPLICIT_PANIC: return "ExplicitPanic";
+        case KEEL_TRAP_KIND_STACK_BUDGET_EXCEEDED: return "STACK_BUDGET_EXCEEDED";
     }
     return "RuntimeTrap";
 }

@@ -57,6 +57,41 @@ _Static_assert(KEEL_CRASH_PACKET_WIRE_SIZE == sizeof(keel_crash_packet_t) + 4,
 _Static_assert(KEEL_CRASH_PACKET_V2_WIRE_SIZE == sizeof(keel_crash_packet_v2_t) + 4,
                "crash packet v2 wire layout");
 
+#if !defined(KEEL_WASM_MINIMAL)
+typedef struct {
+    keel_trap_info_t trap;
+    const char* symbol;
+    size_t remaining;
+} stack_budget_failure_t;
+
+static void* report_stack_budget(void* arg) {
+    stack_budget_failure_t* failure = arg;
+    char message[256];
+    snprintf(message, sizeof(message), "STACK_BUDGET_EXCEEDED in %.128s (%zu bytes remaining, %u frames captured)",
+             failure->symbol, failure->remaining, (unsigned)failure->trap.pc_count);
+    failure->trap.message = message;
+    keel_rt_fatal_stack_budget(&failure->trap);
+    return NULL;
+}
+
+void keel_debug_stack_budget_exceeded(const char* symbol, size_t remaining) {
+    stack_budget_failure_t failure = {
+        .trap = {.kind = KEEL_TRAP_KIND_STACK_BUDGET_EXCEEDED,
+                 .holding_shared_lock = keel_current_frame()->shared_write_lock_depth > 0},
+        .symbol = symbol, .remaining = remaining,
+    };
+#if defined(_MSC_VER)
+    keel_trap_capture_pcs(&failure.trap, 0, (uintptr_t)_ReturnAddress());
+#else
+    keel_trap_capture_pcs(&failure.trap, (uintptr_t)__builtin_frame_address(0),
+                          (uintptr_t)__builtin_return_address(0));
+#endif
+    /* Capture the fiber first. Symbol formatting and packet emission can
+     * use the native stack even on the smallest slab. */
+    keel_systemstack_call(report_stack_budget, &failure);
+}
+#endif
+
 void keel_sim_chaos_trace(keel_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
     const uint64_t fields[] = {event, subject, detail};
     uint64_t hash = chaos->transcript_hash;
