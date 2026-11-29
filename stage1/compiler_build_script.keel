@@ -1,0 +1,659 @@
+package keelc_stage1
+
+import std.collections.{Vec}
+import build_step_dag
+import compiler_native
+
+struct CompilerBuildPath {
+    path: String = "",
+    producer: i64 = -1,
+}
+
+struct CompilerBuildStep {
+    source: CompilerBuildPath = CompilerBuildPath {},
+    destination: String = "",
+    target: String = "",
+    optimize: String = "",
+    shared: bool = false,
+    native_sources: Vec[CompilerBuildPath],
+    native_flags: i64,
+    includes: Vec[CompilerBuildPath],
+    libraries: i64,
+    file_args: Vec[CompilerBuildPath],
+    file_slots: i64,
+    generated: i64,
+    done: i64,
+}
+
+fn compiler_build_step() -> CompilerBuildStep {
+    return CompilerBuildStep { native_sources: Vec[CompilerBuildPath].new(), native_flags: ivec_new(),
+        includes: Vec[CompilerBuildPath].new(), libraries: svec_new(), file_args: Vec[CompilerBuildPath].new(),
+        file_slots: ivec_new(), generated: svec_new(), done: build_int_buffer(1, 0) }
+}
+
+struct CompilerBuildScript {
+    root: String,
+    scratch: String,
+    graph: BuildDag,
+    steps: Vec[CompilerBuildStep],
+    registry: BuildOptionRegistry,
+    entry: i64,
+    target: i64,
+    error: String,
+}
+
+struct CompilerScriptValue {
+    kind: String = "",
+    text: String = "",
+    id: i64 = -1,
+    list: i64 = 0,
+}
+
+struct CompilerScriptBinding {
+    name: String,
+    value: CompilerScriptValue,
+}
+
+struct CompilerScriptEval {
+    tokens: BuildScriptTokens,
+    position: i64,
+    values: Vec[CompilerScriptValue],
+    bindings: Vec[CompilerScriptBinding],
+    graph: BuildDag,
+    steps: Vec[CompilerBuildStep],
+    registry: BuildOptionRegistry,
+    definitions: i64,
+    matched: i64,
+    proc: bool,
+    root: String,
+    triple: String,
+    error: i64,
+    choices: i64,
+}
+
+fn compiler_script_word(eval: CompilerScriptEval) -> String {
+    return svec_get(eval.tokens.tokens, ivec_get(eval.position, 0))
+}
+
+fn compiler_script_kind(eval: CompilerScriptEval) -> i64 {
+    return ivec_get(eval.tokens.kinds, ivec_get(eval.position, 0))
+}
+
+fn compiler_script_next(eval: CompilerScriptEval) -> String {
+    let word = compiler_script_word(eval)
+    ivec_set(eval.position, 0, ivec_get(eval.position, 0) + 1)
+    return word
+}
+
+fn compiler_script_fail(eval: CompilerScriptEval, message: String) -> CompilerScriptValue {
+    if svec_len(eval.error) == 0 { let _error = svec_push(eval.error, message) }
+    return CompilerScriptValue {}
+}
+
+fn compiler_script_take(eval: CompilerScriptEval, token: String) -> bool {
+    if compiler_script_kind(eval) != 34 && compiler_script_word(eval) == token {
+        let _token = compiler_script_next(eval)
+        return true
+    }
+    return false
+}
+
+fn compiler_script_expect(eval: CompilerScriptEval, token: String) {
+    if !compiler_script_take(eval, token) { let _error = compiler_script_fail(eval, "expected '" ++ token ++ "'") }
+}
+
+fn compiler_script_skip_block(eval: CompilerScriptEval) {
+    compiler_script_expect(eval, "{")
+    let mut level = 1
+    while level > 0 && svec_len(eval.error) == 0 {
+        if compiler_script_word(eval) == "" && compiler_script_kind(eval) != 34 {
+            let _error = compiler_script_fail(eval, "unclosed build block")
+        } else if compiler_script_take(eval, "{") { level += 1 }
+        else if compiler_script_take(eval, "}") { level -= 1 }
+        else { let _word = compiler_script_next(eval) }
+    }
+}
+
+fn compiler_script_argument(eval: CompilerScriptEval, args: i64, index: i64) -> CompilerScriptValue {
+    if index < 0 || index >= ivec_len(args) { return CompilerScriptValue {} }
+    return eval.values.get(ivec_get(args, index)) orelse CompilerScriptValue {}
+}
+
+fn compiler_script_arguments(eval: CompilerScriptEval, closing: String, depth: i64) -> i64 {
+    let args = ivec_new()
+    while svec_len(eval.error) == 0 && !compiler_script_take(eval, closing) {
+        let cursor = ivec_get(eval.position, 0)
+        if compiler_script_kind(eval) == 0 && ivec_get(eval.tokens.kinds, cursor + 1) == 58 {
+            ivec_set(eval.position, 0, cursor + 2)
+        }
+        let value = compiler_script_expr(eval, depth + 1)
+        let _index = ivec_push(args, eval.values.len())
+        eval.values.push(value)
+        if !compiler_script_take(eval, ",") {
+            compiler_script_expect(eval, closing)
+            break
+        }
+    }
+    return args
+}
+
+fn compiler_script_step_add(eval: CompilerScriptEval, step: BuildStep, detail: CompilerBuildStep) -> CompilerScriptValue {
+    let id = build_steps_add(eval.graph, step)
+    if id < 0 { return compiler_script_fail(eval, svec_get(eval.graph.errors, 0)) }
+    eval.steps.push(detail)
+    return CompilerScriptValue { kind: "step", id: id }
+}
+
+fn compiler_script_path(value: CompilerScriptValue) -> CompilerBuildPath {
+    return CompilerBuildPath { path: value.text, producer: value.id }
+}
+
+fn compiler_script_consume(node: BuildStep, path: CompilerBuildPath) {
+    if path.producer >= 0 { build_step_depends(node, path.producer) }
+}
+
+fn compiler_script_generated(detail: CompilerBuildStep, id: i64, name: String) -> CompilerBuildPath {
+    let path = ".keel-cache/gen/" ++ i64_text(id) ++ "/" ++ name
+    let _path = svec_push(detail.generated, path)
+    return CompilerBuildPath { path: path, producer: id }
+}
+
+fn compiler_script_command_path(node: BuildStep, detail: CompilerBuildStep, path: CompilerBuildPath, output: bool) {
+    if !output { compiler_script_consume(node, path) }
+    let _slot = ivec_push(detail.file_slots, svec_len(node.args))
+    detail.file_args.push(path)
+    let _arg = svec_push(node.args, path.path)
+}
+
+fn compiler_script_install(eval: CompilerScriptEval, source: CompilerBuildPath, destination: String) -> CompilerScriptValue {
+    let step = build_step_new("install:" ++ destination, "install", eval.root, true)
+    compiler_script_consume(step, source)
+    let _output = svec_push(step.outputs, destination)
+    let value = compiler_script_step_add(eval, step, CompilerBuildStep { ..compiler_build_step(),
+        source: source, destination: destination })
+    if value.id < 0 { return value }
+    let mut install = ivec_get(eval.choices, 2)
+    if install < 0 {
+        install = compiler_script_step_add(eval, build_step_new("install", "aggregate", eval.root, true),
+            compiler_build_step()).id
+        ivec_set(eval.choices, 2, install)
+    }
+    if install >= 0 { build_step_depends(build_dag_step(eval.graph, install), value.id) }
+    return value
+}
+
+fn compiler_script_artifact(eval: CompilerScriptEval, method: String, args: i64) -> CompilerScriptValue {
+    let first = compiler_script_argument(eval, args, 0)
+    let named = first.kind == "string"
+    let offset = flag(named)
+    let path = compiler_script_argument(eval, args, offset)
+    if path.kind != "path" { return compiler_script_fail(eval, "expected a compile root") }
+    let name = if named { first.text } else { path_basename(path.text) }
+    if name == "" || str_starts_with(name, ".") || !build_workspace_name(name) || build_contains(name, "/") {
+        return compiler_script_fail(eval, "invalid build artifact name")
+    }
+    let kind = if method == "add_lib" { "lib" } else if method == "add_test" { "test" }
+        else if method == "add_bench" || method == "add_benchmark" { "bench" } else { "exe" }
+    let mut target = eval.triple
+    let mut optimize = "debug"
+    let mut shared = false
+    let mut i = offset + 1
+    while i < ivec_len(args) {
+        let option = compiler_script_argument(eval, args, i)
+        if option.kind == "target" { target = option.text }
+        else if option.kind == "tag" && kind == "lib" && build_one_of(option.text, "dynamic|static") {
+            shared = option.text == "dynamic"
+        } else if option.kind == "tag" && build_one_of(option.text, "debug|release_safe|release_fast|release_small") {
+            optimize = option.text
+        } else { return compiler_script_fail(eval, "invalid compile step argument") }
+        i += 1
+    }
+    let suffix = if kind != "lib" { unsafe { keel_host_executable_suffix() } }
+        else if !shared { ".a" }
+        else if build_contains(target, "-macos-") { ".dylib" }
+        else if build_contains(target, "-windows-") { ".dll" }
+        else { ".so" }
+    let destination = ".keel-cache/" ++ kind ++ "/" ++ name ++ suffix
+    let source = compiler_script_path(path)
+    let step = build_step_new("compile:" ++ kind ++ ":" ++ name, kind, eval.root, false)
+    compiler_script_consume(step, source)
+    let _output = svec_push(step.outputs, destination)
+    let value = compiler_script_step_add(eval, step, CompilerBuildStep { ..compiler_build_step(),
+        source: source, destination: destination, target: target, optimize: optimize, shared: shared })
+    if ivec_get(eval.choices, 0) < 0 { ivec_set(eval.choices, 0, value.id) }
+    if (kind == "exe" || kind == "lib") && ivec_get(eval.choices, 1) < 0 {
+        ivec_set(eval.choices, 1, value.id)
+        ivec_set(eval.choices, 0, value.id)
+    }
+    return value
+}
+
+fn compiler_script_option(eval: CompilerScriptEval, kind: String, args: i64) -> CompilerScriptValue {
+    let name = compiler_script_argument(eval, args, 0)
+    let description = compiler_script_argument(eval, args, 1)
+    let initial = compiler_script_argument(eval, args, 2)
+    if ivec_len(args) != 3 || name.kind != "string" || description.kind != "string" ||
+        !build_one_of(kind, "bool|String|i64") {
+        return compiler_script_fail(eval, "invalid build option")
+    }
+    let index = svec_len(eval.registry.names)
+    let error = build_option_declare(eval.registry, name.text, description.text, kind, initial.text, 0, false)
+    if error != "" { return compiler_script_fail(eval, error) }
+    let mut i = 0
+    while i < svec_len(eval.definitions) {
+        let definition = svec_get(eval.definitions, i)
+        let equal = build_find_byte(definition, 61, 0)
+        if name.text == str_slice(definition, 0, equal) {
+            let problem = build_option_apply(eval.registry, definition)
+            if problem != "" { return compiler_script_fail(eval, problem) }
+            ivec_set(eval.matched, i, 1)
+        }
+        i += 1
+    }
+    let current = svec_get(eval.registry.current, index)
+    return CompilerScriptValue { kind: if kind == "String" { "string" } else { kind },
+        text: if kind == "String" { build_value(build_parse_data(current, "", false).data, 1) } else { current } }
+}
+
+fn compiler_script_builder(eval: CompilerScriptEval, method: String, generic: String, args: i64) -> CompilerScriptValue {
+    let a = compiler_script_argument(eval, args, 0)
+    let b = compiler_script_argument(eval, args, 1)
+    let n = ivec_len(args)
+    if method == "path" && n == 1 && a.kind == "string" && build_workspace_name(a.text) {
+        return CompilerScriptValue { kind: "path", text: a.text }
+    }
+    if method == "standard_target" && n == 0 {
+        return CompilerScriptValue { kind: "target", text: eval.triple }
+    }
+    if method == "standard_optimize" && n == 0 { return CompilerScriptValue { kind: "tag", text: "debug" } }
+    if method == "option" { return compiler_script_option(eval, generic, args) }
+    if build_one_of(method, "add_exe|add_lib|add_test|add_bench|add_benchmark") {
+        return compiler_script_artifact(eval, method, args)
+    }
+    if method == "add_system_cmd" && n == 1 && a.kind == "list" && ivec_len(a.list) > 0 {
+        if !eval.proc { return compiler_script_fail(eval, "add_system_cmd requires the .proc capability in keel.mod") }
+        let node = build_step_new("system:" ++ i64_text(eval.steps.len()), "system", eval.root, true)
+        let mut i = 0
+        while i < ivec_len(a.list) {
+            let token = compiler_script_argument(eval, a.list, i)
+            if token.kind != "string" || (i == 0 && token.text == "") {
+                return compiler_script_fail(eval, "expected a nonempty command argv")
+            }
+            let _arg = svec_push(node.args, token.text)
+            i += 1
+        }
+        return compiler_script_step_add(eval, node, compiler_build_step())
+    }
+    if method == "add_write_files" && n == 0 {
+        return compiler_script_step_add(eval, build_step_new("write:" ++ i64_text(eval.steps.len()), "write", eval.root, false),
+            compiler_build_step())
+    }
+    if method == "add_run_artifact" && n == 1 && a.kind == "step" {
+        let source = eval.steps.get(a.id) orelse { return compiler_script_fail(eval, "invalid run artifact") }
+        let node = build_step_new("run:" ++ i64_text(eval.steps.len()), "system", eval.root, true)
+        let detail = compiler_build_step()
+        compiler_script_command_path(node, detail, CompilerBuildPath { path: source.destination, producer: a.id }, false)
+        return compiler_script_step_add(eval, node, detail)
+    }
+    if method == "step" && n == 2 && a.kind == "string" && b.kind == "string" && build_package_name(a.text) {
+        let prior = build_string_index(eval.graph.names, a.text)
+        if prior >= 0 { return CompilerScriptValue { kind: "step", id: prior } }
+        let value = compiler_script_step_add(eval, build_step_new(a.text, "aggregate", eval.root, true), compiler_build_step())
+        if a.text == "install" { ivec_set(eval.choices, 2, value.id) }
+        return value
+    }
+    if method == "default_step" && n == 1 && a.kind == "step" {
+        ivec_set(eval.choices, 3, a.id)
+        return CompilerScriptValue {}
+    }
+    if method == "add_install_file" && n == 2 && a.kind == "path" && b.kind == "string" && build_workspace_name(b.text) {
+        return compiler_script_install(eval, compiler_script_path(a), "keel-out/" ++ b.text)
+    }
+    if method == "install_artifact" && n == 1 && a.kind == "step" {
+        let detail = eval.steps.get(a.id) orelse { return compiler_script_fail(eval, "invalid install artifact") }
+        let kind = build_dag_step(eval.graph, a.id).kind
+        if !build_one_of(kind, "exe|lib|test|bench") { return compiler_script_fail(eval, "expected an installable artifact") }
+        let installed = ivec_get(eval.choices, 4)
+        if installed < 0 || (kind == "exe" && build_dag_step(eval.graph, installed).kind != "exe") {
+            if kind == "exe" || kind == "lib" {
+                ivec_set(eval.choices, 4, a.id)
+                ivec_set(eval.choices, 0, a.id)
+            }
+        }
+        let directory = if kind == "lib" { "lib/" } else { "bin/" }
+        return compiler_script_install(eval, CompilerBuildPath { path: detail.destination, producer: a.id },
+            "keel-out/" ++ directory ++ path_basename(detail.destination))
+    }
+    return compiler_script_fail(eval, "invalid arguments to std.build." ++ method)
+}
+
+fn compiler_script_node(eval: CompilerScriptEval, id: i64, method: String, args: i64) -> CompilerScriptValue {
+    let detail = eval.steps.get(id) orelse { return compiler_script_fail(eval, "invalid step") }
+    let node = build_dag_step(eval.graph, id)
+    let a = compiler_script_argument(eval, args, 0)
+    let b = compiler_script_argument(eval, args, 1)
+    let n = ivec_len(args)
+    let artifact = build_one_of(node.kind, "exe|lib|test|bench")
+    if method == "step" && n == 0 { return CompilerScriptValue { kind: "step", id: id } }
+    if method == "depend_on" && n == 1 && a.kind == "step" {
+        build_step_depends(node, a.id)
+    } else if method == "emitted_bin" && n == 0 && artifact {
+        return CompilerScriptValue { kind: "path", text: detail.destination, id: id }
+    } else if method == "add_c_source_files" && artifact && n == 2 && a.kind == "list" && b.kind == "list" {
+        let flags = svec_new()
+        let mut i = 0
+        while i < ivec_len(b.list) {
+            let flag = compiler_script_argument(eval, b.list, i)
+            if flag.kind != "string" { return compiler_script_fail(eval, "expected native compiler flags") }
+            let _flag = svec_push(flags, flag.text)
+            i += 1
+        }
+        i = 0
+        while i < ivec_len(a.list) {
+            let value = compiler_script_argument(eval, a.list, i)
+            if value.kind != "path" ||
+                !build_ends(value.text, ".c") && !build_ends(value.text, ".cpp") && !build_ends(value.text, ".cc") &&
+                !build_ends(value.text, ".m") && !build_ends(value.text, ".mm") {
+                return compiler_script_fail(eval, "unsupported native source " ++ value.text)
+            }
+            let path = compiler_script_path(value)
+            detail.native_sources.push(path)
+            let _flags = ivec_push(detail.native_flags, flags)
+            compiler_script_consume(node, path)
+            i += 1
+        }
+    } else if method == "add_include_path" && artifact && n == 1 && a.kind == "path" {
+        let path = compiler_script_path(a)
+        detail.includes.push(path)
+        compiler_script_consume(node, path)
+    } else if method == "link_system_library" && artifact && n == 1 && a.kind == "string" {
+        let _name = svec_push(detail.libraries, a.text)
+    } else if method == "link_libc" && artifact && n == 0 {
+        let _libc = svec_push(detail.libraries, "c")
+    } else if method == "add_arg" && node.kind == "system" && n == 1 && a.kind == "string" {
+        let _arg = svec_push(node.args, a.text)
+    } else if method == "add_file_arg" && node.kind == "system" && n == 1 && a.kind == "path" {
+        compiler_script_command_path(node, detail, compiler_script_path(a), false)
+    } else if method == "add_output_file" && node.kind == "system" && n == 1 &&
+        a.kind == "string" && build_workspace_name(a.text) {
+        let path = compiler_script_generated(detail, id, a.text)
+        compiler_script_command_path(node, detail, path, true)
+        return CompilerScriptValue { kind: "path", text: path.path, id: id }
+    } else if method == "add" && node.kind == "write" && n == 2 && a.kind == "string" && b.kind == "string" &&
+        build_workspace_name(a.text) {
+        let path = compiler_script_generated(detail, id, a.text)
+        let _text = svec_push(node.args, b.text)
+        return CompilerScriptValue { kind: "path", text: path.path, id: id }
+    } else {
+        return compiler_script_fail(eval, "invalid arguments to build step " ++ method)
+    }
+    return CompilerScriptValue {}
+}
+
+fn compiler_script_primary(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
+    if depth > 64 { return compiler_script_fail(eval, "build expression exceeds nesting limit") }
+    let kind = compiler_script_kind(eval)
+    if kind == 34 { return CompilerScriptValue { kind: "string", text: compiler_script_next(eval) } }
+    if compiler_script_take(eval, "[") {
+        return CompilerScriptValue { kind: "list", list: compiler_script_arguments(eval, "]", depth) }
+    }
+    if compiler_script_take(eval, "(") {
+        let value = compiler_script_expr(eval, depth + 1)
+        compiler_script_expect(eval, ")")
+        return value
+    }
+    if compiler_script_take(eval, ".") { return CompilerScriptValue { kind: "tag", text: compiler_script_next(eval) } }
+    if compiler_script_take(eval, "!") {
+        let value = compiler_script_expr(eval, depth + 1)
+        if value.kind != "bool" { return compiler_script_fail(eval, "expected bool after '!'") }
+        return CompilerScriptValue { kind: "bool", text: if value.text == "true" { "false" } else { "true" } }
+    }
+    if compiler_script_take(eval, "if") {
+        let condition = compiler_script_expr(eval, depth + 1)
+        if condition.kind != "bool" { return compiler_script_fail(eval, "expected a boolean build condition") }
+        let run = condition.text == "true"
+        let mut value = CompilerScriptValue {}
+        if run { value = compiler_script_block(eval, depth + 1) } else { compiler_script_skip_block(eval) }
+        if compiler_script_take(eval, "else") {
+            if run { compiler_script_skip_block(eval) } else { value = compiler_script_block(eval, depth + 1) }
+        }
+        return value
+    }
+    let word = compiler_script_next(eval)
+    if build_one_of(word, "true|false") { return CompilerScriptValue { kind: "bool", text: word } }
+    if build_signed_literal(word) != "" { return CompilerScriptValue { kind: "i64", text: word } }
+    let mut i = eval.bindings.len()
+    while i > 0 {
+        i -= 1
+        if let Some(binding) = eval.bindings.get(i) {
+            if binding.name == word { return binding.value }
+        }
+    }
+    return compiler_script_fail(eval, "unknown build expression '" ++ word ++ "'")
+}
+
+fn compiler_script_expr(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
+    let mut value = compiler_script_primary(eval, depth)
+    while svec_len(eval.error) == 0 && compiler_script_take(eval, ".") {
+        let method = compiler_script_next(eval)
+        let mut generic = ""
+        if compiler_script_take(eval, "[") {
+            generic = compiler_script_next(eval)
+            compiler_script_expect(eval, "]")
+        }
+        compiler_script_expect(eval, "(")
+        let args = compiler_script_arguments(eval, ")", depth)
+        if svec_len(eval.error) != 0 { break }
+        value = if value.kind == "builder" { compiler_script_builder(eval, method, generic, args) }
+            else if value.kind == "step" { compiler_script_node(eval, value.id, method, args) }
+            else { compiler_script_fail(eval, "unknown build receiver for " ++ method) }
+    }
+    return value
+}
+
+fn compiler_script_block(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
+    compiler_script_expect(eval, "{")
+    let scope = eval.bindings.len()
+    let mut value = CompilerScriptValue {}
+    while svec_len(eval.error) == 0 && !compiler_script_take(eval, "}") {
+        if compiler_script_take(eval, "let") {
+            let _mut = compiler_script_take(eval, "mut")
+            let name = compiler_script_next(eval)
+            if !build_identifier(name) { return compiler_script_fail(eval, "invalid build binding " ++ name) }
+            compiler_script_expect(eval, "=")
+            let initializer = compiler_script_expr(eval, depth + 1)
+            eval.bindings.push(CompilerScriptBinding { name: name, value: initializer })
+            value = CompilerScriptValue {}
+        } else { value = compiler_script_expr(eval, depth + 1) }
+        let _semicolon = compiler_script_take(eval, ";")
+    }
+    while eval.bindings.len() > scope { let _binding = eval.bindings.pop() }
+    return value
+}
+
+fn compiler_read_build_script(root: String, manifest: BuildDocument, triple: String, definitions: String,
+                              scratch: String) -> CompilerBuildScript {
+    let path = build_path(root, "build.keel")
+    let source = build_read_text_file(path, 16777216)
+    let tokens = build_validate_script(source, path)
+    let flags = build_strings(definitions, 10)
+    let registry = build_option_registry()
+    let capabilities = build_children(manifest.data, build_field(manifest.data, manifest.root, "capabilities"))
+    let mut proc = false
+    let mut i = 0
+    while i < ivec_len(capabilities) {
+        proc = proc || build_value(manifest.data, ivec_get(capabilities, i)) == "proc"
+        i += 1
+    }
+    let eval = CompilerScriptEval { tokens: tokens, position: build_int_buffer(1, 0),
+        values: Vec[CompilerScriptValue].new(), bindings: Vec[CompilerScriptBinding].new(),
+        graph: build_dag(), steps: Vec[CompilerBuildStep].new(), registry: registry,
+        definitions: flags, matched: build_int_buffer(svec_len(flags), 0), proc: proc,
+        root: root, triple: triple, error: svec_new(), choices: build_int_buffer(5, -1) }
+    let mut error = tokens.error
+    if error == "" {
+        let builder = build_script_builder(tokens)
+        if builder == "" { error = "expected a Build parameter" }
+        else {
+            eval.bindings.push(CompilerScriptBinding { name: builder, value: CompilerScriptValue { kind: "builder" } })
+            while ivec_get(eval.position, 0) < svec_len(tokens.tokens) && compiler_script_kind(eval) != 123 {
+                let _token = compiler_script_next(eval)
+            }
+            let _result = compiler_script_block(eval, 0)
+            if ivec_get(eval.position, 0) != svec_len(tokens.tokens) {
+                let _trailing = compiler_script_fail(eval, "unexpected declaration after build function")
+            }
+            i = 0
+            while i < svec_len(flags) {
+                if svec_get(flags, i) != "" && ivec_get(eval.matched, i) == 0 {
+                    let _unknown = compiler_script_fail(eval, "unknown build option -D" ++ svec_get(flags, i))
+                }
+                i += 1
+            }
+            error = svec_get(eval.error, 0)
+        }
+    }
+    let mut entry = ivec_get(eval.choices, 0)
+    let explicit = ivec_get(eval.choices, 3)
+    let install = ivec_get(eval.choices, 2)
+    let target = if explicit >= 0 { explicit } else if install >= 0 { install } else { entry }
+    if error == "" && target >= 0 {
+        let plan = build_step_plan(eval.graph, target)
+        error = plan.error
+        if explicit >= 0 {
+            let mut found = false
+            i = 0
+            while i < ivec_len(plan.order) {
+                found = found || ivec_get(plan.order, i) == entry
+                i += 1
+            }
+            if !found {
+                entry = -1
+                i = 0
+                while entry < 0 && i < ivec_len(plan.order) {
+                    let step = ivec_get(plan.order, i)
+                    if build_one_of(build_dag_step(eval.graph, step).kind, "exe|lib|test|bench") { entry = step }
+                    i += 1
+                }
+            }
+        }
+    }
+    return CompilerBuildScript { root: root, scratch: scratch, graph: eval.graph, steps: eval.steps,
+        registry: registry, entry: entry, target: target,
+        error: if error == "" { "" } else { path ++ ": BuildEvalDomain: " ++ error } }
+}
+
+fn compiler_build_path(script: CompilerBuildScript, path: CompilerBuildPath) -> String {
+    return build_path(if path.producer < 0 { script.root } else { script.scratch }, path.path)
+}
+
+fn compiler_script_system(script: CompilerBuildScript, node: BuildStep, detail: CompilerBuildStep, id: i64) -> String {
+    let args = svec_new()
+    build_link_add(args, node.args)
+    let mut i = 0
+    while i < ivec_len(detail.file_slots) {
+        let file = detail.file_args.get(i) orelse { return "invalid file argument" }
+        let path = compiler_build_path(script, file)
+        if file.producer == id {
+            if unsafe { keel_host_mkdir_p(path_dirname(path)) } != 0 { return build_host_error("cannot stage " ++ path) }
+        } else if !build_path_has_kind(path, 1) { return node.name ++ " requires an unmaterialized input " ++ path }
+        svec_set(args, ivec_get(detail.file_slots, i), path)
+        i += 1
+    }
+    let error = compiler_native_tool(args, script.root)
+    if error != "" { return error }
+    i = 0
+    while i < svec_len(detail.generated) {
+        let path = build_path(script.scratch, svec_get(detail.generated, i))
+        if !build_path_has_kind(path, 1) { return node.name ++ " did not produce " ++ path }
+        i += 1
+    }
+    return ""
+}
+
+fn compiler_script_prerequisites(script: CompilerBuildScript, target: i64, skip: i64,
+                                 compile: fn(i64, String, String) -> String) -> String {
+    if target < 0 { return "" }
+    let plan = build_step_plan(script.graph, target)
+    if plan.error != "" { return plan.error }
+    let mut i = 0
+    while i < ivec_len(plan.order) {
+        let id = ivec_get(plan.order, i)
+        i += 1
+        if id == skip { continue }
+        let node = build_dag_step(script.graph, id)
+        let detail = script.steps.get(id) orelse { return "missing build step" }
+        if ivec_get(detail.done, 0) != 0 { continue }
+        if node.kind == "system" {
+            let error = compiler_script_system(script, node, detail, id)
+            if error != "" { return error }
+        } else if node.kind == "install" {
+            let from = compiler_build_path(script, detail.source)
+            let to = build_path(script.root, detail.destination)
+            let producer = build_dag_step(script.graph, detail.source.producer).kind
+            let installed = build_deliver_file(from, to, if build_one_of(producer, "exe|test|bench") { 493 } else { 420 })
+            if installed.error != "" { return installed.error }
+        } else if node.kind == "write" {
+            let mut file = 0
+            while file < svec_len(detail.generated) {
+                let path = build_path(script.scratch, svec_get(detail.generated, file))
+                if unsafe { keel_host_mkdir_p(path_dirname(path)) } != 0 ||
+                    unsafe { keel_write_file(path, svec_get(node.args, file)) } != 0 { return build_host_error("cannot write " ++ path) }
+                file += 1
+            }
+        } else if node.kind != "aggregate" {
+            let output = build_path(script.scratch, detail.destination)
+            if unsafe { keel_host_mkdir_p(path_dirname(output)) } != 0 { return build_host_error("cannot stage " ++ output) }
+            let error = compile(id, compiler_build_path(script, detail.source), output)
+            if error != "" { return error }
+        }
+        ivec_set(detail.done, 0, 1)
+    }
+    return ""
+}
+
+fn compiler_script_native(script: CompilerBuildScript, id: i64, cache: String, inputs: CompilerNativeInputs) -> String {
+    let step = script.steps.get(id) orelse { return "missing native build step" }
+    let includes = svec_new()
+    let mut i = 0
+    while i < step.includes.len() {
+        let path = step.includes.get(i) orelse { return "missing native include path" }
+        let _include = svec_push(includes, compiler_build_path(script, path))
+        i += 1
+    }
+    i = 0
+    while i < svec_len(step.libraries) {
+        let error = compiler_native_library(inputs.libraries, svec_get(step.libraries, i))
+        if error != "" { return error }
+        i += 1
+    }
+    if step.native_sources.len() == 0 { return "" }
+    if unsafe { keel_llvm_is_host_target(step.target) } == 0 {
+        return "native sources require the host target, got " ++ step.target
+    }
+    let scratch = compiler_native_scratch(cache)
+    if scratch == "" { return build_host_error("cannot allocate native build scratch directory") }
+    defer { let _removed = build_remove_tree(scratch) }
+    i = 0
+    while i < step.native_sources.len() {
+        let path = step.native_sources.get(i) orelse { return "missing native source path" }
+        let mut absolute = compiler_build_path(script, path)
+        if path.producer >= 0 {
+            // Preserve the preprocessor's source path when a generator
+            // produces the same file on a subsequent build.
+            let content = build_read_file(absolute, BUILD_CACHE_MAX_FILE)
+            if content == 0 { return "cannot read " ++ absolute }
+            let digest = build_blake3(content)
+            let stable = build_path(cache, "generated/" ++ digest ++ "/" ++ path.path)
+            let error = build_publish_cas(stable, content, digest)
+            build_bytes_drop(content)
+            if error != "" { return error }
+            absolute = stable
+        }
+        let flags = ivec_get(step.native_flags, i)
+        let error = compiler_native_object(inputs, absolute, flags, includes, script.root, cache, scratch)
+        if error != "" { return error }
+        i += 1
+    }
+    return ""
+}

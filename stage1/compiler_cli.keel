@@ -33,6 +33,7 @@ import compiler_timings
 import compiler_probe
 import compiler_project
 import compiler_native
+import compiler_build_script
 import compiler_c_header
 import compiler_fmt
 import driver_c_bindgen
@@ -773,6 +774,8 @@ struct CompilerProject {
     native_dependencies: bool,
     dependency_link: i64 = 0,
     publication: i64,
+    script: Option[CompilerBuildScript] = None,
+    steps: i64 = 0,
     error: String,
 }
 
@@ -818,9 +821,12 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
         if let Some(project) = compiler_default_check_project(location) { return visit(project) }
     }
     if opts.wasm_split_plan == "" && !opts.eject && opts.probe == "" && !opts.verify_perf_lock && opts.obs_anchors == "" &&
-        (location.root == "" || (!build_path_has_kind(build_path(location.root, "build.keel"), 1) &&
-            compiler_project_without_dependencies(location.root))) {
-        return visit(compiler_default_project(command, opts, location))
+        (location.root == "" || compiler_project_without_dependencies(location.root)) {
+        let resolved = compiler_default_project(command, opts, location)
+        if resolved.error != "" || !location.directory || !build_path_has_kind(build_path(location.root, "build.keel"), 1) {
+            return visit(resolved)
+        }
+        return with_script_compiler_project(command, opts, resolved, visit)
     }
     return with_host_compiler_project(command, opts, location, visit)
 }
@@ -859,6 +865,7 @@ fn compiler_default_project(command: String, opts: CliOptions, location: Compile
         return project
     }
 
+    if build_path_has_kind(build_path(root, "build.keel"), 1) && !opts.eject { return CompilerProject { ..project, cwd: root } }
     let layout = compiler_default_project_layout(root, command == "test")
     let main = svec_get(layout, 0)
     let input = if main == "" { svec_get(layout, 1) } else { main }
@@ -878,6 +885,113 @@ fn compiler_default_project(command: String, opts: CliOptions, location: Compile
     let suffix = if wasm_target(opts.target) { ".wasm" } else { unsafe { keel_host_executable_suffix() } }
     let output = if command == "build" { build_path(root, "keel-out/bin/" ++ name ++ suffix) } else { "" }
     return CompilerProject { ..project, cwd: root, output: output }
+}
+
+fn compiler_script_target(opts: CliOptions) -> String {
+    if opts.target != "" { return opts.target }
+    return unsafe { keel_host_arch() } ++ (if build_native_os() == "macos" { "-macos-none" }
+        else if build_native_os() == "windows" { "-windows-msvc" } else { "-linux-gnu" })
+}
+
+fn compiler_script_artifact_build(resolved: CompilerProject, script: CompilerBuildScript, id: i64,
+                                  input: String, output: String) -> String {
+    let artifact = script.steps.get(id) orelse { return "missing build prerequisite" }
+    let kind = build_dag_step(script.graph, id).kind
+    if unsafe { keel_llvm_is_host_target(artifact.target) } == 0 {
+        return "cannot materialize build prerequisite for " ++ artifact.target
+    }
+    let opt = if artifact.optimize == "release_small" { 4 } else if artifact.optimize == "debug" { 0 } else { 3 }
+    let candidate = CliOptions { ..parse_cli(0, "build", 0), opt_level: opt, release: opt != 0 }
+    let source = SourceProject { ..resolved.source, loaded_paths: build_int_buffer(1, 0) }
+    let kir = compile_input(input, source, kind == "test", candidate, 0, FrontendCacheInput {}, 0, 0)
+    if kir == "" { return "cannot compile build prerequisite " ++ input }
+    let entry = svec_new()
+    let _input = svec_push(entry, input)
+    let selected = ivec_new()
+    let _id = ivec_push(selected, id)
+    let project = CompilerProject { ..resolved, source: source, inputs: entry, steps: selected, script: Some(script) }
+    let archive = kind == "lib" && !artifact.shared
+    let libraries = prepare_native_libraries(project, 0, candidate, kind == "test", archive,
+        ivec_get(source.loaded_paths, 0)) orelse { return "cannot prepare build prerequisite " ++ input }
+    let artifact_kind = if archive { NATIVE_ARCHIVE } else if artifact.shared { NATIVE_SHARED } else { NATIVE_EXECUTABLE }
+    if backend_build(kir, output, "", candidate, false, libraries, 0, artifact_kind, project, input, 0) != 0 {
+        return "cannot link build prerequisite " ++ input
+    }
+    return ""
+}
+
+fn compiler_script_source(script: CompilerBuildScript, id: i64, compile: fn(i64, String, String) -> String) -> Option[String] {
+    let detail = script.steps.get(id) orelse { return None }
+    if detail.source.producer >= 0 {
+        let error = compiler_script_prerequisites(script, detail.source.producer, -1, compile)
+        if error != "" { cli_error(error); return None }
+    }
+    return Some(compiler_build_path(script, detail.source))
+}
+
+fn with_script_compiler_project(command: String, opts: CliOptions, resolved: CompilerProject,
+                                visit: fn(CompilerProject) -> i64) -> i64 {
+    let root = resolved.source.root
+    let manifest = build_read_keel_manifest(root)
+    let scratch = scratch_directory(root)
+    if scratch == "" { return 1 }
+    defer { let _removed = build_remove_tree(scratch) }
+    let script = compiler_read_build_script(root, manifest, compiler_script_target(opts), buf_as_str(opts.definitions), scratch)
+    if script.error != "" { return visit(CompilerProject { ..resolved, error: script.error }) }
+    if opts.help {
+        print_str(build_option_help(script.registry))
+        return 0
+    }
+    let config = build_option_module(script.registry)
+    let cfg_error = build_publish_text(build_path(resolved.zones.local_cache, "build_cfg.keel"), config, false)
+    if cfg_error != "" { return visit(CompilerProject { ..resolved, error: cfg_error }) }
+    let compile = |id: i64, input: String, output: String| -> String {
+        return compiler_script_artifact_build(resolved, script, id, input, output)
+    }
+    let steps = ivec_new()
+    if command == "test" {
+        let mut id = 0
+        while id < script.steps.len() {
+            if build_dag_step(script.graph, id).kind == "test" {
+                let input = compiler_script_source(script, id, compile) orelse { return 1 }
+                let _path = svec_push(resolved.inputs, input)
+                let _id = ivec_push(steps, id)
+            }
+            id += 1
+        }
+        if svec_len(resolved.inputs) != 0 {
+            return visit(CompilerProject { ..resolved, script: Some(script), steps: steps })
+        }
+        let fallback = compiler_default_project(command, CliOptions { ..opts, eject: true },
+            CompilerProjectLocation { root: root, input: root, directory: true })
+        return visit(fallback)
+    }
+    if script.entry < 0 {
+        if command == "build" {
+            let error = compiler_script_prerequisites(script, script.target, -1, compile)
+            if error != "" { return visit(CompilerProject { ..resolved, error: error }) }
+        }
+        return visit(resolved)
+    }
+    let entry = script.steps.get(script.entry) orelse { return 1 }
+    let input = compiler_script_source(script, script.entry, compile) orelse { return 1 }
+    let _input = svec_push(resolved.inputs, input)
+    let _id = ivec_push(steps, script.entry)
+    let name = build_field_text(manifest.data, manifest.root, "name")
+    let suffix = if wasm_target(opts.target) { ".wasm" } else { unsafe { keel_host_executable_suffix() } }
+    let library = !wasm_target(opts.target) && build_dag_step(script.graph, script.entry).kind == "lib"
+    let output_path = if library { "keel-out/lib/lib" ++ path_basename(entry.destination) } else { "keel-out/bin/" ++ name ++ suffix }
+    let library_kind = if !library { 0 } else if entry.shared { 2 } else { 1 }
+    let publication = svec_new()
+    if command == "build" && script.target != script.entry {
+        let _path = svec_push(publication, build_path(script.scratch, entry.destination))
+    }
+    let status = visit(CompilerProject { ..resolved, script: Some(script), steps: steps,
+        output: build_path(root, output_path), library_output: library_kind, publication: publication })
+    if status != 0 || svec_len(publication) < 2 { return status }
+    let error = compiler_script_prerequisites(script, script.target, script.entry, compile)
+    if error != "" { cli_error(error); return 1 }
+    return 0
 }
 
 fn compiler_default_check_project(location: CompilerProjectLocation) -> Option[CompilerProject] {
@@ -1270,7 +1384,22 @@ fn prepare_native_libraries(resolved: CompilerProject, index: i64, opts: CliOpti
         scripted = build_path_has_kind(build_path(svec_get(roots, i), "build.keel"), 1)
         i += 1
     }
-    if scripted || svec_len(project.dependencies) != 0 {
+    if let Some(script) = resolved.script {
+        let id = ivec_get(resolved.steps, index)
+        let inputs = CompilerNativeInputs { objects: objects, libraries: libraries, names: svec_new(), owners: svec_new() }
+        let cache = build_path(resolved.zones.local_cache, "native")
+        let compile = |step: i64, input: String, output: String| -> String {
+            return compiler_script_artifact_build(resolved, script, step, input, output)
+        }
+        let prerequisites = compiler_script_prerequisites(script, id, id, compile)
+        if prerequisites != "" { cli_error(prerequisites); return None }
+        let native_error = compiler_script_native(script, id, cache, inputs)
+        if native_error != "" { cli_error(native_error); return None }
+        let claim_error = compiler_native_claim(inputs, build_read_keel_manifest(project.root), project.root)
+        if claim_error != "" { cli_error(claim_error); return None }
+        let dep_error = compiler_native_default(inputs, "", roots, cache)
+        if dep_error != "" { cli_error(dep_error); return None }
+    } else if scripted || svec_len(project.dependencies) != 0 {
         let status = unsafe { keel_host_prepare_native_inputs(project.handle, index, opts.target, flag(testing),
             opts.global_cache_dir, flag(archive), objects, libraries, paths) }
         if status != 0 { return None }
