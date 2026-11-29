@@ -443,6 +443,7 @@ fn parse_primary(st: CompilerState) -> String {
         }
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
+        if ivec_get(st.var_sensitive, var_id) != 0 { mark_sensitive_expression(st) }
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_modal_binding_type(st, pos, var_id)
         let evacuation = ivec_get(st.var_evacuation, var_id)
@@ -871,6 +872,7 @@ fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, fiel
     }
     record_closure_capture(st, id)
     flow_binding_event(st, id, 1, pos)
+    if ivec_get(st.var_sensitive, id) != 0 { mark_sensitive_expression(st) }
     record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
     set_last_ty(st, modal_var_type(st, pos, id))
     return var_kir_value(st, id)
@@ -1174,10 +1176,10 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     check_named_type_access(st, pos, ty)
     let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
-    if read_state_cell(st.cold_error_field) == 1 &&
+    if read_state_cell(st.expression_sensitivity) == 1 &&
         (sensitive_annotation(st, ivec_get(field_info, 0)) ||
          sensitive_annotation(st, ivec_get(aggregate_entry(st, ty), 0) - 1)) {
-        write_state_cell(st.cold_error_field, 2)
+        mark_sensitive_expression(st)
     }
     record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
         ivec_get(member_types(st, ty), index))
@@ -3324,6 +3326,22 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
     }
 }
 
+fn begin_sensitive_expression(st: CompilerState) -> i64 {
+    let enclosing = read_state_cell(st.expression_sensitivity)
+    write_state_cell(st.expression_sensitivity, 1)
+    return enclosing
+}
+
+fn end_sensitive_expression(st: CompilerState, enclosing: i64) -> bool {
+    let sensitive = read_state_cell(st.expression_sensitivity) == 2
+    write_state_cell(st.expression_sensitivity, enclosing)
+    return sensitive
+}
+
+fn mark_sensitive_expression(st: CompilerState) {
+    if read_state_cell(st.expression_sensitivity) == 1 { write_state_cell(st.expression_sensitivity, 2) }
+}
+
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
                             operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool) -> i64 {
     let loans = read_state_cell(st.receiver_loans)
@@ -3337,8 +3355,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
             expected = ivec_get(params, argc)
         }
         let track = cold_field && argc == 2
-        let enclosing = if track { read_state_cell(st.cold_error_field) } else { 0 }
-        if track { write_state_cell(st.cold_error_field, 1) }
+        let enclosing = if track { begin_sensitive_expression(st) } else { 0 }
         capture_borrowed_argument(st, arg_pos, operands, expected, defer_numbers, argc, effect_param)
         let values = ivec_get(operands, 0)
         let value = svec_get(values, argc)
@@ -3346,8 +3363,8 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
         if track {
             let secret = declaration_in_package(st, actual, "std.config", "SecretString")
-            opaque = secret || read_state_cell(st.cold_error_field) == 2
-            write_state_cell(st.cold_error_field, enclosing)
+            let sensitive = end_sensitive_expression(st, enclosing)
+            opaque = secret || sensitive
             if secret || (opaque && actual == TY_STRING) {
                 // Evaluate the original expression exactly once without
                 // passing its bytes through the foreign call adapter.
@@ -4733,7 +4750,10 @@ fn parse_let(st: CompilerState, using_slot: bool) {
         return
     }
     let init_pos: i64 = cur_pos(st)
+    let sensitivity = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
+    let sensitive = end_sensitive_expression(st, sensitivity)
+    if sensitive { mark_sensitive_expression(st) }
     let evacuation = read_state_cell(st.evacuated_from)
     if !annotated {
         ty = get_last_ty(st)
@@ -4785,6 +4805,7 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     let origin = island_value_origin(st, ty, init)
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    if sensitive { ivec_set(st.var_sensitive, binding, 1) }
     ivec_set(st.var_island_origins, binding, origin)
     flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
@@ -4956,7 +4977,13 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mode: i64 = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
+    let sensitivity = begin_sensitive_expression(st)
     let rhs: String = parse_expected(st, ty)
+    if end_sensitive_expression(st, sensitivity) {
+        mark_sensitive_expression(st)
+        // Keep taint across branches that may leave the sensitive value in place.
+        if id >= 0 && whole_binding { ivec_set(st.var_sensitive, id, 1) }
+    }
     flow_value_use(st, rhs_pos, rhs, get_last_ty(st), 8)
     let prelude: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
