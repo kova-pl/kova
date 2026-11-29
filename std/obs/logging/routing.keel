@@ -1,0 +1,185 @@
+//! Compact callsite identity, target metadata, and log filtering.
+
+package std.obs.logging.routing
+
+import std.collections.{Vec}
+import std.obs.logging.types.{LogLevel, level_rank}
+import std.text.{byte_len, starts_with}
+
+pub enum RoutingErr {
+    InvalidId,
+    DuplicateId,
+}
+
+// A callsite descriptor is deliberately one word. Target names live once in
+// CallsiteRegistry instead of being duplicated in per-callsite metadata.
+pub struct Callsite {
+    pub id: u32,
+}
+
+impl Callsite {
+    pub fn create(id: u32) -> Callsite {
+        return Callsite { id: id }
+    }
+
+    pub fn raw(self) -> u32 {
+        return self.id
+    }
+}
+
+struct CallsiteEntry {
+    id: u32,
+    target_index: i64,
+}
+
+pub struct CallsiteRegistry {
+    entries: Vec[CallsiteEntry],
+    targets: Vec[String],
+    lookups: i64,
+}
+
+impl CallsiteRegistry {
+    pub fn create() -> CallsiteRegistry {
+        return CallsiteRegistry {
+            entries: Vec[CallsiteEntry].with_capacity(0),
+            targets: Vec[String].with_capacity(0),
+            lookups: 0,
+        }
+    }
+
+    pub fn register(mut self, callsite: Callsite, target: String) -> Result[void, RoutingErr] {
+        if callsite.id == 0 {
+            return Err(RoutingErr.InvalidId)
+        }
+        let mut index = 0
+        while index < self.entries.len() {
+            if self.entries.index_get(index).id == callsite.id {
+                return Err(RoutingErr.DuplicateId)
+            }
+            index += 1
+        }
+        let mut target_index = -1
+        index = 0
+        while index < self.targets.len() {
+            if self.targets.index_get(index) == target {
+                target_index = index
+                break
+            }
+            index += 1
+        }
+        if target_index < 0 {
+            target_index = self.targets.len()
+            self.targets.push(target)
+        }
+        self.entries.push(CallsiteEntry {
+            id: callsite.id,
+            target_index: target_index,
+        })
+        return Ok(void)
+    }
+
+    // Unknown IDs are denied by the caller. This counter makes the disabled
+    // level fast path observable in tests and diagnostics.
+    pub fn lookup(mut self, callsite: Callsite) -> Option[String] {
+        self.lookups += 1
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.index_get(index)
+            if entry.id == callsite.id {
+                return Some(self.targets.index_get(entry.target_index))
+            }
+            index += 1
+        }
+        return None
+    }
+
+    pub fn lookup_count(self) -> i64 {
+        return self.lookups
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn target_count(self) -> i64 {
+        return self.targets.len()
+    }
+
+    pub fn destroy(self) -> void {
+        let entries = self.entries
+        let targets = self.targets
+        entries.destroy()
+        targets.destroy()
+    }
+}
+
+pub struct TargetRule {
+    pub prefix: String,
+    pub minimum: LogLevel,
+}
+
+pub struct LogFilter {
+    minimum: LogLevel,
+    rules: Vec[TargetRule],
+}
+
+impl LogFilter {
+    pub fn create(minimum: LogLevel) -> LogFilter {
+        return LogFilter {
+            minimum: minimum,
+            rules: Vec[TargetRule].with_capacity(0),
+        }
+    }
+
+    // The longest matching target prefix wins. Registering a rule can only
+    // raise the level threshold for the matched target.
+    pub fn allow_target(mut self, prefix: String, minimum: LogLevel) -> LogFilter {
+        self.rules.push(TargetRule { prefix: prefix, minimum: minimum })
+        return self
+    }
+
+    pub fn level_enabled(self, level: LogLevel) -> bool {
+        return level_rank(level) >= level_rank(self.minimum)
+    }
+
+    pub fn target_enabled(self, level: LogLevel, target: String) -> bool {
+        let mut matched = -1
+        let mut matched_length = -1
+        let mut index = 0
+        while index < self.rules.len() {
+            let rule = self.rules.index_get(index)
+            let length = byte_len(rule.prefix)
+            if length > matched_length && starts_with(target, rule.prefix) {
+                matched = index
+                matched_length = length
+            }
+            index += 1
+        }
+        if matched < 0 {
+            return true
+        }
+        return level_rank(level) >= level_rank(self.rules.index_get(matched).minimum)
+    }
+
+    pub fn enabled_for(self, level: LogLevel, target: Option[String]) -> bool {
+        if !self.level_enabled(level) {
+            return false
+        }
+        let resolved = target orelse { return false }
+        return self.target_enabled(level, resolved)
+    }
+
+    // The disabled-level gate runs before target resolution so an unknown or
+    // disabled callsite costs no registry lookup.
+    pub fn enabled(self, level: LogLevel, mut registry: CallsiteRegistry, callsite: Callsite) -> bool {
+        if !self.level_enabled(level) {
+            return false
+        }
+        let target = registry.lookup(callsite) orelse { return false }
+        return self.target_enabled(level, target)
+    }
+
+    pub fn destroy(self) -> void {
+        self.rules.destroy()
+    }
+}
