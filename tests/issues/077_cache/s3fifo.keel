@@ -1,7 +1,8 @@
 package issue_077_s3fifo
 
 import std.cache.s3fifo.{S3FifoCache}
-import std.collections.{Vec}
+import std.collections.{HashKey, Vec}
+import std.err.{isolate}
 import std.rand.{Rng}
 import std.task.{TaskMgr, monotonic_now_ns}
 
@@ -189,4 +190,55 @@ test "concurrent admissions maintain one byte and entry budget across shards" {
     assert_eq(usage.entries, entries)
     assert_eq(usage.bytes, bytes)
     cache.destroy()
+}
+
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+pub struct SameShardKey { id: i64 }
+
+impl HashKey for SameShardKey {
+    pub fn hash(self) -> i64 { return 0 }
+    pub fn equal(self, other: SameShardKey) -> bool { return self.id == other.id }
+}
+
+fn same_shard_weight(_key: SameShardKey, _value: i64) -> u32 { return 1 }
+
+fn fail_admission(cache: S3FifoCache[SameShardKey, i64], key: SameShardKey, fail_after: i64) -> void {
+    let attempted = isolate(|| -> i64 {
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        return cache.get_or_insert(key, key.id)
+    })
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    assert(match attempted { Err(_) => true, Ok(_) => false })
+}
+
+test "resident allocation failure leaves no phantom entry and permits retry" {
+    let cache = S3FifoCache[SameShardKey, i64].create(1, 1, same_shard_weight)
+    defer cache.destroy()
+    let first = SameShardKey { id: 1 }
+    let second = SameShardKey { id: 2 }
+
+    // Allow the key-slot allocation, then fail the first resident allocation.
+    fail_admission(cache, first, 1)
+    assert_eq(cache.usage().entries, 0)
+    assert_eq(cache.usage().bytes, 0)
+    assert_eq(count_hit(cache.get(first)), 0)
+    assert_eq(cache.get_or_insert(first, 1), 1)
+
+    // Both the ghost record and the resident reservation can grow before
+    // eviction. A failure in either allocation must preserve the old entry.
+    fail_admission(cache, second, 0)
+    fail_admission(cache, second, 1)
+    assert_eq(cache.usage().entries, 1)
+    assert_eq(cache.usage().bytes, 1)
+    assert_eq(count_hit(cache.get(second)), 0)
+    assert_eq(cache.get(first) orelse -1, 1)
+    assert_eq(cache.get_or_insert(second, 2), 2)
+    assert_eq(count_hit(cache.get(first)), 0)
+    assert_eq(cache.get(second) orelse -1, 2)
+    assert_eq(cache.usage().entries, 1)
+    assert_eq(cache.usage().bytes, 1)
 }

@@ -8,6 +8,36 @@ import std.task.{is_canceled}
 import gate
 import flight
 
+// Reserve both backing buffers before insert can rehash the live slot table.
+fn reserve_cache_inserts[K: HashKey, V](map: HashMap[K, V], inserts: i64, peak_length: i64) -> void {
+    if inserts == 0 { return }
+    let state = map_load_header(map.header.raw())
+    typed_buffer_reserve(state.entries, peak_length)
+    if inserts - 1 < state.capacity - state.capacity / 4 - state.used { return }
+    let mut capacity = state.capacity
+    // Each rehash can double the slot table if the current length reaches
+    // half its capacity. Reserve for every such rehash up to the peak length.
+    while peak_length - 1 >= capacity / 2 { capacity *= 2 }
+    typed_buffer_reserve(state.slots, capacity)
+}
+
+fn reserve_cache_queue(queue: VecDeque, needed: i64) -> void {
+    let state = queue.state.raw()
+    let capacity = load_word(state, capacity_word())
+    if needed <= capacity { return }
+    let next_capacity = if needed < capacity * 2 { capacity * 2 } else { needed }
+    let data = allocate_words(next_capacity)
+    let mut i = 0
+    while i < queue.len() {
+        store_word(data, i, queue.get(i))
+        i += 1
+    }
+    unsafe { keel_collection_words_destroy(load_word(state, data_word())) }
+    store_word(state, data_word(), data)
+    store_word(state, head_word(), 0)
+    store_word(state, capacity_word(), next_capacity)
+}
+
 struct Resident[V] {
     value: V,
     weight: i64,
@@ -30,6 +60,13 @@ impl[K: HashKey, V] CacheShard[K, V] {
         self.gate.lock()
         defer self.gate.unlock()
         return self.hit(key)
+    }
+
+    // The policy gate prevents other admissions from consuming this space.
+    fn reserve_resident(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        reserve_cache_inserts(self.entries, 1, self.entries.len() + 1)
     }
 
     // Caller holds the shard gate. Hits change only the capped frequency.
@@ -65,6 +102,24 @@ struct EvictionPolicy[K] {
 }
 
 impl[K] EvictionPolicy[K] {
+    fn reserve_admission(self, to_main: bool, evicting: bool, capacity: i64) -> void {
+        let small = self.small.len()
+        if !to_main { reserve_cache_queue(self.small, small + 1) }
+        let promotions = if evicting { small } else { 0 }
+        reserve_cache_queue(self.main, self.main.len() + promotions + (if to_main { 1 } else { 0 }))
+        if evicting {
+            // Every resident slot may be freed, and every Small resident may
+            // add a ghost record before the incoming resident is enqueued.
+            reserve_cache_queue(self.free, self.keys.len())
+            let possible = self.ghost.len() + small
+            let peak = if possible < capacity { possible } else { capacity }
+            reserve_cache_queue(self.ghost, peak)
+            reserve_cache_inserts(self.history.map, small, peak)
+        } else if self.free.is_empty() {
+            self.keys.reserve(self.keys.len() + 1)
+        }
+    }
+
     fn remember(self, hash: i64, capacity: i64) -> void {
         if self.history.contains(hash) { return }
         let mut ghost = self.ghost
@@ -198,6 +253,10 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let to_main = policy.history.contains(hash)
         let small_entries = if self.max_entries < 10 { 1 } else { self.max_entries / 10 }
         let small_bytes = if self.max_bytes < 10 { 1 } else { self.max_bytes / 10 }
+        let evicting = policy.small.len() + policy.main.len() >= self.max_entries ||
+                       counts.total > self.max_bytes - weight
+        policy.reserve_admission(to_main, evicting, self.max_entries)
+        shard.reserve_resident()
         while policy.small.len() + policy.main.len() >= self.max_entries ||
               counts.total > self.max_bytes - weight {
             if !policy.small.is_empty() &&
@@ -208,27 +267,29 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
             } else {
                 counts.total -= self.evict_main()
             }
+            let _ = policy.counts.set(0, counts)
         }
 
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0 })
         policy.enqueue(ResidentKey[K] { key: key, hash: hash }, to_main)
         if !to_main { counts.small += weight }
         counts.total += weight
         let _ = policy.counts.set(0, counts)
-        shard.gate.lock()
-        defer shard.gate.unlock()
-        let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0 })
         return Some(value)
     }
 
     fn drain_small(self) -> EvictionStep {
         let mut small = self.policy.small
-        let slot = small.pop_front() orelse -1
+        let slot = small.peek_front() orelse -1
         let key = self.policy.keys.index_get(slot) orelse {
             assert_msg(false, "missing S3-FIFO Small entry")
             return EvictionStep { weight: 0, evicted: false }
         }
         let shard = self.shard(key.hash)
         let drained = self.drain_resident(shard, key.key, true, false)
+        let _ = small.pop_front()
         if drained.evicted {
             self.policy.clear_slot(slot)
             self.policy.remember(key.hash, self.max_entries)
@@ -245,12 +306,13 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let mut pass = 0
         let mut visited = 0
         while true {
-            let slot = main.pop_front() orelse -1
+            let slot = main.peek_front() orelse -1
             let key = self.policy.keys.index_get(slot) orelse {
                 assert_msg(false, "missing S3-FIFO Main entry")
                 return 0
             }
             let drained = self.drain_resident(self.shard(key.hash), key.key, false, pass >= 3)
+            let _ = main.pop_front()
             if drained.evicted {
                 self.policy.clear_slot(slot)
                 return drained.weight
@@ -327,6 +389,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
         defer {
             if !registered { flight.leave() }
         }
+        reserve_cache_inserts(self.flights, 1, self.flights.len() + 1)
         let _ = self.flights.insert(key, flight)
         registered = true
         return Some(CacheLookup[V].Leader(flight))
