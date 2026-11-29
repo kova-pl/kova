@@ -10,7 +10,7 @@ package std.rpc.core
 
 import std.bytes.{Bytes}
 import std.collections.{HashMap}
-import std.net.tcp_halves.{TcpHalves, TcpReadHalf, TcpWriteHalf}
+import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback}
 import std.sync.{Channel, CoMutex, Completion, SyncErr}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns, with_cancel_shield}
@@ -72,6 +72,7 @@ struct ActiveRequest {
 struct ServerReply {
     data: Bytes,
     release_id: u64,
+    deadline_ns: i64,
 }
 
 struct ServerState {
@@ -519,6 +520,7 @@ fn server_enqueue(
     address: SessionState,
     encoded: Bytes,
     release_id: u64,
+    deadline_ns: i64,
 ) -> Result[void, RpcError] {
     rpc_lock(address.gate)
     let mut current = server_state(address)
@@ -534,7 +536,12 @@ fn server_enqueue(
         encoded.destroy()
         return Err(RpcError.InflightLimit)
     }
-    let _ = current.outbound.insert(sequence, ServerReply { data: encoded, release_id: release_id })
+    let _ = current.outbound.insert(sequence, ServerReply {
+        data: encoded,
+        release_id: release_id,
+        deadline_ns: deadline_ns,
+    },
+    )
     current.next_outbound_id = rpc_next_outbound_id(sequence)
     server_store(address, current)
     address.gate.unlock()
@@ -551,6 +558,11 @@ fn server_enqueue(
     return Ok(void)
 }
 
+fn server_encode_control(address: SessionState, frame: Frame) -> Result[Bytes, RpcError] {
+    defer frame.destroy()
+    return encode_owned_frame(frame, address.max_frame_bytes)
+}
+
 fn server_send_control(
     address: SessionState,
     control: Result[Frame, RpcError],
@@ -561,13 +573,11 @@ fn server_send_control(
         server_stop_transport(address, error, scope)
         return
     }
-    let encoded = encode_owned_frame(frame, address.max_frame_bytes)
-    frame.destroy()
-    let data = encoded catch |error| {
+    let data = server_encode_control(address, frame) catch |error| {
         server_stop_transport(address, error, scope)
         return
     }
-    server_enqueue(address, data, release_id) catch |error| {
+    server_enqueue(address, data, release_id, 0) catch |error| {
         server_stop_transport(address, error, scope)
     }
 }
@@ -1003,15 +1013,23 @@ fn server_finish_handler(
         server_send_control(address, Frame.error(id, error), id, scope)
         return
     }
-    server_enqueue(address, data, id) catch |error| {
+    server_enqueue(address, data, id, deadline_ns) catch |error| {
         server_stop_transport(address, error, scope)
     }
+}
+
+fn server_deadline_frame(id: u64) -> Result[Frame, RpcError] {
+    return Frame.cancel(id, rpc_error_code(RpcError.DeadlineExceeded))
+}
+
+fn server_encode_deadline(address: SessionState, id: u64) -> Result[Bytes, RpcError] {
+    return server_encode_control(address, try server_deadline_frame(id))
 }
 
 fn server_send_deadline(address: SessionState, id: u64, scope: TaskScope) -> void {
     server_send_control(
         address,
-        Frame.cancel(id, rpc_error_code(RpcError.DeadlineExceeded)),
+        server_deadline_frame(id),
         id,
         scope,
     )
@@ -1321,11 +1339,12 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
         address.gate.unlock()
         match encoded {
             Some(reply) => {
-                let data = reply.data
-                let total = data.len()
+                let mut data = reply.data
+                let mut deadline_ns = reply.deadline_ns
                 let mut offset = 0
                 let mut failed = false
-                while offset < total {
+                while offset < data.len() {
+                    let total = data.len()
                     let chunk = if offset == 0 {
                         data
                     } else {
@@ -1334,21 +1353,38 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             break
                         }
                     }
-                    let sent = writer.send_bytes(chunk) catch |_| {
-                        if offset > 0 {
-                            chunk.destroy()
-                        }
-                        failed = true
-                        break
-                    }
+                    let result = writer.send_bytes_until(chunk, deadline_ns)
                     if offset > 0 {
                         chunk.destroy()
+                    }
+                    let sent = match result {
+                        Ok(count) => count,
+                        Err(TcpHalfErr.TimedOut) => {
+                            data.destroy()
+                            data = server_encode_deadline(address, reply.release_id) catch |error| {
+                                server_stop_transport(address, error, scope)
+                                return
+                            }
+                            rpc_lock(address.gate)
+                            let mut latest = server_state(address)
+                            latest.canceled += 1
+                            server_store(address, latest)
+                            address.gate.unlock()
+                            deadline_ns = 0
+                            continue
+                        },
+                        Err(_) => {
+                            failed = true
+                            break
+                        },
                     }
                     if sent <= 0 || sent > total - offset {
                         failed = true
                         break
                     }
                     offset += sent
+                    // Once the first bytes are sent, complete this frame.
+                    deadline_ns = 0
                 }
                 data.destroy()
                 if failed {

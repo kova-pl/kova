@@ -843,6 +843,80 @@ fn test_server_deadline_without_peer_cancel() -> Result[void, RpcError] {
     return Ok(void)
 }
 
+fn blocking_reply(payload: Bytes, size: i64) -> Result[Bytes, RpcError] {
+    if payload.is_empty() {
+        return sized_reply(payload, size)
+    }
+    return Ok(payload)
+}
+
+fn test_queued_server_reply_expires() -> Result[void, RpcError] {
+    let (mut raw, stream) = try loopback_pair()
+    defer raw.close()
+    let limit = RPC_MAX_FRAME_BYTES
+    let server = try RpcServer.from_stream(stream, RpcConfig.new(limit, 2), blocking_reply, limit)
+    defer server.destroy()
+
+    try send_test_frame(raw, Frame.request(31, 0, bytes_of("")), limit)
+    let first_deadline = monotonic_now_ns() + 2000000000
+    while server.handled_count() != 1 && monotonic_now_ns() < first_deadline {
+        sleep_ms(1)
+    }
+    require("large response occupies the writer",
+        server.handled_count() == 1 && server.active_count() == 1,
+    )
+    let expires = unix_now_ms() + 600
+    try send_test_frame(raw, Frame.request(32, expires, bytes_of("queued response")), limit)
+    while server.handled_count() < 2 && unix_now_ms() < expires {
+        sleep_ms(1)
+    }
+    require("second handler finishes before its response expires",
+        server.handled_count() == 2 && unix_now_ms() < expires && server.active_count() == 2,
+    )
+    while unix_now_ms() < expires {
+        sleep_ms(1)
+    }
+    require(
+        "peer half-closes before draining the stalled replies",
+        unsafe { shutdown(raw.fd, 1) } == 0,
+    )
+
+    let decoder = try FrameDecoder.create(limit)
+    defer decoder.destroy()
+    let mut received = 0
+    while true {
+        let chunk = raw.recv_bytes(262144) catch |_| { return Err(RpcError.Disconnected) }
+        defer chunk.destroy()
+        if chunk.is_empty() {
+            break
+        }
+        let mut offset = 0
+        while offset < chunk.len() {
+            offset += try decoder.feed_from(chunk, offset)
+            if let Some(frame) = try decoder.next() {
+                defer frame.destroy()
+                received += 1
+                if received == 1 {
+                    require("the first response drains intact",
+                        frame.header.msg_kind == MsgKind.Response && frame.header.request_id == 31 &&
+                        frame.payload.len() == limit,
+                    )
+                } else {
+                    require("the writer replaces queued success with DeadlineExceeded",
+                        frame.header.msg_kind == MsgKind.Cancel && frame.header.request_id == 32 &&
+                        frame.cancel_reason() == rpc_error_code(RpcError.DeadlineExceeded),
+                    )
+                }
+            }
+        }
+    }
+    try decoder.finish()
+    require("both reservations drain with one terminal frame each",
+        received == 2 && server.canceled_count() == 1 && server.active_count() == 0,
+    )
+    return Ok(void)
+}
+
 fn test_deadline_with_stalled_writer() -> void {
     let (stream, other) = loopback_pair() catch |_| {
         require("open stalled-writer pair", false)
@@ -1354,6 +1428,10 @@ fn main() {
         require("raw server deadline fixture", false)
     }
     test_deadline_with_stalled_writer()
+    test_queued_server_reply_expires() catch |_| { require(
+        "queued server deadline fixture",
+        false,
+    ) }
     test_caller_cancellation()
     test_peer_disconnect_inflight()
     test_inflight_limit()

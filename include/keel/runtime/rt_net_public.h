@@ -44,6 +44,9 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
 /* One available stream chunk per call. The caller retains the Bytes handle
  * and serializes mutations while the operation is parked on the reactor. */
 int64_t keel_net_send_buffer(int64_t fd, int64_t buffer);
+/* Absolute monotonic deadline in nanoseconds (zero disables it). Returns
+ * -2 on deadline expiry before any bytes are sent, or -1 on I/O failure. */
+int64_t keel_net_send_buffer_until(int64_t fd, int64_t buffer, int64_t deadline_ns);
 int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer);
 
 #ifdef __cplusplus

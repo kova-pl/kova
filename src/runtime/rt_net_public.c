@@ -622,19 +622,31 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
 }
 
 int64_t keel_net_send_buffer(int64_t fd, int64_t buffer) {
-    if (fd < 0 || !buffer) return -1;
+    return keel_net_send_buffer_until(fd, buffer, 0);
+}
+
+int64_t keel_net_send_buffer_until(int64_t fd, int64_t buffer, int64_t deadline_ns) {
+    if (fd < 0 || !buffer || deadline_ns < 0) return -1;
+    uint64_t deadline = (uint64_t)deadline_ns;
     const char* data = keel_bytes_data(buffer);
     int64_t length = keel_bytes_len(buffer);
     if (!length) return 0;
     int count = length > INT_MAX ? INT_MAX : (int)length;
     for (;;) {
         if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
+        if (deadline && keel_monotonic_now_ns() >= deadline) return -2;
         int64_t result = send((net_socket_t)fd, data, count, NET_SEND_FLAGS);
         if (result > 0) return result;
         if (result == 0) return -1;
         int error = net_error();
         if (error == NET_INTERRUPTED) continue;
-        if (!would_block(error) || !wait_socket((net_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
+        if (!would_block(error)) return -1;
+        keel_io_err_t status = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd,
+                                                   KEEL_REACTOR_WRITE, keel_cancel_current(), deadline);
+        if (status == KEEL_IO_WOULD_BLOCK && deadline && keel_monotonic_now_ns() >= deadline) {
+            return -2;
+        }
+        if (status != KEEL_IO_OK) return -1;
     }
 }
 
