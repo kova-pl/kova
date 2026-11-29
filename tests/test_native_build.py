@@ -399,12 +399,20 @@ assert value == 29, value
 if name == "generator":
     Path(output).write_text(f"fn main() -> i64 {{ return {value} }}\\n")
 else:
+    if Path("fail-report").exists():
+        sys.exit(7)
     Path(output).write_text(f"artifact exited {value}\\n")
 """)
     output = root / "custom output"
     run([compiler, "build", root, "-o", output], work, env)
     run([output], work, env, expect=29)
-    assert (root / "keel-out/share/report.txt").read_text() == "artifact exited 29\n"
+    report = root / "keel-out/share/report.txt"
+    assert report.read_text() == "artifact exited 29\n"
+    report.unlink()
+    write(root / "fail-report", "")
+    failed = run([compiler, "build", root, "-o", output], work, env, expect=1)
+    assert "failed (exit 7)" in failed.stderr
+    assert not report.exists()
 
 
 def test_shared_test_root(work, env):

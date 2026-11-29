@@ -3798,7 +3798,7 @@ extern "C" void keel_host_finalize_project(int64_t handle) {
 extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char* command, const char* target,
     int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
     int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout, int64_t split_request,
-    int64_t publication, int64_t context, int64_t (*visit)(int64_t, int64_t)) {
+    int64_t publication, int64_t context, keel_host_visit_project_fn visit) {
     int64_t split_status = 0;
     const auto handle = resolve_project_snapshot(input, command, target, system_libs, eject, help,
         definitions, cache, fields, inputs, root, directory, layout, split_request, split_status);
@@ -3807,10 +3807,10 @@ extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char
         int64_t handle;
         ~ProjectScope() { if (handle) keel_host_finalize_project(handle); }
     } project{handle};
-    if (!handle || !publication) return visit(context, handle);
+    if (!handle || !publication) return visit(context, handle, nullptr);
     auto& resolved = host_project(handle);
     if (!resolved.native.script || resolved.inputs.size() != 1 ||
-        resolved.inputs.front().step == build::kInvalidStep) return visit(context, handle);
+        resolved.inputs.front().step == build::kInvalidStep) return visit(context, handle, nullptr);
 
     const auto id = resolved.inputs.front().step;
     try {
@@ -3821,15 +3821,16 @@ extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char
         return 1;
     }
 
-    const auto status = visit(context, handle);
-    if (status != 0 || keel_svec_len(publication) < 2) return status;
-    try {
-        resolved.native.script->complete(id);
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 1;
-    }
+    return visit(context, handle, [](int64_t completed_handle) -> int64_t {
+        try {
+            auto& completed = host_project(completed_handle);
+            completed.native.script->complete(completed.inputs.front().step);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    });
 }
 
 #if defined(_MSC_VER)

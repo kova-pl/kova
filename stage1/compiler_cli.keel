@@ -42,7 +42,8 @@ import std.collections.{Vec}
 
 extern "c" fn keel_host_with_project_snapshot(path: String, command: String, target: String,
     system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64,
-    root: String, directory: i64, layout: i64, split_request: i64, publication: i64, context_address: i64, visit: fn(i64, i64) -> i64) -> i64
+    root: String, directory: i64, layout: i64, split_request: i64, publication: i64, context_address: i64,
+    visit: fn(i64, i64, extern "c" fn(i64) -> i64) -> i64) -> i64
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64, paths: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
@@ -779,12 +780,16 @@ struct CompilerProjectScope {
     visit: fn(CompilerProject) -> i64,
 }
 
-fn visit_compiler_project(address: i64, handle: i64) -> i64 {
+fn visit_compiler_project(address: i64, handle: i64, complete: extern "c" fn(i64) -> i64) -> i64 {
     let scope = unsafe { ptr_load[CompilerProjectScope](address, 0) }
     let visit = scope.visit
     let message = svec_get(scope.fields, 0)
     let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
-    return visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, error))
+    let status = visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, error))
+    if status == 0 && svec_len(scope.publication) >= 2 {
+        return unsafe { complete(handle) }
+    }
+    return status
 }
 
 fn with_compiler_project(command: String, opts: CliOptions, root: String, visit: fn(CompilerProject) -> i64) -> i64 {
@@ -1559,7 +1564,8 @@ fn stage1_verify_split_sources(entry_path: String, handle: i64, target: String,
     return "Stage-1 could not check the rewritten sources"
 }
 
-fn stage1_format_source(path: String, content: String) -> String {
+@export(symbol: "keel_stage1_format_source")
+fn stage1_host_format_source(path: String, content: String) -> String {
     return fmt_format_source(content)
 }
 

@@ -27,11 +27,13 @@ std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 #if defined(_MSC_VER)
 extern "C" const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t);
 extern "C" int64_t keel_fn_stage1_analyzer_available();
+extern "C" const char* keel_stage1_format_source(const char*, const char*);
 extern "C" const char* keel_fn_stage1_format_source(const char*, const char*);
 extern "C" int64_t keel_fn_stage1_format_available();
 
 #pragma comment(linker, "/alternatename:keel_fn_stage1_analyze_snapshot=keel_missing_stage1_analyzer")
 #pragma comment(linker, "/alternatename:keel_fn_stage1_analyzer_available=keel_missing_stage1_callback")
+#pragma comment(linker, "/alternatename:keel_stage1_format_source=keel_missing_stage1_formatter")
 #pragma comment(linker, "/alternatename:keel_fn_stage1_format_source=keel_missing_stage1_formatter")
 #pragma comment(linker, "/alternatename:keel_fn_stage1_format_available=keel_missing_stage1_callback")
 
@@ -46,6 +48,11 @@ const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
 
 extern "C" __attribute__((weak)) int64_t keel_fn_stage1_analyzer_available() {
     return 0;
+}
+
+extern "C" __attribute__((weak))
+const char* keel_stage1_format_source(const char*, const char*) {
+    return nullptr;
 }
 
 extern "C" __attribute__((weak))
@@ -621,7 +628,8 @@ Stage1FormatResult format_with_stage1(const std::string& path,
         result.error = "Stage-1 formatter is not linked";
         return result;
     }
-    const auto* text = keel_fn_stage1_format_source(path.c_str(), content.c_str());
+    const auto* text = keel_stage1_format_source(path.c_str(), content.c_str());
+    if (!text) text = keel_fn_stage1_format_source(path.c_str(), content.c_str());
     if (!text) {
         result.error = "Stage-1 formatter returned no result";
         return result;
