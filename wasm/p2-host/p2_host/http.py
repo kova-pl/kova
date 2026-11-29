@@ -276,25 +276,41 @@ class Pending:
         return self.deadline is not None and monotonic_ns() >= self.deadline
 
     def complete(self, result, *, abort=False, defer_cancel=False):
+        transfer = None
+        deferred = False
         with self.lock:
             if self.value is not None:
                 return
             if self._overdue():
                 result, abort = err(TIMEOUT), True
             self.value = result
-            transfer, self.transfer = self.transfer, None
+            if not abort or not defer_cancel:
+                transfer, self.transfer = self.transfer, None
+            else:
+                transfer = self.transfer
+                deferred = transfer is not None
         if self.deadline is not None:
             self.deadlines.discard(self)
-        self.wakeup.remove_on_cancel(self.cancel)
         self.wakeup.notify()
-        if transfer is not None and abort:
-            if defer_cancel:
+        if deferred:
+            try:
                 Thread(target=_cancel_transfer, args=(transfer,), daemon=True).start()
-            else:
-                transfer.cancel()
+            except Exception:
+                logging.getLogger(__name__).exception("HTTP broker cancellation worker failed")
+                return
+            with self.lock:
+                if self.transfer is transfer:
+                    self.transfer = None
+        elif transfer is not None and abort:
+            transfer.cancel()
+        self.wakeup.remove_on_cancel(self.cancel)
 
     def cancel(self):
         self.complete(err(TERMINATED), abort=True)
+        with self.lock:
+            transfer, self.transfer = self.transfer, None
+        if transfer is not None:
+            _cancel_transfer(transfer)
 
     def expire(self):
         self.complete(err(TIMEOUT), abort=True)
