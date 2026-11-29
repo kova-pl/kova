@@ -51,19 +51,18 @@ fn fill_inline() -> LogFields {
 @no_alloc fn exercise_inline_path() {
     let names: [8]String = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
     let mut fields = LogFields.empty()
-    assert_eq(fields.len(), 0)
+    assert_eq(fields.inline_used(), 0)
     assert_eq(fields.has_spilled(), false)
     let mut index = 0
     while index < INLINE_CAPACITY {
         assert_eq(fields.set_inline(names[index], LogValue.Int(index)), true)
         index += 1
     }
-    assert_eq(fields.len(), INLINE_CAPACITY)
     assert_eq(fields.inline_used(), INLINE_CAPACITY)
     assert_eq(fields.has_spilled(), false)
     assert_eq(fields.set_inline(names[0], LogValue.Int(99)), true)
     assert_eq(fields.set_inline("overflow", LogValue.Int(9)), false)
-    assert_eq(fields.len(), INLINE_CAPACITY)
+    assert_eq(fields.inline_used(), INLINE_CAPACITY)
 }
 
 test "empty fields" {
@@ -170,5 +169,32 @@ test "dense entry view matches each" {
     assert_eq(fields.set_if_absent("extra", LogValue.Int(1)), false)
     assert_eq(fields.set_if_absent("new", LogValue.Int(2)), true)
     assert_eq(fields.len(), 10)
+    fields.destroy()
+}
+
+test "spilled copies read the shared map length" {
+    let mut fields = fill_inline()
+    assert_eq(fields.set("key-8", LogValue.Int(8)), true)
+    let copy = fields
+    assert_eq(copy.len(), 9)
+    assert_eq(copy.spill_len(), 9)
+    assert_eq(fields.set("key-9", LogValue.Int(9)), true)
+    assert_eq(fields.len(), 10)
+    assert_eq(copy.len(), 10)
+    assert_eq(copy.spill_len(), 10)
+    let last = copy.entry_at(9) orelse {
+        assert_msg(false, "shared map entry missing from stale copy")
+        LogFieldView { key: "", value: LogValue.Bool(false) }
+    }
+    assert_eq(last.key, "key-9")
+    assert_eq(copy.entry_at(10).is_none(), true)
+    let expected = Vec[String].with_capacity(10)
+    defer expected.destroy()
+    let mut index = 0
+    while index < 10 {
+        expected.push(key(index))
+        index += 1
+    }
+    assert_order(copy, expected)
     fields.destroy()
 }

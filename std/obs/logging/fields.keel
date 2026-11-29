@@ -41,8 +41,11 @@ impl LogFields {
         }
     }
 
-    @no_alloc pub fn len(self) -> i64 {
-        return self.count
+    pub fn len(self) -> i64 {
+        return match self.spill {
+            Some(map) => map.len(),
+            None => self.count,
+        }
     }
 
     @no_alloc pub fn capacity(self) -> i64 {
@@ -50,6 +53,9 @@ impl LogFields {
     }
 
     @no_alloc pub fn inline_used(self) -> i64 {
+        if self.has_spilled() {
+            return INLINE_CAPACITY
+        }
         return if self.count < INLINE_CAPACITY { self.count } else { INLINE_CAPACITY }
     }
 
@@ -151,12 +157,18 @@ impl LogFields {
     // Dense iteration order is first-insertion order, including overrides
     // applied after shallow promotion.
     pub fn entry_at(self, position: i64) -> Option[LogFieldView] {
-        if position < 0 || position >= self.count {
+        if position < 0 {
             return None
         }
         if let Some(map) = self.spill {
+            if position >= map.len() {
+                return None
+            }
             let entry = map.iter_get(position)
             return Some(LogFieldView { key: entry.key, value: entry.value })
+        }
+        if position >= self.count {
+            return None
         }
         if !self.inline[position].occupied {
             return None
@@ -168,8 +180,9 @@ impl LogFields {
     }
 
     pub fn each[C](self, state: C, visit: fn(C, String, LogValue) -> void) -> void {
+        let total = self.len()
         let mut index = 0
-        while index < self.count {
+        while index < total {
             let entry = self.entry_at(index) orelse { return }
             visit(state, entry.key, entry.value)
             index += 1
