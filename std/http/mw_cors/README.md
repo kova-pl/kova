@@ -49,7 +49,8 @@ requests before invoking the handler.
   preflights.
 
 `Vary` is updated by appending only missing field names, so existing
-`Accept-Encoding` or `Origin` values remain intact. Actual responses without
-`Origin` still vary on `Origin` so shared caches cannot reuse a no-grant
-response for a later CORS request. Preflight responses vary on `Origin`,
+`Accept-Encoding` or `Origin` values remain intact. Actual responses vary on
+`Origin` whether or not the request carries it, including noncredentialed
+wildcard grants, so shared caches cannot reuse a response across requests with
+different `Origin` presence or values. Preflight responses vary on `Origin`,
 `Access-Control-Request-Method`, and `Access-Control-Request-Headers`.
