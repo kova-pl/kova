@@ -1,21 +1,22 @@
-import std.time.civil.{CheckedDuration, CivilDate, CivilDateTime, CivilTime, OffsetDateTime, TimeErr, Timestamp, UtcOffset}
+import std.time.{Duration, TimeErr, parse_rfc3339}
+import std.time.civil.{CheckedDuration, CivilDate, CivilDateTime, CivilTime, CivilTimeErr, OffsetDateTime, Timestamp, UtcOffset}
 
 const MIN: i64 = -9223372036854775807 - 1
 const MAX: i64 = 9223372036854775807
 const NS: i128 = 1000000000
 
-fn check_duration(expected: i128, actual: Result[CheckedDuration, TimeErr]) -> void {
+fn check_duration(expected: i128, actual: Result[CheckedDuration, CivilTimeErr]) -> void {
     match actual {
         Ok(value) => {
             assert_eq(if expected >= MIN as i128 && expected <= MAX as i128 { 1 } else { 0 }, 1)
             assert_eq(value.as_ns(), expected as i64)
         },
-        Err(TimeErr.Overflow) => assert_eq(if expected < MIN as i128 || expected > MAX as i128 { 1 } else { 0 }, 1),
+        Err(CivilTimeErr.Overflow) => assert_eq(if expected < MIN as i128 || expected > MAX as i128 { 1 } else { 0 }, 1),
         Err(_) => assert_eq(0, 1),
     }
 }
 
-fn check_timestamp(expected: i128, actual: Result[Timestamp, TimeErr]) -> void {
+fn check_timestamp(expected: i128, actual: Result[Timestamp, CivilTimeErr]) -> void {
     let fits = expected >= MIN as i128 * NS && expected < (MAX as i128 + 1) * NS
     match actual {
         Ok(value) => {
@@ -23,7 +24,7 @@ fn check_timestamp(expected: i128, actual: Result[Timestamp, TimeErr]) -> void {
             assert_eq(if value.epoch_s() as i128 * NS + value.subsec_ns() as i128 == expected { 1 } else { 0 }, 1)
             assert_eq(if value.subsec_ns() >= 0 && value.subsec_ns() < 1000000000 { 1 } else { 0 }, 1)
         },
-        Err(TimeErr.Overflow) => assert_eq(if fits { 0 } else { 1 }, 1),
+        Err(CivilTimeErr.Overflow) => assert_eq(if fits { 0 } else { 1 }, 1),
         Err(_) => assert_eq(0, 1),
     }
 }
@@ -63,16 +64,16 @@ fn arithmetic() -> void {
     let edge = Timestamp.from_parts(MIN, 1) catch { assert_eq(0, 1); Timestamp.from_secs(0) }
     check_timestamp(MIN as i128 * NS, edge.add(CheckedDuration.from_ns(-1)))
     match Timestamp.from_parts(0, -1) {
-        Err(TimeErr.InvalidTime) => {},
+        Err(CivilTimeErr.InvalidTime) => {},
         _ => assert_eq(0, 1),
     }
     match Timestamp.from_parts(0, 1000000000) {
-        Err(TimeErr.InvalidTime) => {},
+        Err(CivilTimeErr.InvalidTime) => {},
         _ => assert_eq(0, 1),
     }
 }
 
-fn calendar() -> Result[void, TimeErr] {
+fn calendar() -> Result[void, CivilTimeErr] {
     let epoch = try OffsetDateTime.from_timestamp(Timestamp.from_secs(0), UtcOffset.utc())
     assert_eq(epoch.civil().date.year() as i64, 1970)
     assert_eq(epoch.civil().date.month() as i64, 1)
@@ -105,36 +106,47 @@ fn calendar() -> Result[void, TimeErr] {
     let leap = try CivilDate.new(2000, 2, 29)
     assert_eq(leap.day() as i64, 29)
     match CivilDate.new(1900, 2, 29) {
-        Err(TimeErr.InvalidDate) => {},
+        Err(CivilTimeErr.InvalidDate) => {},
         _ => assert_eq(0, 1),
     }
     match CivilDate.new(2000, 4, 31) {
-        Err(TimeErr.InvalidDate) => {},
+        Err(CivilTimeErr.InvalidDate) => {},
         _ => assert_eq(0, 1),
     }
     match CivilTime.new(23, 59, 59, 1000000000) {
-        Err(TimeErr.InvalidTime) => {},
+        Err(CivilTimeErr.InvalidTime) => {},
         _ => assert_eq(0, 1),
     }
     match UtcOffset.from_secs(86400) {
-        Err(TimeErr.InvalidOffset) => {},
+        Err(CivilTimeErr.InvalidOffset) => {},
         _ => assert_eq(0, 1),
     }
     match OffsetDateTime.from_timestamp(Timestamp.from_secs(MIN), offset) {
-        Err(TimeErr.Overflow) => {},
+        Err(CivilTimeErr.Overflow) => {},
         _ => assert_eq(0, 1),
     }
     match OffsetDateTime.from_timestamp(Timestamp.from_secs(MAX), UtcOffset.utc()) {
-        Err(TimeErr.Overflow) => {},
+        Err(CivilTimeErr.Overflow) => {},
         _ => assert_eq(0, 1),
     }
     return Ok(void)
 }
 
+fn legacy_time_import() -> void {
+    assert_eq(Duration.from_secs(1).as_ns(), 1000000000)
+    match parse_rfc3339("bad") {
+        Err(TimeErr.InvalidSyntax) => {},
+        _ => assert_eq(0, 1),
+    }
+    check_duration(NS, CheckedDuration.from_secs(1))
+}
+
 fn main() -> void {
     arithmetic()
     calendar() catch { assert_eq(0, 1) }
+    legacy_time_import()
 }
 
 test "checked temporal arithmetic against a widened oracle" { arithmetic() }
 test "Gregorian calendar and offset conversion" { calendar() catch { assert_eq(0, 1) } }
+test "civil and legacy time packages coexist" { legacy_time_import() }
