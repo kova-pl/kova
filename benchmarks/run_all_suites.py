@@ -39,6 +39,7 @@ SUITES: tuple[Suite, ...] = (
     Suite("b11_wasm_runtime", "b11_wasm_runtime", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b12_err_obs_overhead", "b12_err_obs_overhead", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b13_compiler_lsp", "b13_compiler_lsp", "run.py", accepts_keelc=True, supports_smoke=True),
+    Suite("b14_agent_aci_ablation", "b14_agent_aci_ablation", "run.py", accepts_keelc=True, supports_smoke=True),
 )
 
 SUITE_NAMES = tuple(suite.name for suite in SUITES)
@@ -269,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="forward --smoke to B7-B13; skip cross_lang unless explicitly selected",
+        help="forward --smoke to B7-B14; skip cross_lang unless explicitly selected",
     )
     parser.add_argument(
         "--verify-sync",

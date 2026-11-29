@@ -16,6 +16,7 @@ write build products outside the repository.
 | `b11_wasm_runtime/` | `run.py` | B11: WASM instantiation and runtime execution. |
 | `b12_err_obs_overhead/` | `run.py` | B12: error-path and observability overhead. |
 | `b13_compiler_lsp/` | `run.py` | B13: compiler and language-server latency. |
+| `b14_agent_aci_ablation/` | `run.py` | B14: 12-primitive Stage-1 agent REPL and ACI ablation. |
 
 ## Running benchmarks
 
@@ -41,7 +42,7 @@ wall time, and exit status, continues through the selected list, and exits
 non-zero if any suite fails. `--list` always exits zero and reports whether each
 registered folder and runner exists.
 
-`--smoke` is forwarded to B7-B13. `cross_lang` has no smoke mode, so it is
+`--smoke` is forwarded to B7-B14. `cross_lang` has no smoke mode, so it is
 skipped in a smoke run unless named explicitly with `--suites cross_lang`.
 Missing suite folders or runners are fatal by default; `--allow-missing` is
 only for intentionally partial checkouts or CI bootstrap runs.
