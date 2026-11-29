@@ -1,0 +1,70 @@
+package issue_077_concurrent_map
+
+import std.collections.{HashKey}
+import std.collections.cmap.{ConcurrentMap}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+pub struct CollisionKey { id: i64 }
+
+impl HashKey for CollisionKey {
+    pub fn hash(self) -> i64 { return 0 }
+    pub fn equal(self, other: CollisionKey) -> bool { return self.id == other.id }
+}
+
+test "upsert and retain re-enter the same shard, including full hash collisions" {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    let first = CollisionKey { id: 1 }
+    let second = CollisionKey { id: 2 }
+    let third = CollisionKey { id: 3 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let _ = map.insert(third, 30)
+    let updated = map.upsert_with(first, move |old: Option[i64]| -> i64 {
+        assert_eq(map.get_cloned(second) orelse -1, 20)
+        let _ = map.insert(third, 31)
+        return (old orelse 0) + 1
+    })
+    assert_eq(updated, 11)
+    map.retain(move |key: CollisionKey, value: i64| -> bool {
+        if key.id == 1 {
+            assert_eq(map.remove(second) orelse -1, 20)
+            let _ = map.insert(first, value + 1)
+        }
+        return false
+    })
+    assert_eq(map.get_cloned(first) orelse -1, 12)
+    assert(match map.get_cloned(second) { None => true, Some(_) => false })
+    assert(match map.get_cloned(third) { None => true, Some(_) => false })
+    assert_eq(map.remove(first) orelse -1, 12)
+}
+
+fn increment(old: Option[i64]) -> i64 { return (old orelse 0) + 1 }
+
+test "contended upserts preserve all increments across workers" {
+    let map = ConcurrentMap[i64, i64].create()
+    defer map.destroy()
+    let tasks = TaskMgr.isolated(4, 16)
+    defer tasks.destroy()
+    let mut worker = 0
+    while worker < 8 {
+        let key = worker + 1
+        let spawned = tasks.spawn(move || {
+            let mut i = 0
+            while i < 200 {
+                let _ = map.upsert_with(0, increment)
+                let _ = map.upsert_with(key, increment)
+                i += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        worker += 1
+    }
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    assert_eq(map.get_cloned(0) orelse -1, 1600)
+    let mut key = 1
+    while key <= 8 {
+        assert_eq(map.get_cloned(key) orelse -1, 200)
+        key += 1
+    }
+}
