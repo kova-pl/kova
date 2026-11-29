@@ -267,23 +267,16 @@ fn config_layer_value(layer: ConfigLayer, address: ConfigAddress, env: bool) -> 
 
 // Parent objects are projected independently for each layer so an object from
 // a higher-priority layer beats a lower layer's dotted leaf.
-struct ConfigObjects {
-    cli: Option[String],
-    env: Option[String],
-    file: Option[String],
-    defaults: Option[String],
+struct ConfigObject {
+    raw: Option[String],
+    invalid: bool,
 }
 
-fn config_expect_object(raw: String) -> bool {
-    let cursor = JsonCursor.create(raw)
-    cursor.expect_object_start() catch |_| { return false }
-    while true {
-        let next = cursor.next_object_key() catch |_| { return false }
-        let _key = next orelse { break }
-        cursor.skip_value() catch |_| { return false }
-    }
-    cursor.expect_eof() catch |_| { return false }
-    return true
+struct ConfigObjects {
+    cli: ConfigObject,
+    env: ConfigObject,
+    file: ConfigObject,
+    defaults: ConfigObject,
 }
 
 fn config_object_member(raw: String, name: String, aliases: String) -> Result[Option[String], void] {
@@ -300,65 +293,81 @@ fn config_object_member(raw: String, name: String, aliases: String) -> Result[Op
     return Ok(found)
 }
 
-fn config_child_object(layer: ConfigLayer, address: ConfigAddress, env: bool, parent: Option[String],
-                       name: String, aliases: String, source: ConfigSource) -> Result[Option[String], ConfigError] {
+fn config_object(raw: Option[String]) -> ConfigObject {
+    return ConfigObject { raw: raw, invalid: false }
+}
+
+fn config_invalid_object() -> ConfigObject {
+    return ConfigObject { raw: None, invalid: true }
+}
+
+fn config_child_object(layer: ConfigLayer, address: ConfigAddress, env: bool, parent: ConfigObject,
+                       name: String, aliases: String) -> ConfigObject {
     if let Some(value) = config_layer_value(layer, address, env) {
         return match value {
-            .Json(raw) => {
-                if !config_expect_object(raw) { return Err(config_invalid(address.path, source)) }
-                Ok(Some(raw))
-            },
-            _ => Err(config_invalid(address.path, source)),
+            .Json(raw) => config_object(Some(raw)),
+            _ => config_invalid_object(),
         }
     }
-    if let Some(raw) = parent {
+    if parent.invalid { return config_invalid_object() }
+    if let Some(raw) = parent.raw {
         let member = config_object_member(raw, name, aliases) catch |_| {
-            return Err(config_invalid(address.path, source))
+            return config_invalid_object()
         }
         if let Some(value) = member {
-            if !config_expect_object(value) { return Err(config_invalid(address.path, source)) }
-            return Ok(Some(value))
+            return config_object(Some(value))
+        }
+    }
+    return config_object(None)
+}
+
+fn config_child_objects(layers: Config, inputs: ConfigObjects, address: ConfigAddress,
+                        name: String, aliases: String) -> ConfigObjects {
+    return ConfigObjects {
+        cli: config_child_object(layers.cli, address, false, inputs.cli, name, aliases),
+        env: config_child_object(layers.env, address, true, inputs.env, name, aliases),
+        file: config_child_object(layers.file, address, false, inputs.file, name, aliases),
+        defaults: config_child_object(layers.defaults, address, false, inputs.defaults, name, aliases),
+    }
+}
+
+fn config_layer_entry(layer: ConfigLayer, inputs: ConfigObject, address: ConfigAddress, env: bool,
+                      name: String, aliases: String, parent_path: String,
+                      source: ConfigSource) -> Result[Option[ConfigEntry], ConfigError] {
+    if let Some(value) = config_layer_value(layer, address, env) {
+        return Ok(Some(ConfigEntry { value: value, source: source }))
+    }
+    if inputs.invalid { return Err(config_invalid(parent_path, source)) }
+    if let Some(raw) = inputs.raw {
+        let member = config_object_member(raw, name, aliases) catch |_| {
+            return Err(config_invalid(parent_path, source))
+        }
+        if let Some(value) = member {
+            return Ok(Some(ConfigEntry { value: ConfigValue.Json(value), source: source }))
         }
     }
     return Ok(None)
 }
 
-fn config_child_objects(layers: Config, inputs: ConfigObjects, address: ConfigAddress,
-                        name: String, aliases: String) -> Result[ConfigObjects, ConfigError] {
-    return Ok(ConfigObjects {
-        cli: try config_child_object(layers.cli, address, false, inputs.cli, name, aliases, ConfigSource.Cli),
-        env: try config_child_object(layers.env, address, true, inputs.env, name, aliases, ConfigSource.Env),
-        file: try config_child_object(layers.file, address, false, inputs.file, name, aliases, ConfigSource.File),
-        defaults: try config_child_object(layers.defaults, address, false, inputs.defaults, name, aliases,
-            ConfigSource.Default),
-    })
-}
-
-fn config_layer_entry(layer: ConfigLayer, inputs: Option[String], address: ConfigAddress, env: bool,
-                      name: String, aliases: String) -> Option[ConfigValue] {
-    if let Some(value) = config_layer_value(layer, address, env) { return Some(value) }
-    if let Some(raw) = inputs {
-        let member = config_object_member(raw, name, aliases) catch |_| { return None }
-        if let Some(value) = member { return Some(ConfigValue.Json(value)) }
-    }
-    return None
-}
-
 fn config_find(layers: Config, inputs: ConfigObjects, address: ConfigAddress,
-               name: String, aliases: String) -> Option[ConfigEntry] {
-    if let Some(value) = config_layer_entry(layers.cli, inputs.cli, address, false, name, aliases) {
-        return Some(ConfigEntry { value: value, source: ConfigSource.Cli })
+               name: String, aliases: String, parent_path: String) -> Result[Option[ConfigEntry], ConfigError] {
+    if let Some(value) = try config_layer_entry(layers.cli, inputs.cli, address, false, name, aliases,
+        parent_path, ConfigSource.Cli) {
+        return Ok(Some(value))
     }
-    if let Some(value) = config_layer_entry(layers.env, inputs.env, address, true, name, aliases) {
-        return Some(ConfigEntry { value: value, source: ConfigSource.Env })
+    if let Some(value) = try config_layer_entry(layers.env, inputs.env, address, true, name, aliases,
+        parent_path, ConfigSource.Env) {
+        return Ok(Some(value))
     }
-    if let Some(value) = config_layer_entry(layers.file, inputs.file, address, false, name, aliases) {
-        return Some(ConfigEntry { value: value, source: ConfigSource.File })
+    if let Some(value) = try config_layer_entry(layers.file, inputs.file, address, false, name, aliases,
+        parent_path, ConfigSource.File) {
+        return Ok(Some(value))
     }
-    if let Some(value) = config_layer_entry(layers.defaults, inputs.defaults, address, false, name, aliases) {
-        return Some(ConfigEntry { value: value, source: ConfigSource.Default })
+    if let Some(value) = try config_layer_entry(layers.defaults, inputs.defaults, address, false, name, aliases,
+        parent_path, ConfigSource.Default) {
+        return Ok(Some(value))
     }
-    return None
+    return Ok(None)
 }
 
 fn config_source_name(source: ConfigSource) -> String {
@@ -708,12 +717,13 @@ fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Optio
                     let children = if field.flatten {
                         inputs
                     } else {
-                        try config_child_objects(layers, inputs, address, field.wire_name, field.aliases_json)
+                        config_child_objects(layers, inputs, address, field.wire_name, field.aliases_json)
                     }
                     builder.set(field, try config_load_struct[field.Type](layers, address, fallback, hide,
                         visible, children, report, sources))
                 } else {
-                    let entry = config_find(layers, inputs, address, field.wire_name, field.aliases_json)
+                    let entry = try config_find(layers, inputs, address, field.wire_name, field.aliases_json,
+                        parent.path)
                     let redact = hide || config_secret_entry(entry)
                     let source = match entry {
                         Some(input) => input.source,
@@ -755,7 +765,12 @@ pub fn load[T](layers: Config) -> Result[LoadedConfig[T], ConfigError] {
         defer sources.close()
         report.begin_object()
         sources.begin_object()
-        let empty = ConfigObjects { cli: None, env: None, file: None, defaults: None }
+        let empty = ConfigObjects {
+            cli: config_object(None),
+            env: config_object(None),
+            file: config_object(None),
+            defaults: config_object(None),
+        }
         let value = try config_load_struct[T](layers, ConfigAddress { path: "", aliases: "[]" }, None, false,
             true, empty, report, sources)
         report.end_object()
