@@ -1,0 +1,695 @@
+//! XXH3 64-bit and 128-bit non-cryptographic hashing.
+//!
+//! The one-shot and streaming APIs are bit-exact with canonical XXH3 for the
+//! same input, seed, and width. XXH3 is not a cryptographic hash: it does not
+//! resist deliberate collisions. Do not use it to authenticate data, and do
+//! not use an unseeded XXH3 table for attacker-controlled keys.
+
+package std.hash
+
+import std.encoding.{ByteString}
+
+const XXH3_PRIME32_1: u64 = 0x9e3779b1
+const XXH3_PRIME32_2: u64 = 0x85ebca77
+const XXH3_PRIME32_3: u64 = 0xc2b2ae3d
+const XXH3_PRIME64_1: u64 = 0x9e3779b185ebca87
+const XXH3_PRIME64_2: u64 = 0xc2b2ae3d27d4eb4f
+const XXH3_PRIME64_3: u64 = 0x165667b19e3779f9
+const XXH3_PRIME64_4: u64 = 0x85ebca77c2b2ae63
+const XXH3_PRIME64_5: u64 = 0x27d4eb2f165667c5
+const XXH3_PRIME_MX1: u64 = 0x165667919e3779f9
+const XXH3_PRIME_MX2: u64 = 0x9fb21c651e98df25
+
+const XXH3_STRIPE_BYTES: i64 = 64
+const XXH3_BLOCK_STRIPES: i64 = 16
+const XXH3_BUFFER_BYTES: i64 = 256
+const XXH3_MIDSIZE_MAX: i64 = 240
+const XXH3_SECRET_LAST_ACC_START: i64 = 121
+
+const XXH3_DEFAULT_SECRET: [192]u8 = comptime [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+]
+
+// Canonical XXH128 ordering: low is the first 64-bit half and high is the
+// second. This matches the low/high field order in the reference API.
+pub struct Xxh3Hash128 {
+    pub low: u64,
+    pub high: u64,
+}
+
+struct Mul128 {
+    low: u64,
+    high: u64,
+}
+
+fn swap32(value: u32) -> u32 {
+    return ((value & 0x000000ff) << 24) |
+    ((value & 0x0000ff00) << 8) |
+    ((value & 0x00ff0000) >> 8) |
+    ((value & 0xff000000) >> 24)
+}
+
+fn swap64(value: u64) -> u64 {
+    return ((value & 0x00000000000000ff) << 56) |
+    ((value & 0x000000000000ff00) << 40) |
+    ((value & 0x0000000000ff0000) << 24) |
+    ((value & 0x00000000ff000000) << 8) |
+    ((value & 0x000000ff00000000) >> 8) |
+    ((value & 0x0000ff0000000000) >> 24) |
+    ((value & 0x00ff000000000000) >> 40) |
+    ((value & 0xff00000000000000) >> 56)
+}
+
+fn rotl32(value: u32, bits: u32) -> u32 {
+    return (value << bits) | (value >> ((32 as u32) - bits))
+}
+
+fn xorshift64(value: u64, bits: u32) -> u64 {
+    return value ^ (value >> (bits as u64))
+}
+
+fn mul32to64(left: u64, right: u64) -> u64 {
+    return (left & 0xffffffff) * (right & 0xffffffff)
+}
+
+fn mul64to128(left: u64, right: u64) -> Mul128 {
+    let product = (left as u128) * (right as u128)
+    return Mul128 { low: product as u64, high: (product >> 64) as u64 }
+}
+
+fn mul128fold64(left: u64, right: u64) -> u64 {
+    let product = (left as u128) * (right as u128)
+    return ((product >> 64) as u64) ^ (product as u64)
+}
+
+fn avalanche64(value: u64) -> u64 {
+    let mut mixed = value
+    mixed ^= mixed >> 33
+    mixed = mixed.wrapping_mul(XXH3_PRIME64_2)
+    mixed ^= mixed >> 29
+    mixed = mixed.wrapping_mul(XXH3_PRIME64_3)
+    mixed ^= mixed >> 32
+    return mixed
+}
+
+fn avalanche3(value: u64) -> u64 {
+    return xorshift64(
+        xorshift64(value, 37).wrapping_mul(XXH3_PRIME_MX1),
+        32,
+    )
+}
+
+fn rrmxmx(value: u64, length: u64) -> u64 {
+    let mut mixed = value
+    let rotated = (mixed << 49) | (mixed >> 15)
+    mixed ^= rotated ^ ((mixed << 24) | (mixed >> 40))
+    mixed = mixed.wrapping_mul(XXH3_PRIME_MX2)
+    mixed ^= (mixed >> 35).wrapping_add(length)
+    mixed = mixed.wrapping_mul(XXH3_PRIME_MX2)
+    return xorshift64(mixed, 28)
+}
+
+// Streaming XXH3 state for both 64-bit and 128-bit digests.
+//
+// The state owns bounded accumulation storage and never retains input spans
+// borrowed by update. digest64 and digest128 do not mutate the stream, so a
+// prefix can be inspected and hashing can continue afterwards. XXH3 is
+// non-cryptographic and unsuitable for attacker-controlled unseeded hash tables.
+pub struct Xxh3State {
+    seed: u64,
+    total_len: i64,
+    acc: [8]u64,
+    secret: [192]u8,
+    buffer: [256]u8,
+    buffered: i64,
+    stripes: i64,
+    tail: [64]u8,
+    long_mode: bool,
+}
+
+impl Xxh3State {
+    pub fn new() -> Xxh3State {
+        return Xxh3State.with_seed(0)
+    }
+
+    pub fn with_seed(seed: u64) -> Xxh3State {
+        let mut state = Xxh3State {
+            seed: seed,
+            total_len: 0,
+            acc: [
+                XXH3_PRIME32_3, XXH3_PRIME64_1, XXH3_PRIME64_2, XXH3_PRIME64_3,
+                XXH3_PRIME64_4, XXH3_PRIME32_2, XXH3_PRIME64_5, XXH3_PRIME32_1,
+            ],
+            secret: XXH3_DEFAULT_SECRET,
+            buffer: [0 as u8; 256],
+            buffered: 0,
+            stripes: 0,
+            tail: [0 as u8; 64],
+            long_mode: false,
+        }
+        if seed != 0 {
+            state.derive_secret()
+        }
+        return state
+    }
+
+    fn derive_secret(mut self) -> void {
+        let mut round = 0
+        while round < 12 {
+            let offset = round * 16
+            let low = self.default_secret_u64(offset).wrapping_add(self.seed)
+            let high = self.default_secret_u64(offset + 8).wrapping_sub(self.seed)
+            self.set_secret_u64(offset, low)
+            self.set_secret_u64(offset + 8, high)
+            round += 1
+        }
+    }
+
+    fn default_secret_u64(self, offset: i64) -> u64 {
+        let mut value: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            value |= (XXH3_DEFAULT_SECRET[offset + index] as u64) << ((index * 8) as u64)
+            index += 1
+        }
+        return value
+    }
+
+    fn set_secret_u64(mut self, offset: i64, value: u64) -> void {
+        let mut index = 0
+        while index < 8 {
+            self.secret[offset + index] = (value >> ((index * 8) as u64)) as u8
+            index += 1
+        }
+    }
+
+    fn secret_u64(self, offset: i64) -> u64 {
+        let mut value: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            value |= (self.secret[offset + index] as u64) << ((index * 8) as u64)
+            index += 1
+        }
+        return value
+    }
+
+    fn default_secret_u32(self, offset: i64) -> u32 {
+        let mut value: u32 = 0
+        let mut index = 0
+        while index < 4 {
+            value |= (XXH3_DEFAULT_SECRET[offset + index] as u32) << ((index * 8) as u32)
+            index += 1
+        }
+        return value
+    }
+
+    fn buffer_u32(self, offset: i64) -> u32 {
+        let mut value: u32 = 0
+        let mut index = 0
+        while index < 4 {
+            value |= (self.buffer[offset + index] as u32) << ((index * 8) as u32)
+            index += 1
+        }
+        return value
+    }
+
+    fn buffer_u64(self, offset: i64) -> u64 {
+        let mut value: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            value |= (self.buffer[offset + index] as u64) << ((index * 8) as u64)
+            index += 1
+        }
+        return value
+    }
+
+    fn tail_u64(self, offset: i64) -> u64 {
+        let mut value: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            value |= (self.tail[offset + index] as u64) << ((index * 8) as u64)
+            index += 1
+        }
+        return value
+    }
+
+    fn mix16(self, input_offset: i64, secret_offset: i64, seed: u64) -> u64 {
+        let input_low = self.buffer_u64(input_offset)
+        let input_high = self.buffer_u64(input_offset + 8)
+        let secret_low = self.default_secret_u64(secret_offset).wrapping_add(seed)
+        let secret_high = self.default_secret_u64(secret_offset + 8).wrapping_sub(seed)
+        return mul128fold64(input_low ^ secret_low, input_high ^ secret_high)
+    }
+
+    fn short64_1to3(self) -> u64 {
+        let length = self.total_len
+        let c1 = self.buffer[0]
+        let c2 = self.buffer[length >> 1]
+        let c3 = self.buffer[length - 1]
+        let combined = ((c1 as u32) << 16) | ((c2 as u32) << 24) |
+        ((c3 as u32) << 0) | ((length as u32) << 8)
+        let bitflip = (self.default_secret_u32(0) ^ self.default_secret_u32(4)) as u64
+        return avalanche64((combined as u64) ^ bitflip.wrapping_add(self.seed))
+    }
+
+    fn short64_4to8(self) -> u64 {
+        let length = self.total_len
+        let mixed_seed = self.seed ^ ((swap32(self.seed as u32) as u64) << 32)
+        let input1 = self.buffer_u32(0) as u64
+        let input2 = self.buffer_u32(length - 4) as u64
+        let bitflip = (self.default_secret_u64(8) ^ self.default_secret_u64(16)).wrapping_sub(mixed_seed)
+        let input64 = input2.wrapping_add(input1 << 32)
+        return rrmxmx(input64 ^ bitflip, length as u64)
+    }
+
+    fn short64_9to16(self) -> u64 {
+        let length = self.total_len
+        let bitflip1 = (self.default_secret_u64(24) ^ self.default_secret_u64(32)).wrapping_add(self.seed)
+        let bitflip2 = (self.default_secret_u64(40) ^ self.default_secret_u64(48)).wrapping_sub(self.seed)
+        let input_low = self.buffer_u64(0) ^ bitflip1
+        let input_high = self.buffer_u64(length - 8) ^ bitflip2
+        let mut acc = (length as u64).wrapping_add(swap64(input_low))
+        acc = acc.wrapping_add(input_high)
+        acc = acc.wrapping_add(mul128fold64(input_low, input_high))
+        return avalanche3(acc)
+    }
+
+    fn short64_17to128(self) -> u64 {
+        let length = self.total_len
+        let mut acc = (length as u64).wrapping_mul(XXH3_PRIME64_1)
+        if length > 32 {
+            if length > 64 {
+                if length > 96 {
+                    acc = acc.wrapping_add(self.mix16(48, 96, self.seed))
+                    acc = acc.wrapping_add(self.mix16(length - 64, 112, self.seed))
+                }
+                acc = acc.wrapping_add(self.mix16(32, 64, self.seed))
+                acc = acc.wrapping_add(self.mix16(length - 48, 80, self.seed))
+            }
+            acc = acc.wrapping_add(self.mix16(16, 32, self.seed))
+            acc = acc.wrapping_add(self.mix16(length - 32, 48, self.seed))
+        }
+        acc = acc.wrapping_add(self.mix16(0, 0, self.seed))
+        acc = acc.wrapping_add(self.mix16(length - 16, 16, self.seed))
+        return avalanche3(acc)
+    }
+
+    fn short64_129to240(self) -> u64 {
+        let length = self.total_len
+        let mut acc = (length as u64).wrapping_mul(XXH3_PRIME64_1)
+        let rounds = length / 16
+        let mut index = 0
+        while index < 8 {
+            acc = acc.wrapping_add(self.mix16(index * 16, index * 16, self.seed))
+            index += 1
+        }
+        let mut acc_end = self.mix16(length - 16, 119, self.seed)
+        acc = avalanche3(acc)
+        while index < rounds {
+            acc_end = acc_end.wrapping_add(
+                self.mix16(index * 16, (index - 8) * 16 + 3, self.seed),
+            )
+            index += 1
+        }
+        return avalanche3(acc.wrapping_add(acc_end))
+    }
+
+    fn mix32(
+        self,
+        acc: Xxh3Hash128,
+        input1: i64,
+        input2: i64,
+        secret_offset: i64,
+        seed: u64,
+    ) -> Xxh3Hash128 {
+        let low = acc.low.wrapping_add(self.mix16(input1, secret_offset, seed))
+        let low_xor = self.buffer_u64(input2).wrapping_add(self.buffer_u64(input2 + 8))
+        let high = acc.high.wrapping_add(self.mix16(input2, secret_offset + 16, seed))
+        let high_xor = self.buffer_u64(input1).wrapping_add(self.buffer_u64(input1 + 8))
+        return Xxh3Hash128 { low: low ^ low_xor, high: high ^ high_xor }
+    }
+
+    fn short128_1to3(self) -> Xxh3Hash128 {
+        let length = self.total_len
+        let c1 = self.buffer[0]
+        let c2 = self.buffer[length >> 1]
+        let c3 = self.buffer[length - 1]
+        let combined_low = ((c1 as u32) << 16) | ((c2 as u32) << 24) |
+        ((c3 as u32) << 0) | ((length as u32) << 8)
+        let combined_high = rotl32(swap32(combined_low), 13)
+        let bitflip_low = (self.default_secret_u32(0) ^ self.default_secret_u32(4)) as u64
+        let bitflip_high = (self.default_secret_u32(8) ^ self.default_secret_u32(12)) as u64
+        return Xxh3Hash128 {
+            low: avalanche64((combined_low as u64) ^ bitflip_low.wrapping_add(self.seed)),
+            high: avalanche64((combined_high as u64) ^ bitflip_high.wrapping_sub(self.seed)),
+        }
+    }
+
+    fn short128_4to8(self) -> Xxh3Hash128 {
+        let length = self.total_len
+        let mixed_seed = self.seed ^ ((swap32(self.seed as u32) as u64) << 32)
+        let input_low = self.buffer_u32(0) as u64
+        let input_high = self.buffer_u32(length - 4) as u64
+        let input64 = input_low.wrapping_add(input_high << 32)
+        let bitflip = (self.default_secret_u64(16) ^ self.default_secret_u64(24)).wrapping_add(mixed_seed)
+        let keyed = input64 ^ bitflip
+        let product = mul64to128(
+            keyed,
+            XXH3_PRIME64_1.wrapping_add((length as u64) << 2),
+        )
+        let high = product.high.wrapping_add(product.low << 1)
+        let mut low = product.low ^ (high >> 3)
+        low = xorshift64(low, 35)
+        low = low.wrapping_mul(XXH3_PRIME_MX2)
+        low = xorshift64(low, 28)
+        return Xxh3Hash128 { low: low, high: avalanche3(high) }
+    }
+
+    fn short128_9to16(self) -> Xxh3Hash128 {
+        let length = self.total_len
+        let bitflip_low = (self.default_secret_u64(32) ^ self.default_secret_u64(40)).wrapping_sub(self.seed)
+        let bitflip_high = (self.default_secret_u64(48) ^ self.default_secret_u64(56)).wrapping_add(self.seed)
+        let input_low = self.buffer_u64(0)
+        let mut input_high = self.buffer_u64(length - 8)
+        let mut middle = mul64to128(
+            input_low ^ input_high ^ bitflip_low,
+            XXH3_PRIME64_1,
+        )
+        middle.low = middle.low.wrapping_add(((length - 1) as u64) << 54)
+        input_high ^= bitflip_high
+        let low_part = mul32to64(input_high, XXH3_PRIME32_2.wrapping_sub(1))
+        middle.high = middle.high.wrapping_add(input_high).wrapping_add(low_part)
+        middle.low ^= swap64(middle.high)
+        let mut result = mul64to128(middle.low, XXH3_PRIME64_2)
+        result.high = result.high.wrapping_add(middle.high.wrapping_mul(XXH3_PRIME64_2))
+        return Xxh3Hash128 {
+            low: avalanche3(result.low),
+            high: avalanche3(result.high),
+        }
+    }
+
+    fn short128_17to128(self) -> Xxh3Hash128 {
+        let length = self.total_len
+        let mut acc = Xxh3Hash128 {
+            low: (length as u64).wrapping_mul(XXH3_PRIME64_1),
+            high: 0,
+        }
+        if length > 32 {
+            if length > 64 {
+                if length > 96 {
+                    acc = self.mix32(acc, 48, length - 64, 96, self.seed)
+                }
+                acc = self.mix32(acc, 32, length - 48, 64, self.seed)
+            }
+            acc = self.mix32(acc, 16, length - 32, 32, self.seed)
+        }
+        acc = self.mix32(acc, 0, length - 16, 0, self.seed)
+        return self.finish128_mid(acc)
+    }
+
+    fn short128_129to240(self) -> Xxh3Hash128 {
+        let length = self.total_len
+        let mut acc = Xxh3Hash128 {
+            low: (length as u64).wrapping_mul(XXH3_PRIME64_1),
+            high: 0,
+        }
+        let mut index = 32
+        while index < 160 {
+            acc = self.mix32(acc, index - 32, index - 16, index - 32, self.seed)
+            index += 32
+        }
+        acc.low = avalanche3(acc.low)
+        acc.high = avalanche3(acc.high)
+        while index <= length {
+            acc = self.mix32(
+                acc,
+                index - 32,
+                index - 16,
+                3 + index - 160,
+                self.seed,
+            )
+            index += 32
+        }
+        acc = self.mix32(acc, length - 16, length - 32, 103, (0 as u64).wrapping_sub(self.seed))
+        return self.finish128_mid(acc)
+    }
+
+    fn finish128_mid(self, acc: Xxh3Hash128) -> Xxh3Hash128 {
+        let length = self.total_len as u64
+        let low = avalanche3(acc.low.wrapping_add(acc.high))
+        let mut high = acc.low.wrapping_mul(XXH3_PRIME64_1)
+        high = high.wrapping_add(acc.high.wrapping_mul(XXH3_PRIME64_4))
+        high = high.wrapping_add(length.wrapping_sub(self.seed).wrapping_mul(XXH3_PRIME64_2))
+        return Xxh3Hash128 {
+            low: low,
+            high: (0 as u64).wrapping_sub(avalanche3(high)),
+        }
+    }
+
+    fn update_tail(mut self, input: ByteString) -> void {
+        let length = input.len()
+        if length == 0 {
+            return
+        }
+        if length >= 64 {
+            let start = length - 64
+            let mut index = 0
+            while index < 64 {
+                self.tail[index] = input.at(start + index) orelse 0
+                index += 1
+            }
+            return
+        }
+        let keep = 64 - length
+        let mut index = 0
+        while index < keep {
+            self.tail[index] = self.tail[index + length]
+            index += 1
+        }
+        index = 0
+        while index < length {
+            self.tail[keep + index] = input.at(index) orelse 0
+            index += 1
+        }
+    }
+
+    fn append_short(mut self, input: ByteString) -> void {
+        let length = input.len()
+        let mut index = 0
+        while index < length {
+            self.buffer[self.buffered + index] = input.at(index) orelse 0
+            index += 1
+        }
+        self.buffered += length
+    }
+
+    fn shift_buffer(mut self, count: i64) -> void {
+        let mut index = 0
+        while index + count < self.buffered {
+            self.buffer[index] = self.buffer[index + count]
+            index += 1
+        }
+        self.buffered -= count
+    }
+
+    fn accumulate_buffer_stripe(mut self, offset: i64, secret_offset: i64) -> void {
+        let mut lane = 0
+        while lane < 8 {
+            let data_value = self.buffer_u64(offset + lane * 8)
+            let data_key = data_value ^ self.secret_u64(secret_offset + lane * 8)
+            let other = lane ^ 1
+            self.acc[other] = self.acc[other].wrapping_add(data_value)
+            let product = mul32to64(data_key, data_key >> 32)
+            self.acc[lane] = self.acc[lane].wrapping_add(product)
+            lane += 1
+        }
+    }
+
+    fn scramble_acc(mut self) -> void {
+        let mut lane = 0
+        while lane < 8 {
+            let key = self.secret_u64(128 + lane * 8)
+            let value = xorshift64(self.acc[lane], 47)
+            self.acc[lane] = (value ^ key).wrapping_mul(XXH3_PRIME32_1)
+            lane += 1
+        }
+    }
+
+    fn drain_stripes(mut self, target: i64) -> void {
+        while self.stripes < target && self.buffered >= 64 {
+            let secret_offset = (self.stripes % XXH3_BLOCK_STRIPES) * 8
+            self.accumulate_buffer_stripe(0, secret_offset)
+            self.stripes += 1
+            if self.stripes % XXH3_BLOCK_STRIPES == 0 {
+                self.scramble_acc()
+            }
+            self.shift_buffer(64)
+        }
+    }
+
+    pub fn update(mut self, input: ByteString) -> void {
+        let length = input.len()
+        if length == 0 {
+            return
+        }
+        self.total_len += length
+        self.update_tail(input)
+
+        if !self.long_mode {
+            if self.total_len <= XXH3_MIDSIZE_MAX {
+                self.append_short(input)
+                return
+            }
+            self.long_mode = true
+        }
+
+        let target = (self.total_len - 1) / XXH3_STRIPE_BYTES
+        self.drain_stripes(target)
+        let mut consumed = 0
+        while consumed < length {
+            if self.buffered == XXH3_BUFFER_BYTES {
+                self.drain_stripes(target)
+            }
+            let space = XXH3_BUFFER_BYTES - self.buffered
+            let remaining = length - consumed
+            let take = if remaining < space { remaining } else { space }
+            let mut index = 0
+            while index < take {
+                self.buffer[self.buffered + index] = input.at(consumed + index) orelse 0
+                index += 1
+            }
+            self.buffered += take
+            consumed += take
+            self.drain_stripes(target)
+        }
+    }
+
+    fn final_acc(self) -> [8]u64 {
+        let mut acc = self.acc
+        let mut lane = 0
+        while lane < 8 {
+            let data_value = self.tail_u64(lane * 8)
+            let data_key = data_value ^ self.secret_u64(XXH3_SECRET_LAST_ACC_START + lane * 8)
+            let other = lane ^ 1
+            acc[other] = acc[other].wrapping_add(data_value)
+            let product = mul32to64(data_key, data_key >> 32)
+            acc[lane] = acc[lane].wrapping_add(product)
+            lane += 1
+        }
+        return acc
+    }
+
+    fn merge_accs(self, acc: [8]u64, secret_offset: i64, start: u64) -> u64 {
+        let mut result = start
+        let mut pair = 0
+        while pair < 4 {
+            let low = acc[pair * 2] ^ self.secret_u64(secret_offset + pair * 16)
+            let high = acc[pair * 2 + 1] ^ self.secret_u64(secret_offset + pair * 16 + 8)
+            result = result.wrapping_add(mul128fold64(low, high))
+            pair += 1
+        }
+        return avalanche3(result)
+    }
+
+    // Digest the hashed prefix without modifying this state.
+    // Non-cryptographic; see the module documentation.
+    pub fn digest64(self) -> u64 {
+        if self.total_len > XXH3_MIDSIZE_MAX {
+            let acc = self.final_acc()
+            let start = (self.total_len as u64).wrapping_mul(XXH3_PRIME64_1)
+            return self.merge_accs(acc, 11, start)
+        }
+        // Canonical seeded short mode mixes the default secret with the seed.
+        // Only long mode consumes the seed-derived secret stored in self.secret.
+        if self.total_len > 128 {
+            return self.short64_129to240()
+        }
+        if self.total_len > 16 {
+            return self.short64_17to128()
+        }
+        if self.total_len > 8 {
+            return self.short64_9to16()
+        }
+        if self.total_len >= 4 {
+            return self.short64_4to8()
+        }
+        if self.total_len > 0 {
+            return self.short64_1to3()
+        }
+        let bitflip = self.default_secret_u64(56) ^ self.default_secret_u64(64)
+        return avalanche64(self.seed ^ bitflip)
+    }
+
+    // Digest both canonical halves without modifying this state.
+    // Non-cryptographic; see the module documentation.
+    pub fn digest128(self) -> Xxh3Hash128 {
+        if self.total_len > XXH3_MIDSIZE_MAX {
+            let acc = self.final_acc()
+            let length = self.total_len as u64
+            let low = self.merge_accs(
+                acc,
+                11,
+                length.wrapping_mul(XXH3_PRIME64_1),
+            )
+            let high = self.merge_accs(
+                acc,
+                117,
+                ~ (length.wrapping_mul(XXH3_PRIME64_2)),
+            )
+            return Xxh3Hash128 { low: low, high: high }
+        }
+        // Canonical seeded short mode mixes the default secret with the seed.
+        // Only long mode consumes the seed-derived secret stored in self.secret.
+        if self.total_len > 128 {
+            return self.short128_129to240()
+        }
+        if self.total_len > 16 {
+            return self.short128_17to128()
+        }
+        if self.total_len > 8 {
+            return self.short128_9to16()
+        }
+        if self.total_len >= 4 {
+            return self.short128_4to8()
+        }
+        if self.total_len > 0 {
+            return self.short128_1to3()
+        }
+        let bitflip_low = self.default_secret_u64(64) ^ self.default_secret_u64(72)
+        let bitflip_high = self.default_secret_u64(80) ^ self.default_secret_u64(88)
+        return Xxh3Hash128 {
+            low: avalanche64(self.seed ^ bitflip_low),
+            high: avalanche64(self.seed ^ bitflip_high),
+        }
+    }
+}
+
+// Canonical XXH3-64 with seed zero. Non-cryptographic; see the module docs.
+pub fn xxh3_64(input: ByteString) -> u64 {
+    return xxh3_64_with_seed(input, 0)
+}
+
+// Canonical seeded XXH3-64. Non-cryptographic; see the module docs.
+pub fn xxh3_64_with_seed(input: ByteString, seed: u64) -> u64 {
+    let mut state = Xxh3State.with_seed(seed)
+    state.update(input)
+    return state.digest64()
+}
+
+// Canonical XXH3-128 with seed zero. Non-cryptographic; see the module docs.
+pub fn xxh3_128(input: ByteString) -> Xxh3Hash128 {
+    let mut state = Xxh3State.new()
+    state.update(input)
+    return state.digest128()
+}
