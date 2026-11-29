@@ -1,162 +1,322 @@
-//! Option/argument fallbacks, relations, and help/completion exits.
+//! Descriptor validation and match finalization.
 
 package std.cli
 
 import std.collections.{Vec}
+import std.text
 import types
+import spec
 import matches
+import parser_support
+import help
+import completion
 
-fn finalize_opt_list(list: Option[ref OptNode], mut entries: MatchTable,
-                     env: fn(String) -> Option[String],
-                     usage: String) -> Result[MatchTable, CommandError] {
-    let mut cursor = list
-    while true {
-        match cursor {
-            Some(node) => {
-                let opt = node.item
-                if !has_entry(entries, opt.long, false) {
-                    match opt.env {
-                        Some(key) => {
-                            match env(key) {
-                                Some(raw) => {
-                                    let value = if raw == "" && opt.kind == OptKind.BoolNegatable { "true" } else { raw }
-                                    entries = try apply_value(entries, opt, value, ValueSource.Env, usage)
-                                },
-                                None => {},
-                            }
-                        },
-                        None => {},
+fn duplicate_flag(flag: String) -> CommandError {
+    return command_error(CommandErrKind.DuplicateOption,
+        "option '" ++ flag ++ "' is declared more than once", flag)
+}
+
+fn validate_flags(scope: CliScope) -> Result[void, CommandError] {
+    let mut index = 0
+    while index < scope.field_count() {
+        let field = scope.field(index)
+        if field.is_option() {
+            if field.name == "help" || field.name == "version" {
+                return Err(duplicate_flag("--" ++ field.name))
+            }
+            if field.short == "h" || field.short == "V" {
+                return Err(duplicate_flag("-" ++ field.short))
+            }
+            if field.name == "" || (field.short != "" &&
+                (field.short.len() != 1 || field.short == "-" || field.short == "=")) {
+                return Err(command_error(CommandErrKind.InvalidSpec, "invalid option name", field.name))
+            }
+            let mut prev = 0
+            while prev < index {
+                let other = scope.field(prev)
+                if other.is_option() {
+                    if other.name == field.name { return Err(duplicate_flag("--" ++ field.name)) }
+                    if field.short != "" && other.short == field.short {
+                        return Err(duplicate_flag("-" ++ field.short))
+                    }
+                    if other.opt_kind() == OptKind.BoolNegatable && negated_name(field.name, other.name) {
+                        return Err(duplicate_flag("--" ++ field.name))
+                    }
+                    if field.opt_kind() == OptKind.BoolNegatable && negated_name(other.name, field.name) {
+                        return Err(duplicate_flag("--" ++ other.name))
                     }
                 }
-                if !has_entry(entries, opt.long, false) {
-                    match opt.default {
-                        Some(raw) => { entries = try apply_value(entries, opt, raw, ValueSource.Default, usage) },
-                        None => {},
+                prev += 1
+            }
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn negated_name(token: String, base: String) -> bool {
+    return starts_with(token, "no-") && token[3..] == base
+}
+
+fn invalid_group(group: CliGroupSpec, message: String) -> CommandError {
+    return command_error(CommandErrKind.InvalidSpec, "group '" ++ group.name ++ "' " ++ message, group.name)
+}
+
+fn validate_groups(cmd: CliCommandSpec) -> Result[void, CommandError] {
+    let mut group_index = 0
+    while group_index < cmd.groups.len {
+        let group = cmd.groups[group_index]
+        if group.variants.len == 0 { return Err(invalid_group(group, "has no variants")) }
+        let mut default_found = group.default_tag == None
+        let mut index = 0
+        while index < group.variants.len {
+            let variant = group.variants[index]
+            if variant.field < 0 || variant.field >= cmd.fields.len {
+                return Err(invalid_group(group, "references an unknown field"))
+            }
+            let field = cmd.fields[variant.field]
+            let kind = field.opt_kind()
+            if !field.is_option() || field.global || field.required || (kind != OptKind.Flag && !is_scalar(kind)) {
+                return Err(invalid_group(group, "requires command-local flags or scalar options"))
+            }
+            let is_default = group.default_tag == Some(variant.tag)
+            if is_default {
+                default_found = true
+                if kind == OptKind.Flag && field.default != None {
+                    return Err(invalid_group(group, "uses default_tag for a flag default"))
+                }
+                if kind != OptKind.Flag && field.default == None {
+                    return Err(invalid_group(group, "requires a value for its default variant"))
+                }
+            } else if field.default != None {
+                return Err(invalid_group(group, "has a field default outside its default variant"))
+            }
+            let mut prev = 0
+            while prev < index {
+                let other = group.variants[prev]
+                if other.field == variant.field || other.tag == variant.tag {
+                    return Err(invalid_group(group, "repeats a field or variant tag"))
+                }
+                prev += 1
+            }
+            prev = 0
+            while prev < group_index {
+                let other = cmd.groups[prev]
+                if other.name == group.name { return Err(invalid_group(group, "is declared more than once")) }
+                for member in other.variants {
+                    if member.field == variant.field {
+                        return Err(invalid_group(group, "shares a field with group '" ++ other.name ++ "'"))
                     }
                 }
-                if opt.required && !has_entry(entries, opt.long, false) {
-                    let mut error = command_error(CommandErrKind.MissingRequiredOpt,
-                        "missing required option '--" ++ opt.long ++ "'", "--" ++ opt.long)
-                    error.usage = usage
-                    return Err(error)
-                }
-                cursor = node.next
-            },
-            None => { return Ok(entries) },
+                prev += 1
+            }
+            index += 1
+        }
+        if !default_found { return Err(invalid_group(group, "has an unknown default tag")) }
+        group_index += 1
+    }
+    return Ok(void)
+}
+
+fn validate_scope(scope: CliScope) -> Result[void, CommandError] {
+    try validate_flags(scope)
+    try validate_groups(scope.command)
+    for child in scope.command.subcommands {
+        try validate_scope(scope.child(child))
+    }
+    return Ok(void)
+}
+
+impl CliCommandSpec {
+    pub fn validate(self) -> Result[void, CommandError] {
+        return validate_scope(CliScope { command: self, inherited: [] })
+    }
+}
+
+fn try_option_env(slots: MatchTable, index: i64, field: CliFieldSpec,
+                  env: fn(String) -> Option[String], usage: String) -> Result[void, CommandError] {
+    let key = field.env orelse { return Ok(void) }
+    let raw = env(key) orelse { return Ok(void) }
+    let value = if raw == "" && field.opt_kind() == OptKind.BoolNegatable { "true" } else { raw }
+    return apply_value(slots, index, field, value, ValueSource.Env, usage)
+}
+
+fn finalize_option(slots: MatchTable, index: i64, field: CliFieldSpec,
+                   env: fn(String) -> Option[String], usage: String) -> Result[void, CommandError] {
+    if slots.data[index].count == 0 {
+        try try_option_env(slots, index, field, env, usage)
+    }
+    if slots.data[index].count == 0 {
+        match field.default {
+            Some(raw) => { try apply_value(slots, index, field, raw, ValueSource.Default, usage) },
+            None => {},
         }
     }
-    return Ok(entries)
+    if field.required && slots.data[index].count == 0 {
+        return Err(usage_error(CommandErrKind.MissingRequiredOpt,
+            "missing required option '--" ++ field.name ++ "'", "--" ++ field.name, usage))
+    }
+    return Ok(void)
 }
 
-fn finalize_opts(cmd: Command, entries0: MatchTable,
-                 env: fn(String) -> Option[String],
-                 usage: String) -> Result[MatchTable, CommandError] {
-    let entries = try finalize_opt_list(cmd.opts, entries0, env, usage)
-    let finalized = try finalize_opt_list(cmd.globals, entries, env, usage)
-    return Ok(finalized)
+fn finalize_positional(mut slots: MatchTable, index: i64, field: CliFieldSpec,
+                       env: fn(String) -> Option[String], usage: String) -> Result[void, CommandError] {
+    if slots.data[index].count > 0 { return Ok(void) }
+    match field.env {
+        Some(key) => {
+            match env(key) {
+                Some(raw) => { slots.record(index, Some(raw), 1, ValueSource.Env); return Ok(void) },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    if field.required {
+        return Err(usage_error(CommandErrKind.MissingRequiredArg,
+            "missing required argument '<" ++ field.name ++ ">'", field.name, usage))
+    }
+    match field.default {
+        Some(raw) => { slots.record(index, Some(raw), 1, ValueSource.Default) },
+        None => {},
+    }
+    return Ok(void)
 }
 
-fn finalize_args(cmd: Command, mut values: MatchTable,
-                 usage: String) -> Result[MatchTable, CommandError] {
-    let mut cursor = cmd.args
-    while true {
-        match cursor {
-            Some(node) => {
-                let spec = node.item
-                let slot = values.find(spec.name, MatchKind.Positional) orelse MatchSlot.empty(spec.name, MatchKind.Positional)
-                if slot.count == 0 {
-                    if spec.required {
-                        return Err(usage_error(CommandErrKind.MissingRequiredArg,
-                            "missing required argument '<" ++ spec.name ++ ">'", spec.name, usage))
-                    }
-                    match spec.default {
-                        Some(raw) => {
-                            values = values.record(spec.name, MatchKind.Positional, Some(raw), 1, ValueSource.Default)
-                        },
-                        None => {},
-                    }
-                }
-                cursor = node.next
-            },
-            None => { return Ok(values) },
+fn grouped_field(groups: []CliGroupSpec, index: i64) -> bool {
+    for group in groups {
+        for variant in group.variants {
+            if variant.field == index { return true }
         }
     }
-    return Ok(values)
+    return false
 }
 
-fn check_relations(cmd: Command, entries: MatchTable,
-                   usage: String) -> Result[void, CommandError] {
-    let mut conflicts = cmd.conflicts
-    while true {
-        match conflicts {
-            Some(node) => {
-                if has_entry(entries, node.first, true) && has_entry(entries, node.second, true) {
+fn group_pick(group: CliGroupSpec, slots: MatchTable, usage: String) -> Result[Option[CliGroupMatch], CommandError] {
+    let mut selected: Option[CliGroupMatch] = None
+    for variant in group.variants {
+        let slot = slots.data[variant.field]
+        if slot.count > 0 {
+            match selected {
+                Some(previous) => {
                     return Err(usage_error(CommandErrKind.Conflict,
-                        "'--" ++ node.first ++ "' cannot be used with '--" ++ node.second ++ "'",
-                        node.first, usage))
-                }
-                conflicts = node.next
-            },
-            None => { break },
+                        "'--" ++ previous.slot.name ++ "' cannot be used with '--" ++ slot.name ++
+                            "' in group '" ++ group.name ++ "'", slot.name, usage))
+                },
+                None => { selected = Some(CliGroupMatch { tag: variant.tag, field: variant.field, slot: slot }) },
+            }
         }
     }
-    let mut requires = cmd.requires
-    while true {
-        match requires {
-            Some(node) => {
-                if has_entry(entries, node.first, false) && !has_entry(entries, node.second, false) {
-                    return Err(usage_error(CommandErrKind.MissingRequirement,
-                        "'--" ++ node.first ++ "' requires '--" ++ node.second ++ "'", node.first, usage))
+    return Ok(selected)
+}
+
+fn finalize_group(cmd: CliCommandSpec, group: CliGroupSpec, mut slots: MatchTable,
+                  env: fn(String) -> Option[String], usage: String) -> Result[Option[CliGroupMatch], CommandError] {
+    let cli = try group_pick(group, slots, usage)
+    match cli {
+        Some(_) => { return Ok(cli) },
+        None => {},
+    }
+    for variant in group.variants {
+        try try_option_env(slots, variant.field, cmd.fields[variant.field], env, usage)
+    }
+    let from_env = try group_pick(group, slots, usage)
+    match from_env {
+        Some(_) => { return Ok(from_env) },
+        None => {},
+    }
+    for variant in group.variants {
+        if group.default_tag == Some(variant.tag) {
+            let field = cmd.fields[variant.field]
+            if field.opt_kind() == OptKind.Flag {
+                slots.record(variant.field, None, 1, ValueSource.Default)
+            } else {
+                try apply_value(slots, variant.field, field, field.default orelse "", ValueSource.Default, usage)
+            }
+            return Ok(Some(CliGroupMatch { tag: variant.tag, field: variant.field, slot: slots.data[variant.field] }))
+        }
+    }
+    if group.required {
+        return Err(usage_error(CommandErrKind.MissingRequiredOpt,
+            "missing required option for group '" ++ group.name ++ "'", group.name, usage))
+    }
+    return Ok(None)
+}
+
+fn finalize_fields(cmd: CliCommandSpec, slots: MatchTable, env: fn(String) -> Option[String],
+                   usage: String) -> Result[[]mut Option[CliGroupMatch], CommandError] {
+    let mut index = cmd.fields.len
+    while index > 0 {
+        index -= 1
+        let field = cmd.fields[index]
+        if field.is_option() && !grouped_field(cmd.groups, index) {
+            try finalize_option(slots, index, field, env, usage)
+        }
+    }
+    index = cmd.fields.len
+    while index > 0 {
+        index -= 1
+        let field = cmd.fields[index]
+        if !field.is_option() { try finalize_positional(slots, index, field, env, usage) }
+    }
+    let mut groups = cli_alloc_slice[Option[CliGroupMatch]](cmd.groups.len)
+    index = 0
+    while index < cmd.groups.len {
+        groups[index] = try finalize_group(cmd, cmd.groups[index], slots, env, usage)
+        index += 1
+    }
+    return Ok(groups)
+}
+
+fn check_relations(cmd: CliCommandSpec, slots: MatchTable, usage: String) -> Result[void, CommandError] {
+    for relation in cmd.relations {
+        match relation {
+            CliRelation.Conflicts(first, second) => {
+                if has_entry(slots, first, true) && has_entry(slots, second, true) {
+                    return Err(usage_error(CommandErrKind.Conflict,
+                        "'--" ++ first ++ "' cannot be used with '--" ++ second ++ "'", first, usage))
                 }
-                requires = node.next
             },
-            None => { return Ok(void) },
+            CliRelation.Requires(first, second) => {
+                if has_entry(slots, first, false) && !has_entry(slots, second, false) {
+                    return Err(usage_error(CommandErrKind.MissingRequirement,
+                        "'--" ++ first ++ "' requires '--" ++ second ++ "'", first, usage))
+                }
+            },
         }
     }
     return Ok(void)
 }
 
-fn help_target(cmd: Command, args: Vec[String], start: i64) -> Result[Command, CommandError] {
-    let mut target = cmd
+fn help_target(scope: CliScope, args: Vec[String], start: i64) -> Result[CliScope, CommandError] {
+    let mut target = scope
     let mut index = start
     while index < args.len() {
         let token = args.get(index) orelse ""
-        let found = match find_sub(target, token) {
-            Some(command) => command,
-            None => { return Err(unknown_sub_error(target, token, target.usage_line())) },
-        }
-        target = found
+        let child = find_sub(target.command, token)
+        if child < 0 { return Err(unknown_sub_error(target.command, token, help_usage(target))) }
+        target = target.child(target.command.subcommands[child])
         index += 1
     }
     return Ok(target)
 }
 
 fn completion_shell(name: String) -> Option[Shell] {
-    if name == "bash" {
-        return Some(Shell.Bash)
-    }
-    if name == "zsh" {
-        return Some(Shell.Zsh)
-    }
-    if name == "fish" {
-        return Some(Shell.Fish)
-    }
-    if name == "pwsh" || name == "powershell" {
-        return Some(Shell.PowerShell)
-    }
+    if name == "bash" { return Some(Shell.Bash) }
+    if name == "zsh" { return Some(Shell.Zsh) }
+    if name == "fish" { return Some(Shell.Fish) }
+    if name == "pwsh" || name == "powershell" { return Some(Shell.PowerShell) }
     return None
 }
 
-fn completion_outcome(root: Command, args: Vec[String], start: i64,
+fn completion_outcome(root: CliCommandSpec, args: Vec[String], start: i64,
                       usage: String) -> Result[ParseResult, CommandError] {
     if start < args.len() {
         let first = args.get(start) orelse ""
         if first == "--help" || first == "-h" {
-            let command = match find_sub(root, "completion") {
-                Some(value) => value,
-                None => Command.completion_cmd(),
-            }
-            return Ok(ParseResult.ExitText(command.render_help()))
+            let index = find_sub(root, "completion")
+            let text = if index < 0 { Command.completion_cmd().render_help() }
+                       else { help_render(CliScope { command: root, inherited: [] }.child(root.subcommands[index])) }
+            return Ok(ParseResult.ExitText(text))
         }
     }
     if start >= args.len() {
@@ -164,45 +324,14 @@ fn completion_outcome(root: Command, args: Vec[String], start: i64,
             "missing required argument '<shell>'", "shell", usage))
     }
     let name = args.get(start) orelse ""
-    let shell = match completion_shell(name) {
-        Some(value) => value,
-        None => {
-            return Err(usage_error(CommandErrKind.InvalidChoice,
-                "invalid shell '" ++ name ++ "' (possible values: bash, zsh, fish, pwsh)", name, usage))
-        },
+    let shell = completion_shell(name) orelse {
+        return Err(usage_error(CommandErrKind.InvalidChoice,
+            "invalid shell '" ++ name ++ "' (possible values: bash, zsh, fish, pwsh)", name, usage))
     }
     if start + 1 < args.len() {
         let extra = args.get(start + 1) orelse ""
         return Err(usage_error(CommandErrKind.UnexpectedArg,
             "unexpected argument '" ++ extra ++ "'", extra, usage))
     }
-    return Ok(ParseResult.ExitText(root.completion_script(shell)))
+    return Ok(ParseResult.ExitText(Command.from_spec(root).completion_script(shell)))
 }
-
-fn locate_opt(cmd: Command, inherited: Option[ref OptNode], name: String) -> Option[Opt] {
-    return match find_opt(cmd.opts, name) {
-        Some(value) => Some(value),
-        None => match find_opt(cmd.globals, name) {
-            Some(value) => Some(value),
-            None => find_opt(inherited, name),
-        },
-    }
-}
-
-fn locate_short(cmd: Command, inherited: Option[ref OptNode], ch: i64) -> Option[Opt] {
-    return match find_short(cmd.opts, ch) {
-        Some(value) => Some(value),
-        None => match find_short(cmd.globals, ch) {
-            Some(value) => Some(value),
-            None => find_short(inherited, ch),
-        },
-    }
-}
-
-fn has_subcommands(cmd: Command) -> bool {
-    return match cmd.subs {
-        Some(_) => true,
-        None => false,
-    }
-}
-

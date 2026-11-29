@@ -4,19 +4,24 @@ package std.cli
 
 import std.collections.{Vec}
 import std.text
+import spec
 
 // Keel slices use two target-sized words: the element address and length.
 // Typed storage uses the active memory scope (or the thread's root arena).
 // Keep the representation bridge here until Keel has a dynamic slice constructor.
-fn cli_alloc_slice[T](count: i64) -> []mut T {
-    if count == 0 { return [] }
-    let data = keel_typed_alloc_raw[T](count)
+fn cli_slice_header(data: i64, count: i64) -> i64 {
     let header = keel_typed_alloc_raw[[2]usize](1)
     unsafe {
         ptr_store[usize](header, 0, data as usize)
         ptr_store[usize](header, 1, count as usize)
-        return ptr_load[[]mut T](header, 0)
     }
+    return header
+}
+
+fn cli_alloc_slice[T](count: i64) -> []mut T {
+    if count == 0 { return [] }
+    let data = keel_typed_alloc_raw[T](count)
+    return unsafe { ptr_load[[]mut T](cli_slice_header(data, count), 0) }
 }
 
 struct MatchStrings {
@@ -177,18 +182,12 @@ impl MatchTable {
         return Some(self.data[index])
     }
 
-    fn record(mut self, name: String, kind: MatchKind, raw: Option[String],
-              count: i64, source: ValueSource) -> MatchTable {
-        if count <= 0 { return self }
-        let index = self.index_of(name, kind)
-        if index < 0 {
-            return self.push(MatchSlot.empty(name, kind).record(raw, count, source))
-        }
-        self.data[index] = self.data[index].record(raw, count, source)
-        return self
+    fn record(mut self, index: i64, raw: Option[String], count: i64, source: ValueSource) -> void {
+        let mut slot = self.data[index]
+        self.data[index] = slot.record(raw, count, source)
     }
 
-    fn merge_options(mut self, child: MatchTable) -> MatchTable {
+    fn merge_options(mut self, child: MatchTable, groups: []CliGroupSpec) -> MatchTable {
         let mut index = 0
         while index < child.len {
             let slot = child.data[index]
@@ -196,8 +195,9 @@ impl MatchTable {
                 let target = self.index_of(slot.name, slot.kind)
                 if target < 0 {
                     self = self.push(slot)
-                } else {
-                    self.data[target] = self.data[target].merge(slot)
+                } else if !grouped_field(groups, target) {
+                    let mut current = self.data[target]
+                    self.data[target] = current.merge(slot)
                 }
             }
             index += 1
@@ -215,8 +215,16 @@ struct SubMatchNode {
     value: Matches,
 }
 
+pub struct CliGroupMatch {
+    pub tag: i64,
+    pub field: i64,
+    pub slot: MatchSlot,
+}
+
 pub struct Matches {
     slots: MatchTable,
+    groups: []mut Option[CliGroupMatch],
+    sub_index: Option[i64],
     positionals: MatchStrings,
     trailing_values: MatchStrings,
     sub_name: String,
@@ -231,6 +239,13 @@ impl Matches {
     }
 
     pub fn slot_count(self) -> i64 { return self.slots.len }
+
+    pub fn group(self, index: i64) -> Option[CliGroupMatch] {
+        if index < 0 || index >= self.groups.len { return None }
+        return self.groups[index]
+    }
+
+    pub fn subcommand_index(self) -> Option[i64] { return self.sub_index }
 
     pub fn has_flag(self, name: String) -> bool {
         return self.get_count(name) > 0
@@ -320,10 +335,11 @@ impl Matches {
     }
 
     pub fn value_source(self, name: String) -> Option[ValueSource] {
-        let option = slot_source(self.slots.find(name, MatchKind.NamedOption))
-        let arg = slot_source(self.slots.find(name, MatchKind.Positional))
-        let sub = slot_source(self.slots.find(name, MatchKind.Subcommand))
-        let source = option orelse { arg orelse { sub orelse { return None } } }
+        let source = slot_source(self.slots.find(name, MatchKind.NamedOption)) orelse {
+            slot_source(self.slots.find(name, MatchKind.Positional)) orelse {
+                slot_source(self.slots.find(name, MatchKind.Subcommand)) orelse { return None }
+            }
+        }
         return Some(if source == ValueSource.CliArg { ValueSource.Cli } else { source })
     }
 

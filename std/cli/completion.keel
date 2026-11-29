@@ -5,6 +5,8 @@ package std.cli
 import std.collections.{Vec}
 import std.text
 import types
+import spec
+import parser_support
 import help
 
 fn completion_one_line(value: String) -> String {
@@ -51,85 +53,46 @@ fn completion_ident(name: String) -> String {
     return out
 }
 
-fn completion_push_opts(values: Vec[Opt], list: Option[ref OptNode]) -> void {
-    let options = help_collect_opts(list)
-    let mut index = 0
-    while index < options.len() {
-        let opt = options.get(index) orelse Opt.flag("")
-        if !opt.hidden {
-            values.push(opt)
-        }
-        index += 1
-    }
-}
-
-fn completion_options(cmd: Command, inherited: bool) -> Vec[Opt] {
-    let values = Vec[Opt].create()
-    completion_push_opts(values, cmd.opts)
-    completion_push_opts(values, cmd.globals)
-    if inherited {
-        completion_push_opts(values, cmd.inherited)
-    }
-    return values
-}
-
-fn completion_add_words(cmd: Command, values: Vec[String]) -> void {
-    let subs = help_collect_subs(cmd.subs)
-    let mut index = 0
-    while index < subs.len() {
-        let sub = subs.get(index) orelse Command.new("")
+fn completion_add_words(cmd: CliCommandSpec, values: Vec[String]) -> void {
+    for sub in cmd.subcommands {
         values.push(sub.name)
-        let aliases = help_collect_strings(sub.aliases)
-        let mut alias_index = 0
-        while alias_index < aliases.len() {
-            values.push(aliases.get(alias_index) orelse "")
-            alias_index += 1
-        }
+        for alias in sub.aliases { values.push(alias) }
         completion_add_words(sub, values)
-        index += 1
     }
-    let options = completion_options(cmd, false)
-    index = 0
-    while index < options.len() {
-        let opt = options.get(index) orelse Opt.flag("")
-        values.push("--" ++ opt.long)
-        if opt.short != "" {
-            values.push("-" ++ opt.short)
+    for field in cmd.fields {
+        if field.is_option() && !field.hidden {
+            values.push("--" ++ field.name)
+            if field.short != "" { values.push("-" ++ field.short) }
+            let choices = field.choices orelse []
+            for choice in choices { values.push(choice) }
         }
-        let mut choice_index = 0
-        while choice_index < opt.choices.len() {
-            values.push(opt.choices.get(choice_index) orelse "")
-            choice_index += 1
-        }
-        index += 1
     }
 }
 
-fn completion_words(cmd: Command) -> Vec[String] {
+fn completion_words(cmd: CliCommandSpec) -> Vec[String] {
     let values = Vec[String].create()
     completion_add_words(cmd, values)
     return values
 }
 
-fn completion_paths(cmd: Command, prefix: String) -> String {
+fn completion_paths(cmd: CliCommandSpec, prefix: String) -> String {
     let mut out = ""
-    let subs = help_collect_subs(cmd.subs)
-    let mut index = 0
-    while index < subs.len() {
-        let sub = subs.get(index) orelse Command.new("")
+    for sub in cmd.subcommands {
         let path = if prefix == "" { sub.name } else { prefix ++ " " ++ sub.name }
         let words = completion_words(sub)
         out = out ++ "# " ++ completion_one_line(path) ++ ": " ++
             completion_one_line(join(words, " ")) ++ "\n"
+        words.destroy()
         out = out ++ completion_paths(sub, path)
-        index += 1
     }
     return out
 }
 
-fn bash_script(root: Command) -> String {
+fn bash_script(root: CliCommandSpec) -> String {
     let ident = completion_ident(root.name)
-    let words = join(completion_words(root), " ")
+    let candidates = completion_words(root)
+    defer candidates.destroy()
+    let words = join(candidates, " ")
     let mut out = "# bash completion for " ++ completion_one_line(root.name) ++ "\n"
     out = out ++ "_" ++ ident ++ "_completions() {\n"
     out = out ++ "  local cur\n"
@@ -142,48 +105,37 @@ fn bash_script(root: Command) -> String {
     return out
 }
 
-fn zsh_entries(cmd: Command) -> String {
+fn zsh_entries(cmd: CliCommandSpec) -> String {
     let mut out = ""
-    let subs = help_collect_subs(cmd.subs)
-    let mut index = 0
-    while index < subs.len() {
-        let sub = subs.get(index) orelse Command.new("")
-        out = out ++ "    '" ++ completion_posix_quote(sub.name) ++ ":" ++
-            completion_posix_quote(sub.about) ++ "'\n"
-        let aliases = help_collect_strings(sub.aliases)
-        let mut alias_index = 0
-        while alias_index < aliases.len() {
-            out = out ++ "    '" ++ completion_posix_quote(aliases.get(alias_index) orelse "") ++ ":" ++
-                completion_posix_quote(sub.about) ++ "'\n"
-            alias_index += 1
+    for sub in cmd.subcommands {
+        let suffix = ":" ++ completion_posix_quote(sub.about) ++ "'\n"
+        out = out ++ "    '" ++ completion_posix_quote(sub.name) ++ suffix
+        for alias in sub.aliases {
+            out = out ++ "    '" ++ completion_posix_quote(alias) ++ suffix
         }
-        index += 1
     }
     return out
 }
 
-fn zsh_options(cmd: Command) -> String {
+fn zsh_options(cmd: CliCommandSpec) -> String {
     let mut out = ""
-    let options = completion_options(cmd, true)
-    let mut index = 0
-    while index < options.len() {
-        let opt = options.get(index) orelse Opt.flag("")
-        out = out ++ "    '--" ++ completion_posix_quote(opt.long) ++ "[" ++
-            completion_posix_quote(opt.help) ++ "]"
-        if opt.kind == OptKind.Choice {
-            out = out ++ ":" ++ completion_posix_quote(join(opt.choices, ","))
+    for field in cmd.fields {
+        if field.is_option() && !field.hidden {
+            let help = "[" ++ completion_posix_quote(field.help) ++ "]"
+            out = out ++ "    '--" ++ completion_posix_quote(field.name) ++ help
+            if field.opt_kind() == OptKind.Choice {
+                out = out ++ ":" ++ completion_posix_quote(cli_join(field.choices orelse [], ","))
+            }
+            out = out ++ "'\n"
+            if field.short != "" {
+                out = out ++ "    '-" ++ completion_posix_quote(field.short) ++ help ++ "'\n"
+            }
         }
-        out = out ++ "'\n"
-        if opt.short != "" {
-            out = out ++ "    '-" ++ completion_posix_quote(opt.short) ++ "[" ++
-                completion_posix_quote(opt.help) ++ "]'\n"
-        }
-        index += 1
     }
     return out
 }
 
-fn zsh_script(root: Command) -> String {
+fn zsh_script(root: CliCommandSpec) -> String {
     let ident = completion_ident(root.name)
     let mut out = "#compdef " ++ completion_one_line(root.name) ++ "\n"
     out = out ++ "_" ++ ident ++ "() {\n"
@@ -198,72 +150,49 @@ fn zsh_script(root: Command) -> String {
     return out
 }
 
-fn fish_condition(cmd: Command) -> String {
-    let names = Vec[String].create()
-    names.push(cmd.name)
-    let aliases = help_collect_strings(cmd.aliases)
-    let mut index = 0
-    while index < aliases.len() {
-        names.push(aliases.get(index) orelse "")
-        index += 1
-    }
-    let mut out = "__fish_seen_subcommand_from"
-    index = 0
-    while index < names.len() {
-        out = out ++ " " ++ completion_fish_quote(names.get(index) orelse "")
-        index += 1
-    }
+fn fish_condition(cmd: CliCommandSpec) -> String {
+    let mut out = "__fish_seen_subcommand_from " ++ completion_fish_quote(cmd.name)
+    for alias in cmd.aliases { out = out ++ " " ++ completion_fish_quote(alias) }
     return out
 }
 
-fn fish_script_for(root: Command, cmd: Command, condition: String, depth: i64) -> String {
+fn fish_script_for(root: CliCommandSpec, scope: CliScope, condition: String) -> String {
     let mut out = ""
-    let subs = help_collect_subs(cmd.subs)
+    let prefix = "complete -c " ++ completion_fish_quote(root.name) ++ " -n '" ++ condition ++ "'"
+    for sub in scope.command.subcommands {
+        let suffix = "' -d '" ++ completion_fish_quote(sub.about) ++ "'\n"
+        out = out ++ prefix ++ " -a '" ++ completion_fish_quote(sub.name) ++ suffix
+        for alias in sub.aliases {
+            out = out ++ prefix ++ " -a '" ++ completion_fish_quote(alias) ++ suffix
+        }
+        out = out ++ fish_script_for(root, scope.child(sub), fish_condition(sub))
+    }
     let mut index = 0
-    while index < subs.len() {
-        let sub = subs.get(index) orelse Command.new("")
-        out = out ++ "complete -c " ++ completion_fish_quote(root.name) ++ " -n '" ++ condition ++
-            "' -a '" ++ completion_fish_quote(sub.name) ++ "' -d '" ++
-            completion_fish_quote(sub.about) ++ "'\n"
-        let aliases = help_collect_strings(sub.aliases)
-        let mut alias_index = 0
-        while alias_index < aliases.len() {
-            out = out ++ "complete -c " ++ completion_fish_quote(root.name) ++ " -n '" ++ condition ++
-                "' -a '" ++ completion_fish_quote(aliases.get(alias_index) orelse "") ++ "' -d '" ++
-                completion_fish_quote(sub.about) ++ "'\n"
-            alias_index += 1
+    while index < scope.field_count() {
+        let field = scope.field(index)
+        if field.is_option() && !field.hidden {
+            out = out ++ prefix ++ " -l " ++ completion_fish_quote(field.name)
+            if field.short != "" { out = out ++ " -s " ++ completion_fish_quote(field.short) }
+            if field.opt_kind() == OptKind.Choice {
+                out = out ++ " -a '" ++ completion_fish_quote(cli_join(field.choices orelse [], " ")) ++ "'"
+            } else if help_option_value(field) != "" {
+                out = out ++ " -r"
+            }
+            out = out ++ " -d '" ++ completion_fish_quote(field.help) ++ "'\n"
         }
-        out = out ++ fish_script_for(root, sub, fish_condition(sub), depth + 1)
-        index += 1
-    }
-    let options = completion_options(cmd, true)
-    index = 0
-    while index < options.len() {
-        let opt = options.get(index) orelse Opt.flag("")
-        out = out ++ "complete -c " ++ completion_fish_quote(root.name) ++ " -n '" ++ condition ++
-            "' -l " ++ completion_fish_quote(opt.long)
-        if opt.short != "" {
-            out = out ++ " -s " ++ completion_fish_quote(opt.short)
-        }
-        if opt.kind == OptKind.Choice {
-            out = out ++ " -a '" ++ completion_fish_quote(join(opt.choices, " ")) ++ "'"
-        } else if help_option_value(opt) != "" {
-            out = out ++ " -r"
-        }
-        out = out ++ " -d '" ++ completion_fish_quote(opt.help) ++ "'\n"
         index += 1
     }
     return out
 }
 
-fn fish_script(root: Command) -> String {
-    let mut out = "# fish completion for " ++ completion_one_line(root.name) ++ "\n"
-    out = out ++ fish_script_for(root, root, "true", 0)
-    return out
+fn fish_script(root: CliCommandSpec) -> String {
+    return "# fish completion for " ++ completion_one_line(root.name) ++ "\n" ++
+        fish_script_for(root, CliScope { command: root, inherited: [] }, "true")
 }
 
-fn pwsh_script(root: Command) -> String {
+fn pwsh_script(root: CliCommandSpec) -> String {
     let words = completion_words(root)
+    defer words.destroy()
     let mut out = "Register-ArgumentCompleter -Native -CommandName '" ++
         completion_pwsh_quote(root.name) ++ "' -ScriptBlock {\n"
     out = out ++ "  param($wordToComplete, $commandAst, $cursorPosition)\n"
@@ -288,14 +217,14 @@ fn pwsh_script(root: Command) -> String {
 impl Command {
     pub fn completion_script(self, shell: Shell) -> String {
         if shell == Shell.Bash {
-            return bash_script(self)
+            return bash_script(self.spec)
         }
         if shell == Shell.Zsh {
-            return zsh_script(self)
+            return zsh_script(self.spec)
         }
         if shell == Shell.Fish {
-            return fish_script(self)
+            return fish_script(self.spec)
         }
-        return pwsh_script(self)
+        return pwsh_script(self.spec)
     }
 }
