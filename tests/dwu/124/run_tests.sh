@@ -67,6 +67,8 @@ trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
 export TMPDIR="$BUILD_TMP"
+export KEEL_LOCAL_CACHE_DIR="$BUILD_TMP/local-cache"
+export KEEL_GLOBAL_CACHE_DIR="$BUILD_TMP/global-cache"
 
 "$KEELC" fmt --check \
     std/rpc/core/core.keel \
@@ -76,14 +78,22 @@ export TMPDIR="$BUILD_TMP"
 "$KEELC" check std/rpc/core/core.keel
 "$KEELC" check tests/dwu/124/rpc_core_test.keel
 
-output=$("$KEELC" run tests/dwu/124/rpc_core_test.keel)
+output=$("$KEELC" run tests/dwu/124/rpc_core_test.keel) || {
+    status=$?
+    printf '%s\n' "$output"
+    exit "$status"
+}
 printf '%s\n' "$output"
 if [ "$output" != "DWU 124 RPC core PASS" ]; then
     printf 'error: unexpected regular acceptance output\n' >&2
     exit 1
 fi
 
-output=$("$KEELC" run --sanitize=mem tests/dwu/124/rpc_core_test.keel)
+output=$("$KEELC" run --sanitize=mem tests/dwu/124/rpc_core_test.keel) || {
+    status=$?
+    printf '%s\n' "$output"
+    exit "$status"
+}
 printf '%s\n' "$output"
 if [ "$output" != "DWU 124 RPC core PASS" ]; then
     printf 'error: unexpected sanitized acceptance output\n' >&2
@@ -95,4 +105,6 @@ git diff --check
 cleanup
 trap - EXIT HUP INT TERM
 printf 'dwu_124_rpc_core: suites=2 passed=2 failed=0 skipped=0\n'
-printf 'dirty_files=0\n'
+status=$(git status --porcelain=v1 --untracked-files=all)
+dirty_files=$(printf '%s\n' "$status" | awk 'NF { count++ } END { print count + 0 }')
+printf 'dirty_files=%s\n' "$dirty_files"
