@@ -7,7 +7,7 @@ import std.compress.bounded_stream.deflate_stream.{
     BoundedLimits,
     DeflateReader,
 }
-import std.encoding.{ByteString, crc32_str, hex_encode_bytes}
+import std.encoding.{ByteString, crc32_str, hex_decode, hex_encode_bytes}
 import std.http.mw_compress.{
     Compress,
     CompressError,
@@ -138,7 +138,8 @@ fn d103_zlib_roundtrip(encoded: ByteString, expected: String) -> bool {
     }
     let cmf = d103_bytes_at(encoded, 0)
     let flg = d103_bytes_at(encoded, 1)
-    if cmf & 15 != 8 || flg & 32 != 0 || (cmf * 256 + flg) % 31 != 0 {
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 ||
+    (flg & 32) != 0 || (cmf * 256 + flg) % 31 != 0 {
         return false
     }
     let payload = Bytes.owned_with_capacity(0) catch |_| {
@@ -372,6 +373,20 @@ test "gzip and deflate round trips set encoding and Vary" {
         "deflate vary",
     )
     assert_msg(d103_zlib_roundtrip(deflated.body_bytes(), body), "deflate zlib round trip")
+}
+
+test "zlib round trip rejects oversized windows with valid FCHECK" {
+    let valid = hex_decode("789c4b040000620062") catch |_| {
+        assert_msg(false, "valid zlib fixture failed to decode")
+        return
+    }
+    // CINFO=8 and FCHECK adjusted to match, with the same payload and Adler-32.
+    let oversized = hex_decode("88984b040000620062") catch |_| {
+        assert_msg(false, "oversized zlib fixture failed to decode")
+        return
+    }
+    assert_msg(d103_zlib_roundtrip(valid, "a"), "32 KiB window accepted")
+    assert_msg(!d103_zlib_roundtrip(oversized, "a"), "64 KiB window rejected")
 }
 
 test "identity negotiation and Vary handling avoid duplicates" {
