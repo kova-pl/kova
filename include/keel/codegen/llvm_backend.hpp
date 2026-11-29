@@ -139,6 +139,12 @@ struct CodegenOptions {
 int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
                         const char* libraries, bool retain_debug_object, const CodegenOptions& options);
 
+// Compile and cache standalone Wasm objects, then lend their paths and the
+// staged output to the caller's linker. The caller owns the scratch vector.
+int64_t link_wasm_kir(const char* kir, const char* output, const char* object, int64_t opt,
+                      const char* target, bool debug, int64_t fields, int64_t context,
+                      int64_t (*link)(int64_t context, int64_t first_field));
+
 struct CodegenTimings {
     double llvm_lower_us = 0;
     double llvm_codegen_us = 0;

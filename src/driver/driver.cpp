@@ -4035,6 +4035,18 @@ extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output
     return codegen::link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
 }
 
+extern "C" int64_t keel_host_build_kir(const char* kir, const char* output, const char* object, int64_t opt,
+    int64_t self_link, const char* libraries, int64_t verify_llvm, int64_t retain_debug_obj,
+    int64_t artifact_kind, int64_t line_tables, int64_t release, const char* linkage, const char* linker,
+    int64_t project, int64_t index, const char* cache, int64_t paths, const char* wasm_target,
+    int64_t wasm_debug, int64_t fields, int64_t context, int64_t (*link_wasm)(int64_t, int64_t)) {
+    if (*wasm_target)
+        return codegen::link_wasm_kir(kir, output, object, opt, wasm_target, wasm_debug != 0,
+                                     fields, context, link_wasm);
+    return keel_host_link_native_kir(kir, output, object, opt, self_link, libraries, verify_llvm, retain_debug_obj,
+                                    artifact_kind, line_tables, release, linkage, linker, project, index, cache, paths);
+}
+
 namespace {
 
 NativeLinkInputs resolve_host_native_inputs(HostProject& project, int64_t index, const char* target,

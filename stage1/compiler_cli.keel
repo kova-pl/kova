@@ -28,6 +28,7 @@ import analysis_export
 import syntax
 import fmt_layout
 import bridge_link
+import build_wasm_split
 import compiler_timings
 import compiler_probe
 import compiler_project
@@ -988,16 +989,70 @@ const NATIVE_EXECUTABLE: i64 = 0
 const NATIVE_SHARED: i64 = 1
 const NATIVE_ARCHIVE: i64 = 2
 
+struct CompilerWasmLink {
+    target: String,
+    opt: i64,
+    debug: bool,
+    fields: i64,
+    libraries: String,
+}
+
+fn link_compiler_wasm(address: i64, first: i64) -> i64 {
+    let job = unsafe { ptr_load[CompilerWasmLink](address, 0) }
+    let objects = svec_new()
+    let mut i = first + 1
+    while i < svec_len(job.fields) {
+        let _path = svec_push(objects, svec_get(job.fields, i))
+        i += 1
+    }
+    let dirs = svec_new()
+    let executable = unsafe { keel_llvm_executable_dir() }
+    if executable != "" {
+        let _bin = svec_push(dirs, executable)
+        let _installed = svec_push(dirs, build_path(path_dirname(executable), "lib"))
+    }
+    let _configured = svec_push(dirs, unsafe { keel_host_configured_runtime_dir() })
+    let target = build_parse_target(job.target, false)
+    let config = BuildLinkConfig {
+        options: BuildOptions { ..build_resolve_options("build", svec_new(), job.target, false),
+            target: target, opt: job.opt, error: "" },
+        objects: objects, libraries: build_strings(job.libraries, 10), runtime_dirs: dirs,
+        rpaths: svec_new(), library_dirs: svec_new(), output: svec_get(job.fields, first),
+        sdk: "", minimum_os: "", install_name: "", shared: false, merge_archives: false,
+        self_link: false, debug_crt: false, libdl: false, wasm_debug: job.debug, wasm_trace: false,
+        wasm_exports: false, bridge_abi: true,
+    }
+    let runtime = build_wasm_runtime_args(config, false)
+    build_link_add(config.libraries, runtime)
+    let last = svec_get(runtime, svec_len(runtime) - 1)
+    let exports = last != "" && !build_ends(last, "libkeel_rt_wasip2.a")
+    let error = build_link(build_link_recipe(BuildLinkConfig { ..config, wasm_exports: exports }))
+    if error == "" { return 0 }
+    let _diagnostic = svec_push(job.fields, error)
+    return 1
+}
+
 fn backend_build(kir: String, output: String, keep_obj: String, opts: CliOptions, self_link: bool,
                  libraries: String, retain_debug_obj: i64, artifact_kind: i64, project: i64, index: i64, paths: i64) -> i64 {
-    let rc: i64 = unsafe {
-        keel_host_link_native_kir(kir, output, keep_obj, opts.opt_level, flag(self_link), libraries,
+    let target = if wasm_target(opts.target) { opts.target } else { "" }
+    let fields = if target == "" { 0 } else { svec_new() }
+    let context_address = if target == "" { 0 } else { __alloc_state(sizeof[CompilerWasmLink]()) }
+    if target != "" && context_address == 0 {
+        cli_error("cannot allocate Wasm link context")
+        return 1
+    }
+    defer { if context_address != 0 { __free_state(context_address) } }
+    if context_address != 0 {
+        unsafe { ptr_store[CompilerWasmLink](context_address, 0, CompilerWasmLink {
+            target: target, opt: opts.opt_level, debug: opts.wasm_debug, fields: fields, libraries: libraries }) }
+    }
+    let rc = unsafe {
+        keel_host_build_kir(kir, output, keep_obj, opts.opt_level, flag(self_link), libraries,
             flag(opts.verify_llvm), retain_debug_obj, artifact_kind, flag(str_eq(opts.release_symbols, "line-tables")),
-            flag(opts.release), opts.linkage, opts.linker, project, index, opts.global_cache_dir, paths)
+            flag(opts.release), opts.linkage, opts.linker, project, index, opts.global_cache_dir, paths,
+            target, flag(opts.wasm_debug), fields, context_address, link_compiler_wasm)
     }
-    if rc != 0 {
-        cli_error("backend compile failed")
-    }
+    if rc != 0 && target == "" { cli_error("backend compile failed") }
     return rc
 }
 
@@ -1214,9 +1269,6 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
             unsafe { keel_host_observed_build_ex(project, input, kir, output, object_path, opts.opt_level, libraries,
                 flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")),
                 flag(opts.release), opts.linkage, opts.linker, "", 0) }
-        } else if wasm_target(opts.target) {
-            if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
-            unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             let kind = if shared { NATIVE_SHARED } else { NATIVE_EXECUTABLE }

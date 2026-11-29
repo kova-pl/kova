@@ -10066,6 +10066,29 @@ extern "C" const char* keel_backend_last_timings_json(void) {
     return json.c_str();
 }
 
+struct WasmLinkVisitor {
+    int64_t fields;
+    int64_t context;
+    int64_t (*link)(int64_t, int64_t);
+
+    bool run(const std::vector<std::string>& objects, const std::string& output, std::string& error) const {
+        const auto first = keel_svec_push(fields, output.c_str());
+        if (first < 0) {
+            error = "cannot transfer Wasm linker inputs";
+            return false;
+        }
+        for (const auto& object : objects) {
+            if (keel_svec_push(fields, object.c_str()) >= 0) continue;
+            error = "cannot transfer Wasm linker inputs";
+            return false;
+        }
+        if (link(context, first) == 0) return true;
+        error = keel_svec_get(fields, first + 1 + static_cast<int64_t>(objects.size()));
+        if (error.empty()) error = "Wasm linker failed";
+        return false;
+    }
+};
+
 static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries,
@@ -10073,7 +10096,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool shared_library, std::string_view target_triple = {},
                              bool wasm_debug = false,
                              CodegenOptions::ReleaseSymbols release_symbols = CodegenOptions::ReleaseSymbols::None,
-                             bool archive = false, const CodegenOptions* native_options = nullptr) {
+                             bool archive = false, const CodegenOptions* native_options = nullptr,
+                             const WasmLinkVisitor* wasm_link = nullptr) {
     auto& timings = *keel_host_last_link_timings();
     timings = {};
     struct ReportCacheIo {
@@ -10112,7 +10136,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.wasm_debug = wasm_debug;
     opts.release_symbols = release_symbols;
     const bool wasm = normalized_target(target_triple).isWasm();
-    if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
+    if (wasm && !shared_library && !wasm_link) append_wasm_runtime_libraries(target_triple, extra_libs);
     const auto zones = build::current_cache_zones();
 #if defined(__APPLE__) || defined(__linux__)
     const auto libraries = zones.hot_exec / "lib";
@@ -10145,6 +10169,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
             auto members = archive ? objects : std::vector<std::string>{};
             if (archive) members.insert(members.end(), extra_libs.begin(), extra_libs.end());
             const bool ok = archive ? LlvmBackend::archive_objects(members, name, err)
+                : wasm_link ? wasm_link->run(objects, name, err)
                 : wasm ? LlvmBackend::link_wasm(objects, name, err, opts, extra_libs)
                 : shared_library ? LlvmBackend::link_shared_library(objects, name, err, extra_libs, opts)
                 : LlvmBackend::link_executable(objects, name, err, extra_libs, opts);
@@ -10370,6 +10395,15 @@ int64_t link_native_kir(const char* kir, const char* output, const char* object,
     return link_kir_impl(kir, output, object, options.opt_level, self_link, libraries, options.verify_llvm,
                          retain_debug_object, options.shared_library, {}, false, options.release_symbols,
                          false, &options);
+}
+
+int64_t link_wasm_kir(const char* kir, const char* output, const char* object, int64_t opt,
+                      const char* target, bool debug, int64_t fields, int64_t context,
+                      int64_t (*link)(int64_t, int64_t)) {
+    if (!target || !normalized_target(target).isWasm() || !link) return 1;
+    const WasmLinkVisitor visitor{fields, context, link};
+    return link_kir_impl(kir, output, object, opt, 0, nullptr, 1, 0, false, target, debug,
+                         CodegenOptions::ReleaseSymbols::None, false, nullptr, &visitor);
 }
 
 extern "C" int64_t keel_backend_archive_kir(const char* kir_text, const char* output, const char* keep_object,
