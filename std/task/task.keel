@@ -434,20 +434,23 @@ fn register_scope_cleanup(address: i64) -> void {
 // scope is valid during body. Return values may be used after all children join.
 pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     return try with_task_scope[Result[T, SpawnErr]](mgr, deadline_ns, |children| {
-        let result = body(children)
+        let result: Result[T, SpawnErr] = Ok(body(children))
         let status = children.join()
-        if status < 0 { return Err(SpawnErr.ShuttingDown) }
-        if status != 0 { return Err(SpawnErr.Other) }
-        return Ok(result)
+        if status == 0 { return result }
+        match result { Ok(_) => {}, Err(_) => {} };
+        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
     })
 }
 
 // Runs a lexical scope and returns its child failures as an owned AnyError.
 pub fn scope_result[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, AnyError] {
     return match with_task_scope[Result[T, AnyError]](mgr, deadline_ns, |children| {
-        let value = body(children)
-        try children.join_result()
-        return Ok(value)
+        let result: Result[T, AnyError] = Ok(body(children))
+        children.join_result() catch |error| {
+            match result { Ok(_) => {}, Err(_) => {} };
+            return Err(error)
+        }
+        return result
     }) {
         Ok(result) => { return result },
         Err(SpawnErr.ShuttingDown) => Err(AnyError.coded("TASK_CANCELED", "task scope canceled")),

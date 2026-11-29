@@ -1,6 +1,6 @@
 import std.err.{AnyError}
 import std.sync.{Channel, SyncErr}
-import std.task.{TaskMgr, TaskScope, scope_result, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, scope, scope_result, with_cancel_shield}
 
 test "settled siblings complete and preserve every cause" {
     let before = AnyError.live_count()
@@ -67,4 +67,24 @@ test "try failure cancels an admitted sibling" {
     };
     assert_eq(observed.try_recv() orelse -1, 1)
     assert_eq(AnyError.live_count(), before)
+}
+
+
+test "lexical scopes support void bodies" {
+    let manager = TaskMgr.isolated(1, 0)
+    defer manager.destroy()
+    scope[void](manager, 0, |children| {
+        children.spawn(|| {}) catch |_| { assert(false) }
+    }) catch |_| { assert(false) }
+
+    match scope_result[void](manager, 0, |children| {
+        children.spawn_settled(|| { return Err(AnyError.coded("VOID", "void scope child failed")) })
+            catch |_| { assert(false) }
+    }) {
+        Ok(_) => { assert(false) },
+        Err(error) => {
+            defer error.destroy()
+            assert(error.has_code("VOID"))
+        },
+    };
 }
