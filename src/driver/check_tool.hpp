@@ -14,14 +14,38 @@ struct CheckOutcome {
     bool pass = false;
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
-    std::optional<Stage1Snapshot> snapshot;
+    std::vector<std::string> watch_dependencies;
 };
 
-inline CheckOutcome check_target(const std::string& target, const std::string& compiler) {
+inline CheckOutcome check_target(const std::string& target, const std::string& compiler,
+                                 bool include_lints, bool collect_dependencies) {
     CheckOutcome outcome;
     outcome.target = canonical_string(target);
-    const auto snapshot = analyze_snapshot_for(target, compiler);
-    if (!snapshot) {
+    bool analyzed = false;
+    if (has_stage1_analyzer()) {
+        if (auto result = check_with_stage1(outcome.target, nullptr, include_lints, collect_dependencies)) {
+            outcome.diagnostics = std::move(result->diagnostics);
+            outcome.lints = std::move(result->lints);
+            for (auto& file : result->dependency_files) file = resolve_reported_path(target, file);
+            outcome.watch_dependencies = std::move(result->dependency_files);
+            analyzed = true;
+        }
+    } else if (auto snapshot = analyze_snapshot_for(target, compiler)) {
+        outcome.diagnostics = std::move(snapshot->diagnostics);
+        if (include_lints) outcome.lints = std::move(snapshot->lints);
+        if (collect_dependencies) {
+            for (const auto& file : snapshot->files) {
+                if (!file.path.empty())
+                    outcome.watch_dependencies.push_back(resolve_reported_path(target, file.path));
+                for (const auto& import : file.imports) {
+                    if (!import.resolved_path.empty())
+                        outcome.watch_dependencies.push_back(canonical_string(import.resolved_path));
+                }
+            }
+        }
+        analyzed = true;
+    }
+    if (!analyzed) {
         Stage1Diagnostic diagnostic;
         diagnostic.code = "E0000";
         diagnostic.severity = "error";
@@ -34,17 +58,10 @@ inline CheckOutcome check_target(const std::string& target, const std::string& c
         outcome.diagnostics.push_back(std::move(diagnostic));
         return outcome;
     }
-    outcome.snapshot = snapshot;
-    const auto canonical_target = outcome.target;
-    for (auto diagnostic : snapshot->diagnostics) {
+    for (auto& diagnostic : outcome.diagnostics)
         diagnostic.file = resolve_reported_path(target, diagnostic.file);
-        outcome.diagnostics.push_back(std::move(diagnostic));
-    }
-    for (auto lint : snapshot->lints) {
-        lint.file = resolve_reported_path(target, lint.file);
-        if (lint.file != canonical_target) continue;
-        outcome.lints.push_back(std::move(lint));
-    }
+    for (auto& lint : outcome.lints) lint.file = resolve_reported_path(target, lint.file);
+    std::erase_if(outcome.lints, [&](const Stage1Lint& lint) { return lint.file != outcome.target; });
     outcome.pass = std::ranges::none_of(outcome.diagnostics, [](const Stage1Diagnostic& diagnostic) {
         return diagnostic.severity == "error";
     });
@@ -199,13 +216,6 @@ inline std::vector<std::string> changed_paths(const std::map<std::string, FileSt
 inline std::set<std::string> initial_watch_paths(const std::vector<std::string>& targets,
                                                  const std::string& project_root) {
     std::set<std::string> paths(targets.begin(), targets.end());
-    std::set<std::string> directories;
-    for (const auto& target : targets) directories.insert(fs::path(target).parent_path().generic_string());
-    for (const auto& directory : directories) {
-        std::vector<fs::path> found;
-        collect_keel_files(directory, found);
-        for (const auto& path : found) paths.insert(canonical_string(path));
-    }
     if (!project_root.empty()) {
         const auto mod = fs::path(project_root) / "keel.mod";
         std::error_code error;
@@ -219,14 +229,7 @@ inline std::set<std::string> snapshot_watch_paths(const std::vector<CheckOutcome
     std::set<std::string> paths = existing;
     for (const auto& outcome : outcomes) {
         paths.insert(outcome.target);
-        if (!outcome.snapshot) continue;
-        for (const auto& file : outcome.snapshot->files) {
-            if (!file.path.empty()) paths.insert(resolve_reported_path(outcome.target, file.path));
-            for (const auto& import : file.imports) {
-                if (!import.resolved_path.empty())
-                    paths.insert(canonical_string(import.resolved_path));
-            }
-        }
+        paths.insert(outcome.watch_dependencies.begin(), outcome.watch_dependencies.end());
     }
     return paths;
 }
@@ -238,13 +241,7 @@ struct WatchDependencies {
         for (const auto& outcome : outcomes) {
             auto& files = targets[outcome.target];
             files.insert(outcome.target);
-            if (!outcome.snapshot) continue;
-            for (const auto& file : outcome.snapshot->files) {
-                if (!file.path.empty()) files.insert(resolve_reported_path(outcome.target, file.path));
-                for (const auto& import : file.imports) {
-                    if (!import.resolved_path.empty()) files.insert(canonical_string(import.resolved_path));
-                }
-            }
+            files.insert(outcome.watch_dependencies.begin(), outcome.watch_dependencies.end());
         }
     }
 
@@ -443,7 +440,8 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
                                const std::vector<std::string>* changed = nullptr) {
         std::vector<detail::CheckOutcome> outcomes;
         outcomes.reserve(targets.size());
-        for (const auto& target : targets) outcomes.push_back(detail::check_target(target, compiler_exe));
+        for (const auto& target : targets)
+            outcomes.push_back(detail::check_target(target, compiler_exe, json, watch));
         if (emit) {
             if (json) {
                 std::cout << detail::check_json(outcomes, timestamp, changed) << '\n';
@@ -462,31 +460,50 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
         return outcomes;
     };
 
+    if (!watch) {
+        const auto outcomes = run_cycle(discovery.files, true);
+        return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
+    }
+
     auto watch_paths = detail::initial_watch_paths(discovery.files, discovery.project_root);
     std::set<std::string> watch_directories;
-    if (!discovery.project_root.empty()) {
-        watch_directories.insert(discovery.project_root);
+    const auto watch_root = discovery.project_root.empty()
+        ? detail::canonical_string(".") : discovery.project_root;
+    if (all_targets || inputs.empty()) {
+        watch_directories.insert(watch_root);
     } else {
-        for (const auto& file : discovery.files)
-            watch_directories.insert(std::filesystem::path(file).parent_path().generic_string());
+        for (std::string_view input : inputs) {
+            if (input == "." || input == "..." || input == "./...") {
+                watch_directories.insert(watch_root);
+                continue;
+            }
+            if (input.ends_with("/...")) input.remove_suffix(4);
+            std::filesystem::path path(input.empty() ? "." : input);
+            std::error_code error;
+            if (!std::filesystem::is_directory(path, error)) {
+                path = path.parent_path();
+                if (path.empty()) path = ".";
+            }
+            watch_directories.insert(detail::canonical_string(path));
+        }
     }
+    // Existing neighbors establish the watch baseline. The initial cycle uses
+    // the targets selected by discovery.
+    watch_paths.merge(detail::discover_watch_files(watch_directories));
+    auto stamps = detail::collect_stamps(watch_paths);
+
     const auto refresh_watch_files = [&] {
         std::vector<std::string> added;
-        for (auto& path : detail::discover_watch_files(watch_directories)) {
-            if (watch_paths.insert(path).second) added.push_back(path);
-        }
-        for (const auto& path : added) {
-            if (std::filesystem::path(path).extension() == ".keel" &&
-                std::ranges::find(discovery.files, path) == discovery.files.end())
-                discovery.files.push_back(path);
+        for (const auto& path : detail::discover_watch_files(watch_directories)) {
+            if (!watch_paths.insert(path).second) continue;
+            if (std::filesystem::path(path).extension() != ".keel") continue;
+            discovery.files.push_back(path);
+            added.push_back(path);
         }
         return added;
     };
-    refresh_watch_files();
-    auto stamps = detail::collect_stamps(watch_paths);
 
     auto outcomes = run_cycle(discovery.files, true);
-    if (!watch) return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
 
     std::signal(SIGINT, [](int) { detail::watch_stop_requested = 1; });
     std::signal(SIGTERM, [](int) { detail::watch_stop_requested = 1; });

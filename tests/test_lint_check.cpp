@@ -1213,6 +1213,53 @@ void test_check_recursive_targets(const std::string& compiler) {
                 after_separator.out + after_separator.err);
 }
 
+void test_check_explicit_targets(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"checkdemo\"}\n");
+    const auto first = fixture.write("sub/a.keel",
+        "package checkdemo.a\n"
+        "pub fn a() -> i64 { let unused: i64 = 42; return 0 }\n");
+    const auto second = fixture.write("sub/b.keel",
+        "package checkdemo.b\n"
+        "pub fn b() -> i64 { return 1 }\n");
+    fixture.write("other/bad.keel",
+        "package checkdemo.bad\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+
+    ScopedDirectory cwd(fixture.path);
+    for (const auto& inputs : {std::vector<std::string>{"sub"}, {"sub/a.keel", "sub/b.keel"}}) {
+        const auto human = run_check(compiler, inputs);
+        require(human.code == 0 &&
+                    human.out.find("checked 2 target(s): 2 passed, 0 failed") != std::string::npos &&
+                    human.out.find("checking sub/a.keel\n") != std::string::npos &&
+                    human.out.find("checking sub/b.keel\n") != std::string::npos,
+                "check must run only the requested targets: " + human.out + human.err);
+    }
+
+    const auto json = run_check(compiler, {"sub", "--format=json"});
+    require(json.code == 0, "JSON check must ignore the broken sibling: " + json.out + json.err);
+    const auto document = JsonReader(json.out).read();
+    require(document.at("schema_version").number<int>() == 1 &&
+                document.at("command").text() == "check" &&
+                document.at("checked").number<int>() == 2 &&
+                document.at("passed").number<int>() == 2 &&
+                document.at("failed").number<int>() == 0,
+            "JSON check must report its schema, command, and target counts: " + json.out);
+    const auto& targets = document.at("targets").items();
+    require(targets.size() == 2 && targets[0].at("path").text() == canonical_path(first) &&
+                targets[1].at("path").text() == canonical_path(second),
+            "JSON check must report both requested targets: " + json.out);
+    for (const auto& target : targets) {
+        require(target.at("status").text() == "pass" &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("diagnostics").value) &&
+                    std::holds_alternative<keel::sema::Json::Array>(target.at("lints").value),
+                "JSON check must report diagnostic and lint arrays for each target: " + json.out);
+    }
+    require(std::ranges::any_of(targets[0].at("lints").items(), [](const auto& lint) {
+                return lint.at("rule").text() == "unused_variables";
+            }), "JSON check must keep target lints: " + json.out);
+}
+
 void test_check_all_targets(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"demo\"}\n");
@@ -1476,19 +1523,92 @@ void test_check_raw_modes(const std::string& compiler) {
             "multi-target semantic snapshots must match single-target checks: " + combined.out + combined.err);
 }
 
+void test_check_stage1_result() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t overlay, int64_t flags) -> const char* {
+        if (flags == 2 && overlay == 0) return R"({
+            "schema_version":2,
+            "symbols":[{"doc":"string with \" and [} inside"}],
+            "references":[{"target_name":"value"}],
+            "files":[{"path":"main.keel","import_decls":[{"resolved_path":"lib\u002ekeel"},{"resolved_path":""}]}],
+            "diagnostics":[{"severity":"error","message":"broken"}],
+            "lints":[{"rule":"unused_variables"}],
+            "body_facts":{"unused":[{"name":"function"}]}
+        })";
+        if (flags == 3 && keel_host_overlay_has(overlay, entry)) return R"({
+            "schema_version":2,"check_only":true,
+            "files":[{"path":"main.keel"}],"symbols":[],"references":[],
+            "diagnostics":[],"lints":[{"rule":"unused_variables"}]
+        })";
+        return nullptr;
+    });
+    const keel::driver::SourceOverlay overlay{{"main.keel", "package demo"}};
+    const auto legacy = keel::driver::check_with_stage1("main.keel", nullptr, false, true);
+    const auto lite = keel::driver::check_with_stage1("main.keel", &overlay, true);
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(legacy && legacy->diagnostics.size() == 1 && legacy->diagnostics[0].message == "broken",
+            "check must read diagnostics from a legacy semantic snapshot");
+    require(legacy->lints.empty() &&
+                legacy->dependency_files == std::vector<std::string>{"main.keel", "lib.keel"},
+            "check must extract file and import paths and skip unrequested legacy lints");
+    require(lite && lite->diagnostics.empty() && lite->dependency_files.empty() &&
+                lite->lints.size() == 1 && lite->lints[0].rule == "unused_variables",
+            "check must support the lightweight snapshot and collect only requested fields");
+}
+
+void test_check_stage1_result_validation() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        if (!entry) return nullptr;
+        const std::string_view path(entry);
+        if (path == "missing_diagnostics.keel") return "{}";
+        if (path == "invalid_diagnostics.keel") return R"({"diagnostics":{}})";
+        if (path == "invalid_lints.keel") return R"({"diagnostics":[],"lints":{}})";
+        if (path == "invalid_files.keel") return R"({"diagnostics":[],"files":{}})";
+        if (path == "valid.keel") return R"({"check_only":true,"diagnostics":[]})";
+        return nullptr;
+    });
+    const auto missing_diagnostics = keel::driver::check_with_stage1("missing_diagnostics.keel");
+    const auto invalid_diagnostics = keel::driver::check_with_stage1("invalid_diagnostics.keel");
+    const auto invalid_lints = keel::driver::check_with_stage1("invalid_lints.keel");
+    const auto invalid_files = keel::driver::check_with_stage1("invalid_files.keel");
+    const auto valid = keel::driver::check_with_stage1("valid.keel");
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(!missing_diagnostics,
+            "check must reject a lightweight snapshot without a diagnostics array");
+    require(!invalid_diagnostics,
+            "check must reject a lightweight snapshot whose diagnostics field is not an array");
+    require(!invalid_lints,
+            "check must reject a lightweight snapshot whose lints field is not an array");
+    require(!invalid_files,
+            "check must reject a lightweight snapshot whose files field is not an array");
+    require(valid && valid->diagnostics.empty() && valid->lints.empty() &&
+                valid->dependency_files.empty(),
+            "check must accept a check_only snapshot with an empty diagnostics array");
+}
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
-    const auto source = fixture.path / "main.keel";
-    const auto added = fixture.path / "added.keel";
-    fixture.write("main.keel",
+    fixture.write("keel.mod", ".{name: \"watch\"}\n");
+    const auto untargeted = fixture.write("sub/untargeted.keel",
+        "package watch.untargeted\n"
+        "pub fn broken() -> i64 { return \"text\" }\n");
+    const auto added = fixture.path / "sub/added.keel";
+    const auto ignored = fixture.path / "other/ignored.keel";
+    fs::create_directories(ignored.parent_path());
+    const auto source = fixture.write("sub/main.keel",
         "package watch.main\n"
         "pub fn main() -> i64 {\n"
         "    let value: i64 = \"broken\"\n"
         "    return value\n"
         "}\n");
 
-    std::thread writer([source, added] {
+    std::thread writer([source, added, ignored] {
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        std::ofstream ignored_file(ignored, std::ios::binary | std::ios::trunc);
+        ignored_file << "package watch.ignored\n"
+                        "pub fn broken() -> i64 { return \"text\" }\n";
+        ignored_file.close();
         std::ofstream added_file(added, std::ios::binary | std::ios::trunc);
         added_file << "package watch.added\n"
                       "pub fn added() -> i64 { return 1 }\n";
@@ -1514,6 +1634,9 @@ void test_check_watch(const std::string& compiler) {
             "watch must report the initial failing check: " + watched.out);
     require(watched.out.find(canonical_path(added)) != std::string::npos,
             "watch must discover a newly created .keel file: " + watched.out);
+    require(watched.out.find(canonical_path(untargeted)) == std::string::npos &&
+                watched.out.find(canonical_path(ignored)) == std::string::npos,
+            "watch must skip existing neighbors and files created in sibling directories: " + watched.out);
     require(watched.out.find("checked 2 target(s): 1 passed, 1 failed") != std::string::npos &&
                 watched.out.find("1 passed, 0 failed") != std::string::npos,
             "watch must re-check the discovered target and its repaired sibling: " + watched.out);
@@ -1547,6 +1670,8 @@ int main(int argc, char** argv) {
             test_bmeta_body_cutoff(compiler, canonical_path(argv[2]));
             return 0;
         }
+        test_check_stage1_result();
+        test_check_stage1_result_validation();
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
@@ -1565,6 +1690,7 @@ int main(int argc, char** argv) {
         test_large_value_copy_lint(compiler);
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
+        test_check_explicit_targets(compiler);
         test_check_all_targets(compiler);
         test_bmeta_body_cutoff(compiler, {});
         test_stage1_body_snapshot(compiler);
