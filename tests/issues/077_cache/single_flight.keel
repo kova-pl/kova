@@ -3,7 +3,7 @@ package issue_077_single_flight
 import std.cache.s3fifo.{CacheLoadErr, S3FifoCache}
 import std.err.{isolate}
 import std.sync.{Completion, Mutex, Semaphore}
-import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, with_cancel_shield}
 import std.testing.{TestDomain}
 
 fn weight(_key: i64, _value: i64) -> u32 { return 1 }
@@ -175,4 +175,63 @@ test "trapped loader completes the flight" {
     release.destroy()
     started.destroy()
     cache.destroy()
+}
+
+test "a leader retires its flight after the enclosing shield expires" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    defer cache.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+
+    let lead = tasks.spawn(move || {
+        with_cancel_shield[void](20, || {
+            verify_result(cache.get_or_try_init(71, || -> Result[i64, CacheLoadErr] {
+                let until = monotonic_now_ns() + 20000000
+                while monotonic_now_ns() < until {}
+                return Ok(88)
+            }), 0)
+        })
+    })
+    assert(match lead { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(deadline()))
+    assert_eq(cache.get(71) orelse -1, 88)
+    assert_eq(cache.waiter_count(71), 0)
+}
+
+test "a follower drops its flight reference after the enclosing shield expires" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    defer cache.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let timed_out = Completion.create()
+    defer timed_out.destroy()
+    let release = Semaphore.create(0)
+    defer release.destroy()
+
+    let lead = tasks.spawn(move || {
+        verify_result(cache.get_or_try_init(72, move || -> Result[i64, CacheLoadErr] {
+            started.complete()
+            release.acquire()
+            return Ok(88)
+        }), 0)
+    })
+    assert(match lead { Ok(_) => true, Err(_) => false })
+    await_signal(started)
+    let joined = tasks.spawn(move || {
+        with_cancel_shield[void](20, || {
+            match cache.get_or_try_init(72, unexpected_loader) {
+                Err(CacheLoadErr.Aborted) => {},
+                _ => assert_msg(false, "expected the shield deadline to end the wait"),
+            }
+        })
+        timed_out.complete()
+    })
+    assert(match joined { Ok(_) => true, Err(_) => false })
+    await_signal(timed_out)
+    assert_eq(cache.waiter_count(72), 0)
+    release.release()
+    assert(tasks.join(deadline()))
+    assert_eq(cache.get(72) orelse -1, 88)
 }

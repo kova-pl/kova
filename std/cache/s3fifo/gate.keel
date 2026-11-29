@@ -1,11 +1,43 @@
-package std.task
+package std.collections
 
-import std.sync.{CoMutex}
+extern "c" fn keel_sync_mutex_create() -> i64
+extern "c" fn keel_sync_mutex_lock(mutex: i64) -> i64
+extern "c" fn keel_sync_mutex_unlock(mutex: i64) -> void
+extern "c" fn keel_sync_mutex_destroy(mutex: i64) -> void
+extern "c" fn keel_comutex_try_lock(mutex: i64) -> bool
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "c" fn keel_coro_yield() -> void
 
-// Native CoMutex can reject sticky cancellation. Cache bookkeeping must
-// acquire its gate to retire references and notify the rest of the flight.
-pub fn lock_cache_gate(gate: CoMutex) -> void {
-    let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
-    defer { unsafe { keel_cancel_shield_leave(previous) } }
-    gate.lock()
+struct CacheGate {
+    handle: i64,
+}
+
+impl CacheGate {
+    fn create() -> CacheGate {
+        let handle = unsafe { keel_sync_mutex_create() }
+        assert_msg(handle != 0, "could not allocate cache gate")
+        return CacheGate { handle: handle }
+    }
+
+    fn lock(self) -> void {
+        let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
+        let status = unsafe { keel_sync_mutex_lock(self.handle) }
+        unsafe { keel_cancel_shield_leave(previous) }
+        if status == 1 { return }
+
+        // The blocking path inherits any outer shield deadline. Bookkeeping
+        // must finish even after that deadline expires.
+        while !unsafe { keel_comutex_try_lock(self.handle) } {
+            unsafe { keel_coro_yield() }
+        }
+    }
+
+    fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.handle) }
+    }
+
+    fn destroy(self) -> void {
+        unsafe { keel_sync_mutex_destroy(self.handle) }
+    }
 }

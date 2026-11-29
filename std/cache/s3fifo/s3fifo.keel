@@ -3,9 +3,9 @@
 package std.collections
 
 import std.collections.{HashKey, HashMap, Vec, VecDeque}
-import std.sync.{CoMutex}
+import std.sync.{SyncErr}
 import std.task.{is_canceled}
-import gate.{lock_cache_gate}
+import gate
 import flight
 
 struct Resident[V] {
@@ -20,14 +20,14 @@ struct ResidentKey[K] {
 }
 
 struct CacheShard[K, V] {
-    gate: CoMutex,
+    gate: CacheGate,
     entries: HashMap[K, Resident[V]],
     flights: HashMap[K, CacheFlight[V]],
 }
 
 impl[K: HashKey, V] CacheShard[K, V] {
     fn get(self, key: K) -> Option[V] {
-        lock_cache_gate(self.gate)
+        self.gate.lock()
         defer self.gate.unlock()
         return self.hit(key)
     }
@@ -54,7 +54,7 @@ struct ByteCounts {
 }
 
 struct EvictionPolicy[K] {
-    gate: CoMutex,
+    gate: CacheGate,
     small: VecDeque,
     main: VecDeque,
     keys: Vec[Option[ResidentKey[K]]],
@@ -135,7 +135,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let mut i = 0
         while i < shard_count {
             shards.push(CacheShard[K, V] {
-                gate: CoMutex.create(), entries: HashMap[K, Resident[V]].create(),
+                gate: CacheGate.create(), entries: HashMap[K, Resident[V]].create(),
                 flights: HashMap[K, CacheFlight[V]].create(),
             })
             i += 1
@@ -143,7 +143,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let counts = Vec[ByteCounts].with_capacity(1)
         counts.push(ByteCounts { total: 0, small: 0 })
         let policy = EvictionPolicy[K] {
-            gate: CoMutex.create(),
+            gate: CacheGate.create(),
             small: VecDeque.create(), main: VecDeque.create(),
             keys: Vec[Option[ResidentKey[K]]].create(), free: VecDeque.create(),
             ghost: VecDeque.create(), history: history, counts: counts,
@@ -168,7 +168,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
     pub fn usage(self) -> CacheUsage {
         let policy = self.policy
-        lock_cache_gate(policy.gate)
+        policy.gate.lock()
         defer policy.gate.unlock()
         return CacheUsage {
             entries: policy.small.len() + policy.main.len(),
@@ -186,7 +186,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
     fn admit(self, key: K, hash: i64, value: V, weight: i64, cancel_sensitive: bool) -> Option[V] {
         let policy = self.policy
-        lock_cache_gate(policy.gate)
+        policy.gate.lock()
         defer policy.gate.unlock()
 
         let shard = self.shard(hash)
@@ -214,7 +214,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         if !to_main { counts.small += weight }
         counts.total += weight
         let _ = policy.counts.set(0, counts)
-        lock_cache_gate(shard.gate)
+        shard.gate.lock()
         defer shard.gate.unlock()
         let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0 })
         return Some(value)
@@ -268,7 +268,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
     }
 
     fn drain_resident(self, shard: CacheShard[K, V], key: K, small: bool, force: bool) -> EvictionStep {
-        lock_cache_gate(shard.gate)
+        shard.gate.lock()
         defer shard.gate.unlock()
         let mut entry = shard.entries.index_get(key)
         let keep = !force && (if small { entry.hits > 1 } else { entry.hits > 0 })
@@ -304,4 +304,114 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 struct EvictionStep {
     weight: i64,
     evicted: bool,
+}
+enum CacheLookup[V] {
+    Hit(V),
+    Leader(CacheFlight[V]),
+    Follower(CacheFlight[V]),
+}
+
+impl[K: HashKey, V] CacheShard[K, V] {
+    fn begin_flight(self, key: K) -> Option[CacheLookup[V]] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(value) = self.hit(key) { return Some(CacheLookup[V].Hit(value)) }
+        if let Some(flight) = self.flights.get(key) {
+            let mut state = flight.state.index_get(0)
+            state.users += 1
+            let _ = flight.state.set(0, state)
+            return Some(CacheLookup[V].Follower(flight))
+        }
+        let flight = CacheFlight[V].try_create() orelse { return None }
+        let mut registered = false
+        defer {
+            if !registered { flight.leave() }
+        }
+        let _ = self.flights.insert(key, flight)
+        registered = true
+        return Some(CacheLookup[V].Leader(flight))
+    }
+
+    fn finish_flight(self, key: K, flight: CacheFlight[V], outcome: FlightOutcome[V]) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = flight.state.index_get(0)
+        state.outcome = outcome
+        let _ = flight.state.set(0, state)
+        let _ = self.flights.remove(key)
+        if state.users > 1 { flight.signal.complete() }
+        flight.leave()
+    }
+
+    fn wait_flight(self, flight: CacheFlight[V]) -> Result[V, CacheLoadErr] {
+        // Completion waits are cancelable. A canceled follower drops its own
+        // reference and the rest of the flight continues independently.
+        let status = flight.signal.wait()
+        self.gate.lock()
+        defer self.gate.unlock()
+        defer flight.leave()
+        return match status {
+            Ok(_) => flight.state.index_get(0).outcome.result(),
+            Err(error) => if error == SyncErr.Canceled { Err(CacheLoadErr.Canceled) } else { Err(CacheLoadErr.Aborted) },
+        }
+    }
+}
+
+impl[K: HashKey, V] S3FifoCache[K, V] {
+    // Loaders and weighers run outside the cache gates. A loader may access
+    // other keys. An in-progress load must not wait on its own key.
+    // A failed or canceled leader completes the current flight without
+    // admitting a value. Load errors follow the same copy rules as values.
+    pub fn get_or_try_init(self, key: K, loader: fn() -> Result[V, CacheLoadErr]) -> Result[V, CacheLoadErr] {
+        if is_canceled() { return Err(CacheLoadErr.Canceled) }
+        let hash = self.hash(key)
+        let shard = self.shard(hash)
+        let lookup = shard.begin_flight(key) orelse { return Err(CacheLoadErr.Aborted) }
+        return match lookup {
+            CacheLookup.Hit(value) => Ok(value),
+            CacheLookup.Follower(flight) => shard.wait_flight(flight),
+            CacheLookup.Leader(flight) => self.run_flight(shard, key, hash, flight, loader),
+        }
+    }
+
+    fn run_flight(self, shard: CacheShard[K, V], key: K, hash: i64, flight: CacheFlight[V],
+                  loader: fn() -> Result[V, CacheLoadErr]) -> Result[V, CacheLoadErr] {
+        let mut finished = false
+        defer {
+            if !finished {
+                let error = if is_canceled() { CacheLoadErr.Canceled } else { CacheLoadErr.Aborted }
+                shard.finish_flight(key, flight, FlightOutcome[V].Error(error))
+            }
+        }
+        let outcome = self.load_value(key, hash, loader)
+        shard.finish_flight(key, flight, outcome)
+        finished = true
+        return outcome.result()
+    }
+
+    fn load_value(self, key: K, hash: i64, loader: fn() -> Result[V, CacheLoadErr]) -> FlightOutcome[V] {
+        if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+        let value = match loader() {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+                return FlightOutcome[V].Error(error)
+            },
+        }
+        if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+        let weight = self.weigher(key, value) as i64
+        let admitted = self.admit(key, hash, value, weight, true) orelse {
+            return FlightOutcome[V].Error(CacheLoadErr.Canceled)
+        }
+        return FlightOutcome[V].Value(admitted)
+    }
+
+    // Registered followers of the currently active flight for this key.
+    pub fn waiter_count(self, key: K) -> i64 {
+        let shard = self.shard(self.hash(key))
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let flight = shard.flights.get(key) orelse { return 0 }
+        return flight.state.index_get(0).users - 1
+    }
 }
