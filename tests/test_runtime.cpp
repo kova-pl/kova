@@ -505,6 +505,34 @@ void test_cold_error_guard_aggregate_transfer() {
     check(keel_cold_err_live_count() == 0, "the final guard releases all aggregate storage");
 }
 
+void test_cold_error_overlapping_guarded_trees() {
+    // Dedicated blocks let ASan see premature releases of either guarded view.
+    const std::string message(512, 'g');
+    auto a = keel_cold_err_new("A", message.c_str(), 48);
+    check(keel_cold_err_pin_packet(a), "pin the first child");
+    auto b = keel_cold_err_new("B", message.c_str(), 49);
+    const keel_cold_err_t original_children[] = {a, b};
+    auto tree = keel_cold_err_aggregate("TREE", message.c_str(), 50, original_children, 2);
+    check(keel_cold_err_pin_packet(tree), "pin the original tree");
+
+    auto c = keel_cold_err_new("C", message.c_str(), 51);
+    const keel_cold_err_t new_children[] = {a, c};
+    auto other = keel_cold_err_aggregate("OTHER", message.c_str(), 52, new_children, 2);
+    check(keel_cold_err_has_code(tree, "A") && keel_cold_err_has_code(tree, "B") &&
+              !keel_cold_err_has_code(tree, "C"), "the original guarded tree keeps A and B");
+    check(keel_cold_err_has_code(other, "A") && keel_cold_err_has_code(other, "C") &&
+              !keel_cold_err_has_code(other, "B"), "the new tree has its own A and C branch links");
+    keel_cold_err_free(other);
+    keel_cold_err_unpin_packet(a);
+    keel_cold_err_free(a);
+    check(keel_cold_err_packet_pinned(tree) && keel_cold_err_has_code(tree, "B") &&
+              std::strstr(keel_cold_err_format_chain(tree), "\n  [B] ") != nullptr,
+          "the tree guard keeps the original branch readable after child cleanup");
+    keel_cold_err_unpin_packet(tree);
+    keel_cold_err_free(tree);
+    check(keel_cold_err_live_count() == 0, "the final guard releases both trees and their branches");
+}
+
 int64_t aggregate_shared_views_with_fault(void* arg) {
     auto* scene = static_cast<ColdGuardFaultScene*>(arg);
     scene->root = keel_cold_err_new("SHARED", "original packet", 40);
@@ -1135,6 +1163,7 @@ int main() {
     test_cold_error_packet();
     test_cold_error_allocation_counter();
     test_cold_error_guard_aggregate_transfer();
+    test_cold_error_overlapping_guarded_trees();
     test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
 

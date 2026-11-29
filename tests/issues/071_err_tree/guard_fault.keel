@@ -97,6 +97,51 @@ fn check_aggregate_destruction() -> void {
     assert_eq(AnyError.live_count(), 0)
 }
 
+fn reaggregate_branch(a: AnyError, tree: AnyError) -> String {
+    let other = AnyError.aggregate("OTHER", "new tree", [a, AnyError.coded("C", "new sibling")])
+    assert_msg(tree.has_code("B") && !tree.has_code("C"), "original tree lost its B branch")
+    assert_msg(other.has_code("A") && other.has_code("C") && !other.has_code("B"), "new tree has the wrong branches")
+    other.destroy()
+    return "tree context"
+}
+
+fn enrich_tree(a: AnyError) -> String {
+    let tree = AnyError.aggregate("TREE", a.message(), [a, AnyError.coded("B", "original sibling")])
+    let result: Result[i64, AnyError] = Err(tree)
+    match result.context(reaggregate_branch(a, tree)) {
+        Err(error) => {
+            assert_eq(error.has_code("B"), true)
+            assert_eq(error.message() == "tree context", true)
+            error.destroy()
+        },
+        Ok(_) => { assert_msg(false, "expected enriched tree") },
+    }
+    assert_eq(a.code() == "A", true)
+    return "child context"
+}
+
+fn enrich_overlapping() -> Result[i64, AnyError] {
+    let a = AnyError.coded("A", "a guarded child whose message is long enough to require a dedicated allocation and expose an early release of the child or the original tree to the native address sanitizer")
+    let result: Result[i64, AnyError] = Err(a)
+    return Ok(result.context(enrich_tree(a))?)
+}
+
+fn check_overlapping_guards() -> void {
+    match enrich_overlapping() {
+        Err(error) => {
+            assert_eq(error.root_code() == "A", true)
+            assert_eq(error.message() == "child context", true)
+            error.destroy()
+        },
+        Ok(_) => { assert_msg(false, "expected enriched child") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+}
+
+test "overlapping guarded error trees retain both branches" {
+    check_overlapping_guards()
+}
+
 fn check_counter_limit() -> void {
     for i in 0..2 {
         unsafe { keel_cold_err_test_fail_alloc(9223372036854775807 - i) }
@@ -113,6 +158,7 @@ fn main() -> void {
     assert_eq(AnyError.live_count(), 0)
     check_counter_limit()
     check_aggregate_destruction()
+    check_overlapping_guards()
     check_failure(0, "cold error allocation failed")
     check_failure(1, "cold error branch allocation failed")
     assert_eq(AnyError.live_count(), 0)
