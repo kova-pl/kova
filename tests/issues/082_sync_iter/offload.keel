@@ -1,6 +1,19 @@
+import std.bytes.{ByteBuffer}
 import std.mem.{ArenaMgr}
 import std.sync.{Channel}
 import std.task.{TaskMgr, cancel_current, monotonic_now_ns, worker_index}
+
+extern "c" fn pipe(fds: *mut i32) -> i32
+extern "c" fn dup(fd: i32) -> i32
+extern "c" fn dup2(source: i32, destination: i32) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> isize
+
+@repr(.c)
+struct PipeEnds {
+    reader: i32,
+    writer: i32,
+}
 
 test "offloaded CPU work leaves the local carrier available" {
     let manager = TaskMgr.local(0)
@@ -41,14 +54,41 @@ test "CPU offload declines canceled calls" {
     assert(manager.join(monotonic_now_ns() + 2000000000))
 }
 
-test "a non-yielding carrier slice emits a stall warning" {
+fn run_stalled_carrier(stderr_writer: i32) -> bool {
+    let saved = unsafe { dup(2) }
+    assert(saved >= 0)
+    defer { let _ = unsafe { close(saved) } }
+    assert_eq(unsafe { dup2(stderr_writer, 2) }, 2)
+    defer { let _ = unsafe { dup2(saved, 2) } }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     manager.spawn(|| {
         let end = monotonic_now_ns() + 8000000
         while monotonic_now_ns() < end {}
-    }) catch |_| { assert(false); return }
-    assert(manager.join(monotonic_now_ns() + 2000000000))
+    }) catch |_| { return false }
+    return manager.join(monotonic_now_ns() + 2000000000)
+}
+
+test "a non-yielding carrier slice emits a stall warning" {
+    let output = ByteBuffer.owned_with_capacity(1024) catch |_| { assert(false); return }
+    defer output.destroy()
+    let storage = output.as_mut_ptr()
+    assert_eq(unsafe { pipe(storage as *mut i32) }, 0)
+    let fds = unsafe { *(storage as *mut PipeEnds) }
+    defer { let _ = unsafe { close(fds.reader) } }
+    let joined = run_stalled_carrier(fds.writer)
+    assert_eq(unsafe { close(fds.writer) }, 0)
+    assert(joined)
+
+    let size = unsafe { read(fds.reader, storage, 1024) }
+    assert_msg(size > 0, "expected a stall warning on stderr")
+    output.set_len(size as i64)
+    let warning = output.to_str() catch |_| { assert(false); return }
+    let prefix = "keel: carrier stalled for "
+    let suffix = " ns; consider TaskMgr.offload_cpu\n"
+    assert(warning.len > prefix.len + suffix.len)
+    assert(warning[0..prefix.len] == prefix)
+    assert(warning[(warning.len - suffix.len)..warning.len] == suffix)
 }
 
 @align(64)
