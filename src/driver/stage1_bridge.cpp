@@ -66,9 +66,14 @@ keel_stage1_analyze_fn linked_analyzer() {
 #endif
 }
 
-keel_stage1_analyze_fn effective_analyzer() {
-    if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return registered;
-    return linked_analyzer();
+struct Analyzer {
+    keel_stage1_analyze_fn fn;
+    bool registered;
+};
+
+Analyzer effective_analyzer() {
+    if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return {registered, true};
+    return {linked_analyzer(), false};
 }
 
 class AnalyzerArena {
@@ -76,17 +81,21 @@ public:
     AnalyzerArena()
         : arena_(keel_chunk_mgr_create(std::numeric_limits<int64_t>::max())) {
         if (!arena_) throw std::bad_alloc();
+        keel_evidence_mem_push(&frame_, &cleanup_, arena_);
     }
 
-    ~AnalyzerArena() { keel_chunk_mgr_dispose(arena_); }
+    ~AnalyzerArena() {
+        keel_evidence_mem_pop(&frame_, &cleanup_);
+        keel_chunk_mgr_dispose(arena_);
+    }
 
     AnalyzerArena(const AnalyzerArena&) = delete;
     AnalyzerArena& operator=(const AnalyzerArena&) = delete;
 
-    keel_chunk_mgr_t* get() const { return arena_; }
-
 private:
     keel_chunk_mgr_t* arena_;
+    keel_evidence_frame_t frame_;
+    keel_cleanup_node_t cleanup_;
 };
 
 struct AnalyzerCall {
@@ -94,32 +103,35 @@ struct AnalyzerCall {
     const char* entry_path;
     int64_t overlay_handle;
     int64_t flags;
-    keel_chunk_mgr_t* arena;
     const char* json = nullptr;
     std::exception_ptr exception{};
 };
 
 int64_t invoke_analyzer(void* context) {
     auto& call = *static_cast<AnalyzerCall*>(context);
-    keel_mem_push(call.arena);
     try {
         call.json = call.analyzer(call.entry_path, call.overlay_handle, call.flags);
     } catch (...) {
         // Let the runtime finish removing its isolation frame before rethrowing.
         call.exception = std::current_exception();
     }
-    keel_mem_pop();
     return 0;
 }
 
-std::string analyzer_json(keel_stage1_analyze_fn analyzer, const char* entry_path,
+struct AnalyzerTrap {};
+
+void unwind_analyzer_trap() { throw AnalyzerTrap{}; }
+
+std::string analyzer_json(Analyzer analyzer, const char* entry_path,
                           int64_t overlay_handle, int64_t flags) {
-    if (!analyzer) return {};
-    // A trap unwinds the pushed scope inside the boundary. Keep the arena
-    // owner outside it so it also lives through the copy of successful JSON.
+    if (!analyzer.fn) return {};
+    // Keep the request scope active through callback unwinding and the JSON copy.
     AnalyzerArena arena;
-    AnalyzerCall call{analyzer, entry_path, overlay_handle, flags, arena.get()};
-    if (!keel_rt_isolate_call(invoke_analyzer, &call, nullptr, nullptr, nullptr, nullptr)) return {};
+    AnalyzerCall call{analyzer.fn, entry_path, overlay_handle, flags};
+    const bool ok = analyzer.registered
+        ? keel_rt_isolate_call_unwind(invoke_analyzer, &call, unwind_analyzer_trap)
+        : keel_rt_isolate_call(invoke_analyzer, &call, nullptr, nullptr, nullptr, nullptr);
+    if (!ok) return {};
     if (call.exception) std::rethrow_exception(call.exception);
     return call.json ? std::string(call.json) : std::string{};
 }
@@ -578,7 +590,7 @@ extern "C" const char* keel_host_analyze_with_stage1_json(const char* entry_path
     thread_local std::string result;
     result.clear();
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !entry_path) return "";
+    if (!analyzer.fn || !entry_path) return "";
     result = analyzer_json(analyzer, entry_path, overlay_handle, include_lints);
     return result.c_str();
 }
@@ -650,7 +662,7 @@ std::optional<Stage1CheckResult> check_with_stage1(const std::string& entry_path
                                                   bool include_lints,
                                                   bool collect_dependencies) {
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;
@@ -664,7 +676,7 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
                                                   const SourceOverlay* source,
                                                   bool include_lints) {
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return std::nullopt;
     std::optional<OverlayView> view;
     int64_t handle = 0;
     if (source && !source->empty()) {
@@ -678,7 +690,7 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
 std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
                                 bool include_lints) {
     const auto analyzer = effective_analyzer();
-    if (!analyzer || !has_stage1_analyzer() || entry_path.empty()) return {};
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return {};
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;

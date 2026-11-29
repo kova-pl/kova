@@ -143,6 +143,8 @@ typedef struct keel_isolation_frame {
     keel_trap_decide_fn decide;
     void* handler_ctx;
     keel_trap_info_t* trap_out;
+    keel_trap_unwind_fn unwind;
+    bool trapped;
     keel_trap_regs_t regs;
 #if defined(_WIN32)
     volatile bool recovering;
@@ -195,7 +197,7 @@ __attribute__((noinline))
 #endif
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
                          keel_trap_decide_fn decide, void* ctx, int64_t* volatile result_out,
-                         keel_trap_info_t* trap_out) {
+                         keel_trap_info_t* trap_out, keel_trap_unwind_fn unwind) {
     if (result_out) *result_out = 0;
     if (trap_out) *trap_out = (keel_trap_info_t){0};
     if (!fn) return true;
@@ -208,19 +210,24 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     frame.decide = decide;
     frame.handler_ctx = ctx;
     frame.trap_out = trap_out;
+    frame.unwind = unwind;
+    frame.trapped = false;
+    if (!unwind) {
 #if defined(_WIN32)
-    frame.recovering = false;
-    keel_trap_save_regs(&frame.regs);
-    /* After a restore, read only the recovery flag in the saved frame. */
-    if (frame.recovering) return false;
+        frame.recovering = false;
+        keel_trap_save_regs(&frame.regs);
+        /* After a restore, read only the recovery flag in the saved frame. */
+        if (frame.recovering) return false;
 #else
-    if (keel_trap_save_regs(&frame.regs)) return false;
+        if (keel_trap_save_regs(&frame.regs)) return false;
 #endif
+    }
     keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
     state->isolation_top = &frame;
     int64_t result = fn(arg);
     state->isolation_top = frame.prev;
     keel_cleanup_remove(&frame.cleanup_mark);
+    if (frame.trapped) return false;
     if (result_out) *result_out = result;
     return true;
 }
@@ -228,7 +235,12 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
 bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
                           keel_trap_decide_fn decide, void* decide_ctx,
                           int64_t* result_out, keel_trap_info_t* trap_out) {
-    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out);
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out, NULL);
+}
+
+bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind) {
+    if (!unwind) keel_rt_fatal_trap("missing trap unwind callback");
+    return isolate_call(fn, arg, NULL, NULL, NULL, NULL, NULL, unwind);
 }
 
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
@@ -236,7 +248,7 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
                              int64_t* volatile trapped_out) {
     if (trapped_out) *trapped_out = 0;
     int64_t result;
-    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL);
+    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL, NULL);
     if (!ok && trapped_out) *trapped_out = 1;
     return result;
 }
@@ -381,11 +393,17 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     keel_cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP);
     state->unwinding_trap = false;
     if (recover) {
-        state->isolation_top = target->prev;
-        keel_cleanup_pop(&target->cleanup_mark);
         keel_current_frame()->mem_mgr = target->mem_mgr;
         keel_task_restore_shield(target->shield);
         if (target->trap_out) *target->trap_out = info;
+        if (target->unwind) {
+            /* Keep the boundary installed while callback destructors run. */
+            target->trapped = true;
+            target->unwind();
+            keel_rt_fatal_trap("trap unwind callback returned");
+        }
+        state->isolation_top = target->prev;
+        keel_cleanup_pop(&target->cleanup_mark);
 #if defined(_WIN32)
         target->recovering = true;
 #endif
