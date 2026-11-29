@@ -289,6 +289,7 @@ typedef struct {
 
 typedef struct {
     bool send;
+    bool reserve;
     int64_t value;
     int64_t* out;
     uint64_t wait_order;
@@ -661,6 +662,10 @@ struct keel_mpmc_chan {
     keel_carrier_wait_queue_t send_queue;
     uint64_t wait_order;
     size_t capacity;
+    /* Permit-capable channels serialize admission and publication with source.gate.
+     * A permit holds capacity without occupying a FIFO position. */
+    bool permits;
+    size_t reserved;
     size_t ring_size;
     size_t mask;
     /* (position << 1) | closed */
@@ -700,13 +705,13 @@ static size_t chan_ring_size(size_t capacity) {
     return size;
 }
 
-static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
+static bool chan_publish(keel_mpmc_chan_t* ch, int64_t value, bool permitted) {
     size_t cur = atomic_load_explicit(&ch->enqueue_pos, memory_order_acquire);
     for (;;) {
-        if (cur & 1u) return false;
+        if ((cur & 1u) && !permitted) return false;
         size_t pos = cur >> 1;
         size_t dequeue = atomic_load_explicit(&ch->dequeue_pos, memory_order_acquire);
-        if (pos - dequeue >= ch->capacity) return false;
+        if (pos - dequeue >= (ch->capacity ? ch->capacity : 1)) return false;
         keel_mpmc_slot_t* slot = &ch->buffer[pos & ch->mask];
         size_t seq = atomic_load_explicit(&slot->seq, memory_order_seq_cst);
         intptr_t diff = (intptr_t)(seq - 2 * pos);
@@ -723,6 +728,15 @@ static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
             cur = atomic_load_explicit(&ch->enqueue_pos, memory_order_acquire);
         }
     }
+}
+
+static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
+    return chan_publish(ch, value, false);
+}
+
+static size_t chan_count(const keel_mpmc_chan_t* ch) {
+    return (atomic_load_explicit(&ch->enqueue_pos, memory_order_relaxed) >> 1) -
+           atomic_load_explicit(&ch->dequeue_pos, memory_order_relaxed);
 }
 
 static bool chan_pop(keel_mpmc_chan_t* ch, int64_t* out, size_t* empty_pos) {
@@ -802,7 +816,26 @@ static void chan_notify_opposite(keel_mpmc_chan_t* ch, bool sent) {
 static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
     keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
     channel_transfer_t* transfer = waiter->data;
-    if (ch->capacity) {
+    if (ch->permits) {
+        if (transfer->send && !chan_is_closed(ch)) {
+            size_t used = chan_count(ch) + ch->reserved;
+            if (transfer->reserve) {
+                size_t limit = ch->capacity;
+                /* A parked receiver gives a rendezvous channel one opportunity
+                 * to reserve. If it cancels, the committed value remains queued. */
+                if (!limit && ch->recv_queue.head) limit = 1;
+                if (used >= limit) return false;
+                ++ch->reserved;
+                return true;
+            }
+            if (used >= ch->capacity) return false;
+            return chan_push(ch, transfer->value);
+        }
+        if (!transfer->send) {
+            if (chan_pop(ch, transfer->out, NULL)) return true;
+            if (!chan_is_closed(ch) || ch->reserved) return false;
+        }
+    } else if (ch->capacity) {
         if (transfer->send) {
             if (chan_push(ch, transfer->value)) return true;
             if (!chan_is_closed(ch)) return false;
@@ -823,8 +856,8 @@ static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
     return true;
 }
 
-keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity) {
-    size_t ring_size = chan_ring_size(capacity);
+static keel_mpmc_chan_t* chan_create(size_t capacity, bool permits) {
+    size_t ring_size = chan_ring_size(permits && !capacity ? 1 : capacity);
     if (capacity && !ring_size) return NULL;
     if (ring_size > (SIZE_MAX - sizeof(keel_mpmc_chan_t)) / sizeof(keel_mpmc_slot_t)) {
         return NULL;
@@ -838,6 +871,7 @@ keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity) {
         return NULL;
     }
     ch->capacity = capacity;
+    ch->permits = permits;
     ch->ring_size = ring_size;
     ch->mask = ring_size ? ring_size - 1 : 0;
     atomic_init(&ch->enqueue_pos, 0);
@@ -849,7 +883,16 @@ keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity) {
     return ch;
 }
 
+keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity) {
+    return chan_create(capacity, false);
+}
+
+keel_mpmc_chan_t* keel_mpmc_chan_create_with_permits(size_t capacity) {
+    return chan_create(capacity, true);
+}
+
 void keel_mpmc_chan_close(keel_mpmc_chan_t* ch) {
+    if (ch->permits) keel_os_mutex_lock(&ch->source.gate);
     atomic_store_explicit(&ch->closed, true, memory_order_release);
     if (ch->capacity) {
         size_t cur = atomic_load_explicit(&ch->enqueue_pos, memory_order_acquire);
@@ -858,12 +901,13 @@ void keel_mpmc_chan_close(keel_mpmc_chan_t* ch) {
                                                       memory_order_acq_rel, memory_order_acquire)) {
         }
     }
-    keel_os_mutex_lock(&ch->source.gate);
+    if (!ch->permits) keel_os_mutex_lock(&ch->source.gate);
     chan_pump_unlock(ch);
 }
 
 void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
     if (!ch) return;
+    if (ch->reserved) keel_trap("channel destroyed with an outstanding send permit");
     keel_os_mutex_destroy(&ch->source.gate);
     chan_free(ch);
 }
@@ -926,11 +970,13 @@ static bool channel_rendezvous_locked(sync_waiter_t* waiter, const sync_limits_t
     const keel_mpmc_chan_t* ch = waiter->owner;
     if (atomic_load_explicit(&ch->closed, memory_order_acquire)) return false;
     const channel_transfer_t* transfer = waiter->data;
+    if (transfer->reserve || (ch->permits && chan_count(ch))) return false;
     const keel_carrier_wait_queue_t* opposite = transfer->send ? &ch->recv_queue : &ch->send_queue;
     for (keel_carrier_wait_node_t* node = opposite->head; node;) {
         sync_waiter_t* peer = node->owner_ctx;
         node = node->next;
-        if (channel_pair_locked(waiter, peer, limits, wakes)) return true;
+        if (!((channel_transfer_t*)peer->data)->reserve &&
+            channel_pair_locked(waiter, peer, limits, wakes)) return true;
     }
     return false;
 }
@@ -1016,7 +1062,7 @@ static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
                                               const sync_limits_t* limits, size_t* arm) {
     sync_source_t* source = waiter->source;
     keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
-    if (ch->capacity) {
+    if (ch->capacity && !ch->permits) {
         /* Buffered transfers never need source.gate on the hot path. A waiter
          * that loses this attempt registers and re-checks under the gate. */
         keel_wait_outcome_t outcome = sync_interrupted(limits, arm);
@@ -1037,14 +1083,15 @@ static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
     }
     keel_carrier_waker_t wakes[2];
     keel_os_mutex_lock(&source->gate);
-    if (channel_rendezvous_locked(waiter, limits, wakes)) {
+    if (!ch->capacity && channel_rendezvous_locked(waiter, limits, wakes)) {
         keel_os_mutex_unlock(&source->gate);
         sync_notify(wakes[1]);
         *arm = waiter->arm;
         return KEEL_WAIT_COMPLETED;
     }
     keel_wait_outcome_t outcome = sync_try_commit(waiter, limits, arm);
-    keel_os_mutex_unlock(&source->gate);
+    if (ch->permits && outcome == KEEL_WAIT_COMPLETED) chan_pump_unlock(ch);
+    else keel_os_mutex_unlock(&source->gate);
     return outcome;
 }
 
@@ -1055,6 +1102,11 @@ static void channel_register(sync_waiter_t* waiter) {
     sync_source_t* source = &ch->source;
     keel_os_mutex_lock(&source->gate);
     transfer->wait_order = ch->wait_order++;
+    if (ch->permits && ch->capacity) {
+        keel_carrier_wait_queue_push(queue, waiter->node);
+        chan_pump_unlock(ch);
+        return;
+    }
     if (ch->capacity) {
         /* Publish waiter presence under the gate, then re-check the ring from
          * the same critical section that a waker uses to drain the queue. */
@@ -1081,7 +1133,8 @@ static void channel_register(sync_waiter_t* waiter) {
         sync_notify(wakes[1]);
     } else {
         keel_carrier_waker_t notification = sync_register_ready_locked(waiter, queue);
-        keel_os_mutex_unlock(&source->gate);
+        if (ch->permits) chan_pump_unlock(ch);
+        else keel_os_mutex_unlock(&source->gate);
         if (notification.target) sync_notify(notification);
     }
 }
@@ -1130,7 +1183,7 @@ bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value) {
 }
 
 bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out) {
-    if (!ch->capacity) return channel_try(ch, &(channel_transfer_t){.out = out});
+    if (!ch->capacity || ch->permits) return channel_try(ch, &(channel_transfer_t){.out = out});
     if (!chan_pop(ch, out, NULL)) return false;
     chan_notify_opposite(ch, false);
     return true;
@@ -1146,6 +1199,23 @@ static keel_wait_status_t channel_wait(keel_mpmc_chan_t* ch, channel_transfer_t*
     keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm);
     return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
          : sync_wait_blocking(&waiter, limits, channel_register, false, transfer);
+}
+
+keel_wait_status_t keel_mpmc_chan_reserve_wait(keel_mpmc_chan_t* ch,
+                                             keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    if (!ch->permits) return KEEL_SYNC_WAIT_INIT_FAILED;
+    channel_transfer_t transfer = {.send = true, .reserve = true};
+    return channel_wait(ch, &transfer, cancel, deadline_ns);
+}
+
+void keel_mpmc_chan_finish_permit(keel_mpmc_chan_t* ch, bool send, int64_t value) {
+    keel_os_mutex_lock(&ch->source.gate);
+    --ch->reserved;
+    if (send && !chan_publish(ch, value, true)) {
+        keel_os_mutex_unlock(&ch->source.gate);
+        keel_rt_fatal_trap("channel send permit lost its reserved capacity");
+    }
+    chan_pump_unlock(ch);
 }
 
 keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,

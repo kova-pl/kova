@@ -450,6 +450,59 @@ static void unshare_sync_handle(int64_t handle, int64_t kind) {
     free(share);
 }
 
+typedef struct {
+    keel_mpmc_chan_t* channel;
+    void* box;
+    int64_t word;
+} abi_send_permit_t;
+
+int64_t keel_sync_chan_create_with_permits(int64_t capacity) {
+    if (!fits_size(capacity)) return 0;
+    return (int64_t)(intptr_t)keel_mpmc_chan_create_with_permits((size_t)capacity);
+}
+
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size, int64_t out) {
+    if (!channel || !out || !fits_size(size)) return KEEL_SYNC_WAIT_INIT_FAILED;
+    abi_send_permit_t* permit = calloc(1, sizeof(*permit));
+    if (!permit) return KEEL_SYNC_WAIT_INIT_FAILED;
+    if (size > 8) {
+        permit->box = malloc((size_t)size);
+        if (!permit->box) {
+            free(permit);
+            return KEEL_SYNC_WAIT_INIT_FAILED;
+        }
+    }
+    permit->channel = (keel_mpmc_chan_t*)(intptr_t)channel;
+    keel_wait_status_t status = keel_mpmc_chan_reserve_wait(
+        permit->channel, keel_task_ambient_cancel(), deadline_ns);
+    if (status == KEEL_WAIT_OK) {
+        *(int64_t*)(intptr_t)out = (int64_t)(intptr_t)permit;
+    } else {
+        free(permit->box);
+        free(permit);
+    }
+    return status;
+}
+
+int64_t keel_sync_permit_storage(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    return (int64_t)(intptr_t)(permit->box ? permit->box : &permit->word);
+}
+
+void keel_sync_permit_send(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    int64_t value = permit->box ? (int64_t)(intptr_t)permit->box : permit->word;
+    keel_mpmc_chan_finish_permit(permit->channel, true, value);
+    free(permit);
+}
+
+void keel_sync_permit_abort(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    keel_mpmc_chan_finish_permit(permit->channel, false, 0);
+    free(permit->box);
+    free(permit);
+}
+
 int64_t keel_sync_chan_send(int64_t channel, int64_t value) {
     if (!channel) return KEEL_SYNC_WAIT_INIT_FAILED;
     return keel_mpmc_chan_send_wait((keel_mpmc_chan_t*)(intptr_t)channel, value, keel_task_ambient_cancel(), 0);

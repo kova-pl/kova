@@ -106,6 +106,10 @@ enum {
 typedef struct keel_mpmc_chan keel_mpmc_chan_t;
 /* A zero-capacity channel transfers directly between a sender and receiver. */
 keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity);
+keel_mpmc_chan_t* keel_mpmc_chan_create_with_permits(size_t capacity);
+keel_wait_status_t keel_mpmc_chan_reserve_wait(keel_mpmc_chan_t* ch,
+                                             keel_cancel_state_t* cancel, int64_t deadline_ns);
+void keel_mpmc_chan_finish_permit(keel_mpmc_chan_t* ch, bool send, int64_t value);
 /* Close wakes waiters. Destroy requires all callers to have returned. */
 void keel_mpmc_chan_close(keel_mpmc_chan_t* ch);
 void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch);
