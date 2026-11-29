@@ -19,33 +19,37 @@ const FRAME_LEN: i64 = 52
         2, 0, 0, 0, 255, 1, 2, 3, 0, 0, 0, 0]
 }
 
-@no_alloc fn verify_valid() -> void {
+fn verify_valid() -> void {
     let descriptions = fields()
     let schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: descriptions[0..3] }
     let mut data = packet()
     let checked = verify_slice(data[0..FRAME_LEN], schema) catch { assert_eq(0, 1); return }
-    assert_eq(checked.len, FRAME_LEN)
-    let label = field_bytes(checked, schema, 0) orelse { assert_eq(0, 1); return }
-    assert_eq(label.len, 11)
+    defer checked.destroy()
+    assert_eq(checked.len(), FRAME_LEN)
+    let label = field_bytes(checked, 0) orelse { assert_eq(0, 1); return }
+    assert_eq(label.len(), 11)
     assert_eq(label[1] as i64, 0)
     assert_eq(label[10] as i64, 128)
-    let tag = field_bytes(checked, schema, 1) orelse { assert_eq(0, 1); return }
-    assert_eq(tag.len, 1)
+    let tag = field_bytes(checked, 1) orelse { assert_eq(0, 1); return }
+    assert_eq(tag.len(), 1)
     assert_eq(tag[0] as i64, 2)
-    let payload = field_bytes(checked, schema, 2) orelse { assert_eq(0, 1); return }
-    assert_eq(payload.len, 4)
+    let payload = field_bytes(checked, 2) orelse { assert_eq(0, 1); return }
+    assert_eq(payload.len(), 4)
     assert_eq(payload[0] as i64, 255)
-    // The span aliases the checked source. Change an opaque byte, which has
-    // no effect on the structural validation of this fixture.
-    data[48] = 254
-    assert_eq(payload[0] as i64, 254)
-    if let Some(_) = field_bytes(checked, schema, -1) { assert_eq(0, 1) }
-    if let Some(_) = field_bytes(checked, schema, 3) { assert_eq(0, 1) }
+    // Mutate a source tag and its table entry after verification.
+    data[44] = 255
+    data[16] = 48
+    assert_eq(tag[0] as i64, 2)
+    let sealed_tag = field_bytes(checked, 1) orelse { assert_eq(0, 1); return }
+    assert_eq(sealed_tag[0] as i64, 2)
+    if let Some(_) = field_bytes(checked, -1) { assert_eq(0, 1) }
+    if let Some(_) = field_bytes(checked, 3) { assert_eq(0, 1) }
 
     let empty_fields: [0]FieldSpec = []
     let header_only = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: empty_fields[0..0] }
     let header = verify_slice(data[0..8], header_only) catch { assert_eq(0, 1); return }
-    assert_eq(header.len, 8)
+    defer header.destroy()
+    assert_eq(header.len(), 8)
 
     let empty_label_fields: [3]FieldSpec = [descriptions[0],
         FieldSpec { kind: FieldKind.EnumU8(256), alignment: 4, min_len: 1, max_len: 1 }, descriptions[2]]
@@ -54,24 +58,29 @@ const FRAME_LEN: i64 = 52
     empty_label_frame[12] = 0
     empty_label_frame[44] = 255
     let empty_label_view = verify_slice(empty_label_frame[0..FRAME_LEN], empty_label_schema) catch { assert_eq(0, 1); return }
-    let empty_label = field_bytes(empty_label_view, empty_label_schema, 0) orelse { assert_eq(0, 1); return }
-    assert_eq(empty_label.len, 0)
+    defer empty_label_view.destroy()
+    let empty_label = field_bytes(empty_label_view, 0) orelse { assert_eq(0, 1); return }
+    assert_eq(empty_label.len(), 0)
 
     let mut enclosing: [56]u8 = [0 as u8; 56]
     let mut i = 0
     while i < FRAME_LEN {
-        enclosing[i + 4] = data[i]
+        enclosing[i + 4] = checked[i]
         i += 1
     }
     let embedded = verify_range(enclosing[0..56], 4, FRAME_LEN, schema) catch { assert_eq(0, 1); return }
-    assert_eq(embedded.len, FRAME_LEN)
+    defer embedded.destroy()
+    assert_eq(embedded.len(), FRAME_LEN)
     assert_eq(embedded[0] as i64, 75)
 }
 
-@no_alloc fn expect_error(result: Result[WireSliceView, WireErr], expected: WireErr) -> void {
+fn expect_error(result: Result[WireSliceView, WireErr], expected: WireErr) -> void {
     match result {
         Err(actual) => assert_eq(error_code(actual), error_code(expected)),
-        Ok(_) => assert_eq(0, 1),
+        Ok(view) => {
+            view.destroy()
+            assert_eq(0, 1)
+        },
     }
 }
 
@@ -86,10 +95,11 @@ const FRAME_LEN: i64 = 52
         WireErr.InvalidLength => 7,
         WireErr.InvalidUtf8 => 8,
         WireErr.InvalidEnumTag => 9,
+        WireErr.OutOfMemory => 10,
     }
 }
 
-@no_alloc fn reject_corruption() -> void {
+fn reject_corruption() -> void {
     let mut descriptions = fields()
     let schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: descriptions[0..3] }
     let good = packet()
@@ -108,6 +118,7 @@ const FRAME_LEN: i64 = 52
     expect_error(verify_slice(good[0..FRAME_LEN + 1], schema), WireErr.InvalidLength)
     expect_error(verify_range(good[0..56], -1, FRAME_LEN, schema), WireErr.OutOfBounds)
     expect_error(verify_range(good[0..56], 4, 9223372036854775807, schema), WireErr.OutOfBounds)
+    expect_error(verify_range(good[0..56], 0, -1, schema), WireErr.OutOfBounds)
 
     let mut shifted: [56]u8 = [0 as u8; 56]
     let mut i = 0
@@ -152,9 +163,20 @@ const FRAME_LEN: i64 = 52
     descriptions = fields()
     descriptions[1].kind = FieldKind.EnumU8(257)
     expect_error(verify_slice(good[0..FRAME_LEN], schema), WireErr.InvalidSchema)
+
+    let mut reversed_bounds: [3]FieldSpec = fields()
+    reversed_bounds[0].min_len = 5
+    reversed_bounds[0].max_len = 4
+    let reversed_schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: reversed_bounds[0..3] }
+    expect_error(verify_slice(good[0..FRAME_LEN], reversed_schema), WireErr.InvalidSchema)
+
+    let mut zero_tags: [3]FieldSpec = fields()
+    zero_tags[1].kind = FieldKind.EnumU8(0)
+    let zero_tag_schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: zero_tags[0..3] }
+    expect_error(verify_slice(good[0..FRAME_LEN], zero_tag_schema), WireErr.InvalidSchema)
 }
 
-@no_alloc fn reject_invalid_utf8() -> void {
+fn reject_invalid_utf8() -> void {
     let descriptions = fields()
     let schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: descriptions[0..3] }
     let malformed: [8][4]u8 = [[128, 65, 65, 65], [192, 128, 65, 65], [224, 159, 191, 65],
@@ -175,7 +197,7 @@ const FRAME_LEN: i64 = 52
     expect_error(verify_slice(truncated[0..FRAME_LEN], schema), WireErr.InvalidUtf8)
 }
 
-@no_alloc fn fuzz_frames() -> void {
+fn fuzz_frames() -> void {
     let descriptions = fields()
     let schema = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: descriptions[0..3] }
     let good = packet()
@@ -190,16 +212,17 @@ const FRAME_LEN: i64 = 52
         data[position] = value
         match verify_slice(data[0..length], schema) {
             Ok(view) => {
+                defer view.destroy()
                 assert_eq(length, FRAME_LEN)
-                assert_eq(view.len, FRAME_LEN)
+                assert_eq(view.len(), FRAME_LEN)
                 // Every byte in the stamp must match, regardless of the payload.
                 let mut j = 0
                 while j < 8 {
                     assert_eq(view[j] as i64, good[j] as i64)
                     j += 1
                 }
-                let tag = field_bytes(view, schema, 1) orelse { assert_eq(0, 1); return }
-                assert_eq(tag.len, 1)
+                let tag = field_bytes(view, 1) orelse { assert_eq(0, 1); return }
+                assert_eq(tag.len(), 1)
                 assert_eq(if tag[0] < 3 { 1 } else { 0 }, 1)
             },
             Err(_) => {
@@ -220,7 +243,7 @@ fn main() -> void {
     fuzz_frames()
 }
 
-test "validated wire frame and zero-copy field spans" { verify_valid() }
+test "sealed wire frame and read-only field spans" { verify_valid() }
 test "wire header, bounds, alignment, length and tag errors" { reject_corruption() }
 test "malformed UTF-8 wire fields" { reject_invalid_utf8() }
 test "seeded wire frame mutations" { fuzz_frames() }

@@ -5,6 +5,8 @@
 
 package std.bytes.wire
 
+import std.bytes.{ByteBuffer, Bytes}
+
 pub const HEADER_LEN: i64 = 8
 const ENTRY_LEN: i64 = 8
 
@@ -18,6 +20,7 @@ pub enum WireErr {
     InvalidLength,
     InvalidUtf8,
     InvalidEnumTag,
+    OutOfMemory,
 }
 
 pub enum FieldKind {
@@ -42,41 +45,91 @@ pub struct FieldSpec {
     pub fields: []FieldSpec,
 }
 
-// The successful result is a read-only borrow of the original frame.
-// Keep the input alive and unchanged while the result is in use.
-pub type WireSliceView = []u8
-
-// Pass the same schema used to verify the frame. The returned span borrows
-// the frame and can be used while its source stays alive and unchanged.
-@no_alloc pub fn field_bytes(frame: WireSliceView, schema: SchemaSpec, index: i64) -> Option[[]u8] {
-    let count = schema.fields.len
-    if frame.len < HEADER_LEN || count > (frame.len - HEADER_LEN) / ENTRY_LEN || index < 0 || index >= count {
-        return None
-    }
-    let entry = HEADER_LEN + index * ENTRY_LEN
-    let start = read_u32(frame, entry) as i64
-    let length = read_u32(frame, entry + 4) as i64
-    let table_end = HEADER_LEN + count * ENTRY_LEN
-    if start < table_end || start > frame.len || length > frame.len - start { return None }
-    return Some(frame[start..start + length])
+// Owns a sealed copy of a verified frame. Field spans borrow that copy.
+// Destroy the view once, after the last use of the view and its fields.
+pub struct WireSliceView {
+    frame: ByteBuffer,
+    field_count: i64,
 }
 
-// Offsets are checked in wire coordinates. Byte loads work at any native
-// address and the view exposes byte slices.
-@no_alloc pub fn verify_slice(input: []u8, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
+// A read-only span that lives as long as its originating WireSliceView.
+pub struct WireField {
+    frame: ByteBuffer,
+    start: i64,
+    length: i64,
+}
+
+impl WireField {
+    pub fn len(self) -> i64 { return self.length }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        if index < 0 || index >= self.length { return None }
+        return self.frame.at(self.start + index)
+    }
+
+    pub fn index_get(self, index: i64) -> u8 {
+        match self.at(index) {
+            Some(value) => { return value },
+            None => { assert_eq(0, 1) },
+        }
+        return 0
+    }
+}
+
+impl WireSliceView {
+    pub fn len(self) -> i64 { return self.frame.len() }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        return self.frame.at(index)
+    }
+
+    pub fn index_get(self, index: i64) -> u8 {
+        match self.at(index) {
+            Some(value) => { return value },
+            None => { assert_eq(0, 1) },
+        }
+        return 0
+    }
+
+    // Release the sealed frame. Destroy it once, after the last field use.
+    pub fn destroy(self) -> void {
+        self.frame.destroy()
+    }
+}
+
+// Field indices belong to the schema used to verify this frame.
+pub fn field_bytes(frame: WireSliceView, index: i64) -> Option[WireField] {
+    if index < 0 || index >= frame.field_count { return None }
+    let entry = HEADER_LEN + index * ENTRY_LEN
+    let start = read_u32(frame.frame, entry) as i64
+    let length = read_u32(frame.frame, entry + 4) as i64
+    return Some(WireField { frame: frame.frame, start: start, length: length })
+}
+
+// Validate the same copy that the view serves to callers.
+pub fn verify_slice(input: []u8, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
     if input.len < HEADER_LEN { return Err(WireErr.TruncatedHeader) }
+    let sealed = seal_frame(input) orelse { return Err(WireErr.OutOfMemory) }
+    verify_frame(sealed, schema) catch |error| {
+        sealed.destroy()
+        return Err(error)
+    }
+    return Ok(WireSliceView { frame: sealed, field_count: schema.fields.len })
+}
+
+fn verify_frame(input: ByteBuffer, schema: SchemaSpec) -> Result[void, WireErr] {
     if read_u32(input, 0) != schema.magic { return Err(WireErr.BadMagic) }
     if read_u32(input, 4) != schema.schema_hash { return Err(WireErr.SchemaMismatch) }
-
+    let size = input.len()
     let count = schema.fields.len
-    if count > (input.len - HEADER_LEN) / ENTRY_LEN { return Err(WireErr.OutOfBounds) }
+    if count > (size - HEADER_LEN) / ENTRY_LEN { return Err(WireErr.OutOfBounds) }
     let mut previous_end = HEADER_LEN + count * ENTRY_LEN
     let mut index = 0
     while index < count {
         let entry = HEADER_LEN + index * ENTRY_LEN
         let start = read_u32(input, entry) as i64
         let length = read_u32(input, entry + 4) as i64
-        if start < previous_end || start > input.len || length > input.len - start {
+        if start < previous_end || start > size || length > size - start {
             return Err(WireErr.OutOfBounds)
         }
         let spec = schema.fields[index]
@@ -97,19 +150,20 @@ pub type WireSliceView = []u8
             FieldKind.EnumU8(tags) => {
                 if tags < 1 || tags > 256 { return Err(WireErr.InvalidSchema) }
                 if length != 1 { return Err(WireErr.InvalidLength) }
-                if (input[start] as u16) >= tags { return Err(WireErr.InvalidEnumTag) }
+                let tag = input.at(start) orelse { return Err(WireErr.OutOfBounds) }
+                if (tag as u16) >= tags { return Err(WireErr.InvalidEnumTag) }
             },
         }
         previous_end = end
         index += 1
     }
-    if previous_end != input.len { return Err(WireErr.InvalidLength) }
-    return Ok(input)
+    if previous_end != size { return Err(WireErr.InvalidLength) }
+    return Ok(void)
 }
 
 // Verify a frame embedded in a larger byte region. Its header starts at a
 // four-byte boundary relative to the region; field offsets are frame-relative.
-@no_alloc pub fn verify_range(input: []u8, start: i64, length: i64, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
+pub fn verify_range(input: []u8, start: i64, length: i64, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
     if start < 0 || length < 0 || start > input.len || length > input.len - start {
         return Err(WireErr.OutOfBounds)
     }
@@ -117,15 +171,38 @@ pub type WireSliceView = []u8
     return verify_slice(input[start..start + length], schema)
 }
 
-@no_alloc fn read_u32(input: []u8, start: i64) -> u32 {
-    return (input[start] as u32) | ((input[start + 1] as u32) << 8) |
-        ((input[start + 2] as u32) << 16) | ((input[start + 3] as u32) << 24)
+fn seal_frame(input: []u8) -> Option[ByteBuffer] {
+    let sealed = match Bytes.owned_with_capacity(input.len) {
+        Ok(value) => value,
+        Err(_) => { return None },
+    }
+    let mut i = 0
+    while i < input.len {
+        match sealed.push_byte(input[i]) {
+            Ok(_) => {},
+            Err(_) => {
+                sealed.destroy()
+                return None
+            },
+        }
+        i += 1
+    }
+    return Some(sealed)
 }
 
-@no_alloc fn valid_utf8(input: []u8, start: i64, end: i64) -> bool {
+// Callers have already checked the bounds of the header or table entry.
+fn read_u32(input: ByteBuffer, start: i64) -> u32 {
+    let b0 = (input.at(start) orelse 0) as u32
+    let b1 = (input.at(start + 1) orelse 0) as u32
+    let b2 = (input.at(start + 2) orelse 0) as u32
+    let b3 = (input.at(start + 3) orelse 0) as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn valid_utf8(input: ByteBuffer, start: i64, end: i64) -> bool {
     let mut i = start
     while i < end {
-        let first = input[i] as i64
+        let first = (input.at(i) orelse { return false }) as i64
         if first < 128 {
             i += 1
             continue
@@ -136,7 +213,7 @@ pub type WireSliceView = []u8
         let mut code = first & (127 >> width)
         let mut j = 1
         while j < width {
-            let byte = input[i + j] as i64
+            let byte = (input.at(i + j) orelse { return false }) as i64
             if byte < 128 || byte > 191 { return false }
             code = code * 64 + byte - 128
             j += 1
