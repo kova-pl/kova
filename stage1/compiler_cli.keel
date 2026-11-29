@@ -781,7 +781,9 @@ struct CompilerProjectScope {
 fn visit_compiler_project(address: i64, handle: i64) -> i64 {
     let scope = unsafe { ptr_load[CompilerProjectScope](address, 0) }
     let visit = scope.visit
-    return visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, svec_get(scope.fields, 0)))
+    let message = svec_get(scope.fields, 0)
+    let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
+    return visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, error))
 }
 
 fn with_compiler_project(command: String, opts: CliOptions, root: String, visit: fn(CompilerProject) -> i64) -> i64 {
@@ -790,6 +792,15 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     let location = compiler_project_location(opts.input, root)
     if location.error != "" {
         return visit(read_compiler_project(0, fields, inputs, 0, location.error))
+    }
+    // Standalone checks have no build script, dependency overlays, or native
+    // artifacts. Cache settings are only needed when reporting timings or
+    // honoring explicit configuration.
+    if command == "check" && location.root == "" && opts.wasm_chunks == "single" &&
+        !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" &&
+        build_env("KEEL_IO_PROFILE") == "" && !build_path_has_kind(build_path(path_dirname(location.input), "zones.keel"), 1) {
+        let error = if svec_push(inputs, location.input) < 0 { "cannot allocate project information" } else { "" }
+        return visit(read_compiler_project(0, fields, inputs, 0, error))
     }
     let layout = if location.directory && !opts.eject {
         compiler_default_project_layout(location.root, command == "test")
@@ -816,8 +827,7 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     }
 }
 
-fn read_compiler_project(handle: i64, fields: i64, inputs: i64, publication: i64, message: String) -> CompilerProject {
-    let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
+fn read_compiler_project(handle: i64, fields: i64, inputs: i64, publication: i64, error: String) -> CompilerProject {
     let bases = svec_new()
     let overlays = svec_new()
     let dependencies = svec_new()
@@ -1561,8 +1571,7 @@ fn dispatch_compiler(argc: i64, command: String, first: i64) -> i64 {
 
 fn compile_project(command: String, opts: CliOptions, resolved: CompilerProject, timings: i64,
                    report: Option[Vec[CompilerCacheTimings]]) -> i64 {
-    let project = resolved.source.handle
-    if project == 0 {
+    if resolved.error != "" {
         if opts.help { return 0 }
         let error = resolved.error
         if opts.emit_sema_json || opts.json_diagnostics {
