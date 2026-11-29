@@ -1059,6 +1059,21 @@ fn send_test_frame(raw: TcpStream, frame: Frame, limit: i64) -> Result[void, Rpc
     return Ok(void)
 }
 
+fn test_client_stale_frames() -> Result[void, RpcError] {
+    let (stream, mut peer) = try loopback_pair()
+    defer peer.close()
+    let limit = 128
+    let client = try RpcClient.from_stream(stream, RpcConfig.new(limit, 1))
+    defer client.destroy()
+    try send_test_frame(peer, Frame.new(MsgKind.Response, 91, 0, bytes_of("stale")), limit)
+    try send_test_frame(peer, try Frame.cancel(92, rpc_error_code(RpcError.Canceled)), limit)
+    try send_test_frame(peer, try Frame.error(93, RpcError.HandlerFailed), limit)
+    try send_test_frame(peer, Frame.new(MsgKind.Close, 0, 0, bytes_of("")), limit)
+    require("client dispatches every frame before Close", wait_client_closed(client, 1000))
+    require("client counts each unmatched Response, Cancel and Error", client.stale_frames() == 3)
+    return Ok(void)
+}
+
 fn test_clean_half_close_drains_replies() -> Result[void, RpcError] {
     let (mut raw, stream) = try loopback_pair()
     defer raw.close()
@@ -1291,5 +1306,6 @@ fn main() {
         require("clean half-close fixture", false)
     }
     test_duplicate_and_unknown_ids()
+    test_client_stale_frames() catch |_| { require("client stale-frame fixture", false) }
     println("DWU 124 RPC core PASS")
 }
