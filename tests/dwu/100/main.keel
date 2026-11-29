@@ -43,6 +43,9 @@ const SCENARIO_RETURN_IMMEDIATE: i64 = 10
 const SCENARIO_ZERO_DEADLINE: i64 = 11
 const SCENARIO_DISABLED_PROBE: i64 = 12
 const SCENARIO_REMAINING_SATURATES: i64 = 13
+const SCENARIO_SHIELDED_REASON: i64 = 14
+
+const SHIELDED_REASON: i64 = 91
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -68,6 +71,15 @@ fn canceling_now() -> i64 {
             }
         }
         return if call == 0 { 100 } else { 150 }
+    }
+    return 100
+}
+
+fn mutex_clock_now() -> i64 {
+    if let Some(calls) = context.get(CLOCK_CALLS) {
+        let call = calls.get()
+        calls.set(call + 1)
+        return 100 + call
     }
     return 100
 }
@@ -179,6 +191,23 @@ fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
     } else if scenario == SCENARIO_REMAINING_SATURATES {
         require("remaining saturates", req.remaining_ns() == 9223372036854775807)
         require("remaining token open", !req.token().is_canceled())
+    } else if scenario == SCENARIO_SHIELDED_REASON {
+        let _ = req.cancel(SHIELDED_REASON)
+        if let Some(calls) = context.get(CLOCK_CALLS) {
+            let before = calls.get()
+            with_cancel_shield[void](0, move || {
+                require(
+                    "shielded reason probe",
+                    req.canceled_reason() == Some(SHIELDED_REASON),
+                )
+                require("shielded reason canceled", req.is_canceled())
+            },
+            )
+            let after = calls.get()
+            require("shielded reason skips clock", after == before)
+        } else {
+            require("shielded reason clock", false)
+        }
     }
     return Ok(HttpResponse.text(200, "handler-ok"))
 }
@@ -541,6 +570,32 @@ fn test_handler_sample_precedes_cancellation() -> void {
     }
 }
 
+fn test_shielded_reason_skips_clock() -> void {
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(mutex_clock_now))
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let outcome = with (
+        SCENARIO: SCENARIO_SHIELDED_REASON,
+        INVOCATIONS: invocations,
+        CLEANUPS: cleanups,
+        CALLER: caller,
+        CLOCK_CALLS: calls,
+    ) {
+        middleware.handle_cancelable(request("/shielded-reason"), caller, scenario_handler)
+    }
+    expect_canceled(outcome, SHIELDED_REASON)
+    require("shielded reason invoked", invocations.get() == 1)
+    require("shielded reason cleanup", cleanups.get() == 1)
+    require("shielded reason caller open", !caller.is_canceled())
+}
+
 fn test_ambient_cancellation() -> void {
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -769,6 +824,7 @@ fn main() -> i64 {
     test_cancellation()
     test_final_sample_precedes_cancellation()
     test_handler_sample_precedes_cancellation()
+    test_shielded_reason_skips_clock()
     test_ambient_cancellation()
     test_handler_outcomes()
     test_zero_deadline_active()
