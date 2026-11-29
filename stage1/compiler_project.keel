@@ -123,6 +123,19 @@ fn compiler_mount_dependency(project: SourceProject, origins: i64, alias: String
     return true
 }
 
+fn compiler_global_package_cache() -> String {
+    let explicit = build_env("KEEL_GLOBAL_CACHE_DIR")
+    if explicit != "" { return explicit }
+    let os = build_native_os()
+    let xdg = build_env("XDG_CACHE_HOME")
+    if os == "linux" && xdg != "" { return build_path(xdg, "keel") }
+    let appdata = build_env("LOCALAPPDATA")
+    if os == "windows" && appdata != "" { return build_path(appdata, "keel/cache") }
+    let home = build_env("HOME")
+    if os != "windows" && home != "" { return build_path(home, ".cache/keel") }
+    return ""
+}
+
 fn compiler_check_sources(root: String, local_cache: String, manifest: BuildDocument) -> Option[SourceProject] {
     let data = manifest.data
     let deps = build_field(data, manifest.root, "deps")
@@ -140,14 +153,27 @@ fn compiler_check_sources(root: String, local_cache: String, manifest: BuildDocu
     let mut i = 0
     while i < ivec_len(entries) {
         let entry = ivec_get(entries, i)
+        let url = build_field_text(prior.data, entry, "url")
+        let git = str_starts_with(url, "git+https://") || str_starts_with(url, "git+file://")
         if !build_keel_package_name(build_field_text(prior.data, entry, "name")) ||
-            !str_starts_with(build_field_text(prior.data, entry, "url"), "path:") ||
+            (!str_starts_with(url, "path:") && !git) ||
+            (git && str_len(build_field_text(prior.data, entry, "rev")) != 40) ||
             build_field(prior.data, entry, "fingerprint") != 0 { return None }
         i += 1
     }
     let mounts = svec_new()
     if mounts == 0 { return None }
-    let state = BuildFetchState { root: root, cache: "", global: false,
+    let local_override = build_env("KEEL_CACHE_DIR")
+    let global = build_env("KEEL_GLOBAL_CACHE_DIR") != "" ||
+        (local_override == "" && build_env_enabled(build_env("KEEL_GLOBAL_CACHE")))
+    let cache = if global {
+        let configured = compiler_global_package_cache()
+        if configured == "" { return None }
+        build_weakly_canonical(build_path(build_realpath("."), configured))
+    } else {
+        build_normal_path(build_path(root, if local_override == "" { ".keel-cache" } else { local_override }))
+    }
+    let state = BuildFetchState { root: root, cache: cache, global: global,
         policy: BuildFetchPolicy { offline: true, cold_start: false, update: false }, tidy: false, prior: prior,
         active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(),
         versions: svec_new(), roots: svec_new(), records: 0, compiler_mounts: mounts }

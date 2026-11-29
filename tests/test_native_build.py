@@ -58,6 +58,42 @@ def test_check_locked_dependencies(work, env):
     assert "missing or invalid package name" in invalid.stderr
 
 
+def test_check_locked_git_dependency(work, env):
+    if not shutil.which("git", path=env.get("PATH")):
+        return
+    repository = work / "git-library"
+    write(repository / "keel.mod", '.{name: "git_library", version: "1.2.3"}\n')
+    write(repository / "src/lib.keel", "pub fn answer() -> i64 { return 42 }\n")
+    write(repository / "README", "The lock digest covers the entire checkout.\n")
+    run(["git", "init", "-q"], repository, env)
+    run(["git", "add", "."], repository, env)
+    run(["git", "-c", "user.name=Keel", "-c", "user.email=keel@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], repository, env)
+    revision = run(["git", "rev-parse", "HEAD"], repository, env).stdout.strip()
+
+    app = work / "git-app"
+    write(app / "keel.mod", '.{name: "app", deps: .{util: .{package: "git_library", '
+          f'git: "../git-library", rev: "{revision[:12]}"}}}}}}\n')
+    write(app / "src/main.keel", "import util.{answer}\nfn main() -> i64 { return answer() }\n")
+    local = work / "git-cache"
+    global_cache = work / "git-global-cache"
+    env = {**env, "KEEL_IO_PROFILE": "", "KEEL_CACHE_DIR": str(local)}
+    for cache in ("", str(global_cache)):
+        selected = {**env, "KEEL_GLOBAL_CACHE_DIR": cache}
+        run([compiler, "fetch", app], work, selected)
+        kir = work / "git-dependencies.kir"
+        check = [compiler, "check", app, f"--emit-kir={kir}"]
+        run(check, work, selected)
+        initial = kir.read_bytes()
+        assert b"RET (scalar i64 42)" in initial
+        run([*check, "--io-profile=auto"], work, selected)
+        assert kir.read_bytes() == initial
+
+    write(local / f"git_library-{revision[:12]}" / "README", "modified checkout\n")
+    stale = run(check, work, {**env, "KEEL_GLOBAL_CACHE_DIR": ""}, expect=1)
+    assert "cached Git digest mismatch for git_library" in stale.stderr
+
+
 def test_compiler_timings(work, env):
     source = work / "timed.keel"
     trace = work / "timings" / "trace.json"
@@ -600,6 +636,7 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
     test_check_locked_dependencies(work, env)
+    test_check_locked_git_dependency(work, env)
     test_compiler_timings(work, env)
     test_native_project(work, env)
     test_imported_native_package(work, env)

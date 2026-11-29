@@ -110,6 +110,11 @@ fn build_package_real(path: String) -> bool {
         build_file_stat(build_project_file(path, "mod")).kind == 1
 }
 
+fn build_keel_package_real(path: String) -> bool {
+    return build_file_stat(path).kind == 2 && build_realpath(path) == path &&
+        build_file_stat(build_path(path, "keel.mod")).kind == 1
+}
+
 fn build_version_at_least(version: String, minimum: String) -> bool {
     if str_eq(minimum, "") { return true }
     if !build_version(version) || !build_version(minimum) || !str_eq(build_compat_family(version), build_compat_family(minimum)) {
@@ -216,6 +221,8 @@ fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: Strin
     let pinned = build_integrity_hash(build_field_text(prior, pin, "hash"))
     if pin > 0 {
         if !build_commit_id(revision) || str_eq(pinned, "") { return build_fetch_error("invalid Git pin for " ++ name) }
+        let keel_layout = state.compiler_mounts != 0
+        if keel_layout && str_len(revision) != 40 { return build_fetch_error("invalid Git commit pin for " ++ name) }
         if !str_eq(requested, "") && !str_starts_with(revision, requested) {
             return build_fetch_error("Git rev differs from the lockfile pin for " ++ name ++ "; use --update")
         }
@@ -225,10 +232,12 @@ fn build_git_checkout(state: BuildFetchState, declaring: String, git_root: Strin
                 hash: pinned, root: "", error: "" }
         }
         if build_file_stat(path).kind != 0 {
-            if !build_package_real(path) || !str_eq(build_package_hash(path, false, false), pinned) {
+            let real = if keel_layout { build_keel_package_real(path) } else { build_package_real(path) }
+            if !real || !str_eq(build_package_hash(path, false, keel_layout), pinned) {
                 return build_fetch_error("cached Git digest mismatch for " ++ name)
             }
-            return BuildFetchEntry { name: name, version: "", url: url, revision: revision, hash: pinned, root: path, error: "" }
+            let version = if keel_layout { build_fetch_version(prior, pin) } else { "" }
+            return BuildFetchEntry { name: name, version: version, url: url, revision: revision, hash: pinned, root: path, error: "" }
         }
     }
     if !build_fetch_enabled(state.policy) { return build_fetch_error("offline Git dependency is missing from cache: " ++ name) }
@@ -287,9 +296,7 @@ fn build_local_checkout(state: BuildFetchState, declaring: String, git_root: Str
         return build_fetch_error("path dependency escapes its Git checkout: " ++ relative)
     }
     let keel_layout = state.compiler_mounts != 0
-    let valid = if keel_layout {
-        build_file_stat(root).kind == 2 && build_realpath(root) == root && build_file_stat(build_path(root, "keel.mod")).kind == 1
-    } else { build_package_real(root) }
+    let valid = if keel_layout { build_keel_package_real(root) } else { build_package_real(root) }
     if !valid {
         return build_fetch_error("expected package directory with a regular manifest: " ++ root)
     }
@@ -388,7 +395,7 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let min_version = build_field_text(d, dep, "version")
             let relative = build_field_text(d, dep, "path")
             let git = build_field_text(d, dep, "git")
-            if state.compiler_mounts != 0 && (relative == "" || build_field(d, dep, "options") != 0 ||
+            if state.compiler_mounts != 0 && ((relative == "" && git == "") || build_field(d, dep, "options") != 0 ||
                 build_field(d, dep, "fingerprint") != 0 || !build_keel_package_name(alias) ||
                 !build_keel_package_name(name)) { return "dependency requires host resolution: " ++ alias }
             let mut entry = build_fetch_error("fetch supports path and Git dependencies: " ++ alias)
@@ -424,6 +431,10 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             if !str_eq(build_field_text(p, nested.root, "name"), name) || !build_version_at_least(version, min_version) ||
                 (!str_eq(fingerprint, "") && !str_eq(fingerprint, build_field_text(p, nested.root, "fingerprint"))) {
                 return "package identity or version mismatch for " ++ alias
+            }
+            if state.compiler_mounts != 0 && git != "" &&
+                (version != entry.version || build_field(p, nested.root, "fingerprint") != 0) {
+                return "Git package identity differs from the lockfile pin: " ++ alias
             }
             let key = name ++ "@" ++ build_compat_family(version)
             let found = build_string_index(state.identities, key)
