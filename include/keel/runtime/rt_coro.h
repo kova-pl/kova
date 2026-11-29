@@ -29,6 +29,8 @@ void keel_coro_stack_check(size_t frame_bytes);
 
 /* Bytes above the coroutine's reserved emergency margin, SIZE_MAX off-fiber. */
 size_t keel_coro_stack_remaining(void);
+/* Includes native threads. Returns -1 if their bounds are unavailable. */
+int64_t keel_execution_stack_remaining(void);
 void keel_coro_check_recursion(const char* symbol);
 
 /* Run a synchronous C callback on this thread's native stack. The callback

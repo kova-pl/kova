@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "keel/runtime/rt_internal.h"
 
 #include <stdatomic.h>
@@ -33,6 +36,41 @@ size_t keel_coro_stack_remaining(void) {
     if (!limit) return SIZE_MAX;
 #endif
     return sp > limit ? sp - limit : 0;
+}
+
+/* The self-hosted parser also runs on native worker threads. Cache the OS
+ * thread bound separately from the limit that changes on each fiber switch. */
+int64_t keel_execution_stack_remaining(void) {
+    size_t fiber = keel_coro_stack_remaining();
+    if (fiber != SIZE_MAX) return (int64_t)fiber;
+#if defined(_MSC_VER)
+    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
+#else
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+#endif
+    static KEEL_THREAD_LOCAL uintptr_t native_low;
+    if (!native_low) {
+#if defined(__APPLE__)
+        pthread_t thread = pthread_self();
+        native_low = (uintptr_t)pthread_get_stackaddr_np(thread) - pthread_get_stacksize_np(thread);
+#elif defined(__linux__)
+        pthread_attr_t attrs;
+        if (pthread_getattr_np(pthread_self(), &attrs)) return -1;
+        void* base = NULL;
+        size_t bytes;
+        int status = pthread_attr_getstack(&attrs, &base, &bytes);
+        pthread_attr_destroy(&attrs);
+        if (status) return -1;
+        native_low = (uintptr_t)base;
+#elif defined(_WIN32)
+        MEMORY_BASIC_INFORMATION region;
+        if (!VirtualQuery((void*)sp, &region, sizeof(region))) return -1;
+        native_low = (uintptr_t)region.AllocationBase;
+#else
+        return -1;
+#endif
+    }
+    return sp > native_low ? (int64_t)(sp - native_low) : 0;
 }
 
 void keel_coro_check_recursion(const char* symbol) {
