@@ -9,12 +9,17 @@ pub enum CivilTimeErr {
     InvalidDate,
     InvalidTime,
     InvalidOffset,
+    UnknownOffset,
+    UtcOutOfRange,
 }
 
 pub const RFC3339_MAX_LEN: i64 = 35
 
 const NANOS_PER_SECOND: i64 = 1000000000
 const SECONDS_PER_DAY: i64 = 86400
+// First and last UTC seconds in years 0001 through 9999.
+const RFC3339_MIN_EPOCH_S: i64 = -62135596800
+const RFC3339_MAX_EPOCH_S: i64 = 253402300799
 
 // Exact signed nanoseconds. Coarser unit accessors truncate toward zero.
 pub struct CheckedDuration {
@@ -61,6 +66,25 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
+    // A known offset and a year in 0001..9999 are required. The normalized
+    // UTC timestamp must also be within these years.
+    @no_alloc pub fn parse_rfc3339(text: String) -> Result[Timestamp, CivilTimeErr] {
+        let local = try OffsetDateTime.parse_rfc3339(text)
+        return local.to_timestamp()
+    }
+
+    @no_alloc pub fn parse_rfc3339_bytes(text: []u8) -> Result[Timestamp, CivilTimeErr] {
+        let local = try OffsetDateTime.parse_rfc3339_bytes(text)
+        return local.to_timestamp()
+    }
+
+    // Format in UTC with Z and omit trailing fractional zeros.
+    @no_alloc pub fn format_rfc3339(self) -> Result[Rfc3339Text, CivilTimeErr] {
+        if !self.in_rfc3339_utc_range() { return Err(CivilTimeErr.UtcOutOfRange) }
+        let utc = try OffsetDateTime.from_timestamp(self, UtcOffset.utc())
+        return utc.format_rfc3339()
+    }
+
     @no_alloc pub fn from_parts(epoch_s: i64, subsec_ns: i32) -> Result[Timestamp, CivilTimeErr] {
         if subsec_ns < 0 || subsec_ns >= 1000000000 { return Err(CivilTimeErr.InvalidTime) }
         return Ok(Timestamp { epoch_s: epoch_s, subsec_ns: subsec_ns })
@@ -79,6 +103,10 @@ impl Timestamp {
 
     @no_alloc pub fn epoch_s(self) -> i64 { return self.epoch_s }
     @no_alloc pub fn subsec_ns(self) -> i32 { return self.subsec_ns }
+
+    @no_alloc fn in_rfc3339_utc_range(self) -> bool {
+        return self.epoch_s >= RFC3339_MIN_EPOCH_S && self.epoch_s <= RFC3339_MAX_EPOCH_S
+    }
 
     @no_alloc pub fn add(self, duration: CheckedDuration) -> Result[Timestamp, CivilTimeErr] {
         let nanos = duration.as_ns()
@@ -192,12 +220,23 @@ impl OffsetDateTime {
     @no_alloc pub fn offset(self) -> UtcOffset { return self.offset }
     @no_alloc pub fn has_unknown_offset(self) -> bool { return self.unknown_offset }
 
-    @no_alloc pub fn to_timestamp(self) -> Timestamp {
+    // Convert within the RFC 3339 Timestamp profile, checking both years.
+    @no_alloc pub fn to_timestamp(self) -> Result[Timestamp, CivilTimeErr] {
+        let year = self.civil.date.year
+        if year < 1 || year > 9999 { return Err(CivilTimeErr.InvalidDate) }
+        let timestamp = try self.to_unix_timestamp()
+        if !timestamp.in_rfc3339_utc_range() { return Err(CivilTimeErr.UtcOutOfRange) }
+        return Ok(timestamp)
+    }
+
+    // Convert the full i32 civil calendar to Unix time with a known offset.
+    @no_alloc pub fn to_unix_timestamp(self) -> Result[Timestamp, CivilTimeErr] {
+        if self.unknown_offset { return Err(CivilTimeErr.UnknownOffset) }
         // Every i32 civil year fits in i64 Unix seconds, including the offset.
         let time = self.civil.time
         let seconds = civil_to_epoch_days(self.civil.date) * SECONDS_PER_DAY +
             time.hour as i64 * 3600 + time.minute as i64 * 60 + time.second as i64
-        return Timestamp { epoch_s: seconds - self.offset.seconds as i64, subsec_ns: time.nanosecond as i32 }
+        return Ok(Timestamp { epoch_s: seconds - self.offset.seconds as i64, subsec_ns: time.nanosecond as i32 })
     }
 
     @no_alloc pub fn from_timestamp(timestamp: Timestamp, offset: UtcOffset) -> Result[OffsetDateTime, CivilTimeErr] {
