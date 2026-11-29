@@ -1,0 +1,597 @@
+//! DWU 103 acceptance corpus for negotiated bounded HTTP compression.
+
+package tests.dwu.d103
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.bounded_stream.deflate_stream.{
+    BoundedLimits,
+    DeflateReader,
+}
+import std.encoding.{ByteString, crc32_str, hex_encode_bytes}
+import std.http.mw_compress.{
+    Compress,
+    CompressError,
+    CompressionLimits,
+    CompressedResponse,
+    ContentCoding,
+    is_already_encoded,
+    is_eligible,
+    negotiate,
+    negotiate_headers,
+    vary_accept_encoding,
+    vary_has_accept_encoding,
+}
+import std.http.{HttpRequest, HttpResponse}
+import std.text.{contains}
+
+fn d103_request(method: String, headers: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: "/",
+        query: "",
+        headers: headers,
+        body: "",
+    }
+}
+
+fn d103_get(accept: String) -> HttpRequest {
+    return d103_request(
+        "GET",
+        "Host: localhost\r\nAccept-Encoding: " ++ accept ++ "\r\n",
+    )
+}
+
+fn d103_repeat(unit: String, count: i64) -> String {
+    let mut value = ""
+    let mut index = 0
+    while index < count {
+        value = value ++ unit
+        index += 1
+    }
+    return value
+}
+
+fn d103_compressible_body() -> String {
+    return d103_repeat("compressible middleware payload ", 256)
+}
+
+fn d103_coding_is(value: Option[ContentCoding], expected: ContentCoding) -> bool {
+    return match value {
+        Some(coding) => coding == expected,
+        None => false,
+    }
+}
+
+fn d103_bytes_at(input: ByteString, index: i64) -> i64 {
+    return match input.at(index) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
+
+fn d103_read_u32_le(input: ByteString, offset: i64) -> i64 {
+    return d103_bytes_at(input, offset) |
+    (d103_bytes_at(input, offset + 1) << 8) |
+    (d103_bytes_at(input, offset + 2) << 16) |
+    (d103_bytes_at(input, offset + 3) << 24)
+}
+
+fn d103_deflate_roundtrip(encoded: ByteString, expected: String) -> bool {
+    let mut limits = BoundedLimits.new()
+    limits.max_compressed_bytes = encoded.len()
+    limits.max_expanded_bytes = byte_len(expected)
+    limits.max_chunk_bytes = 0
+    let mut reader = DeflateReader.create(limits) catch |_| {
+        return false
+    }
+    defer reader.close()
+    reader.feed(encoded) catch |_| {
+        return false
+    }
+    reader.finish_input() catch |_| {
+        return false
+    }
+    let output = Bytes.owned_with_capacity(0) catch |_| {
+        return false
+    }
+    defer output.destroy()
+    while true {
+        match reader.read(output, 5) {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(_) => { return false },
+        }
+    }
+    let text = output.to_str() catch |_| {
+        return false
+    }
+    return text == expected
+}
+
+fn d103_gzip_roundtrip(encoded: ByteString, expected: String) -> bool {
+    let size = encoded.len()
+    if size < 18 ||
+    d103_bytes_at(encoded, 0) != 0x1f ||
+    d103_bytes_at(encoded, 1) != 0x8b ||
+    d103_bytes_at(encoded, 2) != 8 ||
+    d103_bytes_at(encoded, 3) != 0 {
+        return false
+    }
+    let payload = Bytes.owned_with_capacity(0) catch |_| {
+        return false
+    }
+    defer payload.destroy()
+    let mut offset = 10
+    while offset < size - 8 {
+        payload.push_byte(match encoded.at(offset) {
+            Some(value) => value,
+            None => { return false },
+        }) catch |_| {
+            return false
+        }
+        offset += 1
+    }
+    let crc = d103_read_u32_le(encoded, size - 8)
+    let isize = d103_read_u32_le(encoded, size - 4)
+    return d103_deflate_roundtrip(ByteString.from_bytes(payload), expected) &&
+    crc == crc32_str(expected) as i64 &&
+    isize == byte_len(expected)
+}
+
+fn d103_apply_with(
+    limits: CompressionLimits,
+    request: HttpRequest,
+    response: HttpResponse,
+    headers: String,
+) -> Result[CompressedResponse, CompressError] {
+    let middleware = Compress.create(limits) catch |error| {
+        return Err(error)
+    }
+    return middleware.apply(request, response, headers)
+}
+
+fn d103_expect_error(
+    move result: Result[CompressedResponse, CompressError],
+    expected: CompressError,
+) -> bool {
+    return match result {
+        Err(error) => error == expected,
+        Ok(move outcome) => {
+            outcome.close()
+            false
+        },
+    }
+}
+
+test "negotiation honors q-values, wildcards, identity, and aliases" {
+    assert_msg(d103_coding_is(negotiate("gzip"), ContentCoding.Gzip), "gzip")
+    assert_msg(d103_coding_is(negotiate("deflate"), ContentCoding.Deflate), "deflate")
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=0.4, deflate;q=0.8"), ContentCoding.Deflate),
+        "q-value preference",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=0.8, deflate;q=0.8"), ContentCoding.Gzip),
+        "gzip tie preference",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("identity;q=1, gzip;q=0.5"), ContentCoding.Identity),
+        "explicit identity preference",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=0.5"), ContentCoding.Gzip),
+        "unlisted identity is fallback",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("br;q=1"), ContentCoding.Identity),
+        "unsupported coding falls back",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=0, deflate;q=0"), ContentCoding.Identity),
+        "zero weights fall back",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("*;q=0.5, gzip;q=0"), ContentCoding.Deflate),
+        "explicit zero overrides wildcard",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("*;q=0, gzip;q=1"), ContentCoding.Gzip),
+        "explicit coding overrides wildcard zero",
+    )
+    assert_msg(negotiate("*;q=0") == None, "wildcard zero excludes identity")
+    assert_msg(
+        negotiate("identity;q=0, gzip;q=0, deflate;q=0") == None,
+        "all codings excluded",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("x-gzip;q=0.8, deflate;q=0.9"), ContentCoding.Deflate),
+        "x-gzip alias",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("GZip;q=0.7, DEFLATE;q=0.6"), ContentCoding.Gzip),
+        "case-insensitive codings",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=2"), ContentCoding.Identity),
+        "invalid q ignored",
+    )
+    assert_msg(
+        d103_coding_is(negotiate("gzip;q=0.1234"), ContentCoding.Identity),
+        "long fraction ignored",
+    )
+    assert_msg(d103_coding_is(negotiate(""), ContentCoding.Identity), "empty field")
+    assert_msg(
+        d103_coding_is(negotiate_headers(
+            "Host: localhost\r\nAccept-Encoding: gzip;q=0.5\r\n" ++
+            "Accept-Encoding: deflate;q=0.9\r\n",
+        ), ContentCoding.Deflate,
+        ),
+        "multiple fields combine",
+    )
+    assert_msg(
+        d103_coding_is(negotiate_headers("Host: localhost\r\nAccept-Encoding:\r\n"),
+            ContentCoding.Identity,
+        ),
+        "empty header value",
+    )
+}
+
+test "gzip and deflate round trips set encoding and Vary" {
+    let body = d103_compressible_body()
+    let request = d103_get("gzip, deflate")
+    let outcome = Compress.new().apply(
+        request,
+        HttpResponse.ok(body),
+        "Vary: Accept-Language\r\nX-Test: yes\r\n",
+    ) catch |_| {
+        assert_msg(false, "gzip apply failed")
+        return
+    }
+    defer outcome.close()
+    assert_msg(outcome.status == 200, "gzip status")
+    assert_msg(outcome.content_type == "text/plain; charset=utf-8", "gzip content type")
+    assert_msg(outcome.coding == ContentCoding.Gzip, "gzip coding")
+    assert_msg(outcome.is_compressed(), "gzip compressed")
+    assert_msg(outcome.body_len() < byte_len(body), "gzip bounded output")
+    assert_msg(contains(outcome.extra_headers, "Content-Encoding: gzip\r\n"), "gzip header")
+    assert_msg(
+        contains(outcome.extra_headers, "Vary: Accept-Language, Accept-Encoding\r\n"),
+        "gzip vary merge",
+    )
+    assert_msg(contains(outcome.extra_headers, "X-Test: yes\r\n"), "gzip header preserved")
+    assert_msg(outcome.text_body() == None, "gzip body is binary")
+    assert_msg(d103_gzip_roundtrip(outcome.body_bytes(), body), "gzip round trip")
+
+    let deflated = Compress.new().apply(
+        d103_get("gzip;q=0.2, deflate;q=0.9"),
+        HttpResponse.json(body),
+        "",
+    ) catch |_| {
+        assert_msg(false, "deflate apply failed")
+        return
+    }
+    defer deflated.close()
+    assert_msg(deflated.coding == ContentCoding.Deflate, "deflate coding")
+    assert_msg(deflated.content_type == "application/json", "deflate content type")
+    assert_msg(deflated.body_len() < byte_len(body), "deflate bounded output")
+    assert_msg(
+        contains(deflated.extra_headers, "Content-Encoding: deflate\r\n"),
+        "deflate header",
+    )
+    assert_msg(
+        contains(deflated.extra_headers, "Vary: Accept-Encoding\r\n"),
+        "deflate vary",
+    )
+    assert_msg(d103_deflate_roundtrip(deflated.body_bytes(), body), "deflate round trip")
+}
+
+test "identity negotiation and Vary handling avoid duplicates" {
+    let body = d103_compressible_body()
+    let identity = Compress.new().apply(
+        d103_get("identity;q=1, gzip;q=0.5"),
+        HttpResponse.ok(body),
+        "",
+    ) catch |_| {
+        assert_msg(false, "identity apply failed")
+        return
+    }
+    defer identity.close()
+    assert_msg(identity.coding == ContentCoding.Identity, "identity coding")
+    assert_msg(!identity.is_compressed(), "identity not compressed")
+    assert_msg(identity.text_body() == Some(body), "identity body preserved")
+    assert_msg(
+        contains(identity.extra_headers, "Vary: Accept-Encoding\r\n"),
+        "identity vary",
+    )
+    assert_msg(!contains(identity.extra_headers, "Content-Encoding"), "identity no encoding")
+
+    let already_vary = "Vary: Accept-Encoding\r\nX-Test: 1\r\n"
+    let duplicate = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse.ok(body),
+        already_vary,
+    ) catch |_| {
+        assert_msg(false, "existing vary apply failed")
+        return
+    }
+    defer duplicate.close()
+    assert_msg(duplicate.extra_headers == already_vary ++ "Content-Encoding: gzip\r\n",
+        "existing vary unchanged",
+    )
+
+    let lower = "Vary: accept-language, accept-encoding\r\n"
+    assert_msg(vary_accept_encoding(lower) == lower, "case-insensitive vary")
+    assert_msg(vary_has_accept_encoding(lower), "vary token detection")
+    assert_msg(!vary_has_accept_encoding("Vary: Accept-Language\r\n"), "missing vary token")
+
+    let multiple = "Vary: Accept-Language\r\nVary: Accept-Encoding\r\n"
+    assert_msg(vary_accept_encoding(multiple) == multiple, "multiple vary fields")
+    let star = "Vary: *\r\n"
+    assert_msg(vary_accept_encoding(star) == star, "vary star unchanged")
+
+    let starred = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse.ok(body),
+        star,
+    ) catch |_| {
+        assert_msg(false, "vary star apply failed")
+        return
+    }
+    defer starred.close()
+    assert_msg(contains(starred.extra_headers, "Vary: *\r\n"), "star preserved")
+    assert_msg(
+        contains(starred.extra_headers, "Content-Encoding: gzip\r\n"),
+        "star still compresses",
+    )
+    assert_msg(vary_accept_encoding("") == "Vary: Accept-Encoding\r\n", "new vary")
+}
+
+test "skip conditions preserve identity responses" {
+    let large = d103_compressible_body()
+    let small = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse.ok("small"),
+        "",
+    ) catch |_| {
+        assert_msg(false, "small apply failed")
+        return
+    }
+    defer small.close()
+    assert_msg(!small.is_compressed(), "small skipped")
+    assert_msg(small.text_body() == Some("small"), "small body preserved")
+    assert_msg(small.extra_headers == "", "small headers unchanged")
+
+    let head = Compress.new().apply(
+        d103_request("HEAD", "Host: localhost\r\nAccept-Encoding: gzip\r\n"),
+        HttpResponse.ok(large),
+        "",
+    ) catch |_| {
+        assert_msg(false, "head apply failed")
+        return
+    }
+    defer head.close()
+    assert_msg(!head.is_compressed(), "HEAD skipped")
+    assert_msg(head.extra_headers == "", "HEAD headers unchanged")
+
+    let no_content = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse { status: 204, content_type: "text/plain", body: large },
+        "",
+    ) catch |_| {
+        assert_msg(false, "204 apply failed")
+        return
+    }
+    defer no_content.close()
+    assert_msg(!no_content.is_compressed(), "204 skipped")
+
+    let not_modified = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse { status: 304, content_type: "text/plain", body: large },
+        "",
+    ) catch |_| {
+        assert_msg(false, "304 apply failed")
+        return
+    }
+    defer not_modified.close()
+    assert_msg(!not_modified.is_compressed(), "304 skipped")
+
+    let image = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse { status: 200, content_type: "image/png", body: large },
+        "",
+    ) catch |_| {
+        assert_msg(false, "image apply failed")
+        return
+    }
+    defer image.close()
+    assert_msg(!image.is_compressed(), "image skipped")
+
+    let event_stream = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse { status: 200, content_type: "text/event-stream", body: large },
+        "",
+    ) catch |_| {
+        assert_msg(false, "event stream apply failed")
+        return
+    }
+    defer event_stream.close()
+    assert_msg(!event_stream.is_compressed(), "event stream skipped")
+
+    let already = "Content-Encoding: br\r\nX-Test: encoded\r\n"
+    let encoded = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse.ok(large),
+        already,
+    ) catch |_| {
+        assert_msg(false, "encoded apply failed")
+        return
+    }
+    defer encoded.close()
+    assert_msg(!encoded.is_compressed(), "already encoded skipped")
+    assert_msg(encoded.extra_headers == already, "encoded headers unchanged")
+    assert_msg(is_already_encoded(already), "encoded detection")
+    assert_msg(!is_already_encoded("Content-Type: text/plain\r\n"), "encoded false")
+
+    assert_msg(
+        !is_eligible("GET", 200, "text/plain", 0, "", 0),
+        "empty body ineligible",
+    )
+    assert_msg(
+        is_eligible("GET", 404, "application/json", 32, "", 1),
+        "error payloads eligible",
+    )
+
+    let json_variant = Compress.new().apply(
+        d103_get("gzip"),
+        HttpResponse {
+            status: 200,
+            content_type: "application/vnd.api+json; charset=utf-8",
+            body: large,
+        },
+        "",
+    ) catch |_| {
+        assert_msg(false, "json variant apply failed")
+        return
+    }
+    defer json_variant.close()
+    assert_msg(json_variant.is_compressed(), "json variant compresses")
+}
+
+test "limits and incompressible bodies fail closed" {
+    let body = d103_compressible_body()
+
+    let mut input_limits = CompressionLimits.new()
+    input_limits.max_input_bytes = 64
+    assert_msg(
+        d103_expect_error(
+            d103_apply_with(input_limits, d103_get("gzip"), HttpResponse.ok(body), ""),
+            CompressError.InputLimitExceeded,
+        ),
+        "input limit",
+    )
+
+    let mut output_limits = CompressionLimits.new()
+    output_limits.max_output_bytes = 4
+    assert_msg(
+        d103_expect_error(
+            d103_apply_with(output_limits, d103_get("gzip"), HttpResponse.ok(body), ""),
+            CompressError.OutputLimitExceeded,
+        ),
+        "output limit",
+    )
+
+    let mut memory_limits = CompressionLimits.new()
+    memory_limits.max_memory_bytes = 64
+    assert_msg(
+        d103_expect_error(
+            d103_apply_with(memory_limits, d103_get("gzip"), HttpResponse.ok(body), ""),
+            CompressError.MemoryLimitExceeded,
+        ),
+        "memory limit",
+    )
+
+    let mut invalid_window = CompressionLimits.new()
+    invalid_window.max_window_bytes = 32769
+    assert_msg(
+        match Compress.create(invalid_window) {
+            Err(CompressError.InvalidLimit) => true,
+            _ => false,
+        },
+        "invalid window",
+    )
+
+    let mut invalid_min = CompressionLimits.new()
+    invalid_min.min_bytes = -1
+    assert_msg(
+        match Compress.create(invalid_min) {
+            Err(CompressError.InvalidLimit) => true,
+            _ => false,
+        },
+        "invalid minimum",
+    )
+
+    assert_msg(
+        d103_expect_error(
+            Compress.new().apply(
+                d103_get("gzip;q=0, deflate;q=0, identity;q=0"),
+                HttpResponse.ok(body),
+                "",
+            ),
+            CompressError.NotAcceptable,
+        ),
+        "not acceptable",
+    )
+
+    let mut tiny_threshold = CompressionLimits.new()
+    tiny_threshold.min_bytes = 1
+    let unique = "abcdefghijklmnopqrstuvwxyz012345"
+    let incompressible = d103_apply_with(
+        tiny_threshold,
+        d103_get("gzip"),
+        HttpResponse.ok(unique),
+        "",
+    ) catch |_| {
+        assert_msg(false, "incompressible apply failed")
+        return
+    }
+    defer incompressible.close()
+    assert_msg(!incompressible.is_compressed(), "incompressible skipped")
+    assert_msg(incompressible.text_body() == Some(unique), "incompressible preserved")
+    assert_msg(
+        contains(incompressible.extra_headers, "Vary: Accept-Encoding\r\n"),
+        "eligible identity still varies",
+    )
+}
+
+test "chunked writes preserve bounded round trips" {
+    let body = d103_compressible_body()
+    let mut chunked = CompressionLimits.new()
+    chunked.min_bytes = 1
+    chunked.max_chunk_bytes = 1
+    let gzip = d103_apply_with(chunked, d103_get("gzip"), HttpResponse.ok(body), "") catch |_| {
+        assert_msg(false, "chunked gzip failed")
+        return
+    }
+    defer gzip.close()
+    assert_msg(gzip.coding == ContentCoding.Gzip, "chunked gzip coding")
+    assert_msg(d103_gzip_roundtrip(gzip.body_bytes(), body), "chunked gzip round trip")
+
+    let deflate = d103_apply_with(
+        chunked,
+        d103_get("deflate"),
+        HttpResponse.text(200, body),
+        "",
+    ) catch |_| {
+        assert_msg(false, "chunked deflate failed")
+        return
+    }
+    defer deflate.close()
+    assert_msg(deflate.coding == ContentCoding.Deflate, "chunked deflate coding")
+    assert_msg(
+        d103_deflate_roundtrip(deflate.body_bytes(), body),
+        "chunked deflate round trip",
+    )
+
+    let mut prime = CompressionLimits.new()
+    prime.min_bytes = 1
+    prime.max_chunk_bytes = 257
+    let mut round = 0
+    while round < 16 {
+        let outcome = d103_apply_with(
+            prime,
+            d103_get("gzip, deflate"),
+            HttpResponse.ok(body),
+            "",
+        ) catch |_| {
+            assert_msg(false, "repeated round failed")
+            return
+        }
+        defer outcome.close()
+        assert_msg(outcome.is_compressed(), "repeated round compressed")
+        assert_msg(
+            d103_gzip_roundtrip(outcome.body_bytes(), body),
+            "repeated gzip round trip",
+        )
+        round += 1
+    }
+}
