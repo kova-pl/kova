@@ -855,6 +855,46 @@ fn test_header_list_limit_terminates() -> Result[void, H2Error] {
     return Ok(void)
 }
 
+fn header_list_growth_headers() -> []HeaderField {
+    return [
+        HeaderField.new(":method", "GET"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":authority", "example.test"),
+        HeaderField.new(":path", "/header-list-grow"),
+        HeaderField.new("x-padding", repeat("x", 100)),
+    ]
+}
+
+fn test_header_list_limit_increase_after_ack() -> Result[void, H2Error] {
+    let mut config = H2ConnectionConfig.defaults(H2Role.Server)
+    config.local_settings = config.local_settings.with_max_header_list_size(300)
+    let (mut client, mut server) = create_pair(config)
+    defer client.destroy()
+    defer server.destroy()
+
+    try server.update_local_settings(H2Settings.defaults().with_max_header_list_size(400))
+    let settings = try server.take_output()
+    defer settings.destroy()
+    destroy_events(try client.feed(settings))
+    let ack = try client.take_output()
+    defer ack.destroy()
+    destroy_events(try server.feed(ack))
+
+    let stream_id = try client.open_stream(header_list_growth_headers())
+    let headers = try client.take_output()
+    defer headers.destroy()
+    let events = try server.feed(headers)
+    defer destroy_events(events)
+    require_eq(
+        "header list within acknowledged increase decodes",
+        headers_event_fields(events, stream_id),
+        5,
+    )
+    require("header list increase preserves connection", !server.failed())
+    require_eq("header list increase emits no GOAWAY", server.output_len(), 0)
+    return Ok(void)
+}
+
 fn test_valid_continuation() -> void {
     let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
     defer client.destroy()
@@ -2428,6 +2468,10 @@ fn main() -> void {
     test_discarded_header_blocks() catch |_| { require("discarded header block exchange", false) }
     test_header_list_limit_terminates() catch |_| { require(
         "oversized header list exchange",
+        false,
+    ) }
+    test_header_list_limit_increase_after_ack() catch |_| { require(
+        "increased header list exchange",
         false,
     ) }
     test_valid_continuation()
