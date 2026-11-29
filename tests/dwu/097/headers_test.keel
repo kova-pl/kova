@@ -1,0 +1,163 @@
+package dwu_097_headers
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.http.h2_connection.{
+    H2_FLAG_END_HEADERS, H2_FRAME_CONTINUATION, H2_FRAME_HEADERS,
+    H2Connection, H2ConnectionConfig, H2Error, H2Event, H2Role, H2Settings, H2StreamState,
+    destroy_events, parse_frame_header,
+}
+import std.http.h2_stream.{H2BodyError, H2Multiplexer}
+import std.http.hpack.{HeaderField}
+import std.text.{repeat}
+
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+fn header_http[T](result: Result[T, H2Error]) -> Result[T, H2BodyError] {
+    let value = result catch |error| { return Err(H2BodyError.Connection(error)) }
+    return Ok(value)
+}
+
+fn send_large_header(
+    client: H2Multiplexer, existing: i64, fields: []HeaderField,
+) -> Result[i64, H2BodyError] {
+    if existing == 0 {
+        return header_http(client.open(fields, true))
+    }
+    try client.send_headers(existing, fields, true)
+    return Ok(existing)
+}
+
+fn check_fragmented_output(output: Bytes, cursor: i64, stream_id: i64) -> Result[void, H2BodyError] {
+    let view = ByteString.from_bytes(output)
+    let headers = (try header_http(parse_frame_header(view, cursor, 16384))) orelse {
+        assert_msg(false, "HEADERS frame is present")
+        return Ok(void)
+    }
+    assert_eq(headers.kind, H2_FRAME_HEADERS)
+    assert_eq(headers.stream_id, stream_id)
+    assert_eq(headers.flags & H2_FLAG_END_HEADERS, 0)
+    let continuation = (try header_http(parse_frame_header(view, cursor + 9 + headers.length, 16384))) orelse {
+        assert_msg(false, "CONTINUATION frame is present")
+        return Ok(void)
+    }
+    assert_eq(continuation.kind, H2_FRAME_CONTINUATION)
+    assert_eq(continuation.stream_id, stream_id)
+    assert_eq(continuation.flags & H2_FLAG_END_HEADERS, H2_FLAG_END_HEADERS)
+    assert_eq(cursor + 18 + headers.length + continuation.length, output.len())
+    return Ok(void)
+}
+
+fn header_allocation_attempt(
+    after: i64, opening: bool, fields: []HeaderField, request_fields: []HeaderField,
+    value_len: i64, expected_tag: Bytes,
+) -> Result[bool, H2BodyError] {
+    let client = try header_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    let mut server = try header_http(H2Connection.server())
+    defer server.destroy()
+    let initial = try header_http(client.take_output())
+    defer initial.destroy()
+    destroy_events(try header_http(server.feed(initial)))
+    let settings = try header_http(server.take_output())
+    defer settings.destroy()
+    destroy_events(try header_http(client.feed(settings)))
+    let request = try header_http(client.open(request_fields, false))
+    let handshake = try header_http(client.take_output())
+    defer handshake.destroy()
+    destroy_events(try header_http(server.feed(handshake)))
+
+    // The ACKs are the pre-existing output. After consuming them, the peer
+    // rejects a header block that omits the pending HPACK size updates.
+    server.update_local_settings(H2Settings.defaults().with_header_table_size(0)) catch |error| {
+        return Err(H2BodyError.Connection(error))
+    }
+    server.update_local_settings(H2Settings.defaults().with_header_table_size(128)) catch |error| {
+        return Err(H2BodyError.Connection(error))
+    }
+    let limits = try header_http(server.take_output())
+    defer limits.destroy()
+    destroy_events(try header_http(client.feed(limits)))
+    let existing = if opening { 0 } else { request }
+
+    unsafe { keel_rt_audit_oom_arm(after) }
+    let result = send_large_header(client, existing, fields)
+    unsafe { keel_rt_audit_oom_disarm() }
+    let mut prefix_len = 18
+    let id = result catch |_| {
+        assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+        assert_eq(client.active_stream_count(), 1)
+        assert_msg((try client.status(request)).state == H2StreamState.Open, "stream stays open")
+        let output = try header_http(client.take_output())
+        defer output.destroy()
+        assert_eq(output.len(), prefix_len)
+        let acks = try header_http(server.feed(output))
+        defer destroy_events(acks)
+        assert_eq(acks.len(), 2)
+        prefix_len = 0
+        try send_large_header(client, existing, fields)
+    }
+    assert_eq(id, if opening { request + 2 } else { request })
+    let output = try header_http(client.take_output())
+    defer output.destroy()
+    try check_fragmented_output(output, prefix_len, id)
+    let events = try header_http(server.feed(output))
+    defer destroy_events(events)
+    let mut delivered = 0
+    for event in events {
+        if let H2Event.Headers(headers) = event {
+            assert_eq(headers.stream_id, id)
+            assert_msg(headers.end_stream && headers.trailers == !opening, "header block flags")
+            let large = headers.fields.index_get(headers.fields.len() - 2)
+            let tag = headers.fields.index_get(headers.fields.len() - 1)
+            assert_eq(large.value.len(), value_len)
+            assert_msg(server.stream_state(id) == Some(H2StreamState.HalfClosedRemote), "peer receives END_STREAM")
+            assert_msg(tag.value.eq(expected_tag), "HPACK tag decodes")
+            delivered += 1
+        }
+    }
+    assert_eq(delivered, 1)
+    return Ok(unsafe { keel_rt_audit_oom_hits() } == 1)
+}
+
+fn header_allocation_failures(opening: bool) -> Result[void, H2BodyError] {
+    let value = repeat("x", 20000)
+    let expected_tag = Bytes.from_str("retry") catch |_| { return Err(H2BodyError.InvalidArgument) }
+    defer expected_tag.destroy()
+    let request_fields: []HeaderField = [
+        HeaderField.new(":method", "POST"),
+        HeaderField.new(":scheme", "https"),
+        HeaderField.new(":path", "/"),
+    ]
+    let fields: []HeaderField = if opening {
+        [
+            request_fields[0], request_fields[1], request_fields[2],
+            HeaderField.new("x-large", value),
+            HeaderField.new("x-tag", "retry"),
+        ]
+    } else {
+        [HeaderField.new("x-large", value), HeaderField.new("x-tag", "retry")]
+    }
+    let mut after = 0
+    while try header_allocation_attempt(after, opening, fields, request_fields, value.len, expected_tag) {
+        after += 1
+        assert_msg(after < 256, "allocation sweep reaches successful send")
+    }
+    assert_msg(after > 0, "allocation failure was exercised")
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    header_allocation_failures(true) catch |_| {
+        assert_msg(false, "fragmented open stays atomic under allocation failure")
+        return 1
+    }
+    header_allocation_failures(false) catch |_| {
+        assert_msg(false, "fragmented send_headers stays atomic under allocation failure")
+        return 1
+    }
+    println("DWU 097 headers PASS")
+    return 0
+}

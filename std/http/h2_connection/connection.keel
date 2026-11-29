@@ -9,6 +9,7 @@ import std.http.hpack.{
     DecodedHeader,
     HeaderField,
     destroy_decoded_headers,
+    header_field_size,
 }
 import std.task.{monotonic_now_ns}
 
@@ -1267,36 +1268,59 @@ impl H2Connection {
         return self.queue_local_settings(updated)
     }
 
-    fn append_header_block(
-        mut self,
-        stream_id: i64,
-        block: Bytes,
-        end_stream: bool,
-    ) -> Result[void, H2Error] {
-        defer block.destroy()
+    fn reserve_header_block(self, size: i64) -> Result[void, H2Error] {
         let frame_limit = self.peer_settings.max_frame_size
-        let total = block.len()
-        let first_count = connection_min(total, frame_limit)
-        let first = block.slice(0, first_count) catch |_| {
-            return Err(h2_out_of_memory())
-        }
-        let mut flags = 0
-        if end_stream {
-            flags |= H2_FLAG_END_STREAM
-        }
-        if first_count == total {
-            flags |= H2_FLAG_END_HEADERS
-        }
-        try self.queue_frame(H2_FRAME_HEADERS, flags, stream_id, first)
-        let mut cursor = first_count
-        while cursor < total {
-            let next = connection_min(total, cursor + frame_limit)
-            let part = block.slice(cursor, next) catch |_| {
+        let frame_count = if size == 0 { 1 } else { 1 + (size - 1) / frame_limit }
+        let overhead = frame_count.checked_mul(9) orelse { return Err(h2_out_of_memory()) }
+        let wire_size = size.checked_add(overhead) orelse { return Err(h2_out_of_memory()) }
+        self.outbound.reserve(wire_size) catch |_| { return Err(h2_out_of_memory()) }
+        return Ok(void)
+    }
+
+    fn encode_header_block(
+        mut self, stream_id: i64, headers: []HeaderField, end_stream: bool,
+    ) -> Result[void, H2Error] {
+        // HPACK commits when encode succeeds. The connection encoder disables
+        // Huffman coding, so each field fits its name/value lengths plus the
+        // 32 bytes counted by header_field_size. Allow two 11-byte size updates.
+        let mut max_size = 22
+        for field in headers {
+            max_size = max_size.checked_add(header_field_size(field)) orelse {
                 return Err(h2_out_of_memory())
             }
-            let part_flags = if next == total { H2_FLAG_END_HEADERS } else { 0 }
-            try self.queue_frame(H2_FRAME_CONTINUATION, part_flags, stream_id, part)
-            cursor = next
+        }
+        try self.reserve_header_block(max_size)
+        let block = try self.codec.encode(headers)
+        return self.append_header_block(stream_id, block, end_stream)
+    }
+
+    fn append_header_block(
+        self, stream_id: i64, block: Bytes, end_stream: bool,
+    ) -> Result[void, H2Error] {
+        defer block.destroy()
+        let total = block.len()
+        try self.reserve_header_block(total)
+        let frame_limit = self.peer_settings.max_frame_size
+        // Write straight into reserved space so no fragment needs an allocation.
+        let mut cursor = 0
+        let mut kind = H2_FRAME_HEADERS
+        let mut flags = if end_stream { H2_FLAG_END_STREAM } else { 0 }
+        while true {
+            let count = connection_min(total - cursor, frame_limit)
+            let next = cursor + count
+            if next == total { flags |= H2_FLAG_END_HEADERS }
+            try append_frame_header(self.outbound, count, kind, flags, stream_id)
+            if next == total && cursor == 0 {
+                return append_bytes(self.outbound, block)
+            }
+            while cursor < next {
+                let byte = block.at(cursor) orelse { return Err(h2_protocol_error(stream_id)) }
+                self.outbound.push_byte(byte) catch |_| { return Err(h2_out_of_memory()) }
+                cursor += 1
+            }
+            if next == total { break }
+            kind = H2_FRAME_CONTINUATION
+            flags = 0
         }
         return Ok(void)
     }
@@ -1339,11 +1363,7 @@ impl H2Connection {
         if end_stream {
             stream.mark_local_end()
         }
-        let block = self.codec.encode(headers) catch |error| {
-            stream.destroy()
-            return Err(h2_out_of_memory())
-        }
-        self.append_header_block(stream_id, block, end_stream) catch |error| {
+        self.encode_header_block(stream_id, headers, end_stream) catch |error| {
             stream.destroy()
             return Err(error)
         }
@@ -1376,8 +1396,7 @@ impl H2Connection {
             let _ = self.streams.set(index, stream)
             return Ok(void)
         }
-        let block = try self.codec.encode(headers)
-        try self.append_header_block(stream_id, block, end_stream)
+        try self.encode_header_block(stream_id, headers, end_stream)
         stream.response_headers_sent = true
         if end_stream {
             stream.mark_local_end()
