@@ -7,24 +7,14 @@ import std.fmt.{fmt_i64}
 import std.text
 import types
 import matches
-import env
-
-fn cli_env_lookup(key: String) -> Option[String] {
-    return cli_env_get(key)
-}
-
-fn vec_from(args: Vec[String], start: i64) -> Vec[String] {
-    let values = Vec[String].create()
-    let mut index = start
-    while index < args.len() {
-        values.push(args.get(index) orelse "")
-        index += 1
-    }
-    return values
-}
+import spec
 
 fn is_option(arg: String) -> bool {
     return arg != "-" && unsafe { keel_str_byte_at(arg, 0) } == 45
+}
+
+fn option_takes_value(kind: OptKind) -> bool {
+    return kind != OptKind.Flag && kind != OptKind.Count && kind != OptKind.BoolNegatable
 }
 
 fn cli_can_take_value(arg: String, kind: OptKind) -> bool {
@@ -71,183 +61,59 @@ fn is_scalar(kind: OptKind) -> bool {
     return kind == OptKind.Str || kind == OptKind.Int || kind == OptKind.Float || kind == OptKind.Choice
 }
 
-fn find_opt(list: Option[ref OptNode], long: String) -> Option[Opt] {
-    let mut cursor = list
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.long == long {
-                    return Some(node.item)
-                }
-                cursor = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn find_short(list: Option[ref OptNode], ch: i64) -> Option[Opt] {
-    let mut cursor = list
-    while true {
-        match cursor {
-            Some(node) => {
-                let short = node.item.short
-                if short != "" && unsafe { keel_str_byte_at(short, 0) } == ch {
-                    return Some(node.item)
-                }
-                cursor = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn find_sub(command: Command, token: String) -> Option[Command] {
-    let mut cursor = command.subs
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == token {
-                    return Some(node.item)
-                }
-                let mut alias = node.item.aliases
-                while true {
-                    match alias {
-                        Some(link) => {
-                            if link.item == token {
-                                return Some(node.item)
-                            }
-                            alias = link.next
-                        },
-                        None => { break },
-                    }
-                }
-                cursor = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn arg_spec_count(list: Option[ref ArgNode]) -> i64 {
-    let mut count = 0
-    let mut cursor = list
-    while true {
-        match cursor {
-            Some(node) => { count += 1; cursor = node.next },
-            None => { return count },
-        }
-    }
-    return count
-}
-
-fn arg_spec_registered(list: Option[ref ArgNode], total: i64, ordinal: i64) -> Option[Arg] {
-    let target = total - 1 - ordinal
-    let mut cursor = list
+fn locate_opt(scope: CliScope, name: String) -> i64 {
     let mut index = 0
-    while true {
-        match cursor {
-            Some(node) => {
-                if index == target {
-                    return Some(node.item)
-                }
-                index += 1
-                cursor = node.next
-            },
-            None => { return None },
-        }
+    while index < scope.field_count() {
+        let field = scope.field(index)
+        if field.is_option() && field.name == name { return index }
+        index += 1
     }
-    return None
+    return -1
 }
 
-fn arg_spec_at(list: Option[ref ArgNode], ordinal: i64) -> Option[Arg] {
-    let total = arg_spec_count(list)
+fn locate_short(scope: CliScope, ch: i64) -> i64 {
     let mut index = 0
-    while index < total {
-        let spec = arg_spec_registered(list, total, index) orelse { return None }
-        if spec.variadic || index == ordinal {
-            return Some(spec)
+    while index < scope.field_count() {
+        let field = scope.field(index)
+        if field.is_option() && field.short != "" && unsafe { keel_str_byte_at(field.short, 0) } == ch {
+            return index
         }
         index += 1
     }
-    return None
+    return -1
 }
 
-fn arg_count(cursor0: Option[ref ArgValueNode], name: String) -> i64 {
-    let mut count = 0
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name {
-                    count += 1
-                }
-                cursor = node.next
-            },
-            None => { return count },
-        }
+fn find_sub(command: CliCommandSpec, token: String) -> i64 {
+    let mut index = 0
+    while index < command.subcommands.len {
+        let sub = command.subcommands[index]
+        if sub.name == token || choice_has(sub.aliases, token) { return index }
+        index += 1
     }
-    return count
+    return -1
 }
 
-fn has_entry(cursor0: Option[ref MatchNode], name: String, cli_only: bool) -> bool {
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name && (!cli_only || node.item.source == ValueSource.Cli) {
-                    return true
-                }
-                cursor = node.next
-            },
-            None => { return false },
-        }
+fn has_entry(entries: MatchTable, name: String, cli_only: bool) -> bool {
+    let slot = entries.find(name, MatchKind.NamedOption) orelse { return false }
+    return if cli_only { slot.saw_cli } else { slot.occurrences() > 0 }
+}
+
+fn choice_has(choices: []String, raw: String) -> bool {
+    for choice in choices {
+        if choice == raw { return true }
     }
     return false
 }
 
-fn reverse_matches(extra0: Option[ref MatchNode]) -> Option[ref MatchNode] {
-    let mut out: Option[ref MatchNode] = None
-    let mut cursor = extra0
-    while true {
-        match cursor {
-            Some(node) => {
-                out = match_push(node.item, out)
-                cursor = node.next
-            },
-            None => { return out },
-        }
+fn cli_join(values: []String, separator: String) -> String {
+    let mut out = ""
+    let mut index = 0
+    while index < values.len {
+        if index > 0 { out = out ++ separator }
+        out = out ++ values[index]
+        index += 1
     }
     return out
-}
-
-fn merge_entries(base0: Option[ref MatchNode], extra0: Option[ref MatchNode]) -> Option[ref MatchNode] {
-    let mut base = base0
-    let mut extra = reverse_matches(extra0)
-    while true {
-        match extra {
-            Some(node) => {
-                base = match_push(node.item, base)
-                extra = node.next
-            },
-            None => { return base },
-        }
-    }
-    return base
-}
-
-fn choice_has(choices: Vec[String], raw: String) -> bool {
-    let mut index = 0
-    while index < choices.len() {
-        if (choices.get(index) orelse "") == raw {
-            return true
-        }
-        index += 1
-    }
-    return false
 }
 
 fn truthy(raw: String) -> bool {
@@ -260,78 +126,100 @@ fn usage_error(kind: CommandErrKind, message: String, arg: String, usage: String
     return error
 }
 
-fn apply_one(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
-             usage: String) -> Result[Option[ref MatchNode], CommandError] {
-    let name = "--" ++ opt.long
-    if opt.kind == OptKind.Flag {
+fn range_error(raw: String, name: String, range: CliRange, usage: String) -> CommandError {
+    return usage_error(CommandErrKind.OutOfRange,
+        "value " ++ raw ++ " for '" ++ name ++ "' must be between " ++
+            fmt_i64(range.min) ++ " and " ++ fmt_i64(range.max), name, usage)
+}
+
+fn float_in_range(number: f64, range: CliRange) -> bool {
+    if !(number >= range.min as f64 && number <= range.max as f64) { return false }
+    // Integer bounds can round in f64. Check the whole part against the exact bounds,
+    // guarding the cast because i64's maximum rounds up to 2^63.
+    if number >= 9223372036854775808.0 { return false }
+    let whole = number as i64
+    return whole >= range.min && whole <= range.max
+}
+
+fn apply_one(mut slots: MatchTable, index: i64, field: CliFieldSpec, raw: String,
+             source: ValueSource, usage: String) -> Result[void, CommandError] {
+    let kind = field.opt_kind()
+    let name = "--" ++ field.name
+    if kind == OptKind.Flag {
         if raw != "" && !truthy(raw) {
-            return Ok(entries)
+            return Ok(void)
         }
-        return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries))
+        slots.record(index, None, 1, source)
+        return Ok(void)
     }
-    if opt.kind == OptKind.Count {
+    if kind == OptKind.Count {
         let mut times = 1
         if raw != "" {
             times = parse_i64(raw) orelse 1
         }
-        let mut index = 0
-        while index < times {
-            entries = match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries)
-            index += 1
-        }
-        return Ok(entries)
+        slots.record(index, None, times, source)
+        return Ok(void)
     }
-    if opt.kind == OptKind.BoolNegatable {
+    if kind == OptKind.BoolNegatable {
         let value = cli_parse_bool(raw) orelse {
             return Err(usage_error(CommandErrKind.InvalidBool,
                 "invalid boolean '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
         }
-        return Ok(match_push(MatchEntry {
-            name: opt.long, value: MatchValue.Value(if value { "true" } else { "false" }), source: source,
-        }, entries))
+        slots.record(index, Some(if value { "true" } else { "false" }), 1, source)
+        return Ok(void)
     }
-    if opt.kind == OptKind.Choice && !choice_has(opt.choices, raw) {
-        let allowed = join(opt.choices, ", ")
-        return Err(usage_error(CommandErrKind.InvalidChoice,
-            "invalid value '" ++ raw ++ "' for '" ++ name ++ "' (possible values: " ++ allowed ++ ")",
-            name, usage))
+    if kind == OptKind.Choice {
+        let choices = field.choices orelse []
+        if !choice_has(choices, raw) {
+            return Err(usage_error(CommandErrKind.InvalidChoice,
+                "invalid value '" ++ raw ++ "' for '" ++ name ++ "' (possible values: " ++
+                    cli_join(choices, ", ") ++ ")", name, usage))
+        }
     }
-    if opt.kind == OptKind.Int || opt.kind == OptKind.MultiInt {
+    if kind == OptKind.Int || kind == OptKind.MultiInt {
         let number = parse_i64(raw) orelse {
             return Err(usage_error(CommandErrKind.InvalidInt,
                 "invalid integer '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
         }
-        if opt.has_range && (number < opt.range_min || number > opt.range_max) {
-            return Err(usage_error(CommandErrKind.OutOfRange,
-                "value " ++ raw ++ " for '" ++ name ++ "' must be between " ++
-                    fmt_i64(opt.range_min) ++ " and " ++ fmt_i64(opt.range_max), name, usage))
-        }
-    }
-    if opt.kind == OptKind.Float {
-        match cli_parse_f64(raw) {
-            Some(_) => {},
-            None => {
-                return Err(usage_error(CommandErrKind.InvalidFloat,
-                    "invalid number '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        match field.range {
+            Some(range) => {
+                if number < range.min || number > range.max {
+                    return Err(range_error(raw, name, range, usage))
+                }
             },
+            None => {},
         }
     }
-    return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Value(raw), source: source }, entries))
+    if kind == OptKind.Float {
+        let number = cli_parse_f64(raw) orelse {
+            return Err(usage_error(CommandErrKind.InvalidFloat,
+                "invalid number '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        }
+        match field.range {
+            Some(range) => {
+                if !float_in_range(number, range) { return Err(range_error(raw, name, range, usage)) }
+            },
+            None => {},
+        }
+    }
+    slots.record(index, Some(raw), 1, source)
+    return Ok(void)
 }
 
-fn apply_value(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
-               usage: String) -> Result[Option[ref MatchNode], CommandError] {
-    if (opt.kind == OptKind.MultiStr || opt.kind == OptKind.MultiInt) && opt.delimiter != None {
-        let delimiter = opt.delimiter orelse ","
-        let parts = split_vec(raw, delimiter)
-        let mut index = 0
-        while index < parts.len() {
-            entries = try apply_one(entries, opt, parts.get(index) orelse "", source, usage)
-            index += 1
+fn apply_value(slots: MatchTable, index: i64, field: CliFieldSpec, raw: String,
+               source: ValueSource, usage: String) -> Result[void, CommandError] {
+    let kind = field.opt_kind()
+    if (kind == OptKind.MultiStr || kind == OptKind.MultiInt) && field.delimiter != None {
+        let parts = split_vec(raw, field.delimiter orelse ",")
+        defer parts.destroy()
+        let mut part = 0
+        while part < parts.len() {
+            try apply_one(slots, index, field, parts.get(part) orelse "", source, usage)
+            part += 1
         }
-        return Ok(entries)
+        return Ok(void)
     }
-    return apply_one(entries, opt, raw, source, usage)
+    return apply_one(slots, index, field, raw, source, usage)
 }
 
 fn edit_distance(a: String, b: String) -> i64 {
@@ -392,77 +280,53 @@ fn suggest(candidates: Vec[String], input: String) -> Option[String] {
     return None
 }
 
-fn flag_candidates(cmd: Command, inherited: Option[ref OptNode]) -> Vec[String] {
+fn flag_candidates(scope: CliScope) -> Vec[String] {
     let values = Vec[String].create()
-    let mut lists = Vec[Option[ref OptNode]].create()
-    lists.push(cmd.opts)
-    lists.push(cmd.globals)
-    lists.push(inherited)
-    let mut list_index = 0
-    while list_index < lists.len() {
-        let mut cursor = lists.get(list_index) orelse None
-        while true {
-            match cursor {
-                Some(node) => {
-                    values.push("--" ++ node.item.long)
-                    if node.item.short != "" {
-                        values.push("-" ++ node.item.short)
-                    }
-                    cursor = node.next
-                },
-                None => { break },
-            }
-        }
-        list_index += 1
-    }
-    lists.destroy()
-    return values
-}
-
-fn sub_candidates(cmd: Command) -> Vec[String] {
-    let values = Vec[String].create()
-    let mut cursor = cmd.subs
-    while true {
-        match cursor {
-            Some(node) => {
-                values.push(node.item.name)
-                let mut alias = node.item.aliases
-                while true {
-                    match alias {
-                        Some(link) => { values.push(link.item); alias = link.next },
-                        None => { break },
-                    }
-                }
-                cursor = node.next
-            },
-            None => { return values },
+    let mut index = scope.field_count()
+    while index > 0 {
+        index -= 1
+        let field = scope.field(index)
+        if field.is_option() {
+            values.push("--" ++ field.name)
+            if field.short != "" { values.push("-" ++ field.short) }
         }
     }
     return values
 }
 
-fn unknown_flag_error(cmd: Command, inherited: Option[ref OptNode], shown: String,
-                      usage: String) -> CommandError {
-    let guess = suggest(flag_candidates(cmd, inherited), shown)
+fn sub_candidates(cmd: CliCommandSpec) -> Vec[String] {
+    let values = Vec[String].create()
+    for sub in cmd.subcommands {
+        values.push(sub.name)
+        for alias in sub.aliases { values.push(alias) }
+    }
+    return values
+}
+
+fn unknown_flag_error(scope: CliScope, shown: String, usage: String) -> CommandError {
+    let candidates = flag_candidates(scope)
+    defer candidates.destroy()
+    let guess = suggest(candidates, shown)
     let mut error = command_error(CommandErrKind.UnknownFlag, "unknown option '" ++ shown ++ "'", shown)
     error.suggestion = guess
     error.usage = usage
     return error
 }
 
-fn unknown_sub_error(cmd: Command, token: String, usage: String) -> CommandError {
-    let guess = suggest(sub_candidates(cmd), token)
+fn unknown_sub_error(cmd: CliCommandSpec, token: String, usage: String) -> CommandError {
+    let candidates = sub_candidates(cmd)
+    defer candidates.destroy()
+    let guess = suggest(candidates, token)
     let mut error = command_error(CommandErrKind.UnknownSubcommand, "unknown subcommand '" ++ token ++ "'", token)
     error.suggestion = guess
     error.usage = usage
     return error
 }
 
-fn ensure_not_duplicate(entries: Option[ref MatchNode], opt: Opt, usage: String) -> Result[void, CommandError] {
-    if is_scalar(opt.kind) && has_entry(entries, opt.long, false) {
+fn ensure_not_duplicate(slot: MatchSlot, field: CliFieldSpec, usage: String) -> Result[void, CommandError] {
+    if is_scalar(field.opt_kind()) && slot.occurrences() > 0 {
         return Err(usage_error(CommandErrKind.DuplicateOption,
-            "option '--" ++ opt.long ++ "' may only be provided once", "--" ++ opt.long, usage))
+            "option '--" ++ field.name ++ "' may only be provided once", "--" ++ field.name, usage))
     }
     return Ok(void)
 }
-

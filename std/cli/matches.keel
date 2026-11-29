@@ -1,179 +1,241 @@
-//! Typed match results and accessors.
+//! Dense arena-backed match slots and typed accessors.
 
 package std.cli
 
 import std.collections.{Vec}
 import std.text
+import spec
 
-enum MatchValue {
-    Flag,
-    Value(String),
+// Keel slices use two target-sized words: the element address and length.
+// Typed storage uses the active memory scope (or the thread's root arena).
+// Keep the representation bridge here until Keel has a dynamic slice constructor.
+fn cli_slice_header(data: i64, count: i64) -> i64 {
+    let header = keel_typed_alloc_raw[[2]usize](1)
+    unsafe {
+        ptr_store[usize](header, 0, data as usize)
+        ptr_store[usize](header, 1, count as usize)
+    }
+    return header
 }
 
-struct MatchEntry {
-    name: String,
-    value: MatchValue,
-    source: ValueSource,
+fn cli_alloc_slice[T](count: i64) -> []mut T {
+    if count == 0 { return [] }
+    let data = keel_typed_alloc_raw[T](count)
+    return unsafe { ptr_load[[]mut T](cli_slice_header(data, count), 0) }
 }
 
-struct MatchNode {
-    item: MatchEntry,
-    next: Option[ref MatchNode],
+struct MatchStrings {
+    data: []mut String,
+    len: i64,
 }
 
-struct ArgValue {
-    name: String,
-    value: String,
-    source: ValueSource,
+impl MatchStrings {
+    fn empty() -> MatchStrings {
+        return MatchStrings { data: [], len: 0 }
+    }
+
+    fn push(mut self, value: String) -> MatchStrings {
+        if self.len == self.data.len {
+            let mut grown = cli_alloc_slice[String](if self.len == 0 { 4 } else { self.len * 2 })
+            let mut index = 0
+            while index < self.len {
+                grown[index] = self.data[index]
+                index += 1
+            }
+            self.data = grown
+        }
+        self.data[self.len] = value
+        self.len += 1
+        return self
+    }
+
+    fn copy_vec(self) -> Vec[String] {
+        let values = Vec[String].with_capacity(self.len)
+        let mut index = 0
+        while index < self.len {
+            values.push(self.data[index])
+            index += 1
+        }
+        return values
+    }
 }
 
-struct ArgValueNode {
-    item: ArgValue,
-    next: Option[ref ArgValueNode],
+enum MatchKind {
+    NamedOption,
+    Positional,
+    Subcommand,
+}
+
+pub struct MatchSlot {
+    pub name: String,
+    pub source: Option[ValueSource],
+    kind: MatchKind,
+    count: i64,
+    last: Option[String],
+    earlier: MatchStrings,
+    saw_cli: bool,
+}
+
+impl MatchSlot {
+    fn empty(name: String, kind: MatchKind) -> MatchSlot {
+        return MatchSlot {
+            name: name, source: None, kind: kind, count: 0, last: None,
+            earlier: MatchStrings.empty(), saw_cli: false,
+        }
+    }
+
+    // The last supplied raw value, or None for a bare flag or an absent field.
+    pub fn raw(self) -> Option[String] { return self.last }
+    pub fn occurrences(self) -> i64 { return self.count }
+
+    pub fn i64_value(self) -> Option[i64] {
+        let raw = self.last orelse { return None }
+        return parse_i64(raw)
+    }
+
+    pub fn bool_value(self) -> Option[bool] {
+        match self.last {
+            Some(raw) => { return cli_parse_bool(raw) },
+            None => { return if self.count > 0 { Some(true) } else { None } },
+        }
+    }
+
+    pub fn raw_values(self) -> Vec[String] {
+        let values = self.earlier.copy_vec()
+        match self.last {
+            Some(raw) => { values.push(raw) },
+            None => {},
+        }
+        return values
+    }
+
+    fn record(mut self, raw: Option[String], count: i64, source: ValueSource) -> MatchSlot {
+        if count <= 0 { return self }
+        match self.last {
+            Some(value) => { self.earlier = self.earlier.push(value) },
+            None => {},
+        }
+        self.last = raw
+        self.count += count
+        self.source = Some(source)
+        self.saw_cli = self.saw_cli || source == ValueSource.CliArg
+        return self
+    }
+
+    fn merge(mut self, child: MatchSlot) -> MatchSlot {
+        if self.count == 0 { return child }
+        match self.last {
+            Some(value) => { self.earlier = self.earlier.push(value) },
+            None => {},
+        }
+        let mut index = 0
+        while index < child.earlier.len {
+            self.earlier = self.earlier.push(child.earlier.data[index])
+            index += 1
+        }
+        self.last = child.last
+        self.count += child.count
+        self.source = child.source
+        self.saw_cli = self.saw_cli || child.saw_cli
+        return self
+    }
+}
+
+struct MatchTable {
+    data: []mut MatchSlot,
+    len: i64,
+}
+
+impl MatchTable {
+    fn create(capacity: i64) -> MatchTable {
+        return MatchTable { data: cli_alloc_slice[MatchSlot](capacity), len: 0 }
+    }
+
+    fn push(mut self, slot: MatchSlot) -> MatchTable {
+        if self.len == self.data.len {
+            let mut grown = cli_alloc_slice[MatchSlot](if self.len == 0 { 4 } else { self.len * 2 })
+            let mut index = 0
+            while index < self.len {
+                grown[index] = self.data[index]
+                index += 1
+            }
+            self.data = grown
+        }
+        self.data[self.len] = slot
+        self.len += 1
+        return self
+    }
+
+    fn index_of(self, name: String, kind: MatchKind) -> i64 {
+        let mut index = 0
+        while index < self.len {
+            let slot = self.data[index]
+            if slot.name == name && slot.kind == kind { return index }
+            index += 1
+        }
+        return -1
+    }
+
+    fn find(self, name: String, kind: MatchKind) -> Option[MatchSlot] {
+        let index = self.index_of(name, kind)
+        if index < 0 { return None }
+        return Some(self.data[index])
+    }
+
+    fn record(mut self, index: i64, raw: Option[String], count: i64, source: ValueSource) -> void {
+        let mut slot = self.data[index]
+        self.data[index] = slot.record(raw, count, source)
+    }
+}
+
+fn slot_source(slot: Option[MatchSlot]) -> Option[ValueSource] {
+    let found = slot orelse { return None }
+    return found.source
 }
 
 struct SubMatchNode {
     value: Matches,
 }
 
+pub struct CliGroupMatch {
+    pub tag: i64,
+    pub field: i64,
+    pub slot: MatchSlot,
+}
+
 pub struct Matches {
-    entries: Option[ref MatchNode],
-    args: Option[ref ArgValueNode],
-    positionals: Vec[String],
-    trailing_values: Vec[String],
+    slots: MatchTable,
+    groups: []mut Option[CliGroupMatch],
+    sub_index: Option[i64],
+    positionals: MatchStrings,
+    trailing_values: MatchStrings,
     sub_name: String,
     sub_path: String,
     sub: Option[ref SubMatchNode],
-    cmd_name: String,
-}
-
-fn match_push(item: MatchEntry, next: Option[ref MatchNode]) -> Option[ref MatchNode] {
-    return Some(new MatchNode { item: item, next: next })
-}
-
-fn arg_value_push(item: ArgValue, next: Option[ref ArgValueNode]) -> Option[ref ArgValueNode] {
-    return Some(new ArgValueNode { item: item, next: next })
-}
-
-fn match_at(cursor0: Option[ref MatchNode], name: String, mut index: i64) -> Option[MatchEntry] {
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name {
-                    if index == 0 {
-                        return Some(node.item)
-                    }
-                    index -= 1
-                }
-                cursor = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn match_first(cursor: Option[ref MatchNode], name: String) -> Option[MatchEntry] {
-    let mut current = cursor
-    while true {
-        match current {
-            Some(node) => {
-                if node.item.name == name {
-                    return Some(node.item)
-                }
-                current = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn match_count(cursor0: Option[ref MatchNode], name: String) -> i64 {
-    let mut count = 0
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name {
-                    count += 1
-                }
-                cursor = node.next
-            },
-            None => { return count },
-        }
-    }
-    return count
-}
-
-fn match_raw(cursor: Option[ref MatchNode], name: String) -> Option[String] {
-    return match match_first(cursor, name) {
-        Some(entry) => match entry.value {
-            MatchValue.Value(raw) => Some(raw),
-            MatchValue.Flag => None,
-        },
-        None => None,
-    }
-}
-
-fn arg_at(cursor0: Option[ref ArgValueNode], name: String, mut index: i64) -> Option[ArgValue] {
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name {
-                    if index == 0 {
-                        return Some(node.item)
-                    }
-                    index -= 1
-                }
-                cursor = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
-}
-
-fn arg_first(cursor: Option[ref ArgValueNode], name: String) -> Option[ArgValue] {
-    let mut current = cursor
-    while true {
-        match current {
-            Some(node) => {
-                if node.item.name == name {
-                    return Some(node.item)
-                }
-                current = node.next
-            },
-            None => { return None },
-        }
-    }
-    return None
 }
 
 impl Matches {
+    pub fn slot(self, index: i64) -> Option[MatchSlot] {
+        if index < 0 || index >= self.slots.len { return None }
+        return Some(self.slots.data[index])
+    }
+
+    pub fn slot_count(self) -> i64 { return self.slots.len }
+
+    pub fn group(self, index: i64) -> Option[CliGroupMatch] {
+        if index < 0 || index >= self.groups.len { return None }
+        return self.groups[index]
+    }
+
+    pub fn subcommand_index(self) -> Option[i64] { return self.sub_index }
+
     pub fn has_flag(self, name: String) -> bool {
-        if self.get_count(name) > 0 {
-            return true
-        }
-        return match match_first(self.entries, name) {
-            Some(entry) => match entry.value {
-                MatchValue.Value(raw) => raw == "true",
-                MatchValue.Flag => true,
-            },
-            None => false,
-        }
+        return self.get_count(name) > 0
     }
 
     pub fn get_bool(self, name: String) -> Option[bool] {
-        return match match_first(self.entries, name) {
-            Some(entry) => match entry.value {
-                MatchValue.Flag => Some(true),
-                MatchValue.Value(raw) => cli_parse_bool(raw),
-            },
-            None => None,
-        }
+        let slot = self.slots.find(name, MatchKind.NamedOption) orelse { return None }
+        return slot.bool_value()
     }
 
     pub fn get_bool_or(self, name: String, fallback: bool) -> bool {
@@ -181,11 +243,13 @@ impl Matches {
     }
 
     pub fn get_count(self, name: String) -> i64 {
-        return match_count(self.entries, name)
+        let slot = self.slots.find(name, MatchKind.NamedOption) orelse { return 0 }
+        return slot.occurrences()
     }
 
     pub fn get_str(self, name: String) -> Option[String] {
-        return match_raw(self.entries, name)
+        let slot = self.slots.find(name, MatchKind.NamedOption) orelse { return None }
+        return slot.raw()
     }
 
     pub fn get_str_or(self, name: String, fallback: String) -> String {
@@ -193,10 +257,8 @@ impl Matches {
     }
 
     pub fn get_i64(self, name: String) -> Option[i64] {
-        return match match_raw(self.entries, name) {
-            Some(raw) => parse_i64(raw),
-            None => None,
-        }
+        let slot = self.slots.find(name, MatchKind.NamedOption) orelse { return None }
+        return slot.i64_value()
     }
 
     pub fn get_i64_or(self, name: String, fallback: i64) -> i64 {
@@ -204,10 +266,8 @@ impl Matches {
     }
 
     pub fn get_f64(self, name: String) -> Option[f64] {
-        return match match_raw(self.entries, name) {
-            Some(raw) => cli_parse_f64(raw),
-            None => None,
-        }
+        let raw = self.get_str(name) orelse { return None }
+        return cli_parse_f64(raw)
     }
 
     pub fn get_f64_or(self, name: String, fallback: f64) -> f64 {
@@ -215,57 +275,28 @@ impl Matches {
     }
 
     pub fn get_all_str(self, name: String) -> Vec[String] {
-        let values = Vec[String].create()
-        let mut cursor = self.entries
-        while true {
-            match cursor {
-                Some(node) => {
-                    if node.item.name == name {
-                        match node.item.value {
-                            MatchValue.Value(raw) => { values.push(raw) },
-                            MatchValue.Flag => {},
-                        }
-                    }
-                    cursor = node.next
-                },
-                None => { break },
-            }
-        }
-        values.reverse()
-        return values
+        let slot = self.slots.find(name, MatchKind.NamedOption) orelse { return Vec[String].create() }
+        return slot.raw_values()
     }
 
     pub fn get_all_i64(self, name: String) -> Vec[i64] {
-        let values = Vec[i64].create()
-        let mut cursor = self.entries
-        while true {
-            match cursor {
-                Some(node) => {
-                    if node.item.name == name {
-                        match node.item.value {
-                            MatchValue.Value(raw) => {
-                                match parse_i64(raw) {
-                                    Some(number) => { values.push(number) },
-                                    None => {},
-                                }
-                            },
-                            MatchValue.Flag => {},
-                        }
-                    }
-                    cursor = node.next
-                },
-                None => { break },
+        let raw = self.get_all_str(name)
+        defer raw.destroy()
+        let values = Vec[i64].with_capacity(raw.len())
+        let mut index = 0
+        while index < raw.len() {
+            match parse_i64(raw.get(index) orelse "") {
+                Some(number) => { values.push(number) },
+                None => {},
             }
+            index += 1
         }
-        values.reverse()
         return values
     }
 
     pub fn get_arg(self, name: String) -> Option[String] {
-        return match arg_first(self.args, name) {
-            Some(entry) => Some(entry.value),
-            None => None,
-        }
+        let slot = self.slots.find(name, MatchKind.Positional) orelse { return None }
+        return slot.raw()
     }
 
     pub fn get_arg_or(self, name: String, fallback: String) -> String {
@@ -273,28 +304,12 @@ impl Matches {
     }
 
     pub fn get_arg_all(self, name: String) -> Vec[String] {
-        let values = Vec[String].create()
-        let mut cursor = self.args
-        while true {
-            match cursor {
-                Some(node) => {
-                    if node.item.name == name {
-                        values.push(node.item.value)
-                    }
-                    cursor = node.next
-                },
-                None => { break },
-            }
-        }
-        values.reverse()
-        return values
+        let slot = self.slots.find(name, MatchKind.Positional) orelse { return Vec[String].create() }
+        return slot.raw_values()
     }
 
     pub fn get_as[T: FromCliValue](self, name: String) -> Result[Option[T], CommandError] {
-        let raw = match match_raw(self.entries, name) {
-            Some(value) => value,
-            None => { return Ok(None) },
-        }
+        let raw = self.get_str(name) orelse { return Ok(None) }
         return match T::from_cli_value(raw) {
             Ok(value) => Ok(Some(value)),
             Err(message) => Err(command_error(CommandErrKind.CustomParse, "invalid value for '" ++ name ++ "': " ++ message, name)),
@@ -302,22 +317,16 @@ impl Matches {
     }
 
     pub fn value_source(self, name: String) -> Option[ValueSource] {
-        return match match_first(self.entries, name) {
-            Some(entry) => Some(entry.source),
-            None => match arg_first(self.args, name) {
-                Some(entry) => Some(entry.source),
-                None => None,
-            },
+        let source = slot_source(self.slots.find(name, MatchKind.NamedOption)) orelse {
+            slot_source(self.slots.find(name, MatchKind.Positional)) orelse {
+                slot_source(self.slots.find(name, MatchKind.Subcommand)) orelse { return None }
+            }
         }
+        return Some(if source == ValueSource.CliArg { ValueSource.Cli } else { source })
     }
 
-    pub fn subcommand_name(self) -> String {
-        return self.sub_name
-    }
-
-    pub fn subcommand_path(self) -> String {
-        return self.sub_path
-    }
+    pub fn subcommand_name(self) -> String { return self.sub_name }
+    pub fn subcommand_path(self) -> String { return self.sub_path }
 
     pub fn subcommand_matches(self) -> Option[Matches] {
         return match self.sub {
@@ -326,11 +335,6 @@ impl Matches {
         }
     }
 
-    pub fn positionals(self) -> Vec[String] {
-        return self.positionals.clone()
-    }
-
-    pub fn trailing(self) -> Vec[String] {
-        return self.trailing_values.clone()
-    }
+    pub fn positionals(self) -> Vec[String] { return self.positionals.copy_vec() }
+    pub fn trailing(self) -> Vec[String] { return self.trailing_values.copy_vec() }
 }

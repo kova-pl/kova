@@ -1,0 +1,168 @@
+//! Descriptor tables shared by generated and builder-based commands.
+
+package std.cli
+
+import types
+
+pub enum CliFieldKind {
+    Option(OptKind),
+    Positional,
+    Variadic,
+}
+
+// Inclusive integer bounds for Int, MultiInt and Float options.
+pub struct CliRange {
+    pub min: i64,
+    pub max: i64,
+}
+
+// The row's index is its slot index in the command's Matches.
+pub struct CliFieldSpec {
+    pub name: String,
+    pub kind: CliFieldKind,
+    pub short: String = "",
+    pub help: String = "",
+    pub default: Option[String] = None,
+    pub env: Option[String] = None,
+    pub required: bool = false,
+    pub hidden: bool = false,
+    pub global: bool = false,
+    pub deprecated: Option[String] = None,
+    pub value_name: String = "",
+    pub delimiter: Option[String] = None,
+    pub range: Option[CliRange] = None,
+    pub choices: Option[[]String] = None,
+}
+
+impl CliFieldSpec {
+    fn is_option(self) -> bool {
+        return match self.kind {
+            CliFieldKind.Option(_) => true,
+            _ => false,
+        }
+    }
+
+    fn opt_kind(self) -> OptKind {
+        return match self.kind {
+            CliFieldKind.Option(kind) => kind,
+            _ => OptKind.Str,
+        }
+    }
+}
+
+pub struct CliGroupVariant {
+    pub field: i64,
+    pub tag: i64,
+}
+
+// A flattened enum has one row per variant. A payload variant uses the
+// selected field's raw value, including its default when default_tag names it.
+pub struct CliGroupSpec {
+    pub name: String,
+    pub variants: []CliGroupVariant,
+    pub default_tag: Option[i64] = None,
+    pub required: bool = false,
+}
+
+pub enum CliRelation {
+    Conflicts(String, String),
+    Requires(String, String),
+}
+
+pub struct CliCommandSpec {
+    pub name: String,
+    pub about: String = "",
+    pub version: Option[String] = None,
+    pub completer: Option[fn(CompletionCtx) -> []CompletionCandidate] = None,
+    pub fields: []CliFieldSpec,
+    pub groups: []CliGroupSpec,
+    pub subcommands: []CliCommandSpec,
+    pub aliases: []String,
+    pub relations: []CliRelation,
+    pub examples: []String,
+}
+
+impl CliCommandSpec {
+    pub fn new(name: String) -> CliCommandSpec {
+        return CliCommandSpec {
+            name: name, fields: [], groups: [], subcommands: [],
+            aliases: [], relations: [], examples: [],
+        }
+    }
+
+    pub fn with_fields(mut self, fields: []CliFieldSpec) -> CliCommandSpec {
+        self.fields = fields
+        return self
+    }
+
+    pub fn with_groups(mut self, groups: []CliGroupSpec) -> CliCommandSpec {
+        self.groups = groups
+        return self
+    }
+
+    pub fn with_subcommands(mut self, subcommands: []CliCommandSpec) -> CliCommandSpec {
+        self.subcommands = subcommands
+        return self
+    }
+}
+
+// Builder operations keep value semantics by copying the modified table.
+fn cli_copy_prefix[T](source: []T, data: i64) -> void {
+    let mut index = 0
+    while index < source.len {
+        unsafe { ptr_store[T](data, index, source[index]) }
+        index += 1
+    }
+}
+
+fn cli_copy[T](source: []T) -> []T {
+    if source.len == 0 { return [] }
+    let data = keel_typed_alloc_raw[T](source.len)
+    cli_copy_prefix(source, data)
+    return unsafe { ptr_load[[]T](cli_slice_header(data, source.len), 0) }
+}
+
+fn cli_append[T](source: []T, item: T) -> []T {
+    let count = source.len + 1
+    let data = keel_typed_alloc_raw[T](count)
+    cli_copy_prefix(source, data)
+    unsafe {
+        ptr_store[T](data, source.len, item)
+        return ptr_load[[]T](cli_slice_header(data, count), 0)
+    }
+}
+
+struct CliScope {
+    command: CliCommandSpec,
+    inherited: []mut CliFieldSpec,
+}
+
+impl CliScope {
+    fn field_count(self) -> i64 { return self.command.fields.len + self.inherited.len }
+
+    fn field(self, index: i64) -> CliFieldSpec {
+        if index < self.command.fields.len { return self.command.fields[index] }
+        return self.inherited[index - self.command.fields.len]
+    }
+
+    fn child(self, command: CliCommandSpec) -> CliScope {
+        let mut globals = 0
+        for field in self.command.fields {
+            if field.global { globals += 1 }
+        }
+        if globals == 0 { return CliScope { command: command, inherited: self.inherited } }
+        let mut inherited = cli_alloc_slice[CliFieldSpec](globals + self.inherited.len)
+        let mut index = 0
+        for field in self.command.fields {
+            if field.global {
+                inherited[index] = field
+                index += 1
+            }
+        }
+        for field in self.inherited {
+            inherited[index] = field
+            index += 1
+        }
+        return CliScope { command: command, inherited: inherited }
+    }
+}

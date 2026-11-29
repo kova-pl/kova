@@ -1,0 +1,231 @@
+import std.cli
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+const FIELDS: [5]CliFieldSpec = comptime [
+    CliFieldSpec {
+        name: "port", kind: CliFieldKind.Option(OptKind.Int), short: "p", global: true,
+        env: Some("PORT"), default: Some("8080"), range: Some(CliRange { min: 1, max: 65535 }),
+        help: "Listen port",
+    },
+    CliFieldSpec { name: "human", kind: CliFieldKind.Option(OptKind.Flag) },
+    CliFieldSpec { name: "json", kind: CliFieldKind.Option(OptKind.Flag), env: Some("JSON") },
+    CliFieldSpec { name: "output-file", kind: CliFieldKind.Option(OptKind.Str), env: Some("OUTPUT") },
+    CliFieldSpec { name: "quiet", kind: CliFieldKind.Option(OptKind.Flag), short: "q" },
+]
+
+const VARIANTS: [3]CliGroupVariant = comptime [
+    CliGroupVariant { field: 1, tag: 0 },
+    CliGroupVariant { field: 2, tag: 1 },
+    CliGroupVariant { field: 3, tag: 2 },
+]
+
+enum OutputFormat {
+    Human,
+    Json,
+    File(String),
+}
+
+fn decode_format(selection: CliGroupMatch) -> OutputFormat {
+    if selection.tag == 0 { return OutputFormat.Human }
+    if selection.tag == 1 { return OutputFormat.Json }
+    assert_eq(selection.tag, 2)
+    return OutputFormat.File(selection.slot.raw() orelse "")
+}
+
+fn sample_env(key: String) -> Option[String] {
+    if key == "PORT" { return Some("9000") }
+    if key == "OUTPUT" { return Some("env.txt") }
+    return None
+}
+
+fn empty_env(key: String) -> Option[String] { return None }
+
+fn parse_table_test(spec: CliCommandSpec, args: []String, env: fn(String) -> Option[String]) -> Result[ParseResult, CommandError] {
+    let values = Vec[String].with_capacity(args.len)
+    defer values.destroy()
+    for arg in args { values.push(arg) }
+    return spec.parse_with_env(values, env)
+}
+
+fn exercise_table(spec: CliCommandSpec) {
+    match parse_table_test(spec, [], empty_env) {
+        Ok(ParseResult.Matched(matches)) => {
+            assert_eq(matches.slot_count(), 5)
+            let port = matches.slot(0) orelse { assert(false); return }
+            assert_eq(port.name, "port")
+            assert_eq(port.i64_value(), Some(8080))
+            assert_eq(port.source, Some(ValueSource.Default))
+            let json = matches.slot(2) orelse { assert(false); return }
+            assert(json.source == None)
+            let format = matches.group(0) orelse { assert(false); return }
+            assert_eq(format.field, 1)
+            assert_eq(format.slot.source, Some(ValueSource.Default))
+            assert_eq(decode_format(format), OutputFormat.Human)
+        },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, ["--json", "s", "-p9001", "config.toml"], sample_env) {
+        Ok(ParseResult.Matched(matches)) => {
+            let port = matches.slot(0) orelse { assert(false); return }
+            assert_eq(port.i64_value(), Some(9001))
+            assert_eq(port.source, Some(ValueSource.CliArg))
+            let format = matches.group(0) orelse { assert(false); return }
+            assert_eq(decode_format(format), OutputFormat.Json)
+            let sub = matches.slot(5) orelse { assert(false); return }
+            assert_eq(sub.source, Some(ValueSource.Subcommand))
+            assert_eq(matches.subcommand_index(), Some(0))
+            assert_eq(matches.subcommand_path(), "serve")
+            let child = matches.subcommand_matches() orelse { assert(false); return }
+            assert_eq(child.get_arg("config"), Some("config.toml"))
+        },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, [], sample_env) {
+        Ok(ParseResult.Matched(matches)) => {
+            let port = matches.slot(0) orelse { assert(false); return }
+            assert_eq(port.i64_value(), Some(9000))
+            assert_eq(port.source, Some(ValueSource.Env))
+            let format = matches.group(0) orelse { assert(false); return }
+            assert_eq(format.slot.source, Some(ValueSource.Env))
+            assert_eq(decode_format(format), OutputFormat.File("env.txt"))
+        },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, ["--output-file=cli.txt"], empty_env) {
+        Ok(ParseResult.Matched(matches)) => {
+            let format = matches.group(0) orelse { assert(false); return }
+            assert_eq(format.slot.source, Some(ValueSource.CliArg))
+            assert_eq(decode_format(format), OutputFormat.File("cli.txt"))
+        },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, ["--json", "--output-file", "cli.txt"], empty_env) {
+        Err(error) => {
+            assert_eq(error.kind, CommandErrKind.Conflict)
+            assert(contains(error.message, "group 'format'"))
+        },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, ["-p0"], empty_env) {
+        Err(error) => { assert_eq(error.kind, CommandErrKind.OutOfRange) },
+        _ => { assert(false) },
+    }
+    match parse_table_test(spec, ["s", "--help"], empty_env) {
+        Ok(ParseResult.ExitText(text)) => { assert(contains(text, "--port")) },
+        _ => { assert(false) },
+    }
+}
+
+fn conflicting_env(key: String) -> Option[String] {
+    if key == "JSON" { return Some("true") }
+    return sample_env(key)
+}
+
+fn test_groups() {
+    let serve = CliCommandSpec {
+        name: "serve", fields: [CliFieldSpec { name: "config", kind: CliFieldKind.Positional }],
+        aliases: ["s"], groups: [], subcommands: [], relations: [], examples: [],
+    }
+    let group = CliGroupSpec { name: "format", variants: VARIANTS[0..3], default_tag: Some(0) }
+    let mut spec = CliCommandSpec.new("tool")
+    spec = spec.with_fields(FIELDS[0..5]).with_groups([group]).with_subcommands([serve])
+    exercise_table(spec)
+
+    match parse_table_test(spec, [], conflicting_env) {
+        Err(error) => { assert_eq(error.kind, CommandErrKind.Conflict) },
+        _ => { assert(false) },
+    }
+    let mut required = CliCommandSpec.new("tool").with_fields(FIELDS[0..5])
+    required = required.with_groups([CliGroupSpec { name: "format", variants: VARIANTS[0..3], required: true }])
+    match parse_table_test(required, [], empty_env) {
+        Err(error) => { assert_eq(error.kind, CommandErrKind.MissingRequiredOpt) },
+        _ => { assert(false) },
+    }
+    let mut invalid = CliCommandSpec.new("tool").with_fields(FIELDS[0..5])
+    invalid = invalid.with_groups([CliGroupSpec { name: "format", variants: VARIANTS[0..3], default_tag: Some(42) }])
+    match invalid.validate() {
+        Err(error) => { assert_eq(error.kind, CommandErrKind.InvalidSpec) },
+        _ => { assert(false) },
+    }
+}
+
+fn check_duplicate(command: Command, flag: String) {
+    match command.parse_slice([]) {
+        Err(error) => {
+            assert_eq(error.kind, CommandErrKind.DuplicateOption)
+            assert_eq(error.arg, flag)
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn test_duplicates() {
+    check_duplicate(Command.new("tool").opt(Opt.str("file")).opt(Opt.flag("file")), "--file")
+    check_duplicate(Command.new("tool").opt(Opt.str("file").short("f")).opt(Opt.flag("force").short("f")), "-f")
+    check_duplicate(Command.new("tool").opt(Opt.bool_negatable("color")).opt(Opt.flag("no-color")), "--no-color")
+    check_duplicate(Command.new("tool").opt(Opt.flag("help")), "--help")
+    check_duplicate(Command.new("tool").global_opt(Opt.str("file").short("f"))
+        .subcommand(Command.new("run").opt(Opt.flag("force").short("f"))), "-f")
+}
+
+fn float_env(key: String) -> Option[String] {
+    return if key == "RATIO" { Some("-2.5") } else { None }
+}
+
+fn expect_float_error(spec: CliCommandSpec, args: []String, env: fn(String) -> Option[String],
+                      kind: CommandErrKind) {
+    match parse_table_test(spec, args, env) {
+        Err(error) => {
+            assert_eq(error.kind, kind)
+            assert_eq(error.arg, "--ratio")
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn test_float_range() {
+    let mut field = CliFieldSpec {
+        name: "ratio", kind: CliFieldKind.Option(OptKind.Float), env: Some("RATIO"),
+        default: Some("1.25"), range: Some(CliRange { min: -2, max: 2 }),
+    }
+    let spec = CliCommandSpec.new("tool").with_fields([field])
+    match parse_table_test(spec, [], empty_env) {
+        Ok(ParseResult.Matched(matches)) => { assert((matches.get_f64("ratio") orelse 0.0) == 1.25) },
+        _ => { assert(false) },
+    }
+    for bound in ["-2", "2"] {
+        match parse_table_test(spec, ["--ratio", bound], float_env) {
+            Ok(ParseResult.Matched(matches)) => { assert_eq(matches.get_str("ratio"), Some(bound)) },
+            _ => { assert(false) },
+        }
+    }
+    expect_float_error(spec, ["--ratio=-2.01"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(spec, ["--ratio=2.01"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(spec, ["--ratio=text"], empty_env, CommandErrKind.InvalidFloat)
+    expect_float_error(spec, [], float_env, CommandErrKind.OutOfRange)
+
+    field.default = Some("2.5")
+    let bad_default = CliCommandSpec.new("tool").with_fields([field])
+    expect_float_error(bad_default, [], empty_env, CommandErrKind.OutOfRange)
+
+    field.range = Some(CliRange { min: 9007199254740993, max: 9223372036854775807 })
+    let large = CliCommandSpec.new("tool").with_fields([field])
+    expect_float_error(large, ["--ratio=9007199254740992"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(large, ["--ratio=9223372036854775808"], empty_env, CommandErrKind.OutOfRange)
+}
+
+fn main() {
+    let arena = ArenaMgr.create(262144)
+    defer arena.destroy()
+    with (mem: arena) {
+        test_groups()
+        test_duplicates()
+        test_float_range()
+    }
+}
+
+test "compiled field tables, flattened enum payloads, duplicate flags, and numeric ranges" {
+    main()
+}

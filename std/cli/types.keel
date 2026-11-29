@@ -2,7 +2,6 @@
 
 package std.cli
 
-import std.collections.{Vec}
 import std.text
 
 pub enum OptKind {
@@ -21,6 +20,8 @@ pub enum ValueSource {
     Cli,
     Env,
     Default,
+    CliArg,
+    Subcommand,
 }
 
 pub enum Shell {
@@ -47,6 +48,7 @@ pub enum CommandErrKind {
     Conflict,
     MissingRequirement,
     CustomParse,
+    InvalidSpec,
 }
 
 pub struct CommandError {
@@ -206,31 +208,12 @@ impl FromCliValue for bool {
     }
 }
 pub struct Opt {
-    long: String,
-    short: String,
-    kind: OptKind,
-    help: String,
-    default: Option[String],
-    env: Option[String],
-    required: bool,
-    hidden: bool,
-    deprecated: Option[String],
-    value_name: String,
-    delimiter: Option[String],
-    range_min: i64,
-    range_max: i64,
-    has_range: bool,
-    choices: Vec[String],
+    spec: CliFieldSpec,
 }
 
 impl Opt {
-    fn base(long: String, kind: OptKind) -> Opt {
-        return Opt {
-            long: long, short: "", kind: kind, help: "", default: None, env: None,
-            required: false, hidden: false, deprecated: None, value_name: "",
-            delimiter: None, range_min: 0, range_max: 0, has_range: false,
-            choices: Vec[String].create(),
-        }
+    fn base(name: String, kind: OptKind) -> Opt {
+        return Opt { spec: CliFieldSpec { name: name, kind: CliFieldKind.Option(kind) } }
     }
 
     pub fn flag(long: String) -> Opt { return Opt.base(long, OptKind.Flag) }
@@ -241,229 +224,104 @@ impl Opt {
     pub fn float(long: String) -> Opt { return Opt.base(long, OptKind.Float) }
     pub fn multi_str(long: String) -> Opt { return Opt.base(long, OptKind.MultiStr) }
     pub fn multi_int(long: String) -> Opt { return Opt.base(long, OptKind.MultiInt) }
+
     pub fn choice(long: String, choices: []String) -> Opt {
         let mut opt = Opt.base(long, OptKind.Choice)
-        let mut index = 0
-        while index < choices.len {
-            opt.choices.push(choices[index])
-            index += 1
-        }
+        opt.spec.choices = Some(cli_copy(choices))
         return opt
     }
-    pub fn short(mut self, value: String) -> Opt { self.short = value; return self }
-    pub fn help(mut self, value: String) -> Opt { self.help = value; return self }
-    pub fn default_val(mut self, value: String) -> Opt { self.default = Some(value); return self }
-    pub fn env(mut self, value: String) -> Opt { self.env = Some(value); return self }
-    pub fn required(mut self) -> Opt { self.required = true; return self }
-    pub fn hidden(mut self) -> Opt { self.hidden = true; return self }
-    pub fn deprecated(mut self, value: String) -> Opt { self.deprecated = Some(value); return self }
-    pub fn value_name(mut self, value: String) -> Opt { self.value_name = value; return self }
-    pub fn delimiter(mut self, value: String) -> Opt { self.delimiter = Some(value); return self }
+
+    pub fn short(mut self, value: String) -> Opt { self.spec.short = value; return self }
+    pub fn help(mut self, value: String) -> Opt { self.spec.help = value; return self }
+    pub fn default_val(mut self, value: String) -> Opt { self.spec.default = Some(value); return self }
+    pub fn env(mut self, value: String) -> Opt { self.spec.env = Some(value); return self }
+    pub fn required(mut self) -> Opt { self.spec.required = true; return self }
+    pub fn hidden(mut self) -> Opt { self.spec.hidden = true; return self }
+    pub fn deprecated(mut self, value: String) -> Opt { self.spec.deprecated = Some(value); return self }
+    pub fn value_name(mut self, value: String) -> Opt { self.spec.value_name = value; return self }
+    pub fn delimiter(mut self, value: String) -> Opt { self.spec.delimiter = Some(value); return self }
     pub fn range(mut self, min: i64, max: i64) -> Opt {
-        self.range_min = min
-        self.range_max = max
-        self.has_range = true
+        self.spec.range = Some(CliRange { min: min, max: max })
         return self
     }
 }
+
 pub struct Arg {
-    name: String,
-    required: bool,
-    variadic: bool,
-    help: String,
-    default: Option[String],
+    spec: CliFieldSpec,
 }
 
 impl Arg {
-    fn base(name: String) -> Arg {
-        return Arg { name: name, required: false, variadic: false, help: "", default: None }
-    }
     pub fn required(name: String) -> Arg {
-        let mut arg = Arg.base(name)
-        arg.required = true
-        return arg
+        return Arg { spec: CliFieldSpec { name: name, kind: CliFieldKind.Positional, required: true } }
     }
-    pub fn optional(name: String) -> Arg { return Arg.base(name) }
+    pub fn optional(name: String) -> Arg {
+        return Arg { spec: CliFieldSpec { name: name, kind: CliFieldKind.Positional } }
+    }
     pub fn variadic(name: String) -> Arg {
-        let mut arg = Arg.base(name)
-        arg.variadic = true
-        return arg
+        return Arg { spec: CliFieldSpec { name: name, kind: CliFieldKind.Variadic } }
     }
-
     pub fn required_variadic(name: String) -> Arg {
-        let mut arg = Arg.base(name)
-        arg.required = true
-        arg.variadic = true
-        return arg
+        return Arg { spec: CliFieldSpec { name: name, kind: CliFieldKind.Variadic, required: true } }
     }
 
-    pub fn help(mut self, value: String) -> Arg { self.help = value; return self }
-    pub fn default_val(mut self, value: String) -> Arg { self.default = Some(value); return self }
-}
-
-struct OptNode {
-    item: Opt,
-    next: Option[ref OptNode],
-}
-
-struct ArgNode {
-    item: Arg,
-    next: Option[ref ArgNode],
-}
-
-struct CmdNode {
-    item: Command,
-    next: Option[ref CmdNode],
-}
-
-struct PairNode {
-    first: String,
-    second: String,
-    next: Option[ref PairNode],
-}
-
-struct StringNode {
-    item: String,
-    next: Option[ref StringNode],
-}
-
-fn opt_push(item: Opt, next: Option[ref OptNode]) -> Option[ref OptNode] {
-    return Some(new OptNode { item: item, next: next })
-}
-
-fn opt_append_all(mut base: Option[ref OptNode], extra: Option[ref OptNode]) -> Option[ref OptNode] {
-    let mut cursor = extra
-    while true {
-        match cursor {
-            Some(node) => { base = opt_push(node.item, base); cursor = node.next },
-            None => { return base },
-        }
-    }
-    return base
-}
-
-fn arg_push(item: Arg, next: Option[ref ArgNode]) -> Option[ref ArgNode] {
-    return Some(new ArgNode { item: item, next: next })
-}
-
-fn cmd_push(item: Command, next: Option[ref CmdNode]) -> Option[ref CmdNode] {
-    return Some(new CmdNode { item: item, next: next })
-}
-
-fn pair_push(first: String, second: String, next: Option[ref PairNode]) -> Option[ref PairNode] {
-    return Some(new PairNode { first: first, second: second, next: next })
-}
-
-fn string_push(item: String, next: Option[ref StringNode]) -> Option[ref StringNode] {
-    return Some(new StringNode { item: item, next: next })
+    pub fn help(mut self, value: String) -> Arg { self.spec.help = value; return self }
+    pub fn default_val(mut self, value: String) -> Arg { self.spec.default = Some(value); return self }
 }
 
 pub struct Command {
-    name: String,
-    about: String,
-    version: Option[String],
-    aliases: Option[ref StringNode],
-    opts: Option[ref OptNode],
-    globals: Option[ref OptNode],
-    args: Option[ref ArgNode],
-    subs: Option[ref CmdNode],
-    conflicts: Option[ref PairNode],
-    requires: Option[ref PairNode],
-    examples: Option[ref StringNode],
-    inherited: Option[ref OptNode],
-}
-
-fn with_inherited(command: Command, inherited: Option[ref OptNode]) -> Command {
-    let combined = inherited
-    let child_inherited = opt_append_all(combined, command.globals)
-    let mut subs: Option[ref CmdNode] = None
-    let mut cursor = command.subs
-    while true {
-        match cursor {
-            Some(node) => {
-                subs = cmd_push(with_inherited(node.item, child_inherited), subs)
-                cursor = node.next
-            },
-            None => { break },
-        }
-    }
-    return Command {
-        name: command.name, about: command.about, version: command.version,
-        aliases: command.aliases, opts: command.opts, globals: command.globals,
-        args: command.args, subs: subs, conflicts: command.conflicts,
-        requires: command.requires, examples: command.examples, inherited: combined,
-    }
-}
-
-fn rebuild_subs(subs: Option[ref CmdNode], inherited: Option[ref OptNode]) -> Option[ref CmdNode] {
-    let mut rebuilt: Option[ref CmdNode] = None
-    let mut cursor = subs
-    while true {
-        match cursor {
-            Some(node) => {
-                rebuilt = cmd_push(with_inherited(node.item, inherited), rebuilt)
-                cursor = node.next
-            },
-            None => { return rebuilt },
-        }
-    }
-    return rebuilt
+    spec: CliCommandSpec,
 }
 
 impl Command {
     pub fn new(name: String) -> Command {
-        return Command {
-            name: name, about: "", version: None, aliases: None, opts: None,
-            globals: None, args: None, subs: None, conflicts: None, requires: None,
-            examples: None, inherited: None,
-        }
+        return Command { spec: CliCommandSpec.new(name) }
     }
 
     pub fn create(name: String) -> Command { return Command.new(name) }
+    pub fn from_spec(spec: CliCommandSpec) -> Command { return Command { spec: spec } }
 
-    pub fn about(mut self, value: String) -> Command { self.about = value; return self }
-    pub fn version(mut self, value: String) -> Command { self.version = Some(value); return self }
+    pub fn about(mut self, value: String) -> Command { self.spec.about = value; return self }
+    pub fn version(mut self, value: String) -> Command { self.spec.version = Some(value); return self }
 
     pub fn alias(mut self, value: String) -> Command {
-        self.aliases = string_push(value, self.aliases)
+        self.spec.aliases = cli_append(self.spec.aliases, value)
         return self
     }
 
     pub fn opt(mut self, value: Opt) -> Command {
-        self.opts = opt_push(value, self.opts)
+        self.spec.fields = cli_append(self.spec.fields, value.spec)
         return self
     }
 
     pub fn global_opt(mut self, value: Opt) -> Command {
-        self.globals = opt_push(value, self.globals)
-        let inherited = opt_append_all(self.inherited, self.globals)
-        self.subs = rebuild_subs(self.subs, inherited)
+        let mut field = value.spec
+        field.global = true
+        self.spec.fields = cli_append(self.spec.fields, field)
         return self
     }
 
     pub fn arg(mut self, value: Arg) -> Command {
-        self.args = arg_push(value, self.args)
+        self.spec.fields = cli_append(self.spec.fields, value.spec)
         return self
     }
 
     pub fn subcommand(mut self, value: Command) -> Command {
-        let inherited = opt_append_all(self.inherited, self.globals)
-        self.subs = cmd_push(with_inherited(value, inherited), self.subs)
+        self.spec.subcommands = cli_append(self.spec.subcommands, value.spec)
         return self
     }
 
     pub fn conflicts(mut self, a: String, b: String) -> Command {
-        self.conflicts = pair_push(a, b, self.conflicts)
+        self.spec.relations = cli_append(self.spec.relations, CliRelation.Conflicts(a, b))
         return self
     }
 
     pub fn requires(mut self, a: String, b: String) -> Command {
-        self.requires = pair_push(a, b, self.requires)
+        self.spec.relations = cli_append(self.spec.relations, CliRelation.Requires(a, b))
         return self
     }
 
     pub fn example(mut self, value: String) -> Command {
-        self.examples = string_push(value, self.examples)
+        self.spec.examples = cli_append(self.spec.examples, value)
         return self
     }
 

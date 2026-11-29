@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fixtures=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$fixtures/../../.." && pwd)
+compiler=$(command -v "${1:-keelc}")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/keel-iss83.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+# The compiler searches its installed std first. Use this worktree's sources.
+mkdir "$scratch/bin"
+cp "$compiler" "$scratch/bin/keelc"
+cp -R "$root/std" "$scratch/std"
+keelc="$scratch/bin/keelc"
+unset KEEL_COMPLETE MYAPP_CONFIG PORT
+
+expect_output() {
+    local expected=$1
+    shift
+    "$@" > "$scratch/actual"
+    printf '%s' "$expected" > "$scratch/expected"
+    diff -u "$scratch/expected" "$scratch/actual"
+}
+
+verify_mode() {
+    for fixture in matches tables completion; do
+        "$keelc" test "$fixtures/$fixture.keel" "$@"
+    done
+    for fixture in matches tables; do
+        "$keelc" run "$fixtures/$fixture.keel" "$@"
+    done
+    expect_output $'application side effect\n' "$keelc" run "$fixtures/completion.keel" "$@" -- s --package done
+    expect_output $'packages/api v2\npackages/api-tests\n' \
+        env KEEL_COMPLETE=bash "$keelc" run "$fixtures/completion.keel" "$@" -- s --package packages/api
+    expect_output $'--package=packages/api v2\n--package=packages/api-tests\n' \
+        env KEEL_COMPLETE=zsh "$keelc" run "$fixtures/completion.keel" "$@" -- s --package=packages/api
+    expect_output $'packages/api v2\tworkspace package\npackages/api-tests\ttests\n' \
+        env KEEL_COMPLETE=fish "$keelc" run "$fixtures/completion.keel" "$@" -- s --package packages/api
+    expect_output '' env KEEL_COMPLETE=bash "$keelc" run "$fixtures/completion.keel" "$@" -- s --package missing
+}
+
+for fixture in matches tables completion; do
+    "$keelc" check "$fixtures/$fixture.keel"
+done
+verify_mode
+verify_mode --sanitize=mem
+
+for fixture in std_cli_pro_demo std_t0_ergo_demo std_ergonomics_demo; do
+    "$keelc" run "$root/tests/fixtures/$fixture.keel"
+    "$keelc" run "$root/tests/fixtures/$fixture.keel" --sanitize=mem
+done
+
+app="$scratch/bin/issue83-cli"
+"$keelc" build "$fixtures/completion.keel" -Oz -o "$app"
+candidates=$'packages/api v2\npackages/api-tests\n'
+"$app" completion bash > "$scratch/completion.bash"
+expect_output $'packages/api\\ v2\npackages/api-tests\n' bash --noprofile --norc -c '
+    source "$1"
+    COMP_WORDS=("$2" s --package packages/api)
+    COMP_CWORD=3
+    _issue83_cli_completions "$2" packages/api --package
+    printf "%s\n" "${COMPREPLY[@]}"
+' bash "$scratch/completion.bash" "$app"
+expect_output $'\\~/item\n' bash --noprofile --norc -c '
+    source "$1"
+    COMP_WORDS=("$2" s --dest "~/")
+    COMP_CWORD=3
+    _issue83_cli_completions "$2" "~/" --dest
+    printf "%s\n" "${COMPREPLY[@]}"
+' bash "$scratch/completion.bash" "$app"
+python3 "$fixtures/verify_bash.py" "$BASH" "$scratch/completion.bash" "$app"
+
+if command -v zsh > /dev/null; then
+    "$app" completion zsh > "$scratch/completion.zsh"
+    zsh_completion() {
+        zsh -f -c '
+            compdef() { :; }
+            compadd() { shift; printf "%s\n" "$@"; }
+            source "$1"
+            words=("$2" s --package "$3")
+            CURRENT=4
+            PREFIX="$3"
+            _issue83_cli
+        ' zsh "$scratch/completion.zsh" "$app" "$1"
+    }
+    expect_output "$candidates" zsh_completion packages/api
+    expect_output '' zsh_completion missing
+fi
+
+if command -v fish > /dev/null; then
+    "$app" completion fish > "$scratch/completion.fish"
+    expect_output $'packages/api v2\tworkspace package\npackages/api-tests\ttests\n' \
+        env PATH="$scratch/bin:$PATH" fish --no-config -c '
+            source $argv[1]
+            complete -C "issue83-cli s --package packages/api"
+        ' "$scratch/completion.fish"
+fi
