@@ -1,0 +1,254 @@
+package issue070_output
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.output.{
+    BinaryLayout, BufferSink, HumanLayout, JsonLayout, LogErr, LogLayout, LogRecord,
+    LogSink, LogSinkErr, LogfmtLayout, StreamSink,
+}
+import std.obs.logging.types.{LogLevel, LogValue}
+
+struct RecordingSink {
+    buffer: Bytes,
+    writes: Vec[i64],
+    fail: bool,
+}
+
+fn new_recording_sink(fail: bool) -> Result[RecordingSink, LogSinkErr] {
+    let buffer = match Bytes.with_capacity(64) {
+        Ok(value) => value,
+        Err(_) => { return Err(LogSinkErr.OutOfMemory) },
+    }
+    let writes = Vec[i64].with_capacity(1)
+    writes.push(0)
+    return Ok(RecordingSink {
+        buffer: buffer,
+        writes: writes,
+        fail: fail,
+    })
+}
+
+impl RecordingSink {
+    fn write_count(self) -> i64 {
+        if self.writes.len() == 1 {
+            return self.writes.index_get(0)
+        }
+        return 0
+    }
+
+    fn text(self) -> String {
+        return self.buffer.to_str() catch |_| { "" }
+    }
+
+    fn destroy(self) -> void {
+        let buffer = self.buffer
+        let writes = self.writes
+        buffer.destroy()
+        writes.destroy()
+    }
+}
+
+impl LogSink for RecordingSink {
+    pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        let count = self.write_count()
+        let _ = self.writes.set(0, count + 1)
+        if self.fail {
+            return Err(LogSinkErr.Closed)
+        }
+        return match self.buffer.append_bytes(frame) {
+            Ok(_) => Ok(void),
+            Err(_) => Err(LogSinkErr.OutOfMemory),
+        }
+    }
+}
+
+fn sample_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("n", LogValue.Int(42)), true)
+    assert_eq(fields.set("ok", LogValue.Bool(true)), true)
+    assert_eq(fields.set("text", LogValue.Text("a b")), true)
+    return fields
+}
+
+fn sample_record(fields: LogFields) -> LogRecord {
+    return LogRecord.create(LogLevel.Info, "api", 7 as u32, "hi", fields)
+}
+
+fn render_json(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = JsonLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_human(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = HumanLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_logfmt(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = LogfmtLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_binary(record: LogRecord) -> Result[Bytes, LogErr] {
+    let sink = BufferSink.create() catch |_| { return Err(LogErr.OutOfMemory) }
+    let layout = BinaryLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(error) => {
+            sink.destroy()
+            return Err(error)
+        },
+    }
+    let frame = match sink.bytes().slice_owned(0, sink.len()) {
+        Ok(value) => value,
+        Err(_) => {
+            sink.destroy()
+            return Err(LogErr.OutOfMemory)
+        },
+    }
+    sink.destroy()
+    return Ok(frame)
+}
+
+fn frame_u32(frame: Bytes, offset: i64) -> i64 {
+    let first = frame.at(offset) orelse { return -1 }
+    let second = frame.at(offset + 1) orelse { return -1 }
+    let third = frame.at(offset + 2) orelse { return -1 }
+    let fourth = frame.at(offset + 3) orelse { return -1 }
+    return (first as i64) | ((second as i64) << 8) | ((third as i64) << 16) |
+        ((fourth as i64) << 24)
+}
+
+fn assert_frame(frame: Bytes, expected: [68]u8) -> void {
+    assert_eq(frame.len(), 68)
+    let mut index = 0
+    while index < 68 {
+        let actual = frame.at(index) orelse { 0 as u8 }
+        assert_eq(actual, expected[index])
+        index += 1
+    }
+}
+
+fn noop_write(frame: Bytes) -> Result[void, LogSinkErr] {
+    let _ = frame
+    return Ok(void)
+}
+
+fn rejected_write(frame: Bytes) -> Result[void, LogSinkErr] {
+    let _ = frame
+    return Err(LogSinkErr.WriteFailed)
+}
+
+test "all text layouts exact" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    assert_eq(render_json(record),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"hi\",\"fields\":{\"n\":42,\"ok\":true,\"text\":\"a b\"}}\n")
+    assert_eq(render_human(record), "INFO api#7 msg=\"hi\" n=42 ok=true text=\"a b\"\n")
+    assert_eq(render_logfmt(record),
+        "level=info target=\"api\" callsite=7 msg=\"hi\" n=42 ok=true text=\"a b\"\n")
+}
+
+test "escaping is layout specific" {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("text", LogValue.Text("q\"\\")), true)
+    let record = LogRecord.create(LogLevel.Warn, "api\"x", 9 as u32, "a\nb", fields)
+    assert_eq(render_json(record),
+        "{\"level\":\"warn\",\"target\":\"api\\\"x\",\"callsite_id\":9,\"msg\":\"a\\u000ab\",\"fields\":{\"text\":\"q\\\"\\\\\"}}\n")
+    assert_eq(render_human(record), "WARN api\"x#9 msg=\"a\\nb\" text=\"q\\\"\\\\\"\n")
+    assert_eq(render_logfmt(record),
+        "level=warn target=\"api\\\"x\" callsite=9 msg=\"a\\nb\" text=\"q\\\"\\\\\"\n")
+}
+
+test "sink failures propagate" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    let failing = new_recording_sink(true) catch |_| { return }
+    defer failing.destroy()
+    let layout = JsonLayout.create()
+    match layout.write_record(record, failing) {
+        Err(LogErr.Sink(LogSinkErr.Closed)) => {},
+        _ => assert_msg(false, "sink failure must propagate"),
+    }
+    assert_eq(failing.write_count(), 1)
+
+    let stream_failure = StreamSink.create(rejected_write)
+    match layout.write_record(record, stream_failure) {
+        Err(LogErr.Sink(LogSinkErr.WriteFailed)) => {},
+        _ => assert_msg(false, "stream sink failure must propagate"),
+    }
+}
+
+test "stream sink delegates successfully" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    let sink = StreamSink.create(noop_write)
+    let layout = LogfmtLayout.create()
+    assert_eq(match layout.write_record(record, sink) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+}
+
+test "recording sink is fixture-owned" {
+    let sink = new_recording_sink(false) catch |_| { return }
+    defer sink.destroy()
+    let first = Bytes.from_str("a") catch |_| { return }
+    defer first.destroy()
+    let second = Bytes.from_str("b") catch |_| { return }
+    defer second.destroy()
+    assert_eq(match sink.write(first) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(match sink.write(second) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(sink.write_count(), 2)
+    assert_eq(sink.text(), "ab")
+}
+
+test "binary frame is exact and little endian" {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("n", LogValue.Int(42)), true)
+    assert_eq(fields.set("ok", LogValue.Bool(true)), true)
+    assert_eq(fields.set("text", LogValue.Text("x")), true)
+    let record = sample_record(fields)
+    let frame = render_binary(record) catch |_| {
+        assert_msg(false, "binary layout failed")
+        return
+    }
+    defer frame.destroy()
+    let expected: [68]u8 = [
+        75, 76, 79, 71, 1, 0, 0, 0, 56, 0, 0, 0,
+        1, 7, 0, 0, 0, 3, 0, 0, 0, 97, 112, 105,
+        2, 0, 0, 0, 104, 105, 3, 0,
+        1, 0, 0, 0, 110, 2, 42, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 111, 107, 3, 1,
+        4, 0, 0, 0, 116, 101, 120, 116, 1, 1, 0, 0, 0, 120,
+    ]
+    assert_frame(frame, expected)
+    assert_eq(frame_u32(frame, 8), 56)
+    assert_eq(frame_u32(frame, 13), 7)
+    assert_eq(frame_u32(frame, 63), 1)
+}
