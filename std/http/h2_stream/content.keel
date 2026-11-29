@@ -1,0 +1,227 @@
+//! Shared transport for optional bounded HTTP content codings.
+package std.http.h2_stream.content
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.http.h2_stream.{H2BodyError, H2Multiplexer}
+
+pub enum H2CodingError {
+    Body(H2BodyError),
+    InvalidArgument,
+    InvalidLimit,
+    LimitExceeded,
+    InvalidState,
+    Malformed,
+    OutOfMemory,
+}
+
+const H2_CODING_CHUNK: i64 = 16384
+
+pub trait H2BodyEncoder {
+    fn encode_push(mut self, input: ByteString) -> Result[void, H2CodingError]
+    fn encode_finish(mut self) -> Result[void, H2CodingError]
+    fn encode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError]
+    fn encode_cancel(mut self) -> void
+    fn encode_close(move self) -> void
+}
+
+pub trait H2BodyDecoder {
+    fn decode_push(mut self, input: Bytes) -> Result[void, H2CodingError]
+    fn decode_finish(mut self) -> Result[void, H2CodingError]
+    fn decode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError]
+    fn decode_cancel(mut self) -> void
+    fn decode_close(move self) -> void
+}
+
+@unique
+pub struct H2EncodedBody[W] {
+    codec: W,
+    mux: H2Multiplexer,
+    stream_id: i64,
+    pending: Bytes,
+    offset: i64,
+    encoded: bool,
+    ended: bool,
+}
+
+impl[W: H2BodyEncoder] H2EncodedBody[W] {
+    pub fn create(
+        mux: H2Multiplexer, stream_id: i64, move codec: W,
+    ) -> Result[H2EncodedBody[W], H2CodingError] {
+        let pending = Bytes.owned_with_capacity(H2_CODING_CHUNK) catch |_| {
+            codec.encode_close()
+            return Err(H2CodingError.OutOfMemory)
+        }
+        return Ok(H2EncodedBody[W] {
+            codec: move codec, mux: mux, stream_id: stream_id, pending: pending,
+            offset: 0, encoded: false, ended: false,
+        })
+    }
+
+    fn transport_error(mut self, error: H2BodyError) -> H2CodingError {
+        if let H2BodyError.Reset(_) = error {
+            self.codec.encode_cancel()
+            self.pending.clear()
+            self.offset = 0
+        }
+        return H2CodingError.Body(error)
+    }
+
+    fn check(mut self) -> Result[void, H2CodingError] {
+        self.mux.check_body(self.stream_id) catch |error| {
+            return Err(self.transport_error(error))
+        }
+        return Ok(void)
+    }
+
+    pub fn write(mut self, input: ByteString) -> Result[void, H2CodingError] {
+        try self.check()
+        self.codec.encode_push(input) catch |error| {
+            try self.check()
+            return Err(error)
+        }
+        return self.check()
+    }
+
+    // Finish the bounded codec and send its bytes through HTTP/2 flow
+    // control. A timed-out call can resume at its unsent byte on retry.
+    pub fn finish(mut self, deadline_ns: i64) -> Result[void, H2CodingError] {
+        try self.check()
+        if self.ended { return Ok(void) }
+        if !self.encoded {
+            self.codec.encode_finish() catch |error| {
+                try self.check()
+                return Err(error)
+            }
+            self.encoded = true
+        }
+        while true {
+            if self.offset == self.pending.len() {
+                try self.check()
+                self.pending.clear()
+                self.offset = 0
+                let count = self.codec.encode_read(self.pending, H2_CODING_CHUNK) catch |error| {
+                    try self.check()
+                    return Err(error)
+                }
+                if count == 0 {
+                    self.mux.finish(self.stream_id) catch |error| {
+                        return Err(self.transport_error(error))
+                    }
+                    self.ended = true
+                    return Ok(void)
+                }
+            }
+            let written = self.mux.write(
+                self.stream_id,
+                self.pending,
+                self.offset,
+                deadline_ns,
+            ) catch |error| {
+                return Err(self.transport_error(error))
+            }
+            self.offset += written
+        }
+    }
+
+    pub fn close(move self) -> void {
+        let H2EncodedBody { codec: move codec, pending: pending,..} = move self
+        codec.encode_close()
+        pending.destroy()
+    }
+}
+
+@unique
+pub struct H2DecodedBody[R] {
+    codec: R,
+    mux: H2Multiplexer,
+    stream_id: i64,
+    input_chunk: i64,
+    decoded: bool,
+}
+
+impl[R: H2BodyDecoder] H2DecodedBody[R] {
+    pub fn create(
+        mux: H2Multiplexer, stream_id: i64, move codec: R, max_chunk_bytes: i64,
+    ) -> H2DecodedBody[R] {
+        let chunk = if max_chunk_bytes > 0 && max_chunk_bytes < H2_CODING_CHUNK {
+            max_chunk_bytes
+        } else {
+            H2_CODING_CHUNK
+        }
+        return H2DecodedBody[R] {
+            codec: move codec, mux: mux, stream_id: stream_id, input_chunk: chunk, decoded: false,
+        }
+    }
+
+    fn transport_error(mut self, error: H2BodyError) -> H2CodingError {
+        if let H2BodyError.Reset(_) = error { self.codec.decode_cancel() }
+        return H2CodingError.Body(error)
+    }
+
+    fn check(mut self) -> Result[void, H2CodingError] {
+        self.mux.check_body(self.stream_id) catch |error| {
+            return Err(self.transport_error(error))
+        }
+        return Ok(void)
+    }
+
+    fn receive(mut self, deadline_ns: i64) -> Result[void, H2CodingError] {
+        let input = Bytes.with_capacity(self.input_chunk) catch |_| {
+            return Err(H2CodingError.OutOfMemory)
+        }
+        defer input.destroy()
+        while true {
+            input.clear()
+            let got = self.mux.read(
+                self.stream_id,
+                input,
+                self.input_chunk,
+                deadline_ns,
+            ) catch |error| {
+                return Err(self.transport_error(error))
+            }
+            try self.check()
+            if got == 0 { break }
+            self.codec.decode_push(input) catch |error| {
+                try self.check()
+                return Err(error)
+            }
+        }
+        self.codec.decode_finish() catch |error| {
+            try self.check()
+            return Err(error)
+        }
+        self.decoded = true
+        return self.check()
+    }
+
+    // Feed bounded chunks as they arrive, releasing wire credit along the
+    // way. The bounded codecs expose expanded bytes after end-of-input.
+    pub fn read(
+        mut self,
+        dst: Bytes,
+        max_bytes: i64,
+        deadline_ns: i64,
+    ) -> Result[i64, H2CodingError] {
+        if max_bytes <= 0 { return Err(H2CodingError.InvalidArgument) }
+        try self.check()
+        if !self.decoded { try self.receive(deadline_ns) }
+        let previous = dst.len()
+        let count = self.codec.decode_read(dst, max_bytes) catch |error| {
+            dst.set_len(previous)
+            try self.check()
+            return Err(error)
+        }
+        self.check() catch |error| {
+            dst.set_len(previous)
+            return Err(error)
+        }
+        return Ok(count)
+    }
+
+    pub fn close(move self) -> void {
+        let H2DecodedBody { codec: move codec,..} = move self
+        codec.decode_close()
+    }
+}

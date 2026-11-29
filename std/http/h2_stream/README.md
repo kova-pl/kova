@@ -33,3 +33,20 @@ WINDOW_UPDATE. The engine retires the reset stream's windows and frees its
 protocol slot immediately. Call `release` after the body is closed and its
 users have returned to reclaim the application-side record. This also
 discards and returns credit for any unread bytes on normal closure.
+
+## Bounded gzip
+
+Import `std.http.h2_stream.gzip` to use `gzip_body_writer` and
+`gzip_body_reader` with the limits from
+`std.compress.bounded_stream.gzip_stream`. Select the content coding through
+your HTTP headers. Write expanded chunks to the adapter, then call `finish`
+to send the encoded body and END_STREAM through the multiplexer. The reader
+accepts encoded chunks as DATA arrives and releases wire credit along the way.
+It delivers bounded expanded chunks after the codec validates end-of-input.
+
+Time limits apply to body and flow-control waits. A timed-out reader retains
+the encoded input it has accepted, and a timed-out writer can resume
+`finish` at the unsent byte. RST_STREAM wakes both kinds of wait, cancels
+their codec state, and surfaces the original HTTP/2 error code. Codec calls
+run synchronously outside the connection gate and check for reset between
+steps. Close each adapter after its final operation.

@@ -1,0 +1,111 @@
+//! HTTP gzip content coding using the bounded gzip adapters.
+package std.http.h2_stream.gzip
+
+import std.bytes.{Bytes}
+import std.compress.bounded_stream.gzip_stream.{
+    BoundedError, BoundedLimits, GzipMemberPolicy, GzipReader, GzipWriter,
+}
+import std.encoding.{ByteString}
+import std.http.h2_stream.content.{
+    H2BodyDecoder, H2BodyEncoder, H2CodingError, H2DecodedBody, H2EncodedBody,
+}
+import std.http.h2_stream.{H2Multiplexer}
+
+@unique
+pub struct H2GzipEncoder { codec: GzipWriter }
+
+@unique
+pub struct H2GzipDecoder { codec: GzipReader }
+
+pub type H2GzipWriter = H2EncodedBody[H2GzipEncoder]
+pub type H2GzipReader = H2DecodedBody[H2GzipDecoder]
+
+fn h2_gzip_error(error: BoundedError) -> H2CodingError {
+    return match error {
+        BoundedError.InvalidLimit => H2CodingError.InvalidLimit,
+        BoundedError.InvalidArgument => H2CodingError.InvalidArgument,
+        BoundedError.AllocationFailed => H2CodingError.OutOfMemory,
+        BoundedError.CompressedLimitExceeded | BoundedError.ExpandedLimitExceeded |
+        BoundedError.ExpansionRatioExceeded | BoundedError.WindowLimitExceeded |
+        BoundedError.ChunkLimitExceeded | BoundedError.MemberLimitExceeded |
+        BoundedError.HeaderLimitExceeded => H2CodingError.LimitExceeded,
+        BoundedError.NotFinished | BoundedError.AlreadyFinished |
+        BoundedError.Closed | BoundedError.Cancelled => H2CodingError.InvalidState,
+        _ => H2CodingError.Malformed,
+    }
+}
+
+impl H2BodyEncoder for H2GzipEncoder {
+    pub fn encode_push(mut self, input: ByteString) -> Result[void, H2CodingError] {
+        self.codec.write(input) catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn encode_finish(mut self) -> Result[void, H2CodingError] {
+        self.codec.finish() catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn encode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError] {
+        let count = self.codec.read(
+            dst,
+            max_bytes,
+        ) catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(count)
+    }
+
+    pub fn encode_cancel(mut self) -> void { self.codec.cancel() }
+    pub fn encode_close(move self) -> void {
+        let H2GzipEncoder { codec: move codec } = move self
+        codec.close()
+    }
+}
+
+impl H2BodyDecoder for H2GzipDecoder {
+    pub fn decode_push(mut self, input: Bytes) -> Result[void, H2CodingError] {
+        self.codec.feed(ByteString.from_bytes(input)) catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn decode_finish(mut self) -> Result[void, H2CodingError] {
+        self.codec.finish_input() catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(void)
+    }
+
+    pub fn decode_read(mut self, dst: Bytes, max_bytes: i64) -> Result[i64, H2CodingError] {
+        let count = self.codec.read(
+            dst,
+            max_bytes,
+        ) catch |error| { return Err(h2_gzip_error(error)) }
+        return Ok(count)
+    }
+
+    pub fn decode_cancel(mut self) -> void { self.codec.cancel() }
+    pub fn decode_close(move self) -> void {
+        let H2GzipDecoder { codec: move codec } = move self
+        codec.close()
+    }
+}
+
+pub fn gzip_body_writer(
+    mux: H2Multiplexer, stream_id: i64, limits: BoundedLimits,
+) -> Result[H2GzipWriter, H2CodingError] {
+    let codec = GzipWriter.create(limits) catch |error| { return Err(h2_gzip_error(error)) }
+    let encoder = H2GzipEncoder { codec: move codec }
+    return H2EncodedBody[H2GzipEncoder].create(mux, stream_id, move encoder)
+}
+
+pub fn gzip_body_reader(
+    mux: H2Multiplexer, stream_id: i64, limits: BoundedLimits, policy: GzipMemberPolicy,
+) -> Result[H2GzipReader, H2CodingError] {
+    let codec = GzipReader.create_with_policy(limits, policy) catch |error| {
+        return Err(h2_gzip_error(error))
+    }
+    let decoder = H2GzipDecoder { codec: move codec }
+    return Ok(H2DecodedBody[H2GzipDecoder].create(
+        mux,
+        stream_id,
+        move decoder,
+        limits.max_chunk_bytes,
+    ))
+}
