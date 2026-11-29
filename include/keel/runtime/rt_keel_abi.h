@@ -14,7 +14,8 @@ extern "C" {
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
 void keel_vthread_destroy(int64_t manager);
-/* CPU callbacks use a separate bounded OS pool and complete before return. */
+/* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
+ * and complete before return. */
 typedef int64_t (*keel_cpu_entry_fn_t)(int64_t arg);
 int64_t keel_vthread_offload_cpu(int64_t manager, keel_cpu_entry_fn_t entry, int64_t arg);
 

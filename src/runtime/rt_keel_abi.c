@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -209,6 +210,7 @@ typedef struct {
     keel_cpu_entry_fn_t entry;
     int64_t arg;
     keel_domain_t* domain;
+    void* arena;
     keel_attenuation_cap_t cap;
 } cpu_call_t;
 
@@ -218,10 +220,12 @@ static int64_t run_cpu_call(void* arg) {
     keel_context_frame_t* previous = *slot;
     keel_context_frame_t frame = {.domain = call->domain};
     *slot = &frame;
+    keel_mem_push(call->arena);
     keel_cap_scope_t cap;
     keel_cap_scope_push(&cap, call->cap);
     const int64_t result = call->entry(call->arg);
     keel_cap_scope_pop(&cap);
+    keel_mem_pop();
     *slot = previous;
     return result;
 }
@@ -243,9 +247,12 @@ int64_t keel_vthread_offload_cpu(int64_t handle, keel_cpu_entry_fn_t entry, int6
     keel_os_mutex_unlock(&manager->cpu_gate);
     if (!cpu) return KEEL_SPAWN_OVERLOADED;
 
-    /* Once admitted, a CPU callback runs to completion. Its caller can lend
-     * the job storage until offload_pool_run has drained it. */
-    cpu_call_t call = {entry, arg, keel_current_frame()->domain, keel_cap_snapshot()};
+    /* The caller lends its arena and job storage until the callback finishes.
+     * Managed values returned by the callback then live in the caller's arena. */
+    cpu_call_t call = {
+        .entry = entry, .arg = arg, .domain = keel_current_frame()->domain,
+        .arena = keel_mem_current(), .cap = keel_cap_snapshot(),
+    };
     keel_io_err_t status = keel_offload_pool_run(cpu, run_cpu_call, &call, NULL, NULL);
     if (status == KEEL_IO_OK) return KEEL_SPAWN_OK;
     if (status == KEEL_IO_WOULD_BLOCK) return KEEL_SPAWN_OVERLOADED;
