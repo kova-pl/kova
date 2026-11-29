@@ -15,6 +15,7 @@ typedef enum {
     KEEL_TLS_IO_FAILED = -5,
     KEEL_TLS_CANCELED = -6,
     KEEL_TLS_TIMED_OUT = -7,
+    KEEL_TLS_NO_COMMON_PROTOCOL = -8,
 } keel_tls_status_t;
 
 int32_t keel_tls_backend_status(void);
@@ -27,6 +28,17 @@ int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_fil
                             uint64_t deadline_ns);
 int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_file,
                            uint64_t deadline_ns);
+
+/* ALPN lists borrow a Bytes handle containing length-prefixed protocol names
+ * through the handshake. An empty list disables ALPN. The server selects in
+ * local preference order and rejects a present offer with no match. */
+int64_t keel_tls_connect_fd_with_alpn(int64_t fd, const char* hostname, const char* ca_file,
+                                     uint64_t deadline_ns, int64_t protocols);
+int64_t keel_tls_accept_fd_with_alpn(int64_t fd, const char* cert_file, const char* key_file,
+                                    uint64_t deadline_ns, int64_t protocols);
+/* Copy the selected protocol to a Bytes handle. Returns its size, zero for
+ * absent ALPN, or a negative status. */
+int32_t keel_tls_get_alpn(int64_t handle, int64_t buffer);
 
 /* Serialize all operations on a handle. I/O returns actual progress, or a
  * negative status. Read returns zero on close_notify or a zero-length request.

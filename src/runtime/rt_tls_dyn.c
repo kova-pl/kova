@@ -47,6 +47,8 @@ typedef struct x509_store_ctx_st X509_STORE_CTX;
 typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
 typedef struct bio_st BIO;
 typedef struct bio_method_st BIO_METHOD;
+typedef int (*tls_alpn_select_fn)(SSL*, const unsigned char**, unsigned char*,
+                                  const unsigned char*, unsigned int, void*);
 
 enum {
     TLS1_2_VERSION = 0x0303,
@@ -59,6 +61,12 @@ enum {
     SSL_CTRL_SET_TLSEXT_HOSTNAME = 55,
     SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
     SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
+    SSL_TLSEXT_ERR_OK = 0,
+    SSL_TLSEXT_ERR_ALERT_FATAL = 2,
+    OPENSSL_NPN_NEGOTIATED = 1,
+    /* OpenSSL 3 packs the SSL library number above the reason bits. */
+    TLS_ERR_NO_APPLICATION_PROTOCOL = (20 << 23) | 235,
+    TLS_ERR_ALERT_NO_APPLICATION_PROTOCOL = (20 << 23) | 1120,
     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 4,
     BIO_TYPE_SOURCE_SINK = 0x0400,
     BIO_CTRL_FLUSH = 11,
@@ -82,6 +90,7 @@ enum {
     X(int, SSL_CTX_use_PrivateKey_file, (SSL_CTX*, const char*, int)) \
     X(int, SSL_CTX_check_private_key, (const SSL_CTX*)) \
     X(void, SSL_CTX_set_default_passwd_cb, (SSL_CTX*, int (*)(char*, int, int, void*))) \
+    X(void, SSL_CTX_set_alpn_select_cb, (SSL_CTX*, tls_alpn_select_fn, void*)) \
     X(X509_STORE*, SSL_CTX_get_cert_store, (const SSL_CTX*)) \
     X(SSL*, SSL_new, (SSL_CTX*)) \
     X(void, SSL_free, (SSL*)) \
@@ -89,6 +98,9 @@ enum {
     X(long, SSL_ctrl, (SSL*, int, long, void*)) \
     X(X509_VERIFY_PARAM*, SSL_get0_param, (SSL*)) \
     X(long, SSL_get_verify_result, (const SSL*)) \
+    X(int, SSL_set_alpn_protos, (SSL*, const unsigned char*, unsigned int)) \
+    X(void, SSL_get0_alpn_selected, (const SSL*, const unsigned char**, unsigned int*)) \
+    X(int, SSL_select_next_proto, (unsigned char**, unsigned char*, const unsigned char*, unsigned int, const unsigned char*, unsigned int)) \
     X(int, SSL_connect, (SSL*)) \
     X(int, SSL_accept, (SSL*)) \
     X(int, SSL_read_ex, (SSL*, void*, size_t, size_t*)) \
@@ -99,6 +111,7 @@ enum {
 #define TLS_CRYPTO_SYMBOLS(X) \
     X(unsigned int, OPENSSL_version_major, (void)) \
     X(void, ERR_clear_error, (void)) \
+    X(unsigned long, ERR_peek_last_error, (void)) \
     X(int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM*, const char*, size_t)) \
     X(int, X509_VERIFY_PARAM_set1_ip_asc, (X509_VERIFY_PARAM*, const char*)) \
     X(void, X509_VERIFY_PARAM_set_hostflags, (X509_VERIFY_PARAM*, unsigned int)) \
@@ -131,6 +144,11 @@ typedef struct {
     SSL* ssl;
     bool failed;
 } tls_stream_t;
+
+typedef struct {
+    const unsigned char* data;
+    unsigned int length;
+} tls_alpn_list_t;
 
 static tls_module_t tls_open(const char* path) {
 #if defined(_WIN32)
@@ -440,13 +458,43 @@ static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uin
     return KEEL_TLS_IO_FAILED;
 }
 
+static bool tls_alpn_list(int64_t protocols, tls_alpn_list_t* list) {
+    if (!protocols) return true;
+    int64_t length = keel_bytes_len(protocols);
+    /* The extension payload includes two bytes for the list length. */
+    if (length < 0 || length > UINT16_MAX - 2) return false;
+    list->data = (const unsigned char*)keel_bytes_data(protocols);
+    list->length = (unsigned int)length;
+    for (unsigned int pos = 0; pos < list->length;) {
+        unsigned int size = list->data[pos++];
+        if (!size || size > list->length - pos) return false;
+        pos += size;
+    }
+    return true;
+}
+
+static int tls_select_alpn(SSL* ssl, const unsigned char** out, unsigned char* out_length,
+                           const unsigned char* offers, unsigned int offer_length, void* arg) {
+    (void)ssl;
+    const tls_alpn_list_t* protocols = arg;
+    unsigned char* selected = NULL;
+    if (tls.SSL_select_next_proto(&selected, out_length, protocols->data, protocols->length,
+                                  offers, offer_length) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+
 static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* ca_or_key,
-                              uint64_t deadline, bool server) {
+                              uint64_t deadline, bool server, int64_t protocols) {
     keel_tls_status_t status = keel_tls_backend_status();
     if (status != KEEL_TLS_OK) return status;
     if (fd < 0 || !name_or_cert || !name_or_cert[0] || (server && (!ca_or_key || !ca_or_key[0]))) {
         return KEEL_TLS_BAD_CONFIG;
     }
+    tls_alpn_list_t alpn = {0};
+    if (!tls_alpn_list(protocols, &alpn)) return KEEL_TLS_BAD_CONFIG;
     status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
     if (!keel_default_reactor() || !tls_prepare_socket((tls_socket_t)fd)) return KEEL_TLS_IO_FAILED;
@@ -464,12 +512,14 @@ static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* c
         if (tls.SSL_CTX_use_certificate_chain_file(ctx, name_or_cert) != 1 ||
             tls.SSL_CTX_use_PrivateKey_file(ctx, ca_or_key, SSL_FILETYPE_PEM) != 1 ||
             tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
+        if (alpn.length) tls.SSL_CTX_set_alpn_select_cb(ctx, tls_select_alpn, &alpn);
     } else {
         if (!tls_trust(ctx, ca_or_key)) goto fail;
         tls.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     }
     stream->ssl = tls.SSL_new(ctx);
     if (!stream->ssl || (!server && !tls_peer(stream->ssl, name_or_cert))) goto fail;
+    if (!server && alpn.length && tls.SSL_set_alpn_protos(stream->ssl, alpn.data, alpn.length) != 0) goto fail;
     BIO* bio = tls.BIO_new(tls.socket_method);
     if (!bio) goto fail;
     tls.BIO_set_data(bio, stream);
@@ -482,6 +532,8 @@ static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* c
         tls.ERR_clear_error();
         int result = server ? tls.SSL_accept(stream->ssl) : tls.SSL_connect(stream->ssl);
         if (result == 1) {
+            /* The context survives via SSL. Its callback borrows handshake storage. */
+            if (server && alpn.length) tls.SSL_CTX_set_alpn_select_cb(ctx, NULL, NULL);
             tls.SSL_CTX_free(ctx);
             return (int64_t)(intptr_t)stream;
         }
@@ -492,6 +544,12 @@ static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* c
         }
         if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
             status = KEEL_TLS_HANDSHAKE_FAILED;
+            if (alpn.length) {
+                unsigned long reason = tls.ERR_peek_last_error();
+                if (reason == TLS_ERR_NO_APPLICATION_PROTOCOL || reason == TLS_ERR_ALERT_NO_APPLICATION_PROTOCOL) {
+                    status = KEEL_TLS_NO_COMMON_PROTOCOL;
+                }
+            }
             break;
         }
         status = tls_wait(stream, error, deadline);
@@ -506,11 +564,33 @@ fail:
 }
 
 int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_file, uint64_t deadline_ns) {
-    return tls_handshake(fd, hostname, ca_file, deadline_ns, false);
+    return tls_handshake(fd, hostname, ca_file, deadline_ns, false, 0);
 }
 
 int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_file, uint64_t deadline_ns) {
-    return tls_handshake(fd, cert_file, key_file, deadline_ns, true);
+    return tls_handshake(fd, cert_file, key_file, deadline_ns, true, 0);
+}
+
+int64_t keel_tls_connect_fd_with_alpn(int64_t fd, const char* hostname, const char* ca_file,
+                                     uint64_t deadline_ns, int64_t protocols) {
+    return tls_handshake(fd, hostname, ca_file, deadline_ns, false, protocols);
+}
+
+int64_t keel_tls_accept_fd_with_alpn(int64_t fd, const char* cert_file, const char* key_file,
+                                    uint64_t deadline_ns, int64_t protocols) {
+    return tls_handshake(fd, cert_file, key_file, deadline_ns, true, protocols);
+}
+
+int32_t keel_tls_get_alpn(int64_t handle, int64_t buffer) {
+    if (handle <= 0 || !buffer) return KEEL_TLS_BAD_CONFIG;
+    const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+    const unsigned char* protocol = NULL;
+    unsigned int length = 0;
+    tls.SSL_get0_alpn_selected(stream->ssl, &protocol, &length);
+    if (length > UINT8_MAX || length > keel_bytes_capacity(buffer)) return KEEL_TLS_BAD_CONFIG;
+    if (length) memcpy(keel_bytes_data(buffer), protocol, length);
+    keel_bytes_commit(buffer, length);
+    return (int32_t)length;
 }
 
 static int64_t tls_transfer(int64_t handle, char* output, const char* input, int64_t length, uint64_t deadline) {
