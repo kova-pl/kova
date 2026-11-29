@@ -17,6 +17,7 @@ pub enum LogSinkErr {
 
 pub enum LogErr {
     Sink(LogSinkErr),
+    InvalidFieldKey,
     OutOfMemory,
     PayloadTooLarge,
 }
@@ -226,7 +227,7 @@ fn write_quoted_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
             try push_text(buffer, "\\r")
         } else if byte == 9 {
             try push_text(buffer, "\\t")
-        } else if byte < 32 || (!valid_utf8 && byte >= 128) {
+        } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
             try push_text(buffer, "\\x")
             if byte < 16 {
                 try push_byte(buffer, 48 as u8)
@@ -255,6 +256,42 @@ fn write_logfmt_value(buffer: Bytes, value: LogValue) -> Result[void, LogErr] {
         LogValue.Int(number) => push_text(buffer, fmt_i64(number)),
         LogValue.Bool(flag) => push_text(buffer, if flag { "true" } else { "false" }),
     }
+}
+
+fn needs_quoted_token(text: String) -> bool {
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        if byte < 32 || byte == 127 {
+            return true
+        }
+        index += 1
+    }
+    return !is_valid_utf8(text)
+}
+
+fn write_human_token(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    if needs_quoted_token(text) {
+        return write_quoted_text(buffer, text)
+    }
+    return push_text(buffer, text)
+}
+
+fn is_valid_logfmt_key(key: String) -> bool {
+    let size = byte_len(key)
+    if size == 0 || !is_valid_utf8(key) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(key, index)
+        if byte <= 32 || byte == 34 || byte == 61 || byte == 127 {
+            return false
+        }
+        index += 1
+    }
+    return true
 }
 
 fn write_json_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
@@ -294,7 +331,7 @@ fn level_upper(level: LogLevel) -> String {
 fn write_human_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
     try push_text(buffer, level_upper(record.level))
     try push_byte(buffer, 32 as u8)
-    try push_text(buffer, record.target)
+    try write_human_token(buffer, record.target)
     try push_byte(buffer, 35 as u8)
     try push_text(buffer, fmt_u64(record.callsite_id as u64))
     try push_text(buffer, " msg=")
@@ -303,7 +340,7 @@ fn write_human_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] 
     while index < record.field_count() {
         let entry = record.field_at(index) orelse { break }
         try push_byte(buffer, 32 as u8)
-        try push_text(buffer, entry.key)
+        try write_human_token(buffer, entry.key)
         try push_byte(buffer, 61 as u8)
         try write_logfmt_value(buffer, entry.value)
         index += 1
@@ -313,6 +350,14 @@ fn write_human_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] 
 }
 
 fn write_logfmt_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    let mut index = 0
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { return Err(LogErr.InvalidFieldKey) }
+        if !is_valid_logfmt_key(entry.key) {
+            return Err(LogErr.InvalidFieldKey)
+        }
+        index += 1
+    }
     try push_text(buffer, "level=")
     try push_text(buffer, level_name(record.level))
     try push_text(buffer, " target=")
@@ -321,7 +366,7 @@ fn write_logfmt_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr]
     try push_text(buffer, fmt_u64(record.callsite_id as u64))
     try push_text(buffer, " msg=")
     try write_quoted_text(buffer, record.message)
-    let mut index = 0
+    index = 0
     while index < record.field_count() {
         let entry = record.field_at(index) orelse { break }
         try push_byte(buffer, 32 as u8)
