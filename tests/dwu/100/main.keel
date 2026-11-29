@@ -41,6 +41,7 @@ const SCENARIO_EXPIRE_PROBE: i64 = 9
 const SCENARIO_RETURN_IMMEDIATE: i64 = 10
 const SCENARIO_ZERO_DEADLINE: i64 = 11
 const SCENARIO_DISABLED_PROBE: i64 = 12
+const SCENARIO_REMAINING_SATURATES: i64 = 13
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -68,6 +69,10 @@ fn canceling_final_now() -> i64 {
         }
     }
     return 100
+}
+
+fn negative_now() -> i64 {
+    return -1
 }
 
 fn advance_clock(delta_ns: i64) -> void {
@@ -170,6 +175,9 @@ fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
         require("disabled not expired", !req.expired())
         require("disabled remaining", req.remaining_ns() == 9223372036854775807)
         advance_clock(50)
+    } else if scenario == SCENARIO_REMAINING_SATURATES {
+        require("remaining saturates", req.remaining_ns() == 9223372036854775807)
+        require("remaining token open", !req.token().is_canceled())
     }
     return Ok(HttpResponse.text(200, "handler-ok"))
 }
@@ -528,6 +536,34 @@ fn test_zero_deadline_active() -> void {
     require("zero deadline cleanup", cleanups.get() == 1)
 }
 
+fn test_remaining_saturates() -> void {
+    let middleware = TimeoutMiddleware.with_clock(0, Clock.custom(negative_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let outcome = with (
+        SCENARIO: SCENARIO_REMAINING_SATURATES,
+        INVOCATIONS: invocations,
+        CLEANUPS: cleanups,
+        CALLER: caller,
+    ) {
+        middleware.handle_at(
+            request("/remaining"),
+            9223372036854775807,
+            caller,
+            scenario_handler,
+        )
+    }
+    expect_completed(outcome, 200, "handler-ok")
+    require("remaining invoked", invocations.get() == 1)
+    require("remaining cleanup", cleanups.get() == 1)
+    require("remaining caller open", !caller.is_canceled())
+}
+
 fn test_disabled_and_overflow() -> void {
     let clock = ManualClock.create(100)
     defer clock.destroy()
@@ -635,6 +671,7 @@ fn main() -> i64 {
     test_ambient_cancellation()
     test_handler_outcomes()
     test_zero_deadline_active()
+    test_remaining_saturates()
     test_disabled_and_overflow()
     test_repeated_lifecycle()
     println("DWU 100 timeout PASS")

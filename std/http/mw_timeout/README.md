@@ -49,6 +49,8 @@ match outcome {
   `Some(deadline)` otherwise, so a valid computed deadline of zero stays active.
 - A handler receives `TimeoutRequest` with `has_deadline` and `deadline_ns`,
   an `expired()` probe, and the scope's sticky cancellation token.
+- `TimeoutRequest.remaining_ns()` returns `i64::MAX` without a deadline, zero
+  once elapsed, and saturates a positive difference at `i64::MAX`.
 - The clock is sampled on entry and after handler cleanup. A response produced
   at or after the deadline is discarded and replaced by a `504 Gateway Timeout`.
 - Caller and ambient cancellation take precedence over timeout completion.
