@@ -80,7 +80,8 @@ pub struct JsonRedactionRule {
 }
 
 // Path rules take precedence over field rules. Each uses the first matching
-// pattern, with * and ? wildcards. Built-in UUID/RFC3339 scrubbing runs last.
+// pattern, with * and ? wildcards within each path segment or field name.
+// Built-in UUID/RFC3339 scrubbing runs last.
 // Use wildcard indices for rules that apply across an unordered array.
 pub struct JsonRedactions {
     rules: Vec[JsonRedactionRule],
@@ -910,13 +911,20 @@ fn parse_json_document(source: String) -> Result[SnapshotJsonNode, JsonError] {
     return Ok(parsed.node)
 }
 
-fn glob_match(pattern: String, value: String) -> bool {
-    let mut pattern_index = 0
-    let mut value_index = 0
+fn glob_match_range(
+    pattern: String,
+    pattern_start: i64,
+    pattern_end: i64,
+    value: String,
+    value_start: i64,
+    value_end: i64,
+) -> bool {
+    let mut pattern_index = pattern_start
+    let mut value_index = value_start
     let mut star = -1
     let mut star_value = 0
-    while value_index < value.len {
-        if pattern_index < pattern.len {
+    while value_index < value_end {
+        if pattern_index < pattern_end {
             let expected = pattern[pattern_index] as i64
             if expected == 42 {
                 star = pattern_index
@@ -938,16 +946,66 @@ fn glob_match(pattern: String, value: String) -> bool {
             return false
         }
     }
-    while pattern_index < pattern.len && pattern[pattern_index] as i64 == 42 {
+    while pattern_index < pattern_end && pattern[pattern_index] as i64 == 42 {
         pattern_index += 1
     }
-    return pattern_index == pattern.len
+    return pattern_index == pattern_end
+}
+
+fn path_segment_end(path: String, start: i64) -> i64 {
+    let length = path.len
+    let mut pos = start + 1
+    if pos >= length { return -1 }
+    if path[start] == 46 {
+        while pos < length {
+            let ch = path[pos] as i64
+            if !(ascii_letter(ch) || ascii_digit(ch) || ch == 95 || ch == 42 || ch == 63) { break }
+            pos += 1
+        }
+        return if pos > start + 1 { pos } else { -1 }
+    }
+    if path[start] != 91 { return -1 }
+    if path[pos] == 34 {
+        pos += 1
+        while pos < length && path[pos] != 34 {
+            if path[pos] == 92 { pos += 1 }
+            pos += 1
+        }
+        pos += 1
+    } else {
+        while pos < length {
+            let ch = path[pos] as i64
+            if !(ascii_digit(ch) || ch == 42 || ch == 63) { break }
+            pos += 1
+        }
+        if pos == start + 1 { return -1 }
+    }
+    return if pos < length && path[pos] == 93 { pos + 1 } else { -1 }
+}
+
+fn path_pattern_matches(pattern: String, path: String) -> bool {
+    if pattern == path { return true }
+    if pattern.len == 0 || pattern[0] != 36 { return false }
+    let mut pattern_pos = 1
+    let mut path_pos = 1
+    while pattern_pos < pattern.len && path_pos < path.len {
+        let pattern_end = path_segment_end(pattern, pattern_pos)
+        let path_end = path_segment_end(path, path_pos)
+        if pattern_end < 0 || path_end < 0 || pattern[pattern_pos] != path[path_pos] { return false }
+        if path[path_pos] == 91 && (pattern[pattern_pos + 1] == 34) != (path[path_pos + 1] == 34) {
+            return false
+        }
+        if !glob_match_range(pattern, pattern_pos, pattern_end, path, path_pos, path_end) { return false }
+        pattern_pos = pattern_end
+        path_pos = path_end
+    }
+    return pattern_pos == pattern.len && path_pos == path.len
 }
 
 fn path_matches(path: String, patterns: Vec[String]) -> bool {
     let mut index = 0
     while index < patterns.len() {
-        if glob_match(patterns.get(index) orelse "", path) { return true }
+        if path_pattern_matches(patterns.index_get(index), path) { return true }
         index += 1
     }
     return false
@@ -1074,8 +1132,13 @@ fn json_rule_matches(
     let mut index = 0
     while index < rules.len() {
         let rule = rules.index_get(index)
-        if rule.target == target && glob_match(rule.pattern, value) {
-            return Some(rule.action)
+        if rule.target == target {
+            let matches = if target == JsonRedactionTarget.Path {
+                path_pattern_matches(rule.pattern, value)
+            } else {
+                glob_match_range(rule.pattern, 0, rule.pattern.len, value, 0, value.len)
+            }
+            if matches { return Some(rule.action) }
         }
         index += 1
     }

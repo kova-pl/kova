@@ -422,6 +422,26 @@ test "JSON snapshots preserve escaped NUL in keys and values" {
     }
 }
 
+test "redaction and unordered paths keep array wildcards within one index" {
+    let redactions = JsonRedactions.create()
+        .add_path("$.events[*].trace", "[hidden]")
+        .add_path("$.events[*][\"a.b[\\\"q\\\"]\"]", "[quoted]")
+        .add_path("$.map[*].trace", "[hidden]")
+        .add_unordered_path("$.events[*].tags")
+    defer redactions.destroy()
+    let actual = "{\"events\":[{\"trace\":\"secret\",\"tags\":[2,1]," ++
+        "\"a.b[\\\"q\\\"]\":0,\"nested\":[{\"trace\":\"keep\",\"tags\":[4,3]}]}]," ++
+        "\"map\":{\"0\":{\"trace\":\"object field\"}}}"
+    let canonical = canonicalize_json(actual, redactions) catch |_| { assert(false) return }
+
+    require("array member is redacted", contains(canonical, "\"trace\": \"[hidden]\""))
+    require("quoted field with delimiters and escapes is redacted", contains(canonical, "\"[quoted]\""))
+    require("deeper field stays visible", contains(canonical, "\"trace\": \"keep\""))
+    require("quoted numeric field stays visible", contains(canonical, "\"trace\": \"object field\""))
+    require("direct array is sorted", contains(canonical, "\"tags\": [\n        1,\n        2\n"))
+    require("deeper array keeps its order", contains(canonical, "\"tags\": [\n            4,\n            3\n"))
+}
+
 test "JSON snapshot nesting allows 64 containers and a scalar at depth 64" {
     let arena = ArenaMgr.create(1048576)
     defer arena.destroy()
