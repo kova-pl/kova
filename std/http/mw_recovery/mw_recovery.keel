@@ -1,0 +1,166 @@
+//! Request-isolated HTTP fault recovery with explicit cancellation outcomes.
+//!
+//! Handler traps are contained to one request and converted into a fixed safe
+//! 500 response. Ordinary handler errors pass through unchanged, and
+//! cancellation remains a distinct outcome so callers never turn a canceled
+//! request into an internal-server-error response.
+
+package std.http.mw_recovery
+
+import std.err.request_isolation.{
+    CancelToken,
+    RequestOutcome,
+    RequestScope,
+    request_isolate_with,
+}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+
+pub const INTERNAL_ERROR_BODY: String = "Internal Server Error"
+
+pub type RecoveryHandler = fn(HttpRequest) -> Result[HttpResponse, HttpErr]
+
+pub enum RecoveryFaultKind {
+    QuotaExceeded,
+    BoundsOutOfRange,
+    ArithmeticOverflow,
+    DivByZero,
+    PoisonedLock,
+    ReentrantIter,
+    IslandViolation,
+    ExplicitPanic,
+    RuntimeTrap,
+}
+
+pub struct RecoveryReport {
+    pub method: String,
+    pub path: String,
+    pub kind: RecoveryFaultKind,
+    pub message: String,
+    pub pcs: [8]usize,
+    pub pc_count: u32,
+    pub holding_shared_lock: bool,
+}
+
+pub type RecoveryReporter = fn(RecoveryReport) -> void
+
+// A trapped request still produces a response. Handler errors remain errors
+// for the caller's normal HTTP recovery policy, while cancellation is kept
+// separate from both so it cannot be mistaken for a 500.
+pub enum RecoveryOutcome {
+    Response(HttpResponse),
+    HandlerFailed(HttpErr),
+    Canceled(i64),
+}
+
+impl RecoveryOutcome {
+    pub fn is_response(self) -> bool {
+        return match self {
+            RecoveryOutcome.Response(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_handler_failed(self) -> bool {
+        return match self {
+            RecoveryOutcome.HandlerFailed(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return match self {
+            RecoveryOutcome.Canceled(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn response(self) -> Option[HttpResponse] {
+        return match self {
+            RecoveryOutcome.Response(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn error(self) -> Option[HttpErr] {
+        return match self {
+            RecoveryOutcome.HandlerFailed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn cancel_reason(self) -> Option[i64] {
+        return match self {
+            RecoveryOutcome.Canceled(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn ignore_report(_report: RecoveryReport) -> void {}
+
+fn internal_error_response() -> HttpResponse {
+    return HttpResponse.internal_error(INTERNAL_ERROR_BODY)
+}
+
+// Run one request handler behind `std.err.request_isolation`.
+//
+// A handler trap is reported through `report` and converted into a fixed 500.
+// Reporter faults are isolated as well, so diagnostics can never replace the
+// safe response or escape the request boundary. Cancellation is sampled by the
+// isolation engine before, during cleanup, and after the handler; when it wins,
+// `Canceled` is returned and neither the handler error nor a 500 is surfaced.
+pub fn recover_with_report(
+    scope: RequestScope,
+    cancel_token: CancelToken,
+    request: HttpRequest,
+    handler: RecoveryHandler,
+    report: RecoveryReporter,
+) -> RecoveryOutcome {
+    let method = request.method
+    let path = request.path
+    let outcome = request_isolate_with(scope, cancel_token, || -> Result[HttpResponse, HttpErr] {
+        return handler(request)
+    },
+        |_error: HttpErr| {},
+    )
+    return match outcome {
+        RequestOutcome.Ok(response) => RecoveryOutcome.Response(response),
+        RequestOutcome.HandlerFailed(error) => RecoveryOutcome.HandlerFailed(error),
+        RequestOutcome.Canceled(reason) => RecoveryOutcome.Canceled(reason),
+        RequestOutcome.FaultIsolated(trap) => {
+            let event = RecoveryReport {
+                method: method,
+                path: path,
+                kind: match trap.kind {
+                    .QuotaExceeded => RecoveryFaultKind.QuotaExceeded,
+                    .BoundsOutOfRange => RecoveryFaultKind.BoundsOutOfRange,
+                    .ArithmeticOverflow => RecoveryFaultKind.ArithmeticOverflow,
+                    .DivByZero => RecoveryFaultKind.DivByZero,
+                    .PoisonedLock => RecoveryFaultKind.PoisonedLock,
+                    .ReentrantIter => RecoveryFaultKind.ReentrantIter,
+                    .IslandViolation => RecoveryFaultKind.IslandViolation,
+                    .ExplicitPanic => RecoveryFaultKind.ExplicitPanic,
+                    .RuntimeTrap => RecoveryFaultKind.RuntimeTrap,
+                },
+                message: trap.message,
+                pcs: trap.pcs,
+                pc_count: trap.pc_count,
+                holding_shared_lock: trap.holding_shared_lock,
+            }
+            std.err.isolate(|| -> void {
+                report(event)
+            }) catch |_| {}
+            RecoveryOutcome.Response(internal_error_response())
+        },
+    }
+}
+
+// Silent recovery for callers that do not need a diagnostics hook.
+pub fn recover(
+    scope: RequestScope,
+    cancel_token: CancelToken,
+    request: HttpRequest,
+    handler: RecoveryHandler,
+) -> RecoveryOutcome {
+    return recover_with_report(scope, cancel_token, request, handler, ignore_report)
+}
