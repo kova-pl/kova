@@ -126,6 +126,7 @@ class Wakeup:
         self._condition = Condition()
         self._revision = 0
         self._cancelled = False
+        self._on_cancel = set()
 
     @property
     def cancelled(self):
@@ -137,10 +138,31 @@ class Wakeup:
             self._revision += 1
             self._condition.notify_all()
 
+    def on_cancel(self, callback):
+        with self._condition:
+            if not self._cancelled:
+                self._on_cancel.add(callback)
+                return
+        callback()
+
+    def remove_on_cancel(self, callback):
+        with self._condition:
+            self._on_cancel.discard(callback)
+
     def cancel(self):
         with self._condition:
             self._cancelled = True
+            callbacks = tuple(self._on_cancel)
+            self._on_cancel.clear()
             self.notify()
+        failures = []
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception as failure:
+                failures.append(failure)
+        if failures:
+            raise ExceptionGroup("component cancellation failed", failures)
 
     def wait(self, ready, deadline=None):
         while True:
@@ -178,8 +200,10 @@ class HostState:
         self.wakeup.cancel()
 
     def close(self):
-        self.cancel()
-        self.resources.close()
+        try:
+            self.cancel()
+        finally:
+            self.resources.close()
 
     def __enter__(self):
         return self
