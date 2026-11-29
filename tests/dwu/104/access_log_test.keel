@@ -1,0 +1,350 @@
+//! DWU w5-104 acceptance corpus for HTTP access logging.
+
+package tests.dwu_104
+
+import std.collections.{Vec}
+import std.err.request_isolation.{CancelToken, RequestOutcome}
+import std.http.mw_log.{
+    ACCESS_CLIENT_CLOSED_STATUS,
+    ACCESS_SERVER_ERROR_STATUS,
+    AccessClock,
+    AccessEvent,
+    AccessLogger,
+    AccessOutcome,
+    AccessSink,
+}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.obs.{LogLevel, Logger}
+import std.sync.{Mutex}
+import std.testing.{ManualClock}
+import std.text.{contains}
+
+struct Recorder {
+    clock: ManualClock,
+    events: Mutex[Vec[AccessEvent]],
+}
+
+impl Recorder {
+    fn create(start_ns: i64) -> Recorder {
+        return Recorder {
+            clock: ManualClock.create(start_ns),
+            events: Mutex[Vec[AccessEvent]].create(Vec[AccessEvent].create()),
+        }
+    }
+
+    fn logger(self) -> AccessLogger {
+        let clock = self.clock
+        let events = self.events
+        let now: AccessClock = || clock.now_ns()
+        let sink: AccessSink = |event: AccessEvent| {
+            let _ = events.update(|values| {
+                values.push(event)
+                return values
+            },
+            )
+        }
+        return AccessLogger.create(now, sink)
+    }
+
+    fn event_at(self, index: i64) -> AccessEvent {
+        let events = self.events.get()
+        require("access event exists", index >= 0 && index < events.len())
+        return events.get(index) orelse AccessEvent {
+            method: "",
+            path: "",
+            status: 0,
+            duration_ns: 0,
+            bytes: 0,
+            outcome: AccessOutcome.Completed,
+        }
+    }
+
+    fn event_count(self) -> i64 {
+        return self.events.get().len()
+    }
+
+    fn destroy(self) -> void {
+        let clock = self.clock
+        let events = self.events
+        clock.destroy()
+        events.destroy()
+    }
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn request(method: String, path: String) -> HttpRequest {
+    return HttpRequest {
+        method: method,
+        path: path,
+        query: "",
+        headers: "",
+        body: "",
+    }
+}
+
+fn trap_response() -> Result[HttpResponse, HttpErr] {
+    let status = 8 / 0
+    return Ok(HttpResponse.text(status, "unreachable"))
+}
+
+fn expect_event(
+    recorder: Recorder,
+    index: i64,
+    method: String,
+    path: String,
+    status: i64,
+    duration_ns: i64,
+    bytes: i64,
+    outcome: AccessOutcome,
+) -> AccessEvent {
+    let event = recorder.event_at(index)
+    require("event method", event.method == method)
+    require("event path", event.path == path)
+    require("event status", event.status == status)
+    require("event duration", event.duration_ns == duration_ns)
+    require("event bytes", event.bytes == bytes)
+    require("event outcome", event.outcome == outcome)
+    return event
+}
+
+fn test_success_event() -> void {
+    let recorder = Recorder.create(1000)
+    defer recorder.destroy()
+    let clock = recorder.clock
+
+    let outcome = recorder.logger().observe(
+        request("GET", "/orders/42"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(125)
+            return Ok(HttpResponse {
+                status: 201,
+                content_type: "text/plain; charset=utf-8",
+                body: "created",
+            })
+        },
+    )
+
+    match outcome {
+        RequestOutcome.Ok(response) => {
+            require("success response status", response.status == 201)
+            require("success response body", response.body == "created")
+        },
+        _ => {
+            require("success outcome", false)
+        },
+    }
+
+    require("success emits one event", recorder.event_count() == 1)
+    let event = expect_event(
+        recorder,
+        0,
+        "GET",
+        "/orders/42",
+        201,
+        125,
+        7,
+        AccessOutcome.Completed,
+    )
+    let line = Logger.create(LogLevel.Info).info_line(
+        "http.access",
+        event.to_log_fields(),
+    )
+    require("log method field", contains(line, "\"method\":\"GET\""))
+    require("log path field", contains(line, "\"path\":\"/orders/42\""))
+    require("log status field", contains(line, "\"status\":201"))
+    require("log duration field", contains(line, "\"duration_ns\":125"))
+    require("log bytes field", contains(line, "\"bytes\":7"))
+    require("log outcome field", contains(line, "\"outcome\":\"completed\""))
+    require("text format method", contains(event.format(), "method=GET"))
+    require("text format duration", contains(event.format(), "duration_ns=125"))
+}
+
+fn test_handler_error_event() -> void {
+    let recorder = Recorder.create(5000)
+    defer recorder.destroy()
+    let clock = recorder.clock
+
+    let outcome = recorder.logger().observe(
+        request("POST", "/failure"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(240)
+            return Err(HttpErr.Incomplete)
+        },
+    )
+
+    match outcome {
+        RequestOutcome.HandlerFailed(error) => {
+            require("handler error preserved", error == HttpErr.Incomplete)
+        },
+        _ => {
+            require("handler error outcome", false)
+        },
+    }
+
+    require("error emits one event", recorder.event_count() == 1)
+    expect_event(
+        recorder,
+        0,
+        "POST",
+        "/failure",
+        ACCESS_SERVER_ERROR_STATUS,
+        240,
+        0,
+        AccessOutcome.HandlerFailed,
+    )
+}
+
+fn test_fault_event() -> void {
+    let recorder = Recorder.create(9000)
+    defer recorder.destroy()
+    let clock = recorder.clock
+
+    let outcome = recorder.logger().observe(
+        request("GET", "/trap"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(77)
+            return trap_response()
+        },
+    )
+
+    match outcome {
+        RequestOutcome.FaultIsolated(info) => {
+            require("fault message", info.message != "")
+        },
+        _ => {
+            require("fault outcome", false)
+        },
+    }
+
+    require("fault emits one event", recorder.event_count() == 1)
+    expect_event(
+        recorder,
+        0,
+        "GET",
+        "/trap",
+        ACCESS_SERVER_ERROR_STATUS,
+        77,
+        0,
+        AccessOutcome.FaultIsolated,
+    )
+}
+
+fn test_canceled_event() -> void {
+    let recorder = Recorder.create(2000)
+    defer recorder.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    require("cancel token closes", token.cancel(73))
+
+    let outcome = recorder.logger().observe_with_cancel(
+        request("DELETE", "/canceled"),
+        Some(token),
+        || -> Result[HttpResponse, HttpErr] {
+            require("canceled handler must not run", false)
+            return Ok(HttpResponse.ok("unreachable"))
+        },
+    )
+
+    match outcome {
+        RequestOutcome.Canceled(reason) => {
+            require("cancelation reason preserved", reason == 73)
+        },
+        _ => {
+            require("canceled outcome", false)
+        },
+    }
+
+    require("cancellation emits one event", recorder.event_count() == 1)
+    expect_event(
+        recorder,
+        0,
+        "DELETE",
+        "/canceled",
+        ACCESS_CLIENT_CLOSED_STATUS,
+        0,
+        0,
+        AccessOutcome.Canceled,
+    )
+}
+
+fn test_per_request_accounting() -> void {
+    let recorder = Recorder.create(10000)
+    defer recorder.destroy()
+    let clock = recorder.clock
+    let logger = recorder.logger()
+
+    let first = logger.observe(
+        request("GET", "/first"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(5)
+            return Ok(HttpResponse.text(204, ""))
+        },
+    )
+    match first {
+        RequestOutcome.Ok(_) => {},
+        _ => { require("first request ok", false) },
+    }
+
+    let second = logger.observe(
+        request("GET", "/second"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(13)
+            return Err(HttpErr.Malformed)
+        },
+    )
+    match second {
+        RequestOutcome.HandlerFailed(_) => {},
+        _ => { require("second request failed", false) },
+    }
+
+    let third = logger.observe(
+        request("GET", "/third"),
+        || -> Result[HttpResponse, HttpErr] {
+            clock.advance(21)
+            return trap_response()
+        },
+    )
+    match third {
+        RequestOutcome.FaultIsolated(_) => {},
+        _ => { require("third request faulted", false) },
+    }
+
+    require("three requests produce three events", recorder.event_count() == 3)
+    expect_event(recorder, 0, "GET", "/first", 204, 5, 0, AccessOutcome.Completed)
+    expect_event(
+        recorder,
+        1,
+        "GET",
+        "/second",
+        ACCESS_SERVER_ERROR_STATUS,
+        13,
+        0,
+        AccessOutcome.HandlerFailed,
+    )
+    expect_event(
+        recorder,
+        2,
+        "GET",
+        "/third",
+        ACCESS_SERVER_ERROR_STATUS,
+        21,
+        0,
+        AccessOutcome.FaultIsolated,
+    )
+}
+
+fn main() -> i64 {
+    test_success_event()
+    test_handler_error_event()
+    test_fault_event()
+    test_canceled_event()
+    test_per_request_accounting()
+    println("DWU 104 access log PASS")
+    return 0
+}
