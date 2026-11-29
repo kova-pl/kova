@@ -2218,6 +2218,70 @@ static void test_reserved_select_group() {
     check_reserved_select(false);
 }
 
+static void test_reserved_select_registration_order() {
+    for (bool sender_first : {true, false}) {
+        auto* channel = keel_mpmc_chan_create_with_permits(0);
+        check(channel, "create reservation registration channel");
+        keel_wait_op_t recv_op;
+        check(keel_wait_op_init(&recv_op), "initialize reservation registration operation");
+        keel_carrier_wait_node_t first_node{}, second_node{}, send_node{};
+        keel_wait_status_t status = KEEL_WAIT_PENDING;
+        int64_t first = -1, second_value = -1, drained = -1;
+        std::binary_semaphore sender_armed{0};
+        std::atomic<bool> sender_done{false};
+        std::thread sender;
+        check(!keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &first_node, &first, &status),
+              "first receive arm must register");
+        check(keel_mpmc_chan_reserve_wait(channel, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+              "reserve the first receive arm");
+        auto arm_sender = [&] {
+            sender = std::thread([&] {
+                keel_wait_op_t send_op;
+                keel_wait_status_t send_status = KEEL_WAIT_PENDING;
+                check(keel_wait_op_init(&send_op), "initialize sender operation");
+                check(!keel_mpmc_chan_wait_op_arm_send(channel, 7, &send_op, &send_node,
+                                                       &send_status),
+                      "ordinary sender must remain queued");
+                sender_armed.release();
+                check(keel_wait_op_park(&send_op, static_cast<uint64_t>(after(5 * second))) ==
+                          KEEL_WAIT_COMPLETED, "ordinary sender must complete once");
+                sender_done = true;
+                keel_mpmc_chan_wait_op_cancel_send(channel, &send_op, &send_node);
+                keel_wait_op_destroy(&send_op);
+            });
+            check(sender_armed.try_acquire_for(std::chrono::seconds(5)),
+                  "ordinary sender did not register in time");
+        };
+        auto arm_second = [&] {
+            check(!keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &second_node,
+                                                   &second_value, &status),
+                  "sibling receive arm must remain queued");
+        };
+        if (sender_first) { arm_sender(); arm_second(); }
+        else { arm_second(); arm_sender(); }
+        keel_wait_gate_lock(&recv_op.gate);
+        check(recv_op.outcome == KEEL_WAIT_PENDING, "reserved selection completed early");
+        keel_wait_gate_unlock(&recv_op.gate);
+        check(!sender_done, "ordinary sender completed early");
+        check(first == -1 && second_value == -1, "ordinary sender delivered before permit");
+
+        keel_mpmc_chan_finish_permit(channel, true, 42);
+        check(keel_wait_op_park(&recv_op, static_cast<uint64_t>(after(5 * second))) ==
+                  KEEL_WAIT_COMPLETED &&
+                  ((first == 42 && second_value == -1) || (first == -1 && second_value == 42)),
+              "permit must deliver exactly once to the selection");
+        keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &first_node);
+        keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &second_node);
+        check(keel_mpmc_chan_recv_wait(channel, &drained, nullptr, after(5 * second)) ==
+                  KEEL_WAIT_OK && drained == 7,
+              "another receiver must drain the ordinary sender");
+        sender.join();
+        check(sender_done, "ordinary sender did not finish");
+        keel_wait_op_destroy(&recv_op);
+        keel_mpmc_chan_destroy(channel);
+    }
+}
+
 struct StickyCancelTest {
     keel_mpmc_chan_t* channel;
     int64_t reactor;
@@ -2641,6 +2705,7 @@ int main() {
     test_mpmc_wait_op_arm();
     test_mpmc_arm_rendezvous_retire();
     test_reserved_select_group();
+    test_reserved_select_registration_order();
     test_buffered_direct_handoff_fifo();
     test_abi_select_channel_hammer();
     test_wait_gate_contention();
