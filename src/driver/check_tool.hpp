@@ -2,9 +2,11 @@
 
 #include "lint_tool.hpp"
 
+#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 #if !defined(_WIN32)
@@ -111,13 +113,95 @@ inline void flush_check_streams() {
 }
 
 #if !defined(_WIN32)
-inline int wait_check_worker(pid_t pid, int& status) {
-    for (;;) {
-        const pid_t waited = waitpid(pid, &status, 0);
-        if (waited == pid) return 0;
-        if (waited < 0 && errno == EINTR) continue;
-        return -1;
+inline volatile std::sig_atomic_t check_worker_stop_signal = 0;
+
+class CheckWorkerSignals {
+public:
+    ~CheckWorkerSignals() { restore(); }
+
+    bool install() {
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        for (int signal : signals_) sigaddset(&blocked, signal);
+        if (sigprocmask(SIG_BLOCK, &blocked, &previous_mask_) < 0) return false;
+        masked_ = true;
+        check_worker_stop_signal = 0;
+        wait_mask_ = previous_mask_;
+        for (int signal : signals_) {
+            struct sigaction action {};
+            action.sa_mask = blocked;
+            action.sa_handler = [](int received) {
+                if (received != SIGCHLD) check_worker_stop_signal = received;
+            };
+            if (signal == SIGCHLD) action.sa_flags = SA_NOCLDSTOP;
+            if (sigaction(signal, &action, &previous_actions_[installed_]) < 0) return false;
+            ++installed_;
+            sigdelset(&wait_mask_, signal);
+        }
+        return true;
     }
+
+    void restore() {
+        while (installed_ > 0) {
+            --installed_;
+            sigaction(signals_[installed_], &previous_actions_[installed_], nullptr);
+        }
+        if (masked_) {
+            sigprocmask(SIG_SETMASK, &previous_mask_, nullptr);
+            masked_ = false;
+        }
+    }
+
+    int wait(pid_t pid, int& status) const {
+        for (;;) {
+            if (const int signal = check_worker_stop_signal) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                return 128 + signal;
+            }
+            const pid_t waited = waitpid(pid, &status, WNOHANG);
+            if (waited == pid) return 0;
+            if (waited < 0 && errno != EINTR) return -1;
+            // Unblock the watched signals atomically with sleeping. The worker
+            // can exit or a stop can arrive between waitpid and this call.
+            if (waited == 0) sigsuspend(&wait_mask_);
+        }
+    }
+
+private:
+    static constexpr std::array signals_{SIGINT, SIGTERM, SIGCHLD};
+    std::array<struct sigaction, signals_.size()> previous_actions_{};
+    std::size_t installed_ = 0;
+    sigset_t previous_mask_{};
+    sigset_t wait_mask_{};
+    bool masked_ = false;
+};
+
+inline int run_check_worker(const std::string& target, const std::string& compiler, int& status) {
+    CheckWorkerSignals signals;
+    if (!signals.install()) {
+        const int error = errno;
+        std::cerr << "check: could not set up worker signals: " << std::strerror(error) << '\n';
+        return 1;
+    }
+    const pid_t pid = fork();
+    if (pid == 0) {
+        signals.restore();
+        const auto outcome = check_target(target, compiler, false, false);
+        print_check_result(outcome);
+        flush_check_streams();
+        _exit(outcome.pass ? 0 : 1);
+    }
+    if (pid < 0) {
+        const int error = errno;
+        std::cerr << "check: could not fork analyzer worker: " << std::strerror(error) << '\n';
+        return 1;
+    }
+    const int waited = signals.wait(pid, status);
+    if (waited >= 0) return waited;
+    const int error = errno;
+    std::cerr << "check: could not wait for analyzer worker: " << std::strerror(error) << '\n';
+    return 1;
 }
 
 inline int run_human_check_isolated(const std::vector<std::string>& targets,
@@ -127,24 +211,12 @@ inline int run_human_check_isolated(const std::vector<std::string>& targets,
         const auto canonical_target = canonical_string(target);
         std::cout << "checking " << display_path(canonical_target) << '\n';
         flush_check_streams();
-        const pid_t pid = fork();
-        if (pid == 0) {
-            const auto outcome = check_target(target, compiler, false, false);
-            print_check_result(outcome);
-            flush_check_streams();
-            _exit(outcome.pass ? 0 : 1);
-        }
-        if (pid < 0) {
-            const auto outcome = check_target(target, compiler, false, false);
-            print_check_result(outcome);
-            if (outcome.pass) ++passed;
-            continue;
-        }
         int status = 0;
-        const bool waited = wait_check_worker(pid, status) == 0;
-        if (waited && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        const int result = run_check_worker(target, compiler, status);
+        if (result != 0) return result;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
             ++passed;
-        } else if (!waited || !WIFEXITED(status)) {
+        } else if (!WIFEXITED(status)) {
             std::cout << "  failed\n";
         }
     }
