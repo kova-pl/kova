@@ -171,6 +171,35 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
             assert 'source_filename = "module.kova"' in ir
         assert run(output, cwd=work) == "42\n"
 
+    memory = work / "memory.kova"
+    memory.write_text(
+        'import std.mem.{ArenaMgr}\n'
+        'fn choose(arena: ArenaMgr, early: bool) -> i64 {\n'
+        '    let value = with (mem: arena) {\n'
+        '        defer println("deferred")\n'
+        '        if early { return 1 }\n'
+        '        2\n'
+        '    }\n'
+        '    return value\n'
+        '}\n'
+        'fn main() -> i64 {\n'
+        '    let arena = ArenaMgr.try_create(4096) orelse { return 3 }\n'
+        '    defer arena.destroy()\n'
+        '    print_i64(choose(arena, true))\n'
+        '    print_i64(choose(arena, false))\n'
+        '    return 0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    for linker in ("lld", "stage1"):
+        output = work / (linker + suffix)
+        ir = run(compiler, "build", memory, "-o", output, "--opt=0",
+                 f"--linker={linker}", "--emit-llvm", "--verify-llvm", cwd=work)
+        if linker == "stage1":
+            assert 'source_filename = "module.kova"' in ir
+            assert 'call void @"keel_evidence_mem_pop"' in ir
+        assert run(output, cwd=work) == "deferred\n1\ndeferred\n2\n"
+
     exported = work / "exported.kova"
     exported.write_text(
         '@export(symbol: "bridge_answer")\n'

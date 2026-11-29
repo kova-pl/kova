@@ -510,7 +510,7 @@ fn kir_op_lifetime(ctx: KirUses, inst: KirInstruction, active: KirRegionId, at: 
     if !kir_op_has_result(inst) { return true }
     let result = cfg.values.index_get(inst.result.slot)
     if result.retained_by.slot >= 0 && op != KIR_OP_COPY && op != KIR_OP_CAST { return false }
-    if op == KIR_OP_STACK_SLOT { return result.stack && result.region.slot == active.slot }
+    if op == KIR_OP_STACK_SLOT || op == KIR_OP_MEM_ENTER { return result.stack && result.region.slot == active.slot }
     if op == KIR_OP_FIELD_ADDR || op == KIR_OP_MAKE_DYN {
         let base = kir_operand_info(cfg, inst.operands.index_get(0))
         return base.stack == result.stack && base.region.slot == result.region.slot
@@ -756,6 +756,43 @@ fn kir_verify_uses(ctx: KirUses, decl: KirDecl, order: Vec[KirBlockId], out: Vec
     return true
 }
 
+fn kir_verify_memory_scopes(cfg: KirCfg, post: Vec[KirBlockId]) -> bool {
+    let entry = kir_fill_i64(cfg.blocks.len(), -2)
+    let parent = kir_fill_i64(cfg.values.len(), -1)
+    defer { entry.destroy(); parent.destroy() }
+    let _initial = entry.set(cfg.entry.slot, -1)
+    let mut i = post.len()
+    while i > 0 {
+        i -= 1
+        let slot = post.index_get(i).slot
+        let block = cfg.blocks.index_get(slot)
+        let mut scope = entry.index_get(slot)
+        if scope == -2 { return false }
+        let mut j = 0
+        while j < block.instructions.len() {
+            let inst = block.instructions.index_get(j)
+            if inst.opcode == KIR_OP_MEM_ENTER {
+                let _recorded = parent.set(inst.result.slot, scope)
+                scope = inst.result.slot
+            } else if inst.opcode == KIR_OP_MEM_LEAVE {
+                if scope < 0 || scope != inst.operands.index_get(0).value.slot { return false }
+                scope = parent.index_get(scope)
+            }
+            j += 1
+        }
+        if block.term.kind == KIR_TERM_RETURN && scope >= 0 { return false }
+        j = 0
+        while j < kir_edge_count(block.term) {
+            let target = kir_edge_at(block.term, j).target.slot
+            let expected = entry.index_get(target)
+            if expected != -2 && expected != scope { return false }
+            let _recorded = entry.set(target, scope)
+            j += 1
+        }
+    }
+    return true
+}
+
 fn kir_verify_body(mod: KirModule, decl: KirDecl, cfg: KirCfg, out: Vec[KirDiagnostic]) -> bool {
     if !kir_block_has(cfg, cfg.entry) || !kir_verify_scopes(cfg) {
         return kir_issue(out, "KIR_SCOPE_OR_ENTRY", decl.symbol, decl.span)
@@ -777,8 +814,15 @@ fn kir_verify_body(mod: KirModule, decl: KirDecl, cfg: KirCfg, out: Vec[KirDiagn
         i += 1
     }
     i = 0
+    let mut memory_scopes = false
     while i < cfg.blocks.len() {
         let block = cfg.blocks.index_get(i)
+        let mut inst = 0
+        while !memory_scopes && inst < block.instructions.len() {
+            let opcode = block.instructions.index_get(inst).opcode
+            memory_scopes = opcode == KIR_OP_MEM_ENTER || opcode == KIR_OP_MEM_LEAVE
+            inst += 1
+        }
         if !kir_verify_term(mod, cfg, decl, block) {
             return kir_issue(out, "KIR_TERMINATOR_OR_PENDING_CLEANUP", decl.symbol, block.term.span)
         }
@@ -794,6 +838,9 @@ fn kir_verify_body(mod: KirModule, decl: KirDecl, cfg: KirCfg, out: Vec[KirDiagn
     let post = kir_reverse_postorder(cfg)
     if post.len() != cfg.blocks.len() {
         return kir_issue(out, "KIR_UNREACHABLE_BLOCK", decl.symbol, decl.span)
+    }
+    if memory_scopes && !kir_verify_memory_scopes(cfg, post) {
+        return kir_issue(out, "KIR_MEMORY_SCOPE_BALANCE", decl.symbol, decl.span)
     }
     let pred = kir_cfg_predecessors(cfg)
     let ctx = KirUses {

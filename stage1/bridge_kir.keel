@@ -368,9 +368,10 @@ struct BridgeKirLoop {
     cleanup_base: i64,
 }
 
-struct BridgeKirDefer {
-    start: i64,
-    bindings: HashMap[String, BridgeKirLocal],
+struct BridgeKirCleanup {
+    start: i64 = -1,
+    bindings: Option[HashMap[String, BridgeKirLocal]] = None,
+    memory: KirOperand = KirOperand {},
 }
 
 struct BridgeKirBody {
@@ -382,7 +383,7 @@ struct BridgeKirBody {
     vtables: HashMap[String, String],
     result: TypeId,
     loops: Vec[BridgeKirLoop],
-    cleanups: Vec[BridgeKirDefer],
+    cleanups: Vec[BridgeKirCleanup],
     in_defer: bool = false,
 }
 
@@ -409,7 +410,7 @@ fn bridge_kir_defer(body: BridgeKirBody, start: i64) {
         }
         scope += 1
     }
-    body.cleanups.push(BridgeKirDefer { start: start, bindings: bindings })
+    body.cleanups.push(BridgeKirCleanup { start: start, bindings: Some(bindings) })
 }
 
 fn bridge_kir_cleanups(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
@@ -419,11 +420,18 @@ fn bridge_kir_cleanups(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFor
     while i > base && live.slot >= 0 {
         i -= 1
         let action = body.cleanups.index_get(i)
-        let deferred = BridgeKirBody { ..body, in_defer: true,
-            locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new(),
-            cleanups: Vec[BridgeKirDefer].new() }
-        deferred.locals.push(action.bindings)
-        live = bridge_kir_block(deferred, live, form, action.start, depth + 1) orelse { return None }
+        if action.memory.kind != 0 {
+            let pop = kir_instruction(KIR_OP_MEM_LEAVE)
+            pop.operands.push(action.memory)
+            kir_emit(body.cfg, live, pop)
+        } else {
+            let bindings = action.bindings orelse { return None }
+            let deferred = BridgeKirBody { ..body, in_defer: true,
+                locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new(),
+                cleanups: Vec[BridgeKirCleanup].new() }
+            deferred.locals.push(bindings)
+            live = bridge_kir_block(deferred, live, form, action.start, depth + 1) orelse { return None }
+        }
     }
     return Some(live)
 }
@@ -925,6 +933,46 @@ fn bridge_kir_slice(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, 
     return Some(BridgeKirValue { block: block, operand: value })
 }
 
+fn bridge_kir_with(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
+                    first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let ty = bridge_kir_expression_type(body.module, body_token(form, first)) orelse { return None }
+    let clause = first + 1
+    let mut start = clause + 1
+    let mut memory = KirOperand {}
+    let mut block = entry
+    if body_token(form, clause) != "none" {
+        if body_token(form, clause) != "(" || body_token(form, clause + 1) != "mem" { return None }
+        let manager = clause + 2
+        start = body_next(form, clause)
+        if body_next(form, manager) != start - 1 { return None }
+        if body_token(form, manager) != "none" {
+            // The frontend's ArenaMgr clause supplies the runtime handle field.
+            if body_token(form, manager + 1) != "field" { return None }
+            let base_start = manager + 2
+            let field = body_next(form, base_start)
+            if body_token(form, field) != "handle" || body_token(form, field + 1) != "0" { return None }
+            let base = bridge_kir_expr(body, block, form, base_start, depth) orelse { return None }
+            if base.block.slot < 0 { return Some(base) }
+            block = base.block
+            let types = body.module.types
+            let shape = kir_get_type(types, base.operand.ty)
+            let record = if shape.kind == KIR_T_REF { kir_get_type(types, shape.args.index_get(0)) } else { shape }
+            if record.kind != KIR_T_RECORD || !build_one_of(record.symbol.path, "ArenaMgr|std.mem.ArenaMgr") ||
+                record.fields.len() != 1 { return None }
+            let handle_ty = record.fields.index_get(0).ty
+            if record.fields.index_get(0).name != "handle" || !kir_i64_type(types, handle_ty) { return None }
+            let push = kir_instruction(KIR_OP_MEM_ENTER)
+            push.operands.push(bridge_kir_field(body, block, base.operand, 0, handle_ty))
+            let slot_ty = bridge_kir_pointer(body.module, bridge_kir_type(body.module, "void"), true)
+            memory = kir_emit_value(body.cfg, block, push, KirValue { ty: slot_ty, stack: true })
+        }
+    }
+    if start >= end || body_next(form, start) != end { return None }
+    let value = bridge_kir_region(body, block, form, start, depth, true, memory) orelse { return None }
+    if value.block.slot >= 0 && !kir_type_eq(ty, value.operand.ty) { return None }
+    return Some(value)
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -949,19 +997,7 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     if op == "ifexpr" {
         return bridge_kir_ifexpr(body, block, form, first, end, depth + 1)
     }
-    if op == "with_expr" {
-        let clause = first + 1
-        let start = if body_token(form, clause) == "none" { clause + 1 }
-            else if body_token(form, clause) == "(" && body_token(form, clause + 1) == "mem" &&
-                body_token(form, clause + 2) == "none" && body_next(form, clause) == clause + 4 {
-                clause + 4
-            } else { return None }
-        if start >= end || body_next(form, start) != end { return None }
-        let ty = bridge_kir_expression_type(body.module, operand) orelse { return None }
-        let value = bridge_kir_region(body, block, form, start, depth + 1, true) orelse { return None }
-        if value.block.slot >= 0 && !kir_type_eq(ty, value.operand.ty) { return None }
-        return Some(value)
-    }
+    if op == "with_expr" { return bridge_kir_with(body, block, form, first, end, depth + 1) }
     if op == "bin" && (operand == "&&" || operand == "||") {
         return bridge_kir_bool_expr(body, block, form, start, depth + 1)
     }
@@ -1274,11 +1310,12 @@ fn bridge_kir_statement(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFo
 }
 
 fn bridge_kir_region(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
-                     start: i64, depth: i64, allow_tail: bool) -> Option[BridgeKirValue] {
+                     start: i64, depth: i64, allow_tail: bool, memory: KirOperand) -> Option[BridgeKirValue] {
     if body_token(form, start) != "(" || body_token(form, start + 1) != "block" { return None }
     body.locals.push(HashMap[String, BridgeKirLocal].new())
     defer { let _scope = body.locals.pop() }
     let base = body.cleanups.len()
+    if memory.kind != 0 { body.cleanups.push(BridgeKirCleanup { memory: memory }) }
     defer {
         while body.cleanups.len() > base { let _cleanup = body.cleanups.pop() }
     }
@@ -1306,7 +1343,7 @@ fn bridge_kir_region(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
 
 fn bridge_kir_block(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
                      start: i64, depth: i64) -> Option[KirBlockId] {
-    let region = bridge_kir_region(body, block, form, start, depth, false) orelse { return None }
+    let region = bridge_kir_region(body, block, form, start, depth, false, KirOperand {}) orelse { return None }
     return Some(region.block)
 }
 
@@ -1358,7 +1395,9 @@ fn bridge_kir_merge(body: BridgeKirBody, yes: BridgeKirValue, no: BridgeKirValue
 
 fn bridge_kir_arm(body: BridgeKirBody, block: KirBlockId, form: SnapshotForm,
                    start: i64, depth: i64) -> Option[BridgeKirValue] {
-    if body_token(form, start + 1) == "block" { return bridge_kir_region(body, block, form, start, depth, true) }
+    if body_token(form, start + 1) == "block" {
+        return bridge_kir_region(body, block, form, start, depth, true, KirOperand {})
+    }
     return bridge_kir_expr(body, block, form, start, depth)
 }
 
@@ -1596,7 +1635,7 @@ fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64,
     let body = BridgeKirBody { module: program.module, cfg: cfg, assignments: bridge_kir_assignments(form, borrowed),
         borrowed: borrowed, vtables: vtables, result: decl.signature.result,
         locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new(),
-        cleanups: Vec[BridgeKirDefer].new() }
+        cleanups: Vec[BridgeKirCleanup].new() }
     body.locals.push(HashMap[String, BridgeKirLocal].new())
     let mut i = 0
     while i < svec_len(function.parameters) {

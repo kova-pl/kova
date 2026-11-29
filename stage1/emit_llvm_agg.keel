@@ -735,6 +735,26 @@ fn llvm_kir_storage(body: LlvmBody, storing: bool, args: Vec[LlvmValue], result:
     return ""
 }
 
+fn llvm_kir_memory_scope(body: LlvmBody, op: i64, input: LlvmValue) -> String {
+    let target = body.out.target
+    let ptr = llvm_scalar(target, "ptr")
+    // The runtime's keel_evidence_frame_t and keel_cleanup_node_t reside
+    // together in a caller-owned slot until the corresponding pop or unwind.
+    let layout = "{ { ptr, ptr }, { ptr, ptr, ptr, i32, i32 } }"
+    let enter = op == KIR_OP_MEM_ENTER
+    let slot = if enter { llvm_alloca(body, llvm_storage(layout, target.pointer_bytes * 5 + 8, target.pointer_bytes)) }
+        else { input.value }
+    let frame = llvm_assign(body, "getelementptr inbounds " ++ layout ++ ", ptr " ++ slot ++ ", i32 0, i32 0")
+    let node = llvm_assign(body, "getelementptr inbounds " ++ layout ++ ", ptr " ++ slot ++ ", i32 0, i32 1")
+    let args = Vec[LlvmValue].new()
+    args.push(LlvmValue { ty: ptr, value: frame })
+    args.push(LlvmValue { ty: ptr, value: node })
+    if enter { args.push(LlvmValue { ty: ptr, value: llvm_cast(body, input, ptr) }) }
+    let name = if enter { "evidence_mem_push" } else { "evidence_mem_pop" }
+    let _call = llvm_external_call(body, name, "void", args, true)
+    return if enter { slot } else { "" }
+}
+
 fn llvm_kir_memory(types: LlvmTypes, body: LlvmBody, inst: KirInstruction, args: Vec[LlvmValue],
     result: LlvmType) -> String {
     let op = inst.opcode
