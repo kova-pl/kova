@@ -331,6 +331,11 @@ public:
         return JsonReader(start.substr(0, start.size() - text_.size())).read();
     }
 
+    bool is_array() {
+        whitespace();
+        return !text_.empty() && text_.front() == '[';
+    }
+
     void skip() {
         whitespace();
         if (text_.empty()) malformed();
@@ -431,26 +436,58 @@ void read_check_dependencies(CheckJsonReader& files, std::vector<std::string>& p
     });
 }
 
-keel::driver::Stage1CheckResult parse_check_result(std::string_view text, bool include_lints,
-                                                  bool collect_dependencies) {
+std::optional<keel::driver::Stage1CheckResult> parse_check_result(std::string_view text,
+                                                                bool include_lints,
+                                                                bool collect_dependencies) {
     keel::driver::Stage1CheckResult result;
-    CheckJsonReader reader(text);
-    reader.object([&](std::string_view key, CheckJsonReader& value) {
-        if (key == "diagnostics") {
-            value.array([&](CheckJsonReader& item) {
-                result.diagnostics.push_back(diagnostic(item.read()));
-            });
-        } else if (key == "lints" && include_lints) {
-            value.array([&](CheckJsonReader& item) {
-                result.lints.push_back(lint(item.read()));
-            });
-        } else if (key == "files" && collect_dependencies) {
-            read_check_dependencies(value, result.dependency_files);
-        } else {
-            value.skip();
-        }
-    });
-    reader.finish();
+    bool saw_diagnostics = false;
+    bool valid_types = true;
+    try {
+        CheckJsonReader reader(text);
+        reader.object([&](std::string_view key, CheckJsonReader& value) {
+            if (key == "diagnostics") {
+                saw_diagnostics = true;
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                value.array([&](CheckJsonReader& item) {
+                    result.diagnostics.push_back(diagnostic(item.read()));
+                });
+            } else if (key == "lints") {
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                if (!include_lints) {
+                    value.skip();
+                    return;
+                }
+                value.array([&](CheckJsonReader& item) {
+                    result.lints.push_back(lint(item.read()));
+                });
+            } else if (key == "files") {
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                if (!collect_dependencies) {
+                    value.skip();
+                    return;
+                }
+                read_check_dependencies(value, result.dependency_files);
+            } else {
+                value.skip();
+            }
+        });
+        reader.finish();
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+    if (!saw_diagnostics || !valid_types) return std::nullopt;
     return result;
 }
 
