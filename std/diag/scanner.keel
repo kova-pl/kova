@@ -1,0 +1,444 @@
+//! Checkpointable UTF-8 byte scanner with committed error recovery.
+
+package std.diag
+
+import std.internal.rt.{byte_slice_raw}
+
+// A failure is recoverable only when the caller can safely rewind and try a
+// different production. Cut means the caller has consumed a committed prefix
+// and must propagate the error instead of retrying.
+pub enum ScanFailure {
+    Backtrack,
+    Cut,
+}
+
+// A half-open byte range into the scanner's input.
+pub struct ByteSpan {
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct Checkpoint {
+    pub pos: i64,
+}
+
+pub struct Scanner {
+    pub pos: i64,
+    pub input: String,
+}
+
+pub struct Utf8Scalar {
+    pub code: i64,
+    pub width: i64,
+    pub valid: bool,
+}
+
+impl Scanner {
+    @no_alloc @no_suspend
+    pub fn create(input: String) -> Scanner {
+        return Scanner { pos: 0, input: input }
+    }
+
+    @no_alloc @no_suspend
+    pub fn len(self) -> i64 {
+        return self.input.len()
+    }
+
+    @no_alloc @no_suspend
+    pub fn remaining(self) -> i64 {
+        let size = self.len()
+        if self.pos < 0 {
+            return size
+        }
+        if self.pos > size {
+            return 0
+        }
+        return size - self.pos
+    }
+
+    @no_alloc @no_suspend
+    pub fn at_end(self) -> bool {
+        return self.pos >= self.len()
+    }
+
+    // Returns -1 at EOF and for an invalid cursor.
+    @no_alloc @no_suspend
+    pub fn peek_byte(self) -> i64 {
+        return self.byte_at(self.pos)
+    }
+
+    @no_alloc @no_suspend
+    pub fn byte_at(self, pos: i64) -> i64 {
+        if pos < 0 || pos >= self.len() {
+            return -1
+        }
+        return self.input[pos] as i64
+    }
+
+    @no_alloc @no_suspend
+    pub fn checkpoint(self) -> Checkpoint {
+        return Checkpoint { pos: self.pos }
+    }
+
+    // Restore a position in this scanner's input. Out-of-range checkpoints are
+    // clamped so malformed callers cannot create an invalid cursor.
+    @no_alloc @no_suspend
+    pub fn reset(mut self, cp: Checkpoint) -> void {
+        let size = self.len()
+        if cp.pos < 0 {
+            self.pos = 0
+        } else if cp.pos > size {
+            self.pos = size
+        } else {
+            self.pos = cp.pos
+        }
+    }
+
+    // Advance atomically: false leaves the cursor untouched.
+    @no_alloc @no_suspend
+    pub fn advance(mut self, count: i64) -> bool {
+        let size = self.len()
+        let start = if self.pos < 0 { 0 } else { self.pos }
+        if count < 0 || start > size || count > size - start {
+            return false
+        }
+        self.pos = start + count
+        return true
+    }
+
+    // Match bytes exactly. A failure never advances, including when only a
+    // prefix matches.
+    @no_alloc @no_suspend
+    pub fn eat_lit(mut self, lit: String) -> Result[void, ScanFailure] {
+        let size = self.len()
+        let lit_size = lit.len()
+        if self.pos < 0 || self.pos > size || lit_size > size - self.pos {
+            return Err(ScanFailure.Backtrack)
+        }
+        let mut index = 0
+        while index < lit_size {
+            let actual = self.input[self.pos + index] as i64
+            let expected = lit[index] as i64
+            if actual != expected {
+                return Err(ScanFailure.Backtrack)
+            }
+            index += 1
+        }
+        self.pos += lit_size
+        return Ok(void)
+    }
+
+    @no_alloc @no_suspend
+    pub fn eat_byte(mut self, byte: i64) -> Result[void, ScanFailure] {
+        if byte < 0 || self.peek_byte() != byte {
+            return Err(ScanFailure.Backtrack)
+        }
+        self.pos += 1
+        return Ok(void)
+    }
+
+    // Consume bytes accepted by the predicate and return their byte range.
+    // No substring is allocated.
+    @no_alloc @no_suspend
+    pub fn take_while(
+        mut self,
+        accept: @no_alloc @no_suspend fn(i64) -> bool,
+    ) -> ByteSpan {
+        let size = self.len()
+        if self.pos < 0 {
+            self.pos = 0
+        } else if self.pos > size {
+            self.pos = size
+        }
+        let start = self.pos
+        while self.pos < size {
+            let byte = self.input[self.pos] as i64
+            if !accept(byte) {
+                break
+            }
+            self.pos += 1
+        }
+        return ByteSpan { start: start, end: self.pos }
+    }
+
+    // Decode one scalar without moving the cursor. Malformed UTF-8 yields
+    // valid=false and width=1 so recovery can still make progress.
+    @no_alloc @no_suspend
+    pub fn decode_at(self, pos: i64) -> Utf8Scalar {
+        let size = self.len()
+        if pos < 0 || pos >= size {
+            return Utf8Scalar { code: -1, width: 0, valid: false }
+        }
+        let first = self.input[pos] as i64
+        if first < 128 {
+            return Utf8Scalar { code: first, width: 1, valid: true }
+        }
+        let invalid = Utf8Scalar { code: -1, width: 1, valid: false }
+        if first < 194 || first > 244 {
+            return invalid
+        }
+        let width = if first < 224 {
+            2
+        } else if first < 240 {
+            3
+        } else {
+            4
+        }
+        if width > size - pos {
+            return invalid
+        }
+        let mut code = first & (127 >> width)
+        let mut index = 1
+        while index < width {
+            let next = self.input[pos + index] as i64
+            if next < 128 || next > 191 {
+                return invalid
+            }
+            code = code * 64 + next - 128
+            index += 1
+        }
+        if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+            return invalid
+        }
+        return Utf8Scalar { code: code, width: width, valid: true }
+    }
+
+    @no_alloc @no_suspend
+    pub fn peek_scalar(self) -> Utf8Scalar {
+        return self.decode_at(self.pos)
+    }
+
+    // Consume one UTF-8 scalar. Invalid input consumes one byte, while EOF
+    // returns a zero-width scalar.
+    @no_alloc @no_suspend
+    pub fn take_scalar(mut self) -> Utf8Scalar {
+        let scalar = self.decode_at(self.pos)
+        if scalar.width == 0 {
+            return scalar
+        }
+        self.pos += scalar.width
+        return scalar
+    }
+
+    // Consume valid scalars accepted by the predicate. The predicate receives
+    // the Unicode scalar value, not a byte.
+    @no_alloc @no_suspend
+    pub fn take_utf8_while(
+        mut self,
+        accept: @no_alloc @no_suspend fn(i64) -> bool,
+    ) -> ByteSpan {
+        let size = self.len()
+        if self.pos < 0 {
+            self.pos = 0
+        } else if self.pos > size {
+            self.pos = size
+        }
+        let start = self.pos
+        while self.pos < size {
+            let scalar = self.decode_at(self.pos)
+            if !scalar.valid || !accept(scalar.code) {
+                break
+            }
+            self.pos += scalar.width
+        }
+        return ByteSpan { start: start, end: self.pos }
+    }
+
+    @no_alloc @no_suspend
+    pub fn skip_ascii_ws(mut self) -> i64 {
+        let size = self.len()
+        let start = if self.pos < 0 {
+            0
+        } else if self.pos > size {
+            size
+        } else {
+            self.pos
+        }
+        self.pos = start
+        while self.pos < size {
+            let byte = self.input[self.pos] as i64
+            if byte != 32 && (byte < 9 || byte > 13) {
+                break
+            }
+            self.pos += 1
+        }
+        return self.pos - start
+    }
+
+    @no_alloc @no_suspend
+    pub fn skip_ws(mut self) -> i64 {
+        return self.skip_ascii_ws()
+    }
+
+    @no_alloc @no_suspend
+    pub fn skip_unicode_ws(mut self) -> i64 {
+        let size = self.len()
+        let start = if self.pos < 0 {
+            0
+        } else if self.pos > size {
+            size
+        } else {
+            self.pos
+        }
+        self.pos = start
+        while self.pos < size {
+            let scalar = self.decode_at(self.pos)
+            if !scalar.valid || !scanner_unicode_space(scalar.code) {
+                break
+            }
+            self.pos += scalar.width
+        }
+        return self.pos - start
+    }
+
+    // Scan until one of the literal delimiters starts at the cursor. On
+    // success the delimiter is left unconsumed for the caller's recovery
+    // production. EOF, an empty delimiter set, and all-empty delimiters report
+    // false; an empty set does not move the cursor.
+    @no_alloc @no_suspend
+    pub fn sync_to_any(mut self, delimiters: []String) -> bool {
+        let count = delimiters.len
+        if count == 0 {
+            return false
+        }
+        let size = self.len()
+        let mut has_delimiter = false
+        let mut index = 0
+        while index < count {
+            if delimiters[index].len() > 0 {
+                has_delimiter = true
+            }
+            index += 1
+        }
+        if !has_delimiter {
+            return false
+        }
+        if self.pos < 0 {
+            self.pos = 0
+        } else if self.pos > size {
+            self.pos = size
+        }
+        while self.pos < size {
+            index = 0
+            while index < count {
+                let delimiter = delimiters[index]
+                if delimiter.len() > 0 && scanner_starts_with(
+                    self.input,
+                    delimiter,
+                    self.pos,
+                ) {
+                    return true
+                }
+                index += 1
+            }
+            let scalar = self.decode_at(self.pos)
+            self.pos += if scalar.width > 0 { scalar.width } else { 1 }
+        }
+        return false
+    }
+
+    // Byte-set variant for single-byte recovery delimiters. The matching byte
+    // is left unconsumed.
+    @no_alloc @no_suspend
+    pub fn sync_to_bytes(mut self, delimiters: String) -> bool {
+        let delimiter_size = delimiters.len()
+        if delimiter_size == 0 {
+            return false
+        }
+        let size = self.len()
+        if self.pos < 0 {
+            self.pos = 0
+        } else if self.pos > size {
+            self.pos = size
+        }
+        while self.pos < size {
+            let byte = self.input[self.pos] as i64
+            let mut index = 0
+            while index < delimiter_size {
+                if delimiters[index] as i64 == byte {
+                    return true
+                }
+                index += 1
+            }
+            let scalar = self.decode_at(self.pos)
+            self.pos += if scalar.width > 0 { scalar.width } else { 1 }
+        }
+        return false
+    }
+
+    // Promote any scan failure to a committed failure. Callers should use this
+    // after consuming a prefix that makes fallback parsing meaningless.
+    @no_alloc @no_suspend
+    pub fn cut_err[T](self, result: Result[T, ScanFailure]) -> Result[T, ScanFailure] {
+        return match result {
+            Ok(_) => result,
+            Err(_) => Err(ScanFailure.Cut),
+        }
+    }
+
+    // Materialize a byte span. Substrings of up to 23 bytes fit inline.
+    // An invalid range yields an empty string.
+    pub fn slice(self, span: ByteSpan) -> String {
+        if span.start == 0 && span.end == self.len() {
+            return self.input
+        }
+        return byte_slice_raw(self.input, span.start, span.end)
+    }
+
+    // Copy a byte range into caller-owned storage. The return value is the
+    // number of bytes copied, bounded by both the span and the output slice.
+    @no_alloc @no_suspend
+    pub fn copy_span(self, span: ByteSpan, output: []mut u8) -> i64 {
+        let size = self.len()
+        let start = if span.start < 0 {
+            0
+        } else if span.start > size {
+            size
+        } else {
+            span.start
+        }
+        let end = if span.end < start {
+            start
+        } else if span.end > size {
+            size
+        } else {
+            span.end
+        }
+        let mut count = end - start
+        if count > output.len {
+            count = output.len
+        }
+        let mut index = 0
+        while index < count {
+            output[index] = self.byte_at(start + index) as u8
+            index += 1
+        }
+        return count
+    }
+}
+
+@no_alloc @no_suspend
+fn scanner_starts_with(value: String, prefix: String, at: i64) -> bool {
+    let prefix_size = prefix.len()
+    if prefix_size > value.len() - at {
+        return false
+    }
+    let mut index = 0
+    while index < prefix_size {
+        if value[at + index] as i64 !=
+        prefix[index] as i64 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+@no_alloc @no_suspend
+fn scanner_unicode_space(code: i64) -> bool {
+    return code == 32 || (code >= 9 && code <= 13) || code == 133 ||
+    code == 160 || code == 5760 || (code >= 8192 && code <= 8202) ||
+    code == 8232 || code == 8233 || code == 8239 || code == 8287 ||
+    code == 12288
+}

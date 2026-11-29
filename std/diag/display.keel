@@ -1,0 +1,160 @@
+//! Unicode 16 grapheme boundaries and terminal cell widths.
+
+package std.diag
+
+import std.diag.scanner.{Scanner}
+import std.diag.unicode_data.{DISPLAY_DATA, DISPLAY_RUNS}
+
+const GCB_CR: i64 = 1
+const GCB_LF: i64 = 2
+const GCB_CONTROL: i64 = 3
+const GCB_EXTEND: i64 = 4
+const GCB_ZWJ: i64 = 5
+const GCB_REGIONAL: i64 = 6
+const GCB_PREPEND: i64 = 7
+const GCB_SPACING: i64 = 8
+const GCB_L: i64 = 9
+const GCB_V: i64 = 10
+const GCB_T: i64 = 11
+const GCB_LV: i64 = 12
+const GCB_LVT: i64 = 13
+
+const INCB_CONSONANT: i64 = 1
+const INCB_EXTEND: i64 = 2
+const INCB_LINKER: i64 = 3
+const WIDE: i64 = 64
+const ZERO_WIDTH: i64 = 128
+const PICTOGRAPHIC: i64 = 256
+const EMOJI_PRESENTATION: i64 = 512
+const EMOJI_VARIATION: i64 = 1024
+const TEXT_SELECTOR: i64 = 0xFE0E
+const EMOJI_SELECTOR: i64 = 0xFE0F
+const KEYCAP: i64 = 0x20E3
+const TAB_WIDTH: i64 = 4
+
+// End is exclusive. A replacement occupies one cell for an invalid UTF-8
+// byte or a terminal control character.
+pub struct DisplayCluster {
+    pub end: i64,
+    pub width: i64,
+    pub replacement: bool,
+}
+
+fn is_keycap_base(code: i64) -> bool {
+    return code == 35 || code == 42 || (code >= 48 && code <= 57)
+}
+
+fn display_properties(code: i64) -> i64 {
+    if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
+        if code == 13 { return GCB_CR }
+        if code == 10 { return GCB_LF }
+        return GCB_CONTROL
+    }
+    if code < 0x7F { return if is_keycap_base(code) { EMOJI_VARIATION } else { 0 } }
+
+    // Find the last run whose start is no greater than this scalar.
+    let mut low = 0
+    let mut high = DISPLAY_RUNS
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        let block = DISPLAY_DATA[mid / 16]
+        let at = (mid % 16) * 6
+        let start = (((block[at] as i64 - 63) * 64 +
+                      (block[at + 1] as i64 - 63)) * 64 +
+                      (block[at + 2] as i64 - 63)) * 64 +
+                      (block[at + 3] as i64 - 63)
+        if code < start { high = mid } else { low = mid }
+    }
+    let block = DISPLAY_DATA[low / 16]
+    let at = (low % 16) * 6 + 4
+    let bits = (block[at] as i64 - 63) * 64 + (block[at + 1] as i64 - 63)
+    if code >= 0xAC00 && code <= 0xD7A3 && (code - 0xAC00) % 28 == 0 {
+        return (bits & ~15) | GCB_LV
+    }
+    return bits
+}
+
+fn grapheme_continues(left: i64, right: i64, indic_link: bool, emoji_join: bool, regional_pair: bool) -> bool {
+    // UAX #29, GB3 through GB999, in rule order.
+    let before = left & 15
+    let after = right & 15
+    if before == GCB_CR && after == GCB_LF { return true }
+    if (before >= GCB_CR && before <= GCB_CONTROL) ||
+       (after >= GCB_CR && after <= GCB_CONTROL) { return false }
+    if before == GCB_L && (after == GCB_L || after == GCB_V ||
+                          after == GCB_LV || after == GCB_LVT) { return true }
+    if (before == GCB_LV || before == GCB_V) &&
+       (after == GCB_V || after == GCB_T) { return true }
+    if (before == GCB_LVT || before == GCB_T) && after == GCB_T { return true }
+    if after == GCB_EXTEND || after == GCB_ZWJ || after == GCB_SPACING ||
+       before == GCB_PREPEND { return true }
+    if indic_link && ((right >> 4) & 3) == INCB_CONSONANT { return true }
+    if emoji_join { return true }
+    return before == GCB_REGIONAL && after == GCB_REGIONAL && !regional_pair
+}
+
+fn scalar_cells(properties: i64, next_code: i64) -> i64 {
+    if (properties & ZERO_WIDTH) != 0 { return 0 }
+    if (properties & EMOJI_VARIATION) != 0 {
+        if next_code == TEXT_SELECTOR { return 1 }
+        if next_code == EMOJI_SELECTOR { return 2 }
+    }
+    if (properties & (WIDE | EMOJI_PRESENTATION)) != 0 { return 2 }
+    return 1
+}
+
+// Measure the next extended grapheme using a zero-based display column.
+// Ambiguous East Asian widths are narrow, and tabs advance to a four-cell stop.
+pub fn next_display_cluster(source: Scanner, start: i64, limit: i64, column: i64) -> DisplayCluster {
+    let first = source.decode_at(start)
+    if first.width == 0 || start >= limit {
+        return DisplayCluster { end: start, width: 0, replacement: false }
+    }
+    if first.code == 9 {
+        return DisplayCluster { end: start + 1, width: TAB_WIDTH - column % TAB_WIDTH, replacement: false }
+    }
+    if !first.valid || (first.width == 1 && first.code < 0x20 && first.code != 13 && first.code != 10) ||
+       (first.code >= 0x7F && first.code <= 0x9F) {
+        return DisplayCluster { end: start + first.width, width: 1, replacement: true }
+    }
+
+    let mut end = start + first.width
+    let mut prev = display_properties(first.code)
+    let mut cells = 0
+    let mut pictographic_tail = (prev & PICTOGRAPHIC) != 0
+    let mut pictographic_zwj = false
+    let mut indic_consonant = ((prev >> 4) & 3) == INCB_CONSONANT
+    let mut indic_linked = false
+    let mut regional_pair = false
+    let mut keycap_prefix = is_keycap_base(first.code)
+    while end < limit {
+        let next = source.decode_at(end)
+        if !next.valid { break }
+        let props = display_properties(next.code)
+        let emoji_join = pictographic_zwj && (props & PICTOGRAPHIC) != 0
+        if !grapheme_continues(prev, props, indic_linked, emoji_join, regional_pair) { break }
+
+        let width = scalar_cells(prev, next.code)
+        if width > cells { cells = width }
+        if emoji_join || (keycap_prefix && next.code == KEYCAP) { cells = 2 }
+        keycap_prefix = keycap_prefix && next.code == EMOJI_SELECTOR
+        let kind = props & 15
+        regional_pair = (prev & 15) == GCB_REGIONAL && kind == GCB_REGIONAL
+        pictographic_zwj = pictographic_tail && kind == GCB_ZWJ
+        pictographic_tail = (props & PICTOGRAPHIC) != 0 || (pictographic_tail && kind == GCB_EXTEND)
+
+        let indic = (props >> 4) & 3
+        if indic == INCB_LINKER {
+            indic_linked = indic_consonant
+        } else if indic != INCB_EXTEND {
+            indic_consonant = indic == INCB_CONSONANT
+            indic_linked = false
+        }
+
+        prev = props
+        end += next.width
+    }
+    let last = scalar_cells(prev, -1)
+    if last > cells { cells = last }
+    return DisplayCluster { end: end, width: cells, replacement: false }
+}
