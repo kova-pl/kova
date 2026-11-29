@@ -1001,6 +1001,8 @@ static bool channel_rendezvous_locked(sync_waiter_t* waiter, const sync_limits_t
     if (atomic_load_explicit(&ch->closed, memory_order_acquire)) return false;
     const channel_transfer_t* transfer = waiter->data;
     if (transfer->reserve || (ch->permits && chan_count(ch))) return false;
+    if (!transfer->send && ch->reserved_receiver_op &&
+        waiter->node->op == ch->reserved_receiver_op) return false;
     const keel_carrier_wait_queue_t* opposite = transfer->send ? &ch->recv_queue : &ch->send_queue;
     for (keel_carrier_wait_node_t* node = opposite->head; node;) {
         sync_waiter_t* peer = node->owner_ctx;
@@ -1090,7 +1092,8 @@ static bool chan_try_direct_send(keel_mpmc_chan_t* ch, int64_t value) {
 }
 
 static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
-                                              const sync_limits_t* limits, size_t* arm) {
+                                              const sync_limits_t* limits, size_t* arm,
+                                              keel_wait_op_t* probe_op) {
     sync_source_t* source = waiter->source;
     keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
     if (ch->capacity && !ch->permits) {
@@ -1114,7 +1117,9 @@ static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
     }
     keel_carrier_waker_t wakes[2];
     keel_os_mutex_lock(&source->gate);
-    if (!ch->capacity && channel_rendezvous_locked(waiter, limits, wakes)) {
+    bool reserved_probe = probe_op && !((channel_transfer_t*)waiter->data)->send &&
+                          probe_op == ch->reserved_receiver_op;
+    if (!ch->capacity && !reserved_probe && channel_rendezvous_locked(waiter, limits, wakes)) {
         keel_os_mutex_unlock(&source->gate);
         sync_notify(wakes[1]);
         *arm = waiter->arm;
@@ -1182,7 +1187,7 @@ static bool channel_try(keel_mpmc_chan_t* ch, channel_transfer_t* transfer) {
     sync_waiter_t waiter;
     channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
     size_t arm;
-    return channel_try_commit(&waiter, NULL, &arm) == KEEL_WAIT_COMPLETED;
+    return channel_try_commit(&waiter, NULL, &arm, NULL) == KEEL_WAIT_COMPLETED;
 }
 
 static bool channel_try_status(keel_mpmc_chan_t* ch, channel_transfer_t* transfer,
@@ -1190,7 +1195,7 @@ static bool channel_try_status(keel_mpmc_chan_t* ch, channel_transfer_t* transfe
     sync_waiter_t waiter;
     channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
     size_t arm = KEEL_WAIT_NO_ARM;
-    keel_wait_outcome_t outcome = channel_try_commit(&waiter, NULL, &arm);
+    keel_wait_outcome_t outcome = channel_try_commit(&waiter, NULL, &arm, NULL);
     if (status_out) *status_out = (keel_wait_status_t)outcome;
     return outcome != KEEL_WAIT_PENDING;
 }
@@ -1225,7 +1230,7 @@ static keel_wait_status_t channel_wait(keel_mpmc_chan_t* ch, channel_transfer_t*
     channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
     sync_limits_t limits = sync_limits(cancel, deadline);
     size_t arm;
-    keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm);
+    keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm, NULL);
     return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
          : sync_wait_blocking(&waiter, limits, channel_register, false, transfer);
 }
@@ -1280,7 +1285,7 @@ static bool mpmc_arm(keel_mpmc_chan_t* ch, channel_transfer_t transfer, keel_wai
     sync_waiter_t probe;
     channel_waiter(&probe, ch, &transfer, KEEL_WAIT_NO_ARM);
     size_t arm;
-    keel_wait_outcome_t immediate = channel_try_commit(&probe, NULL, &arm);
+    keel_wait_outcome_t immediate = channel_try_commit(&probe, NULL, &arm, op);
     if (immediate != KEEL_WAIT_PENDING) {
         if (out_status) *out_status = (keel_wait_status_t)immediate;
         return true;
@@ -1584,7 +1589,7 @@ static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t ind
         channel_transfer_t transfer;
         sync_waiter_t waiter;
         select_channel(&waiter, arm, index, &transfer);
-        return channel_try_commit(&waiter, limits, winner);
+        return channel_try_commit(&waiter, limits, winner, NULL);
     }
     case KEEL_SELECT_COMPLETION: {
         sync_source_t* source = source_for(arm->as.completion);
