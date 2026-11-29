@@ -9,6 +9,9 @@ import std.obs.logging.output.{
 }
 import std.obs.logging.types.{LogLevel, LogValue}
 
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
 struct RecordingSink {
     buffer: Bytes,
     writes: Vec[i64],
@@ -261,6 +264,41 @@ test "recording sink is fixture-owned" {
     }, true)
     assert_eq(sink.write_count(), 2)
     assert_eq(sink.text(), "ab")
+}
+
+test "buffer sink keeps allocation and text failures distinct" {
+    let sink = BufferSink.create() catch |_| { return }
+    defer sink.destroy()
+    let invalid = Bytes.with_capacity(1) catch |_| { return }
+    defer invalid.destroy()
+    assert_eq(match invalid.push_byte(255 as u8) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(match sink.write(invalid) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    match sink.text() {
+        Err(LogSinkErr.InvalidText) => {},
+        _ => assert_msg(false, "invalid UTF-8 must map to InvalidText"),
+    }
+
+    sink.clear()
+    let valid = Bytes.from_str("ok") catch |_| { return }
+    defer valid.destroy()
+    assert_eq(match sink.write(valid) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let result = sink.text()
+    unsafe { keel_rt_audit_oom_disarm() }
+    match result {
+        Err(LogSinkErr.OutOfMemory) => {},
+        Err(LogSinkErr.InvalidText) => assert_msg(false, "allocation failure reported as invalid text"),
+        _ => assert_msg(false, "allocation failure must propagate"),
+    }
 }
 
 test "binary frame is exact and little endian" {
