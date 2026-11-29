@@ -763,6 +763,9 @@ add_test(NAME keelc_issue071_err_tree COMMAND "${_keel_public_exe}" run
 add_test(NAME keelc_issue071_err_tree_sanitize COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main.keel" --sanitize=mem)
 
+add_test(NAME keelc_issue071_err_propagation COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/propagation.keel" --sanitize=mem)
+
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e

@@ -3300,6 +3300,61 @@ fn emit_arguments(st: CompilerState, operands: i64) -> String {
     return buf_as_str(b)
 }
 
+fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, name: String,
+                      binding: String) -> String {
+    let mut id = lookup_fn(st, method_name(st, source, name))
+    if id < 0 && trait_ty >= 0 {
+        id = lookup_trait_method_function(st, pos, source, name, trait_ty)
+    }
+    let flags = ivec_get(st.fn_flags, id)
+    let params = fn_param_types(st, id)
+    if id < 0 || !has_receiver(st, id) || !has_decl_flag(flags, 16) ||
+        ivec_len(params) != 1 || ivec_get(params, 0) != source || fn_ret(st, id) != TY_STRING ||
+        receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
+        return ""
+    }
+    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_err_boundary_callee(st, pos, name, id)
+    return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ binding ++ ")"
+}
+
+fn cold_error_default_message(st: CompilerState, source: i64, binding: String, fallback: String) -> String {
+    if aggregate_kind(st, source) != AGG_ENUM { return fallback }
+    let names = member_names(st, source)
+    let out = buf_new()
+    buf_push_str(out, "(match_expr str " ++ binding)
+    let mut i = 0
+    while i < svec_len(names) {
+        buf_push_str(out, " (arm variant:" ++ aggregate_name(st, source) ++ ":" ++ i64_text(i) ++
+            " (str " ++ kir_quote(svec_get(names, i)) ++ "))")
+        i += 1
+    }
+    buf_push_str(out, " (default " ++ fallback ++ "))")
+    return buf_as_str(out)
+}
+
+fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
+    if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
+    let kind = aggregate_kind(st, source)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    if declaration_in_package(st, source, "std.err", "ErrReport") {
+        let id = cold_error_site_method(st, target, "from_report")
+        if id < 0 { return "" }
+        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
+        return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ binding ++ cold_error_site(st, pos) ++ ")"
+    }
+    let id = cold_error_site_method(st, target, "coded")
+    if id < 0 { return "" }
+    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
+    let fallback = "(str " ++ kir_quote(aggregate_base_name(st, source)) ++ ")"
+    let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
+    let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
+    let message = cold_error_display(st, pos, trait_ty, source, "error_message", binding)
+    return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ (if code == "" { fallback } else { code }) ++
+        " " ++ (if message == "" { cold_error_default_message(st, source, binding, fallback) } else { message }) ++
+        cold_error_site(st, pos) ++ ")"
+}
+
 fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
     let kind: i64 = aggregate_kind(st, target)
     if kind < 1 || kind > 3 { return "" }
@@ -3312,6 +3367,8 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
         check_call_effects(st, pos, "from", declared_effect_mask(flags))
         return "(call " ++ from ++ " " ++ binding ++ ")"
     }
+    let cold = cold_error_conversion(st, pos, target, source, binding)
+    if cold != "" { return cold }
     if kind != 3 { return "" }
     let variants: i64 = member_types(st, target)
     let mut selected: i64 = -1
@@ -3364,17 +3421,32 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
     }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
-    let mut result: String = operand
+    let mut result: String = "(try " ++ operand ++ ")"
     if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
         report_error_at(st, pos, "E0205", label ++ " requires a Result operand and a Result return type")
         set_last_ty(st, -1)
     } else {
         let target: i64 = type_component(st, ret, 1)
         let err: i64 = type_component(st, ty, 1)
-        if !can_widen_error(st, target, err) {
-            result = convert_try_result(st, pos, ty, target, operand)
+        let direct = !can_widen_error(st, target, err) && declaration_in_package(st, target, "std.err", "AnyError")
+        let error_name = if direct { new_temporary(st) } else { "" }
+        let conversion = if !direct { "" } else {
+            cold_error_conversion(st, pos, target, err, "(var " ++ error_name ++ ")")
         }
-        result = cleanup_exit_value(st, 0, get_last_ty(st), result)
+        if conversion != "" {
+            // Return from the failure arm directly, keeping the success value
+            // in its original layout and materializing the packet before cleanup.
+            let cold = new_temporary(st)
+            result = "(catch " ++ operand ++ " " ++ error_name ++ " " ++ ty_to_kir(st, err) ++
+                " (block (let " ++ cold ++ " " ++
+                ty_to_kir(st, target) ++ " " ++ conversion ++ ")" ++ errdefer_statements(st, 0, "(bool 1)") ++
+                " (ret (wrap err " ++ ty_to_kir(st, ret) ++ " (var " ++ cold ++ ")))))"
+        } else {
+            let input = if can_widen_error(st, target, err) { operand } else {
+                convert_try_result(st, pos, ty, target, operand)
+            }
+            result = "(try " ++ cleanup_exit_value(st, 0, get_last_ty(st), input) ++ ")"
+        }
         set_last_ty(st, type_component(st, ty, 0))
         flow_value_use(st, operand_pos, operand, ty, 9)
         let success: i64 = flow_split(st, "")
@@ -3382,7 +3454,7 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
     }
-    return "(try " ++ result ++ ")"
+    return result
 }
 
 fn option_payload_type(st: CompilerState, ty: i64) -> i64 {

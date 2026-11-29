@@ -1,0 +1,62 @@
+package issue071.propagation
+
+import domain.{disk, denied, source, report}
+import std.err.{AnyError}
+import std.mem.{MutIsland}
+import std.text.{contains}
+
+fn load(ok: bool) -> Result[i64, AnyError] { return Ok(disk(ok)?) }
+fn access() -> Result[void, AnyError] { return Ok(denied()?) }
+fn config() -> Result[i64, AnyError] { return Ok(report()?) }
+
+fn validate() -> Result[i64, AnyError] {
+    let arena = MutIsland[i64].create(65536, 0)
+    defer arena.destroy()
+    return arena.with_mut(|_: ref mut i64| -> Result[i64, AnyError] {
+        return Ok(source()?)
+    })
+}
+
+fn main() -> void {
+    match load(true) {
+        Ok(value) => { assert_eq(value, 42) },
+        Err(_) => { assert_msg(false, "unexpected disk error") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match load(false) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "DiskError", true)
+            assert_eq(error.message() == "Missing", true)
+            let mut frames = error.frames()
+            match frames.next() {
+                Some(frame) => { assert_eq(frame.site_id != 0, true) },
+                None => { assert_msg(false, "missing conversion frame") },
+            }
+        },
+        Ok(_) => { assert_msg(false, "expected disk error") },
+    }
+    match access() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "DENIED", true)
+            assert_eq(error.message() == "access denied", true)
+        },
+        Ok(_) => { assert_msg(false, "expected access error") },
+    }
+    match validate() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.message() == "record 17 was invalid", true)
+        },
+        Ok(_) => { assert_msg(false, "expected validation error") },
+    }
+    match config() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(contains(error.format_chain(), "[REPORT] invalid configuration (key=database) @ "), true)
+        },
+        Ok(_) => { assert_msg(false, "expected report error") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+}
