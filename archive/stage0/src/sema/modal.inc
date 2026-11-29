@@ -370,8 +370,7 @@ std::optional<Checker::FunctionReference> Checker::function_reference(ExprId cal
 
 bool Checker::match_isolate(const FunctionReference& reference) const {
     if (reference.name != "isolate") return false;
-    if (!reference.package.empty())
-        return reference.package == "std.err" && qualified_functions_.contains("std.err.isolate");
+    if (!reference.package.empty()) return reference.package == "std.err";
     const auto* fn = res_.symbols.lookup_fn(reference.name);
     if (fn && fn->defining_pkg == current_pkg_) return fn->defining_pkg == "std.err";
     if (const auto generic = generic_fns_.find(reference.name); generic != generic_fns_.end())

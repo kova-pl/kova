@@ -1,0 +1,1326 @@
+//! DWU w4-074 acceptance corpus for structured request isolation.
+
+package tests.dwu_074
+
+import std.err.request_isolation.any_error.{request_isolate_any_error}
+import std.err.request_isolation.{
+    AMBIENT_CANCEL_REASON,
+    CancelToken,
+    FailureSink,
+    RequestOutcome,
+    RequestScope,
+    request_isolate,
+}
+import std.err.{AnyError, TrapKind, bail}
+import std.mem.{ArenaMgr, QuotaArenaMgr}
+import std.sync.{Completion, Mutex}
+import std.task.{
+    TaskMgr,
+    TaskScope,
+    cancel_current,
+    is_canceled,
+    monotonic_now_ns,
+    with_cancel_shield,
+}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+type IntResult = Result[i64, i64]
+type AnyIntResult = Result[i64, AnyError]
+
+struct Big {
+    values: [4]i64,
+}
+
+pub enum TestFailure {
+    Rejected,
+}
+
+impl FailureSink for TestFailure {
+    pub fn discard_failure(move self) -> void {}
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn trap_divide() -> IntResult {
+    let value = 8 / 0
+    return Ok(value)
+}
+
+fn trap_panic() -> IntResult {
+    assert_msg(false, "bounded handler panic")
+    return Ok(0)
+}
+
+fn expect_ok(outcome: RequestOutcome[i64, i64], expected: i64) -> void {
+    match outcome {
+        RequestOutcome.Ok(value) => {
+            require("ok value", value == expected)
+        },
+        _ => {
+            require("ok outcome", false)
+        },
+    }
+}
+
+fn expect_failure(outcome: RequestOutcome[i64, i64], expected: i64) -> void {
+    match outcome {
+        RequestOutcome.HandlerFailed(error) => {
+            require("failure value", error == expected)
+        },
+        _ => {
+            require("failure outcome", false)
+        },
+    }
+}
+
+fn expect_canceled[T, E](outcome: RequestOutcome[T, E], expected: i64) -> void {
+    match outcome {
+        RequestOutcome.Canceled(reason) => {
+            require("cancel reason", reason == expected)
+        },
+        _ => {
+            require("cancel outcome", false)
+        },
+    }
+}
+
+fn expect_trap[T, E](outcome: RequestOutcome[T, E], expected: TrapKind) -> void {
+    match outcome {
+        RequestOutcome.FaultIsolated(info) => {
+            let matches = match info.kind {
+                TrapKind.DivByZero => expected == TrapKind.DivByZero,
+                TrapKind.ExplicitPanic => expected == TrapKind.ExplicitPanic,
+                TrapKind.QuotaExceeded => expected == TrapKind.QuotaExceeded,
+                TrapKind.RuntimeTrap => expected == TrapKind.RuntimeTrap,
+                _ => false,
+            }
+            require("trap kind", matches)
+            require("trap message", info.message != "")
+        },
+        _ => {
+            require("trap outcome", false)
+        },
+    }
+}
+
+fn expect_zero_lifecycle(scope: RequestScope, token: CancelToken) -> void {
+    require("scope active zero", scope.active_count() == 0)
+    require("scope waiter zero", scope.waiter_count() == 0)
+    require("scope hook zero", scope.hook_count() == 0)
+    require("scope outcomes balanced", scope.started_count() == scope.outcome_count())
+    require(
+        "scope outcome sum",
+        scope.outcome_count() == scope.completed_count() + scope.handler_failed_count() +
+        scope.canceled_count() + scope.fault_count(),
+    )
+    require("token waiter zero", token.waiter_count() == 0)
+}
+
+fn test_token_semantics() -> void {
+    let token = CancelToken.create()
+    require("token starts open", !token.is_canceled() && token.canceled_reason() == None)
+    require("token first cancel", token.cancel(0))
+    require("token reason zero is observable", token.reason() == 0)
+    require("token present reason", token.canceled_reason() == Some(0))
+    require("token second cancel loses", !token.cancel(7))
+    require("token preserves first reason", token.reason() == 0)
+    require("token wait sees sticky cancel", token.wait() == Ok(0))
+    require("token destroys without waiters", token.waiter_count() == 0)
+    token.destroy()
+}
+
+fn test_scope_creation_rollback() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let trapped = std.err.isolate(|| -> void {
+        // Allow the scope counters to allocate, then fail the child token allocation.
+        unsafe { keel_rt_audit_oom_arm(1) }
+        let scope = RequestScope.create()
+        scope.destroy()
+    })
+    unsafe { keel_rt_audit_oom_disarm() }
+    require("inject child token allocation failure", unsafe { keel_rt_audit_oom_hits() } == 1)
+    match trapped {
+        Err(info) => {
+            require("child token allocation trapped", info.kind == TrapKind.ExplicitPanic)
+            require(
+                "child token allocation message",
+                info.message == "cancel token state allocation failed",
+            )
+        },
+        Ok(_) => {
+            require("child token creation failed", false)
+        },
+    }
+    require("scope rollback restores live bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
+    require(
+        "scope rollback restores live handles",
+        unsafe { keel_rt_audit_live_handles() } == handles,
+    )
+}
+
+fn test_completion_failure_and_arena_cleanup() -> void {
+    let scope_ok = RequestScope.create()
+    let token_ok = CancelToken.create()
+    let clean_ok = Mutex[i64].create(0)
+    let rollback_ok = Mutex[i64].create(0)
+    let completed = request_isolate(scope_ok, token_ok, || -> IntResult {
+        let arena = ArenaMgr.create(4096)
+        defer arena.destroy()
+        defer { clean_ok.set(clean_ok.get() + 1) }
+        errdefer { rollback_ok.set(rollback_ok.get() + 1) }
+        with (mem: arena) {
+            let big = new Big { values: [1, 2, 3, 4] }
+            return Ok(big.values[1])
+        }
+    },
+    )
+    expect_ok(completed, 2)
+    require("completion cleanup ran", clean_ok.get() == 1)
+    require("completion rollback skipped", rollback_ok.get() == 0)
+    require("completion checks before", scope_ok.checks_before() == 1)
+    require("completion checks cleanup", scope_ok.checks_cleanup() == 1)
+    require("completion checks after", scope_ok.checks_after() == 1)
+    require("completion outcome", scope_ok.completed_count() == 1)
+    expect_zero_lifecycle(scope_ok, token_ok)
+    clean_ok.destroy()
+    rollback_ok.destroy()
+    token_ok.destroy()
+    scope_ok.destroy()
+
+    let scope_err = RequestScope.create()
+    let token_err = CancelToken.create()
+    let clean_err = Mutex[i64].create(0)
+    let rollback_err = Mutex[i64].create(0)
+    let failed = request_isolate(scope_err, token_err, || -> IntResult {
+        let arena = ArenaMgr.create(4096)
+        defer arena.destroy()
+        defer { clean_err.set(clean_err.get() + 1) }
+        errdefer { rollback_err.set(rollback_err.get() + 1) }
+        with (mem: arena) {
+            let big = new Big { values: [5, 6, 7, 8] }
+            require("arena failure payload", big.values[0] == 5)
+        }
+        return Err(9)
+    },
+    )
+    expect_failure(failed, 9)
+    require("failure cleanup ran", clean_err.get() == 1)
+    require("failure rollback ran", rollback_err.get() == 1)
+    require(
+        "failure checks",
+        scope_err.checks_before() == 1 && scope_err.checks_cleanup() == 1 &&
+        scope_err.checks_after() == 1,
+    )
+    require(
+        "failure outcome",
+        scope_err.handler_failed_count() == 1 && scope_err.completed_count() == 0,
+    )
+    expect_zero_lifecycle(scope_err, token_err)
+    clean_err.destroy()
+    rollback_err.destroy()
+    token_err.destroy()
+    scope_err.destroy()
+}
+
+fn test_traps_and_budget() -> void {
+    let scope_trap = RequestScope.create()
+    let token_trap = CancelToken.create()
+    let cleaned = Mutex[i64].create(0)
+    let rolled_back = Mutex[i64].create(0)
+    let trapped = request_isolate(scope_trap, token_trap, || -> IntResult {
+        let arena = ArenaMgr.create(4096)
+        defer arena.destroy()
+        let scratch = ArenaMgr.create(2048)
+        errdefer scratch.destroy()
+        defer { cleaned.set(cleaned.get() + 1) }
+        errdefer { rolled_back.set(rolled_back.get() + 1) }
+        with (mem: arena) {
+            let big = new Big { values: [9, 8, 7, 6] }
+            require("arena trap payload", big.values[3] == 6)
+        }
+        return trap_divide()
+    },
+    )
+    expect_trap(trapped, TrapKind.DivByZero)
+    require("trap cleanup ran", cleaned.get() == 1)
+    require("trap rollback ran", rolled_back.get() == 1)
+    require(
+        "trap checks",
+        scope_trap.checks_before() == 1 && scope_trap.checks_cleanup() == 1 &&
+        scope_trap.checks_after() == 1,
+    )
+    require("trap outcome", scope_trap.fault_count() == 1)
+    expect_zero_lifecycle(scope_trap, token_trap)
+    cleaned.destroy()
+    rolled_back.destroy()
+    token_trap.destroy()
+    scope_trap.destroy()
+
+    let scope_panic = RequestScope.create()
+    let token_panic = CancelToken.create()
+    let panicked = request_isolate(scope_panic, token_panic, || -> IntResult {
+        return trap_panic()
+    },
+    )
+    expect_trap(panicked, TrapKind.ExplicitPanic)
+    expect_zero_lifecycle(scope_panic, token_panic)
+    token_panic.destroy()
+    scope_panic.destroy()
+
+    let scope_quota = RequestScope.create()
+    let token_quota = CancelToken.create()
+    let quota = QuotaArenaMgr.create(0)
+    let exhausted = request_isolate(scope_quota, token_quota, || -> IntResult {
+        with (mem: quota) {
+            let big = new Big { values: [1, 2, 3, 4] }
+            return Ok(big.values[0])
+        }
+    },
+    )
+    match exhausted {
+        RequestOutcome.FaultIsolated(info) => {
+            require("quota fault message", info.message != "")
+        },
+        _ => {
+            require("quota fault outcome", false)
+        },
+    }
+    require("quota exceeded", quota.quota_exceeded_count() > 0)
+    expect_zero_lifecycle(scope_quota, token_quota)
+    quota.destroy()
+    token_quota.destroy()
+    scope_quota.destroy()
+}
+
+fn test_custom_failure_sink() -> void {
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let failed = request_isolate(scope, token, || -> Result[i64, TestFailure] {
+        return Err(TestFailure.Rejected)
+    },
+    )
+    match failed {
+        RequestOutcome.HandlerFailed(error) => {
+            match error {
+                TestFailure.Rejected => {
+                    require("custom failure", true)
+                },
+            }
+        },
+        _ => {
+            require("custom failure outcome", false)
+        },
+    }
+    expect_zero_lifecycle(scope, token)
+    token.destroy()
+    scope.destroy()
+}
+
+fn test_sibling_isolation() -> void {
+    let manager = TaskMgr.isolated(2, 32)
+    let workers = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    let done = Completion.create()
+    let scope_fault = RequestScope.create()
+    let token_fault = CancelToken.create()
+    let scope_ok = RequestScope.create()
+    let token_ok = CancelToken.create()
+
+    match workers.spawn(move || {
+        let outcome = request_isolate(scope_fault, token_fault, || -> IntResult {
+            return trap_divide()
+        },
+        )
+        expect_trap(outcome, TrapKind.DivByZero)
+        done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn fault sibling", false)
+        },
+    }
+    match workers.spawn(move || {
+        let outcome = request_isolate(scope_ok, token_ok, || -> IntResult {
+            return Ok(42)
+        },
+        )
+        expect_ok(outcome, 42)
+        done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn ok sibling", false)
+        },
+    }
+
+    match done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("fault sibling done", false)
+        },
+    }
+    match done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("ok sibling done", false)
+        },
+    }
+    require("siblings join", workers.join() == 0)
+    require("sibling token open", !token_ok.is_canceled())
+    require("fault sibling outcome", scope_fault.fault_count() == 1)
+    require("ok sibling outcome", scope_ok.completed_count() == 1)
+    expect_zero_lifecycle(scope_fault, token_fault)
+    expect_zero_lifecycle(scope_ok, token_ok)
+
+    // A trapped request does not poison the same scope/token for a retry.
+    let retry = request_isolate(scope_fault, token_fault, || -> IntResult {
+        return Ok(7)
+    },
+    )
+    expect_ok(retry, 7)
+    require("retry outcome", scope_fault.completed_count() == 1)
+    expect_zero_lifecycle(scope_fault, token_fault)
+
+    workers.destroy()
+    manager.destroy()
+    done.destroy()
+    token_fault.destroy()
+    scope_fault.destroy()
+    token_ok.destroy()
+    scope_ok.destroy()
+}
+
+fn test_pre_canceled_and_scope_sources() -> void {
+    let scope_pre = RequestScope.create()
+    let token_pre = CancelToken.create()
+    require("pre cancel", token_pre.cancel(21))
+    let pre = request_isolate(scope_pre, token_pre, || -> IntResult {
+        assert_msg(false, "pre-canceled handler must not run")
+        return Ok(1)
+    },
+    )
+    expect_canceled(pre, 21)
+    require(
+        "pre skipped handler",
+        scope_pre.completed_count() == 0 && scope_pre.handler_failed_count() == 0,
+    )
+    require(
+        "pre checks",
+        scope_pre.checks_before() == 1 && scope_pre.checks_cleanup() == 0 &&
+        scope_pre.checks_after() == 0,
+    )
+    require("pre canceled outcome", scope_pre.canceled_count() == 1)
+    expect_zero_lifecycle(scope_pre, token_pre)
+    token_pre.destroy()
+    scope_pre.destroy()
+
+    let scope_child = RequestScope.create()
+    let caller_child = CancelToken.create()
+    require("child cancel", scope_child.cancel(12))
+    let child_canceled = request_isolate(scope_child, caller_child, || -> IntResult {
+        assert_msg(false, "child-canceled handler must not run")
+        return Ok(1)
+    },
+    )
+    expect_canceled(child_canceled, 12)
+    require("caller stays open", !caller_child.is_canceled())
+    expect_zero_lifecycle(scope_child, caller_child)
+    caller_child.destroy()
+    scope_child.destroy()
+
+    let parent = CancelToken.create()
+    let child_scope = RequestScope.with_parent(parent)
+    let caller = CancelToken.create()
+    require("parent cancel", parent.cancel(9))
+    let inherited = request_isolate(child_scope, caller, || -> IntResult {
+        assert_msg(false, "parent-canceled handler must not run")
+        return Ok(1)
+    },
+    )
+    expect_canceled(inherited, 9)
+    require("parent reason sticky", parent.is_canceled() && parent.reason() == 9)
+    require("child token stays open", !child_scope.token().is_canceled())
+    require("caller stays open under parent", !caller.is_canceled())
+    expect_zero_lifecycle(child_scope, caller)
+
+    let open_parent = CancelToken.create()
+    let own_scope = RequestScope.with_parent(open_parent)
+    let own_caller = CancelToken.create()
+    require("own child cancel", own_scope.cancel(13))
+    let own = request_isolate(own_scope, own_caller, || -> IntResult {
+        assert_msg(false, "own-canceled handler must not run")
+        return Ok(1)
+    },
+    )
+    expect_canceled(own, 13)
+    require("open parent unaffected", !open_parent.is_canceled())
+    expect_zero_lifecycle(own_scope, own_caller)
+
+    own_caller.destroy()
+    own_scope.destroy()
+    open_parent.destroy()
+    caller.destroy()
+    child_scope.destroy()
+    parent.destroy()
+}
+
+fn test_cancellation_precedence() -> void {
+    let parent = CancelToken.create()
+    let scoped = RequestScope.with_parent(parent)
+    let caller = CancelToken.create()
+    let parent_wins = request_isolate(scoped, caller, || -> IntResult {
+        require("precedence parent cancel", parent.cancel(9))
+        require("precedence scope cancel", scoped.cancel(17))
+        return Ok(1)
+    },
+    )
+    expect_canceled(parent_wins, 9)
+    require("scope precedence parent reason", scoped.canceled_reason() == Some(9))
+    require("cleanup precedence parent reason", scoped.cleanup_cancel_reason() == Some(9))
+
+    require("precedence caller cancel", caller.cancel(33))
+    let precedence = request_isolate(scoped, caller, || -> IntResult {
+        assert_msg(false, "precedence handler must not run")
+        return Ok(1)
+    },
+    )
+    expect_canceled(precedence, 33)
+    expect_zero_lifecycle(scoped, caller)
+    caller.destroy()
+    scoped.destroy()
+    parent.destroy()
+
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let canceled_trap = request_isolate(scope, token, || -> IntResult {
+        require("self cancel before trap", token.cancel(55))
+        return trap_divide()
+    },
+    )
+    expect_canceled(canceled_trap, 55)
+    require("cancel over trap fault", scope.fault_count() == 0)
+    require("cancel over trap canceled", scope.canceled_count() == 1)
+    require("cancel over trap cleanup", scope.cleanup_canceled_count() == 1)
+    require("cancel over trap cleanup reason", scope.cleanup_cancel_reason() == Some(55))
+    expect_zero_lifecycle(scope, token)
+    token.destroy()
+    scope.destroy()
+
+    let scope_ok = RequestScope.create()
+    let token_ok = CancelToken.create()
+    let ignored_success = request_isolate(scope_ok, token_ok, || -> IntResult {
+        require("success discard cancel", token_ok.cancel(45))
+        return Ok(9)
+    },
+    )
+    expect_canceled(ignored_success, 45)
+    require("canceled success not returned", scope_ok.completed_count() == 0)
+    expect_zero_lifecycle(scope_ok, token_ok)
+    token_ok.destroy()
+    scope_ok.destroy()
+
+    let scope_discard = RequestScope.create()
+    let token_discard = CancelToken.create()
+    let discarded = request_isolate(scope_discard, token_discard, || -> IntResult {
+        require("discard cancel", token_discard.cancel(44))
+        return Err(1)
+    },
+    )
+    expect_canceled(discarded, 44)
+    require("canceled error not returned", scope_discard.handler_failed_count() == 0)
+    expect_zero_lifecycle(scope_discard, token_discard)
+    token_discard.destroy()
+    scope_discard.destroy()
+}
+
+fn test_mid_handler_cancel() -> void {
+    let manager = TaskMgr.isolated(1, 8)
+    let workers = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let entered = Completion.create()
+    let done = Completion.create()
+    let cleanup = Mutex[i64].create(0)
+    let rollback = Mutex[i64].create(0)
+    let observed = Mutex[i64].create(-1)
+
+    match workers.spawn(move || {
+        let outcome = request_isolate(scope, token, || -> IntResult {
+            defer { cleanup.set(cleanup.get() + 1) }
+            errdefer { rollback.set(rollback.get() + 1) }
+            entered.complete()
+            match token.wait() {
+                Ok(reason) => {
+                    observed.set(reason)
+                },
+                Err(_) => {
+                    observed.set(-2)
+                },
+            }
+            return Err(77)
+        },
+        )
+        expect_canceled(outcome, 33)
+        done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn mid handler", false)
+        },
+    }
+    match entered.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("mid handler entered", false)
+        },
+    }
+    require("mid handler cancel", token.cancel(33))
+    match done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("mid handler done", false)
+        },
+    }
+    require("mid handler joined", workers.join() == 0)
+    require("mid handler observed reason", observed.get() == 33)
+    require("mid handler cleanup", cleanup.get() == 1)
+    require("mid handler rollback", rollback.get() == 1)
+    require("mid handler canceled outcome", scope.canceled_count() == 1)
+    require("mid handler cleanup cancellation", scope.cleanup_canceled_count() == 1)
+    expect_zero_lifecycle(scope, token)
+
+    workers.destroy()
+    manager.destroy()
+    entered.destroy()
+    done.destroy()
+    cleanup.destroy()
+    rollback.destroy()
+    observed.destroy()
+    token.destroy()
+    scope.destroy()
+}
+
+fn test_cancel_during_cleanup() -> void {
+    let manager = TaskMgr.isolated(2, 16)
+    let workers = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+
+    let scope_explicit = RequestScope.create()
+    let token_explicit = CancelToken.create()
+    let cleanup_entered = Completion.create()
+    let cleanup_release = Completion.create()
+    let explicit_done = Completion.create()
+    let cleanup_ran = Mutex[i64].create(0)
+    let rollback_ran = Mutex[i64].create(0)
+
+    match workers.spawn(move || {
+        let outcome = request_isolate(scope_explicit, token_explicit, || -> IntResult {
+            let arena = ArenaMgr.create(2048)
+            defer arena.destroy()
+            defer {
+                cleanup_ran.set(cleanup_ran.get() + 1)
+                cleanup_entered.complete()
+                match cleanup_release.wait() {
+                    Ok(_) => {},
+                    Err(_) => {
+                        require("cleanup release", false)
+                    },
+                }
+            }
+            errdefer { rollback_ran.set(rollback_ran.get() + 1) }
+            return Err(5)
+        },
+        )
+        expect_canceled(outcome, 66)
+        explicit_done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn cleanup explicit", false)
+        },
+    }
+    match cleanup_entered.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("cleanup entered", false)
+        },
+    }
+    require("cleanup cancel", token_explicit.cancel(66))
+    cleanup_release.complete()
+    match explicit_done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("cleanup explicit done", false)
+        },
+    }
+    require("cleanup ran", cleanup_ran.get() == 1)
+    require("cleanup rollback ran", rollback_ran.get() == 1)
+    require("cleanup explicit cancellation", scope_explicit.cleanup_canceled_count() == 1)
+    require(
+        "cleanup explicit reason",
+        scope_explicit.cleanup_cancel_reason() == Some(66),
+    )
+    expect_zero_lifecycle(scope_explicit, token_explicit)
+
+    let scope_ambient = RequestScope.create()
+    let token_ambient = CancelToken.create()
+    let ambient_done = Completion.create()
+    match workers.spawn(move || {
+        let outcome = request_isolate(scope_ambient, token_ambient, || -> IntResult {
+            defer { cancel_current() }
+            return Err(5)
+        },
+        )
+        expect_canceled(outcome, AMBIENT_CANCEL_REASON)
+        require("ambient cleanup sticky", is_canceled())
+        ambient_done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn cleanup ambient", false)
+        },
+    }
+    match ambient_done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("cleanup ambient done", false)
+        },
+    }
+    require("cleanup workers join", workers.join() == 0)
+    require("cleanup ambient cancellation", scope_ambient.cleanup_canceled_count() == 1)
+    require(
+        "cleanup ambient reason",
+        scope_ambient.cleanup_cancel_reason() == Some(AMBIENT_CANCEL_REASON),
+    )
+    expect_zero_lifecycle(scope_ambient, token_ambient)
+
+    workers.destroy()
+    manager.destroy()
+    cleanup_entered.destroy()
+    cleanup_release.destroy()
+    explicit_done.destroy()
+    cleanup_ran.destroy()
+    rollback_ran.destroy()
+    token_explicit.destroy()
+    scope_explicit.destroy()
+    ambient_done.destroy()
+    token_ambient.destroy()
+    scope_ambient.destroy()
+}
+
+fn test_cleanup_reason_publication() -> void {
+    let manager = TaskMgr.isolated(1, 4)
+    let mut round = 0
+    while round < 32 {
+        let scope = RequestScope.create()
+        let token = CancelToken.create()
+        let ready = Completion.create()
+        let deadline = monotonic_now_ns() + 10000000000
+        let workers = TaskScope.create(manager, deadline)
+        let reason = if round % 2 == 0 { 1000 + round } else { 0 }
+        require("unpublished cleanup reason", scope.cleanup_cancel_reason() == None)
+        require("spawn cleanup observer", workers.spawn(move || {
+            ready.complete()
+            let mut observed = scope.cleanup_cancel_reason()
+            while observed == None && monotonic_now_ns() < deadline {
+                observed = scope.cleanup_cancel_reason()
+            }
+            require("concurrent cleanup reason", observed == Some(reason))
+        }).is_ok(),
+        )
+        require("cleanup observer ready", ready.wait_until(deadline) == Ok(void))
+        let outcome = request_isolate(scope, token, || -> IntResult {
+            require("publish cleanup cancellation", token.cancel(reason))
+            return Ok(1)
+        },
+        )
+        expect_canceled(outcome, reason)
+        require("cleanup observer joined", workers.join() == 0)
+        expect_zero_lifecycle(scope, token)
+        workers.destroy()
+        ready.destroy()
+        token.destroy()
+        scope.destroy()
+        round += 1
+    }
+    manager.destroy()
+}
+
+fn test_shielded_task_scope_cancel() -> void {
+    let manager = TaskMgr.isolated(1, 4)
+    let workers = TaskScope.create(manager, 0)
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let entered = Completion.create()
+    let release = Completion.create()
+    require("spawn shielded task", workers.spawn(move || {
+        with_cancel_shield(10000, || {
+            let during = request_isolate(scope, token, || -> IntResult {
+                entered.complete()
+                require("shielded wait succeeds", release.wait() == Ok(void))
+                require("shield masks task cancellation", !is_canceled())
+                return Ok(1)
+            },
+            )
+            expect_canceled(during, AMBIENT_CANCEL_REASON)
+
+            let before = request_isolate(scope, token, || -> IntResult {
+                assert_msg(false, "shielded canceled handler must not run")
+                return Ok(2)
+            },
+            )
+            expect_canceled(before, AMBIENT_CANCEL_REASON)
+        },
+        )
+    }).is_ok(),
+    )
+    require(
+        "shielded handler entered",
+        entered.wait_until(monotonic_now_ns() + 10000000000) == Ok(void),
+    )
+    workers.cancel()
+    release.complete()
+    require("shielded workers drained", workers.join() == -1)
+    require("shielded handler cleanup observed cancellation", scope.cleanup_canceled_count() == 1)
+    require("shielded requests canceled", scope.canceled_count() == 2)
+    expect_zero_lifecycle(scope, token)
+    workers.destroy()
+    manager.destroy()
+    entered.destroy()
+    release.destroy()
+    token.destroy()
+    scope.destroy()
+}
+
+fn test_nested_isolation_frames() -> void {
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let outer = request_isolate(scope, token, || -> IntResult {
+        let inner = request_isolate(scope, token, || -> IntResult {
+            require("nested cancel", token.cancel(77))
+            return Err(5)
+        },
+        )
+        expect_canceled(inner, 77)
+        return Ok(9)
+    },
+    )
+    expect_canceled(outer, 77)
+    require("nested canceled both", scope.canceled_count() == 2)
+    require("nested completed none", scope.completed_count() == 0)
+    expect_zero_lifecycle(scope, token)
+    token.destroy()
+    scope.destroy()
+
+    let scope_trap = RequestScope.create()
+    let token_trap = CancelToken.create()
+    let outer_trap = request_isolate(scope_trap, token_trap, || -> IntResult {
+        let inner = request_isolate(scope_trap, token_trap, || -> IntResult {
+            return trap_divide()
+        },
+        )
+        match inner {
+            RequestOutcome.FaultIsolated(info) => {
+                let matches = match info.kind {
+                    TrapKind.DivByZero => true,
+                    _ => false,
+                }
+                require("nested inner trap kind", matches)
+            },
+            _ => {
+                require("nested inner trap outcome", false)
+            },
+        }
+        return Ok(11)
+    },
+    )
+    expect_ok(outer_trap, 11)
+    require("nested trap isolated", scope_trap.fault_count() == 1)
+    require("nested outer completed", scope_trap.completed_count() == 1)
+    expect_zero_lifecycle(scope_trap, token_trap)
+    token_trap.destroy()
+    scope_trap.destroy()
+
+    let parent = CancelToken.create()
+    let outer_scope = RequestScope.with_parent(parent)
+    let outer_caller = CancelToken.create()
+    let inner_scope = RequestScope.with_parent(outer_scope.token())
+    let inner_caller = CancelToken.create()
+    let nested_scope_cancel = request_isolate(outer_scope, outer_caller, || -> IntResult {
+        let inner = request_isolate(inner_scope, inner_caller, || -> IntResult {
+            require("nested child scope cancel", outer_scope.cancel(88))
+            return Ok(3)
+        },
+        )
+        expect_canceled(inner, 88)
+        return Ok(4)
+    },
+    )
+    expect_canceled(nested_scope_cancel, 88)
+    require("nested child scope open parent", !parent.is_canceled())
+    expect_zero_lifecycle(outer_scope, outer_caller)
+    expect_zero_lifecycle(inner_scope, inner_caller)
+    inner_caller.destroy()
+    inner_scope.destroy()
+    outer_caller.destroy()
+    outer_scope.destroy()
+    parent.destroy()
+}
+
+fn test_method_spelling() -> void {
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let outcome = scope.isolate(token, || -> IntResult {
+        return Ok(11)
+    },
+    )
+    expect_ok(outcome, 11)
+    let outcome_with = scope.isolate_with(token, || -> IntResult {
+        return Ok(12)
+    },
+        |error: i64| {
+            let _ = error
+        },
+    )
+    expect_ok(outcome_with, 12)
+    require("method completed", scope.completed_count() == 2)
+    expect_zero_lifecycle(scope, token)
+    token.destroy()
+    scope.destroy()
+}
+
+fn test_any_error_disposal() -> void {
+    let baseline = AnyError.live_count()
+
+    let scope_failure = RequestScope.create()
+    let token_failure = CancelToken.create()
+    let failed = request_isolate_any_error(
+        scope_failure,
+        token_failure,
+        || -> AnyIntResult {
+            return Err(bail("E_FAIL", "handler failed"))
+        },
+    )
+    match failed {
+        RequestOutcome.HandlerFailed(error) => {
+            require("anyerror failure code", error.code() == "E_FAIL")
+            error.destroy()
+        },
+        _ => {
+            require("anyerror failure outcome", false)
+        },
+    }
+    require("anyerror failure disposed", AnyError.live_count() == baseline)
+    expect_zero_lifecycle(scope_failure, token_failure)
+    token_failure.destroy()
+    scope_failure.destroy()
+
+    let scope_cancel = RequestScope.create()
+    let token_cancel = CancelToken.create()
+    let canceled = request_isolate_any_error(
+        scope_cancel,
+        token_cancel,
+        || -> AnyIntResult {
+            require("anyerror cancel", token_cancel.cancel(8))
+            return Err(bail("E_RACE", "cancellation must discard this packet"))
+        },
+    )
+    expect_canceled(canceled, 8)
+    require("anyerror canceled disposed", AnyError.live_count() == baseline)
+    expect_zero_lifecycle(scope_cancel, token_cancel)
+    token_cancel.destroy()
+    scope_cancel.destroy()
+
+    let scope_trap = RequestScope.create()
+    let token_trap = CancelToken.create()
+    let trapped = request_isolate_any_error(scope_trap, token_trap, || -> AnyIntResult {
+        let value = 8 / 0
+        return Ok(value)
+    },
+    )
+    expect_trap(trapped, TrapKind.DivByZero)
+    require("anyerror trap disposed", AnyError.live_count() == baseline)
+    expect_zero_lifecycle(scope_trap, token_trap)
+    token_trap.destroy()
+    scope_trap.destroy()
+}
+
+fn test_trapping_discard() -> void {
+    let baseline = AnyError.live_count()
+    let scope = RequestScope.create()
+    let token = CancelToken.create()
+    let calls = Mutex[i64].create(0)
+    let cleanups = Mutex[i64].create(0)
+    let handler = || -> AnyIntResult {
+        require("trapping discard cancels request", token.cancel(21))
+        return Err(bail("E_DISCARD", "discard this error before trapping"))
+    }
+    let discard = |error: AnyError| {
+        calls.set(calls.get() + 1)
+        defer { cleanups.set(cleanups.get() + 1) }
+        error.destroy()
+        assert_msg(false, "disposal panic with a message longer than the inline string capacity")
+    }
+    let quota = QuotaArenaMgr.create(0)
+    with (mem: quota) {
+        let outcome = scope.isolate_with(token, handler, discard)
+        expect_canceled(outcome, 21)
+    }
+    require("discard called once", calls.get() == 1)
+    require("discard unwind cleanup ran", cleanups.get() == 1)
+    require("discard released error", AnyError.live_count() == baseline)
+    require("discard trap records cancellation once", scope.canceled_count() == 1)
+    require("discard trap stays inside disposal", scope.fault_count() == 0)
+    require("discard recovery made no quota allocation", quota.quota_exceeded_count() == 0)
+    expect_zero_lifecycle(scope, token)
+    quota.destroy()
+    calls.destroy()
+    cleanups.destroy()
+    token.destroy()
+    scope.destroy()
+}
+
+fn test_race_matrix() -> void {
+    let manager = TaskMgr.isolated(4, 64)
+    let rounds = 48
+    let mut round = 0
+    while round < rounds {
+        let scope = RequestScope.create()
+        let token = CancelToken.create()
+        let entered = Completion.create()
+        let release = Completion.create()
+        let finished = Completion.create()
+        let go = Completion.create()
+        let observed = Mutex[i64].create(0)
+        let result = Mutex[i64].create(0)
+        let workers = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+        let is_error = (round % 2) == 1
+        let reason = 1000 + round
+
+        match workers.spawn(move || {
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                entered.complete()
+                match release.wait() {
+                    Ok(_) => {},
+                    Err(_) => {
+                        require("race release", false)
+                    },
+                }
+                observed.set(if token.is_canceled() { 1 } else { 0 })
+                if is_error {
+                    return Err(91)
+                }
+                return Ok(7)
+            },
+            )
+            let code = match outcome {
+                RequestOutcome.Ok(value) => if value == 7 { 1 } else { -1 },
+                RequestOutcome.HandlerFailed(error) => if error == 91 { 2 } else { -2 },
+                RequestOutcome.Canceled(value) => if value == reason { 3 } else { -3 },
+                RequestOutcome.FaultIsolated(_) => {
+                    -4
+                },
+            }
+            result.set(code)
+            finished.complete()
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                require("spawn race worker", false)
+            },
+        }
+        match entered.wait() {
+            Ok(_) => {},
+            Err(_) => {
+                require("race entered", false)
+            },
+        }
+
+        if round % 3 == 0 {
+            require("race cancel first", token.cancel(reason))
+            release.complete()
+        } else if round % 3 == 1 {
+            release.complete()
+            match finished.wait() {
+                Ok(_) => {},
+                Err(_) => {
+                    require("race handler first finished", false)
+                },
+            }
+            require("race post-completion cancel", token.cancel(reason))
+        } else {
+            match workers.spawn(move || {
+                match go.wait() {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                require("race concurrent cancel", token.cancel(reason))
+            }) {
+                Ok(_) => {},
+                Err(_) => {
+                    require("spawn race canceller", false)
+                },
+            }
+            match workers.spawn(move || {
+                match go.wait() {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                release.complete()
+            }) {
+                Ok(_) => {},
+                Err(_) => {
+                    require("spawn race releaser", false)
+                },
+            }
+            go.complete()
+        }
+
+        match finished.wait() {
+            Ok(_) => {},
+            Err(_) => {
+                require("race finished", false)
+            },
+        }
+        require("race workers join", workers.join() == 0)
+        let code = result.get()
+        let saw = observed.get()
+        if round % 3 == 0 {
+            require("race cancel-first outcome", code == 3)
+            require("race cancel-first observed", saw == 1)
+        } else if round % 3 == 1 {
+            require("race handler-first outcome", code == if is_error { 2 } else { 1 })
+            require("race handler-first observed", saw == 0)
+            require("race sticky after completion", token.is_canceled())
+        } else {
+            require("race concurrent outcome", code == 1 || code == 2 || code == 3)
+            if saw == 1 {
+                require("race observed cancellation", code == 3)
+            }
+        }
+        expect_zero_lifecycle(scope, token)
+        workers.destroy()
+        result.destroy()
+        observed.destroy()
+        go.destroy()
+        finished.destroy()
+        release.destroy()
+        entered.destroy()
+        token.destroy()
+        scope.destroy()
+        round += 1
+    }
+    manager.destroy()
+}
+
+fn test_trap_cancel_race() -> void {
+    let manager = TaskMgr.isolated(4, 32)
+    let rounds = 24
+    let mut round = 0
+    while round < rounds {
+        let scope = RequestScope.create()
+        let token = CancelToken.create()
+        let entered = Completion.create()
+        let release = Completion.create()
+        let finished = Completion.create()
+        let go = Completion.create()
+        let observed = Mutex[i64].create(0)
+        let result = Mutex[i64].create(0)
+        let workers = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+        let reason = 2000 + round
+
+        match workers.spawn(move || {
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                entered.complete()
+                match release.wait() {
+                    Ok(_) => {},
+                    Err(_) => {
+                        require("trap race release", false)
+                    },
+                }
+                observed.set(if token.is_canceled() { 1 } else { 0 })
+                return trap_divide()
+            },
+            )
+            let code = match outcome {
+                RequestOutcome.Canceled(value) => if value == reason { 3 } else { -3 },
+                RequestOutcome.FaultIsolated(info) => {
+                    let matches = match info.kind {
+                        TrapKind.DivByZero => true,
+                        _ => false,
+                    }
+                    if matches { 4 } else { -4 }
+                },
+                _ => {
+                    -5
+                },
+            }
+            result.set(code)
+            finished.complete()
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                require("spawn trap race worker", false)
+            },
+        }
+        match entered.wait() {
+            Ok(_) => {},
+            Err(_) => {
+                require("trap race entered", false)
+            },
+        }
+
+        if round % 3 == 0 {
+            require("trap race cancel first", token.cancel(reason))
+            release.complete()
+        } else if round % 3 == 1 {
+            release.complete()
+            match finished.wait() {
+                Ok(_) => {},
+                Err(_) => {
+                    require("trap race handler first finished", false)
+                },
+            }
+            require("trap race post-completion cancel", token.cancel(reason))
+        } else {
+            match workers.spawn(move || {
+                match go.wait() {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                require("trap race concurrent cancel", token.cancel(reason))
+            }) {
+                Ok(_) => {},
+                Err(_) => {
+                    require("spawn trap race canceller", false)
+                },
+            }
+            match workers.spawn(move || {
+                match go.wait() {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                release.complete()
+            }) {
+                Ok(_) => {},
+                Err(_) => {
+                    require("spawn trap race releaser", false)
+                },
+            }
+            go.complete()
+        }
+
+        match finished.wait() {
+            Ok(_) => {},
+            Err(_) => {
+                require("trap race finished", false)
+            },
+        }
+        require("trap race join", workers.join() == 0)
+        let code = result.get()
+        let saw = observed.get()
+        if round % 3 == 0 {
+            require("trap race cancel-first outcome", code == 3)
+        } else if round % 3 == 1 {
+            require("trap race handler-first outcome", code == 4)
+            require("trap race sticky after trap", token.is_canceled())
+        } else {
+            require("trap race concurrent outcome", code == 3 || code == 4)
+            if saw == 1 {
+                require("trap race observed cancellation", code == 3)
+            }
+        }
+        expect_zero_lifecycle(scope, token)
+        workers.destroy()
+        result.destroy()
+        observed.destroy()
+        go.destroy()
+        finished.destroy()
+        release.destroy()
+        entered.destroy()
+        token.destroy()
+        scope.destroy()
+        round += 1
+    }
+    manager.destroy()
+}
+
+fn test_repeated_lifecycle() -> void {
+    let mut index = 0
+    while index < 128 {
+        let scope = RequestScope.create()
+        let token = CancelToken.create()
+        let phase = index % 4
+        if phase == 0 {
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                return Ok(index)
+            },
+            )
+            expect_ok(outcome, index)
+            require("lifecycle completion", scope.completed_count() == 1)
+        } else if phase == 1 {
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                return Err(7)
+            },
+            )
+            expect_failure(outcome, 7)
+            require("lifecycle failure", scope.handler_failed_count() == 1)
+        } else if phase == 2 {
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                return trap_divide()
+            },
+            )
+            expect_trap(outcome, TrapKind.DivByZero)
+            require("lifecycle fault", scope.fault_count() == 1)
+        } else {
+            require("lifecycle cancel", token.cancel(index))
+            require("lifecycle idempotent", !token.cancel(index + 1))
+            let outcome = request_isolate(scope, token, || -> IntResult {
+                assert_msg(false, "lifecycle canceled handler must not run")
+                return Ok(1)
+            },
+            )
+            expect_canceled(outcome, index)
+            require("lifecycle canceled outcome", scope.canceled_count() == 1)
+        }
+        require("lifecycle checks", scope.checks_before() == 1)
+        expect_zero_lifecycle(scope, token)
+        token.destroy()
+        scope.destroy()
+        index += 1
+    }
+}
+
+fn main() -> i64 {
+    test_token_semantics()
+    test_scope_creation_rollback()
+    test_completion_failure_and_arena_cleanup()
+    test_traps_and_budget()
+    test_custom_failure_sink()
+    test_sibling_isolation()
+    test_pre_canceled_and_scope_sources()
+    test_cancellation_precedence()
+    test_mid_handler_cancel()
+    test_cancel_during_cleanup()
+    test_cleanup_reason_publication()
+    test_shielded_task_scope_cancel()
+    test_nested_isolation_frames()
+    test_method_spelling()
+    test_any_error_disposal()
+    test_trapping_discard()
+    test_race_matrix()
+    test_trap_cancel_race()
+    test_repeated_lifecycle()
+    println("DWU 074 request isolation PASS")
+    println("skipped=0")
+    return 0
+}

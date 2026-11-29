@@ -1,0 +1,718 @@
+//! Request-scoped trap isolation with sticky cancellation preservation.
+//!
+//! `request_isolate` combines the compiler's clean trap boundary with a sticky
+//! request token. Handler errors, panics, fault traps and exhausted budgets
+//! stay bounded to one request. Cancellation is sampled before the handler,
+//! after handler cleanup and again at the final decision. Once cancellation
+//! wins that decision, the outcome is `Canceled` even if the handler returned
+//! `Ok`/`Err` or trapped.
+
+package std.err.request_isolation
+
+import std.sync.{CoMutex, Completion, SyncErr}
+
+extern "c" fn keel_collection_words_create(count: i64) -> i64
+extern "c" fn keel_collection_words_destroy(address: i64) -> void
+@no_suspend extern "c" fn keel_atomic_i64_load(word: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_store(word: usize, value: i64, order: i32) -> void
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(word: usize, delta: i64, order: i32) -> i64
+extern "c" fn keel_task_is_canceled_unshielded() -> bool
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+
+// Memory orders from keel_mem_order_t.
+const REQUEST_MEM_RELAXED: i32 = 0
+const REQUEST_MEM_ACQUIRE: i32 = 1
+const REQUEST_MEM_RELEASE: i32 = 2
+const REQUEST_MEM_SEQ_CST: i32 = 4
+
+// Ambient carrier cancellation carries no numeric caller reason. Explicit
+// tokens preserve the reason supplied to `cancel` exactly, including zero.
+pub const AMBIENT_CANCEL_REASON: i64 = -1
+pub const PARENT_CANCEL_REASON: i64 = AMBIENT_CANCEL_REASON
+
+// A cancellation can override a handler `Err` after the handler returned it.
+// Move-only error payloads must therefore be disposed explicitly. Pure errors
+// use the no-op implementations below; `request_isolate_with` accepts a custom
+// disposal callback for other owning error types.
+pub trait FailureSink {
+    pub fn discard_failure(move self) -> void
+}
+
+impl FailureSink for i64 {
+    pub fn discard_failure(move self) -> void {}
+}
+
+impl FailureSink for i32 {
+    pub fn discard_failure(move self) -> void {}
+}
+
+impl FailureSink for u32 {
+    pub fn discard_failure(move self) -> void {}
+}
+
+impl FailureSink for u64 {
+    pub fn discard_failure(move self) -> void {}
+}
+
+impl FailureSink for bool {
+    pub fn discard_failure(move self) -> void {}
+}
+
+impl FailureSink for String {
+    pub fn discard_failure(move self) -> void {}
+}
+
+const TOKEN_REASON_WORD: i64 = 0
+const TOKEN_CLOSED_WORD: i64 = 1
+const TOKEN_WAITERS_WORD: i64 = 2
+const TOKEN_WORDS: i64 = 3
+
+// Sticky cancellation source. Copies share the native completion, the
+// arbitration gate and the atomic state. The owner destroys one copy only
+// after every borrowed copy and waiter has finished.
+pub struct CancelToken {
+    state: i64,
+    gate: CoMutex,
+    ready: Completion,
+}
+
+impl CancelToken {
+    pub fn create() -> CancelToken {
+        let state = unsafe { keel_collection_words_create(TOKEN_WORDS) }
+        assert_msg(state != 0, "cancel token state allocation failed")
+        return CancelToken {
+            state: state,
+            gate: CoMutex.create(),
+            ready: Completion.create(),
+        }
+    }
+
+    @no_suspend fn word_address(self, word: i64) -> usize {
+        return (self.state + word * sizeof[i64]()) as usize
+    }
+
+    @no_suspend fn load(self, word: i64, order: i32) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.word_address(word), order) }
+    }
+
+    @no_suspend fn store(self, word: i64, value: i64, order: i32) -> void {
+        unsafe { keel_atomic_i64_store(self.word_address(word), value, order) }
+    }
+
+    @no_suspend fn add(self, word: i64, delta: i64) -> i64 {
+        return unsafe {
+            keel_atomic_i64_fetch_add(
+                self.word_address(word),
+                delta,
+                REQUEST_MEM_RELAXED,
+            )
+        }
+    }
+
+    // Cooperative mutex acquisition reports cancellation as an error. Shield
+    // only the lock operation; cancellation checks inside the critical section
+    // still inspect the irreversible carrier bit.
+    fn lock_gate(self) -> void {
+        let previous = unsafe { keel_cancel_shield_enter(0) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
+        // Leave the inner shield at the same depth with no deadline. The outer
+        // shield masks cancellation while this pair restores the caller's
+        // deadline only after the gate is held.
+        let _ = unsafe { keel_cancel_shield_enter(0) }
+        unsafe { keel_cancel_shield_leave(0) }
+        self.gate.lock()
+    }
+
+    // Returns true only for the first cancellation. The reason and closed
+    // publication are serialized by the gate, so readers never observe a
+    // closed token with a stale reason.
+    pub fn cancel(self, reason: i64) -> bool {
+        self.lock_gate()
+        if self.is_canceled() {
+            self.gate.unlock()
+            return false
+        }
+        self.store(TOKEN_REASON_WORD, reason, REQUEST_MEM_RELAXED)
+        self.store(TOKEN_CLOSED_WORD, 1, REQUEST_MEM_SEQ_CST)
+        self.gate.unlock()
+        self.ready.complete()
+        return true
+    }
+
+    pub fn cancel_default(self) -> bool {
+        return self.cancel(0)
+    }
+
+    @no_suspend pub fn is_canceled(self) -> bool {
+        return self.load(TOKEN_CLOSED_WORD, REQUEST_MEM_SEQ_CST) != 0
+    }
+
+    @no_suspend pub fn canceled_reason(self) -> Option[i64] {
+        if !self.is_canceled() {
+            return None
+        }
+        return Some(self.load(TOKEN_REASON_WORD, REQUEST_MEM_RELAXED))
+    }
+
+    pub fn reason(self) -> i64 {
+        return match self.canceled_reason() {
+            Some(reason) => reason,
+            None => 0,
+        }
+    }
+
+    // Blocks until cancellation wins or ambient cancellation/deadline retires
+    // the wait. Zero means no deadline. The waiter registration is removed on
+    // every path.
+    pub fn wait_until(self, deadline_ns: i64) -> Result[i64, SyncErr] {
+        if let Some(reason) = self.canceled_reason() {
+            return Ok(reason)
+        }
+        let _ = self.add(TOKEN_WAITERS_WORD, 1)
+        defer {
+            let previous = self.add(TOKEN_WAITERS_WORD, -1)
+            assert_msg(previous > 0, "cancel token waiter count underflow")
+        }
+        return match self.ready.wait_until(deadline_ns) {
+            Ok(_) => match self.canceled_reason() {
+                Some(reason) => Ok(reason),
+                None => Err(SyncErr.Other),
+            },
+            Err(error) => match self.canceled_reason() {
+                Some(reason) => Ok(reason),
+                None => Err(error),
+            },
+        }
+    }
+
+    pub fn wait(self) -> Result[i64, SyncErr] {
+        return self.wait_until(0)
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        return self.load(TOKEN_WAITERS_WORD, REQUEST_MEM_RELAXED)
+    }
+
+    pub fn destroy(self) -> void {
+        assert_msg(self.waiter_count() == 0, "cancel token destroyed with active waiters")
+        let state = self.state
+        let gate = self.gate
+        let ready = self.ready
+        gate.destroy()
+        ready.destroy()
+        unsafe { keel_collection_words_destroy(state) }
+    }
+}
+
+@no_suspend fn explicit_reason(token: Option[CancelToken]) -> Option[i64] {
+    return match token {
+        Some(value) => value.canceled_reason(),
+        None => None,
+    }
+}
+
+// Structured request outcome. Cancellation is its own arm so a handler cannot
+// return a value that is mistaken for success or an ordinary handler failure.
+pub enum RequestOutcome[T, E] {
+    Ok(T),
+    HandlerFailed(E),
+    Canceled(i64),
+    FaultIsolated(TrapInfo),
+}
+
+impl[T, E] RequestOutcome[T, E] {
+    pub fn is_ok(self) -> bool {
+        return match self {
+            RequestOutcome.Ok(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_handler_failed(self) -> bool {
+        return match self {
+            RequestOutcome.HandlerFailed(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return match self {
+            RequestOutcome.Canceled(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_fault_isolated(self) -> bool {
+        return match self {
+            RequestOutcome.FaultIsolated(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn value(self) -> Option[T] {
+        return match self {
+            RequestOutcome.Ok(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn error(self) -> Option[E] {
+        return match self {
+            RequestOutcome.HandlerFailed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn cancel_reason(self) -> Option[i64] {
+        return match self {
+            RequestOutcome.Canceled(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn trap(self) -> Option[TrapInfo] {
+        return match self {
+            RequestOutcome.FaultIsolated(info) => Some(info),
+            _ => None,
+        }
+    }
+}
+
+pub type IsolationOutcome[T, E] = RequestOutcome[T, E]
+
+const SCOPE_ACTIVE_WORD: i64 = 0
+const SCOPE_WAITERS_WORD: i64 = 1
+const SCOPE_HOOKS_WORD: i64 = 2
+const SCOPE_STARTED_WORD: i64 = 3
+const SCOPE_CHECKS_BEFORE_WORD: i64 = 4
+const SCOPE_CHECKS_CLEANUP_WORD: i64 = 5
+const SCOPE_CHECKS_AFTER_WORD: i64 = 6
+const SCOPE_COMPLETED_WORD: i64 = 7
+const SCOPE_HANDLER_FAILED_WORD: i64 = 8
+const SCOPE_CANCELED_WORD: i64 = 9
+const SCOPE_FAULT_WORD: i64 = 10
+const SCOPE_OUTCOMES_WORD: i64 = 11
+const SCOPE_CLEANUP_CANCELED_WORD: i64 = 12
+const SCOPE_CLEANUP_REASON_WORD: i64 = 13
+const SCOPE_WORDS: i64 = 14
+
+// Lifecycle accounting for one request family. Copies share the counters and
+// the scope's child token. An optional parent token must outlive the scope.
+pub struct RequestScope {
+    state: i64,
+    token: CancelToken,
+    parent: Option[CancelToken],
+}
+
+impl RequestScope {
+    pub fn create() -> RequestScope {
+        return RequestScope.create_child(None)
+    }
+
+    // Derive a child token from a caller/parent token. Parent cancellation is
+    // observed by isolates in this scope but cannot be cleared by the child.
+    pub fn create_child(parent: Option[CancelToken]) -> RequestScope {
+        let state = unsafe { keel_collection_words_create(SCOPE_WORDS) }
+        assert_msg(state != 0, "request scope state allocation failed")
+        let mut constructed = false
+        defer {
+            if !constructed {
+                unsafe { keel_collection_words_destroy(state) }
+            }
+        }
+        let scope = RequestScope {
+            state: state,
+            token: CancelToken.create(),
+            parent: parent,
+        }
+        constructed = true
+        return scope
+    }
+
+    pub fn with_parent(parent: CancelToken) -> RequestScope {
+        return RequestScope.create_child(Some(parent))
+    }
+
+    @no_suspend fn word_address(self, word: i64) -> usize {
+        return (self.state + word * sizeof[i64]()) as usize
+    }
+
+    @no_suspend fn count(self, word: i64) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.word_address(word), REQUEST_MEM_RELAXED) }
+    }
+
+    @no_suspend fn add(self, word: i64, delta: i64) -> i64 {
+        return unsafe {
+            keel_atomic_i64_fetch_add(
+                self.word_address(word),
+                delta,
+                REQUEST_MEM_RELAXED,
+            )
+        }
+    }
+
+    @no_suspend fn store(self, word: i64, value: i64) -> void {
+        unsafe {
+            keel_atomic_i64_store(
+                self.word_address(word),
+                value,
+                REQUEST_MEM_RELAXED,
+            )
+        }
+    }
+
+    @no_suspend fn enter_isolation(self) -> void {
+        let _ = self.add(SCOPE_ACTIVE_WORD, 1)
+        let _ = self.add(SCOPE_WAITERS_WORD, 1)
+        let _ = self.add(SCOPE_STARTED_WORD, 1)
+    }
+
+    @no_suspend fn leave_isolation(self) -> void {
+        let active = self.add(SCOPE_ACTIVE_WORD, -1)
+        let waiters = self.add(SCOPE_WAITERS_WORD, -1)
+        assert_msg(active > 0 && waiters > 0, "request isolation lifecycle underflow")
+    }
+
+    @no_suspend fn enter_hook(self) -> void {
+        let _ = self.add(SCOPE_HOOKS_WORD, 1)
+    }
+
+    @no_suspend fn leave_hook(self) -> void {
+        let hooks = self.add(SCOPE_HOOKS_WORD, -1)
+        assert_msg(hooks > 0, "request cleanup hook count underflow")
+    }
+
+    @no_suspend fn note_before(self) -> void {
+        let _ = self.add(SCOPE_CHECKS_BEFORE_WORD, 1)
+    }
+
+    @no_suspend fn note_cleanup(self) -> void {
+        let _ = self.add(SCOPE_CHECKS_CLEANUP_WORD, 1)
+    }
+
+    @no_suspend fn note_cleanup_cancel(self, reason: i64) -> void {
+        self.store(SCOPE_CLEANUP_REASON_WORD, reason)
+        // A reader that sees the count can then load the published reason.
+        let _ = unsafe {
+            keel_atomic_i64_fetch_add(
+                self.word_address(SCOPE_CLEANUP_CANCELED_WORD),
+                1,
+                REQUEST_MEM_RELEASE,
+            )
+        }
+    }
+
+    @no_suspend fn note_after(self) -> void {
+        let _ = self.add(SCOPE_CHECKS_AFTER_WORD, 1)
+    }
+
+    @no_suspend fn note_completed(self) -> void {
+        let _ = self.add(SCOPE_COMPLETED_WORD, 1)
+        let _ = self.add(SCOPE_OUTCOMES_WORD, 1)
+    }
+
+    @no_suspend fn note_handler_failed(self) -> void {
+        let _ = self.add(SCOPE_HANDLER_FAILED_WORD, 1)
+        let _ = self.add(SCOPE_OUTCOMES_WORD, 1)
+    }
+
+    @no_suspend fn note_canceled(self) -> void {
+        let _ = self.add(SCOPE_CANCELED_WORD, 1)
+        let _ = self.add(SCOPE_OUTCOMES_WORD, 1)
+    }
+
+    @no_suspend fn note_fault(self) -> void {
+        let _ = self.add(SCOPE_FAULT_WORD, 1)
+        let _ = self.add(SCOPE_OUTCOMES_WORD, 1)
+    }
+
+    // The scope's child token. The returned copy must not outlive the scope,
+    // and the scope owner keeps the destroy obligation.
+    pub fn token(self) -> CancelToken {
+        return self.token
+    }
+
+    pub fn has_parent(self) -> bool {
+        return match self.parent {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    // Cancel this scope's child token without canceling its parent.
+    pub fn cancel(self, reason: i64) -> bool {
+        return self.token.cancel(reason)
+    }
+
+    pub fn is_canceled(self) -> bool {
+        return match self.canceled_reason() {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn canceled_reason(self) -> Option[i64] {
+        return self.cancellation_snapshot(None)
+    }
+
+    @no_suspend pub fn parent_reason(self) -> Option[i64] {
+        return explicit_reason(self.parent)
+    }
+
+    @no_suspend fn cancellation_snapshot(self, caller: Option[CancelToken]) -> Option[i64] {
+        while true {
+            let caller_reason = explicit_reason(caller)
+            let parent_reason = self.parent_reason()
+            let child_reason = self.token.canceled_reason()
+            // The closed flags are sequentially consistent and sticky. If the
+            // earlier sources are still open or were already closed, all
+            // three observations were valid at the child read. Each retry
+            // observes a new closure of the caller or parent.
+            if caller_reason == None && explicit_reason(caller) != None { continue }
+            if parent_reason == None && self.parent_reason() != None { continue }
+            if let Some(reason) = caller_reason { return Some(reason) }
+            if let Some(reason) = parent_reason { return Some(reason) }
+            return child_reason
+        }
+        return None
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.count(SCOPE_ACTIVE_WORD)
+    }
+
+    // Isolates register an observer for the duration of one boundary.
+    pub fn waiter_count(self) -> i64 {
+        return self.count(SCOPE_WAITERS_WORD)
+    }
+
+    // Isolates register one cleanup hook for the duration of one boundary.
+    pub fn hook_count(self) -> i64 {
+        return self.count(SCOPE_HOOKS_WORD)
+    }
+
+    pub fn started_count(self) -> i64 {
+        return self.count(SCOPE_STARTED_WORD)
+    }
+
+    pub fn checks_before(self) -> i64 {
+        return self.count(SCOPE_CHECKS_BEFORE_WORD)
+    }
+
+    pub fn checks_cleanup(self) -> i64 {
+        return self.count(SCOPE_CHECKS_CLEANUP_WORD)
+    }
+
+    pub fn cleanup_canceled_count(self) -> i64 {
+        return unsafe {
+            keel_atomic_i64_load(
+                self.word_address(SCOPE_CLEANUP_CANCELED_WORD),
+                REQUEST_MEM_ACQUIRE,
+            )
+        }
+    }
+
+    pub fn cleanup_cancel_reason(self) -> Option[i64] {
+        if self.cleanup_canceled_count() <= 0 {
+            return None
+        }
+        return Some(self.count(SCOPE_CLEANUP_REASON_WORD))
+    }
+
+    pub fn checks_after(self) -> i64 {
+        return self.count(SCOPE_CHECKS_AFTER_WORD)
+    }
+
+    pub fn completed_count(self) -> i64 {
+        return self.count(SCOPE_COMPLETED_WORD)
+    }
+
+    pub fn handler_failed_count(self) -> i64 {
+        return self.count(SCOPE_HANDLER_FAILED_WORD)
+    }
+
+    pub fn canceled_count(self) -> i64 {
+        return self.count(SCOPE_CANCELED_WORD)
+    }
+
+    pub fn fault_count(self) -> i64 {
+        return self.count(SCOPE_FAULT_WORD)
+    }
+
+    pub fn outcome_count(self) -> i64 {
+        return self.count(SCOPE_OUTCOMES_WORD)
+    }
+
+    // Enforces that no isolate, observer or cleanup hook outlives the scope.
+    // The child token's waiters are checked by `CancelToken.destroy`.
+    pub fn destroy(self) -> void {
+        assert_msg(self.active_count() == 0, "request scope destroyed with active isolates")
+        assert_msg(self.waiter_count() == 0, "request scope destroyed with active waiters")
+        assert_msg(self.hook_count() == 0, "request scope destroyed with active cleanup hooks")
+        assert_msg(
+            self.started_count() == self.outcome_count(),
+            "request scope has an unbalanced outcome",
+        )
+        assert_msg(
+            self.outcome_count() == self.completed_count() + self.handler_failed_count() +
+            self.canceled_count() + self.fault_count(),
+            "request scope outcome counters disagree",
+        )
+        let state = self.state
+        let token = self.token
+        token.destroy()
+        unsafe { keel_collection_words_destroy(state) }
+    }
+
+    // Method spelling of `request_isolate`.
+    pub fn isolate[T, E: FailureSink](
+        self,
+        cancel_token: CancelToken,
+        handler: fn() -> Result[T, E],
+    ) -> RequestOutcome[T, E] {
+        return request_isolate(self, cancel_token, handler)
+    }
+
+    // Method spelling with an explicit owner-specific error disposal callback.
+    pub fn isolate_with[T, E](
+        self,
+        cancel_token: CancelToken,
+        handler: fn() -> Result[T, E],
+        discard: fn(E) -> void,
+    ) -> RequestOutcome[T, E] {
+        return request_isolate_with(self, cancel_token, handler, discard)
+    }
+}
+
+// Cancellation precedence: the caller token wins, then the scope's parent
+// token, then its own child token, then ambient carrier cancellation.
+fn check_cancellation(scope: RequestScope, token: CancelToken) -> Option[i64] {
+    let ambient = unsafe { keel_task_is_canceled_unshielded() }
+    if let Some(reason) = scope.cancellation_snapshot(Some(token)) {
+        return Some(reason)
+    }
+    if ambient {
+        return Some(AMBIENT_CANCEL_REASON)
+    }
+    return None
+}
+
+fn canceled_outcome[T, E](scope: RequestScope, reason: i64) -> RequestOutcome[T, E] {
+    scope.note_canceled()
+    return RequestOutcome.Canceled(reason)
+}
+
+// Consumes the trap-boundary value exactly once. The final cancellation
+// snapshot decides whether cancellation replaces the handler result.
+fn finish_outcome[T, E](
+    scope: RequestScope,
+    cancel_token: CancelToken,
+    move trapped: Result[Option[Result[T, E]], TrapInfo],
+    observed: Option[i64],
+    discard: fn(E) -> void,
+) -> RequestOutcome[T, E] {
+    let final_reason = check_cancellation(scope, cancel_token)
+
+    if let Some(reason) = final_reason {
+        match trapped {
+            Ok(Some(Err(error))) => {
+                std.err.isolate(|| -> void {
+                    discard(error)
+                }) catch |_| {}
+            },
+            _ => {},
+        }
+        return canceled_outcome(scope, reason)
+    }
+
+    return match trapped {
+        Ok(None) => {
+            let reason = match observed {
+                Some(value) => value,
+                None => match scope.cleanup_cancel_reason() {
+                    Some(value) => value,
+                    None => AMBIENT_CANCEL_REASON,
+                },
+            }
+            canceled_outcome(scope, reason)
+        },
+        Ok(Some(Ok(value))) => {
+            scope.note_completed()
+            RequestOutcome.Ok(value)
+        },
+        Ok(Some(Err(error))) => {
+            scope.note_handler_failed()
+            RequestOutcome.HandlerFailed(error)
+        },
+        Err(info) => {
+            scope.note_fault()
+            RequestOutcome.FaultIsolated(info)
+        },
+    }
+}
+
+// Structured request isolation.
+//
+// The handler runs inside the compiler's clean `std.err.isolate` boundary, so
+// `Err`, panics, trap kinds, stack snapshots and budget exhaustion are
+// contained. Cancellation is sampled before the handler, by the boundary
+// cleanup hook, and after the boundary returns. The cleanup hook is registered
+// before the handler and therefore runs after every handler defer/errdefer on
+// both normal return and trap unwind.
+//
+// The stage-1 compiler keeps top-level function names in one global namespace
+// and reserves `isolate` for the trap primitive. Use `request_isolate` or the
+// method form `scope.isolate(token, handler)`.
+// `std.err.request_isolation.entry.isolate` is available for programs that do
+// not import `std.err`.
+pub fn request_isolate_with[T, E](
+    scope: RequestScope,
+    cancel_token: CancelToken,
+    handler: fn() -> Result[T, E],
+    discard: fn(E) -> void,
+) -> RequestOutcome[T, E] {
+    scope.enter_isolation()
+    defer scope.leave_isolation()
+
+    if let Some(reason) = check_cancellation(scope, cancel_token) {
+        scope.note_before()
+        return canceled_outcome(scope, reason)
+    }
+
+    // The qualified name selects the compiler's trap boundary even though this
+    // package provides request-level isolation.
+    let trapped = std.err.isolate(|| -> Option[Result[T, E]] {
+        scope.enter_hook()
+        defer {
+            scope.note_cleanup()
+            if let Some(reason) = check_cancellation(scope, cancel_token) {
+                scope.note_cleanup_cancel(reason)
+            }
+            scope.leave_hook()
+        }
+        scope.note_before()
+        if let Some(reason) = check_cancellation(scope, cancel_token) {
+            return None
+        }
+        return Some(handler())
+    })
+
+    scope.note_after()
+    let observed = check_cancellation(scope, cancel_token)
+    return finish_outcome(scope, cancel_token, trapped, observed, discard)
+}
+
+// Convenience form for owning error types. `FailureSink` disposes an error
+// that cancellation overrides. `std.err.request_isolation.any_error` supplies
+// the specialised entry point for `std.err.AnyError`.
+pub fn request_isolate[T, E: FailureSink](
+    scope: RequestScope,
+    cancel_token: CancelToken,
+    handler: fn() -> Result[T, E],
+) -> RequestOutcome[T, E] {
+    return request_isolate_with(scope, cancel_token, handler, |error: E| {
+        error.discard_failure()
+    },
+    )
+}

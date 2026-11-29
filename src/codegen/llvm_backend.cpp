@@ -1389,7 +1389,7 @@ private:
         legacy_error_evidence_.push_back(push_evidence(0, "err", manager));
     }
 
-    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, kir::SemTypeId type) {
+    llvm::Value* emit_isolate(const ir::IrIsolate& isolate, kir::SemTypeId type, bool capture_trap = true) {
         const auto& result = std::get<kir::ResultTypeSem>(tp_.get(type).kind);
         auto* body = fn_map_.at(isolate.target);
         std::vector<llvm::Type*> elements;
@@ -1401,6 +1401,7 @@ private:
         auto* environment = create_entry_alloca(environment_type, "isolate.frame");
         for (unsigned i = 0; i < isolate.captures.size(); ++i) {
             auto* value = emit_expr(*isolate.captures[i]);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
             builder_.CreateStore(value, builder_.CreateStructGEP(environment_type, environment, i + has_value));
         }
 
@@ -1417,8 +1418,9 @@ private:
         if (has_value) entry.CreateStore(value, entry.CreateStructGEP(environment_type, data, 0));
         entry.CreateRet(entry.getInt64(0));
 
-        auto* raw = create_entry_alloca(trap_info_layout(), "isolate.trap");
         auto* null = llvm::ConstantPointerNull::get(ptr_ty());
+        llvm::Value* raw = null;
+        if (capture_trap) raw = create_entry_alloca(trap_info_layout(), "isolate.trap");
         auto* call = island_runtime("keel_rt_isolate_call", i1_ty(), {thunk, environment, null, null, null, raw});
         call->addRetAttr(llvm::Attribute::ZExt);
         auto* ok = llvm::BasicBlock::Create(ctx_, "isolate.ok", cur_llvm_fn_);
@@ -1437,8 +1439,11 @@ private:
         builder_.CreateBr(join);
 
         builder_.SetInsertPoint(fail);
-        auto* info = materialize_trap_info(raw, result.err, true);
-        auto* error = builder_.CreateInsertValue(empty, info, 2);
+        llvm::Value* error = empty;
+        if (capture_trap) {
+            auto* info = materialize_trap_info(raw, result.err, true);
+            error = builder_.CreateInsertValue(empty, info, 2);
+        }
         builder_.CreateBr(join);
 
         builder_.SetInsertPoint(join);
@@ -3952,7 +3957,13 @@ private:
                     builder_.SetInsertPoint(end_bb);
                     return builder_.CreateLoad(res_t, res_slot);
                 } else if constexpr (std::is_same_v<T, ir::IrCatch>) {
-                    llvm::Value* rv = emit_expr(*e.lhs);
+                    const bool bind_error = !e.err_binding.empty() && e.err_binding != "_";
+                    const auto* isolate = std::get_if<ir::IrIsolate>(&e.lhs->kind);
+                    // A direct catch that discards the error needs only the runtime's status.
+                    llvm::Value* rv = isolate && !bind_error
+                        ? emit_isolate(*isolate, e.lhs->type, false)
+                        : emit_expr(*e.lhs);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "catch.is_ok");
                     const auto& res_sem = std::get<kir::ResultTypeSem>(tp_.get(e.lhs->type).kind);
                     llvm::Type* ok_t = llvm_type(expr.type);
@@ -3969,7 +3980,7 @@ private:
 
                     builder_.SetInsertPoint(err_bb);
                     push_scope();
-                    if (!e.err_binding.empty() && e.err_binding != "_") {
+                    if (bind_error) {
                         auto* eslot = create_entry_alloca(llvm_type(res_sem.err), e.err_binding);
                         builder_.CreateStore(builder_.CreateExtractValue(rv, 2), eslot);
                         scopes_.back()[e.err_binding] = {eslot, res_sem.err};
@@ -6396,6 +6407,7 @@ class KirDeserializer {
         Type ret;
         std::vector<Type> params;
         bool runtime = false;
+        bool borrow_mut_self = false;
     };
     struct Binding {
         std::string name;
@@ -7111,6 +7123,7 @@ private:
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<kir::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
                 fn.borrow_mut_self = true;
+                functions_.at(name).borrow_mut_self = true;
             } else if (attribute == "wasm_math_intrinsic") {
                 if (!fn.is_extern || fn.wasm_math_intrinsic) line.fail("invalid or duplicate wasm math intrinsic");
                 fn.wasm_math_intrinsic = true;
@@ -7650,8 +7663,7 @@ private:
         const auto type = parse_ty(line);
         auto target = line.word();
         const auto& actual = lookup(functions_, target, line, "function");
-        const auto function = std::ranges::find(mod_.functions, target, &ir::IrFunction::name);
-        if (function != mod_.functions.end() && function->borrow_mut_self)
+        if (actual.borrow_mut_self)
             line.fail("a borrowed receiver entry point is not a function value");
         if (head == "FN_ADDR") {
             const auto* pointer = tp_.function(type);
@@ -7824,6 +7836,36 @@ private:
         if (head == "var") return variable(line, scope);
         if (head == "un") return unary(line, scope);
         if (head == "bin") return binary(line, scope);
+        if (!legacy_ && head == "ISOLATE") {
+            const auto type = parse_ty(line);
+            const auto& result = result_type(type, line);
+            const auto* info = as<sema::StructTypeSem>(result.err);
+            if (!info || info->fields.size() != 5) line.fail("expected an isolate trap record");
+            const auto& fields = info->fields;
+            const auto* kind = as<sema::EnumTypeSem>(fields[0].type);
+            const auto pcs = c_arrays_.find(fields[2].type);
+            const auto* array = as<sema::StructTypeSem>(fields[2].type);
+            if (fields[0].name != "kind" || !kind ||
+                fields[1].name != "message" || fields[1].type != tp_.string_type() ||
+                fields[2].name != "pcs" || pcs == c_arrays_.end() || !array || !array->fields.empty() ||
+                pcs->second.length != 8 || pcs->second.element != tp_.usize_type() ||
+                fields[3].name != "pc_count" || fields[3].type != tp_.u32_type() ||
+                fields[4].name != "holding_shared_lock" || fields[4].type != tp_.bool_type()) {
+                line.fail("invalid isolate trap record layout");
+            }
+            if (std::ranges::any_of(kind->variants, [](const auto& variant) {
+                    return !variant.payload_types.empty();
+                })) {
+                line.fail("isolate trap kind variants must be payload-free");
+            }
+            auto target = line.word();
+            const auto& signature = lookup(functions_, target, line, "isolate body");
+            if (signature.runtime || signature.borrow_mut_self || signature.ret != result.ok)
+                line.fail("incompatible isolate body signature " + target);
+            auto captures = arguments(line, scope);
+            check_arguments(target, signature.params, captures, line);
+            return expr(type, ir::IrIsolate{std::move(target), std::move(captures)});
+        }
         if (!legacy_ && (head == "SPAWN_CLOSURE" || head == "SCOPE_SPAWN_CLOSURE")) {
             const bool scoped = head == "SCOPE_SPAWN_CLOSURE";
             const auto i64 = tp_.i64_type();

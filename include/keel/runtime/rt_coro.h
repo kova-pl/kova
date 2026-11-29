@@ -169,6 +169,8 @@ typedef struct keel_exec_rec keel_exec_rec_t;
  * returns. Cancellation is permanent and wakes interruptible waits. */
 keel_exec_rec_t* keel_task_current_exec(void);
 bool keel_task_is_canceled(void);
+/* Observe sticky execution and inherited scope cancellation through shields. */
+bool keel_task_is_canceled_unshielded(void);
 void keel_task_cancel_current(void);
 void keel_task_cancel_exec(keel_exec_rec_t* exec);
 
