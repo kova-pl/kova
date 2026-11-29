@@ -61,6 +61,8 @@ test "literal matching is atomic on every failure" {
     assert_eq(scanner.pos, 5)
     assert(scanner.eat_lit("o!").is_ok())
     assert_eq(scanner.pos, 7)
+    assert(scanner.eat_byte(-1).is_err())
+    assert_eq(scanner.pos, 7)
 }
 
 test "cut failures cannot be treated as recoverable" {
@@ -169,16 +171,34 @@ test "byte spans are copied into caller storage" {
 test "scanner hot paths leave no tracked allocations" {
     let domain = TestDomain.create(86)
     defer domain.destroy()
+    let delimiters: []String = [";", "}"]
+    let output: []mut u8 = [0, 0, 0, 0, 0]
+    let mut scanner = Scanner.create("  key=value;tail")
+    let longer = Scanner.create("[12345678901234567890123]")
     assert(domain.track_alloc("all"))
     defer domain.stop_tracking()
 
-    let mut scanner = Scanner.create("  key=value;tail")
     let checkpoint = scanner.checkpoint()
     assert_eq(scanner.skip_ws(), 2)
+    let nested = scanner.checkpoint()
+    assert(scanner.eat_lit("key!").is_err())
+    scanner.reset(nested)
     assert(scanner.eat_lit("key").is_ok())
     assert(scanner.eat_byte(61).is_ok())
+    match scanner.cut_err(scanner.eat_lit("missing")) {
+        Err(ScanFailure.Cut) => {},
+        _ => assert(false),
+    }
+    assert(scanner.sync_to_any(delimiters))
+    assert_eq(scanner.pos, 11)
+    scanner.reset(Checkpoint { pos: 6 })
     let value = scanner.take_while(is_alpha)
     assert_eq(value.end - value.start, 5)
+    assert(scanner.slice(value) == "value")
+    assert(longer.slice(ByteSpan { start: 1, end: 24 }) == "12345678901234567890123")
+    assert(scanner.slice(ByteSpan { start: -1, end: 1 }) == "")
+    assert_eq(scanner.copy_span(value, output), 5)
+    assert_eq(output[0], 118 as u8)
     assert(scanner.sync_to_bytes(";"))
     assert(scanner.eat_byte(59).is_ok())
     assert_eq(scanner.peek_byte(), 116)

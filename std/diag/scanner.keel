@@ -2,9 +2,7 @@
 
 package std.diag
 
-@no_alloc @no_suspend @pure extern "c" fn keel_str_byte_len(s: String) -> i64
-@no_alloc @no_suspend @pure extern "c" fn keel_str_byte_at(s: String, idx: i64) -> i64
-@no_alloc @no_suspend @pure extern "c" fn keel_str_address(s: String) -> i64
+import std.internal.rt.{byte_slice_raw}
 
 // A failure is recoverable only when the caller can safely rewind and try a
 // different production. Cut means the caller has consumed a committed prefix
@@ -43,7 +41,7 @@ impl Scanner {
 
     @no_alloc @no_suspend
     pub fn len(self) -> i64 {
-        return unsafe { keel_str_byte_len(self.input) }
+        return self.input.len()
     }
 
     @no_alloc @no_suspend
@@ -66,11 +64,15 @@ impl Scanner {
     // Returns -1 at EOF and for an invalid cursor.
     @no_alloc @no_suspend
     pub fn peek_byte(self) -> i64 {
-        let size = self.len()
-        if self.pos < 0 || self.pos >= size {
+        return self.byte_at(self.pos)
+    }
+
+    @no_alloc @no_suspend
+    pub fn byte_at(self, pos: i64) -> i64 {
+        if pos < 0 || pos >= self.len() {
             return -1
         }
-        return unsafe { keel_str_byte_at(self.input, self.pos) }
+        return self.input[pos] as i64
     }
 
     @no_alloc @no_suspend
@@ -109,14 +111,14 @@ impl Scanner {
     @no_alloc @no_suspend
     pub fn eat_lit(mut self, lit: String) -> Result[void, ScanFailure] {
         let size = self.len()
-        let lit_size = unsafe { keel_str_byte_len(lit) }
+        let lit_size = lit.len()
         if self.pos < 0 || self.pos > size || lit_size > size - self.pos {
             return Err(ScanFailure.Backtrack)
         }
         let mut index = 0
         while index < lit_size {
-            let actual = unsafe { keel_str_byte_at(self.input, self.pos + index) }
-            let expected = unsafe { keel_str_byte_at(lit, index) }
+            let actual = self.input[self.pos + index] as i64
+            let expected = lit[index] as i64
             if actual != expected {
                 return Err(ScanFailure.Backtrack)
             }
@@ -128,7 +130,7 @@ impl Scanner {
 
     @no_alloc @no_suspend
     pub fn eat_byte(mut self, byte: i64) -> Result[void, ScanFailure] {
-        if self.peek_byte() != byte {
+        if byte < 0 || self.peek_byte() != byte {
             return Err(ScanFailure.Backtrack)
         }
         self.pos += 1
@@ -150,7 +152,7 @@ impl Scanner {
         }
         let start = self.pos
         while self.pos < size {
-            let byte = unsafe { keel_str_byte_at(self.input, self.pos) }
+            let byte = self.input[self.pos] as i64
             if !accept(byte) {
                 break
             }
@@ -167,7 +169,7 @@ impl Scanner {
         if pos < 0 || pos >= size {
             return Utf8Scalar { code: -1, width: 0, valid: false }
         }
-        let first = unsafe { keel_str_byte_at(self.input, pos) }
+        let first = self.input[pos] as i64
         if first < 128 {
             return Utf8Scalar { code: first, width: 1, valid: true }
         }
@@ -188,7 +190,7 @@ impl Scanner {
         let mut code = first & (127 >> width)
         let mut index = 1
         while index < width {
-            let next = unsafe { keel_str_byte_at(self.input, pos + index) }
+            let next = self.input[pos + index] as i64
             if next < 128 || next > 191 {
                 return invalid
             }
@@ -255,7 +257,7 @@ impl Scanner {
         }
         self.pos = start
         while self.pos < size {
-            let byte = unsafe { keel_str_byte_at(self.input, self.pos) }
+            let byte = self.input[self.pos] as i64
             if byte != 32 && (byte < 9 || byte > 13) {
                 break
             }
@@ -304,7 +306,7 @@ impl Scanner {
         let mut has_delimiter = false
         let mut index = 0
         while index < count {
-            if scanner_byte_len(delimiters[index]) > 0 {
+            if delimiters[index].len() > 0 {
                 has_delimiter = true
             }
             index += 1
@@ -321,7 +323,7 @@ impl Scanner {
             index = 0
             while index < count {
                 let delimiter = delimiters[index]
-                if scanner_byte_len(delimiter) > 0 && scanner_starts_with(
+                if delimiter.len() > 0 && scanner_starts_with(
                     self.input,
                     delimiter,
                     self.pos,
@@ -340,7 +342,7 @@ impl Scanner {
     // is left unconsumed.
     @no_alloc @no_suspend
     pub fn sync_to_bytes(mut self, delimiters: String) -> bool {
-        let delimiter_size = scanner_byte_len(delimiters)
+        let delimiter_size = delimiters.len()
         if delimiter_size == 0 {
             return false
         }
@@ -351,10 +353,10 @@ impl Scanner {
             self.pos = size
         }
         while self.pos < size {
-            let byte = unsafe { keel_str_byte_at(self.input, self.pos) }
+            let byte = self.input[self.pos] as i64
             let mut index = 0
             while index < delimiter_size {
-                if unsafe { keel_str_byte_at(delimiters, index) } == byte {
+                if delimiters[index] as i64 == byte {
                     return true
                 }
                 index += 1
@@ -373,6 +375,15 @@ impl Scanner {
             Ok(_) => result,
             Err(_) => Err(ScanFailure.Cut),
         }
+    }
+
+    // Materialize a byte span. Substrings of up to 23 bytes fit inline.
+    // An invalid range yields an empty string.
+    pub fn slice(self, span: ByteSpan) -> String {
+        if span.start == 0 && span.end == self.len() {
+            return self.input
+        }
+        return byte_slice_raw(self.input, span.start, span.end)
     }
 
     // Copy a byte range into caller-owned storage. The return value is the
@@ -398,10 +409,9 @@ impl Scanner {
         if count > output.len {
             count = output.len
         }
-        let base = unsafe { keel_str_address(self.input) }
         let mut index = 0
         while index < count {
-            output[index] = unsafe { ptr_load[u8](base, start + index) }
+            output[index] = self.byte_at(start + index) as u8
             index += 1
         }
         return count
@@ -409,20 +419,15 @@ impl Scanner {
 }
 
 @no_alloc @no_suspend
-fn scanner_byte_len(value: String) -> i64 {
-    return unsafe { keel_str_byte_len(value) }
-}
-
-@no_alloc @no_suspend
 fn scanner_starts_with(value: String, prefix: String, at: i64) -> bool {
-    let prefix_size = scanner_byte_len(prefix)
-    if prefix_size > scanner_byte_len(value) - at {
+    let prefix_size = prefix.len()
+    if prefix_size > value.len() - at {
         return false
     }
     let mut index = 0
     while index < prefix_size {
-        if unsafe { keel_str_byte_at(value, at + index) } !=
-        unsafe { keel_str_byte_at(prefix, index) } {
+        if value[at + index] as i64 !=
+        prefix[index] as i64 {
             return false
         }
         index += 1
