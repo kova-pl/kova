@@ -468,20 +468,29 @@ pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) 
     return Ok(void)
 }
 
-// Runs a lexical scope and returns its child failures as an owned AnyError.
-pub fn scope_result[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, AnyError] {
-    return match with_task_scope[Result[T, AnyError]](mgr, deadline_ns, |children| {
-        let result: Result[T, AnyError] = Ok(body(children))
+pub struct ScopeErr[T] {
+    pub error: AnyError,
+    // Err(void) means the scope could not start and the body did not run.
+    pub body: Result[T, void],
+}
+
+// Runs a lexical scope. Once the body has returned, the caller receives its
+// value even if joining the children fails, along with the owned child error.
+pub fn scope_result[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, ScopeErr[T]] {
+    let outcome = with_task_scope[Result[T, ScopeErr[T]]](mgr, deadline_ns, |children| {
+        let result: Result[T, ScopeErr[T]] = Ok(body(children))
         children.join_result() catch |error| {
-            match result { Ok(_) => {}, Err(_) => {} };
-            return Err(error)
+            return Err(ScopeErr[T] { error: move error, body: Ok(try result) })
         }
         return result
-    }) {
-        Ok(result) => { return result },
-        Err(SpawnErr.ShuttingDown) => Err(AnyError.coded("TASK_CANCELED", "task scope canceled")),
-        Err(_) => Err(AnyError.coded("TASK_FAILED", "could not create task scope")),
+    }) catch |status| {
+        let error = match status {
+            SpawnErr.ShuttingDown => AnyError.coded("TASK_CANCELED", "task scope canceled"),
+            _ => AnyError.coded("TASK_FAILED", "could not create task scope"),
+        }
+        return Err(ScopeErr[T] { error: error, body: Err(void) })
     }
+    return outcome
 }
 
 fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
