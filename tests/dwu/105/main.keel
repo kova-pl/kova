@@ -213,6 +213,49 @@ fn test_cancel_during_fault_report() -> void {
     expect_clean_scope(scope, token)
 }
 
+fn test_reporter_destroys_idle_scope() -> void {
+    let scope = RequestScope.create()
+    let child = scope.token()
+    let destroyed = Mutex[i64].create(0)
+    defer destroyed.destroy()
+
+    let outcome = recover_with_report(scope, child, request("/report-destroy"), panic_handler,
+        |_event: RecoveryReport| -> void {
+            expect_clean_scope(scope, child)
+            require("destroyed scope counted fault", scope.fault_count() == 1)
+            scope.destroy()
+            destroyed.set(1)
+        },
+    )
+    require("reporter destroyed idle scope", destroyed.get() == 1)
+    expect_safe_500(outcome, 500)
+}
+
+fn test_reporter_cancels_and_destroys_idle_scope() -> void {
+    let parent = CancelToken.create()
+    let scope = RequestScope.with_parent(parent)
+    let caller = CancelToken.create()
+    defer caller.destroy()
+    let destroyed = Mutex[i64].create(0)
+    defer destroyed.destroy()
+
+    let outcome = recover_with_report(scope,
+        caller,
+        request("/report-cancel-destroy"),
+        panic_handler,
+        |_event: RecoveryReport| -> void {
+            expect_clean_scope(scope, scope.token())
+            require("reporter cancels child", scope.cancel(45))
+            require("reporter cancels parent", parent.cancel(46))
+            scope.destroy()
+            parent.destroy()
+            destroyed.set(1)
+        },
+    )
+    require("reporter destroyed canceled scope and parent", destroyed.get() == 1)
+    expect_canceled(outcome, 46)
+}
+
 fn test_pre_canceled_request() -> void {
     let scope = RequestScope.create()
     defer scope.destroy()
@@ -334,6 +377,8 @@ fn main() -> i64 {
     test_trap_kinds_recover()
     test_reporter_trap_is_contained()
     test_cancel_during_fault_report()
+    test_reporter_destroys_idle_scope()
+    test_reporter_cancels_and_destroys_idle_scope()
     test_pre_canceled_request()
     test_cancel_beats_trap()
     test_cancel_during_trap_cleanup()

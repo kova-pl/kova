@@ -18,6 +18,10 @@ and requires a clean worktree.
 - reporter traps contained without replacing the safe recovery response;
 - cancellation raised by the reporter while handling an isolated fault, which
   must return `Canceled(reason)` instead of a 500;
+- reporter teardown of an idle scope with a caller token that aliases its
+  child token;
+- reporter cancellation and teardown of an idle scope and its parent token,
+  preserving the parent's cancellation reason;
 - pre-canceled requests and cancellation racing a handler trap, both preserving
   the cancellation reason instead of producing a 500;
 - cancellation raised while a trapped handler unwinds, which must suppress both
