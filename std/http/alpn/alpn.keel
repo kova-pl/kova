@@ -1,0 +1,152 @@
+//! HTTP ALPN policy and ownership transfer after a TLS handshake.
+
+package std.http.alpn
+
+import std.net.{TcpStream}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
+
+pub enum HttpAlpnProtocol {
+    H2,
+    Http11,
+    Http11Fallback,
+}
+
+impl HttpAlpnProtocol {
+    pub fn negotiated(self) -> Option[String] {
+        return match self {
+            HttpAlpnProtocol.H2 => Some("h2"),
+            HttpAlpnProtocol.Http11 => Some("http/1.1"),
+            HttpAlpnProtocol.Http11Fallback => None,
+        }
+    }
+}
+
+pub enum HttpAlpnPreference {
+    H2First,
+    Http11First,
+    H2Only,
+    Http11Only,
+}
+
+pub enum HttpAlpnErr {
+    MissingAlpn,
+    NoCommonProtocol,
+    Tls(TlsErr),
+}
+
+pub struct HttpAlpnConfig {
+    pub preference: HttpAlpnPreference,
+    pub allow_http11_fallback: bool,
+}
+
+impl HttpAlpnConfig {
+    pub fn defaults() -> HttpAlpnConfig {
+        return HttpAlpnConfig {
+            preference: HttpAlpnPreference.H2First,
+            allow_http11_fallback: false,
+        }
+    }
+
+    // The provider advertises the first token followed by the optional second.
+    pub fn first(self) -> String {
+        return match self.preference {
+            HttpAlpnPreference.H2First | HttpAlpnPreference.H2Only => "h2",
+            _ => "http/1.1",
+        }
+    }
+
+    pub fn second(self) -> Option[String] {
+        return match self.preference {
+            HttpAlpnPreference.H2First => Some("http/1.1"),
+            HttpAlpnPreference.Http11First => Some("h2"),
+            _ => None,
+        }
+    }
+
+    // Apply local server preference. A present list with no common token is
+    // always rejected. A provider passes an empty list when ALPN was omitted.
+    pub fn select(self, offers: []String) -> Result[HttpAlpnProtocol, HttpAlpnErr] {
+        if offers.len() == 0 { return self.validate(None) }
+        let first = self.first()
+        let second = self.second() orelse { "" }
+        let mut has_second = false
+        for offer in offers {
+            if offer == first { return self.validate(Some(first)) }
+            if second != "" && offer == second { has_second = true }
+        }
+        if has_second { return self.validate(Some(second)) }
+        return Err(HttpAlpnErr.NoCommonProtocol)
+    }
+
+    // The token comes from the completed TLS handshake. Use None for absent
+    // ALPN and reject any token outside the configured HTTP protocols.
+    pub fn validate(self, negotiated: Option[String]) -> Result[HttpAlpnProtocol, HttpAlpnErr] {
+        let token = negotiated orelse {
+            if self.allow_http11_fallback && self.preference != HttpAlpnPreference.H2Only {
+                return Ok(HttpAlpnProtocol.Http11Fallback)
+            }
+            return Err(HttpAlpnErr.MissingAlpn)
+        }
+        if token != self.first() && self.second() != Some(token) {
+            return Err(HttpAlpnErr.NoCommonProtocol)
+        }
+        return Ok(if token == "h2" { HttpAlpnProtocol.H2 } else { HttpAlpnProtocol.Http11 })
+    }
+}
+
+@unique
+pub struct HttpAlpnHandshake {
+    stream: TlsStream,
+    protocol: HttpAlpnProtocol,
+}
+
+impl HttpAlpnHandshake {
+    // Takes ownership from a TLS provider. Supply the protocol reported by TLS.
+    // A policy failure releases the stream immediately.
+    pub fn from_tls(move stream: TlsStream, negotiated: Option[String], config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+        let protocol = config.validate(negotiated) catch |error| {
+            stream.abort()
+            return Err(error)
+        }
+        return Ok(HttpAlpnHandshake { stream: move stream, protocol: protocol })
+    }
+
+    // The current std.tls provider omits ALPN. These upgrades support explicit
+    // HTTP/1.1 fallback and consume the TCP socket even when TLS fails.
+    pub fn connect_without_alpn(move tcp: TcpStream, tls: TlsClientConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+        let mut tcp = move tcp
+        let stream = TlsStream.connect(tcp, tls) catch |error| {
+            tcp.close()
+            return Err(HttpAlpnErr.Tls(error))
+        }
+        return HttpAlpnHandshake.from_tls(move stream, None, config)
+    }
+
+    pub fn accept_without_alpn(move tcp: TcpStream, tls: TlsServerConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+        let mut tcp = move tcp
+        let stream = TlsStream.accept(tcp, tls) catch |error| {
+            tcp.close()
+            return Err(HttpAlpnErr.Tls(error))
+        }
+        return HttpAlpnHandshake.from_tls(move stream, None, config)
+    }
+
+    pub fn protocol(self) -> HttpAlpnProtocol {
+        return self.protocol
+    }
+
+    // Transfer the encrypted stream to the selected HTTP handler. The handler
+    // owns the stream and is responsible for closing it.
+    pub fn dispatch[R](move self, h2: fn(TlsStream) -> R, http11: fn(TlsStream) -> R) -> R {
+        let HttpAlpnHandshake { stream: move stream, protocol: protocol } = move self
+        if protocol == HttpAlpnProtocol.H2 { return h2(move stream) }
+        return http11(move stream)
+    }
+
+    // Send TLS close_notify and release the socket, including on timeout.
+    pub fn close(move self, deadline_ns: i64) -> Result[void, HttpAlpnErr] {
+        let HttpAlpnHandshake { stream: move stream, protocol: _ } = move self
+        stream.close_with_deadline(deadline_ns) catch |error| { return Err(HttpAlpnErr.Tls(error)) }
+        return Ok(void)
+    }
+}
