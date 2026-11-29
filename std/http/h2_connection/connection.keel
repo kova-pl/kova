@@ -568,14 +568,21 @@ impl H2Connection {
                     return Ok(events)
                 },
             }
-            // An active stream can receive a PRIORITY length error even
-            // when the frame exceeds the negotiated limit.
+            // Retired streams still receive stream-scoped PRIORITY length
+            // errors, and racing frames above a sent GOAWAY cutoff are
+            // ignored before frame-size validation.
+            let ignored_cutoff_frame = self.ignored_above_sent_goaway_cutoff(
+                frame_header.kind,
+                frame_header.stream_id,
+            )
+            let stream_scoped_priority = frame_header.kind == H2_FRAME_PRIORITY &&
+            (self.find_stream(frame_header.stream_id) != None ||
+                self.closed_stream_id(frame_header.stream_id))
             if frame_header.length > self.acknowledged_local_settings.max_frame_size &&
-            (frame_header.kind != H2_FRAME_PRIORITY ||
-                self.find_stream(frame_header.stream_id) == None) {
-                    destroy_events(events)
-                    return self.terminate(h2_frame_size_error(0))
-                }
+            !ignored_cutoff_frame && !stream_scoped_priority {
+                destroy_events(events)
+                return self.terminate(h2_frame_size_error(0))
+            }
             if self.continuation_active && frame_header.kind != H2_FRAME_CONTINUATION {
                 destroy_events(events)
                 return self.terminate(h2_protocol_error(frame_header.stream_id))
@@ -626,11 +633,9 @@ impl H2Connection {
         if header.kind == H2_FRAME_HEADERS {
             return self.process_headers(header, view, events)
         }
-        if self.above_sent_goaway_cutoff(header.stream_id) &&
-        (header.kind == H2_FRAME_RST_STREAM || header.kind == H2_FRAME_WINDOW_UPDATE ||
-            header.kind == H2_FRAME_PRIORITY) {
-                return Ok(void)
-            }
+        if self.ignored_above_sent_goaway_cutoff(header.kind, header.stream_id) {
+            return Ok(void)
+        }
         if header.kind == H2_FRAME_PRIORITY {
             if header.stream_id == 0 {
                 return Err(h2_protocol_error(header.stream_id))
@@ -643,6 +648,7 @@ impl H2Connection {
                     // RFC 9113 section 6.4 forbids RST_STREAM on idle streams.
                     return Err(h2_frame_size_error(0))
                 }
+                return self.queue_stream_reset(header.stream_id, H2_FRAME_SIZE_ERROR)
             }
             return Ok(void)
         }
@@ -1006,6 +1012,12 @@ impl H2Connection {
     fn above_sent_goaway_cutoff(self, stream_id: i64) -> bool {
         let cutoff = self.sent_goaway_cutoff orelse { return false }
         return stream_id > cutoff && !self.locally_initiated(stream_id)
+    }
+
+    fn ignored_above_sent_goaway_cutoff(self, kind: i64, stream_id: i64) -> bool {
+        return self.above_sent_goaway_cutoff(stream_id) &&
+        (kind == H2_FRAME_RST_STREAM || kind == H2_FRAME_WINDOW_UPDATE ||
+            kind == H2_FRAME_PRIORITY)
     }
 
     fn peer_parity_valid(self, stream_id: i64) -> bool {

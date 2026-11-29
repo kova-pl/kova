@@ -1848,6 +1848,103 @@ fn test_idle_priority_frame_size() -> Result[void, H2Error] {
     return Ok(void)
 }
 
+fn malformed_priority(stream_id: i64, length: i64) -> Result[Bytes, H2Error] {
+    let wire = Bytes.with_capacity(9 + length) catch |_| { return Err(h2_out_of_memory()) }
+    append_frame_header(wire, length, H2_FRAME_PRIORITY, 0, stream_id) catch |error| {
+        wire.destroy()
+        return Err(error)
+    }
+    let mut index = 0
+    while index < length {
+        wire.push_byte(0) catch |_| {
+            wire.destroy()
+            return Err(h2_out_of_memory())
+        }
+        index += 1
+    }
+    return Ok(wire)
+}
+
+fn test_retired_priority_frame_size() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let retired = try client.open_stream_ends(request_headers("/retired-priority"))
+    let request = try client.take_output()
+    defer request.destroy()
+    destroy_events(try server.feed(request))
+    try client.reset_stream(retired, H2_CANCEL)
+    let reset = try client.take_output()
+    defer reset.destroy()
+    destroy_events(try server.feed(reset))
+    require(
+        "retired PRIORITY target is closed",
+        server.stream_state(retired) == Some(H2StreamState.Closed),
+    )
+
+    for length in [4, 16385] {
+        let wire = try malformed_priority(retired, length)
+        defer wire.destroy()
+        let events = try server.feed(wire)
+        defer destroy_events(events)
+        require_eq("retired PRIORITY produces no events", events.len(), 0)
+        require("retired PRIORITY keeps connection open", !server.failed())
+
+        let output = try server.take_output()
+        defer output.destroy()
+        let mut reader = Wire { bytes: output, offset: 0 }
+        let reset = reader.next_frame() orelse { require(
+            "retired PRIORITY sends reset",
+            false,
+        ); return Ok(void) }
+        defer reset.destroy()
+        require_eq("retired PRIORITY RST kind", reset.kind, H2_FRAME_RST_STREAM)
+        require_eq("retired PRIORITY RST stream", reset.stream_id, retired)
+        require_eq(
+            "retired PRIORITY reset code",
+            u32_at(reset.payload, 0),
+            H2_FRAME_SIZE_ERROR,
+        )
+        require_eq("retired PRIORITY queues only RST_STREAM", reader.offset, output.len())
+    }
+    return Ok(void)
+}
+
+fn test_priority_above_goaway_cutoff() -> Result[void, H2Error] {
+    let (mut client, mut server) = create_pair(H2ConnectionConfig.defaults(H2Role.Server))
+    defer client.destroy()
+    defer server.destroy()
+
+    let admitted = try client.open_stream_ends(request_headers("/goaway-priority"))
+    let request = try client.take_output()
+    defer request.destroy()
+    destroy_events(try server.feed(request))
+    try server.begin_goaway(H2_NO_ERROR)
+    let goaway = try server.take_output()
+    defer goaway.destroy()
+    let mut goaway_reader = Wire { bytes: goaway, offset: 0 }
+    let frame = goaway_reader.next_frame() orelse {
+        require("cutoff PRIORITY GOAWAY", false)
+        return Ok(void)
+    }
+    require_eq("cutoff PRIORITY cutoff", u32_at(frame.payload, 0), admitted)
+    frame.destroy()
+
+    let racing = admitted + 2
+    for length in [4, 16385] {
+        let wire = try malformed_priority(racing, length)
+        defer wire.destroy()
+        let events = try server.feed(wire)
+        defer destroy_events(events)
+        require_eq("cutoff PRIORITY produces no events", events.len(), 0)
+        require("cutoff PRIORITY keeps connection open", !server.failed())
+        require_eq("cutoff PRIORITY emits no frames", server.output_len(), 0)
+        require("cutoff PRIORITY leaves racing stream idle", server.stream_state(racing) == None)
+    }
+    return Ok(void)
+}
+
 fn test_receive_flow_control() -> void {
     let mut config = H2ConnectionConfig.defaults(H2Role.Server)
     config.local_settings = config.local_settings.with_initial_window_size(100)
@@ -2490,6 +2587,8 @@ fn main() -> void {
     test_idle_data()
     test_priority_frame_size() catch |_| { require("stream-scoped PRIORITY exchange", false) }
     test_idle_priority_frame_size() catch |_| { require("idle PRIORITY exchange", false) }
+    test_retired_priority_frame_size() catch |_| { require("retired PRIORITY exchange", false) }
+    test_priority_above_goaway_cutoff() catch |_| { require("cutoff PRIORITY exchange", false) }
     test_receive_flow_control()
     test_padded_data_credit() catch |_| { require("padded DATA exchange", false) }
     let retirement_memory = ArenaMgr.create(4 * 1024 * 1024)
