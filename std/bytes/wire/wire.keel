@@ -1,0 +1,149 @@
+//! Schema-stamped, little-endian wire frames. A frame starts with u32 magic
+//! and u32 schema hash, followed by one (u32 offset, u32 length) entry per
+//! schema field. Entries point to ordered, nonoverlapping spans in the frame
+//! after the table. Gaps may hold padding. The last span ends at the frame end.
+
+package std.bytes.wire
+
+pub const HEADER_LEN: i64 = 8
+const ENTRY_LEN: i64 = 8
+
+pub enum WireErr {
+    TruncatedHeader,
+    BadMagic,
+    SchemaMismatch,
+    InvalidSchema,
+    Misaligned,
+    OutOfBounds,
+    InvalidLength,
+    InvalidUtf8,
+    InvalidEnumTag,
+}
+
+pub enum FieldKind {
+    Bytes,
+    Utf8,
+    // Consecutive one-byte tags starting at zero. Count is in 1..=256.
+    EnumU8(u16),
+}
+
+pub struct FieldSpec {
+    pub kind: FieldKind,
+    // Power-of-two byte alignment measured from the start of the frame.
+    pub alignment: u8,
+    pub min_len: u32,
+    pub max_len: u32,
+}
+
+@view pub struct SchemaSpec {
+    pub magic: u32,
+    // Change the hash when the wire layout or schema version changes.
+    pub schema_hash: u32,
+    pub fields: []FieldSpec,
+}
+
+// The successful result is a read-only borrow of the original frame.
+// Keep the input alive and unchanged while the result is in use.
+pub type WireSliceView = []u8
+
+// Pass the same schema used to verify the frame. The returned span borrows
+// the frame and can be used while its source stays alive and unchanged.
+@no_alloc pub fn field_bytes(frame: WireSliceView, schema: SchemaSpec, index: i64) -> Option[[]u8] {
+    let count = schema.fields.len
+    if frame.len < HEADER_LEN || count > (frame.len - HEADER_LEN) / ENTRY_LEN || index < 0 || index >= count {
+        return None
+    }
+    let entry = HEADER_LEN + index * ENTRY_LEN
+    let start = read_u32(frame, entry) as i64
+    let length = read_u32(frame, entry + 4) as i64
+    let table_end = HEADER_LEN + count * ENTRY_LEN
+    if start < table_end || start > frame.len || length > frame.len - start { return None }
+    return Some(frame[start..start + length])
+}
+
+// Offsets are checked in wire coordinates. Byte loads work at any native
+// address and the view exposes byte slices.
+@no_alloc pub fn verify_slice(input: []u8, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
+    if input.len < HEADER_LEN { return Err(WireErr.TruncatedHeader) }
+    if read_u32(input, 0) != schema.magic { return Err(WireErr.BadMagic) }
+    if read_u32(input, 4) != schema.schema_hash { return Err(WireErr.SchemaMismatch) }
+
+    let count = schema.fields.len
+    if count > (input.len - HEADER_LEN) / ENTRY_LEN { return Err(WireErr.OutOfBounds) }
+    let mut previous_end = HEADER_LEN + count * ENTRY_LEN
+    let mut index = 0
+    while index < count {
+        let entry = HEADER_LEN + index * ENTRY_LEN
+        let start = read_u32(input, entry) as i64
+        let length = read_u32(input, entry + 4) as i64
+        if start < previous_end || start > input.len || length > input.len - start {
+            return Err(WireErr.OutOfBounds)
+        }
+        let spec = schema.fields[index]
+        let align = spec.alignment as i64
+        if align == 0 || (align & (align - 1)) != 0 || spec.min_len > spec.max_len {
+            return Err(WireErr.InvalidSchema)
+        }
+        if start % align != 0 { return Err(WireErr.Misaligned) }
+        if length < spec.min_len as i64 || length > spec.max_len as i64 {
+            return Err(WireErr.InvalidLength)
+        }
+        let end = start + length
+        match spec.kind {
+            FieldKind.Bytes => {},
+            FieldKind.Utf8 => {
+                if !valid_utf8(input, start, end) { return Err(WireErr.InvalidUtf8) }
+            },
+            FieldKind.EnumU8(tags) => {
+                if tags < 1 || tags > 256 { return Err(WireErr.InvalidSchema) }
+                if length != 1 { return Err(WireErr.InvalidLength) }
+                if (input[start] as u16) >= tags { return Err(WireErr.InvalidEnumTag) }
+            },
+        }
+        previous_end = end
+        index += 1
+    }
+    if previous_end != input.len { return Err(WireErr.InvalidLength) }
+    return Ok(input)
+}
+
+// Verify a frame embedded in a larger byte region. Its header starts at a
+// four-byte boundary relative to the region; field offsets are frame-relative.
+@no_alloc pub fn verify_range(input: []u8, start: i64, length: i64, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
+    if start < 0 || length < 0 || start > input.len || length > input.len - start {
+        return Err(WireErr.OutOfBounds)
+    }
+    if start % 4 != 0 { return Err(WireErr.Misaligned) }
+    return verify_slice(input[start..start + length], schema)
+}
+
+@no_alloc fn read_u32(input: []u8, start: i64) -> u32 {
+    return (input[start] as u32) | ((input[start + 1] as u32) << 8) |
+        ((input[start + 2] as u32) << 16) | ((input[start + 3] as u32) << 24)
+}
+
+@no_alloc fn valid_utf8(input: []u8, start: i64, end: i64) -> bool {
+    let mut i = start
+    while i < end {
+        let first = input[i] as i64
+        if first < 128 {
+            i += 1
+            continue
+        }
+        if first < 194 || first > 244 { return false }
+        let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if width > end - i { return false }
+        let mut code = first & (127 >> width)
+        let mut j = 1
+        while j < width {
+            let byte = input[i + j] as i64
+            if byte < 128 || byte > 191 { return false }
+            code = code * 64 + byte - 128
+            j += 1
+        }
+        if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+            (code >= 55296 && code <= 57343) || code > 1114111 { return false }
+        i += width
+    }
+    return true
+}
