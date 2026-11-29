@@ -1,0 +1,323 @@
+//! DWU w5-105 acceptance corpus for HTTP isolated recovery middleware.
+
+package tests.dwu_105
+
+import std.err.request_isolation.{CancelToken, RequestScope}
+import std.http.mw_recovery.{
+    INTERNAL_ERROR_BODY,
+    RecoveryFaultKind,
+    RecoveryOutcome,
+    RecoveryReport,
+    recover,
+    recover_with_report,
+}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.sync.{Mutex}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn request(path: String) -> HttpRequest {
+    return HttpRequest { method: "GET", path: path, query: "", headers: "", body: "" }
+}
+
+fn normal_handler(req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    return Ok(HttpResponse.ok("path:" ++ req.path))
+}
+
+fn failed_handler(_req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    return Err(HttpErr.Malformed)
+}
+
+fn panic_handler(_req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    assert_msg(false, "private recovery detail")
+    return Ok(HttpResponse.ok("unreachable"))
+}
+
+fn divide_handler(_req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    let value = 8 / 0
+    return Ok(HttpResponse.text(value, "unreachable"))
+}
+
+fn expect_clean_scope(scope: RequestScope, token: CancelToken) -> void {
+    require("scope active zero", scope.active_count() == 0)
+    require("scope waiter zero", scope.waiter_count() == 0)
+    require("scope hook zero", scope.hook_count() == 0)
+    require("scope outcomes balanced", scope.started_count() == scope.outcome_count())
+    require(
+        "scope outcome sum",
+        scope.outcome_count() == scope.completed_count() + scope.handler_failed_count() +
+        scope.canceled_count() + scope.fault_count(),
+    )
+    require("token waiter zero", token.waiter_count() == 0)
+}
+
+fn expect_safe_500(outcome: RecoveryOutcome, expected_status: i64) -> void {
+    match outcome {
+        RecoveryOutcome.Response(response) => {
+            require("recovery status", response.status == expected_status)
+            require("recovery content type", response.content_type == "text/plain; charset=utf-8")
+            require("recovery safe body", response.body == INTERNAL_ERROR_BODY)
+            require("recovery hides trap", !contains(response.body, "private recovery detail"))
+        },
+        _ => {
+            require("recovery response outcome", false)
+        },
+    }
+}
+
+fn expect_canceled(outcome: RecoveryOutcome, expected: i64) -> void {
+    match outcome {
+        RecoveryOutcome.Canceled(reason) => {
+            require("cancel reason", reason == expected)
+        },
+        _ => {
+            require("cancel outcome", false)
+        },
+    }
+}
+
+fn test_pass_through() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+
+    let outcome = recover(scope, token, request("/ok"), normal_handler)
+    match outcome {
+        RecoveryOutcome.Response(response) => {
+            require("normal status", response.status == 200)
+            require("normal body", response.body == "path:/ok")
+        },
+        _ => {
+            require("normal response outcome", false)
+        },
+    }
+    require("normal completed", scope.completed_count() == 1)
+    require("normal no faults", scope.fault_count() == 0)
+    expect_clean_scope(scope, token)
+}
+
+fn test_handler_error_passthrough() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+
+    let outcome = recover(scope, token, request("/bad"), failed_handler)
+    match outcome {
+        RecoveryOutcome.HandlerFailed(error) => {
+            require("handler error preserved", error == HttpErr.Malformed)
+        },
+        _ => {
+            require("handler error outcome", false)
+        },
+    }
+    require("handler error counted", scope.handler_failed_count() == 1)
+    require("handler error no faults", scope.fault_count() == 0)
+    expect_clean_scope(scope, token)
+}
+
+fn test_panic_recovery_and_report() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let reports = Mutex[i64].create(0)
+    defer reports.destroy()
+    let fields_ok = Mutex[i64].create(0)
+    defer fields_ok.destroy()
+    let kind_ok = Mutex[i64].create(0)
+    defer kind_ok.destroy()
+
+    let outcome = recover_with_report(scope, token, request("/panic"), panic_handler,
+        |event: RecoveryReport| -> void {
+            reports.set(reports.get() + 1)
+            if event.method == "GET" && event.path == "/panic" && event.message != "" {
+                fields_ok.set(1)
+            }
+            kind_ok.set(match event.kind {
+                RecoveryFaultKind.ExplicitPanic => 1,
+                _ => 0,
+            })
+        },
+    )
+    expect_safe_500(outcome, 500)
+    require("panic reported once", reports.get() == 1)
+    require("panic report fields", fields_ok.get() == 1)
+    require("panic report kind", kind_ok.get() == 1)
+    require("panic isolated", scope.fault_count() == 1)
+    require("panic not failed", scope.handler_failed_count() == 0)
+    expect_clean_scope(scope, token)
+}
+
+fn test_trap_kinds_recover() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let kind_ok = Mutex[i64].create(0)
+    defer kind_ok.destroy()
+
+    let outcome = recover_with_report(scope, token, request("/divide"), divide_handler,
+        |event: RecoveryReport| -> void {
+            kind_ok.set(match event.kind {
+                RecoveryFaultKind.DivByZero => 1,
+                _ => 0,
+            })
+        },
+    )
+    expect_safe_500(outcome, 500)
+    require("divide report kind", kind_ok.get() == 1)
+    require("divide isolated", scope.fault_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn test_reporter_trap_is_contained() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+
+    let outcome = recover_with_report(scope, token, request("/reporter"), panic_handler,
+        |_event: RecoveryReport| -> void {
+            assert_msg(false, "reporter trap must be isolated")
+        },
+    )
+    expect_safe_500(outcome, 500)
+    require("reporter trap keeps handler fault", scope.fault_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn test_pre_canceled_request() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let reports = Mutex[i64].create(0)
+    defer reports.destroy()
+
+    require("pre cancel", token.cancel(41))
+    let outcome = recover_with_report(scope, token, request("/canceled"), panic_handler,
+        |_event: RecoveryReport| -> void {
+            reports.set(reports.get() + 1)
+        },
+    )
+    expect_canceled(outcome, 41)
+    require("pre cancel not reported", reports.get() == 0)
+    require("pre cancel not faulted", scope.fault_count() == 0)
+    require("pre cancel counted", scope.canceled_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn test_cancel_beats_trap() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let reports = Mutex[i64].create(0)
+    defer reports.destroy()
+
+    let outcome = recover_with_report(scope, token, request("/cancel-trap"),
+        |_req: HttpRequest| -> Result[HttpResponse, HttpErr] {
+            let _ = token.cancel(42)
+            assert_msg(false, "canceled handler trap")
+            return Ok(HttpResponse.ok("unreachable"))
+        },
+        |_event: RecoveryReport| -> void {
+            reports.set(reports.get() + 1)
+        },
+    )
+    expect_canceled(outcome, 42)
+    require("cancel trap not reported", reports.get() == 0)
+    require("cancel trap not faulted", scope.fault_count() == 0)
+    require("cancel trap counted", scope.canceled_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn test_cancel_during_trap_cleanup() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let reports = Mutex[i64].create(0)
+    defer reports.destroy()
+
+    let outcome = recover_with_report(scope, token, request("/cancel-cleanup"),
+        |_req: HttpRequest| -> Result[HttpResponse, HttpErr] {
+            defer { let _ = token.cancel(44) }
+            assert_msg(false, "trap canceled during cleanup")
+            return Ok(HttpResponse.ok("unreachable"))
+        },
+        |_event: RecoveryReport| -> void {
+            reports.set(reports.get() + 1)
+        },
+    )
+    expect_canceled(outcome, 44)
+    require("cancel cleanup not reported", reports.get() == 0)
+    require("cancel cleanup not faulted", scope.fault_count() == 0)
+    require("cancel cleanup counted", scope.canceled_count() == 1)
+    require("cancel cleanup observed", scope.cleanup_canceled_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn test_cancel_during_cleanup() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+
+    let outcome = recover(scope, token, request("/cleanup"),
+        |_req: HttpRequest| -> Result[HttpResponse, HttpErr] {
+            defer { let _ = token.cancel(43) }
+            return Ok(HttpResponse.ok("discarded after cleanup cancellation"))
+        },
+    )
+    expect_canceled(outcome, 43)
+    require("cleanup cancellation counted", scope.canceled_count() == 1)
+    require("cleanup cancellation observed", scope.cleanup_canceled_count() == 1)
+    require("cleanup cancellation not completed", scope.completed_count() == 0)
+    expect_clean_scope(scope, token)
+}
+
+fn test_sibling_request_survives() -> void {
+    let scope = RequestScope.create()
+    defer scope.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+
+    let trapped = recover(scope, token, request("/first"), panic_handler)
+    expect_safe_500(trapped, 500)
+    let healthy = recover(scope, token, request("/second"), normal_handler)
+    match healthy {
+        RecoveryOutcome.Response(response) => {
+            require("sibling status", response.status == 200)
+            require("sibling body", response.body == "path:/second")
+        },
+        _ => {
+            require("sibling response outcome", false)
+        },
+    }
+    require("sibling only one fault", scope.fault_count() == 1)
+    require("sibling completed", scope.completed_count() == 1)
+    expect_clean_scope(scope, token)
+}
+
+fn main() -> i64 {
+    test_pass_through()
+    test_handler_error_passthrough()
+    test_panic_recovery_and_report()
+    test_trap_kinds_recover()
+    test_reporter_trap_is_contained()
+    test_pre_canceled_request()
+    test_cancel_beats_trap()
+    test_cancel_during_trap_cleanup()
+    test_cancel_during_cleanup()
+    test_sibling_request_survives()
+    println("DWU 105 HTTP recovery PASS")
+    return 0
+}
