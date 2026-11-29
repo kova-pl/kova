@@ -435,6 +435,46 @@ void test_cold_error_packet() {
     check(keel_cold_err_live_count() == 0, "slab rollover leaves no live packets");
 }
 
+struct ColdGuardFaultScene {
+    keel_cold_err_t root;
+    keel_cold_err_t left;
+    keel_cold_err_t right;
+};
+
+int64_t aggregate_shared_views_with_fault(void* arg) {
+    auto* scene = static_cast<ColdGuardFaultScene*>(arg);
+    scene->root = keel_cold_err_new("SHARED", "original packet", 40);
+    scene->left = keel_cold_err_context(scene->root, "LEFT", "left view", 41);
+    scene->right = keel_cold_err_context(scene->root, "RIGHT", "right view", 42);
+    check(keel_cold_err_pin_packet(scene->root), "pin a guarded cold packet");
+    keel_cold_err_test_fail_alloc(1);
+    const keel_cold_err_t children[] = {scene->left, scene->right};
+    keel_cold_err_aggregate("ARG", "aggregate", 43, children, 2);
+    return 1;
+}
+
+void test_cold_error_guard_allocation_failure() {
+    check(keel_cold_err_live_count() == 0, "cold guard fault starts without live packets");
+    ColdGuardFaultScene scene{};
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(aggregate_shared_views_with_fault, &scene, nullptr, nullptr, &trapped);
+    check(trapped == 1 && keel_cold_err_test_alloc_failures() == 1 &&
+              std::strcmp(keel_rt_last_trap_message(), "cold error branch allocation failed") == 0,
+          "the branch-copy allocation failure traps after releasing its aggregate");
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_packet_pinned(scene.root),
+          "the armed enrichment guard keeps the shared packet alive");
+
+    // The aggregate child guard runs first, then the enrichment guard.
+    keel_cold_err_free(scene.left);
+    check(keel_cold_err_live_count() == 1,
+          "child cleanup cannot free a packet pinned by an armed guard");
+    keel_cold_err_unpin_packet(scene.root);
+    keel_cold_err_free(scene.root);
+    check(keel_cold_err_live_count() == 0,
+          "the enrichment guard releases the shared packet exactly once");
+    keel_cold_err_test_fail_alloc(-1);
+}
+
 void test_issue13_chunk_abi_and_borrow_guard() {
     keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(65536);
     check(mgr != nullptr, "chunk mgr create should succeed");
@@ -1026,6 +1066,7 @@ int main() {
     test_german_text();
     test_collection_versions_and_pins();
     test_cold_error_packet();
+    test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
 
     test_rt_map_set_fixed_vec();

@@ -155,6 +155,33 @@ static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
 }
 
+#if !defined(KEEL_WASM_MINIMAL)
+static KEEL_RT_ATOMIC(int64_t) cold_err_test_fail;
+static KEEL_RT_ATOMIC(int64_t) cold_err_test_failures;
+
+void keel_cold_err_test_fail_alloc(int64_t fail_after_allocs) {
+    keel_rt_atomic_store(&cold_err_test_failures, 0, memory_order_relaxed);
+    keel_rt_atomic_store(&cold_err_test_fail, fail_after_allocs + 1, memory_order_release);
+}
+
+int64_t keel_cold_err_test_alloc_failures(void) {
+    return keel_rt_atomic_load(&cold_err_test_failures, memory_order_relaxed);
+}
+
+static bool cold_err_test_allow_alloc(void) {
+    int64_t state = keel_rt_atomic_load(&cold_err_test_fail, memory_order_relaxed);
+    while (state > 0) {
+        if (keel_rt_atomic_cas_weak(&cold_err_test_fail, &state, state - 1,
+                                    memory_order_acq_rel, memory_order_relaxed)) {
+            if (state > 1) return true;
+            keel_rt_atomic_add(&cold_err_test_failures, 1, memory_order_relaxed);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right) {
     return left && right && cold_err_view(left)->packet == cold_err_view(right)->packet;
 }
@@ -182,6 +209,9 @@ KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
 }
 
 static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
+#if !defined(KEEL_WASM_MINIMAL)
+    if (!cold_err_test_allow_alloc()) return NULL;
+#endif
     cold_err_block_t* block = cold_err_alloc_block(size);
     if (!block) return NULL;
     cold_err_block_t* next = packet ? packet->blocks : NULL;

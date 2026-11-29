@@ -1,0 +1,47 @@
+package issue071.guard_fault
+
+import std.err.{AnyError, isolate}
+
+extern "c" fn keel_cold_err_test_fail_alloc(fail_after: i64) -> void
+extern "c" fn keel_cold_err_test_alloc_failures() -> i64
+
+fn aggregate_views(error: AnyError, fail_after: i64) -> String {
+    let left = error.context_coded("LEFT", "left view")
+    let right = error.context_coded("RIGHT", "right view")
+    let children = [left, right]
+    unsafe { keel_cold_err_test_fail_alloc(fail_after) }
+    return AnyError.aggregate("ARG", "aggregate", children).format_chain()
+}
+
+fn enrich(fail_after: i64) -> Result[i64, AnyError] {
+    let error = AnyError.coded("SHARED", "original packet")
+    let result: Result[i64, AnyError] = Err(error)
+    return Ok(result.context(aggregate_views(error, fail_after))?)
+}
+
+fn check_failure(fail_after: i64, message: String) -> void {
+    let caught = isolate(|| -> i64 {
+        match enrich(fail_after) {
+            Ok(_) => { return 0 },
+            Err(error) => {
+                error.destroy()
+                return 0
+            },
+        }
+    })
+    let injected = unsafe { keel_cold_err_test_alloc_failures() }
+    unsafe { keel_cold_err_test_fail_alloc(-1) }
+    assert_eq(injected, 1)
+    match caught {
+        Ok(_) => { assert_msg(false, "expected an aggregate allocation trap") },
+        Err(trap) => { assert_eq(trap.message == message, true) },
+    }
+    assert_eq(AnyError.live_count(), 0)
+}
+
+fn main() -> void {
+    assert_eq(AnyError.live_count(), 0)
+    check_failure(0, "cold error allocation failed")
+    check_failure(1, "cold error branch allocation failed")
+    assert_eq(AnyError.live_count(), 0)
+}
