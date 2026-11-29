@@ -24,16 +24,20 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
                                  int64_t link_self_backend, const char* link_libraries,
                                  int64_t verify_llvm, int64_t retain_debug_obj);
 
-/* For Wasm, the synchronous linker receives the staged output and borrowed
- * object paths in fields, starting at the supplied index. On failure it
- * can append a diagnostic. Native builds use the in-process native linker. */
-int64_t keel_host_build_kir(const char* kir, const char* output, const char* object, int64_t opt,
-                           int64_t self_link, const char* libraries, int64_t verify_llvm,
-                           int64_t retain_debug_obj, int64_t artifact_kind, int64_t line_tables,
-                           int64_t release, const char* linkage, const char* linker, int64_t project,
-                           int64_t index, const char* cache, int64_t paths, const char* wasm_target,
-                           int64_t wasm_debug, int64_t fields, int64_t context,
-                           int64_t (*link_wasm)(int64_t context, int64_t first_field));
+/* The Wasm visitor receives the staged output and borrowed object paths in
+ * fields, starting at first_field. It may append a diagnostic on failure. */
+int64_t keel_backend_visit_wasm_link(const char* kir, const char* output, const char* object,
+                                     int64_t opt, const char* target, int64_t debug, int64_t fields,
+                                     int64_t context, int64_t (*visit)(int64_t, int64_t));
+int64_t keel_backend_compile_bridge_object(const char* kir, const char* output, int64_t opt,
+                                            int64_t verify, int64_t release, int64_t line_tables);
+/* dependencies contains mounted path, package name, and lock digest triples.
+ * Paths and entry are absolute. A zero vector disables dependency splitting. */
+int64_t keel_backend_link_native(const char* kir, const char* output, const char* object, int64_t opt,
+                                 int64_t self_link, const char* libraries, int64_t verify, int64_t retain,
+                                 int64_t shared, int64_t line_tables, int64_t release, const char* linkage,
+                                 const char* linker, const char* cache, const char* root, const char* entry,
+                                 int64_t dependencies, int64_t paths);
 
 const char* keel_backend_bridge_data_layout(void);
 const char* keel_backend_bridge_runtime_dir(void);

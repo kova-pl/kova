@@ -3731,7 +3731,7 @@ extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan
 static int64_t resolve_project_snapshot(const char* input, const char* command, const char* target,
     int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
     int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout,
-    int64_t split_request, int64_t& split_status) {
+    int64_t split_request, int64_t& split_status, bool include_dependency_links) {
     try {
         if (cache && *cache) build::set_cli_hot_cache(cache);
     } catch (const std::exception& error) {
@@ -3772,8 +3772,13 @@ static int64_t resolve_project_snapshot(const char* input, const char* command, 
     if (!push(std::to_string(project->overlay.size()))) return 0;
     for (const auto& [path, source] : project->overlay)
         if (!push(fs::path(path).generic_string()) || !push(source)) return 0;
-    for (const auto& [path, _] : project->native.overlay_sources)
+    for (const auto& [path, origin] : project->native.overlay_sources) {
         if (!push(fs::path(path).generic_string())) return 0;
+        if (!include_dependency_links) continue;
+        const auto digest = project->native.dependency_lock_digests.find(origin.first);
+        const auto name = project->native.dependency_manifests.at(origin.first).name;
+        if (!push(name) || !push(digest == project->native.dependency_lock_digests.end() ? "" : digest->second)) return 0;
+    }
     project.release();
     return handle;
 }
@@ -3783,7 +3788,7 @@ extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const c
     int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout) {
     int64_t split_status = 0;
     return resolve_project_snapshot(input, command, target, system_libs, eject, help,
-                                    definitions, cache, fields, inputs, root, directory, layout, 0, split_status);
+                                    definitions, cache, fields, inputs, root, directory, layout, 0, split_status, false);
 }
 
 extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
@@ -3801,7 +3806,7 @@ extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char
     int64_t publication, int64_t context, keel_host_visit_project_fn visit) {
     int64_t split_status = 0;
     const auto handle = resolve_project_snapshot(input, command, target, system_libs, eject, help,
-        definitions, cache, fields, inputs, root, directory, layout, split_request, split_status);
+        definitions, cache, fields, inputs, root, directory, layout, split_request, split_status, true);
     if (split_status != 0) return split_status < 0 ? 0 : split_status;
     struct ProjectScope {
         int64_t handle;
@@ -4081,20 +4086,6 @@ extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output
         }
     }
     return codegen::link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
-}
-
-extern "C" int64_t keel_host_build_kir(const char* kir, const char* output, const char* object, int64_t opt,
-    int64_t self_link, const char* libraries, int64_t verify_llvm, int64_t retain_debug_obj,
-    int64_t artifact_kind, int64_t line_tables, int64_t release, const char* linkage, const char* linker,
-    int64_t project, int64_t index, const char* cache, int64_t paths, const char* wasm_target,
-    int64_t wasm_debug, int64_t fields, int64_t context, int64_t (*link_wasm)(int64_t, int64_t)) {
-    if (artifact_kind == 3)
-        return codegen::compile_bridge_object(kir, output, opt, verify_llvm != 0, release != 0, line_tables != 0);
-    if (*wasm_target)
-        return codegen::link_wasm_kir(kir, output, object, opt, wasm_target, wasm_debug != 0,
-                                     fields, context, link_wasm);
-    return keel_host_link_native_kir(kir, output, object, opt, self_link, libraries, verify_llvm, retain_debug_obj,
-                                    artifact_kind, line_tables, release, linkage, linker, project, index, cache, paths);
 }
 
 namespace {

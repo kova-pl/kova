@@ -10396,6 +10396,59 @@ int64_t link_wasm_kir(const char* kir, const char* output, const char* object, i
                          CodegenOptions::ReleaseSymbols::None, false, nullptr, &visitor);
 }
 
+extern "C" int64_t keel_backend_visit_wasm_link(const char* kir, const char* output, const char* object,
+    int64_t opt, const char* target, int64_t debug, int64_t fields, int64_t context,
+    int64_t (*visit)(int64_t, int64_t)) {
+    return link_wasm_kir(kir, output, object, opt, target, debug != 0, fields, context, visit);
+}
+
+extern "C" int64_t keel_backend_compile_bridge_object(const char* kir, const char* output, int64_t opt,
+    int64_t verify, int64_t release, int64_t line_tables) {
+    return compile_bridge_object(kir, output, opt, verify != 0, release != 0, line_tables != 0);
+}
+
+extern "C" int64_t keel_backend_link_native(const char* kir, const char* output, const char* object, int64_t opt,
+    int64_t self_link, const char* libraries, int64_t verify, int64_t retain, int64_t shared, int64_t line_tables,
+    int64_t release, const char* linkage, const char* linker, const char* cache, const char* root, const char* entry,
+    int64_t sources, int64_t paths) {
+    const auto mode = build::parse_linkage_mode(linkage);
+    const auto selected = build::parse_native_linker(linker);
+    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
+    CodegenOptions options{
+        .release_opt = release != 0, .opt_level = static_cast<int>(opt), .verify_llvm = verify != 0,
+        .shared_library = shared != 0,
+        .release_symbols = line_tables && (opt == 2 || opt == 3)
+            ? CodegenOptions::ReleaseSymbols::LineTables : CodegenOptions::ReleaseSymbols::None,
+        .linkage = *mode, .use_mold = *selected == build::NativeLinker::Mold};
+    NativeDependencyLink dependencies;
+    try {
+        if (sources && !shared && !self_link && LlvmBackend::wants_dynamic_runtime(options)) {
+            const auto directory = std::filesystem::weakly_canonical(entry).parent_path();
+            dependencies.cache_root = std::filesystem::absolute(*cache ? std::filesystem::path(cache)
+                                                                        : build::current_cache_zones().hot_exec);
+            for (int64_t i = 0; i + 2 < keel_svec_len(sources); i += 3) {
+                const auto display = std::filesystem::path(keel_svec_get(sources, i)).lexically_relative(directory);
+                dependencies.sources.emplace(display.generic_string(),
+                    NativeDependencySource{keel_svec_get(sources, i + 1), keel_svec_get(sources, i + 2)});
+            }
+            if (!dependencies.sources.empty()) {
+                for (int64_t i = 0; i < keel_svec_len(paths); ++i) {
+                    const auto path = std::filesystem::path(keel_svec_get(paths, i));
+                    const auto relative = path.lexically_relative(root);
+                    if (relative.empty() || *relative.begin() == "..") continue;
+                    auto display = path.lexically_relative(directory).generic_string();
+                    if (!dependencies.sources.contains(display)) dependencies.workspace_sources.insert(std::move(display));
+                }
+                options.native_dependencies = &dependencies;
+            }
+        }
+        return link_native_kir(kir, output, object, self_link != 0, libraries, retain != 0, options);
+    } catch (const std::exception& error) {
+        fprintf(stderr, "error: %s\n", error.what());
+        return 1;
+    }
+}
+
 extern "C" int64_t keel_backend_archive_kir(const char* kir_text, const char* output, const char* keep_object,
                                             int64_t opt_level, const char* native_objects, int64_t verify_llvm) {
     return link_kir_impl(kir_text, output, keep_object, opt_level, 0, native_objects, verify_llvm, 0, false, {},
