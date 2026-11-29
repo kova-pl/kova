@@ -1650,10 +1650,14 @@ void test_stage1_analyzer_arena_cleanup() {
 }
 
 void test_stage1_analyzer_trap_cleanup_guard() {
+    constexpr int guard_count = 9;
     static int cleanup_calls = 0;
+    static int released_nodes = 0;
     static auto cleanup_reason = KEEL_CLEANUP_NORMAL;
     struct CleanupGuard {
         keel_cleanup_node_t node;
+        uintptr_t heap_address = reinterpret_cast<uintptr_t>(new keel_cleanup_node_t);
+        bool heap_released = false;
 
         CleanupGuard() {
             keel_cleanup_push(&node, KEEL_CLEANUP_KIND_DEFER,
@@ -1661,12 +1665,25 @@ void test_stage1_analyzer_trap_cleanup_guard() {
                                   ++cleanup_calls;
                                   cleanup_reason = reason;
                               }, nullptr);
+            keel_cleanup_push(reinterpret_cast<keel_cleanup_node_t*>(heap_address),
+                              KEEL_CLEANUP_KIND_DEFER,
+                              [](void* ctx, keel_cleanup_reason_t) {
+                                  auto& guard = *static_cast<CleanupGuard*>(ctx);
+                                  delete reinterpret_cast<keel_cleanup_node_t*>(guard.heap_address);
+                                  guard.heap_released = true;
+                                  ++released_nodes;
+                              }, this);
         }
 
-        ~CleanupGuard() { keel_cleanup_pop(&node); }
+        ~CleanupGuard() {
+            auto* heap_node = reinterpret_cast<keel_cleanup_node_t*>(heap_address);
+            keel_cleanup_pop(heap_node);
+            if (!heap_released) delete heap_node;
+            keel_cleanup_pop(&node);
+        }
     };
     keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
-        const CleanupGuard guard;
+        CleanupGuard guards[guard_count];
         if (std::string_view(entry) == "trap.keel") {
             keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer cleanup guard trap");
         }
@@ -1677,13 +1694,14 @@ void test_stage1_analyzer_trap_cleanup_guard() {
     const auto trapped = keel::driver::check_with_stage1("trap.keel");
     require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer cleanup guard trap",
             "the analyzer trap must return through the cleanup guard");
-    require(keel_cleanup_top() == caller_cleanup && cleanup_calls == 1 &&
-                cleanup_reason == KEEL_CLEANUP_TRAP,
-            "trap recovery must run the cleanup callback once and restore the caller's chain");
+    require(keel_cleanup_top() == caller_cleanup && cleanup_calls == guard_count &&
+                released_nodes == guard_count && cleanup_reason == KEEL_CLEANUP_TRAP,
+            "trap recovery must clean stack and heap nodes once and restore the caller's chain");
 
     const auto ok = keel::driver::check_with_stage1("ok.keel");
     keel_host_register_stage1_analyzer(nullptr);
-    require(ok && keel_cleanup_top() == caller_cleanup && cleanup_calls == 1,
+    require(ok && keel_cleanup_top() == caller_cleanup && cleanup_calls == guard_count &&
+                released_nodes == guard_count,
             "a subsequent normal pop must restore the caller's chain without running the callback");
 }
 
