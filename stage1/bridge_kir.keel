@@ -12,6 +12,10 @@ fn bridge_kir_record_type(module: KirModule, name: String) -> KirType {
         symbol: SymbolId { package_name: module.package_name, path: name, namespace: KIR_SYMBOL_TYPE } }
 }
 
+fn bridge_kir_trait_symbol(module: KirModule, name: String) -> SymbolId {
+    return SymbolId { package_name: module.package_name, path: name, namespace: KIR_SYMBOL_TRAIT }
+}
+
 fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     let types = module.types
     if name == "void" { return kir_intern_type(types, kir_type(KIR_T_VOID)) }
@@ -25,6 +29,12 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
     if str_starts_with(name, "struct:") {
         let id = kir_type_identity(bridge_kir_record_type(module, build_tail(name, 7)))
         if kir_type_has(types, id) { return id }
+    }
+    if str_starts_with(name, "dyn:") {
+        let symbol = bridge_kir_trait_symbol(module, build_tail(name, 4))
+        if kir_decl_slot(module, symbol) >= 0 {
+            return kir_intern_type(types, KirType { ..kir_type(KIR_T_DYN), symbol: symbol })
+        }
     }
     if str_starts_with(name, "opt:") {
         let item = bridge_kir_type(module, build_tail(name, 4))
@@ -54,9 +64,14 @@ fn bridge_kir_record_declare(module: KirModule, form: SnapshotForm) -> bool {
 }
 
 fn bridge_kir_record_define(module: KirModule, form: SnapshotForm) -> bool {
-    let record = bridge_kir_record_type(module, body_token(form, 1))
-    let mut i = 2
-    while i < svec_len(form.tokens) {
+    let mut record = bridge_kir_record_type(module, body_token(form, 1))
+    if body_token(form, 0) == "STRUCT_C" { record.layout.repr = KIR_REPR_C }
+    let bracketed = body_token(form, 2) == "["
+    let count = svec_len(form.tokens)
+    let end = if bracketed { count - 1 } else { count }
+    if bracketed && body_token(form, end) != "]" { return false }
+    let mut i = if bracketed { 3 } else { 2 }
+    while i < end {
         let field = body_token(form, i)
         let colon = build_find_byte(field, 58, 0)
         if colon <= 0 || colon == str_len(field) { return false }
@@ -66,6 +81,44 @@ fn bridge_kir_record_define(module: KirModule, form: SnapshotForm) -> bool {
         i += 1
     }
     return kir_define_type(module.types, kir_type_identity(record), record)
+}
+
+fn bridge_kir_trait_define(module: KirModule, form: SnapshotForm) -> bool {
+    let name = body_token(form, 1)
+    let slot = kir_decl_slot(module, bridge_kir_trait_symbol(module, name))
+    let methods = module.declarations.index_get(slot).methods
+    let bracketed = body_token(form, 2) == "["
+    let count = svec_len(form.tokens)
+    let end = if bracketed { count - 1 } else { count }
+    if bracketed && body_token(form, end) != "]" { return false }
+    let mut i = if bracketed { 3 } else { 2 }
+    while i < end {
+        let method = body_token(form, i)
+        let open = i + 1
+        if !kir_valid_name(method) || body_token(form, open) != "(" { return false }
+        let close = body_next(form, open) - 1
+        let result = body_token(form, close + 1)
+        if close + 1 >= end || !str_starts_with(result, "->") { return false }
+        let mut signature = kir_signature()
+        signature.result = bridge_kir_type(module, build_tail(result, 2))
+        if signature.result.key == "" { return false }
+        if close != open + 1 {
+            if close != open + 2 { return false }
+            let text = body_token(form, open + 1)
+            if str_at(text, str_len(text) - 1) == 44 { return false }
+            let params = build_strings(text, 44)
+            let mut j = 0
+            while j < svec_len(params) {
+                let ty = bridge_kir_type(module, svec_get(params, j))
+                if !kir_value_type(module.types, ty) { return false }
+                signature.params.push(ty)
+                j += 1
+            }
+        }
+        methods.push(KirMethod { name: method, signature: signature })
+        i = close + 2
+    }
+    return true
 }
 
 fn bridge_kir_symbol(module: KirModule, name: String) -> SymbolId {
@@ -816,6 +869,7 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
     if !bridge_kir_builtin(module, "println", "str") || !bridge_kir_builtin(module, "print_str", "str") ||
         !bridge_kir_builtin(module, "print_i64", "i64") { return None }
     let records = Vec[SnapshotForm].new()
+    let traits = Vec[SnapshotForm].new()
     let functions = Vec[BridgeKirFunction].new()
     let function_headers = ivec_new()
     let function_ends = ivec_new()
@@ -827,10 +881,20 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
         let first = i + 1
         i += 1
         if line == "" || str_starts_with(line, ";") { continue }
-        if str_starts_with(line, "STRUCT ") {
+        if str_starts_with(line, "STRUCT ") || str_starts_with(line, "STRUCT_C ") {
             let record = snapshot_form(line)
             if !bridge_kir_record_declare(module, record) { return None }
             records.push(record)
+            continue
+        }
+        if str_starts_with(line, "TRAIT ") {
+            let form = snapshot_form(line)
+            let name = body_token(form, 1)
+            if !form.valid || !kir_valid_name(name) ||
+                !kir_add_decl(module, kir_decl(bridge_kir_trait_symbol(module, name), name, KIR_DECL_TRAIT)) {
+                return None
+            }
+            traits.push(form)
             continue
         }
         if str_starts_with(line, "ATTR struct ") {
@@ -864,6 +928,11 @@ fn bridge_verify_native_kir(kir: String, target: KirTarget, executable: bool) ->
     i = 0
     while i < records.len() {
         if !bridge_kir_record_define(module, records.index_get(i)) { return None }
+        i += 1
+    }
+    i = 0
+    while i < traits.len() {
+        if !bridge_kir_trait_define(module, traits.index_get(i)) { return None }
         i += 1
     }
     i = 0
