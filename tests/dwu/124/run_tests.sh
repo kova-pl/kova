@@ -73,6 +73,7 @@ export KEEL_GLOBAL_CACHE_DIR="$BUILD_TMP/global-cache"
 "$KEELC" fmt --check \
     std/rpc/core/core.keel \
     std/rpc/core/frame.keel \
+    std/rpc/core/reply_io.keel \
     std/rpc/core/session.keel \
     tests/dwu/124/rpc_core_test.keel
 "$KEELC" check std/rpc/core/core.keel

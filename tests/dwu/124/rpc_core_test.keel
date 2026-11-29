@@ -7,6 +7,12 @@ import std.io.{Reactor}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.net.tcp_halves.{TcpHalves}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.rpc.core.reply_io.{
+    RpcFirstWriteError,
+    RpcReplyProbeError,
+    rpc_probe_reply_write,
+    rpc_write_reply_start,
+}
 import std.rpc.core.{
     Frame,
     FrameDecoder,
@@ -917,6 +923,49 @@ fn blocking_reply(payload: Bytes, size: i64) -> Result[Bytes, RpcError] {
     return Ok(payload)
 }
 
+fn test_reply_write_after_wake(wake_ns: i64) -> void {
+    let deadline_ns = 100
+    let clock = Mutex[i64].create(1)
+    defer clock.destroy()
+    let probes = Mutex[i64].create(0)
+    defer probes.destroy()
+    let data = bytes_of("reply")
+    defer data.destroy()
+    // Deliver readiness after a would-block result at a controlled instant.
+    let write = rpc_write_reply_start(
+        0,
+        data,
+        deadline_ns,
+        move || -> i64 { return clock.get() },
+        move |_fd: i64, _data: *mut u8, length: i64| -> Result[i64, RpcReplyProbeError] {
+            let attempt = probes.update(|n| { return n + 1 })
+            if attempt == 1 { return Err(RpcReplyProbeError.WouldBlock) }
+            return Ok(length)
+        },
+        move |_fd: i64, until_ns: i64| -> Result[void, RpcFirstWriteError] {
+            require("writable wait uses the original absolute deadline", until_ns == deadline_ns)
+            let _ = clock.update(|_| { return wake_ns })
+            return Ok(void)
+        },
+    )
+    require("writable wait delivers readiness", clock.get() == wake_ns)
+    if wake_ns >= deadline_ns {
+        require("readiness at or after the deadline leaves the reply unwritten",
+            probes.get() == 1 && match write {
+                Err(RpcFirstWriteError.Deadline) => true,
+                _ => false,
+            },
+        )
+    } else {
+        require("readiness before the deadline permits a new send",
+            probes.get() == 2 && match write {
+                Ok(count) => count == data.len(),
+                _ => false,
+            },
+        )
+    }
+}
+
 fn test_queued_server_reply_expires() -> Result[void, RpcError] {
     let (mut raw, stream) = try loopback_pair()
     defer raw.close()
@@ -1167,6 +1216,43 @@ fn test_caller_cancellation() -> void {
     require("cancellation removes client waiter", client.inflight_count() == 0)
     require("cancellation sends a cancel frame", wait_server_canceled(server, 1, 1000))
     require("canceled handler slot drains promptly", wait_server_active(server, 0, 500))
+}
+
+fn test_permanent_reply_write_does_not_retry() -> Result[void, RpcError] {
+    let (mut raw, mut stream) = try loopback_pair()
+    defer raw.close()
+    defer stream.close()
+    require("half-close the reply socket before writing", unsafe { shutdown(stream.fd, 1) } == 0)
+    let clock = Mutex[i64].create(1)
+    defer clock.destroy()
+    let probes = Mutex[i64].create(0)
+    defer probes.destroy()
+    let data = bytes_of("reply")
+    defer data.destroy()
+    let write = rpc_write_reply_start(
+        stream.fd,
+        data,
+        10000000,
+        move || -> i64 { return clock.get() },
+        move |fd: i64, pointer: *mut u8, length: i64| -> Result[i64, RpcReplyProbeError] {
+            let _ = probes.update(|n| { return n + 1 })
+            let result = rpc_probe_reply_write(fd, pointer, length)
+            // Model descheduling for longer than the former 1 ms poll interval.
+            let _ = clock.update(|_| { return 2000000 })
+            return result
+        },
+        |_fd: i64, _until_ns: i64| -> Result[void, RpcFirstWriteError] {
+            require("permanent socket errors never start a writable wait", false)
+            return Err(RpcFirstWriteError.Failed)
+        },
+    )
+    require("permanent reply write failure returns after the first probe",
+        probes.get() == 1 && match write {
+            Err(RpcFirstWriteError.Failed) => true,
+            _ => false,
+        },
+    )
+    return Ok(void)
 }
 
 fn test_permanent_write_failure_closes_transport() -> Result[void, RpcError] {
@@ -1624,10 +1710,16 @@ fn main() {
     }
     test_deadline_with_stalled_writer()
     test_timer_cleanup_on_scope_cancel() catch |_| { require("canceled timer fixture", false) }
+    test_reply_write_after_wake(99)
+    test_reply_write_after_wake(100)
+    test_reply_write_after_wake(101)
     test_queued_server_reply_expires() catch |_| { require(
         "queued server deadline fixture",
         false,
     ) }
+    test_permanent_reply_write_does_not_retry() catch |_| {
+        require("permanent reply non-retry fixture", false)
+    }
     test_permanent_write_failure_closes_transport() catch |_| {
         require("permanent write failure fixture", false)
     }
