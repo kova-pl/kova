@@ -1,6 +1,6 @@
 import std.err.{AnyError}
 import std.sync.{Channel, SyncErr}
-import std.task.{TaskMgr, TaskScope, scope, scope_result, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, scope, scope_result, with_cancel_shield}
 
 test "settled siblings complete and preserve every cause" {
     let before = AnyError.live_count()
@@ -66,6 +66,45 @@ test "try failure cancels an admitted sibling" {
         },
     };
     assert_eq(observed.try_recv() orelse -1, 1)
+    assert_eq(AnyError.live_count(), before)
+}
+
+test "concurrent scope joins transfer the recorded error once" {
+    let before = AnyError.live_count()
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let children = TaskScope.create(manager, 0)
+    defer children.destroy()
+    children.spawn_settled(|| { return Err(AnyError.coded("CHILD", "child failed")) })
+        catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+
+    let ready = Channel.create(2)
+    defer ready.destroy()
+    let start = Channel.create(2)
+    defer start.destroy()
+    let results = Channel.create(2)
+    defer results.destroy()
+    for _ in 0..2 {
+        manager.spawn(move || {
+            ready.send(1) catch |_| { assert(false); return }
+            let _ = start.recv() catch |_| { assert(false); return }
+            match children.join_result() {
+                Ok(_) => { assert(false) },
+                Err(error) => {
+                    defer error.destroy()
+                    let recorded = error.has_code("CHILD")
+                    assert(recorded || error.has_code("TASK_FAILED"))
+                    results.send(if recorded { 1 } else { 0 }) catch |_| { assert(false) }
+                },
+            };
+        }) catch |_| { assert(false); return }
+    }
+    for _ in 0..2 { let _ = ready.recv() catch |_| { assert(false); return } }
+    for _ in 0..2 { start.send(1) catch |_| { assert(false); return } }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+    assert_eq((results.try_recv() orelse -10) + (results.try_recv() orelse -10), 1)
+    assert_eq(children.join(), 1)
     assert_eq(AnyError.live_count(), before)
 }
 

@@ -2285,6 +2285,7 @@ typedef struct {
     bool closing;
     bool canceled_child;
     bool failed_fast;
+    bool has_failure;
     int first_error;
     keel_cold_err_t first_failure;
     keel_cold_err_t last_failure;
@@ -2459,6 +2460,7 @@ void keel_vthread_scope_record_error(int64_t handle, int64_t error, bool fail_fa
     if (group->last_failure) keel_cold_err_link_cause(group->last_failure, error);
     else group->first_failure = error;
     group->last_failure = error;
+    group->has_failure = true;
     bool cancel = fail_fast && !group->failed_fast;
     if (cancel) {
         group->failed_fast = true;
@@ -2480,7 +2482,7 @@ int keel_vscope_join(keel_vscope_t* scope) {
         abort();
     }
     if (group->first_error) return group->first_error;
-    if (group->first_failure) return 1;
+    if (group->has_failure) return 1;
     if (group->canceled_child || keel_cancel_is_canceled(&group->cancel)) return -1;
     return 0;
 }
@@ -2489,11 +2491,13 @@ int64_t keel_vthread_scope_join_error(int64_t handle) {
     keel_vscope_t* scope = (keel_vscope_t*)(intptr_t)handle;
     int status = keel_vscope_join(scope);
     task_group_t* group = &scope->group;
+    keel_os_mutex_lock(&group->drain.gate);
     keel_cold_err_t first = group->first_failure;
+    keel_cold_err_t last = group->last_failure;
+    group->first_failure = group->last_failure = 0;
+    keel_os_mutex_unlock(&group->drain.gate);
     if (first) {
-        keel_cold_err_t error = first == group->last_failure ? first : keel_cold_err_group(first);
-        group->first_failure = group->last_failure = 0;
-        return error;
+        return first == last ? first : keel_cold_err_group(first);
     }
     if (status < 0) return keel_cold_err_new("TASK_CANCELED", "task scope canceled");
     if (status != 0) return keel_cold_err_new("TASK_FAILED", "task scope failed");
