@@ -165,3 +165,11 @@ KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_backend_inspect_kir_targe
 }
 
 KEEL_ISOLATED_ALIAS(keel_backend_inspect_kir_target)
+
+KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_dispatch_current_tool)(int64_t argc) {
+    (void)argc;
+    (void)keel_isolated_host_unavailable("host tool dispatch");
+    return 127;
+}
+
+KEEL_ISOLATED_ALIAS(keel_host_dispatch_current_tool)
