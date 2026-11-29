@@ -39,6 +39,8 @@ const SCENARIO_EXPIRE_AND_CANCEL: i64 = 7
 const SCENARIO_AMBIENT_CANCEL: i64 = 8
 const SCENARIO_EXPIRE_PROBE: i64 = 9
 const SCENARIO_RETURN_IMMEDIATE: i64 = 10
+const SCENARIO_ZERO_DEADLINE: i64 = 11
+const SCENARIO_DISABLED_PROBE: i64 = 12
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -103,6 +105,7 @@ fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
     }
 
     if scenario == SCENARIO_NORMAL {
+        require("normal has deadline", req.has_deadline)
         require("normal deadline", req.deadline_ns == req.now_ns() + 50)
         require("normal not expired", !req.expired())
         require("normal remaining", req.remaining_ns() == 50)
@@ -155,6 +158,18 @@ fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
             "expiry probe reason",
             req.canceled_reason() == Some(TIMEOUT_CANCEL_REASON),
         )
+    } else if scenario == SCENARIO_ZERO_DEADLINE {
+        require("zero deadline active", req.has_deadline)
+        require("zero deadline value", req.deadline_ns == 0)
+        require("zero deadline remaining", req.remaining_ns() == 50)
+        advance_clock(50)
+        require("zero deadline expired", req.expired())
+    } else if scenario == SCENARIO_DISABLED_PROBE {
+        require("disabled no deadline", !req.has_deadline)
+        require("disabled deadline value", req.deadline_ns == 0)
+        require("disabled not expired", !req.expired())
+        require("disabled remaining", req.remaining_ns() == 9223372036854775807)
+        advance_clock(50)
     }
     return Ok(HttpResponse.text(200, "handler-ok"))
 }
@@ -493,6 +508,26 @@ fn test_handler_outcomes() -> void {
     require("handler outcomes cleanup", cleanups.get() == 2)
 }
 
+fn test_zero_deadline_active() -> void {
+    let clock = ManualClock.create(-50)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let outcome = run_scenario(
+        middleware, clock, caller, SCENARIO_ZERO_DEADLINE, invocations, cleanups,
+    )
+    expect_timeout(outcome)
+    require("zero deadline reached", clock.now_ns() == 0)
+    require("zero deadline invoked", invocations.get() == 1)
+    require("zero deadline cleanup", cleanups.get() == 1)
+}
+
 fn test_disabled_and_overflow() -> void {
     let clock = ManualClock.create(100)
     defer clock.destroy()
@@ -505,15 +540,15 @@ fn test_disabled_and_overflow() -> void {
     defer cleanups.destroy()
 
     let disabled = run_scenario(
-        middleware, clock, caller, SCENARIO_ADVANCE_OK, invocations, cleanups,
+        middleware, clock, caller, SCENARIO_DISABLED_PROBE, invocations, cleanups,
     )
     expect_completed(disabled, 200, "handler-ok")
     require("disabled advances clock", clock.now_ns() == 150)
 
     let config = TimeoutConfig.with_clock(9223372036854775807, Clock.custom(manual_now))
-    require("deadline saturates", config.deadline_from(100) == 9223372036854775807)
+    require("deadline saturates", config.deadline_from(100) == Some(9223372036854775807))
     let zero = TimeoutConfig.with_clock(0, Clock.custom(manual_now))
-    require("zero deadline disables", zero.deadline_from(100) == 0)
+    require("zero deadline disables", zero.deadline_from(100) == None)
 }
 
 fn consume_outcome(outcome: TimeoutOutcome) -> void {
@@ -599,6 +634,7 @@ fn main() -> i64 {
     test_final_sample_precedes_cancellation()
     test_ambient_cancellation()
     test_handler_outcomes()
+    test_zero_deadline_active()
     test_disabled_and_overflow()
     test_repeated_lifecycle()
     println("DWU 100 timeout PASS")

@@ -46,14 +46,14 @@ impl TimeoutConfig {
         return self.clock
     }
 
-    pub fn deadline_from(self, now_ns: i64) -> i64 {
+    pub fn deadline_from(self, now_ns: i64) -> Option[i64] {
         if self.timeout_ns == 0 {
-            return 0
+            return None
         }
         if now_ns > 0 && self.timeout_ns > 9223372036854775807 - now_ns {
-            return 9223372036854775807
+            return Some(9223372036854775807)
         }
-        return now_ns + self.timeout_ns
+        return Some(now_ns + self.timeout_ns)
     }
 }
 
@@ -63,6 +63,7 @@ impl TimeoutConfig {
 pub struct TimeoutRequest {
     pub request: HttpRequest,
     pub deadline_ns: i64,
+    pub has_deadline: bool,
     clock: Clock,
     token: TimeoutToken,
     caller: TimeoutToken,
@@ -74,7 +75,7 @@ impl TimeoutRequest {
     }
 
     pub fn expired(self) -> bool {
-        if self.deadline_ns == 0 {
+        if !self.has_deadline {
             return false
         }
         if self.clock.now_ns() < self.deadline_ns {
@@ -85,7 +86,7 @@ impl TimeoutRequest {
     }
 
     pub fn remaining_ns(self) -> i64 {
-        if self.deadline_ns == 0 {
+        if !self.has_deadline {
             return 9223372036854775807
         }
         let remaining = self.deadline_ns - self.clock.now_ns()
@@ -230,13 +231,14 @@ impl TimeoutMiddleware {
         handler: TimeoutHandler,
     ) -> TimeoutOutcome {
         let now_ns = self.config.clock.now_ns()
-        return self.execute(request, deadline_ns, now_ns, caller, handler)
+        let deadline: Option[i64] = if deadline_ns == 0 { None } else { Some(deadline_ns) }
+        return self.execute(request, deadline, now_ns, caller, handler)
     }
 
     fn execute(
         self,
         request: HttpRequest,
-        deadline_ns: i64,
+        deadline: Option[i64],
         now_ns: i64,
         caller: TimeoutToken,
         handler: TimeoutHandler,
@@ -251,8 +253,9 @@ impl TimeoutMiddleware {
             return TimeoutOutcome.Canceled(AMBIENT_CANCEL_REASON)
         }
 
-        let active = deadline_ns != 0
-        if active && now_ns >= deadline_ns {
+        let has_deadline = deadline != None
+        let deadline_ns = deadline orelse 0
+        if has_deadline && now_ns >= deadline_ns {
             let _ = token.cancel(TIMEOUT_CANCEL_REASON)
             return TimeoutOutcome.TimedOut(timeout_response())
         }
@@ -260,6 +263,7 @@ impl TimeoutMiddleware {
         let deadline_request = TimeoutRequest {
             request: request,
             deadline_ns: deadline_ns,
+            has_deadline: has_deadline,
             clock: self.config.clock,
             token: token,
             caller: caller,
@@ -268,7 +272,7 @@ impl TimeoutMiddleware {
 
         // Sample the deadline before the final cancellation reads. A caller
         // cancellation observed at or before this sample takes precedence.
-        let mut timed_out = active && self.config.clock.now_ns() >= deadline_ns
+        let mut timed_out = has_deadline && self.config.clock.now_ns() >= deadline_ns
         let mut cancel_reason = caller.canceled_reason()
         if cancel_reason == None && is_canceled() {
             cancel_reason = Some(AMBIENT_CANCEL_REASON)

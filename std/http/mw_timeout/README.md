@@ -43,9 +43,12 @@ match outcome {
 - `TimeoutMiddleware.handle(request, handler)` creates a per-request caller
   token. `handle_cancelable(...)` accepts an existing token.
 - `TimeoutMiddleware.handle_at(...)` accepts an absolute deadline, which makes
-  already-expired requests directly testable.
-- A handler receives `TimeoutRequest` with the absolute `deadline_ns`, an
-  `expired()` probe, and the scope's sticky cancellation token.
+  already-expired requests directly testable. Zero retains its documented
+  disabled-deadline meaning.
+- `TimeoutConfig.deadline_from(now)` returns `None` when disabled and
+  `Some(deadline)` otherwise, so a valid computed deadline of zero stays active.
+- A handler receives `TimeoutRequest` with `has_deadline` and `deadline_ns`,
+  an `expired()` probe, and the scope's sticky cancellation token.
 - The clock is sampled on entry and after handler cleanup. A response produced
   at or after the deadline is discarded and replaced by a `504 Gateway Timeout`.
 - Caller and ambient cancellation take precedence over timeout completion.

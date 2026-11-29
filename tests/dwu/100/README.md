@@ -20,6 +20,7 @@ the acceptance program in regular and `--sanitize=mem` modes.
 - sticky/idempotent token publication, explicit `HttpErr.TimedOut`, and
   ordinary handler errors;
 - disabled deadlines plus deadline-overflow saturation;
+- an active deadline whose computed absolute timestamp is exactly zero;
 - repeated normal, timeout, error, self-cancel, and caller-cancel rounds with
   zero live-byte and live-handle growth.
 
