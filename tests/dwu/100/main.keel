@@ -1,0 +1,462 @@
+//! DWU w5-100 acceptance corpus for deterministic HTTP timeout middleware.
+
+package tests.dwu_100
+
+import std.http.mw_timeout.{
+    Clock,
+    TIMEOUT_STATUS,
+    TimeoutConfig,
+    TimeoutMiddleware,
+    TimeoutOutcome,
+    TimeoutRequest,
+    TimeoutToken,
+}
+import std.http.{HttpErr, HttpRequest, HttpResponse}
+import std.sync.{Mutex}
+import std.testing.{ManualClock}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+const TEST_CLOCK: Key[ManualClock] = Key[ManualClock] {}
+const SCENARIO: Key[i64] = Key[i64] {}
+const INVOCATIONS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
+const CLEANUPS: Key[Mutex[i64]] = Key[Mutex[i64]] {}
+const CALLER: Key[TimeoutToken] = Key[TimeoutToken] {}
+
+const SCENARIO_NORMAL: i64 = 0
+const SCENARIO_ADVANCE_OK: i64 = 1
+const SCENARIO_ADVANCE_ERROR: i64 = 2
+const SCENARIO_REPORT_TIMEOUT: i64 = 3
+const SCENARIO_REPORT_ERROR: i64 = 4
+const SCENARIO_SELF_CANCEL: i64 = 5
+const SCENARIO_CALLER_CANCEL: i64 = 6
+const SCENARIO_EXPIRE_AND_CANCEL: i64 = 7
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        eprintln("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn manual_now() -> i64 {
+    if let Some(clock) = context.get(TEST_CLOCK) {
+        return clock.now_ns()
+    }
+    return 0
+}
+
+fn advance_clock(delta_ns: i64) -> void {
+    if let Some(clock) = context.get(TEST_CLOCK) {
+        let _ = clock.advance(delta_ns)
+    }
+}
+
+fn bump_invocations() -> void {
+    if let Some(cell) = context.get(INVOCATIONS) {
+        cell.set(cell.get() + 1)
+    }
+}
+
+fn bump_cleanup() -> void {
+    if let Some(cell) = context.get(CLEANUPS) {
+        cell.set(cell.get() + 1)
+    }
+}
+
+fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
+    bump_invocations()
+    defer { bump_cleanup() }
+
+    let scenario = context.get(SCENARIO) orelse SCENARIO_NORMAL
+    if scenario == SCENARIO_NORMAL {
+        require("normal deadline", req.deadline_ns == req.now_ns() + 50)
+        require("normal not expired", !req.expired())
+        require("normal remaining", req.remaining_ns() == 50)
+    } else if scenario == SCENARIO_ADVANCE_OK {
+        advance_clock(50)
+    } else if scenario == SCENARIO_ADVANCE_ERROR {
+        advance_clock(50)
+        return Err(HttpErr.Malformed)
+    } else if scenario == SCENARIO_REPORT_TIMEOUT {
+        return Err(HttpErr.TimedOut)
+    } else if scenario == SCENARIO_REPORT_ERROR {
+        return Err(HttpErr.Malformed)
+    } else if scenario == SCENARIO_SELF_CANCEL {
+        let _ = req.cancel(23)
+    } else if scenario == SCENARIO_CALLER_CANCEL {
+        if let Some(caller) = context.get(CALLER) {
+            let _ = caller.cancel(55)
+        }
+    } else if scenario == SCENARIO_EXPIRE_AND_CANCEL {
+        advance_clock(50)
+        if let Some(caller) = context.get(CALLER) {
+            let _ = caller.cancel(55)
+        }
+    }
+    return Ok(HttpResponse.text(200, "handler-ok"))
+}
+
+fn request(path: String) -> HttpRequest {
+    return HttpRequest { method: "GET", path: path, query: "", headers: "", body: "" }
+}
+
+fn run_scenario(
+    middleware: TimeoutMiddleware,
+    clock: ManualClock,
+    caller: TimeoutToken,
+    scenario: i64,
+    invocations: Mutex[i64],
+    cleanups: Mutex[i64],
+) -> TimeoutOutcome {
+    return with (
+        TEST_CLOCK: clock,
+        SCENARIO: scenario,
+        INVOCATIONS: invocations,
+        CLEANUPS: cleanups,
+        CALLER: caller,
+    ) {
+        middleware.handle_cancelable(request("/timeout"), caller, scenario_handler)
+    }
+}
+
+fn run_at_deadline(
+    middleware: TimeoutMiddleware,
+    clock: ManualClock,
+    caller: TimeoutToken,
+    deadline_ns: i64,
+    scenario: i64,
+    invocations: Mutex[i64],
+    cleanups: Mutex[i64],
+) -> TimeoutOutcome {
+    return with (
+        TEST_CLOCK: clock,
+        SCENARIO: scenario,
+        INVOCATIONS: invocations,
+        CLEANUPS: cleanups,
+        CALLER: caller,
+    ) {
+        middleware.handle_at(request("/absolute"), deadline_ns, caller, scenario_handler)
+    }
+}
+
+fn expect_completed(outcome: TimeoutOutcome, status: i64, body: String) -> void {
+    match outcome {
+        TimeoutOutcome.Completed(response) => {
+            require("completed status", response.status == status)
+            require("completed body", response.body == body)
+        },
+        _ => {
+            require("completed outcome", false)
+        },
+    }
+}
+
+fn expect_timeout(outcome: TimeoutOutcome) -> void {
+    match outcome {
+        TimeoutOutcome.TimedOut(response) => {
+            require("timeout status", response.status == TIMEOUT_STATUS)
+            require("timeout body", response.body == "Gateway Timeout")
+        },
+        _ => {
+            require("timeout outcome", false)
+        },
+    }
+}
+
+fn expect_canceled(outcome: TimeoutOutcome, reason: i64) -> void {
+    match outcome {
+        TimeoutOutcome.Canceled(actual) => {
+            require("cancel reason", actual == reason)
+        },
+        _ => {
+            require("cancel outcome", false)
+        },
+    }
+}
+
+fn expect_error(outcome: TimeoutOutcome, expected: HttpErr) -> void {
+    match outcome {
+        TimeoutOutcome.HandlerFailed(error) => {
+            let matches = match error {
+                HttpErr.Malformed => match expected {
+                    HttpErr.Malformed => true,
+                    _ => false,
+                },
+                HttpErr.TimedOut => match expected {
+                    HttpErr.TimedOut => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            require("handler error", matches)
+        },
+        _ => {
+            require("handler error outcome", false)
+        },
+    }
+}
+
+fn test_token_semantics() -> void {
+    let token = TimeoutToken.create()
+    require("token starts open", !token.is_canceled() && token.canceled_reason() == None)
+    require("token first cancel", token.cancel(0))
+    require("token reason zero", token.canceled_reason() == Some(0) && token.reason() == 0)
+    require("token sticky", !token.cancel(7) && token.reason() == 0)
+    token.destroy()
+
+    let second = TimeoutToken.create()
+    require("token default cancel", second.cancel_default())
+    require("token default reason", second.canceled_reason() == Some(0))
+    second.destroy()
+}
+
+fn test_completion_before_deadline() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let outcome = run_scenario(
+        middleware, clock, caller, SCENARIO_NORMAL, invocations, cleanups,
+    )
+    expect_completed(outcome, 200, "handler-ok")
+    require("normal invoked once", invocations.get() == 1)
+    require("normal cleanup once", cleanups.get() == 1)
+    require("normal clock unchanged", clock.now_ns() == 100)
+    require("normal caller open", !caller.is_canceled())
+}
+
+fn test_deadline_expiry() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let at_deadline = run_scenario(
+        middleware, clock, caller, SCENARIO_ADVANCE_OK, invocations, cleanups,
+    )
+    expect_timeout(at_deadline)
+    require("deadline invoked once", invocations.get() == 1)
+    require("deadline cleanup once", cleanups.get() == 1)
+    require("deadline boundary", clock.now_ns() == 150)
+    require("deadline caller remains open", !caller.is_canceled())
+
+    let late_error = run_scenario(
+        middleware, clock, caller, SCENARIO_ADVANCE_ERROR, invocations, cleanups,
+    )
+    expect_timeout(late_error)
+    require("late error invoked", invocations.get() == 2)
+    require("late error cleanup", cleanups.get() == 2)
+}
+
+fn test_already_expired() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let expired = run_at_deadline(
+        middleware, clock, caller, 100, SCENARIO_NORMAL, invocations, cleanups,
+    )
+    expect_timeout(expired)
+    require("expired handler skipped", invocations.get() == 0)
+    require("expired handler cleanup skipped", cleanups.get() == 0)
+}
+
+fn test_cancellation() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let pre_canceled = TimeoutToken.create()
+    defer pre_canceled.destroy()
+    require("pre cancel wins", pre_canceled.cancel(77))
+    let rejected = run_scenario(
+        middleware, clock, pre_canceled, SCENARIO_NORMAL, invocations, cleanups,
+    )
+    expect_canceled(rejected, 77)
+    require("pre-canceled handler skipped", invocations.get() == 0)
+    require("pre-canceled cleanup skipped", cleanups.get() == 0)
+
+    let during = TimeoutToken.create()
+    defer during.destroy()
+    let canceled_during = run_scenario(
+        middleware, clock, during, SCENARIO_CALLER_CANCEL, invocations, cleanups,
+    )
+    expect_canceled(canceled_during, 55)
+    require("during handler invoked", invocations.get() == 1)
+    require("during handler cleanup", cleanups.get() == 1)
+
+    let precedence = TimeoutToken.create()
+    defer precedence.destroy()
+    let caller_wins = run_scenario(
+        middleware, clock, precedence, SCENARIO_EXPIRE_AND_CANCEL, invocations, cleanups,
+    )
+    expect_canceled(caller_wins, 55)
+    require("caller precedence invoked", invocations.get() == 2)
+    require("caller precedence cleanup", cleanups.get() == 2)
+
+    let self = TimeoutToken.create()
+    defer self.destroy()
+    let self_canceled = run_scenario(
+        middleware, clock, self, SCENARIO_SELF_CANCEL, invocations, cleanups,
+    )
+    expect_canceled(self_canceled, 23)
+    require("self cancel invoked", invocations.get() == 3)
+    require("self cancel cleanup", cleanups.get() == 3)
+}
+
+fn test_handler_outcomes() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let reported_timeout = run_scenario(
+        middleware, clock, caller, SCENARIO_REPORT_TIMEOUT, invocations, cleanups,
+    )
+    expect_timeout(reported_timeout)
+
+    let reported_error = run_scenario(
+        middleware, clock, caller, SCENARIO_REPORT_ERROR, invocations, cleanups,
+    )
+    expect_error(reported_error, HttpErr.Malformed)
+    require("handler outcomes invoked", invocations.get() == 2)
+    require("handler outcomes cleanup", cleanups.get() == 2)
+}
+
+fn test_disabled_and_overflow() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(0, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    let disabled = run_scenario(
+        middleware, clock, caller, SCENARIO_ADVANCE_OK, invocations, cleanups,
+    )
+    expect_completed(disabled, 200, "handler-ok")
+    require("disabled advances clock", clock.now_ns() == 150)
+
+    let config = TimeoutConfig.with_clock(9223372036854775807, Clock.custom(manual_now))
+    require("deadline saturates", config.deadline_from(100) == 9223372036854775807)
+    let zero = TimeoutConfig.with_clock(0, Clock.custom(manual_now))
+    require("zero deadline disables", zero.deadline_from(100) == 0)
+}
+
+fn consume_outcome(outcome: TimeoutOutcome) -> void {
+    match outcome {
+        TimeoutOutcome.Completed(response) => {
+            require("lifecycle completion", response.status == 200)
+        },
+        TimeoutOutcome.TimedOut(response) => {
+            require("lifecycle timeout", response.status == TIMEOUT_STATUS)
+        },
+        TimeoutOutcome.HandlerFailed(error) => {
+            let malformed = match error {
+                HttpErr.Malformed => true,
+                _ => false,
+            }
+            require("lifecycle handler error", malformed)
+        },
+        TimeoutOutcome.Canceled(reason) => {
+            require("lifecycle cancellation", reason == 23)
+        },
+    }
+}
+
+fn test_repeated_lifecycle() -> void {
+    let clock = ManualClock.create(100)
+    defer clock.destroy()
+    let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+    let caller = TimeoutToken.create()
+    defer caller.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    consume_outcome(run_scenario(
+        middleware, clock, caller, SCENARIO_NORMAL, invocations, cleanups,
+    ))
+    consume_outcome(run_scenario(
+        middleware, clock, caller, SCENARIO_ADVANCE_OK, invocations, cleanups,
+    ))
+    consume_outcome(run_scenario(
+        middleware, clock, caller, SCENARIO_REPORT_ERROR, invocations, cleanups,
+    ))
+    consume_outcome(run_scenario(
+        middleware, clock, caller, SCENARIO_SELF_CANCEL, invocations, cleanups,
+    ))
+
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+    let mut round = 0
+    while round < 32 {
+        let scenario = match round % 4 {
+            0 => SCENARIO_NORMAL,
+            1 => SCENARIO_ADVANCE_OK,
+            2 => SCENARIO_REPORT_ERROR,
+            _ => SCENARIO_SELF_CANCEL,
+        }
+        consume_outcome(run_scenario(
+            middleware, clock, caller, scenario, invocations, cleanups,
+        ))
+
+        let rejected = TimeoutToken.create()
+        require("lifecycle prepare cancel", rejected.cancel(round))
+        expect_canceled(
+            middleware.handle_cancelable(request("/canceled"), rejected, scenario_handler),
+            round,
+        )
+        rejected.destroy()
+        round += 1
+    }
+    require("lifecycle live bytes", unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
+    require("lifecycle live handles", unsafe { keel_rt_audit_live_handles() } == baseline_handles)
+    require("lifecycle invocation count", invocations.get() == 36)
+    require("lifecycle cleanup count", cleanups.get() == 36)
+}
+
+fn main() -> i64 {
+    test_token_semantics()
+    test_completion_before_deadline()
+    test_deadline_expiry()
+    test_already_expired()
+    test_cancellation()
+    test_handler_outcomes()
+    test_disabled_and_overflow()
+    test_repeated_lifecycle()
+    println("DWU 100 timeout PASS")
+    return 0
+}
