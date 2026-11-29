@@ -2484,9 +2484,42 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
     return ""
 }
 
+fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: String,
+                              target: i64) -> String {
+    let source = type_component(st, ty, 1)
+    let binding = new_temporary(st)
+    let original = "(var " ++ binding ++ ")"
+    flow_value_use(st, pos, receiver, ty, 9)
+    let success = flow_split(st, "")
+    let converted = if source == target { original } else {
+        cold_error_conversion(st, pos, target, source, original)
+    }
+    if converted == "" {
+        report_error_at(st, pos, "E0205", "cannot add AnyError context to " ++ type_name(st, source))
+    }
+
+    // Reuse AnyError method resolution and keep argument evaluation on the
+    // Err branch, including preludes from nested expressions.
+    set_pos(st, pos)
+    let inline_mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let capture = begin_capture(st)
+    let enriched = parse_method_call_with_type_parameter(st, target, converted, true, -1, source != target)
+    let prelude = end_capture(st, capture)
+    write_state_cell(st.inline_mode, inline_mode)
+    flow_join(st, success)
+    return map_result_error(st, ty, target, receiver, binding, enriched, prelude)
+}
+
 fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let ok: i64 = type_component(st, ty, 0)
     let err: i64 = type_component(st, ty, 1)
+    if str_eq(name, "context") || str_eq(name, "context_coded") || str_eq(name, "with_field") {
+        let any_error = lookup_aggregate(st, "AnyError")
+        if declaration_in_package(st, any_error, "std.err", "AnyError") {
+            return parse_result_error_context(st, pos, ty, receiver, any_error)
+        }
+    }
     let known: bool = str_eq(name, "is_ok") || str_eq(name, "is_err") || str_eq(name, "unwrap_or")
     if known { flow_value_use(st, pos, receiver, ty, 9) }
     let ok_arm: String = "ok:_:" ++ ty_to_kir(st, ok)
@@ -2587,11 +2620,11 @@ fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, na
 }
 
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
-    return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1)
+    return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1, false)
 }
 
 fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter: i64) -> String {
-    return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter)
+    return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter, false)
 }
 
 // Only the scalar survives lowering. Package and source coordinates are
@@ -2614,7 +2647,7 @@ fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
 }
 
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
-                                         instance: bool, type_parameter: i64) -> String {
+                                         instance: bool, type_parameter: i64, defer_receiver: bool) -> String {
     let pos: i64 = cur_pos(st)
     let projection = if instance { read_state_cell(st.projection_place) } else { 0 }
     let name: String = peek_text(st)
@@ -2818,11 +2851,28 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         declaration_in_package(st, owner, "std.err", "AnyError") {
         lookup_fn(st, method_name(st, owner, "__with_field"))
     } else { -1 }
-    let args: String = if opaque_field < 0 {
-        parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    let moves = ivec_get(st.fn_moves, id)
+    let effect_param = effect_parameter_index(st, id)
+    let args: String = if opaque_field < 0 && !defer_receiver {
+        parse_effect_arguments(st, pos, name, params, moves, operands, effect_param)
     } else {
-        let count = collect_effect_arguments(st, name, params, ivec_get(st.fn_moves, id), operands, false, -1, true)
+        let count = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, opaque_field >= 0)
         check_call_arity(st, pos, name, ivec_len(params), count)
+        if defer_receiver {
+            // Context expressions can return or trap. Evaluate them before
+            // materializing the implicit AnyError in the receiver.
+            let values = ivec_get(operands, 0)
+            let preludes = ivec_get(operands, 1)
+            let types = ivec_get(operands, 2)
+            let mut i = 1
+            while i < count {
+                emit_statements(st, svec_get(preludes, i))
+                svec_set(preludes, i, "")
+                let value = temporary_value(st, ivec_get(types, i), svec_get(values, i))
+                svec_set(values, i, value)
+                i += 1
+            }
+        }
         emit_arguments(st, operands)
     }
     write_state_cell(st.receiver_loans, previous)
@@ -3426,28 +3476,31 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
     return "(enum " ++ aggregate_name(st, target) ++ " " ++ variant ++ " " ++ i64_text(selected) ++ " " ++ binding ++ ")"
 }
 
-fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
-    let ok: i64 = type_component(st, ty, 0)
-    let err: i64 = type_component(st, ty, 1)
-    let err_name: String = new_temporary(st)
-    let conversion: String = try_error_conversion(st, pos, target, err, "(var " ++ err_name ++ ")")
-    if str_eq(conversion, "") {
-        let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
-        set_last_ty(st, ty)
-        return operand
-    }
-    let converted: i64 = result_type(st, pos, ok, target)
-    let shape: String = ty_to_kir(st, converted)
-    let mut ok_name: String = "_"
-    let mut ok_value: String = "(void)"
-    if ok != 3 {
-        ok_name = new_temporary(st)
-        ok_value = "(var " ++ ok_name ++ ")"
-    }
+fn map_result_error(st: CompilerState, ty: i64, target: i64, operand: String,
+                    err_name: String, conversion: String, prelude: String) -> String {
+    let ok = type_component(st, ty, 0)
+    let err = type_component(st, ty, 1)
+    let converted = result_type(st, cur_pos(st), ok, target)
+    let shape = ty_to_kir(st, converted)
+    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
+    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " ++ ok_name ++ ")" }
+    let error = kir_branch(prelude, "(wrap err " ++ shape ++ " " ++ conversion ++ ")")
     set_last_ty(st, converted)
     return "(match_expr " ++ shape ++ " " ++ operand ++
         " (arm ok:" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " (wrap ok " ++ shape ++ " " ++ ok_value ++ "))" ++
-        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " (wrap err " ++ shape ++ " " ++ conversion ++ ")))"
+        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " " ++ error ++ "))"
+}
+
+fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
+    let err = type_component(st, ty, 1)
+    let err_name = new_temporary(st)
+    let conversion = try_error_conversion(st, pos, target, err, "(var " ++ err_name ++ ")")
+    if conversion == "" {
+        let _ok = require_type(st, pos, target, err, "`try` propagation")
+        set_last_ty(st, ty)
+        return operand
+    }
+    return map_result_error(st, ty, target, operand, err_name, conversion, "")
 }
 
 fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {

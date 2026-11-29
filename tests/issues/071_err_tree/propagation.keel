@@ -17,7 +17,46 @@ fn validate() -> Result[i64, AnyError] {
     })
 }
 
+fn unexpected_context() -> String {
+    assert_msg(false, "evaluated context on success")
+    return "unexpected"
+}
+
+fn enriched(ok: bool) -> Result[i64, AnyError] {
+    if ok { return Ok(disk(ok).context(unexpected_context())?) }
+    return Ok(disk(ok).context_coded("LOAD", "load disk").with_field("disk", "primary")?)
+}
+
+fn missing_message() -> Result[String, AnyError] {
+    return Err(AnyError.coded("CONTEXT", "could not load context"))
+}
+
+fn interrupted_context() -> Result[i64, AnyError] {
+    return Ok(disk(false).context(missing_message()?)?)
+}
+
 fn main() -> void {
+    match interrupted_context() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(AnyError.live_count(), 1)
+            assert_eq(error.code() == "CONTEXT", true)
+        },
+        Ok(_) => { assert_msg(false, "expected message failure") },
+    }
+    match enriched(true) {
+        Ok(value) => { assert_eq(value, 42) },
+        Err(_) => { assert_msg(false, "unexpected contextual error") },
+    }
+    match enriched(false) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.depth(), 2)
+            assert_eq(error.root_code() == "DiskError", true)
+            assert_eq(contains(error.format_chain(), "[LOAD] load disk (disk=primary) @ "), true)
+        },
+        Ok(_) => { assert_msg(false, "expected context") },
+    }
     match load(true) {
         Ok(value) => { assert_eq(value, 42) },
         Err(_) => { assert_msg(false, "unexpected disk error") },
