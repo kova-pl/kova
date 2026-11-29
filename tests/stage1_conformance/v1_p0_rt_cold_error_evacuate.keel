@@ -1,33 +1,42 @@
 import std.bytes.{ByteBuffer, Bytes}
 import std.err.{AnyError}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, MutIsland}
+import std.text.{contains}
+
+fn decode_in_destination(bytes: ByteBuffer) -> Result[String, AnyError] {
+    let copied: ByteBuffer = match bytes.evacuate() {
+        Ok(value) => value,
+        Err(_) => { return Err(AnyError.msg("evacuate bytes")) },
+    }
+    return match copied.to_str() {
+        Ok(value) => Ok(value),
+        Err(_) => Err(AnyError.msg("decode bytes")),
+    }
+}
+
+fn materialize_in_scratch(destination: ArenaMgr, fail: bool) -> Result[String, AnyError] {
+    let text = "scratch-allocated " ++ "text longer than 23 bytes"
+    if fail {
+        let err = AnyError.coded("SCRATCH", text).with_field("phase", "decode")
+        return Err(err.context_coded("OUTER", "operation failed"))
+    }
+    let bytes: ByteBuffer = match Bytes.from_str(text) {
+        Ok(value) => value,
+        Err(_) => { return Err(AnyError.msg("source bytes")) },
+    }
+    return with (mem: destination) { decode_in_destination(bytes) }
+}
 
 fn produce(destination: ArenaMgr, fail: bool) -> Result[String, AnyError] {
-    let scratch = ArenaMgr.create(65536)
-    defer scratch.destroy()
-    with (mem: scratch) {
-        let text = "scratch-allocated " ++ "text longer than 23 bytes"
-        if fail {
-            let err = AnyError.coded("SCRATCH", text).with_field("phase", "decode")
-            return Err(err.context_coded("OUTER", "operation failed"))
-        }
-        let bytes: ByteBuffer = match Bytes.from_str(text) {
-            Ok(value) => value,
-            Err(_) => { return Err(AnyError.msg("source bytes")) },
-        }
-        with (mem: destination) {
-            let copied: ByteBuffer = match bytes.evacuate() {
-                Ok(value) => value,
-                Err(_) => { return Err(AnyError.msg("evacuate bytes")) },
-            }
-            let output = match copied.to_str() {
-                Ok(value) => value,
-                Err(_) => { return Err(AnyError.msg("decode bytes")) },
-            }
-            return Ok(output)
-        }
+    let scratch = MutIsland[i64].create(65536, 0)
+    let result = with (mem: destination) {
+        scratch.with_mut(|_: ref mut i64| -> Result[String, AnyError] {
+            let text = try materialize_in_scratch(destination, fail)
+            Ok(scratch.evacuate(text))
+        })
     }
-    return Err(AnyError.msg("unreachable"))
+    scratch.destroy()
+    return move result
 }
 
 fn main() -> i64 {
@@ -53,7 +62,11 @@ fn main() -> i64 {
             assert_msg(error.root_code() == "SCRATCH", "root code")
             assert_msg(error.root_message() == "scratch-allocated text longer than 23 bytes", "root message")
             assert_eq(error.depth(), 2)
-            println(error.format_chain())
+            let rendered = error.format_chain()
+            assert_msg(contains(rendered, "[OUTER] operation failed @ "), "outer frame")
+            assert_msg(contains(rendered, "\n  [SCRATCH] scratch-allocated text longer than 23 bytes (phase=decode) @ "),
+                "indented cause retained its scratch data")
+            println("cold error tree survives scratch destruction")
             error.destroy()
         },
     }

@@ -117,45 +117,134 @@ typedef struct cold_err_field {
 } cold_err_field_t;
 
 typedef struct cold_err_frame {
-    const struct cold_err_frame* next;
+    struct cold_err_frame* next;
+    int64_t step; /* Depth change to the next frame in preorder. */
     const cold_err_field_t* fields;
     const char* code;
     const char* message;
+    uint32_t site_id;
+    bool next_task_cause;
 } cold_err_frame_t;
 
 typedef struct cold_err_packet cold_err_packet_t;
 typedef struct {
     cold_err_packet_t* packet;
     int64_t depth;
+    int64_t last_leaf_depth;
+    const cold_err_frame_t* first_leaf;
+    cold_err_frame_t* last_leaf;
     cold_err_frame_t frame;
     const char* formatted;
+    const char* json;
+    int64_t cause_count;
+    keel_cold_err_t next_cause;
 } cold_err_view_t;
 
 struct cold_err_packet {
     cold_err_view_t root;
+    cold_err_packet_t* owner; /* The aggregate now owning this packet's blocks. */
     cold_err_block_t* blocks;
-    keel_cold_err_t causes;
-    keel_cold_err_t next_cause;
+    cold_err_block_t* tail;
+    int64_t pins;
+    bool aggregate_seen;
 };
+
+typedef struct cold_err_branch {
+    struct cold_err_branch* next;
+    cold_err_view_t view;
+    cold_err_frame_t descendants[];
+} cold_err_branch_t;
 
 static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
 }
 
-static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
-    cold_err_block_t* block = cold_err_alloc_block(size);
-    if (!block) {
-        keel_trap("cold error allocation failed");
-        return NULL;
+static cold_err_packet_t* cold_err_owner(cold_err_packet_t* packet) {
+    while (packet->owner) packet = packet->owner;
+    return packet;
+}
+
+#if !defined(KEEL_WASM_MINIMAL)
+static KEEL_RT_ATOMIC(uint64_t) cold_err_test_fail;
+static KEEL_RT_ATOMIC(int64_t) cold_err_test_failures;
+
+void keel_cold_err_test_fail_alloc(int64_t fail_after_allocs) {
+    keel_rt_atomic_store(&cold_err_test_failures, 0, memory_order_relaxed);
+    uint64_t state = fail_after_allocs < 0 ? 0 : (uint64_t)fail_after_allocs + 1;
+    keel_rt_atomic_store(&cold_err_test_fail, state, memory_order_release);
+}
+
+int64_t keel_cold_err_test_alloc_failures(void) {
+    return keel_rt_atomic_load(&cold_err_test_failures, memory_order_relaxed);
+}
+
+static bool cold_err_test_allow_alloc(void) {
+    uint64_t state = keel_rt_atomic_load(&cold_err_test_fail, memory_order_relaxed);
+    while (state > 0) {
+        if (keel_rt_atomic_cas_weak(&cold_err_test_fail, &state, state - 1,
+                                    memory_order_acq_rel, memory_order_relaxed)) {
+            if (state > 1) return true;
+            keel_rt_atomic_add(&cold_err_test_failures, 1, memory_order_relaxed);
+            return false;
+        }
     }
+    return true;
+}
+#endif
+
+KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right) {
+    return left && right && cold_err_owner(cold_err_view(left)->packet) == cold_err_owner(cold_err_view(right)->packet);
+}
+
+KEEL_WASM_ABI bool keel_cold_err_packet_pinned(keel_cold_err_t h) {
+    return h && cold_err_owner(cold_err_view(h)->packet)->pins > 0;
+}
+
+/* Pin the packet while a compiler enrichment guard owns the receiver. Every
+ * successful pin is paired with an unpin; the final unpin-and-destroy
+ * cleanup frees the packet exactly once. */
+KEEL_WASM_ABI bool keel_cold_err_pin_packet(keel_cold_err_t h) {
+    if (!h) return false;
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
+    if (packet->pins == INT64_MAX) return false;
+    ++packet->pins;
+    return true;
+}
+
+KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
+    if (!h) return;
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
+    if (packet->pins == 0) keel_rt_fatal_trap("cold error packet unpin underflow");
+    --packet->pins;
+}
+
+static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
+    if (packet) packet = cold_err_owner(packet);
+#if !defined(KEEL_WASM_MINIMAL)
+    if (!cold_err_test_allow_alloc()) return NULL;
+#endif
+    cold_err_block_t* block = cold_err_alloc_block(size);
+    if (!block) return NULL;
     cold_err_block_t* next = packet ? packet->blocks : NULL;
-    if (!packet) packet = (void*)block->data;
+    if (!packet) {
+        packet = (void*)block->data;
+        packet->owner = NULL;
+        packet->tail = block;
+        packet->pins = 0;
+        packet->aggregate_seen = false;
+    }
     block->next = next;
     packet->blocks = block;
 #if !defined(KEEL_WASM_MINIMAL)
     keel_alloc_track_domain_record(block->data, KEEL_ALLOC_TRACK_COLD_ERR, size);
 #endif
     return block->data;
+}
+
+static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
+    void* data = cold_err_try_alloc(packet, size);
+    if (!data) keel_trap("cold error allocation failed");
+    return data;
 }
 
 /* Include the two terminators in the same allocation as the owning record. */
@@ -176,7 +265,7 @@ static void cold_err_copy_pair(char* dst, const char* first, const char* second,
     *out_second = memcpy(dst + count, second, strlen(second) + 1);
 }
 
-KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context) {
+KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context, uint32_t site_id) {
     if (!code) code = "";
     if (!msg) msg = "";
     size_t size = cold_err_record_size(sizeof(cold_err_packet_t), code, msg);
@@ -190,15 +279,17 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const 
     size_t extra = context_size ? sizeof(cold_err_field_t) + context_size : 0;
     cold_err_packet_t* packet = cold_err_alloc(NULL, size + extra);
     if (!packet) return 0;
-    packet->root = (cold_err_view_t){.packet = packet, .depth = 1};
-    packet->causes = 0;
-    packet->next_cause = 0;
+    packet->root = (cold_err_view_t){
+        .packet = packet, .depth = 1,
+        .first_leaf = &packet->root.frame, .last_leaf = &packet->root.frame,
+        .frame = {.site_id = site_id},
+    };
     char* text = (char*)(packet + 1);
     if (context_size) {
         cold_err_field_t* field = (void*)text;
         char* value = (char*)(field + 1);
         memcpy(value, context, context_size);
-        *field = (cold_err_field_t){.key = "", .value = value, .opaque = true};
+        *field = (cold_err_field_t){.value = value};
         packet->root.frame.fields = field;
         text = value + context_size;
     }
@@ -210,12 +301,12 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const 
     return (keel_cold_err_t)(uintptr_t)&packet->root;
 }
 
-KEEL_WASM_ABI keel_cold_err_t keel_cold_err_new(const char* code, const char* msg) {
-    return keel_cold_err_from_report(code, msg, NULL);
+KEEL_WASM_ABI keel_cold_err_t keel_cold_err_new(const char* code, const char* msg, uint32_t site_id) {
+    return keel_cold_err_from_report(code, msg, NULL, site_id);
 }
 
-KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg) {
-    if (!h) return keel_cold_err_new(code, msg);
+KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg, uint32_t site_id) {
+    if (!h) return keel_cold_err_new(code, msg, site_id);
     if (!code) code = "";
     if (!msg) msg = "";
     cold_err_view_t* prior = cold_err_view(h);
@@ -227,15 +318,195 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const cha
     }
     cold_err_view_t* view = cold_err_alloc(prior->packet, size);
     if (!view) return 0;
-    *view = (cold_err_view_t){.packet = prior->packet, .depth = prior->depth + 1};
-    view->frame.next = &prior->frame;
+    *view = (cold_err_view_t){
+        .packet = prior->packet, .depth = prior->depth + 1,
+        .last_leaf_depth = prior->last_leaf_depth + 1,
+        .first_leaf = prior->first_leaf, .last_leaf = prior->last_leaf,
+        .frame = {.next = &prior->frame, .step = 1, .site_id = site_id},
+        .cause_count = prior->cause_count,
+    };
     cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
     return (keel_cold_err_t)(uintptr_t)view;
+}
+
+/* Each occurrence needs its own cursor links. Its text and fields still live
+ * in the source packet, whose blocks will be transferred once. */
+static cold_err_branch_t* cold_err_copy_branch(cold_err_packet_t* packet, const cold_err_view_t* view) {
+    size_t size = sizeof(cold_err_branch_t);
+    for (const cold_err_frame_t* frame = &view->frame; frame != view->last_leaf; frame = frame->next) {
+        if (size > SIZE_MAX - sizeof(*frame)) return NULL;
+        size += sizeof(*frame);
+    }
+    cold_err_branch_t* branch = cold_err_try_alloc(packet, size);
+    if (!branch) return NULL;
+    branch->next = NULL;
+    branch->view = *view;
+    branch->view.packet = packet;
+    branch->view.next_cause = 0;
+    const cold_err_frame_t* frame = &view->frame;
+    cold_err_frame_t* copy = &branch->view.frame;
+    cold_err_frame_t* descendant = branch->descendants;
+    for (;;) {
+        if (frame == view->first_leaf) branch->view.first_leaf = copy;
+        if (frame == view->last_leaf) break;
+        frame = frame->next;
+        copy->next = descendant++;
+        copy = copy->next;
+        *copy = *frame;
+    }
+    branch->view.last_leaf = copy;
+    copy->next = NULL;
+    copy->step = 0;
+    copy->next_task_cause = false;
+    return branch;
+}
+
+keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h) {
+    return cold_err_view(h)->next_cause;
+}
+
+void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next) {
+    cold_err_view(previous)->next_cause = next;
+}
+
+typedef struct {
+    const keel_cold_err_t* items;
+    size_t count;
+    keel_cold_err_t linked;
+} cold_err_children_t;
+
+static cold_err_view_t* cold_err_next_child(cold_err_children_t* children) {
+    if (children->linked) {
+        cold_err_view_t* child = cold_err_view(children->linked);
+        children->linked = child->next_cause;
+        return child;
+    }
+    while (children->count) {
+        keel_cold_err_t handle = *children->items++;
+        --children->count;
+        if (handle) return cold_err_view(handle);
+    }
+    return NULL;
+}
+
+static void cold_err_clear_seen(cold_err_children_t children) {
+    for (cold_err_view_t* child; (child = cold_err_next_child(&children));) {
+        child->packet->aggregate_seen = false;
+    }
+}
+
+static keel_cold_err_t cold_err_aggregate(const char* code, const char* msg, uint32_t site_id,
+                                          cold_err_children_t children, bool task_group) {
+    keel_cold_err_t handle = keel_cold_err_new(code, msg, site_id);
+    if (!handle) return 0;
+    cold_err_view_t* root = cold_err_view(handle);
+    cold_err_packet_t* packet = root->packet;
+    cold_err_branch_t* copies = NULL;
+    cold_err_branch_t** next_copy = &copies;
+    int64_t pins = 0;
+    const char* failure = "cold error branch allocation failed";
+    // Resolve all inputs before transferring any packet, including guarded
+    // views whose storage has already passed through another aggregate.
+    cold_err_children_t inputs = children;
+    for (cold_err_view_t* child; (child = cold_err_next_child(&inputs));) {
+        child->packet = cold_err_owner(child->packet);
+    }
+    // Prepare copies before changing any of the input frame links or block lists.
+    inputs = children;
+    for (cold_err_view_t* child; (child = cold_err_next_child(&inputs));) {
+        cold_err_packet_t* source = child->packet;
+        if (!source->aggregate_seen) {
+            if (source->pins > INT64_MAX - pins) {
+                failure = "cold error pin count overflow";
+                goto fail;
+            }
+            pins += source->pins;
+        }
+        // An existing successor may be inside another guarded view. Fork the
+        // frame links before attaching this branch to a different sibling.
+        if (source->aggregate_seen || child->last_leaf->next) {
+            cold_err_branch_t* copy = cold_err_copy_branch(packet, child);
+            if (!copy) goto fail;
+            *next_copy = copy;
+            next_copy = &copy->next;
+        }
+        source->aggregate_seen = true;
+    }
+
+    packet->pins = pins;
+    int64_t moved = 0;
+    inputs = children;
+    for (cold_err_view_t* child; (child = cold_err_next_child(&inputs));) {
+        cold_err_packet_t* source = child->packet;
+        bool use_copy = !source->blocks || child->last_leaf->next;
+        if (source->blocks) {
+            packet->tail->next = source->blocks;
+            packet->tail = source->tail;
+            source->blocks = NULL;
+            source->owner = packet;
+            source->pins = 0;
+            ++moved;
+        }
+        if (use_copy) {
+            child = &copies->view;
+            copies = copies->next;
+        }
+
+        if (!root->frame.next) {
+            root->frame.next = &child->frame;
+            root->frame.step = 1;
+            root->frame.next_task_cause = task_group;
+            root->first_leaf = child->first_leaf;
+        } else {
+            root->last_leaf->next = &child->frame;
+            root->last_leaf->step = 1 - root->last_leaf_depth;
+            root->last_leaf->next_task_cause = task_group;
+        }
+        if (root->depth <= child->depth) root->depth = child->depth + 1;
+        root->last_leaf = child->last_leaf;
+        root->last_leaf_depth = child->last_leaf_depth + 1;
+        ++root->cause_count;
+    }
+    cold_err_clear_seen(children);
+    if (moved) keel_rt_atomic_sub(&cold_err_live, moved, memory_order_relaxed);
+    return handle;
+
+fail:
+    cold_err_clear_seen(children);
+    keel_cold_err_free(handle);
+    keel_trap(failure);
+    return 0;
+}
+
+KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
+        const char* code, const char* msg, uint32_t site_id,
+        const keel_cold_err_t* children, size_t count) {
+    return cold_err_aggregate(code, msg, site_id, (cold_err_children_t){.items = children, .count = count}, false);
+}
+
+static void cold_err_free_causes(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    for (keel_cold_err_t cause = *(const keel_cold_err_t*)ctx; cause;) {
+        keel_cold_err_t next = keel_cold_err_next_cause(cause);
+        keel_cold_err_free(cause);
+        cause = next;
+    }
+}
+
+keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
+    keel_cleanup_node_t cleanup;
+    keel_cleanup_push(&cleanup, KEEL_CLEANUP_KIND_USING, cold_err_free_causes, &causes);
+    keel_cold_err_t group = cold_err_aggregate("TASK_FAILED", "multiple tasks failed", 0,
+                                               (cold_err_children_t){.linked = causes}, true);
+    keel_cleanup_pop(&cleanup);
+    if (!group) cold_err_free_causes(&causes, KEEL_CLEANUP_ERROR);
+    return group;
 }
 
 KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque) {
     if (!h) return h;
     if (!key) key = "";
+    if (opaque) val = "[REDACTED]";
     if (!val) val = "";
     struct field_record {
         cold_err_view_t view;
@@ -248,6 +519,12 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const 
     if (!record) return 0;
     record->view = *prior;
     record->view.formatted = NULL;
+    record->view.json = NULL;
+    record->view.next_cause = 0;
+    if (prior->last_leaf == &prior->frame) {
+        record->view.first_leaf = &record->view.frame;
+        record->view.last_leaf = &record->view.frame;
+    }
     record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
     cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
     record->view.frame.fields = &record->field;
@@ -263,45 +540,55 @@ KEEL_WASM_ABI const char* keel_cold_err_message(keel_cold_err_t h) {
 }
 
 KEEL_WASM_ABI const char* keel_cold_err_root_code(keel_cold_err_t h) {
-    return h ? cold_err_view(h)->packet->root.frame.code : "";
+    return h ? cold_err_view(h)->first_leaf->code : "";
 }
 
 KEEL_WASM_ABI const char* keel_cold_err_root_message(keel_cold_err_t h) {
-    return h ? cold_err_view(h)->packet->root.frame.message : "";
+    return h ? cold_err_view(h)->first_leaf->message : "";
 }
 
 KEEL_WASM_ABI int64_t keel_cold_err_depth(keel_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
 
-keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h) {
-    return cold_err_view(h)->packet->next_cause;
-}
-
-void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next) {
-    cold_err_view(previous)->packet->next_cause = next;
-}
-
-keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
-    keel_cold_err_t group = keel_cold_err_new("TASK_FAILED", "multiple tasks failed");
-    cold_err_view(group)->packet->causes = causes;
-    return group;
-}
-
 KEEL_WASM_ABI int64_t keel_cold_err_cause_count(keel_cold_err_t h) {
-    if (!h) return 0;
-    int64_t count = 0;
-    for (keel_cold_err_t cause = cold_err_view(h)->packet->causes; cause;
-         cause = keel_cold_err_next_cause(cause)) ++count;
-    return count;
+    return h ? cold_err_view(h)->cause_count : 0;
+}
+
+static const cold_err_frame_t* cold_err_frame(keel_cold_err_cursor_t cursor) {
+    return (const cold_err_frame_t*)(uintptr_t)cursor;
+}
+
+KEEL_WASM_ABI keel_cold_err_cursor_t keel_cold_err_first_frame(keel_cold_err_t h) {
+    return h ? (keel_cold_err_cursor_t)(uintptr_t)&cold_err_view(h)->frame : 0;
+}
+
+KEEL_WASM_ABI keel_cold_err_cursor_t keel_cold_err_next_frame(keel_cold_err_t h, keel_cold_err_cursor_t cursor) {
+    const cold_err_frame_t* frame = cold_err_frame(cursor);
+    if (!h || !frame || frame == cold_err_view(h)->last_leaf) return 0;
+    return (keel_cold_err_cursor_t)(uintptr_t)frame->next;
+}
+
+KEEL_WASM_ABI int64_t keel_cold_err_frame_step(keel_cold_err_cursor_t cursor) {
+    return cold_err_frame(cursor)->step;
+}
+
+KEEL_WASM_ABI const char* keel_cold_err_frame_code(keel_cold_err_cursor_t cursor) {
+    return cold_err_frame(cursor)->code;
+}
+
+KEEL_WASM_ABI const char* keel_cold_err_frame_message(keel_cold_err_cursor_t cursor) {
+    return cold_err_frame(cursor)->message;
+}
+
+KEEL_WASM_ABI uint32_t keel_cold_err_frame_site_id(keel_cold_err_cursor_t cursor) {
+    return cold_err_frame(cursor)->site_id;
 }
 
 KEEL_WASM_ABI bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
     if (!h || !code) return false;
-    for (const cold_err_frame_t* frame = &cold_err_view(h)->frame; frame; frame = frame->next) {
+    cold_err_view_t* view = cold_err_view(h);
+    for (const cold_err_frame_t* frame = &view->frame; frame; frame = frame->next) {
         if (strcmp(frame->code, code) == 0) return true;
-    }
-    for (keel_cold_err_t cause = cold_err_view(h)->packet->causes; cause;
-         cause = keel_cold_err_next_cause(cause)) {
-        if (keel_cold_err_has_code(cause, code)) return true;
+        if (frame == view->last_leaf) break;
     }
     return false;
 }
@@ -312,8 +599,7 @@ typedef struct {
     bool overflow;
 } cold_err_render_t;
 
-static void cold_err_append(cold_err_render_t* out, const char* text) {
-    size_t len = strlen(text);
+static void cold_err_write(cold_err_render_t* out, const char* text, size_t len) {
     if (len >= SIZE_MAX - out->len) {
         out->overflow = true;
         return;
@@ -322,38 +608,104 @@ static void cold_err_append(cold_err_render_t* out, const char* text) {
     out->len += len;
 }
 
-static void cold_err_render(const cold_err_frame_t* first, cold_err_render_t* out) {
-    for (const cold_err_frame_t* frame = first; frame; frame = frame->next) {
-        if (frame != first) cold_err_append(out, ": ");
-        if (!frame->next) cold_err_append(out, "[ROOT] ");
-        cold_err_append(out, frame->message);
+static void cold_err_append(cold_err_render_t* out, const char* text) {
+    cold_err_write(out, text, strlen(text));
+}
+
+static void cold_err_number(cold_err_render_t* out, uint32_t value) {
+    char digits[10];
+    size_t i = sizeof(digits);
+    do {
+        digits[--i] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    cold_err_write(out, digits + i, sizeof(digits) - i);
+}
+
+static void cold_err_text(cold_err_render_t* out, const char* text, bool json) {
+    static const char hex[] = "0123456789abcdef";
+    if (json) cold_err_append(out, "\"");
+    const char* start = text;
+    for (; *text; ++text) {
+        unsigned char byte = (unsigned char)*text;
+        if (byte >= 32 && byte != '\\' && (!json || byte != '"')) continue;
+        cold_err_write(out, start, (size_t)(text - start));
+        char escaped[] = {'\\', (char)byte};
+        char control[] = {'\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 15]};
+        if (byte < 32) cold_err_write(out, control, sizeof(control));
+        else cold_err_write(out, escaped, sizeof(escaped));
+        start = text + 1;
+    }
+    cold_err_write(out, start, (size_t)(text - start));
+    if (json) cold_err_append(out, "\"");
+}
+
+static void cold_err_render_ascii(const cold_err_view_t* view, cold_err_render_t* out) {
+    int64_t depth = 0;
+    bool task_cause = false;
+    for (const cold_err_frame_t* frame = &view->frame; frame;
+         depth += frame->step, task_cause = frame->next_task_cause, frame = frame->next) {
+        if (frame != &view->frame) cold_err_append(out, "\n");
+        for (int64_t i = 0; i < depth; ++i) cold_err_append(out, "  ");
+        if (task_cause) cold_err_append(out, "caused by: ");
+        cold_err_append(out, "[");
+        cold_err_text(out, frame->code, false);
+        cold_err_append(out, "] ");
+        cold_err_text(out, frame->message, false);
         for (const cold_err_field_t* field = frame->fields; field; field = field->next) {
             cold_err_append(out, field == frame->fields ? " (" : ", ");
-            if (!field->opaque) {
-                cold_err_append(out, field->key);
+            if (field->key && *field->key) {
+                cold_err_text(out, field->key, false);
                 cold_err_append(out, "=");
             }
-            cold_err_append(out, field->value);
+            cold_err_text(out, field->value, false);
         }
         if (frame->fields) cold_err_append(out, ")");
+        cold_err_append(out, " @ ");
+        cold_err_number(out, frame->site_id);
+        if (frame == view->last_leaf) break;
     }
 }
 
-static void cold_err_render_packet(const cold_err_view_t* view, cold_err_render_t* out) {
-    cold_err_render(&view->frame, out);
-    for (keel_cold_err_t cause = view->packet->causes; cause;
-         cause = keel_cold_err_next_cause(cause)) {
-        cold_err_append(out, "\n  caused by: ");
-        cold_err_render_packet(cold_err_view(cause), out);
+static void cold_err_render_json(const cold_err_view_t* view, cold_err_render_t* out) {
+    int64_t depth = 0;
+    for (const cold_err_frame_t* frame = &view->frame; frame;) {
+        cold_err_append(out, "{\"code\":");
+        cold_err_text(out, frame->code, true);
+        cold_err_append(out, ",\"message\":");
+        cold_err_text(out, frame->message, true);
+        cold_err_append(out, ",\"site_id\":");
+        cold_err_number(out, frame->site_id);
+        cold_err_append(out, ",\"fields\":[");
+        for (const cold_err_field_t* field = frame->fields; field; field = field->next) {
+            if (field != frame->fields) cold_err_append(out, ",");
+            cold_err_append(out, "{\"key\":");
+            if (field->key) cold_err_text(out, field->key, true);
+            else cold_err_append(out, "null");
+            cold_err_append(out, ",\"value\":");
+            cold_err_text(out, field->value, true);
+            cold_err_append(out, field->opaque ? ",\"opaque\":true}" : ",\"opaque\":false}");
+        }
+        cold_err_append(out, "],\"causes\":[");
+        const cold_err_frame_t* next = frame == view->last_leaf ? NULL : frame->next;
+        int64_t step = next ? frame->step : -depth;
+        if (step <= 0) {
+            for (int64_t i = step; i <= 0; ++i) cold_err_append(out, "]}");
+            if (next) cold_err_append(out, ",");
+        }
+        depth += step;
+        frame = next;
     }
 }
 
-KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) {
-    if (!h) return "";
+static const char* cold_err_format(keel_cold_err_t h, bool json) {
+    if (!h) return json ? "null" : "";
     cold_err_view_t* view = cold_err_view(h);
-    if (view->formatted) return view->formatted;
+    const char** cached = json ? &view->json : &view->formatted;
+    if (*cached) return *cached;
+    void (*render)(const cold_err_view_t*, cold_err_render_t*) = json ? cold_err_render_json : cold_err_render_ascii;
     cold_err_render_t out = {0};
-    cold_err_render_packet(view, &out);
+    render(view, &out);
     if (out.overflow) {
         keel_trap("cold error format overflow");
         return "";
@@ -361,20 +713,19 @@ KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) {
     out.data = cold_err_alloc(view->packet, out.len + 1);
     if (!out.data) return "";
     out.len = 0;
-    cold_err_render_packet(view, &out);
+    render(view, &out);
     out.data[out.len] = '\0';
-    view->formatted = out.data;
-    return view->formatted;
+    *cached = out.data;
+    return *cached;
 }
+
+KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) { return cold_err_format(h, false); }
+KEEL_WASM_ABI const char* keel_cold_err_format_json(keel_cold_err_t h) { return cold_err_format(h, true); }
 
 KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     if (!h) return;
-    cold_err_packet_t* packet = cold_err_view(h)->packet;
-    for (keel_cold_err_t cause = packet->causes; cause;) {
-        keel_cold_err_t next = keel_cold_err_next_cause(cause);
-        keel_cold_err_free(cause);
-        cause = next;
-    }
+    cold_err_packet_t* packet = cold_err_owner(cold_err_view(h)->packet);
+    if (packet->pins > 0) return;
     cold_err_block_t* block = packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;

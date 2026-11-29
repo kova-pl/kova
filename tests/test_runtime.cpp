@@ -348,10 +348,10 @@ void test_cold_error_packet() {
     const char* message = "message materialized inside scratch";
     char* temporary = keel_rt_alloc_cstr(std::strlen(message));
     std::strcpy(temporary, message);
-    auto root = keel_cold_err_new("ROOT", temporary);
-    auto report = keel_cold_err_from_report("REPORT", "invalid input", temporary);
+    auto root = keel_cold_err_new("ROOT", temporary, 11);
+    auto report = keel_cold_err_from_report("REPORT", "invalid input", temporary, 12);
     auto field = keel_cold_err_with_field(root, "phase", temporary, false);
-    auto error = keel_cold_err_context(field, "OUTER", "failed");
+    auto error = keel_cold_err_context(field, "OUTER", "failed", 13);
     auto branch = keel_cold_err_with_field(root, "", "x=a, b", true);
     const char* formatted = keel_cold_err_format_chain(error);
     keel_mem_pop();
@@ -359,7 +359,7 @@ void test_cold_error_packet() {
 
     check(keel_cold_err_live_count() == 2, "error views share one cold packet per error");
     check(std::strcmp(keel_cold_err_format_chain(report),
-                      "[ROOT] invalid input (message materialized inside scratch)") == 0,
+                      "[REPORT] invalid input (message materialized inside scratch) @ 12") == 0,
           "report payload is copied directly into the cold packet");
     keel_cold_err_free(report);
     check(std::strcmp(keel_cold_err_code(error), "OUTER") == 0 &&
@@ -369,24 +369,247 @@ void test_cold_error_packet() {
           "cold accessors survive scratch destruction");
     check(keel_cold_err_depth(error) == 2 && keel_cold_err_has_code(error, "ROOT") &&
               !keel_cold_err_has_code(error, "MISSING"), "cold chain preserves depth and codes");
-    check(std::strcmp(formatted, "failed: [ROOT] message materialized inside scratch "
-                                 "(phase=message materialized inside scratch)") == 0 &&
+    check(std::strcmp(formatted, "[OUTER] failed @ 13\n  [ROOT] message materialized inside scratch "
+                                 "(phase=message materialized inside scratch) @ 11") == 0 &&
               formatted == keel_cold_err_format_chain(error),
           "a formatted cold string survives scratch and is reused");
     check(std::strcmp(keel_cold_err_format_chain(branch),
-                      "[ROOT] message materialized inside scratch (x=a, b)") == 0 &&
+                      "[ROOT] message materialized inside scratch ([REDACTED]) @ 11") == 0 &&
               keel_cold_err_depth(root) == 1, "cold views preserve independent branches");
     keel_cold_err_free(error);
     check(keel_cold_err_live_count() == 0, "free releases the whole cold packet");
 
+    auto first = keel_cold_err_new("FIRST", "original", 20);
+    const char* original = keel_cold_err_message(first);
+    first = keel_cold_err_context(first, "WRAP", "context", 21);
+    auto second = keel_cold_err_new("SECOND", "a \"quoted\" value", 22);
+    auto nested = keel_cold_err_aggregate("NEST", "nested", 23, &second, 1);
+    const keel_cold_err_t children[] = {first, 0, nested};
+    auto tree = keel_cold_err_aggregate("BOTH", "two causes", 24, children, 3);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_depth(tree) == 3,
+          "aggregation transfers ownership of child packets");
+    check(keel_cold_err_root_message(tree) == original && keel_cold_err_has_code(tree, "SECOND"),
+          "aggregation preserves original string storage and searches sibling subtrees");
+    check(std::strcmp(keel_cold_err_format_chain(tree),
+                      "[BOTH] two causes @ 24\n  [WRAP] context @ 21\n    [FIRST] original @ 20"
+                      "\n  [NEST] nested @ 23\n    [SECOND] a \"quoted\" value @ 22") == 0,
+          "aggregated frames are indented in preorder");
+    check(std::strcmp(keel_cold_err_format_json(tree),
+                      R"({"code":"BOTH","message":"two causes","site_id":24,"fields":[],"causes":[)"
+                      R"({"code":"WRAP","message":"context","site_id":21,"fields":[],"causes":[)"
+                      R"({"code":"FIRST","message":"original","site_id":20,"fields":[],"causes":[]}]},)"
+                      R"({"code":"NEST","message":"nested","site_id":23,"fields":[],"causes":[)"
+                      R"({"code":"SECOND","message":"a \"quoted\" value","site_id":22,"fields":[],"causes":[]}]}]})") == 0,
+          "JSON preserves cause nesting and escapes messages");
+    keel_cold_err_free(tree);
+    check(keel_cold_err_live_count() == 0, "free releases all aggregated packets");
+
+    auto a = keel_cold_err_new("A", "first", 31);
+    auto b = keel_cold_err_new("B", "second", 32);
+    const keel_cold_err_t leaves[] = {a, b};
+    auto shared = keel_cold_err_aggregate("SHARED", "nested", 33, leaves, 2);
+    auto left = keel_cold_err_context(shared, "LEFT", "context", 34);
+    auto right = keel_cold_err_with_field(shared, "view", "right", false);
+    auto separate = keel_cold_err_new("OTHER", "independent", 35);
+    const keel_cold_err_t views[] = {left, separate, right, left};
+    auto joined = keel_cold_err_aggregate("JOIN", "views", 36, views, 4);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_depth(joined) == 4,
+          "shared views and independent causes transfer their packets once");
+    check(std::strcmp(keel_cold_err_format_chain(joined),
+                      "[JOIN] views @ 36\n  [LEFT] context @ 34\n    [SHARED] nested @ 33"
+                      "\n      [A] first @ 31\n      [B] second @ 32\n  [OTHER] independent @ 35"
+                      "\n  [SHARED] nested (view=right) @ 33\n    [A] first @ 31\n    [B] second @ 32"
+                      "\n  [LEFT] context @ 34\n    [SHARED] nested @ 33"
+                      "\n      [A] first @ 31\n      [B] second @ 32") == 0,
+          "each occurrence keeps its frame order, fields, and depth");
+    keel_cold_err_free(joined);
+    check(keel_cold_err_live_count() == 0, "free releases shared packets once");
+
     std::vector<keel_cold_err_t> packets;
-    for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short"));
+    for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short", 16));
     const std::string long_field(2048, 'x');
     auto large = keel_cold_err_with_field(packets.back(), "long", long_field.c_str(), false);
-    check(std::strlen(keel_cold_err_format_chain(large)) == long_field.size() + 20,
+    check(std::strlen(keel_cold_err_format_chain(large)) == long_field.size() + std::strlen("[E] short (long=) @ 16"),
           "cold packets support fields larger than a slab cell");
     for (auto packet : packets) keel_cold_err_free(packet);
     check(keel_cold_err_live_count() == 0, "slab rollover leaves no live packets");
+}
+
+struct ColdGuardFaultScene {
+    keel_cold_err_t root;
+    keel_cold_err_t left;
+    keel_cold_err_t right;
+};
+
+int64_t allocate_cold_error(void*) {
+    auto error = keel_cold_err_new("COUNTER", "allocation counter", 0);
+    keel_cold_err_free(error);
+    return 1;
+}
+
+void test_cold_error_allocation_counter() {
+    const int64_t limits[] = {INT64_MAX, INT64_MAX - 1, INT64_MIN, -1};
+    for (auto limit : limits) {
+        keel_cold_err_test_fail_alloc(limit);
+        allocate_cold_error(nullptr);
+        allocate_cold_error(nullptr);
+        check(keel_cold_err_test_alloc_failures() == 0,
+              "large and disabled allocation counters allow allocations without overflow");
+    }
+    for (int64_t limit = 0; limit <= 1; ++limit) {
+        keel_cold_err_test_fail_alloc(limit);
+        if (limit) allocate_cold_error(nullptr);
+        int64_t trapped = 0;
+        keel_rt_trap_try_call(allocate_cold_error, nullptr, nullptr, nullptr, &trapped);
+        check(trapped == 1 && keel_cold_err_test_alloc_failures() == 1,
+              "allocation countdown still injects exactly the requested failure");
+        allocate_cold_error(nullptr);
+        check(keel_cold_err_test_alloc_failures() == 1, "allocation failures are one-shot");
+    }
+    keel_cold_err_test_fail_alloc(-1);
+    check(keel_cold_err_live_count() == 0, "counter boundary tests release every packet");
+}
+
+void test_cold_error_guard_aggregate_transfer() {
+    // Dedicated blocks make an early free visible to ASan, even with slab reuse.
+    const std::string message(512, 'g');
+    auto guarded = keel_cold_err_new("GUARDED", message.c_str(), 40);
+    auto other = keel_cold_err_new("OTHER", message.c_str(), 41);
+    check(keel_cold_err_pin_packet(guarded) && keel_cold_err_pin_packet(guarded) &&
+              keel_cold_err_pin_packet(other), "pin shared and independent aggregate children");
+    auto left = keel_cold_err_context(guarded, "LEFT", "left view", 42);
+    auto right = keel_cold_err_context(guarded, "RIGHT", "right view", 43);
+    const keel_cold_err_t children[] = {left, other, right};
+    auto tree = keel_cold_err_aggregate("TREE", "aggregate", 44, children, 3);
+    auto nested = keel_cold_err_aggregate("NESTED", "aggregate", 45, &tree, 1);
+    check(keel_cold_err_packet_pinned(nested) && keel_cold_err_same_packet(guarded, nested),
+          "nested aggregation transfers pins and preserves guarded packet identity");
+    keel_cold_err_free(nested);
+    check(keel_cold_err_live_count() == 1 &&
+              std::strcmp(keel_cold_err_message(guarded), message.c_str()) == 0,
+          "destroying an aggregate cannot release armed guard storage");
+    auto enriched = keel_cold_err_context(guarded, "AFTER", "still live", 46);
+    check(std::strstr(keel_cold_err_format_chain(enriched), "[GUARDED]") != nullptr,
+          "guarded views allocate and format through the current owner");
+    auto again = keel_cold_err_aggregate("AGAIN", "guarded child", 47, &enriched, 1);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_has_code(again, "AFTER"),
+          "a surviving guarded view can be aggregated again");
+    keel_cold_err_unpin_packet(guarded);
+    keel_cold_err_free(guarded);
+    keel_cold_err_unpin_packet(other);
+    keel_cold_err_free(other);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_packet_pinned(again),
+          "every transferred pin protects the current aggregate");
+    keel_cold_err_unpin_packet(guarded);
+    keel_cold_err_free(guarded);
+    check(keel_cold_err_live_count() == 0, "the final guard releases all aggregate storage");
+}
+
+void test_cold_error_overlapping_guarded_trees() {
+    // Dedicated blocks let ASan see premature releases of either guarded view.
+    const std::string message(512, 'g');
+    auto a = keel_cold_err_new("A", message.c_str(), 48);
+    check(keel_cold_err_pin_packet(a), "pin the first child");
+    auto b = keel_cold_err_new("B", message.c_str(), 49);
+    const keel_cold_err_t original_children[] = {a, b};
+    auto tree = keel_cold_err_aggregate("TREE", message.c_str(), 50, original_children, 2);
+    check(keel_cold_err_pin_packet(tree), "pin the original tree");
+
+    auto c = keel_cold_err_new("C", message.c_str(), 51);
+    const keel_cold_err_t new_children[] = {a, c};
+    auto other = keel_cold_err_aggregate("OTHER", message.c_str(), 52, new_children, 2);
+    check(keel_cold_err_has_code(tree, "A") && keel_cold_err_has_code(tree, "B") &&
+              !keel_cold_err_has_code(tree, "C"), "the original guarded tree keeps A and B");
+    check(keel_cold_err_has_code(other, "A") && keel_cold_err_has_code(other, "C") &&
+              !keel_cold_err_has_code(other, "B"), "the new tree has its own A and C branch links");
+    keel_cold_err_free(other);
+    keel_cold_err_unpin_packet(a);
+    keel_cold_err_free(a);
+    check(keel_cold_err_packet_pinned(tree) && keel_cold_err_has_code(tree, "B") &&
+              std::strstr(keel_cold_err_format_chain(tree), "\n  [B] ") != nullptr,
+          "the tree guard keeps the original branch readable after child cleanup");
+    keel_cold_err_unpin_packet(tree);
+    keel_cold_err_free(tree);
+    check(keel_cold_err_live_count() == 0, "the final guard releases both trees and their branches");
+}
+
+void test_cold_error_task_group() {
+    auto first = keel_cold_err_new("FIRST", "first task", 53);
+    auto second = keel_cold_err_new("SECOND", "second task", 54);
+    auto nested = keel_cold_err_aggregate("NESTED", "second task wrapper", 55, &second, 1);
+    keel_cold_err_link_cause(first, nested);
+    auto group = keel_cold_err_group(first);
+    auto context = keel_cold_err_context(group, "JOIN", "scope failed", 56);
+    check(keel_cold_err_cause_count(context) == 2, "context preserves the task group cause count");
+
+    auto tree = keel_cold_err_aggregate("OUTER", "outer aggregate", 57, &context, 1);
+    std::vector<std::string> codes;
+    for (auto cursor = keel_cold_err_first_frame(tree); cursor;
+         cursor = keel_cold_err_next_frame(tree, cursor)) {
+        codes.emplace_back(keel_cold_err_frame_code(cursor));
+    }
+    check(codes == std::vector<std::string>{"OUTER", "JOIN", "TASK_FAILED", "FIRST", "NESTED", "SECOND"},
+          "task groups retain recorded cause order and nested aggregate frames");
+    const char* ascii = keel_cold_err_format_chain(tree);
+    check(std::strstr(ascii, "caused by: [FIRST]") && std::strstr(ascii, "caused by: [NESTED]"),
+          "task causes retain their labels when rendered inside an aggregate");
+    const char* json = keel_cold_err_format_json(tree);
+    check(std::strstr(json, R"("causes":[{"code":"FIRST")") &&
+              std::strstr(json, R"("causes":[{"code":"SECOND")"),
+          "JSON renders the group and nested task causes");
+    check(keel_cold_err_has_code(tree, "SECOND"), "outer aggregates can find nested task failures");
+    keel_cold_err_free(tree);
+    check(keel_cold_err_live_count() == 0, "free releases task causes with the aggregate");
+}
+
+int64_t group_causes_with_fault(void*) {
+    auto first = keel_cold_err_new("FIRST", "first task", 58);
+    auto second = keel_cold_err_new("SECOND", "second task", 59);
+    keel_cold_err_link_cause(first, second);
+    keel_cold_err_test_fail_alloc(0);
+    return keel_cold_err_group(first);
+}
+
+void test_cold_error_task_group_allocation_failure() {
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(group_causes_with_fault, nullptr, nullptr, nullptr, &trapped);
+    check(trapped == 1 && keel_cold_err_test_alloc_failures() == 1 && keel_cold_err_live_count() == 0,
+          "a task group allocation trap releases the detached cause list");
+    keel_cold_err_test_fail_alloc(-1);
+}
+
+int64_t aggregate_shared_views_with_fault(void* arg) {
+    auto* scene = static_cast<ColdGuardFaultScene*>(arg);
+    scene->root = keel_cold_err_new("SHARED", "original packet", 40);
+    scene->left = keel_cold_err_context(scene->root, "LEFT", "left view", 41);
+    scene->right = keel_cold_err_context(scene->root, "RIGHT", "right view", 42);
+    check(keel_cold_err_pin_packet(scene->root), "pin a guarded cold packet");
+    keel_cold_err_test_fail_alloc(1);
+    const keel_cold_err_t children[] = {scene->left, scene->right};
+    keel_cold_err_aggregate("ARG", "aggregate", 43, children, 2);
+    return 1;
+}
+
+void test_cold_error_guard_allocation_failure() {
+    check(keel_cold_err_live_count() == 0, "cold guard fault starts without live packets");
+    ColdGuardFaultScene scene{};
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(aggregate_shared_views_with_fault, &scene, nullptr, nullptr, &trapped);
+    check(trapped == 1 && keel_cold_err_test_alloc_failures() == 1 &&
+              std::strcmp(keel_rt_last_trap_message(), "cold error branch allocation failed") == 0,
+          "the branch-copy allocation failure traps after releasing its aggregate");
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_packet_pinned(scene.root),
+          "the armed enrichment guard keeps the shared packet alive");
+
+    // The aggregate child guard runs first, then the enrichment guard.
+    keel_cold_err_free(scene.left);
+    check(keel_cold_err_live_count() == 1,
+          "child cleanup cannot free a packet pinned by an armed guard");
+    keel_cold_err_unpin_packet(scene.root);
+    keel_cold_err_free(scene.root);
+    check(keel_cold_err_live_count() == 0,
+          "the enrichment guard releases the shared packet exactly once");
+    keel_cold_err_test_fail_alloc(-1);
 }
 
 void test_issue13_chunk_abi_and_borrow_guard() {
@@ -415,6 +638,7 @@ void test_issue13_chunk_abi_and_borrow_guard() {
     // Destroy advances generation and recycles chunk without munmap
     keel_chunk_mgr_destroy(mgr);
     check(!keel_chunk_validate(ref), "stale ref after destroy must fail generation validation");
+    keel_chunk_mgr_dispose(mgr);
 }
 
 void test_issue12_runtime_core() {
@@ -733,6 +957,8 @@ static void test_rt_task_scope_cancel_and_supervisor() {
           "Supervisor shutdown freezes stuck I/O chunk");
     check(keel_supervisor_spawn_detached(&sup, nullptr, nullptr) == KEEL_SPAWN_SHUTTING_DOWN,
           "Stopped Supervisor rejects new detached tasks");
+    // The simulated native I/O owner has finished with its frozen chunk.
+    keel_chunk_pool_release_64k(&pool, ch, false);
     keel_chunk_pool_destroy(&pool);
 }
 
@@ -980,6 +1206,12 @@ int main() {
     test_german_text();
     test_collection_versions_and_pins();
     test_cold_error_packet();
+    test_cold_error_allocation_counter();
+    test_cold_error_guard_aggregate_transfer();
+    test_cold_error_overlapping_guarded_trees();
+    test_cold_error_task_group();
+    test_cold_error_task_group_allocation_failure();
+    test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
 
     test_rt_map_set_fixed_vec();

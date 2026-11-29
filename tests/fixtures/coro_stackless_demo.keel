@@ -12,6 +12,14 @@ import std.sync.{Channel, CoMutex, SyncErr}
 import std.task.{TaskMgr, SpawnErr}
 import std.fmt.{fmt_i64}
 
+extern "c" fn keel_vthread_chan_create(capacity: i64) -> i64
+extern "c" fn keel_sync_chan_destroy(channel: i64) -> void
+extern "c" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "c" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_vthread_slot_create() -> i64
+extern "c" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "c" fn keel_vthread_slot_destroy(slot: i64) -> void
+
 extern "c" fn keel_sl_stats_spawned() -> i64
 extern "c" fn keel_sl_stats_suspends() -> i64
 extern "c" fn keel_sl_stats_frame_bytes_peak() -> i64
@@ -35,11 +43,11 @@ fn emit(ch: Channel, value: i64) {
     }
 }
 
-fn countdown(n: i64, ch: Channel) -> i64 {
+fn countdown(n: i64, ch: i64) -> i64 {
     if n <= 0 {
         return 0
     }
-    emit(ch, n)
+    let _sent = unsafe { keel_sync_chan_send(ch, n) }
     return countdown(n - 1, ch) + 1
 }
 
@@ -65,25 +73,24 @@ fn spill_child(reactor: Reactor, base: i64) -> i64 {
     return sum
 }
 
-fn worker(reactor: Reactor, ch: Channel, base: i64) -> i64 {
+fn worker(reactor: Reactor, ch: i64, base: i64) -> i64 {
     let mut sum = 0
     sum += spill_child(reactor, 700)
     let mut i = 0
     while i < 3 {
         sum += mid(reactor, base + i)
-        emit(ch, base + i)
+        let _sent = unsafe { keel_sync_chan_send(ch, base + i) }
         i += 1
     }
     return sum
 }
 
-fn collect(ch: Channel, count: i64) -> i64 {
+fn collect(ch: i64, slot: i64, count: i64) -> i64 {
     let mut sum = 0
     let mut i = 0
     while i < count {
-        match ch.recv() {
-            Ok(value) => { sum += value },
-            Err(_) => {},
+        if unsafe { keel_sync_chan_recv(ch, slot) } == 1 {
+            sum += unsafe { keel_vthread_slot_value(slot) }
         }
         i += 1
     }
@@ -98,22 +105,26 @@ fn guarded(mutex: CoMutex, expected: i64) -> i64 {
 }
 
 fn main() -> i64 {
-    let mgr = TaskMgr.isolated(4, 0)
-    defer mgr.destroy()
     let reactor = Reactor.create()
     defer reactor.destroy()
-    let fan = Channel.create(16)
-    defer fan.destroy()
+    // The owner keeps the receive slot alive until the worker finishes.
+    // This lets the worker exercise channel primitives without a cleanup guard.
+    let fan = unsafe { keel_vthread_chan_create(16) }
+    defer { unsafe { keel_sync_chan_destroy(fan) } }
+    let fan_slot = unsafe { keel_vthread_slot_create() }
+    defer { unsafe { keel_vthread_slot_destroy(fan_slot) } }
     let total = Channel.create(4)
     defer total.destroy()
     let mutex = CoMutex.create()
     defer mutex.destroy()
+    let mgr = TaskMgr.isolated(4, 0)
+    defer mgr.destroy()
 
     mgr.spawn(move || {
         let mut sum = 0
         sum += countdown(4, fan)
         sum += worker(reactor, fan, 100)
-        sum += collect(fan, 7)
+        sum += collect(fan, fan_slot, 7)
         emit(total, sum)
     }) catch |_| { assert_eq(0, 1) }
 

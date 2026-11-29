@@ -106,6 +106,11 @@ typedef struct {
     uint64_t unattributed_count;
 } keel_alloc_track_summary_t;
 
+/* Inject one failure into the next cold-error cell allocation after
+ * `fail_after_allocs` successful attempts. A negative value disarms. */
+void keel_cold_err_test_fail_alloc(int64_t fail_after_allocs);
+int64_t keel_cold_err_test_alloc_failures(void);
+
 /* A process-wide capture window. Enable selects one category or "all".
  * Disable stops new captures. Existing entries still follow release/transfer.
  * Reset discards all entries and dropped records, retaining the category mask. */

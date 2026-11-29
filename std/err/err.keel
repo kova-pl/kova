@@ -61,10 +61,14 @@ impl ErrorDisplay for ErrReport {
     }
 }
 
-extern "c" fn keel_cold_err_new(code: String, message: String) -> i64
-extern "c" fn keel_cold_err_from_report(code: String, message: String, fields: String) -> i64
-extern "c" fn keel_cold_err_context(handle: i64, code: String, message: String) -> i64
+extern "c" fn keel_cold_err_new(code: String, message: String, site_id: u32) -> i64
+extern "c" fn keel_cold_err_from_report(code: String, message: String, fields: String, site_id: u32) -> i64
+extern "c" fn keel_cold_err_context(handle: i64, code: String, message: String, site_id: u32) -> i64
+extern "c" fn keel_cold_err_aggregate(code: String, message: String, site_id: u32, children: i64, count: usize) -> i64
 extern "c" fn keel_cold_err_with_field(handle: i64, key: String, value: String, opaque: bool) -> i64
+extern "c" fn keel_cold_err_same_packet(left: i64, right: i64) -> bool
+extern "c" fn keel_cold_err_pin_packet(handle: i64) -> bool
+extern "c" fn keel_cold_err_unpin_packet(handle: i64) -> void
 extern "c" fn keel_cold_err_code(handle: i64) -> String
 extern "c" fn keel_cold_err_message(handle: i64) -> String
 extern "c" fn keel_cold_err_root_code(handle: i64) -> String
@@ -72,11 +76,51 @@ extern "c" fn keel_cold_err_root_message(handle: i64) -> String
 extern "c" fn keel_cold_err_depth(handle: i64) -> i64
 extern "c" fn keel_cold_err_cause_count(handle: i64) -> i64
 extern "c" fn keel_cold_err_has_code(handle: i64, code: String) -> bool
+extern "c" fn keel_cold_err_first_frame(handle: i64) -> i64
+extern "c" fn keel_cold_err_next_frame(handle: i64, cursor: i64) -> i64
+extern "c" fn keel_cold_err_frame_step(cursor: i64) -> i64
+extern "c" fn keel_cold_err_frame_code(cursor: i64) -> String
+extern "c" fn keel_cold_err_frame_message(cursor: i64) -> String
+extern "c" fn keel_cold_err_frame_site_id(cursor: i64) -> u32
+extern "c" fn keel_cold_err_format_json(handle: i64) -> String
 extern "c" fn keel_cold_err_format_chain(handle: i64) -> String
 extern "c" fn keel_cold_err_free(handle: i64) -> void
 extern "c" fn keel_cold_err_live_count() -> i64
 
 struct ColdErrorTag {}
+
+// Frame text borrows storage from the owning AnyError.
+pub struct ErrorFrame {
+    pub code: String,
+    pub message: String,
+    pub site_id: u32,
+    pub depth: i64,
+}
+
+// Preorder, with sibling order matching the order passed to aggregate.
+pub struct ErrorFrames {
+    owner: i64,
+    cursor: i64,
+    depth: i64,
+}
+
+impl ErrorFrames {
+    pub fn next(mut self) -> Option[ErrorFrame] {
+        let cursor = self.cursor
+        if cursor == 0 { return None }
+        let frame = unsafe {
+            ErrorFrame {
+                code: keel_cold_err_frame_code(cursor),
+                message: keel_cold_err_frame_message(cursor),
+                site_id: keel_cold_err_frame_site_id(cursor),
+                depth: self.depth,
+            }
+        }
+        self.cursor = unsafe { keel_cold_err_next_frame(self.owner, cursor) }
+        self.depth += unsafe { keel_cold_err_frame_step(cursor) }
+        return Some(frame)
+    }
+}
 
 // Context and field views share one cold packet, including across memory scopes.
 // Destroy the packet once after all views and their strings have been used.
@@ -84,32 +128,131 @@ pub struct AnyError {
     handle: OpaqueHandle[ColdErrorTag],
 }
 
+struct PendingColdCauses {
+    views: []AnyError,
+}
+
+impl PendingColdCauses {
+    fn destroy(move self) -> void {
+        // Free each packet at its first occurrence. Earlier views stay live
+        // throughout each comparison, even when later views share a packet.
+        let mut i = self.views.len()
+        while i > 0 {
+            i -= 1
+            let view = self.views[i]
+            let mut first = true
+            for j in 0..i {
+                if view.__shares_packet(self.views[j]) {
+                    first = false
+                    break
+                }
+            }
+            if first { view.destroy() }
+        }
+    }
+
+    // A successful aggregate call has taken ownership of every packet.
+    fn transfer(move self) -> void {}
+}
+
 impl AnyError {
     pub fn msg(message: String) -> AnyError {
-        return AnyError.coded("ERR", message)
+        return AnyError.__msg_at(message, 0)
     }
 
     pub fn coded(code: String, message: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message) }) }
+        return AnyError.__coded_at(code, message, 0)
+    }
+
+    // Stage-1 appends a numeric source site to direct calls.
+    fn __coded_at(code: String, message: String, site_id: u32) -> AnyError {
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message, site_id) }) }
     }
 
     pub fn from_report(report: ErrReport) -> AnyError {
+        return AnyError.__from_report_at(report, 0)
+    }
+
+    fn __from_report_at(report: ErrReport, site_id: u32) -> AnyError {
         // Preserve flattened legacy fields verbatim, including embedded commas.
         return AnyError {
-            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text) }),
+            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text, site_id) }),
         }
     }
 
     pub fn context(self, message: String) -> AnyError {
-        return self.context_coded("ERR", message)
+        return self.__context_at(message, 0)
+    }
+
+    fn __context_at(self, message: String, site_id: u32) -> AnyError {
+        return self.__context_coded_at("ERR", message, site_id)
     }
 
     pub fn context_coded(self, code: String, message: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(self.handle.raw(), code, message) }) }
+        return self.__context_coded_at(code, message, 0)
+    }
+
+    fn __context_coded_at(self, code: String, message: String, site_id: u32) -> AnyError {
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_context(self.handle.raw(), code, message, site_id) }) }
+    }
+
+    fn __msg_at(message: String, site_id: u32) -> AnyError {
+        return AnyError.__coded_at("ERR", message, site_id)
+    }
+
+    // Every child view becomes a cause. The returned tree owns each packet once.
+    pub fn aggregate(code: String, message: String, move children: []AnyError) -> AnyError {
+        return AnyError.__aggregate_at(code, message, children, 0)
+    }
+
+    fn __aggregate_at(code: String, message: String, move children: []AnyError, site_id: u32) -> AnyError {
+        using let causes = PendingColdCauses { views: children }
+        let count = children.len()
+        let mut address = 0
+        if count > 0 {
+            assert_msg(count <= 1152921504606846975, "too many cold error children")
+            address = __alloc_state(count * 8)
+            assert_msg(address != 0, "cold error child list allocation failed")
+        }
+        defer __free_state(address)
+        for i in 0..count {
+            unsafe { ptr_store[i64](address, i, children[i].handle.raw()) }
+        }
+        let handle = unsafe { keel_cold_err_aggregate(code, message, site_id, address, count as usize) }
+        assert_msg(handle != 0, "cold error aggregation failed")
+        causes.transfer()
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
+    }
+
+    // The value is deliberately never passed to the runtime.
+    pub fn with_sensitive_field[T](self, key: String, _value: T) -> AnyError {
+        return self.__with_field(key, "", true)
     }
 
     pub fn with_field(self, key: String, val: String) -> AnyError {
-        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(self.handle.raw(), key, val, false) }) }
+        return self.__with_field(key, val, false)
+    }
+
+    fn __with_field(self, key: String, val: String, opaque: bool) -> AnyError {
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_with_field(self.handle.raw(), key, val, opaque) }) }
+    }
+
+    fn __shares_packet(self, other: AnyError) -> bool {
+        return unsafe { keel_cold_err_same_packet(self.handle.raw(), other.handle.raw()) }
+    }
+
+    fn __pin_packet(self) -> bool {
+        return unsafe { keel_cold_err_pin_packet(self.handle.raw()) }
+    }
+
+    fn __unpin_packet(self) -> void {
+        unsafe { keel_cold_err_unpin_packet(self.handle.raw()) }
+    }
+
+    pub fn __unpin_and_destroy(move self) -> void {
+        let handle = self.handle.raw()
+        unsafe { keel_cold_err_unpin_packet(handle) }
+        unsafe { keel_cold_err_free(handle) }
     }
 
     pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle.raw()) } }
@@ -134,6 +277,23 @@ impl AnyError {
 
     pub fn has_code(self, code: String) -> bool {
         return unsafe { keel_cold_err_has_code(self.handle.raw(), code) }
+    }
+    pub fn frames(self) -> ErrorFrames {
+        let owner = self.handle.raw()
+        return ErrorFrames { owner: owner, cursor: unsafe { keel_cold_err_first_frame(owner) }, depth: 0 }
+    }
+    pub fn find_code(self, code: String) -> Option[ErrorFrame] {
+        let mut frames = self.frames()
+        while true {
+            match frames.next() {
+                Some(frame) => { if frame.code == code { return Some(frame) } },
+                None => { return None },
+            }
+        }
+        return None
+    }
+    pub fn format_json(self) -> String {
+        return unsafe { keel_cold_err_format_json(self.handle.raw()) }
     }
     pub fn format_chain(self) -> String {
         return unsafe { keel_cold_err_format_chain(self.handle.raw()) }

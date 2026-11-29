@@ -2534,8 +2534,8 @@ int64_t keel_vthread_scope_join_error(int64_t handle) {
     if (first) {
         return first == last ? first : keel_cold_err_group(first);
     }
-    if (status < 0) return keel_cold_err_new("TASK_CANCELED", "task scope canceled");
-    if (status != 0) return keel_cold_err_new("TASK_FAILED", "task scope failed");
+    if (status < 0) return keel_cold_err_new("TASK_CANCELED", "task scope canceled", 0);
+    if (status != 0) return keel_cold_err_new("TASK_FAILED", "task scope failed", 0);
     return 0;
 }
 

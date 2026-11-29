@@ -1,0 +1,143 @@
+package err_tree_test
+
+import std.config.{SecretString}
+import std.err.{AnyError, err_new}
+import std.text.{contains}
+
+struct Credentials {
+    @sensitive token: String,
+    label: String,
+}
+
+fn test_local_redaction() -> void {
+    let credentials = Credentials { token: "local-secret", label: "public" }
+    let token = credentials.token
+    let alias: String = token
+    let mut assigned = "initial"
+    assigned = alias
+    let (direct, _) = (credentials.token, 0)
+    let pair = (credentials.token, "public")
+    let (from_pair, public_item) = (pair)
+    let Credentials { token: from_struct, label } = credentials
+    let err = AnyError.coded("AUTH", "denied")
+        .with_field("alias", alias)
+        .with_field("assigned", assigned)
+        .with_field("direct", direct)
+        .with_field("from_pair", from_pair)
+        .with_field("public_item", public_item)
+        .with_field("from_struct", from_struct)
+        .with_field("label", label)
+    {
+        let token = "public"
+        let view = err.with_field("public", token)
+        defer view.destroy()
+        let json = view.format_json()
+        assert_eq(contains(json, "\"key\":\"alias\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+        assert_eq(contains(json, "\"key\":\"assigned\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+        assert_eq(contains(json, "\"key\":\"direct\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+        assert_eq(contains(json, "\"key\":\"from_pair\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+        assert_eq(contains(json, "\"key\":\"public_item\",\"value\":\"public\",\"opaque\":false"), true)
+        assert_eq(contains(json, "\"key\":\"from_struct\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+        assert_eq(contains(json, "\"key\":\"label\",\"value\":\"public\",\"opaque\":false"), true)
+        assert_eq(contains(json, "\"key\":\"public\",\"value\":\"public\",\"opaque\":false"), true)
+        assert_eq(contains(json, "local-secret"), false)
+    }
+}
+
+fn test_tree() -> void {
+    let disk = AnyError.coded("DISK", "disk full").with_field("device", "data")
+    let read = disk.context_coded("READ", "read failed")
+    let db = AnyError.from_report(err_new("DB", "bad \"value\"").with_ctx("attempt", "2"))
+    let credentials = Credentials { token: "annotated-secret", label: "public" }
+    let auth = AnyError.coded("AUTH", "denied")
+        .with_sensitive_field("explicit", "explicit-secret")
+        .with_field("typed", SecretString.create("typed-secret"))
+        .with_field("token", credentials.token)
+    let network = AnyError.aggregate("NET", "upstreams failed", [db, auth])
+    let err = AnyError.aggregate("JOB", "restore failed", [read, network]).context("startup")
+    defer err.destroy()
+    assert_eq(AnyError.live_count(), 1)
+    assert_eq(err.depth(), 4)
+    assert_eq(err.root_code() == "DISK", true)
+    assert_eq(err.has_code("AUTH"), true)
+    assert_eq(err.has_code("MISSING"), false)
+
+    match err.find_code("AUTH") {
+        Some(frame) => {
+            assert_eq(frame.message == "denied", true)
+            assert_eq(frame.depth, 3)
+        },
+        None => { assert_msg(false, "missing sibling") },
+    }
+    let mut frames = err.frames()
+    let codes: [6]String = ["ERR", "JOB", "READ", "DISK", "NET", "DB"]
+    let depths: [6]i64 = [0, 1, 2, 3, 2, 3]
+    let mut i = 0
+    let mut sites: [6]u32 = [0; 6]
+    while i < codes.len {
+        match frames.next() {
+            Some(frame) => {
+                assert_eq(frame.code == codes[i], true)
+                assert_eq(frame.depth, depths[i])
+                assert_eq(frame.site_id != 0, true)
+                for j in 0..i { assert_eq(frame.site_id != sites[j], true) }
+                sites[i] = frame.site_id
+            },
+            None => { assert_msg(false, "missing frame") },
+        }
+        i += 1
+    }
+    match frames.next() {
+        Some(frame) => { assert_eq(frame.code == "AUTH", true) },
+        None => { assert_msg(false, "missing last frame") },
+    }
+    match frames.next() {
+        Some(_) => { assert_msg(false, "cursor must end at the last cause") },
+        None => {},
+    }
+    assert_eq(contains(err.format_chain(), "      [AUTH] denied (token=[REDACTED], typed=[REDACTED], explicit=[REDACTED]) @ "), true)
+    assert_eq(contains(err.format_json(), "\"message\":\"bad \\\"value\\\"\""), true)
+    assert_eq(contains(err.format_json(), "\"value\":\"[REDACTED]\",\"opaque\":true"), true)
+    assert_eq(contains(err.format_json(), "-secret"), false)
+    assert_eq(contains(err.format_chain(), "-secret"), false)
+}
+
+fn test_shared_causes() -> void {
+    let root = AnyError.coded("ROOT", "shared cause")
+    let left = root.context_coded("LEFT", "first view")
+    let right = root.context_coded("RIGHT", "second view")
+    let tree = AnyError.aggregate("BOTH", "two views", [left, right])
+    defer tree.destroy()
+    assert_eq(AnyError.live_count(), 1)
+    assert_eq(tree.depth(), 3)
+    match tree.find_code("RIGHT") {
+        Some(frame) => { assert_eq(frame.depth, 1) },
+        None => { assert_msg(false, "missing shared cause") },
+    }
+    let mut frames = tree.frames()
+    let codes: [5]String = ["BOTH", "LEFT", "ROOT", "RIGHT", "ROOT"]
+    let depths: [5]i64 = [0, 1, 2, 1, 2]
+    for i in 0..codes.len {
+        match frames.next() {
+            Some(frame) => {
+                assert_eq(frame.code == codes[i], true)
+                assert_eq(frame.depth, depths[i])
+            },
+            None => { assert_msg(false, "missing shared frame") },
+        }
+    }
+    match frames.next() {
+        Some(_) => { assert_msg(false, "unexpected shared frame") },
+        None => {},
+    }
+    assert_eq(contains(tree.format_chain(), "\n  [RIGHT] second view @ "), true)
+    assert_eq(contains(tree.format_json(), "]},{\"code\":\"RIGHT\""), true)
+}
+
+fn main() -> void {
+    assert_eq(AnyError.live_count(), 0)
+    test_local_redaction()
+    test_tree()
+    test_shared_causes()
+    assert_eq(AnyError.live_count(), 0)
+}

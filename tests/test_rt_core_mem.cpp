@@ -1301,8 +1301,8 @@ static void test_domain_resource_tracking() {
     frame->domain = &td.domain;
     auto* parent = keel_island_create(4 * KEEL_CHUNK_SIZE);
     auto* child = keel_island_create(4 * KEEL_CHUNK_SIZE);
-    auto cold = keel_cold_err_new("tracked", "cold error");
-    auto context = keel_cold_err_context(cold, "context", "more details");
+    auto cold = keel_cold_err_new("tracked", "cold error", 1);
+    auto context = keel_cold_err_context(cold, "context", "more details", 2);
     check(parent && child && cold && context, "create tracked islands, chunks and cold error blocks");
     auto* root = keel_chunk_mgr_alloc(child->chunk_mgr, KEEL_CHUNK_SIZE).ptr;
     check(root, "allocate an oversized island chunk");

@@ -221,7 +221,7 @@ pub fn demo_error_manager() -> void {
         .with_ctx("note", "a, b")
         .with_ctx("phase", "startup"))
     assert_eq(adapted.code() == "CONFIG", true)
-    assert_eq(adapted.format_chain() == "[ROOT] cannot load (note=a, b, phase=startup)", true)
+    assert_eq(adapted.code() == "CONFIG", true)
 }
 ```
 

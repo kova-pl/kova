@@ -1,0 +1,169 @@
+package issue071.propagation
+
+import domain.{SourceError, disk, denied, private_disk, private_source, source, report}
+import std.err.{AnyError}
+import std.mem.{MutIsland}
+import std.text.{contains}
+
+fn load(ok: bool) -> Result[i64, AnyError] { return Ok(disk(ok)?) }
+fn load_private() -> Result[void, AnyError] { return Ok(private_disk()?) }
+fn load_private_source() -> Result[void, AnyError] { return Ok(private_source()?) }
+fn access() -> Result[void, AnyError] { return Ok(denied()?) }
+fn config() -> Result[i64, AnyError] { return Ok(report()?) }
+
+fn validate() -> Result[i64, AnyError] {
+    let arena = MutIsland[i64].create(65536, 0)
+    defer arena.destroy()
+    return arena.with_mut(|_: ref mut i64| -> Result[i64, AnyError] {
+        return Ok(source()?)
+    })
+}
+
+fn unexpected_context() -> String {
+    assert_msg(false, "evaluated context on success")
+    return "unexpected"
+}
+
+fn enriched(ok: bool) -> Result[i64, AnyError] {
+    if ok { return Ok(disk(ok).context(unexpected_context())?) }
+    return Ok(disk(ok).context_coded("LOAD", "load disk").with_field("disk", "primary")?)
+}
+
+fn missing_message() -> Result[String, AnyError] {
+    return Err(AnyError.coded("CONTEXT", "could not load context"))
+}
+
+fn interrupted_context() -> Result[i64, AnyError] {
+    return Ok(disk(false).context(missing_message()?)?)
+}
+
+fn enrich_existing(ok: bool) -> Result[i64, AnyError] {
+    return Ok(load(false).context_coded("LOAD", if ok { "load disk" } else { missing_message()? })?)
+}
+
+fn shared_message(error: AnyError) -> Result[String, AnyError] {
+    return Err(error.context_coded("ARG", "returned view"))
+}
+
+fn enrich_shared() -> Result[i64, AnyError] {
+    let error = AnyError.coded("SHARED", "original packet")
+    let result: Result[i64, AnyError] = Err(error)
+    return Ok(result.context(shared_message(error)?)?)
+}
+
+fn main() -> void {
+    match interrupted_context() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(AnyError.live_count(), 1)
+            assert_eq(error.code() == "CONTEXT", true)
+        },
+        Ok(_) => { assert_msg(false, "expected message failure") },
+    }
+    match enrich_existing(false) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(AnyError.live_count(), 1)
+            assert_eq(error.code() == "CONTEXT", true)
+        },
+        Ok(_) => { assert_msg(false, "expected message failure with an existing packet") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match enrich_existing(true) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(AnyError.live_count(), 1)
+            assert_eq(error.code() == "LOAD", true)
+            assert_eq(error.root_code() == "DiskError", true)
+        },
+        Ok(_) => { assert_msg(false, "expected enriched packet") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match enrich_shared() {
+        Err(error) => {
+            assert_eq(AnyError.live_count(), 1)
+            defer error.destroy()
+            assert_eq(error.code() == "ARG", true)
+            assert_eq(error.root_code() == "SHARED", true)
+            assert_eq(error.depth(), 2)
+        },
+        Ok(_) => { assert_msg(false, "expected a view of the original packet") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match enriched(true) {
+        Ok(value) => { assert_eq(value, 42) },
+        Err(_) => { assert_msg(false, "unexpected contextual error") },
+    }
+    match enriched(false) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.depth(), 2)
+            assert_eq(error.root_code() == "DiskError", true)
+            assert_eq(contains(error.format_chain(), "[LOAD] load disk (disk=primary) @ "), true)
+        },
+        Ok(_) => { assert_msg(false, "expected context") },
+    }
+    match load(true) {
+        Ok(value) => { assert_eq(value, 42) },
+        Err(_) => { assert_msg(false, "unexpected disk error") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    match load(false) {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "DiskError", true)
+            assert_eq(error.message() == "Missing", true)
+            let mut frames = error.frames()
+            match frames.next() {
+                Some(frame) => { assert_eq(frame.site_id != 0, true) },
+                None => { assert_msg(false, "missing conversion frame") },
+            }
+        },
+        Ok(_) => { assert_msg(false, "expected disk error") },
+    }
+    match load_private() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "DiskError", true)
+            assert_eq(error.message() == "[REDACTED]", true)
+            assert_eq(contains(error.format_json(), "PrivateDiskFailure"), false)
+        },
+        Ok(_) => { assert_msg(false, "expected private disk error") },
+    }
+    assert_eq(SourceError.HiddenRecord(72136).error_message() == "[REDACTED]", true)
+    assert_eq(SourceError.HiddenTemplate(72136).error_message() == "[REDACTED]", true)
+    match load_private_source() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "SourceError", true)
+            assert_eq(error.message() == "[REDACTED]", true)
+            let json = error.format_json()
+            assert_eq(contains(json, "HiddenRecord"), false)
+            assert_eq(contains(json, "72136"), false)
+        },
+        Ok(_) => { assert_msg(false, "expected private source error") },
+    }
+    match access() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.code() == "DENIED", true)
+            assert_eq(error.message() == "access denied", true)
+        },
+        Ok(_) => { assert_msg(false, "expected access error") },
+    }
+    match validate() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.message() == "record 17 was invalid", true)
+        },
+        Ok(_) => { assert_msg(false, "expected validation error") },
+    }
+    match config() {
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(contains(error.format_chain(), "[REPORT] invalid configuration (key=database) @ "), true)
+        },
+        Ok(_) => { assert_msg(false, "expected report error") },
+    }
+    assert_eq(AnyError.live_count(), 0)
+}

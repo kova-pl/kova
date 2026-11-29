@@ -1550,6 +1550,8 @@ private:
         else if (fn.name == "memset") c_type = llvm::FunctionType::get(ptr, {ptr, i32_ty(), word}, false);
         else if (fn.name == "memcmp") c_type = llvm::FunctionType::get(i32_ty(), {ptr, ptr, word}, false);
         else if (fn.name == "strlen") c_type = llvm::FunctionType::get(word, {ptr}, false);
+        else if (fn.name == "keel_cold_err_aggregate")
+            c_type = llvm::FunctionType::get(i64_ty(), {ptr, ptr, i32_ty(), ptr, word}, false);
         else if (wasm && word->isIntegerTy(32)) {
             if (fn.name == "keel_cleanup_top") c_type = llvm::FunctionType::get(ptr, {}, false);
             else if (fn.name == "keel_cleanup_disarm") c_type = llvm::FunctionType::get(void_ty(), {ptr}, false);

@@ -342,6 +342,7 @@ inline const std::map<std::string, std::string>& lint_codes() {
         {"unclosed_resource", "W0108"},
         {"must_use", "W0109"},
         {"deprecated", "W0110"},
+        {"bare_anyerror_erasure", "W0111"},
     };
     return codes;
 }
@@ -1533,6 +1534,12 @@ struct ProgressiveRuleMeta {
 };
 
 inline ProgressiveRuleMeta progressive_rule_meta(std::string_view rule) {
+    if (rule == "bare_anyerror_erasure") {
+        return {"correctness",
+                "Add `.context(...)`, `.context_coded(...)`, or `.with_field(...)` before `?` "
+                "to record what the public operation was doing when the error occurred.",
+                ""};
+    }
     if (rule == "W_TAIL_ALLOC_IN_LOOP") {
         return {"tail_latency",
                 "Hoist the allocation out of the loop or bind a request-scoped arena with "
@@ -2244,6 +2251,7 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                 target_report.diagnostics.push_back(std::move(diagnostic));
             }
             for (auto lint : snapshot->lints) {
+                if (lint.rule == "bare_anyerror_erasure" && !ai_hints) continue;
                 auto resolved = resolve_reported_path(target, lint.file);
                 if (resolved != canonical_target &&
                     !path_within_project(resolved, project_root)) continue;

@@ -796,6 +796,27 @@ void test_lint_does_not_mutate_source(const std::string& compiler) {
 #endif
 }
 
+void test_bare_anyerror_erasure(const std::string& compiler) {
+    const auto source = test_source_directory() / "issues/071_err_tree/boundary.keel";
+    const auto linted = run_lint(compiler, {source.string(), "--ai-hints", "--format=json"});
+    require(linted.code == 0, "bare erasure must be a nonfatal AI hint: " + linted.err + linted.out);
+    const auto document = JsonReader(linted.out).read();
+    int count = 0;
+    for (const auto& warning : document.at("warnings").items()) {
+        if (warning.at("rule").text() != "bare_anyerror_erasure") continue;
+        ++count;
+        require(warning.at("code").text() == "W0111" && warning.at("symbol").text().ends_with("bare"),
+                "the finding must identify only the public package boundary: " + linted.out);
+        require(warning.at("ai_hint").text().find(".context_coded(") != std::string::npos,
+                "the finding must describe how to attach context");
+    }
+    require(count == 1, "one boundary should erase a foreign error without context: " + linted.out);
+
+    const auto ordinary = run_lint(compiler, {source.string(), "--format=json"});
+    require(ordinary.code == 0 && !warning_rules(ordinary.out).contains("bare_anyerror_erasure"),
+            "bare erasure should stay silent without --ai-hints: " + ordinary.err + ordinary.out);
+}
+
 void test_ai_hints_and_hard_error_immunity(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"aidemo\"}\n");
@@ -1909,6 +1930,7 @@ int main(int argc, char** argv) {
         test_baseline_update_is_scoped(compiler);
         test_lint_does_not_mutate_source(compiler);
         test_ai_hints_and_hard_error_immunity(compiler);
+        test_bare_anyerror_erasure(compiler);
         test_inspect_ai_context_json(compiler);
         test_ai_context_ack_argv_quotes_paths(compiler);
         test_large_value_copy_lint(compiler);

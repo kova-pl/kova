@@ -91,23 +91,48 @@ const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
  * once through any view after the last use of every view and borrowed string.
  * Access and edits to a packet must be serialized by its owner. */
 typedef int64_t keel_cold_err_t;
-keel_cold_err_t keel_cold_err_new(const char* code, const char* msg);
-keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context);
-keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg);
+keel_cold_err_t keel_cold_err_new(const char* code, const char* msg, uint32_t site_id);
+keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context, uint32_t site_id);
+keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg, uint32_t site_id);
+/* On success, preserves each nonzero child view in order and transfers its
+ * packet once. On failure the caller still owns the children. */
+keel_cold_err_t keel_cold_err_aggregate(const char* code, const char* msg, uint32_t site_id,
+                                       const keel_cold_err_t* children, size_t count);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
+bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right);
+/* An armed compiler guard pins the packet while an enrichment expression may
+ * aggregate views of it. Child cleanup cannot free a pinned packet; the
+ * guard's unpin-and-destroy cleanup releases it once the pin count is zero.
+ * Aggregation transfers pins with storage; consumed handles resolve to the
+ * owning aggregate for pinning, allocation, packet comparison and release. */
+bool keel_cold_err_packet_pinned(keel_cold_err_t h);
+bool keel_cold_err_pin_packet(keel_cold_err_t h);
+void keel_cold_err_unpin_packet(keel_cold_err_t h);
 const char* keel_cold_err_code(keel_cold_err_t h);
 const char* keel_cold_err_message(keel_cold_err_t h);
 const char* keel_cold_err_root_code(keel_cold_err_t h);
 const char* keel_cold_err_root_message(keel_cold_err_t h);
 int64_t keel_cold_err_depth(keel_cold_err_t h);
-/* The scope links owned packets before publishing the group. Freeing a group
- * also frees its causes. Unattached lists are freed by their owner. */
+/* The scope links owned views before publishing the group. Grouping consumes
+ * the list and releases it if aggregation traps. */
 keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h);
 void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next);
 keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes);
+/* Counts the children of the aggregate, including through context views. */
 int64_t keel_cold_err_cause_count(keel_cold_err_t h);
 bool keel_cold_err_has_code(keel_cold_err_t h, const char* code);
+/* Borrowed preorder cursors, valid while h owns the tree. The first frame has
+ * depth zero. Add each frame's step to obtain the next frame's depth. */
+typedef int64_t keel_cold_err_cursor_t;
+keel_cold_err_cursor_t keel_cold_err_first_frame(keel_cold_err_t h);
+keel_cold_err_cursor_t keel_cold_err_next_frame(keel_cold_err_t h, keel_cold_err_cursor_t cursor);
+int64_t keel_cold_err_frame_step(keel_cold_err_cursor_t cursor);
+const char* keel_cold_err_frame_code(keel_cold_err_cursor_t cursor);
+const char* keel_cold_err_frame_message(keel_cold_err_cursor_t cursor);
+uint32_t keel_cold_err_frame_site_id(keel_cold_err_cursor_t cursor);
 const char* keel_cold_err_format_chain(keel_cold_err_t h);
+const char* keel_cold_err_format_json(keel_cold_err_t h);
+/* Frees the packet unless a guard still pins it. */
 void keel_cold_err_free(keel_cold_err_t h);
 int64_t keel_cold_err_live_count(void);
 

@@ -160,7 +160,7 @@ void test_phase0_cli() {
     const auto bench = files.put("bench.keel", R"KEEL(extern "c" fn keel_island_create_root(budget: i64, size: i64, align: i64) -> *mut void
 extern "c" fn keel_island_freeze(island: *mut void) -> *mut void
 extern "c" fn keel_island_release_frozen(island: *mut void)
-extern "c" fn keel_cold_err_from_report(code: String, message: String, detail: String) -> i64
+extern "c" fn keel_cold_err_from_report(code: String, message: String, detail: String, site_id: u32) -> i64
 extern "c" fn keel_cold_err_free(error: i64)
 extern "c" fn keel_bytes_from_str_owned(text: String) -> i64
 extern "c" fn keel_bytes_destroy(handle: i64)
@@ -169,7 +169,7 @@ fn main() -> i64 {
     let island = unsafe { keel_island_create_root(262144, 70000, 8) }
     let frozen = unsafe { keel_island_freeze(island) }
     unsafe { keel_island_release_frozen(frozen) }
-    let error = unsafe { keel_cold_err_from_report("kind", "fixture", "") }
+    let error = unsafe { keel_cold_err_from_report("kind", "fixture", "", 0) }
     unsafe { keel_cold_err_free(error) }
     let bytes = unsafe { keel_bytes_from_str_owned("fixture") }
     unsafe { keel_bytes_destroy(bytes) }

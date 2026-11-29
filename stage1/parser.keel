@@ -443,6 +443,9 @@ fn parse_primary(st: CompilerState) -> String {
         }
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
+        let sensitivity = ivec_get(st.var_sensitive, var_id)
+        if sensitivity != 0 { mark_sensitive_expression(st) }
+        if sensitivity > 0 { remember_sensitive_tuple(st, pos, sensitivity) }
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_modal_binding_type(st, pos, var_id)
         let evacuation = ivec_get(st.var_evacuation, var_id)
@@ -592,17 +595,25 @@ fn parse_parenthesized(st: CompilerState) -> String {
     advance(st)
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     let expected_tuple: bool = aggregate_kind(st, expected) == 22
+    let tracking = read_state_cell(st.expression_sensitivity) != 0
     let mut first_expected: i64 = expected
     if expected_tuple && group_is_tuple_literal(st) {
         first_expected = type_component(st, expected, 0)
     }
     write_state_cell(st.expected_expr_ty, first_expected)
+    let enclosing = if tracking { begin_sensitive_expression(st) } else { 0 }
     let left: String = parse_binary(st, 1)
     write_state_cell(st.expected_expr_ty, expected)
+    let first_sensitivity = if tracking { end_sensitive_value(st, enclosing, pos + 1) } else { 0 }
     if !consume_kind(st, 44) {
         let _close: bool = expect_kind(st, 41, "`)` after expression")
+        if first_sensitivity != 0 { mark_sensitive_expression(st) }
+        if first_sensitivity > 0 { remember_sensitive_tuple(st, pos, first_sensitivity) }
         return left
     }
+    let sensitivities = if tracking { ivec_new() } else { 0 }
+    let mut any_sensitive = first_sensitivity != 0
+    if tracking { let _first = ivec_push(sensitivities, first_sensitivity) }
     let values: i64 = operand_list()
     let first: i64 = if expected_tuple { type_component(st, expected, 0) } else { -1 }
     let item: String = resolve_numeric(st, left, first)
@@ -615,12 +626,22 @@ fn parse_parenthesized(st: CompilerState) -> String {
         if expected_tuple && count < ivec_len(member_types(st, expected)) {
             element = type_component(st, expected, count)
         }
+        let outer = if tracking { begin_sensitive_expression(st) } else { 0 }
         parse_typed_operand(st, values, element)
+        if tracking {
+            let sensitivity = end_sensitive_value(st, outer, element_pos)
+            let _item = ivec_push(sensitivities, sensitivity)
+            any_sensitive = any_sensitive || sensitivity != 0
+        }
         flow_value_use(st, element_pos, svec_get(ivec_get(values, 0), count), get_last_ty(st), 8)
         count += 1
         if !consume_kind(st, 44) { break }
     }
     let _close: bool = expect_kind(st, 41, "`)` after tuple")
+    if any_sensitive {
+        mark_sensitive_expression(st)
+        remember_sensitive_tuple(st, pos, sensitivities)
+    }
     if expected_tuple && count != ivec_len(member_types(st, expected)) {
         report_error_at(st, pos, "E0202", "tuple literal has " ++ i64_text(count) ++
             " elements, expected " ++ i64_text(ivec_len(member_types(st, expected))))
@@ -871,6 +892,7 @@ fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, fiel
     }
     record_closure_capture(st, id)
     flow_binding_event(st, id, 1, pos)
+    if ivec_get(st.var_sensitive, id) != 0 { mark_sensitive_expression(st) }
     record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
     set_last_ty(st, modal_var_type(st, pos, id))
     return var_kir_value(st, id)
@@ -1174,6 +1196,9 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     check_named_type_access(st, pos, ty)
     let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+    if read_state_cell(st.expression_sensitivity) == 1 && sensitive_member(st, ty, index) {
+        mark_sensitive_expression(st)
+    }
     record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
         ivec_get(member_types(st, ty), index))
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
@@ -2480,9 +2505,64 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
     return ""
 }
 
+fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: String,
+                              target: i64) -> String {
+    let source = type_component(st, ty, 1)
+    let binding = new_temporary(st)
+    let original = "(var " ++ binding ++ ")"
+    flow_value_use(st, pos, receiver, ty, 9)
+    let success = flow_split(st, "")
+    let converted = if source == target { original } else {
+        cold_error_conversion(st, pos, target, source, original)
+    }
+    if converted == "" {
+        report_error_at(st, pos, "E0205", "cannot add AnyError context to " ++ type_name(st, source))
+    }
+
+    // Reuse AnyError method resolution and keep argument evaluation on the
+    // Err branch, including preludes from nested expressions.
+    set_pos(st, pos)
+    let inline_mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let capture = begin_capture(st)
+    let guard = if source == target {
+        let pin = container_method(st, pos, original, target, "__pin_packet")
+        if pin < 0 {
+            report_error_at(st, pos, "E0910", "cold error guards require packet ownership")
+            ""
+        } else {
+            emit_stmt(st, "EXPR", "expr", " (ASSERT " ++ container_call(st, pin, original, "") ++
+                " (str \"cannot pin cold error packet\"))")
+            register_cold_error_cleanup(st, pos, target, original)
+        }
+    } else { "" }
+    let previous_guards = track_cold_error_guard(st, guard, original)
+    let mut enriched = parse_method_call_with_type_parameter(st, target, converted, true, -1, source != target)
+    write_state_cell(st.cold_error_guards, previous_guards)
+    if guard != "" {
+        // The enriched view owns the same packet after the call succeeds.
+        enriched = temporary_value(st, target, enriched)
+        let unpin = container_method(st, pos, original, target, "__unpin_packet")
+        if unpin >= 0 {
+            emit_stmt(st, "EXPR", "expr", " " ++ container_call(st, unpin, original, ""))
+        }
+        using_set_armed(st, guard, false)
+    }
+    let prelude = end_capture(st, capture)
+    write_state_cell(st.inline_mode, inline_mode)
+    flow_join(st, success)
+    return map_result_error(st, ty, target, receiver, binding, enriched, prelude)
+}
+
 fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let ok: i64 = type_component(st, ty, 0)
     let err: i64 = type_component(st, ty, 1)
+    if str_eq(name, "context") || str_eq(name, "context_coded") || str_eq(name, "with_field") {
+        let any_error = lookup_aggregate(st, "AnyError")
+        if declaration_in_package(st, any_error, "std.err", "AnyError") {
+            return parse_result_error_context(st, pos, ty, receiver, any_error)
+        }
+    }
     let known: bool = str_eq(name, "is_ok") || str_eq(name, "is_err") || str_eq(name, "unwrap_or")
     if known { flow_value_use(st, pos, receiver, ty, 9) }
     let ok_arm: String = "ok:_:" ++ ty_to_kir(st, ok)
@@ -2583,15 +2663,34 @@ fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, na
 }
 
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
-    return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1)
+    return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1, false)
 }
 
 fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter: i64) -> String {
-    return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter)
+    return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter, false)
+}
+
+// Only the scalar survives lowering. Package and source coordinates are
+// independent of the absolute checkout path.
+fn cold_error_site(st: CompilerState, pos: i64) -> String {
+    let file = path_basename(svec_get(st.tok_files, pos))
+    let key = package_name(st, pos) ++ ":" ++ file ++ ":" ++ i64_text(token_line(st, pos)) ++
+        ":" ++ i64_text(ivec_get(st.tok_cols, pos))
+    let hash = sym_index_hash(key) & 4294967295
+    return " (scalar u32 " ++ i64_text(if hash == 0 { 1 } else { hash }) ++ ")"
+}
+
+fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
+    if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
+    if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
+        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
+        return lookup_fn(st, method_name(st, owner, "__" ++ name ++ "_at"))
+    }
+    return -1
 }
 
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
-                                         instance: bool, type_parameter: i64) -> String {
+                                         instance: bool, type_parameter: i64, defer_receiver: bool) -> String {
     let pos: i64 = cur_pos(st)
     let projection = if instance { read_state_cell(st.projection_place) } else { 0 }
     let name: String = peek_text(st)
@@ -2791,7 +2890,34 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
-    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    let opaque_field = if id >= 0 && instance && str_eq(name, "with_field") &&
+        declaration_in_package(st, owner, "std.err", "AnyError") {
+        lookup_fn(st, method_name(st, owner, "__with_field"))
+    } else { -1 }
+    let moves = ivec_get(st.fn_moves, id)
+    let effect_param = effect_parameter_index(st, id)
+    let args: String = if opaque_field < 0 && !defer_receiver {
+        parse_effect_arguments(st, pos, name, params, moves, operands, effect_param)
+    } else {
+        let count = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, opaque_field >= 0)
+        check_call_arity(st, pos, name, ivec_len(params), count)
+        if defer_receiver {
+            // Context expressions can return or trap. Evaluate them before
+            // materializing the implicit AnyError in the receiver.
+            let values = ivec_get(operands, 0)
+            let preludes = ivec_get(operands, 1)
+            let types = ivec_get(operands, 2)
+            let mut i = 1
+            while i < count {
+                emit_statements(st, svec_get(preludes, i))
+                svec_set(preludes, i, "")
+                let value = temporary_value(st, ivec_get(types, i), svec_get(values, i))
+                svec_set(values, i, value)
+                i += 1
+            }
+        }
+        emit_arguments(st, operands)
+    }
     write_state_cell(st.receiver_loans, previous)
     if instance {
         check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
@@ -2811,6 +2937,16 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     set_last_ty(st, ret_ty)
     if place_call { target = target ++ ".$place" }
+    if opaque_field >= 0 {
+        return finish_mutable_call(st, pos, opaque_field, svec_get(st.fn_names, opaque_field), args, operands)
+    }
+    if id >= 0 && ret_ty == owner {
+        let stamped = cold_error_site_method(st, owner, name)
+        if stamped >= 0 {
+            return finish_mutable_call(st, pos, stamped, svec_get(st.fn_names, stamped),
+                args ++ cold_error_site(st, pos), operands)
+        }
+    }
     return finish_mutable_call(st, pos, id, target, args, operands)
 }
 
@@ -3068,7 +3204,7 @@ fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves
 
 fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64,
                           operands: i64, effect_param: i64) -> String {
-    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param)
+    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, false)
     if params != 0 {
         check_call_arity(st, pos, name, ivec_len(params), argc)
     }
@@ -3087,7 +3223,7 @@ fn parameter_use(moves: i64, index: i64) -> i64 {
 }
 
 fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, operands: i64, defer_numbers: bool) -> i64 {
-    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1)
+    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1, false)
 }
 
 fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expected: i64,
@@ -3231,19 +3367,77 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
     }
 }
 
+fn begin_sensitive_expression(st: CompilerState) -> i64 {
+    let enclosing = read_state_cell(st.expression_sensitivity)
+    write_state_cell(st.expression_sensitivity, 1)
+    write_state_cell(st.sensitive_tuple, 0)
+    return enclosing
+}
+
+fn end_sensitive_expression(st: CompilerState, enclosing: i64) -> bool {
+    let sensitive = read_state_cell(st.expression_sensitivity) == 2
+    write_state_cell(st.expression_sensitivity, enclosing)
+    return sensitive
+}
+
+fn mark_sensitive_expression(st: CompilerState) {
+    if read_state_cell(st.expression_sensitivity) == 1 { write_state_cell(st.expression_sensitivity, 2) }
+}
+
+// A tuple's elements describe the value only when it spans the entire
+// expression. Calls and other enclosing expressions keep the aggregate taint.
+fn remember_sensitive_tuple(st: CompilerState, start: i64, elements: i64) {
+    if elements == 0 || read_state_cell(st.expression_sensitivity) == 0 { return }
+    let span = ivec_new()
+    let _start = ivec_push(span, start)
+    let _end = ivec_push(span, cur_pos(st))
+    let _elements = ivec_push(span, elements)
+    write_state_cell(st.sensitive_tuple, span)
+}
+
+fn sensitive_tuple_at(st: CompilerState, start: i64) -> i64 {
+    let span = read_state_cell(st.sensitive_tuple)
+    if span == 0 || ivec_get(span, 0) != start || ivec_get(span, 1) != cur_pos(st) { return 0 }
+    return ivec_get(span, 2)
+}
+
+fn end_sensitive_value(st: CompilerState, enclosing: i64, start: i64) -> i64 {
+    let sensitive = end_sensitive_expression(st, enclosing)
+    if !sensitive { return 0 }
+    let elements = sensitive_tuple_at(st, start)
+    return if elements == 0 { -1 } else { elements }
+}
+
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
-                            operands: i64, defer_numbers: bool, effect_param: i64) -> i64 {
+                            operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool) -> i64 {
     let loans = read_state_cell(st.receiver_loans)
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
+    let mut opaque = false
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let arg_pos: i64 = cur_pos(st)
         let mut expected: i64 = -1
         if argc < arity {
             expected = ivec_get(params, argc)
         }
+        let track = cold_field && argc == 2
+        let enclosing = if track { begin_sensitive_expression(st) } else { 0 }
         capture_borrowed_argument(st, arg_pos, operands, expected, defer_numbers, argc, effect_param)
-        flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), argc), get_last_ty(st), parameter_use(moves, argc))
+        let values = ivec_get(operands, 0)
+        let value = svec_get(values, argc)
+        let actual = get_last_ty(st)
+        flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
+        if track {
+            let secret = declaration_in_package(st, actual, "std.config", "SecretString")
+            let sensitive = end_sensitive_expression(st, enclosing)
+            opaque = secret || sensitive
+            if secret || (opaque && actual == TY_STRING) {
+                // Evaluate the original expression exactly once without
+                // passing its bytes through the foreign call adapter.
+                svec_set(values, argc, "(with_expr str none (block (expr " ++ value ++ ") (tail (str \"\"))))")
+                ivec_set(ivec_get(operands, 2), argc, TY_STRING)
+            }
+        }
         if expected >= 0 {
             coerce_operand(st, operands, argc, arg_pos, expected, name)
         }
@@ -3254,6 +3448,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
     }
     write_state_cell(st.receiver_loans, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
+    if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
     return argc
 }
 
@@ -3275,6 +3470,67 @@ fn emit_arguments(st: CompilerState, operands: i64) -> String {
     return buf_as_str(b)
 }
 
+fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, name: String,
+                      binding: String) -> String {
+    let mut id = lookup_fn(st, method_name(st, source, name))
+    if id < 0 && trait_ty >= 0 {
+        id = lookup_trait_method_function(st, pos, source, name, trait_ty)
+    }
+    let flags = ivec_get(st.fn_flags, id)
+    let params = fn_param_types(st, id)
+    if id < 0 || !has_receiver(st, id) || !has_decl_flag(flags, 16) ||
+        ivec_len(params) != 1 || ivec_get(params, 0) != source || fn_ret(st, id) != TY_STRING ||
+        receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
+        return ""
+    }
+    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_err_boundary_callee(st, pos, name, id)
+    return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ binding ++ ")"
+}
+
+fn cold_error_default_message(st: CompilerState, source: i64, binding: String, fallback: String) -> String {
+    if aggregate_kind(st, source) != AGG_ENUM { return fallback }
+    let entry = aggregate_entry(st, source)
+    let redacted = "(str \"[REDACTED]\")"
+    if sensitive_annotation(st, ivec_get(entry, 0) - 1) { return redacted }
+    let names = member_names(st, source)
+    let variants = ivec_get(entry, 12)
+    let out = buf_new()
+    buf_push_str(out, "(match_expr str " ++ binding)
+    let mut i = 0
+    while i < svec_len(names) {
+        let message = if sensitive_annotation(st, ivec_get(ivec_get(variants, i), 0)) { redacted }
+            else { "(str " ++ kir_quote(svec_get(names, i)) ++ ")" }
+        buf_push_str(out, " (arm variant:" ++ aggregate_name(st, source) ++ ":" ++ i64_text(i) ++
+            " " ++ message ++ ")")
+        i += 1
+    }
+    buf_push_str(out, " (default " ++ fallback ++ "))")
+    return buf_as_str(out)
+}
+
+fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
+    if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
+    let kind = aggregate_kind(st, source)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    if declaration_in_package(st, source, "std.err", "ErrReport") {
+        let id = cold_error_site_method(st, target, "from_report")
+        if id < 0 { return "" }
+        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
+        return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ binding ++ cold_error_site(st, pos) ++ ")"
+    }
+    let id = cold_error_site_method(st, target, "coded")
+    if id < 0 { return "" }
+    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
+    let fallback = "(str " ++ kir_quote(aggregate_base_name(st, source)) ++ ")"
+    let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
+    let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
+    let message = cold_error_display(st, pos, trait_ty, source, "error_message", binding)
+    return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ (if code == "" { fallback } else { code }) ++
+        " " ++ (if message == "" { cold_error_default_message(st, source, binding, fallback) } else { message }) ++
+        cold_error_site(st, pos) ++ ")"
+}
+
 fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
     let kind: i64 = aggregate_kind(st, target)
     if kind < 1 || kind > 3 { return "" }
@@ -3287,6 +3543,8 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
         check_call_effects(st, pos, "from", declared_effect_mask(flags))
         return "(call " ++ from ++ " " ++ binding ++ ")"
     }
+    let cold = cold_error_conversion(st, pos, target, source, binding)
+    if cold != "" { return cold }
     if kind != 3 { return "" }
     let variants: i64 = member_types(st, target)
     let mut selected: i64 = -1
@@ -3307,28 +3565,43 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
     return "(enum " ++ aggregate_name(st, target) ++ " " ++ variant ++ " " ++ i64_text(selected) ++ " " ++ binding ++ ")"
 }
 
-fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
-    let ok: i64 = type_component(st, ty, 0)
-    let err: i64 = type_component(st, ty, 1)
-    let err_name: String = new_temporary(st)
-    let conversion: String = try_error_conversion(st, pos, target, err, "(var " ++ err_name ++ ")")
-    if str_eq(conversion, "") {
-        let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
-        set_last_ty(st, ty)
-        return operand
-    }
-    let converted: i64 = result_type(st, pos, ok, target)
-    let shape: String = ty_to_kir(st, converted)
-    let mut ok_name: String = "_"
-    let mut ok_value: String = "(void)"
-    if ok != 3 {
-        ok_name = new_temporary(st)
-        ok_value = "(var " ++ ok_name ++ ")"
-    }
+fn map_result_error(st: CompilerState, ty: i64, target: i64, operand: String,
+                    err_name: String, conversion: String, prelude: String) -> String {
+    let ok = type_component(st, ty, 0)
+    let err = type_component(st, ty, 1)
+    let converted = result_type(st, cur_pos(st), ok, target)
+    let shape = ty_to_kir(st, converted)
+    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
+    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " ++ ok_name ++ ")" }
+    let error = kir_branch(prelude, "(wrap err " ++ shape ++ " " ++ conversion ++ ")")
     set_last_ty(st, converted)
     return "(match_expr " ++ shape ++ " " ++ operand ++
         " (arm ok:" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " (wrap ok " ++ shape ++ " " ++ ok_value ++ "))" ++
-        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " (wrap err " ++ shape ++ " " ++ conversion ++ ")))"
+        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " " ++ error ++ "))"
+}
+
+fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
+    let err = type_component(st, ty, 1)
+    let err_name = new_temporary(st)
+    let conversion = try_error_conversion(st, pos, target, err, "(var " ++ err_name ++ ")")
+    if conversion == "" {
+        let _ok = require_type(st, pos, target, err, "`try` propagation")
+        set_last_ty(st, ty)
+        return operand
+    }
+    return map_result_error(st, ty, target, operand, err_name, conversion, "")
+}
+
+fn record_bare_anyerror_erasure(st: CompilerState, pos: i64, source: i64) {
+    if read_state_cell(st.emit_lints) == 0 || ivec_get(st.tok_kinds, pos) != BYTE_QUESTION ||
+        read_state_cell(st.closure_captures) != 0 { return }
+    let id = read_state_cell(st.current_fn_id)
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 16) { return }
+    let declaration = ivec_get(st.fn_positions, id)
+    let origin = ivec_get(aggregate_entry(st, source), 0)
+    if declaration < 0 || origin < 0 ||
+        same_package(st, token_package(st, declaration), token_package(st, origin)) { return }
+    let _site = ivec_push(st.bare_anyerror_sites, pos)
 }
 
 fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
@@ -3339,17 +3612,35 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
     }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
-    let mut result: String = operand
+    let mut result: String = "(try " ++ operand ++ ")"
     if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
         report_error_at(st, pos, "E0205", label ++ " requires a Result operand and a Result return type")
         set_last_ty(st, -1)
     } else {
         let target: i64 = type_component(st, ret, 1)
         let err: i64 = type_component(st, ty, 1)
-        if !can_widen_error(st, target, err) {
-            result = convert_try_result(st, pos, ty, target, operand)
+        let direct = !can_widen_error(st, target, err) && declaration_in_package(st, target, "std.err", "AnyError")
+        let error_name = if direct { new_temporary(st) } else { "" }
+        let conversion = if !direct { "" } else {
+            cold_error_conversion(st, pos, target, err, "(var " ++ error_name ++ ")")
         }
-        result = cleanup_exit_value(st, 0, get_last_ty(st), result)
+        if conversion != "" {
+            record_bare_anyerror_erasure(st, pos, err)
+            // Return from the failure arm directly, keeping the success value
+            // in its original layout and materializing the packet before cleanup.
+            let cold = new_temporary(st)
+            result = "(catch " ++ operand ++ " " ++ error_name ++ " " ++ ty_to_kir(st, err) ++
+                " (block (let " ++ cold ++ " " ++
+                ty_to_kir(st, target) ++ " " ++ conversion ++ ")" ++ errdefer_statements(st, 0, "(bool 1)") ++
+                " (ret (wrap err " ++ ty_to_kir(st, ret) ++ " (var " ++ cold ++ ")))))"
+        } else {
+            let input = if can_widen_error(st, target, err) { operand } else {
+                convert_try_result(st, pos, ty, target, operand)
+            }
+            let input_ty = get_last_ty(st)
+            result = "(try " ++ cleanup_exit_value(st, 0, input_ty,
+                preserve_returning_cold_error(st, input_ty, input)) ++ ")"
+        }
         set_last_ty(st, type_component(st, ty, 0))
         flow_value_use(st, operand_pos, operand, ty, 9)
         let success: i64 = flow_split(st, "")
@@ -3357,7 +3648,7 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
     }
-    return "(try " ++ result ++ ")"
+    return result
 }
 
 fn option_payload_type(st: CompilerState, ty: i64) -> i64 {
@@ -4172,7 +4463,8 @@ fn tuple_binding_start(st: CompilerState) -> bool {
     return peek_kind_at(st, offset) == 41 && peek_kind_at(st, offset + 1) == 61
 }
 
-fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subject: String) -> i64 {
+fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subject: String,
+                      sensitivity: i64) -> i64 {
     let bindings: i64 = ivec_new()
     let mut i: i64 = 0
     while i < ivec_len(names) {
@@ -4183,6 +4475,7 @@ fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subjec
         let values: i64 = svec_new()
         let _value: i64 = svec_push(values, "(field " ++ subject ++ " _" ++ i64_text(i) ++ " " ++ i64_text(i) ++ ")")
         let _values: i64 = ivec_push(binding, values)
+        let _sensitive = ivec_push(binding, if sensitivity > 0 { ivec_get(sensitivity, i) } else { sensitivity })
         let _binding: i64 = ivec_push(bindings, binding)
         i += 1
     }
@@ -4213,7 +4506,10 @@ fn parse_tuple_destructuring_let(st: CompilerState) {
     let pattern_end: i64 = cur_pos(st)
     if !expect_kind(st, 61, "`=` after tuple bindings") { return }
     let value_pos: i64 = cur_pos(st)
+    let enclosing = begin_sensitive_expression(st)
     let value: String = parse_expected(st, -1)
+    let sensitivity = end_sensitive_value(st, enclosing, value_pos)
+    if sensitivity != 0 { mark_sensitive_expression(st) }
     let ty: i64 = get_last_ty(st)
     if aggregate_kind(st, ty) != 22 {
         report_error_at(st, pos, "E0202", "tuple binding requires a tuple value, found " ++ type_name(st, ty))
@@ -4226,7 +4522,7 @@ fn parse_tuple_destructuring_let(st: CompilerState) {
         return
     }
     let subject: String = pattern_save_subject(st, ty, value)
-    let bindings: i64 = tuple_binding_plan(st, ty, names, modes, subject)
+    let bindings: i64 = tuple_binding_plan(st, ty, names, modes, subject, sensitivity)
     let base: i64 = var_count(st)
     let moved: bool = register_pattern_bindings(st, bindings)
     let mut unique_elements: bool = false
@@ -4254,12 +4550,16 @@ fn parse_destructuring_let(st: CompilerState) {
     let equals: i64 = cur_pos(st)
     advance(st)
     let subject_pos: i64 = cur_pos(st)
+    let enclosing = begin_sensitive_expression(st)
     let value: String = parse_expected(st, -1)
+    let sensitive = end_sensitive_expression(st, enclosing)
+    if sensitive { mark_sensitive_expression(st) }
     let ty: i64 = get_last_ty(st)
     let end: i64 = cur_pos(st)
     let subject: String = pattern_save_subject(st, ty, value)
     set_pos(st, pos)
     let group: PatternGroup = parse_pattern_group(st, ty, subject)
+    if sensitive { mark_sensitive_pattern(group.bindings) }
     if cur_pos(st) != equals {
         report_error_at(st, cur_pos(st), "E0844", "invalid destructuring pattern")
     }
@@ -4533,7 +4833,10 @@ fn parse_let(st: CompilerState, using_slot: bool) {
         return
     }
     let init_pos: i64 = cur_pos(st)
+    let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
+    let sensitivity = end_sensitive_value(st, enclosing, init_pos)
+    if sensitivity != 0 { mark_sensitive_expression(st) }
     let evacuation = read_state_cell(st.evacuated_from)
     if !annotated {
         ty = get_last_ty(st)
@@ -4585,6 +4888,7 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     let origin = island_value_origin(st, ty, init)
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    ivec_set(st.var_sensitive, binding, sensitivity)
     ivec_set(st.var_island_origins, binding, origin)
     flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
@@ -4756,7 +5060,13 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mode: i64 = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
+    let sensitivity = begin_sensitive_expression(st)
     let rhs: String = parse_expected(st, ty)
+    if end_sensitive_expression(st, sensitivity) {
+        mark_sensitive_expression(st)
+        // Keep taint across branches that may leave the sensitive value in place.
+        if id >= 0 && whole_binding { ivec_set(st.var_sensitive, id, -1) }
+    }
     flow_value_use(st, rhs_pos, rhs, get_last_ty(st), 8)
     let prelude: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
@@ -5042,7 +5352,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 }
                 let result = if inferring { actual } else { ret_ty }
                 cleanup_reason = cleanup_result_reason(st, result, coerced)
-                emit_stmt(st, "RET", "ret", " " ++ cleanup_exit_value(st, 0, result, coerced))
+                emit_stmt(st, "RET", "ret", " " ++ cleanup_exit_value(st, 0, result,
+                    preserve_returning_cold_error(st, result, coerced)))
             } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
@@ -8979,7 +9290,7 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
     let reason = cleanup_result_reason(st, result.ty, value)
-    value = cleanup_exit_value(st, result.defers, result.ty, value)
+    value = cleanup_exit_value(st, result.defers, result.ty, preserve_returning_cold_error(st, result.ty, value))
     flow_activation_exit(st, state, result, pos, reason)
     if result.ty == TY_VOID && !empty {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
@@ -9039,6 +9350,7 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
         if !assignable(st, expected, err_ty) {
             input = convert_try_result(st, pos, ty, expected, operand)
         }
+        input = preserve_returning_cold_error(st, get_last_ty(st), input)
         let err = type_component(st, get_last_ty(st), 1)
         let name = if err == TY_VOID { "_" } else { new_temporary(st) }
         let value = if err == TY_VOID { "(void)" } else { "(var " ++ name ++ ")" }
