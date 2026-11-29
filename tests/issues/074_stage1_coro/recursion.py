@@ -24,6 +24,12 @@ with tempfile.TemporaryDirectory() as directory:
             assert body.count("(call keel_coro_check_recursion ") == expected, (mode, name, body)
             if expected:
                 assert f'(call keel_coro_check_recursion (str "{callee}"))' in body
+    finite = temp / "finite.keel"
+    finite.write_text("fn sum(n: i64) -> i64 { if n == 0 { return 0 }; return n + sum(n - 1) }\n"
+                      "fn main() { assert_eq(sum(3), 6) }\n")
+    subprocess.run([compiler, "run", finite, "--release", "--sanitize=mem", f"--emit-kir={output}"],
+                   cwd=temp, env=env, check=True, timeout=60)
+    assert '(call keel_coro_check_recursion (str "sum"))' in output.read_text()
     result = subprocess.run([compiler, "run", fixture, "--sanitize=mem", "--coro-mode=stackful"],
                             cwd=temp, env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 101, result
