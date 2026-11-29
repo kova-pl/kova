@@ -87,20 +87,45 @@ impl[K: HashKey, V] IndexMap[K, V] {
     // The comparator must define a strict order and may not access this map.
     pub fn sort_by(self, less: fn(MapEntryView[K, V], MapEntryView[K, V]) -> bool) -> void {
         let count = self.entries.len()
+        if count < 2 { return }
+
+        // Sort offsets first so a comparator trap leaves both stores intact.
+        let order = Vec[i64].with_capacity(count)
+        defer order.destroy()
+        order.push(0)
         let mut index = 1
         while index < count {
+            order.push(index)
             let current = self.entries.index_get(index)
             let mut cursor = index
             while cursor > 0 {
-                let previous = self.entries.index_get(cursor - 1)
-                if !less(current, previous) {
+                let previous = order.index_get(cursor - 1)
+                if !less(current, self.entries.index_get(previous)) {
                     break
                 }
-                let _ = self.entries.set(cursor, previous)
+                let _ = order.set(cursor, previous)
                 cursor -= 1
             }
-            if cursor != index {
-                let _ = self.entries.set(cursor, current)
+            let _ = order.set(cursor, index)
+            index += 1
+        }
+
+        // Each offset names the original entry for that position. Apply each
+        // cycle in place and mark its positions as settled.
+        index = 0
+        while index < count {
+            if order.index_get(index) != index {
+                let first = self.entries.index_get(index)
+                let mut dest = index
+                let mut source = order.index_get(dest)
+                while source != index {
+                    let _ = self.entries.set(dest, self.entries.index_get(source))
+                    let _ = order.set(dest, dest)
+                    dest = source
+                    source = order.index_get(dest)
+                }
+                let _ = self.entries.set(dest, first)
+                let _ = order.set(dest, dest)
             }
             index += 1
         }

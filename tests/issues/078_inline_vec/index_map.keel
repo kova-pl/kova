@@ -1,5 +1,8 @@
 import std.collections.inline_vec.index_map.{IndexMap, IndexSet}
 import std.collections.{HashKey, MapEntryView}
+import std.err.{isolate}
+
+extern "c" fn keel_rt_audit_live_handles() -> i64
 
 pub struct CollisionKey {
     id: i64,
@@ -20,6 +23,11 @@ fn by_value(left: MapEntryView[CollisionKey, i64], right: MapEntryView[Collision
 }
 
 fn descending(left: i64, right: i64) -> bool { return left > right }
+
+fn ascending_with_trap(left: i64, right: i64) -> bool {
+    assert_msg(left != 1 || right != 2, "comparator trap")
+    return left < right
+}
 
 fn assert_index(map: IndexMap[CollisionKey, i64], index: i64, id: i64, value: i64) -> void {
     let entry = map.get_index(index) orelse {
@@ -123,9 +131,52 @@ fn test_set() -> void {
     assert(set.len() == 0 && set.get_index(0).is_none())
 }
 
+fn test_comparator_trap() -> void {
+    let map = IndexMap[CollisionKey, i64].with_capacity(3)
+    defer map.destroy()
+    let set = IndexSet[i64].with_capacity(3)
+    defer set.destroy()
+    let mut value = 3
+    while value > 0 {
+        assert(map.insert(key(value), value).is_none())
+        assert(set.insert(value))
+        value -= 1
+    }
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let map_result = isolate(|| -> void {
+        map.sort_by(|left: MapEntryView[
+            CollisionKey,
+            i64,
+        ], right: MapEntryView[CollisionKey, i64]| -> bool {
+            return ascending_with_trap(left.value, right.value)
+        },
+        )
+    })
+    assert(match map_result { Err(trap) => trap.message == "comparator trap", Ok(_) => false })
+    assert(unsafe { keel_rt_audit_live_handles() } == handles)
+    assert(map.len() == 3)
+    assert_index(map, 0, 3, 3)
+    assert_index(map, 1, 2, 2)
+    assert_index(map, 2, 1, 1)
+    map.sort_by(by_value)
+    assert_index(map, 0, 1, 1)
+    assert_index(map, 1, 2, 2)
+    assert_index(map, 2, 3, 3)
+
+    let set_result = isolate(|| -> void { set.sort_by(ascending_with_trap) })
+    assert(match set_result { Err(trap) => trap.message == "comparator trap", Ok(_) => false })
+    assert(unsafe { keel_rt_audit_live_handles() } == handles)
+    assert(set.len() == 3)
+    assert(set.get_index(0) == Some(3) && set.index_of(3) == Some(0))
+    assert(set.get_index(1) == Some(2) && set.index_of(2) == Some(1))
+    assert(set.get_index(2) == Some(1) && set.index_of(1) == Some(2))
+}
+
 fn main() -> i64 {
     test_map()
     test_set()
+    test_comparator_trap()
     println("issue 078 IndexMap and IndexSet PASS")
     return 0
 }
