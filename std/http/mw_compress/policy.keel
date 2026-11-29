@@ -20,6 +20,11 @@ pub enum ContentCoding {
     Deflate,
 }
 
+pub struct NegotiatedEncoding {
+    pub coding: ContentCoding,
+    pub identity_acceptable: bool,
+}
+
 impl ContentCoding {
     pub fn token(self) -> String {
         return match self {
@@ -294,7 +299,7 @@ fn mwc_observe_value(mut weights: MwcWeights, value: String) -> MwcWeights {
     return weights
 }
 
-fn mwc_choose(weights: MwcWeights) -> Option[ContentCoding] {
+fn mwc_choose(weights: MwcWeights) -> Option[NegotiatedEncoding] {
     let wildcard = weights.wildcard
     let has_wildcard = wildcard != MWC_Q_UNSET
     let gzip = if weights.gzip != MWC_Q_UNSET {
@@ -346,21 +351,37 @@ fn mwc_choose(weights: MwcWeights) -> Option[ContentCoding] {
         // An unlisted identity coding is a fallback, not an implicit
         // preference over an explicitly accepted compressor.
         if has_identity && identity > compression_q {
-            return Some(ContentCoding.Identity)
+            return Some(NegotiatedEncoding {
+                coding: ContentCoding.Identity,
+                identity_acceptable: identity_acceptable,
+            })
         }
-        return Some(compression)
+        return Some(NegotiatedEncoding {
+            coding: compression,
+            identity_acceptable: identity_acceptable,
+        })
     }
     if identity_acceptable {
-        return Some(ContentCoding.Identity)
+        return Some(NegotiatedEncoding {
+            coding: ContentCoding.Identity,
+            identity_acceptable: true,
+        })
     }
     return None
 }
 
 pub fn negotiate(accept_encoding: String) -> Option[ContentCoding] {
+    let negotiated = mwc_choose(mwc_observe_value(mwc_weights(), accept_encoding)) orelse {
+        return None
+    }
+    return Some(negotiated.coding)
+}
+
+pub fn negotiate_policy(accept_encoding: String) -> Option[NegotiatedEncoding] {
     return mwc_choose(mwc_observe_value(mwc_weights(), accept_encoding))
 }
 
-pub fn negotiate_headers(headers: String) -> Option[ContentCoding] {
+fn mwc_choose_headers(headers: String) -> Option[NegotiatedEncoding] {
     let mut weights = mwc_weights()
     let size = byte_len(headers)
     let mut offset = 0
@@ -380,6 +401,15 @@ pub fn negotiate_headers(headers: String) -> Option[ContentCoding] {
         offset = line_end + 2
     }
     return mwc_choose(weights)
+}
+
+pub fn negotiate_headers(headers: String) -> Option[ContentCoding] {
+    let negotiated = mwc_choose_headers(headers) orelse { return None }
+    return Some(negotiated.coding)
+}
+
+pub fn negotiate_headers_policy(headers: String) -> Option[NegotiatedEncoding] {
+    return mwc_choose_headers(headers)
 }
 
 pub fn negotiate_request(method: String, headers: String) -> Option[ContentCoding] {

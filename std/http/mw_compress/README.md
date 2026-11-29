@@ -37,10 +37,12 @@ empty or sub-threshold bodies; response bodies that already carry
 JavaScript, SVG, WebAssembly, GraphQL, form data, and OpenType fonts are
 compressible. `text/event-stream` and pre-compressed media types are not.
 
-Responses that remain eligible but negotiate identity, or whose encoded body
-would not be smaller, are returned unchanged except that
-`Vary: Accept-Encoding` is added. Existing `Vary` fields are preserved,
-case-insensitive duplicates are avoided, and `Vary: *` is not rewritten.
+Responses that remain eligible but negotiate identity are returned unchanged
+except that `Vary: Accept-Encoding` is added. If the encoded body would not
+be smaller, identity is used when acceptable; when the request excludes
+identity, the acceptable encoded body is retained instead. Existing `Vary`
+fields are preserved, case-insensitive duplicates are avoided, and
+`Vary: *` is not rewritten.
 
 ## Bounds
 

@@ -18,7 +18,8 @@ The suite covers:
   event streams, and responses that already carry `Content-Encoding`.
 - Input, output, and working-memory quotas including a boundary case where the
   source fits but peak compression memory does not; invalid limits;
-  not-acceptable negotiation; and incompressible-body fallback.
+  not-acceptable negotiation; incompressible-body fallback; and retaining an
+  encoded body when the request excludes identity.
 - Single-byte and prime-size write chunks, repeated request processing, and
   regular plus `--sanitize=mem` execution.
 
