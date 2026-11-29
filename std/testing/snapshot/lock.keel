@@ -1,116 +1,175 @@
 package std.testing.snapshot
 
-import std.internal.rt.{keel_str_address}
 import std.mem.{free, malloc}
+import std.text.{byte_at, byte_slice}
 
-extern "c" fn keel_fs_os_open(root: String) -> i64
-extern "c" fn keel_fs_os_destroy(fs: i64) -> void
+extern "c" fn keel_cap_require(bit: u64) -> bool
 
-@cfg(target_os: "macos")
-extern "c" fn keel_osfs_write_at(
-    fs: i64, path: SnapshotLockPath, offset: u64, data: usize, len: usize, count: usize,
-) -> i32
-@cfg(target_os: "linux")
-extern "c" fn keel_osfs_write_at(
-    fs: i64, path: SnapshotLockPath, offset: u64, data: usize, len: usize, count: usize,
-) -> i32
-@cfg(target_os: "windows")
-extern "c" fn keel_osfs_write_at(
-    fs: i64, path: i64, offset: u64, data: usize, len: usize, count: usize,
-) -> i32
-
-// Mirrors keel_path_view_t from the runtime.
-@repr(.c)
-struct SnapshotLockPath {
-    address: usize,
-    length: usize,
+// The runtime's keel_osfs_t holds a pointer to keel_osfs_root, whose first
+// member is the native directory handle. Borrow it while the OsFs is alive.
+fn snapshot_lock_root(fs: i64) -> i64 {
+    return unsafe { ptr_load[i64](fs, 0) }
 }
 
-// Create the sidecar through the confined filesystem without replacing its
-// inode. A zero-byte positional write opens or creates it without truncation.
-fn open_snapshot_lock(path: String) -> i64 {
-    let fs = unsafe { keel_fs_os_open(".") }
-    if fs == 0 { return 0 }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    let address = unsafe { keel_str_address(path) }
-    let view = SnapshotLockPath { address: address as usize, length: path.len as usize }
-    if !prepare_snapshot_lock(fs, view) { return 0 }
-    return acquire_snapshot_lock(path)
-}
-
-@cfg(target_os: "macos")
-fn prepare_snapshot_lock(fs: i64, view: SnapshotLockPath) -> bool {
-    return unsafe { keel_osfs_write_at(fs, view, 0, 0, 0, 0) } == 0
-}
-
-@cfg(target_os: "linux")
-fn prepare_snapshot_lock(fs: i64, view: SnapshotLockPath) -> bool {
-    return unsafe { keel_osfs_write_at(fs, view, 0, 0, 0, 0) } == 0
-}
-
-@cfg(target_os: "windows")
-fn prepare_snapshot_lock(fs: i64, view: SnapshotLockPath) -> bool {
-    // The Windows x64 C ABI passes a 16-byte aggregate indirectly.
-    let argument = unsafe { malloc(sizeof[SnapshotLockPath]()) }
-    if argument == 0 { return false }
-    defer { unsafe { free(argument) } }
-    unsafe { ptr_store[SnapshotLockPath](argument, 0, view) }
-    return unsafe { keel_osfs_write_at(fs, argument, 0, 0, 0, 0) } == 0
-}
-
-extern "c" fn fopen(path: String, mode: String) -> i64
-extern "c" fn fileno(stream: i64) -> i32
+extern "c" fn close(fd: i32) -> i32
 extern "c" fn flock(fd: i32, operation: i32) -> i32
-extern "c" fn fclose(stream: i64) -> i32
+extern "c" fn fstat(fd: i32, info: i64) -> i32
 extern "c" fn __error() -> *const i32
 extern "c" fn __errno_location() -> *const i32
 
 @cfg(target_os: "macos")
-fn acquire_snapshot_lock(path: String) -> i64 {
-    return flock_snapshot(path, unsafe { __error() }, lock_exclusive)
-}
+fn snapshot_errno() -> i32 { return unsafe { *__error() } }
 
 @cfg(target_os: "linux")
-fn acquire_snapshot_lock(path: String) -> i64 {
-    return flock_snapshot(path, unsafe { __errno_location() }, lock_exclusive)
+fn snapshot_errno() -> i32 { return unsafe { *__errno_location() } }
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u16](info + 4, 0) } as i32 }
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u16](info + 8, 0) } as i32 }
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u32](info + 24, 0) } as i32 }
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u32](info + 16, 0) } as i32 }
+
+fn snapshot_regular_file(fd: i32, mode: fn(i64) -> i32) -> bool {
+    // Aligned storage for struct stat. The mode accessor selects its ABI offset.
+    let info = unsafe { malloc(256) }
+    if info == 0 { return false }
+    defer { unsafe { free(info) } }
+    return unsafe { fstat(fd, info) } == 0 && mode(info) & 0xf000 == 0x8000 // S_IFMT, S_IFREG
 }
 
-@cfg(target_os: "macos")
-fn lock_exclusive(fd: i32) -> i32 { return unsafe { flock(fd, 2) } } // LOCK_EX
-
-@cfg(target_os: "linux")
-fn lock_exclusive(fd: i32) -> i32 { return unsafe { flock(fd, 2) } } // LOCK_EX
-
-fn flock_snapshot(path: String, errno_pointer: *const i32, lock_file: fn(i32) -> i32) -> i64 {
-    // Open the existing sidecar read/write for exclusive flock on NFS.
-    // Mode 'e' keeps the lock descriptor out of executed child processes.
-    let stream = unsafe { fopen(path, "r+e") }
-    if stream == 0 { return 0 }
-    let fd = unsafe { fileno(stream) }
-    while lock_file(fd) != 0 {
-        if unsafe { *errno_pointer } != 4 { // EINTR
-            let _ = unsafe { fclose(stream) }
-            return 0
+fn flock_snapshot(fd: i32, mode: fn(i64) -> i32, errno_pointer: *const i32) -> i64 {
+    if fd < 0 { return 0 }
+    if snapshot_regular_file(fd, mode) {
+        while true {
+            if unsafe { flock(fd, 2) } == 0 { return (fd as i64) + 1 } // LOCK_EX
+            if unsafe { *errno_pointer } != 4 { break } // EINTR
         }
     }
-    return stream
+    let _ = unsafe { close(fd) }
+    return 0
 }
 
-fn close_flock(stream: i64) -> void {
-    let _ = unsafe { fclose(stream) }
+fn close_flock(lock: i64) -> void {
+    let _ = unsafe { close((lock - 1) as i32) }
+}
+
+// Darwin's fixed-argument syscall entry point takes the creation mode in a
+// register. The public variadic openat ABI passes it on the stack on arm64.
+extern "c" fn __openat(dirfd: i32, path: String, flags: i32, mode: i32) -> i32
+
+@cfg(target_os: "macos")
+fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+    if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
+    let root = unsafe { ptr_load[i32](snapshot_lock_root(fs), 0) }
+    // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY.
+    let flags: i32 = 0x2 | 0x200 | 0x4 | 0x1000000 | 0x20000000
+    let mut fd = unsafe { __openat(root, path, flags, 384) } // 0600
+    while fd < 0 && snapshot_errno() == 4 {
+        fd = unsafe { __openat(root, path, flags, 384) }
+    }
+    return flock_snapshot(fd, snapshot_file_mode, unsafe { __error() })
 }
 
 @cfg(target_os: "macos")
 fn release_snapshot_lock(lock: i64) -> void { close_flock(lock) }
 
 @cfg(target_os: "linux")
+extern "c" fn syscall(number: i64, dirfd: i64, path: String, how: i64, size: i64) -> i64
+@cfg(target_os: "linux")
+extern "c" fn openat(dirfd: i32, path: String, flags: i32, mode: i32) -> i32
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn linux_nofollow() -> i32 { return 0x20000 }
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn linux_directory() -> i32 { return 0x10000 }
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn linux_nofollow() -> i32 { return 0x8000 }
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn linux_directory() -> i32 { return 0x4000 }
+
+@cfg(target_os: "linux")
+fn linux_lock_openat(parent: i32, path: String, flags: i32) -> i32 {
+    let mut fd = unsafe { openat(parent, path, flags, 384) }
+    while fd < 0 && snapshot_errno() == 4 {
+        fd = unsafe { openat(parent, path, flags, 384) }
+    }
+    return fd
+}
+
+@cfg(target_os: "linux")
+fn linux_lock_walk(root: i32, path: String, flags: i32) -> i32 {
+    let mut parent = root
+    let mut start = 0
+    while true {
+        let mut end = start
+        while end < path.len && byte_at(path, end) != 47 { end += 1 }
+        let segment = byte_slice(path, start, end)
+        let open_flags: i32 = if end == path.len { flags } else { 0x80000 | linux_directory() }
+        let child = linux_lock_openat(parent, segment, open_flags | linux_nofollow())
+        if parent != root { let _ = unsafe { close(parent) } }
+        if child < 0 || end == path.len { return child }
+        parent = child
+        start = end + 1
+    }
+    return -1
+}
+
+@cfg(target_os: "linux")
+fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+    if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
+    let root = unsafe { ptr_load[i32](snapshot_lock_root(fs), 0) }
+    let flags: i32 = 0x2 | 0x40 | 0x800 | 0x80000 // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC
+    let how = unsafe { malloc(24) }
+    if how == 0 { return 0 }
+    defer { unsafe { free(how) } }
+    unsafe {
+        ptr_store[u64](how, 0, flags as u64)
+        ptr_store[u64](how, 1, 384) // 0600
+        ptr_store[u64](how, 2, 0x08 | 0x04) // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+    }
+    let mut fd = unsafe { syscall(437, root as i64, path, how, 24) } as i32 // SYS_openat2
+    while fd < 0 && snapshot_errno() == 4 {
+        fd = unsafe { syscall(437, root as i64, path, how, 24) } as i32
+    }
+    if fd < 0 && snapshot_errno() == 38 { // ENOSYS
+        fd = linux_lock_walk(root, path, flags)
+    }
+    return flock_snapshot(fd, snapshot_file_mode, unsafe { __errno_location() })
+}
+
+@cfg(target_os: "linux")
 fn release_snapshot_lock(lock: i64) -> void { close_flock(lock) }
 
-extern "c" fn CreateFileA(
-    path: String, access: u32, sharing: u32, security: usize, creation: u32, flags: u32, template: usize,
-) -> i64
 extern "c" fn LockFileEx(handle: i64, flags: u32, reserved: u32, low: u32, high: u32, overlapped: i64) -> i32
 extern "c" fn CloseHandle(handle: i64) -> i32
+extern "c" fn GetFileInformationByHandleEx(handle: i64, kind: i32, info: i64, size: u32) -> i32
+extern "c" fn GetFileType(handle: i64) -> u32
+
+type SnapshotNtCreate = fn(i64, u32, i64, i64, i64, u32, u32, u32, u32, i64, u32) -> i32
+
+@repr(.c)
+struct SnapshotLockUnicodeString {
+    length: u16,
+    capacity: u16,
+    buffer: i64,
+}
+
+@repr(.c)
+struct SnapshotLockObjectAttributes {
+    length: u32,
+    root: i64,
+    name: i64,
+    flags: u32,
+    security: i64,
+    quality_of_service: i64,
+}
 
 @repr(.c)
 struct SnapshotLockOverlapped {
@@ -122,21 +181,60 @@ struct SnapshotLockOverlapped {
 }
 
 @cfg(target_os: "windows")
-fn acquire_snapshot_lock(path: String) -> i64 {
-    let overlapped = unsafe { malloc(sizeof[SnapshotLockOverlapped]()) }
-    if overlapped == 0 { return 0 }
-    defer { unsafe { free(overlapped) } }
+fn open_snapshot_lock(fs: i64, path: String) -> i64 {
+    if !unsafe { keel_cap_require(2) } { return 0 } // KEEL_CAP_FS_WRITE
+    if path.len > 32767 { return 0 }
+    let root = snapshot_lock_root(fs)
+    let directory = unsafe { ptr_load[i64](root, 0) }
+    // The Windows keel_osfs_root stores its NtCreateFile pointer after the
+    // directory handle, canonical path pointer, and canonical path length.
+    let create = unsafe { ptr_load[SnapshotNtCreate](root, 3) }
+
+    // Share scratch storage for the output handle, IO_STATUS_BLOCK,
+    // UNICODE_STRING, OBJECT_ATTRIBUTES, and the ASCII path widened to UTF-16.
+    let scratch = unsafe { malloc(88 + path.len * 2) }
+    if scratch == 0 { return 0 }
+    defer { unsafe { free(scratch) } }
+    let io = scratch + 8
+    let name = scratch + 24
+    let attributes = scratch + 40
+    let wide = scratch + 88
+    let mut index = 0
+    while index < path.len {
+        let ch = byte_at(path, index)
+        let windows_char = if ch == 47 { 92 } else { ch }
+        unsafe { ptr_store[u16](wide, index, windows_char as u16) }
+        index += 1
+    }
+    let length = (path.len * 2) as u16
     unsafe {
-        ptr_store[SnapshotLockOverlapped](overlapped, 0, SnapshotLockOverlapped {
-            internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0,
+        ptr_store[SnapshotLockUnicodeString](name, 0, SnapshotLockUnicodeString {
+            length: length, capacity: length, buffer: wide,
+        })
+        ptr_store[SnapshotLockObjectAttributes](attributes, 0, SnapshotLockObjectAttributes {
+            length: sizeof[SnapshotLockObjectAttributes]() as u32,
+            root: directory, name: name, flags: 0x40 | 0x1000, // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+            security: 0, quality_of_service: 0,
         })
     }
-    // GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-    // OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-    let handle = unsafe { CreateFileA(path, 0xc0000000, 3, 0, 3, 0x00200000, 0) }
-    if handle == -1 { return 0 }
-    // A synchronous handle blocks for LOCKFILE_EXCLUSIVE_LOCK.
-    if unsafe { LockFileEx(handle, 2, 0, 1, 0, overlapped) } != 0 { return handle }
+    // SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA,
+    // FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, and a synchronous,
+    // non-directory handle. The object flags forbid traversal of reparse points.
+    let status = create(scratch, 0x100083, attributes, io, 0, 0x80, 3, 3, 0x60, 0, 0)
+    if status < 0 { return 0 }
+    let handle = unsafe { ptr_load[i64](scratch, 0) }
+    // Reject reparse points on the opened handle, then reuse the scratch space
+    // for the OVERLAPPED structure used to lock that handle.
+    if unsafe { GetFileType(handle) } == 1 &&
+        unsafe { GetFileInformationByHandleEx(handle, 9, scratch, 8) } != 0 &&
+        (unsafe { ptr_load[u32](scratch, 0) } & 0x400) == 0 {
+        unsafe {
+            ptr_store[SnapshotLockOverlapped](scratch, 0, SnapshotLockOverlapped {
+                internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0,
+            })
+        }
+        if unsafe { LockFileEx(handle, 2, 0, 1, 0, scratch) } != 0 { return handle }
+    }
     release_snapshot_lock(handle)
     return 0
 }

@@ -5,7 +5,7 @@ package std.testing.snapshot
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.fs.{FsErr, OsFs, path_dirname, path_join}
+import std.fs.{path_dirname, path_join}
 import std.internal.rt.{
     keel_buf_as_str,
     keel_buf_free,
@@ -21,6 +21,16 @@ import diff.{unified_diff}
 import lock.{open_snapshot_lock, release_snapshot_lock}
 
 extern "c" fn keel_buf_take_text_value(buffer: i64) -> i64
+
+// Share the runtime OsFs capability between snapshot I/O and sidecar locking.
+extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_destroy(fs: i64) -> void
+extern "c" fn keel_fs_os_last_err() -> i64
+extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "c" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 const SNAPSHOT_FORMAT: String = "keel-snapshot v1"
 const SNAPSHOT_MAX_BYTES: i64 = 16777216
@@ -241,14 +251,15 @@ fn failure(
     }
 }
 
-fn fs_error_name(error: FsErr) -> String {
+fn fs_error_name(error: i64) -> String {
+    // KEEL_IO_* in rt_io.h.
     return match error {
-        FsErr.NotFound => "not found",
-        FsErr.PermissionDenied => "permission denied",
-        FsErr.InvalidPath => "invalid path",
-        FsErr.LimitExceeded => "size limit exceeded",
-        FsErr.ReadOnly => "read-only filesystem",
-        FsErr.Other => "I/O error",
+        6 => "not found",
+        5 => "permission denied",
+        8 => "invalid path",
+        3 => "size limit exceeded",
+        7 => "read-only filesystem",
+        _ => "I/O error",
     }
 }
 
@@ -1397,11 +1408,12 @@ fn build_snapshot_text(
     return snapshot_header_sorted(name, suite, kind, sort_lines) ++ body
 }
 
-fn read_baseline(fs: OsFs, path: String) -> Result[Option[String], SnapshotFailure] {
-    return match fs.read_to_string(path, SNAPSHOT_MAX_BYTES) {
-        Ok(value) => Ok(Some(value)),
-        Err(FsErr.NotFound) => Ok(None),
-        Err(error) => Err(failure(
+fn read_baseline(fs: i64, path: String) -> Result[Option[String], SnapshotFailure] {
+    let value = unsafe { keel_fs_os_read_string(fs, path, SNAPSHOT_MAX_BYTES) }
+    return match unsafe { keel_fs_os_last_err() } {
+        0 => Ok(Some(value)),
+        6 => Ok(None), // KEEL_IO_NOT_FOUND
+        error => Err(failure(
             SnapshotErrorKind.Io,
             path,
             "",
@@ -1411,10 +1423,10 @@ fn read_baseline(fs: OsFs, path: String) -> Result[Option[String], SnapshotFailu
     }
 }
 
-fn write_snapshot(fs: OsFs, path: String, content: String) -> Result[void, SnapshotFailure] {
-    return match fs.write_atomic(path, content) {
-        Ok(_) => Ok(void),
-        Err(error) => Err(failure(
+fn write_snapshot(fs: i64, path: String, content: String) -> Result[void, SnapshotFailure] {
+    return match unsafe { keel_fs_os_write_atomic(fs, path, content) } {
+        0 => Ok(void),
+        error => Err(failure(
             SnapshotErrorKind.Io,
             path,
             "",
@@ -1424,8 +1436,8 @@ fn write_snapshot(fs: OsFs, path: String, content: String) -> Result[void, Snaps
     }
 }
 
-fn remove_if_present(fs: OsFs, path: String) -> void {
-    fs.remove(path) catch |_| {}
+fn remove_if_present(fs: i64, path: String) -> void {
+    let _ = unsafe { keel_fs_os_remove(fs, path) }
 }
 
 fn update_from_environment() -> bool {
@@ -1494,7 +1506,9 @@ fn run_snapshot(
         ))
     }
 
-    let fs = OsFs.open(".") catch |error| {
+    let fs = unsafe { keel_fs_os_open(".") }
+    if fs == 0 {
+        let error = unsafe { keel_fs_os_last_err() }
         return Err(failure(
             SnapshotErrorKind.Io,
             options.directory,
@@ -1503,10 +1517,11 @@ fn run_snapshot(
             "cannot open snapshot root: " ++ fs_error_name(error),
         ))
     }
-    defer fs.destroy()
+    defer { unsafe { keel_fs_os_destroy(fs) } }
     let parent = path_dirname(baseline_path)
     if parent != "" && parent != "." {
-        fs.mkdir_all(parent) catch |error| {
+        let error = unsafe { keel_fs_os_mkdir_all(fs, parent) }
+        if error != 0 {
             return Err(failure(
                 SnapshotErrorKind.Io,
                 parent,
@@ -1524,14 +1539,15 @@ fn run_snapshot(
         diff: "",
     }
     // A match with no candidate file needs no cleanup or lock file.
-    if !fs.is_file(candidate_path) && try read_baseline(fs, baseline_path) == Some(content) {
+    if unsafe { keel_fs_os_is_file(fs, candidate_path) } == 0 && try read_baseline(fs, baseline_path) == Some(content) {
         return Ok(matched)
     }
 
     // Retain the sidecar so contenders keep locking the same file across
     // atomic replacements of the baseline and candidate.
-    let lock_path = path_join(options.directory, name ++ ".lock")
-    let lock = open_snapshot_lock(lock_path)
+    let directory = if options.directory == "." { "" } else { options.directory }
+    let lock_path = path_join(directory, name ++ ".lock")
+    let lock = open_snapshot_lock(fs, lock_path)
     if lock == 0 {
         return Err(failure(SnapshotErrorKind.Io, lock_path, "", "", "cannot lock snapshot"))
     }
@@ -1568,7 +1584,7 @@ fn run_snapshot(
 
     let baseline = existing orelse ""
     if baseline == content {
-        if fs.is_file(candidate_path) {
+        if unsafe { keel_fs_os_is_file(fs, candidate_path) } != 0 {
             let candidate = read_baseline(fs, candidate_path) catch |_| { None }
             if candidate == Some(baseline) {
                 remove_if_present(fs, candidate_path)

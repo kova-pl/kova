@@ -47,6 +47,27 @@ def assert_outcome(process, expected):
     assert output == expected + b"\n", output
 
 
+def test_sidecar_must_be_regular(compiler, work, sanitize):
+    directory = work / "snapshots"
+    directory.mkdir()
+    sidecar = directory / "shared.lock"
+    target = work / "unrelated"
+    target.write_bytes(b"untouched\n")
+
+    for symlink in (True, False):
+        if symlink:
+            sidecar.symlink_to(target)
+        else:
+            os.mkfifo(sidecar)
+        with start_assertion(compiler, work, sanitize, "baseline", update=True) as process:
+            output, _ = process.communicate(timeout=10)
+            assert process.returncode == 1, output
+            assert output == b"cannot lock snapshot\n", output
+        assert not (directory / "shared.snap").exists()
+        assert target.read_bytes() == b"untouched\n"
+        sidecar.unlink()
+
+
 def test_snapshot_lock(compiler, work, sanitize):
     with start_assertion(compiler, work, sanitize, "baseline", update=True) as process:
         assert_outcome(process, b"created")
@@ -97,6 +118,8 @@ if __name__ == "__main__":
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--sanitize", choices=["mem"])
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="keel-snapshot-sidecar-") as work:
+        test_sidecar_must_be_regular(args.compiler.resolve(), Path(work), args.sanitize == "mem")
     with tempfile.TemporaryDirectory(prefix="keel-snapshot-lock-") as work:
         test_snapshot_lock(args.compiler.resolve(), Path(work), args.sanitize == "mem")
-    print("[PASS] cross-process snapshot writes and stale candidate cleanup")
+    print("[PASS] snapshot lock confinement, cross-process writes, and stale candidate cleanup")
