@@ -1169,6 +1169,34 @@ fn test_caller_cancellation() -> void {
     require("canceled handler slot drains promptly", wait_server_active(server, 0, 500))
 }
 
+fn test_permanent_write_failure_closes_transport() -> Result[void, RpcError] {
+    let (mut raw, stream) = try loopback_pair()
+    defer raw.close()
+    // A locally half-closed write direction accepts reads but fails every
+    // send. A far-future request deadline must not turn that permanent
+    // socket failure into a long backpressure wait.
+    require(
+        "half-close the server write direction",
+        unsafe { shutdown(stream.fd, 1) } == 0,
+    )
+    let server = try RpcServer.from_stream(stream, RpcConfig.new(4096, 1), test_handler, 0)
+    defer server.destroy()
+    try send_test_frame(
+        raw,
+        Frame.request(71, unix_now_ms() + 10000, bytes_of("permanent")),
+        4096,
+    )
+    let deadline = monotonic_now_ns() + 1000000000
+    while !server.is_closed() && monotonic_now_ns() < deadline {
+        sleep_ms(1)
+    }
+    require(
+        "a permanent reply write failure closes the transport immediately",
+        server.is_closed() && server.active_count() == 0,
+    )
+    return Ok(void)
+}
+
 fn test_peer_disconnect_inflight() -> void {
     let config = RpcConfig.new(4096, 8)
     let (client, server) = open_pair(config) catch |_| {
@@ -1600,6 +1628,9 @@ fn main() {
         "queued server deadline fixture",
         false,
     ) }
+    test_permanent_write_failure_closes_transport() catch |_| {
+        require("permanent write failure fixture", false)
+    }
     test_caller_cancellation()
     test_cancel_with_full_client_queue() catch |_| { require(
         "saturated client cancel fixture",

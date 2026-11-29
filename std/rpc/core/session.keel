@@ -1419,11 +1419,6 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
         None => { return },
     }
     using let writer = move write_half
-    let write_waiter = Completion.try_create() orelse {
-        server_stop_transport(address, RpcError.OutOfMemory, scope)
-        return
-    }
-    defer write_waiter.destroy()
     while true {
         let sequence = match outbox.recv() {
             Ok(value) => value,
@@ -1501,6 +1496,7 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             break
                         }
                     }
+                    let mut wait_until = 0
                     let result = if deadline_ns == 0 {
                         writer.send_bytes(chunk)
                     } else {
@@ -1508,10 +1504,19 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             failed = true
                             break
                         }
-                        // An immediately expiring shield turns send_bytes into
-                        // one nonblocking attempt, so a writable wake cannot
-                        // bypass the deadline check above.
-                        let previous = unsafe { keel_cancel_shield_enter(0) }
+                        let now = monotonic_now_ns()
+                        let wait_ns = min_i64(
+                            deadline_ns - now,
+                            RPC_REPLY_WRITE_POLL_NS,
+                        )
+                        if wait_ns <= 0 {
+                            continue
+                        }
+                        wait_until = now + wait_ns
+                        // A short positive shield makes send_bytes wait for a
+                        // writable wake without ignoring session teardown for
+                        // longer than one poll interval.
+                        let previous = unsafe { keel_cancel_shield_enter(wait_ns as u64) }
                         let attempted = writer.send_bytes(chunk)
                         unsafe { keel_cancel_shield_leave(previous) }
                         attempted
@@ -1522,22 +1527,14 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                     let sent = match result {
                         Ok(count) => count,
                         Err(error) => {
-                            if error == TcpHalfErr.IoFailed && deadline_ns != 0 {
-                                let now = monotonic_now_ns()
-                                if now >= deadline_ns {
-                                    continue
-                                }
-                                let wait_ns = min_i64(
-                                    deadline_ns - now,
-                                    RPC_REPLY_WRITE_POLL_NS,
-                                )
-                                match write_waiter.wait_until(now + wait_ns) {
-                                    Err(SyncErr.Canceled) => {
-                                        failed = true
-                                        break
-                                    },
-                                    _ => {},
-                                }
+                            // TcpHalfErr folds WouldBlock/timeout and permanent
+                            // socket failures into IoFailed. A return at or
+                            // after the short write deadline was a writable
+                            // timeout; anything earlier is a dead socket and
+                            // must not stall the queue until the reply
+                            // deadline.
+                            if error == TcpHalfErr.IoFailed && wait_until != 0 &&
+                            monotonic_now_ns() >= wait_until {
                                 continue
                             }
                             failed = true
