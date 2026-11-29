@@ -3,7 +3,7 @@
 package std.iter.par
 
 import std.mem.{ArenaMgr, __alloc_state, __current_arena, __free_state}
-import std.task.{SpawnErr, TaskMgr, is_canceled, scope}
+import std.task.{SpawnErr, TaskMgr, __scope_workers, is_canceled}
 
 extern "c" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
 
@@ -37,27 +37,21 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
 
     let manager = TaskMgr.isolated(workers, 0)
     defer manager.destroy()
-    let admission = scope[Option[SpawnErr]](manager, 0, |children| {
-        for _ in 0..workers {
-            children.spawn(move || {
-                while !is_canceled() {
-                    // The atomic ticket gives one worker exclusive access to each chunk.
-                    let index = unsafe { keel_atomic_i64_fetch_add(next, 1, 0) }
-                    if index < 0 || index >= count { return }
-                    let start = index * chunk_size
-                    let remaining = length - start
-                    let end = start + (if chunk_size < remaining { chunk_size } else { remaining })
-                    let scratch = ArenaMgr.create(scratch_bytes)
-                    defer scratch.destroy()
-                    visit(start, end, scratch)
-                }
-                children.cancel()
-            }) catch |error| { return Some(error) }
+    __scope_workers(manager, workers, |children| {
+        while !is_canceled() {
+            // The atomic ticket gives one worker exclusive access to each chunk.
+            let index = unsafe { keel_atomic_i64_fetch_add(next, 1, 0) }
+            if index < 0 || index >= count { return }
+            let start = index * chunk_size
+            let remaining = length - start
+            let end = start + (if chunk_size < remaining { chunk_size } else { remaining })
+            let scratch = ArenaMgr.create(scratch_bytes)
+            defer scratch.destroy()
+            visit(start, end, scratch)
         }
-        return None
+        children.cancel()
     }) catch |error| { return Err(ParErr.Spawn(error)) }
-
-    return match admission { Some(error) => Err(ParErr.Spawn(error)), None => Ok(void) }
+    return Ok(void)
 }
 
 // Each invocation owns its chunk and runs with a private scratch arena.

@@ -2,8 +2,8 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
-import std.sync.{Channel}
-import std.task.{SpawnErr, TaskMgr, cancel_current}
+import std.sync.{Channel, SyncErr}
+import std.task.{SpawnErr, TaskMgr, __scope_workers, cancel_current, with_cancel_shield}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 
@@ -36,6 +36,27 @@ test "parallel chunks report cancellation before all chunks run" {
     assert_eq(items[1], 2)
     assert_eq(items[2], 3)
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
+
+test "partial worker admission cancels a worker waiting for its peer" {
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let peer = Channel.create(0)
+    defer peer.destroy()
+    let observed = Channel.create(1)
+    defer observed.destroy()
+    let result = __scope_workers(manager, 2, |_| {
+        assert(select biased {
+            recv(peer) => |received| {
+                match received { Err(SyncErr.Canceled) => true, _ => false }
+            },
+            canceled => true,
+            tick(1000) => false,
+        })
+        with_cancel_shield[void](1000, || { observed.send(1) catch |_| { assert(false) } })
+    })
+    assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(observed.try_recv() orelse -1, 1)
 }
 
 test "parallel writes evacuate strings into the caller arena" {
