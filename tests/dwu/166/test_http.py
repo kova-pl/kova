@@ -50,6 +50,22 @@ class LockedBroker(Broker):
             self.response.set_result(response)
 
 
+class FailingCancelBroker(Broker):
+    def __init__(self):
+        super().__init__()
+        self.on_start = None
+
+    def start(self, destination, request, options):
+        self.calls.append((destination, request, options))
+        if self.on_start is not None:
+            self.on_start()
+        return Transfer(self.response, self.cancel)
+
+    def cancel(self):
+        self.stopped.set()
+        raise RuntimeError("cancellation failed")
+
+
 class HttpTests(unittest.TestCase):
     def request(self, vm, authority="api.test", headers=None):
         request = vm.http.request(vm.http.fields() if headers is None else headers)
@@ -353,6 +369,30 @@ class HttpTests(unittest.TestCase):
                 self.assertFalse(completion.is_alive(), "late completion deadlocked on the broker lock")
                 self.assertTrue(broker.stopped.wait(2))
                 self.assertEqual(http.response_get(future), ok(err(Case("HTTP-response-timeout"))))
+
+    def test_timeout_during_transport_startup_reclaims_response_future(self):
+        broker = FailingCancelBroker()
+        with host(grant=grant(AUTHORITY), transport=broker.start) as vm:
+            http = vm.http
+            now = 0
+            expired = []
+            with (
+                patch("p2_host.http.monotonic_ns", side_effect=lambda: now),
+                patch.object(http.deadlines, "add", side_effect=expired.append),
+            ):
+                options = http.options()
+                http.option_set("first_byte_timeout", options, 10)
+
+                def expire_during_start():
+                    nonlocal now
+                    now = 10
+                    expired[0].expire()
+
+                broker.on_start = expire_during_start
+                with self.assertRaisesRegex(RuntimeError, "cancellation failed"):
+                    http.outgoing_handle(self.request(vm), options)
+                self.assertTrue(broker.stopped.is_set())
+                self.assertEqual(len(vm.resources), 0)
 
     def test_dropped_body_aborts_deferred_request(self):
         broker = Broker()

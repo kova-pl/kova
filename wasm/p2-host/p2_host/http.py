@@ -560,7 +560,11 @@ class Http:
             self.table.drop(handle)
             raise
         if message.body is None or message.body.finished:
-            send()
+            try:
+                send()
+            except Exception:
+                self.table.drop(handle)
+                raise
         else:
             message.body.on_finish = send
         return ok(handle)
