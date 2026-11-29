@@ -4,7 +4,7 @@ package dwu.w5_124
 
 import std.bytes.{Bytes}
 import std.io.{Reactor}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.net.tcp_halves.{TcpHalves}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
 import std.rpc.core.{
@@ -639,6 +639,53 @@ fn test_deadline_expiration() -> void {
     reply.destroy()
 }
 
+fn test_deadline_with_stalled_writer() -> void {
+    let (stream, other) = loopback_pair() catch |_| {
+        require("open stalled-writer pair", false)
+        return
+    }
+    let mut peer = other
+    defer peer.close()
+    let halves = TcpHalves.split(move stream) catch |_| {
+        require("split stalled-writer stream", false)
+        return
+    }
+    // Local tasks run only when their owner drives the manager. Leave the
+    // writer parked until more calls have timed out than the queue can hold.
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let client = RpcClient.open_with_manager(
+        move halves,
+        RpcConfig.new(128, 1),
+        manager,
+    ) catch |_| {
+        require("start stalled-writer client", false)
+        return
+    }
+    let started = monotonic_now_ns()
+    let mut attempt = 0
+    while attempt < 20 {
+        let arena = ArenaMgr.create(65536)
+        let timed_out = with (mem: arena) {
+            let request = bytes_of("arena request")
+            match client.call_timeout(request, 5) {
+                Err(RpcError.DeadlineExceeded) => true,
+                _ => false,
+            }
+        }
+        arena.destroy()
+        require("stalled writer respects each deadline", timed_out)
+        require("stalled writer leaves no waiter", client.inflight_count() == 0)
+        attempt += 1
+    }
+    require("full outbound queue never blocks past the deadline",
+        monotonic_now_ns() - started < 1500000000,
+    )
+    client.shutdown()
+    require("stalled-writer tasks drain", manager.join(monotonic_now_ns() + 1000000000))
+    client.destroy()
+}
+
 fn test_caller_cancellation() -> void {
     let config = RpcConfig.new(4096, 8)
     let (client, server) = open_pair(config) catch |_| {
@@ -1017,6 +1064,7 @@ fn main() {
     test_loopback_echo()
     test_concurrent_out_of_order()
     test_deadline_expiration()
+    test_deadline_with_stalled_writer()
     test_caller_cancellation()
     test_peer_disconnect_inflight()
     test_inflight_limit()

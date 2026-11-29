@@ -435,14 +435,26 @@ fn server_stop_transport(address: SessionState, error: RpcError, scope: TaskScop
     scope.cancel()
 }
 
+fn client_remove_outbound(address: SessionState, sequence: i64) -> bool {
+    rpc_lock(address.gate)
+    let data = client_state(address).outbound.remove(sequence)
+    address.gate.unlock()
+    match data {
+        Some(bytes) => {
+            bytes.destroy()
+            return true
+        },
+        None => { return false },
+    }
+}
+
 fn client_enqueue(
     address: SessionState,
     frame: Frame,
-    shield_send: bool,
-) -> Result[void, RpcError] {
-    let encoded = encode_owned_frame(frame, address.max_frame_bytes) catch |error| {
-        return Err(error)
-    }
+    deadline_ns: i64,
+    control: bool,
+) -> Result[i64, RpcError] {
+    let encoded = try encode_owned_frame(frame, address.max_frame_bytes)
     rpc_lock(address.gate)
     let mut current = client_state(address)
     if current.closed != 0 {
@@ -462,26 +474,51 @@ fn client_enqueue(
     client_store(address, current)
     address.gate.unlock()
 
-    let sent = if shield_send {
-        with_cancel_shield[Result[void, SyncErr]](5000, move || {
-            return address.outbox.send(sequence)
+    let outbox = address.outbox
+    let sent = client_admit_outbound(outbox, sequence, deadline_ns, control)
+    sent catch |error| {
+        let _ = client_remove_outbound(address, sequence)
+        return Err(error)
+    }
+    return Ok(sequence)
+}
+
+fn client_admit_outbound(
+    outbox: Channel,
+    sequence: i64,
+    deadline_ns: i64,
+    control: bool,
+) -> Result[void, RpcError] {
+    if control {
+        // Cancellation must never make a caller wait for queue space.
+        return with_cancel_shield[Result[void, RpcError]](5000, move || {
+            return select {
+                send(outbox, sequence) => Ok(void),
+                tick(0) => Err(RpcError.InflightLimit),
+            }
         },
         )
-    } else {
-        address.outbox.send(sequence)
     }
-    if match sent { Ok(_) => false, Err(_) => true } {
-        rpc_lock(address.gate)
-        let now = client_state(address)
-        match now.outbound.remove(sequence) {
-            Some(data) => data.destroy(),
-            None => {},
+    if deadline_ns == 0 {
+        return match outbox.send(sequence) {
+            Ok(_) => Ok(void),
+            // Closing the outbox also completes every registered waiter.
+            Err(SyncErr.Closed) => Ok(void),
+            Err(SyncErr.TimedOut) => Err(RpcError.DeadlineExceeded),
+            Err(_) => Err(RpcError.Canceled),
         }
-
-        address.gate.unlock()
-        return Err(RpcError.Canceled)
     }
-    return Ok(void)
+    let remaining = deadline_ns - monotonic_now_ns()
+    if remaining <= 0 {
+        return Err(RpcError.DeadlineExceeded)
+    }
+    let delay_ms = (remaining - 1) / 1000000 + 1
+    return select {
+        canceled => Err(RpcError.Canceled),
+        tick(delay_ms) => Err(RpcError.DeadlineExceeded),
+        // If the channel closed, the registered completion carries the error.
+        send(outbox, sequence) => Ok(void),
+    }
 }
 
 fn server_enqueue(address: SessionState, frame: Frame) -> Result[void, RpcError] {
@@ -774,7 +811,8 @@ fn client_send_cancel(address: SessionState, request_id: u64, status: i64) -> vo
         rpc_error_code(RpcError.Canceled)
     }
     let frame = Frame.cancel(request_id, reason) catch |_| { return }
-    client_enqueue(address, frame, true) catch |_| {}
+    defer frame.destroy()
+    let _ = client_enqueue(address, frame, 0, true) catch |_| 0
 }
 
 fn client_remove_pending(address: SessionState, request_id: u64) -> Option[PendingCall] {
@@ -1353,6 +1391,7 @@ impl RpcClient {
         if rpc_deadline_expired(deadline_ms) {
             return Err(RpcError.DeadlineExceeded)
         }
+        let deadline_ns = rpc_wait_deadline_ns(deadline_ms)
         let completion = Completion.try_create() orelse {
             return Err(RpcError.OutOfMemory)
         }
@@ -1385,7 +1424,7 @@ impl RpcClient {
         self.state.gate.unlock()
 
         let frame = Frame.new(MsgKind.Request, request_id, deadline_ms, payload)
-        client_enqueue(self.state, frame, false) catch |error| {
+        let sequence = client_enqueue(self.state, frame, deadline_ns, false) catch |error| {
             let removed = client_remove_pending(self.state, request_id)
             match removed {
                 Some(call) => {
@@ -1400,7 +1439,7 @@ impl RpcClient {
             return Err(error)
         }
 
-        let wait_status = match completion.wait_until(rpc_wait_deadline_ns(deadline_ms)) {
+        let wait_status = match completion.wait_until(deadline_ns) {
             Ok(_) => RPC_CALL_PROTOCOL,
             Err(SyncErr.Canceled) => RPC_CALL_CANCELED,
             Err(SyncErr.TimedOut) => RPC_CALL_DEADLINE,
@@ -1414,8 +1453,12 @@ impl RpcClient {
                 return Err(RpcError.Disconnected)
             },
         }
-        if pending.status == RPC_CALL_WAITING {
-            client_send_cancel(self.state, request_id, wait_status)
+        if wait_status == RPC_CALL_DEADLINE || wait_status == RPC_CALL_CANCELED ||
+        pending.status == RPC_CALL_WAITING {
+            let removed_from_queue = client_remove_outbound(self.state, sequence)
+            if !removed_from_queue {
+                client_send_cancel(self.state, request_id, wait_status)
+            }
             match pending.payload {
                 Some(data) => data.destroy(),
                 None => {},
@@ -1441,6 +1484,7 @@ impl RpcClient {
 
     pub fn call_text(self, text: String) -> Result[Bytes, RpcError] {
         let payload = Bytes.from_str(text) catch |_| { return Err(RpcError.OutOfMemory) }
+        defer payload.destroy()
         return self.call(payload)
     }
 
