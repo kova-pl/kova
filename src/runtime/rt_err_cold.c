@@ -117,11 +117,8 @@ typedef struct cold_err_field {
 } cold_err_field_t;
 
 typedef struct cold_err_frame {
-    struct cold_err_frame* first_child;
-    struct cold_err_frame* next_sibling;
-    /* A leaf can resume at an enclosing branch's next sibling. */
-    const struct cold_err_frame* branch_end;
-    int64_t ascent;
+    struct cold_err_frame* next;
+    int64_t step; /* Depth change to the next frame in preorder. */
     const cold_err_field_t* fields;
     const char* code;
     const char* message;
@@ -144,22 +141,27 @@ struct cold_err_packet {
     cold_err_view_t root;
     cold_err_block_t* blocks;
     cold_err_block_t* tail;
+    bool aggregate_seen;
 };
+
+typedef struct cold_err_branch {
+    struct cold_err_branch* next;
+    cold_err_view_t view;
+    cold_err_frame_t descendants[];
+} cold_err_branch_t;
 
 static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
 }
 
-static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
+static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     cold_err_block_t* block = cold_err_alloc_block(size);
-    if (!block) {
-        keel_trap("cold error allocation failed");
-        return NULL;
-    }
+    if (!block) return NULL;
     cold_err_block_t* next = packet ? packet->blocks : NULL;
     if (!packet) {
         packet = (void*)block->data;
         packet->tail = block;
+        packet->aggregate_seen = false;
     }
     block->next = next;
     packet->blocks = block;
@@ -167,6 +169,12 @@ static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
     keel_alloc_track_domain_record(block->data, KEEL_ALLOC_TRACK_COLD_ERR, size);
 #endif
     return block->data;
+}
+
+static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
+    void* data = cold_err_try_alloc(packet, size);
+    if (!data) keel_trap("cold error allocation failed");
+    return data;
 }
 
 /* Include the two terminators in the same allocation as the owning record. */
@@ -244,10 +252,44 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const cha
         .packet = prior->packet, .depth = prior->depth + 1,
         .last_leaf_depth = prior->last_leaf_depth + 1,
         .first_leaf = prior->first_leaf, .last_leaf = prior->last_leaf,
-        .frame = {.first_child = &prior->frame, .site_id = site_id},
+        .frame = {.next = &prior->frame, .step = 1, .site_id = site_id},
     };
     cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
     return (keel_cold_err_t)(uintptr_t)view;
+}
+
+/* Each occurrence needs its own cursor links. Its text and fields still live
+ * in the source packet, whose blocks will be transferred once. */
+static cold_err_branch_t* cold_err_copy_branch(cold_err_packet_t* packet, const cold_err_view_t* view) {
+    size_t size = sizeof(cold_err_branch_t);
+    for (const cold_err_frame_t* frame = &view->frame; frame != view->last_leaf; frame = frame->next) {
+        if (size > SIZE_MAX - sizeof(*frame)) return NULL;
+        size += sizeof(*frame);
+    }
+    cold_err_branch_t* branch = cold_err_try_alloc(packet, size);
+    if (!branch) return NULL;
+    branch->next = NULL;
+    branch->view = *view;
+    branch->view.packet = packet;
+    const cold_err_frame_t* frame = &view->frame;
+    cold_err_frame_t* copy = &branch->view.frame;
+    cold_err_frame_t* descendant = branch->descendants;
+    for (;;) {
+        if (frame == view->first_leaf) branch->view.first_leaf = copy;
+        if (frame == view->last_leaf) break;
+        frame = frame->next;
+        copy->next = descendant++;
+        copy = copy->next;
+        *copy = *frame;
+    }
+    branch->view.last_leaf = copy;
+    return branch;
+}
+
+static void cold_err_clear_seen(const keel_cold_err_t* children, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (children[i]) cold_err_view(children[i])->packet->aggregate_seen = false;
+    }
 }
 
 KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
@@ -257,33 +299,59 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
     if (!handle) return 0;
     cold_err_view_t* root = cold_err_view(handle);
     cold_err_packet_t* packet = root->packet;
-    cold_err_view_t* previous = NULL;
-    int64_t moved = 0;
-    for (size_t i = 0; i < count; ++i) {
+    cold_err_branch_t* copies = NULL;
+    cold_err_branch_t** next_copy = &copies;
+    size_t i = 0;
+    // Prepare copies before changing any of the input frame links or block lists.
+    for (; i < count; ++i) {
         if (!children[i]) continue;
         cold_err_view_t* child = cold_err_view(children[i]);
         cold_err_packet_t* source = child->packet;
-        if (!source->blocks) continue; /* An alias of a packet already moved here. */
-        packet->tail->next = source->blocks;
-        packet->tail = source->tail;
-        source->blocks = NULL;
-        ++moved;
-
-        // Thread the previous subtree's final leaf back to its root's sibling.
-        // Context wrappers and field views can keep sharing immutable causes.
-        if (previous) {
-            previous->frame.next_sibling = &child->frame;
-            previous->last_leaf->branch_end = &previous->frame;
-            previous->last_leaf->ascent = previous->last_leaf_depth;
-        } else {
-            root->frame.first_child = &child->frame;
-            root->first_leaf = child->first_leaf;
+        if (!source->blocks) continue;
+        if (source->aggregate_seen) {
+            cold_err_branch_t* copy = cold_err_copy_branch(packet, child);
+            if (!copy) break;
+            *next_copy = copy;
+            next_copy = &copy->next;
         }
-        previous = child;
+        source->aggregate_seen = true;
+    }
+    if (i != count) {
+        cold_err_clear_seen(children, i);
+        keel_cold_err_free(handle);
+        keel_trap("cold error branch allocation failed");
+        return 0;
+    }
+
+    int64_t moved = 0;
+    for (i = 0; i < count; ++i) {
+        if (!children[i]) continue;
+        cold_err_view_t* child = cold_err_view(children[i]);
+        cold_err_packet_t* source = child->packet;
+        if (!source->aggregate_seen) continue;
+        if (source->blocks) {
+            packet->tail->next = source->blocks;
+            packet->tail = source->tail;
+            source->blocks = NULL;
+            ++moved;
+        } else {
+            child = &copies->view;
+            copies = copies->next;
+        }
+
+        if (!root->frame.next) {
+            root->frame.next = &child->frame;
+            root->frame.step = 1;
+            root->first_leaf = child->first_leaf;
+        } else {
+            root->last_leaf->next = &child->frame;
+            root->last_leaf->step = 1 - root->last_leaf_depth;
+        }
         if (root->depth <= child->depth) root->depth = child->depth + 1;
         root->last_leaf = child->last_leaf;
         root->last_leaf_depth = child->last_leaf_depth + 1;
     }
+    cold_err_clear_seen(children, count);
     if (moved) keel_rt_atomic_sub(&cold_err_live, moved, memory_order_relaxed);
     return handle;
 }
@@ -305,7 +373,7 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const 
     record->view = *prior;
     record->view.formatted = NULL;
     record->view.json = NULL;
-    if (!prior->frame.first_child) {
+    if (prior->last_leaf == &prior->frame) {
         record->view.first_leaf = &record->view.frame;
         record->view.last_leaf = &record->view.frame;
     }
@@ -333,11 +401,6 @@ KEEL_WASM_ABI const char* keel_cold_err_root_message(keel_cold_err_t h) {
 
 KEEL_WASM_ABI int64_t keel_cold_err_depth(keel_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
 
-static const cold_err_frame_t* cold_err_next(const cold_err_frame_t* frame) {
-    if (frame->first_child) return frame->first_child;
-    return frame->branch_end ? frame->branch_end->next_sibling : NULL;
-}
-
 static const cold_err_frame_t* cold_err_frame(keel_cold_err_cursor_t cursor) {
     return (const cold_err_frame_t*)(uintptr_t)cursor;
 }
@@ -349,15 +412,11 @@ KEEL_WASM_ABI keel_cold_err_cursor_t keel_cold_err_first_frame(keel_cold_err_t h
 KEEL_WASM_ABI keel_cold_err_cursor_t keel_cold_err_next_frame(keel_cold_err_t h, keel_cold_err_cursor_t cursor) {
     const cold_err_frame_t* frame = cold_err_frame(cursor);
     if (!h || !frame || frame == cold_err_view(h)->last_leaf) return 0;
-    return (keel_cold_err_cursor_t)(uintptr_t)cold_err_next(frame);
-}
-
-static int64_t cold_err_frame_step(const cold_err_frame_t* frame) {
-    return frame->first_child ? 1 : -frame->ascent;
+    return (keel_cold_err_cursor_t)(uintptr_t)frame->next;
 }
 
 KEEL_WASM_ABI int64_t keel_cold_err_frame_step(keel_cold_err_cursor_t cursor) {
-    return cold_err_frame_step(cold_err_frame(cursor));
+    return cold_err_frame(cursor)->step;
 }
 
 KEEL_WASM_ABI const char* keel_cold_err_frame_code(keel_cold_err_cursor_t cursor) {
@@ -375,7 +434,7 @@ KEEL_WASM_ABI uint32_t keel_cold_err_frame_site_id(keel_cold_err_cursor_t cursor
 KEEL_WASM_ABI bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
     if (!h || !code) return false;
     cold_err_view_t* view = cold_err_view(h);
-    for (const cold_err_frame_t* frame = &view->frame; frame; frame = cold_err_next(frame)) {
+    for (const cold_err_frame_t* frame = &view->frame; frame; frame = frame->next) {
         if (strcmp(frame->code, code) == 0) return true;
         if (frame == view->last_leaf) break;
     }
@@ -432,7 +491,7 @@ static void cold_err_text(cold_err_render_t* out, const char* text, bool json) {
 static void cold_err_render_ascii(const cold_err_view_t* view, cold_err_render_t* out) {
     int64_t depth = 0;
     for (const cold_err_frame_t* frame = &view->frame; frame;
-         depth += cold_err_frame_step(frame), frame = cold_err_next(frame)) {
+         depth += frame->step, frame = frame->next) {
         if (frame != &view->frame) cold_err_append(out, "\n");
         for (int64_t i = 0; i < depth; ++i) cold_err_append(out, "  ");
         cold_err_append(out, "[");
@@ -474,8 +533,8 @@ static void cold_err_render_json(const cold_err_view_t* view, cold_err_render_t*
             cold_err_append(out, field->opaque ? ",\"opaque\":true}" : ",\"opaque\":false}");
         }
         cold_err_append(out, "],\"causes\":[");
-        const cold_err_frame_t* next = frame == view->last_leaf ? NULL : cold_err_next(frame);
-        int64_t step = next ? cold_err_frame_step(frame) : -depth;
+        const cold_err_frame_t* next = frame == view->last_leaf ? NULL : frame->next;
+        int64_t step = next ? frame->step : -depth;
         if (step <= 0) {
             for (int64_t i = step; i <= 0; ++i) cold_err_append(out, "]}");
             if (next) cold_err_append(out, ",");

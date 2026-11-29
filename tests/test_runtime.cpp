@@ -404,6 +404,27 @@ void test_cold_error_packet() {
     keel_cold_err_free(tree);
     check(keel_cold_err_live_count() == 0, "free releases all aggregated packets");
 
+    auto a = keel_cold_err_new("A", "first", 31);
+    auto b = keel_cold_err_new("B", "second", 32);
+    const keel_cold_err_t leaves[] = {a, b};
+    auto shared = keel_cold_err_aggregate("SHARED", "nested", 33, leaves, 2);
+    auto left = keel_cold_err_context(shared, "LEFT", "context", 34);
+    auto right = keel_cold_err_with_field(shared, "view", "right", false);
+    auto separate = keel_cold_err_new("OTHER", "independent", 35);
+    const keel_cold_err_t views[] = {left, separate, right, left};
+    auto joined = keel_cold_err_aggregate("JOIN", "views", 36, views, 4);
+    check(keel_cold_err_live_count() == 1 && keel_cold_err_depth(joined) == 4,
+          "shared views and independent causes transfer their packets once");
+    check(std::strcmp(keel_cold_err_format_chain(joined),
+                      "[JOIN] views @ 36\n  [LEFT] context @ 34\n    [SHARED] nested @ 33"
+                      "\n      [A] first @ 31\n      [B] second @ 32\n  [OTHER] independent @ 35"
+                      "\n  [SHARED] nested (view=right) @ 33\n    [A] first @ 31\n    [B] second @ 32"
+                      "\n  [LEFT] context @ 34\n    [SHARED] nested @ 33"
+                      "\n      [A] first @ 31\n      [B] second @ 32") == 0,
+          "each occurrence keeps its frame order, fields, and depth");
+    keel_cold_err_free(joined);
+    check(keel_cold_err_live_count() == 0, "free releases shared packets once");
+
     std::vector<keel_cold_err_t> packets;
     for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short", 16));
     const std::string long_field(2048, 'x');
