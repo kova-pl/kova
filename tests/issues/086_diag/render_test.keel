@@ -1,0 +1,129 @@
+package issue086_diag_render
+
+import std.diag.{LabeledSpan, RenderFormat, Scanner, Severity, SourceDiag, SourceFile, SourceSpan}
+import std.internal.rt.{byte_slice_raw}
+
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
+
+fn label(file_id: i64, start: i64, end: i64, text: String, severity: Severity) -> LabeledSpan {
+    return LabeledSpan {
+        span: SourceSpan { file_id: file_id, start: start, end: end },
+        label: text,
+        severity: severity,
+    }
+}
+
+test "plain golden aligns CJK, tabs, emoji and overlapping labels across lines" {
+    let sources = [SourceFile { id: 1, name: "test.keel", text: "a\t界👩🏽‍💻é!\r\nsecond\n" }]
+    let diag = SourceDiag.create("E086", Severity.Error, "invalid expression")
+    defer diag.destroy()
+    diag.labels.push(label(1, 2, 20, "wide span", Severity.Error))
+    diag.labels.push(label(1, 8, 22, "overlap", Severity.Warning))
+    diag.labels.push(label(1, 21, 21, "insertion", Severity.Help))
+    diag.labels.push(label(1, 23, 28, "continues", Severity.Error))
+    diag.notes.push("offsets are byte based")
+    diag.help.push("replace the expression")
+
+    let expected = "error[E086]: invalid expression\n" ++
+        "  --> test.keel:1:5\n" ++
+        "  |\n" ++
+        "1 | a   界👩🏽‍💻é!\n" ++
+        "  |     ^^^^ wide span\n" ++
+        "  |       ~~~ overlap\n" ++
+        "  |         ~ insertion\n" ++
+        "  |          ^\n" ++
+        "2 | second\n" ++
+        "  | ^^ continues\n" ++
+        "  = note: offsets are byte based\n" ++
+        "  = help: replace the expression\n"
+    let output = diag.render(sources, RenderFormat.Plain)
+    assert_msg(output == expected, output)
+}
+
+test "file groups handle missing sources, skipped lines and EOF" {
+    let sources = [
+        SourceFile { id: 1, name: "first", text: "a\nb\nc\n" },
+        SourceFile { id: 2, name: "second", text: "A\rB" },
+    ]
+    let diag = SourceDiag.create("", Severity.Warning, "several files")
+    defer diag.destroy()
+    diag.labels.push(label(2, 2, 3, "other file", Severity.Warning))
+    diag.labels.push(label(1, -1, 2, "ends at next line", Severity.Warning))
+    diag.labels.push(label(1, 99, 1, "at EOF", Severity.Error))
+    diag.labels.push(label(9, 2, 4, "unavailable", Severity.Note))
+
+    let expected = "warning: several files\n" ++
+        "  --> first:1:1\n" ++
+        "  |\n" ++
+        "1 | a\n" ++
+        "  | ~ ends at next line\n" ++
+        "  | ...\n" ++
+        "4 |\n" ++
+        "  | ^ at EOF\n" ++
+        "  --> second:2:1\n" ++
+        "  |\n" ++
+        "2 | B\n" ++
+        "  | ~ other file\n" ++
+        "  --> file 9 (bytes 2..4) unavailable\n"
+    let output = diag.render(sources, RenderFormat.Plain)
+    assert_msg(output == expected, output)
+}
+
+test "invalid UTF-8 and terminal controls occupy replacement cells" {
+    let invalid = byte_slice_raw("é", 0, 1)
+    let sources = [SourceFile { id: 1, name: "bad", text: invalid ++ "\0\tX" }]
+    let diag = SourceDiag.create("", Severity.Error, "invalid input")
+    defer diag.destroy()
+    diag.labels.push(label(1, 3, 4, "", Severity.Error))
+
+    let expected = "error: invalid input\n  --> bad:1:5\n  |\n1 | ��  X\n  |     ^\n"
+    let output = diag.render(sources, RenderFormat.Plain)
+    assert_msg(output == expected, output)
+}
+
+test "ANSI colors the diagnostic and markers and honors NO_COLOR" {
+    assert_eq(unsafe { unsetenv("NO_COLOR") }, 0)
+    let sources = [SourceFile { id: 1, name: "test", text: "x" }]
+    let diag = SourceDiag.create("W086", Severity.Warning, "example")
+    defer diag.destroy()
+    diag.labels.push(label(1, 0, 1, "here", Severity.Error))
+
+    let mut output = Scanner.create(diag.render(sources, RenderFormat.Ansi))
+    assert(output.eat_byte(27).is_ok())
+    assert(output.eat_lit("[33mwarning[W086]").is_ok())
+    assert(output.eat_byte(27).is_ok())
+    assert(output.eat_lit("[0m: example\n  --> test:1:1\n  |\n1 | x\n  | ").is_ok())
+    assert(output.eat_byte(27).is_ok())
+    assert(output.eat_lit("[31m^ here").is_ok())
+    assert(output.eat_byte(27).is_ok())
+    assert(output.eat_lit("[0m\n").is_ok() && output.at_end())
+
+    assert_eq(unsafe { setenv("NO_COLOR", "", 1) }, 0)
+    assert(diag.render(sources, RenderFormat.Ansi) == diag.render(sources, RenderFormat.Plain))
+    assert_eq(unsafe { unsetenv("NO_COLOR") }, 0)
+}
+
+test "JSON serializes raw byte spans and one-based display positions" {
+    let sources = [SourceFile { id: 1, name: "a\".keel", text: "\t界❤️\nnext" }]
+    let diag = SourceDiag.create("E086", Severity.Error, "bad \"token\"\n")
+    defer diag.destroy()
+    diag.labels.push(label(1, 2, 7, "界", Severity.Warning))
+    diag.labels.push(label(1, 9, 13, "next", Severity.Error))
+    diag.labels.push(label(1, 7, 7, "point", Severity.Note))
+    diag.labels.push(label(9, -1, 4, "missing", Severity.Note))
+    diag.notes.push("line\tbreak")
+    diag.help.push("try \\x")
+
+    let expected = "{\"code\":\"E086\",\"severity\":\"error\",\"message\":\"bad \\\"token\\\"\\n\"," ++
+        "\"labels\":[{\"span\":{\"file_id\":1,\"start\":2,\"end\":7},\"label\":\"界\",\"severity\":\"warning\"," ++
+        "\"location\":{\"file\":\"a\\\".keel\",\"start\":{\"line\":1,\"column\":5},\"end\":{\"line\":1,\"column\":9}}}," ++
+        "{\"span\":{\"file_id\":1,\"start\":9,\"end\":13},\"label\":\"next\",\"severity\":\"error\"," ++
+        "\"location\":{\"file\":\"a\\\".keel\",\"start\":{\"line\":1,\"column\":7},\"end\":{\"line\":2,\"column\":3}}}," ++
+        "{\"span\":{\"file_id\":1,\"start\":7,\"end\":7},\"label\":\"point\",\"severity\":\"note\"," ++
+        "\"location\":{\"file\":\"a\\\".keel\",\"start\":{\"line\":1,\"column\":7},\"end\":{\"line\":1,\"column\":7}}}," ++
+        "{\"span\":{\"file_id\":9,\"start\":-1,\"end\":4},\"label\":\"missing\",\"severity\":\"note\",\"location\":null}]," ++
+        "\"notes\":[\"line\\tbreak\"],\"help\":[\"try \\\\x\"]}"
+    let output = diag.render(sources, RenderFormat.Json)
+    assert_msg(output == expected, output)
+}

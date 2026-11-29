@@ -1,0 +1,453 @@
+//! Source diagnostics for CLI output and machine-readable hints.
+
+package std.diag
+
+import std.cli.term.{Ansi}
+import std.collections.{Vec}
+import std.diag.display.{next_display_cluster}
+import std.diag.scanner.{ByteSpan, Scanner}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_str,
+                        keel_buf_push_byte, keel_buf_push_i64, keel_buf_as_str}
+import std.json.builder.{JsonBuilder}
+
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+    Help,
+}
+
+pub enum RenderFormat {
+    Plain,
+    Ansi,
+    Json,
+}
+
+// Offsets are zero-based UTF-8 byte offsets in a half-open range.
+pub struct SourceSpan {
+    pub file_id: i64,
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct LabeledSpan {
+    pub span: SourceSpan,
+    pub label: String,
+    pub severity: Severity,
+}
+
+pub struct SourceDiag {
+    pub code: String,
+    pub severity: Severity,
+    pub message: String,
+    pub labels: Vec[LabeledSpan],
+    pub notes: Vec[String],
+    pub help: Vec[String],
+}
+
+pub struct SourceFile {
+    pub id: i64,
+    pub name: String,
+    pub text: String,
+}
+
+impl SourceDiag {
+    // The diagnostic owns its three vectors. Destroy it after the last use.
+    pub fn create(code: String, severity: Severity, message: String) -> SourceDiag {
+        return SourceDiag {
+            code: code, severity: severity, message: message,
+            labels: Vec[LabeledSpan].create(),
+            notes: Vec[String].create(),
+            help: Vec[String].create(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let labels = self.labels
+        let notes = self.notes
+        let help = self.help
+        labels.destroy()
+        notes.destroy()
+        help.destroy()
+    }
+
+    // Supply each source ID once. Text output groups snippets in source order
+    // and preserves label order within each line. ANSI respects NO_COLOR.
+    // JSON preserves the original spans and includes one-based display
+    // positions for known files, with a null location for missing sources.
+    pub fn render(self, sources: []SourceFile, format: RenderFormat) -> String {
+        return match format {
+            RenderFormat.Plain => render_text(self, sources, false),
+            RenderFormat.Ansi => render_text(self, sources, Ansi.enabled()),
+            RenderFormat.Json => render_json(self, sources),
+        }
+    }
+}
+
+fn severity_name(level: Severity) -> String {
+    return match level {
+        Severity.Error => "error",
+        Severity.Warning => "warning",
+        Severity.Note => "note",
+        Severity.Help => "help",
+    }
+}
+
+fn source_by_id(sources: []SourceFile, file_id: i64) -> Option[SourceFile] {
+    let mut index = 0
+    while index < sources.len {
+        let source = sources[index]
+        if source.id == file_id { return Some(source) }
+        index += 1
+    }
+    return None
+}
+
+fn clamp_offset(offset: i64, size: i64) -> i64 {
+    if offset < 0 { return 0 }
+    if offset > size { return size }
+    return offset
+}
+
+fn display_span(span: SourceSpan, size: i64) -> ByteSpan {
+    let start = clamp_offset(span.start, size)
+    let end = clamp_offset(span.end, size)
+    return ByteSpan { start: start, end: if end < start { start } else { end } }
+}
+
+struct SourceLine {
+    number: i64,
+    start: i64,
+    end: i64,
+    next: i64,
+}
+
+fn read_line(input: Scanner, start: i64, number: i64) -> SourceLine {
+    let text = input.input
+    let size = text.len()
+    let mut end = start
+    while end < size {
+        let byte = text[end]
+        if byte == 10 as u8 || byte == 13 as u8 {
+            let newline = if byte == 13 as u8 && input.byte_at(end + 1) == 10 { 2 } else { 1 }
+            return SourceLine { number: number, start: start, end: end, next: end + newline }
+        }
+        end += 1
+    }
+    return SourceLine { number: number, start: start, end: end, next: end }
+}
+
+fn line_at(input: Scanner, offset: i64) -> SourceLine {
+    let mut line = read_line(input, 0, 1)
+    while line.end < line.next && offset >= line.next {
+        line = read_line(input, line.next, line.number + 1)
+    }
+    return line
+}
+
+// Offsets within a grapheme snap to its left edge for starts and points, and
+// to its right edge for nonempty span ends. Newline bytes use the end of line.
+fn cell_at(input: Scanner, line: SourceLine, offset: i64, round_up: bool) -> i64 {
+    let mut pos = line.start
+    let mut column = 0
+    while pos < line.end && pos < offset {
+        let cluster = next_display_cluster(input, pos, line.end, column)
+        if cluster.end > offset && !round_up { break }
+        pos = cluster.end
+        column += cluster.width
+    }
+    return column
+}
+
+struct TextOutput {
+    buffer: i64,
+}
+
+impl TextOutput {
+    fn write(self, value: String) -> void {
+        unsafe { keel_buf_push_str(self.buffer, value) }
+    }
+
+    fn number(self, value: i64) -> void {
+        unsafe { keel_buf_push_i64(self.buffer, value) }
+    }
+
+    fn repeat(self, byte: i64, count: i64) -> void {
+        let mut index = 0
+        while index < count {
+            unsafe { keel_buf_push_byte(self.buffer, byte) }
+            index += 1
+        }
+    }
+
+    fn color(self, level: Severity) -> void {
+        let code = match level {
+            Severity.Error => "31",
+            Severity.Warning => "33",
+            Severity.Note => "36",
+            Severity.Help => "32",
+        }
+        self.repeat(27, 1)
+        self.write("[")
+        self.write(code)
+        self.write("m")
+    }
+
+    fn reset_color(self) -> void {
+        self.repeat(27, 1)
+        self.write("[0m")
+    }
+
+    fn source_line(self, input: Scanner, line: SourceLine) -> void {
+        let mut pos = line.start
+        let mut run = pos
+        let mut column = 0
+        while pos < line.end {
+            let cluster = next_display_cluster(input, pos, line.end, column)
+            if cluster.replacement || input.byte_at(pos) == 9 {
+                self.write(input.slice(ByteSpan { start: run, end: pos }))
+                if cluster.replacement {
+                    self.write("�")
+                } else {
+                    self.repeat(32, cluster.width)
+                }
+                run = cluster.end
+            }
+            pos = cluster.end
+            column += cluster.width
+        }
+        self.write(input.slice(ByteSpan { start: run, end: line.end }))
+    }
+}
+
+fn render_text(diag: SourceDiag, sources: []SourceFile, color: bool) -> String {
+    let out = TextOutput { buffer: unsafe { keel_buf_new() } }
+    assert_msg(out.buffer != 0, "out of memory creating diagnostic output")
+    defer { unsafe { keel_buf_free(out.buffer) } }
+    if color { out.color(diag.severity) }
+    out.write(severity_name(diag.severity))
+    if diag.code != "" {
+        out.write("[")
+        out.write(diag.code)
+        out.write("]")
+    }
+    if color { out.reset_color() }
+    out.write(": ")
+    out.write(diag.message)
+    out.write("\n")
+
+    let mut index = 0
+    while index < sources.len {
+        render_file(out, sources[index], diag.labels, color)
+        index += 1
+    }
+    index = 0
+    while index < diag.labels.len() {
+        let label = diag.labels[index]
+        if source_by_id(sources, label.span.file_id).is_none() {
+            render_missing(out, label)
+        }
+        index += 1
+    }
+    render_text_list(out, "  = note: ", diag.notes)
+    render_text_list(out, "  = help: ", diag.help)
+    return unsafe { keel_buf_as_str(out.buffer) } ++ ""
+}
+
+fn render_missing(out: TextOutput, label: LabeledSpan) -> void {
+    out.write("  --> file ")
+    out.number(label.span.file_id)
+    out.write(" (bytes ")
+    out.number(label.span.start)
+    out.write("..")
+    out.number(label.span.end)
+    out.write(")")
+    if label.label != "" {
+        out.write(" ")
+        out.write(label.label)
+    }
+    out.write("\n")
+}
+
+fn render_text_list(out: TextOutput, prefix: String, items: Vec[String]) -> void {
+    let mut index = 0
+    while index < items.len() {
+        out.write(prefix)
+        out.write(items[index])
+        out.write("\n")
+        index += 1
+    }
+}
+
+fn decimal_digits(mut number: i64) -> i64 {
+    let mut digits = 1
+    while number >= 10 {
+        number = number / 10
+        digits += 1
+    }
+    return digits
+}
+
+fn render_file(out: TextOutput, file: SourceFile, labels: Vec[LabeledSpan], color: bool) -> void {
+    let input = Scanner.create(file.text)
+    let size = input.len()
+    let mut first_offset = size
+    let mut last_offset = -1
+    let mut index = 0
+    while index < labels.len() {
+        let label = labels[index]
+        if label.span.file_id == file.id {
+            let span = display_span(label.span, size)
+            if span.start < first_offset { first_offset = span.start }
+            let last = if span.end > span.start { span.end - 1 } else { span.start }
+            if last > last_offset { last_offset = last }
+        }
+        index += 1
+    }
+    if last_offset < 0 { return }
+
+    let mut line = line_at(input, first_offset)
+    let last_line = line_at(input, last_offset).number
+    let gutter = decimal_digits(last_line)
+    out.repeat(32, gutter + 1)
+    out.write("--> ")
+    out.write(file.name)
+    out.write(":")
+    out.number(line.number)
+    out.write(":")
+    out.number(cell_at(input, line, first_offset, false) + 1)
+    out.write("\n")
+    out.repeat(32, gutter + 1)
+    out.write("|\n")
+
+    let mut skipped = false
+    while line.number <= last_line {
+        let shown = render_labeled_line(out, input, line, file.id, labels, gutter, color, skipped)
+        skipped = !shown
+        if line.number == last_line { break }
+        line = read_line(input, line.next, line.number + 1)
+    }
+}
+
+fn render_labeled_line(
+    out: TextOutput, input: Scanner, line: SourceLine, file_id: i64,
+    labels: Vec[LabeledSpan], gutter: i64, color: bool, skipped: bool,
+) -> bool {
+    let mut shown = false
+    let mut index = 0
+    while index < labels.len() {
+        let label = labels[index]
+        index += 1
+        if label.span.file_id != file_id { continue }
+        let span = display_span(label.span, input.len())
+        // The next line owns the offset after the newline. The final line
+        // owns EOF, so an insertion there still gets a marker.
+        let belongs = span.start < line.next || (line.end == line.next && span.start == line.end)
+        let last = if span.end > span.start { span.end - 1 } else { span.start }
+        if !belongs || last < line.start { continue }
+        if !shown {
+            if skipped {
+                out.repeat(32, gutter + 1)
+                out.write("| ...\n")
+            }
+            out.repeat(32, gutter - decimal_digits(line.number))
+            out.number(line.number)
+            out.write(" |")
+            if line.start < line.end {
+                out.write(" ")
+                out.source_line(input, line)
+            }
+            out.write("\n")
+            shown = true
+        }
+        let last_line = last < line.next || line.end == line.next
+        render_marker(out, input, line, span, label, last_line, gutter, color)
+    }
+    return shown
+}
+
+fn render_marker(
+    out: TextOutput, input: Scanner, line: SourceLine, span: ByteSpan,
+    label: LabeledSpan, last_line: bool, gutter: i64, color: bool,
+) -> void {
+    let start = cell_at(input, line, span.start, false)
+    let end = cell_at(input, line, span.end, span.end > span.start)
+    let count = if end > start { end - start } else { 1 }
+
+    out.repeat(32, gutter + 1)
+    out.write("| ")
+    out.repeat(32, start)
+    if color { out.color(label.severity) }
+    let marker = match label.severity {
+        Severity.Error => 94,
+        _ => 126,
+    }
+    out.repeat(marker, count)
+    if last_line && label.label != "" {
+        out.write(" ")
+        out.write(label.label)
+    }
+    if color { out.reset_color() }
+    out.write("\n")
+}
+
+fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
+    let mut out = JsonBuilder.create()
+    defer out.close()
+    out.begin_object()
+    out.field_str("code", diag.code)
+    out.field_str("severity", severity_name(diag.severity))
+    out.field_str("message", diag.message)
+    out.begin_field_array("labels")
+    let mut index = 0
+    while index < diag.labels.len() {
+        let label = diag.labels[index]
+        out.begin_object()
+        out.begin_field_object("span")
+        out.field_i64("file_id", label.span.file_id)
+        out.field_i64("start", label.span.start)
+        out.field_i64("end", label.span.end)
+        out.end_object()
+        out.field_str("label", label.label)
+        out.field_str("severity", severity_name(label.severity))
+        match source_by_id(sources, label.span.file_id) {
+            Some(file) => render_json_location(out, file, label.span),
+            None => out.field_null("location"),
+        }
+        out.end_object()
+        index += 1
+    }
+    out.end_array()
+    render_json_list(out, "notes", diag.notes)
+    render_json_list(out, "help", diag.help)
+    out.end_object()
+    return out.finish()
+}
+
+fn render_json_list(mut out: JsonBuilder, key: String, items: Vec[String]) -> void {
+    out.begin_field_array(key)
+    let mut index = 0
+    while index < items.len() {
+        out.elem_str(items[index])
+        index += 1
+    }
+    out.end_array()
+}
+
+fn render_json_location(mut out: JsonBuilder, file: SourceFile, raw: SourceSpan) -> void {
+    let input = Scanner.create(file.text)
+    let span = display_span(raw, input.len())
+    out.begin_field_object("location")
+    out.field_str("file", file.name)
+    render_json_position(out, "start", input, span.start, false)
+    render_json_position(out, "end", input, span.end, span.end > span.start)
+    out.end_object()
+}
+
+fn render_json_position(mut out: JsonBuilder, key: String, input: Scanner, offset: i64, round_up: bool) -> void {
+    let line = line_at(input, offset)
+    out.begin_field_object(key)
+    out.field_i64("line", line.number)
+    out.field_i64("column", cell_at(input, line, offset, round_up) + 1)
+    out.end_object()
+}
