@@ -174,6 +174,30 @@ test "verified Bridge declarations retain trait signatures and C record layout" 
     }
 }
 
+test "verified Bridge mutable receivers forward the caller's field address" {
+    let target = KirTarget {
+        triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
+    }
+    let source = "KIR 2\nSTRUCT Counter count:i64\nSTRUCT Holder counter:struct:Counter\n" ++
+        "ATTR fn bump borrow_mut_self\nFN bump void self:struct:Counter\n" ++
+        "UPDATE += (field (var self) count 0) (scalar i64 1)\nENDFN\n" ++
+        "ATTR fn forward borrow_mut_self\nFN forward void self:struct:Holder\n" ++
+        "EXPR (call bump (field (var self) counter 0))\nENDFN\n" ++
+        "FN main i64\nLET holder struct:Holder (struct Holder)\nEXPR (call forward (var holder))\n" ++
+        "RET (field (field (var holder) counter 0) count 0)\nENDFN\n"
+    let verified = bridge_verify_kir(source, target) orelse {
+        assert_msg(false, "expected verified mutable receiver calls")
+        return
+    }
+    let emitted = emit_llvm_module(verified, LlvmEmitOptions { ..llvm_emit_options(), bridge_abi: true })
+    assert_eq(svec_len(emitted.diagnostics), 0)
+    assert_eq(contains(emitted.ir, "call void @\"keel_fn_bump\"(ptr "), true)
+    assert_eq(contains(emitted.ir, "getelementptr inbounds"), true)
+    if let Some(_invalid) = bridge_verify_kir(source ++ "ATTR fn missing borrow_mut_self\n", target) {
+        assert_msg(false, "expected an unknown receiver annotation to be rejected")
+    }
+}
+
 test "verified Bridge bodies lower sized integer literals and casts" {
     let target = KirTarget {
         triple: "x86_64-unknown-linux-gnu", data_layout: "e-p:64:64", pointer_bits: 64, runtime_abi: "bridge",
