@@ -14,14 +14,38 @@ struct CheckOutcome {
     bool pass = false;
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
-    std::optional<Stage1Snapshot> snapshot;
+    std::vector<std::string> watch_dependencies;
 };
 
-inline CheckOutcome check_target(const std::string& target, const std::string& compiler) {
+inline CheckOutcome check_target(const std::string& target, const std::string& compiler,
+                                 bool include_lints, bool collect_dependencies) {
     CheckOutcome outcome;
     outcome.target = canonical_string(target);
-    const auto snapshot = analyze_snapshot_for(target, compiler);
-    if (!snapshot) {
+    bool analyzed = false;
+    if (has_stage1_analyzer()) {
+        if (auto result = check_with_stage1(outcome.target, nullptr, include_lints, collect_dependencies)) {
+            outcome.diagnostics = std::move(result->diagnostics);
+            outcome.lints = std::move(result->lints);
+            for (auto& file : result->dependency_files) file = resolve_reported_path(target, file);
+            outcome.watch_dependencies = std::move(result->dependency_files);
+            analyzed = true;
+        }
+    } else if (auto snapshot = analyze_snapshot_for(target, compiler)) {
+        outcome.diagnostics = std::move(snapshot->diagnostics);
+        if (include_lints) outcome.lints = std::move(snapshot->lints);
+        if (collect_dependencies) {
+            for (const auto& file : snapshot->files) {
+                if (!file.path.empty())
+                    outcome.watch_dependencies.push_back(resolve_reported_path(target, file.path));
+                for (const auto& import : file.imports) {
+                    if (!import.resolved_path.empty())
+                        outcome.watch_dependencies.push_back(canonical_string(import.resolved_path));
+                }
+            }
+        }
+        analyzed = true;
+    }
+    if (!analyzed) {
         Stage1Diagnostic diagnostic;
         diagnostic.code = "E0000";
         diagnostic.severity = "error";
@@ -34,17 +58,10 @@ inline CheckOutcome check_target(const std::string& target, const std::string& c
         outcome.diagnostics.push_back(std::move(diagnostic));
         return outcome;
     }
-    outcome.snapshot = snapshot;
-    const auto canonical_target = outcome.target;
-    for (auto diagnostic : snapshot->diagnostics) {
+    for (auto& diagnostic : outcome.diagnostics)
         diagnostic.file = resolve_reported_path(target, diagnostic.file);
-        outcome.diagnostics.push_back(std::move(diagnostic));
-    }
-    for (auto lint : snapshot->lints) {
-        lint.file = resolve_reported_path(target, lint.file);
-        if (lint.file != canonical_target) continue;
-        outcome.lints.push_back(std::move(lint));
-    }
+    for (auto& lint : outcome.lints) lint.file = resolve_reported_path(target, lint.file);
+    std::erase_if(outcome.lints, [&](const Stage1Lint& lint) { return lint.file != outcome.target; });
     outcome.pass = std::ranges::none_of(outcome.diagnostics, [](const Stage1Diagnostic& diagnostic) {
         return diagnostic.severity == "error";
     });
@@ -219,14 +236,7 @@ inline std::set<std::string> snapshot_watch_paths(const std::vector<CheckOutcome
     std::set<std::string> paths = existing;
     for (const auto& outcome : outcomes) {
         paths.insert(outcome.target);
-        if (!outcome.snapshot) continue;
-        for (const auto& file : outcome.snapshot->files) {
-            if (!file.path.empty()) paths.insert(resolve_reported_path(outcome.target, file.path));
-            for (const auto& import : file.imports) {
-                if (!import.resolved_path.empty())
-                    paths.insert(canonical_string(import.resolved_path));
-            }
-        }
+        paths.insert(outcome.watch_dependencies.begin(), outcome.watch_dependencies.end());
     }
     return paths;
 }
@@ -238,13 +248,7 @@ struct WatchDependencies {
         for (const auto& outcome : outcomes) {
             auto& files = targets[outcome.target];
             files.insert(outcome.target);
-            if (!outcome.snapshot) continue;
-            for (const auto& file : outcome.snapshot->files) {
-                if (!file.path.empty()) files.insert(resolve_reported_path(outcome.target, file.path));
-                for (const auto& import : file.imports) {
-                    if (!import.resolved_path.empty()) files.insert(canonical_string(import.resolved_path));
-                }
-            }
+            files.insert(outcome.watch_dependencies.begin(), outcome.watch_dependencies.end());
         }
     }
 
@@ -443,7 +447,8 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
                                const std::vector<std::string>* changed = nullptr) {
         std::vector<detail::CheckOutcome> outcomes;
         outcomes.reserve(targets.size());
-        for (const auto& target : targets) outcomes.push_back(detail::check_target(target, compiler_exe));
+        for (const auto& target : targets)
+            outcomes.push_back(detail::check_target(target, compiler_exe, json, watch));
         if (emit) {
             if (json) {
                 std::cout << detail::check_json(outcomes, timestamp, changed) << '\n';
