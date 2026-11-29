@@ -65,6 +65,7 @@ pub struct TimeoutRequest {
     pub deadline_ns: i64,
     clock: Clock,
     token: TimeoutToken,
+    caller: TimeoutToken,
 }
 
 impl TimeoutRequest {
@@ -76,7 +77,11 @@ impl TimeoutRequest {
         if self.deadline_ns == 0 {
             return false
         }
-        return self.clock.now_ns() >= self.deadline_ns
+        if self.clock.now_ns() < self.deadline_ns {
+            return false
+        }
+        let _ = self.token.cancel(TIMEOUT_CANCEL_REASON)
+        return true
     }
 
     pub fn remaining_ns(self) -> i64 {
@@ -87,11 +92,30 @@ impl TimeoutRequest {
         return if remaining > 0 { remaining } else { 0 }
     }
 
+    fn observe_cancellation(self) -> Option[i64] {
+        if let Some(reason) = self.token.canceled_reason() {
+            return Some(reason)
+        }
+        if let Some(reason) = self.caller.canceled_reason() {
+            let _ = self.token.cancel(reason)
+            return Some(reason)
+        }
+        if is_canceled() {
+            let _ = self.token.cancel(AMBIENT_CANCEL_REASON)
+            return Some(AMBIENT_CANCEL_REASON)
+        }
+        if self.expired() {
+            return Some(TIMEOUT_CANCEL_REASON)
+        }
+        return None
+    }
+
     pub fn is_canceled(self) -> bool {
-        return self.token.is_canceled()
+        return self.observe_cancellation() != None
     }
 
     pub fn canceled_reason(self) -> Option[i64] {
+        let _ = self.observe_cancellation()
         return self.token.canceled_reason()
     }
 
@@ -102,6 +126,7 @@ impl TimeoutRequest {
     }
 
     pub fn cancel(self, reason: i64) -> bool {
+        let _ = self.observe_cancellation()
         return self.token.cancel(reason)
     }
 }
@@ -237,6 +262,7 @@ impl TimeoutMiddleware {
             deadline_ns: deadline_ns,
             clock: self.config.clock,
             token: token,
+            caller: caller,
         }
         let result = handler(deadline_request)
 

@@ -3,7 +3,9 @@
 package tests.dwu_100
 
 import std.http.mw_timeout.{
+    AMBIENT_CANCEL_REASON,
     Clock,
+    TIMEOUT_CANCEL_REASON,
     TIMEOUT_STATUS,
     TimeoutConfig,
     TimeoutMiddleware,
@@ -12,7 +14,8 @@ import std.http.mw_timeout.{
     TimeoutToken,
 }
 import std.http.{HttpErr, HttpRequest, HttpResponse}
-import std.sync.{Mutex}
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, cancel_current, with_cancel_shield}
 import std.testing.{ManualClock}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -32,6 +35,8 @@ const SCENARIO_REPORT_ERROR: i64 = 4
 const SCENARIO_SELF_CANCEL: i64 = 5
 const SCENARIO_CALLER_CANCEL: i64 = 6
 const SCENARIO_EXPIRE_AND_CANCEL: i64 = 7
+const SCENARIO_AMBIENT_CANCEL: i64 = 8
+const SCENARIO_EXPIRE_PROBE: i64 = 9
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -67,9 +72,20 @@ fn bump_cleanup() -> void {
 
 fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
     bump_invocations()
-    defer { bump_cleanup() }
-
     let scenario = context.get(SCENARIO) orelse SCENARIO_NORMAL
+    defer {
+        if scenario != SCENARIO_AMBIENT_CANCEL {
+            bump_cleanup()
+        }
+        if scenario == SCENARIO_EXPIRE_PROBE {
+            require("expiry cleanup token", req.token().is_canceled())
+            require(
+                "expiry cleanup reason",
+                req.token().canceled_reason() == Some(TIMEOUT_CANCEL_REASON),
+            )
+        }
+    }
+
     if scenario == SCENARIO_NORMAL {
         require("normal deadline", req.deadline_ns == req.now_ns() + 50)
         require("normal not expired", !req.expired())
@@ -89,11 +105,40 @@ fn scenario_handler(req: TimeoutRequest) -> Result[HttpResponse, HttpErr] {
         if let Some(caller) = context.get(CALLER) {
             let _ = caller.cancel(55)
         }
+        require("caller probe reason", req.canceled_reason() == Some(55))
+        require("caller probe canceled", req.is_canceled())
+        require("caller probe token", req.token().is_canceled())
+        require("caller probe token reason", req.token().canceled_reason() == Some(55))
     } else if scenario == SCENARIO_EXPIRE_AND_CANCEL {
         advance_clock(50)
         if let Some(caller) = context.get(CALLER) {
             let _ = caller.cancel(55)
         }
+    } else if scenario == SCENARIO_AMBIENT_CANCEL {
+        cancel_current()
+        require(
+            "ambient probe reason",
+            req.canceled_reason() == Some(AMBIENT_CANCEL_REASON),
+        )
+        require("ambient probe canceled", req.is_canceled())
+        require("ambient probe token", req.token().is_canceled())
+        require(
+            "ambient probe token reason",
+            req.token().canceled_reason() == Some(AMBIENT_CANCEL_REASON),
+        )
+    } else if scenario == SCENARIO_EXPIRE_PROBE {
+        advance_clock(50)
+        require("expiry probe expired", req.expired())
+        require("expiry probe token", req.token().is_canceled())
+        require(
+            "expiry probe token reason",
+            req.token().canceled_reason() == Some(TIMEOUT_CANCEL_REASON),
+        )
+        require("expiry probe canceled", req.is_canceled())
+        require(
+            "expiry probe reason",
+            req.canceled_reason() == Some(TIMEOUT_CANCEL_REASON),
+        )
     }
     return Ok(HttpResponse.text(200, "handler-ok"))
 }
@@ -259,6 +304,13 @@ fn test_deadline_expiry() -> void {
     expect_timeout(late_error)
     require("late error invoked", invocations.get() == 2)
     require("late error cleanup", cleanups.get() == 2)
+
+    let probe = run_scenario(
+        middleware, clock, caller, SCENARIO_EXPIRE_PROBE, invocations, cleanups,
+    )
+    expect_timeout(probe)
+    require("expiry probe invoked", invocations.get() == 3)
+    require("expiry probe cleanup", cleanups.get() == 3)
 }
 
 fn test_already_expired() -> void {
@@ -325,6 +377,54 @@ fn test_cancellation() -> void {
     expect_canceled(self_canceled, 23)
     require("self cancel invoked", invocations.get() == 3)
     require("self cancel cleanup", cleanups.get() == 3)
+}
+
+fn test_ambient_cancellation() -> void {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let done = Completion.create()
+    defer done.destroy()
+    let invocations = Mutex[i64].create(0)
+    defer invocations.destroy()
+    let cleanups = Mutex[i64].create(0)
+    defer cleanups.destroy()
+
+    match manager.spawn(move || {
+        let clock = ManualClock.create(100)
+        defer clock.destroy()
+        let middleware = TimeoutMiddleware.with_clock(50, Clock.custom(manual_now))
+        let caller = TimeoutToken.create()
+        defer caller.destroy()
+
+        let outcome = with (
+            TEST_CLOCK: clock,
+            SCENARIO: SCENARIO_AMBIENT_CANCEL,
+            INVOCATIONS: invocations,
+            CLEANUPS: cleanups,
+            CALLER: caller,
+        ) {
+            middleware.handle_cancelable(request("/ambient"), caller, scenario_handler)
+        }
+        expect_canceled(outcome, AMBIENT_CANCEL_REASON)
+        with_cancel_shield[void](10000, move || {
+            require("ambient invoked once", invocations.get() == 1)
+            require("ambient cleanup skipped", cleanups.get() == 0)
+        },
+        )
+        done.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("ambient spawn", false)
+        },
+    }
+    match done.wait() {
+        Ok(_) => {},
+        Err(_) => {
+            require("ambient done", false)
+        },
+    }
+    require("ambient join", manager.join(0))
 }
 
 fn test_handler_outcomes() -> void {
@@ -454,6 +554,7 @@ fn main() -> i64 {
     test_deadline_expiry()
     test_already_expired()
     test_cancellation()
+    test_ambient_cancellation()
     test_handler_outcomes()
     test_disabled_and_overflow()
     test_repeated_lifecycle()

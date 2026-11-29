@@ -4,6 +4,17 @@ package std.http.mw_timeout
 
 import std.sync.{Mutex, Once}
 
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+
+fn with_token_cancel_shield[T](body: fn() -> T) -> T {
+    let previous = unsafe { keel_cancel_shield_enter(0) }
+    defer { unsafe { keel_cancel_shield_leave(previous) } }
+    let _ = unsafe { keel_cancel_shield_enter(0) }
+    unsafe { keel_cancel_shield_leave(0) }
+    return body()
+}
+
 // Copies share one publication gate and reason cell. The owner destroys the
 // token once after every handler and borrowed copy has stopped using it.
 pub struct TimeoutToken {
@@ -24,9 +35,12 @@ impl TimeoutToken {
     pub fn cancel(self, reason: i64) -> bool {
         let published = self.published
         let cell = self.reason
-        return published.call_once(|| {
-            cell.set(reason)
-        })
+        return with_token_cancel_shield[bool](|| {
+            return published.call_once(|| {
+                cell.set(reason)
+            })
+        },
+        )
     }
 
     pub fn cancel_default(self) -> bool {
@@ -34,14 +48,23 @@ impl TimeoutToken {
     }
 
     pub fn is_canceled(self) -> bool {
-        return self.published.is_done()
+        let published = self.published
+        return with_token_cancel_shield[bool](|| {
+            return published.is_done()
+        },
+        )
     }
 
     pub fn canceled_reason(self) -> Option[i64] {
-        if !self.is_canceled() {
-            return None
-        }
-        return Some(self.reason.get())
+        let published = self.published
+        let cell = self.reason
+        return with_token_cancel_shield[Option[i64]](|| {
+            if !published.is_done() {
+                return None
+            }
+            return Some(cell.get())
+        },
+        )
     }
 
     pub fn reason(self) -> i64 {
