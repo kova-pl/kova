@@ -125,6 +125,33 @@ pub struct AnyError {
     handle: OpaqueHandle[ColdErrorTag],
 }
 
+struct PendingColdCauses {
+    views: []AnyError,
+}
+
+impl PendingColdCauses {
+    fn destroy(move self) -> void {
+        // Free each packet at its first occurrence. Earlier views stay live
+        // throughout each comparison, even when later views share a packet.
+        let mut i = self.views.len()
+        while i > 0 {
+            i -= 1
+            let view = self.views[i]
+            let mut first = true
+            for j in 0..i {
+                if view.__shares_packet(self.views[j]) {
+                    first = false
+                    break
+                }
+            }
+            if first { view.destroy() }
+        }
+    }
+
+    // A successful aggregate call has taken ownership of every packet.
+    fn transfer(move self) -> void {}
+}
+
 impl AnyError {
     pub fn msg(message: String) -> AnyError {
         return AnyError.__msg_at(message, 0)
@@ -176,6 +203,7 @@ impl AnyError {
     }
 
     fn __aggregate_at(code: String, message: String, move children: []AnyError, site_id: u32) -> AnyError {
+        using let causes = PendingColdCauses { views: children }
         let count = children.len()
         let mut address = 0
         if count > 0 {
@@ -188,6 +216,8 @@ impl AnyError {
             unsafe { ptr_store[i64](address, i, children[i].handle.raw()) }
         }
         let handle = unsafe { keel_cold_err_aggregate(code, message, site_id, address, count as usize) }
+        assert_msg(handle != 0, "cold error aggregation failed")
+        causes.transfer()
         return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(handle) }
     }
 
