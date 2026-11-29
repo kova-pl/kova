@@ -2130,3 +2130,5 @@ int64_t keel_host_isatty(int64_t handle) {
     return result;
 #endif
 }
+
+#include "host_bridge_fallback.inc"
