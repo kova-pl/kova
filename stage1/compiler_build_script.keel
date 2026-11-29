@@ -62,11 +62,15 @@ struct CompilerScriptEval {
     graph: BuildDag,
     steps: Vec[CompilerBuildStep],
     registry: BuildOptionRegistry,
+    enum_names: i64,
+    enum_tags: i64,
     definitions: i64,
     matched: i64,
     proc: bool,
     root: String,
     triple: String,
+    host: String,
+    evaluate: bool = true,
     error: i64,
     choices: i64,
 }
@@ -122,6 +126,10 @@ fn compiler_script_argument(eval: CompilerScriptEval, args: i64, index: i64) -> 
 fn compiler_script_arguments(eval: CompilerScriptEval, closing: String, depth: i64) -> i64 {
     let args = ivec_new()
     while svec_len(eval.error) == 0 && !compiler_script_take(eval, closing) {
+        if ivec_len(args) >= 256 {
+            let _error = compiler_script_fail(eval, "build argument list exceeds 256 entries")
+            break
+        }
         let cursor = ivec_get(eval.position, 0)
         if compiler_script_kind(eval) == 0 && ivec_get(eval.tokens.kinds, cursor + 1) == 58 {
             ivec_set(eval.position, 0, cursor + 2)
@@ -232,12 +240,16 @@ fn compiler_script_option(eval: CompilerScriptEval, kind: String, args: i64) -> 
     let name = compiler_script_argument(eval, args, 0)
     let description = compiler_script_argument(eval, args, 1)
     let initial = compiler_script_argument(eval, args, 2)
+    let enum_index = build_string_index(eval.enum_names, kind)
+    let scalar = if enum_index < 0 { kind } else { "enum" }
+    let expected = if scalar == "String" { "string" } else if scalar == "enum" { "tag" } else { scalar }
     if ivec_len(args) != 3 || name.kind != "string" || description.kind != "string" ||
-        !build_one_of(kind, "bool|String|i64") {
+        !build_one_of(scalar, "bool|String|i64|enum") || expected != initial.kind {
         return compiler_script_fail(eval, "invalid build option")
     }
+    let tags = if enum_index < 0 { 0 } else { ivec_get(eval.enum_tags, enum_index) }
     let index = svec_len(eval.registry.names)
-    let error = build_option_declare(eval.registry, name.text, description.text, kind, initial.text, 0, false)
+    let error = build_option_declare(eval.registry, name.text, description.text, scalar, initial.text, tags, false)
     if error != "" { return compiler_script_fail(eval, error) }
     let mut i = 0
     while i < svec_len(eval.definitions) {
@@ -251,8 +263,9 @@ fn compiler_script_option(eval: CompilerScriptEval, kind: String, args: i64) -> 
         i += 1
     }
     let current = svec_get(eval.registry.current, index)
-    return CompilerScriptValue { kind: if kind == "String" { "string" } else { kind },
-        text: if kind == "String" { build_value(build_parse_data(current, "", false).data, 1) } else { current } }
+    let text = if scalar == "String" { build_value(build_parse_data(current, "", false).data, 1) }
+        else if scalar == "enum" { build_tail(current, 1) } else { current }
+    return CompilerScriptValue { kind: expected, text: text }
 }
 
 fn compiler_script_builder(eval: CompilerScriptEval, method: String, generic: String, args: i64) -> CompilerScriptValue {
@@ -390,6 +403,15 @@ fn compiler_script_node(eval: CompilerScriptEval, id: i64, method: String, args:
     return CompilerScriptValue {}
 }
 
+fn compiler_script_branch(eval: CompilerScriptEval, depth: i64, evaluate: bool) -> CompilerScriptValue {
+    if compiler_script_kind(eval) == 0 && compiler_script_word(eval) == "if" {
+        return compiler_script_primary(CompilerScriptEval { ..eval, evaluate: evaluate }, depth)
+    }
+    if evaluate { return compiler_script_block(eval, depth) }
+    compiler_script_skip_block(eval)
+    return CompilerScriptValue {}
+}
+
 fn compiler_script_primary(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
     if depth > 64 { return compiler_script_fail(eval, "build expression exceeds nesting limit") }
     let kind = compiler_script_kind(eval)
@@ -404,22 +426,36 @@ fn compiler_script_primary(eval: CompilerScriptEval, depth: i64) -> CompilerScri
     }
     if compiler_script_take(eval, ".") { return CompilerScriptValue { kind: "tag", text: compiler_script_next(eval) } }
     if compiler_script_take(eval, "!") {
-        let value = compiler_script_expr(eval, depth + 1)
+        let value = compiler_script_postfix(eval, depth + 1)
+        if !eval.evaluate { return CompilerScriptValue {} }
         if value.kind != "bool" { return compiler_script_fail(eval, "expected bool after '!'") }
         return CompilerScriptValue { kind: "bool", text: if value.text == "true" { "false" } else { "true" } }
     }
     if compiler_script_take(eval, "if") {
         let condition = compiler_script_expr(eval, depth + 1)
+        if !eval.evaluate {
+            compiler_script_skip_block(eval)
+            if compiler_script_take(eval, "else") { let _else = compiler_script_branch(eval, depth + 1, false) }
+            return CompilerScriptValue {}
+        }
         if condition.kind != "bool" { return compiler_script_fail(eval, "expected a boolean build condition") }
         let run = condition.text == "true"
         let mut value = CompilerScriptValue {}
         if run { value = compiler_script_block(eval, depth + 1) } else { compiler_script_skip_block(eval) }
         if compiler_script_take(eval, "else") {
-            if run { compiler_script_skip_block(eval) } else { value = compiler_script_block(eval, depth + 1) }
+            let alternate = compiler_script_branch(eval, depth + 1, !run)
+            if !run { value = alternate }
         }
         return value
     }
+    let negative = compiler_script_take(eval, "-")
     let word = compiler_script_next(eval)
+    if !eval.evaluate { return CompilerScriptValue {} }
+    if negative {
+        let number = build_signed_literal("-" ++ word)
+        if number == "" { return compiler_script_fail(eval, "expected a signed integer") }
+        return CompilerScriptValue { kind: "i64", text: "-" ++ word }
+    }
     if build_one_of(word, "true|false") { return CompilerScriptValue { kind: "bool", text: word } }
     if build_signed_literal(word) != "" { return CompilerScriptValue { kind: "i64", text: word } }
     let mut i = eval.bindings.len()
@@ -429,10 +465,12 @@ fn compiler_script_primary(eval: CompilerScriptEval, depth: i64) -> CompilerScri
             if binding.name == word { return binding.value }
         }
     }
+    let enum_index = build_string_index(eval.enum_names, word)
+    if enum_index >= 0 { return CompilerScriptValue { kind: "enum", id: enum_index } }
     return compiler_script_fail(eval, "unknown build expression '" ++ word ++ "'")
 }
 
-fn compiler_script_expr(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
+fn compiler_script_postfix(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
     let mut value = compiler_script_primary(eval, depth)
     while svec_len(eval.error) == 0 && compiler_script_take(eval, ".") {
         let method = compiler_script_next(eval)
@@ -441,14 +479,82 @@ fn compiler_script_expr(eval: CompilerScriptEval, depth: i64) -> CompilerScriptV
             generic = compiler_script_next(eval)
             compiler_script_expect(eval, "]")
         }
-        compiler_script_expect(eval, "(")
+        if !compiler_script_take(eval, "(") {
+            if !eval.evaluate { continue }
+            if value.kind == "builder" && method == "host" {
+                value = CompilerScriptValue { kind: "target", text: eval.host }
+            } else if value.kind == "target" && build_one_of(method, "arch|os|abi") {
+                let target = build_parse_target(value.text, false)
+                value = CompilerScriptValue { kind: "tag", text: if method == "arch" { target.arch }
+                    else if method == "os" { target.os } else { target.abi } }
+            } else if value.kind == "enum" && build_string_index(ivec_get(eval.enum_tags, value.id), method) >= 0 {
+                value = CompilerScriptValue { kind: "tag", text: method }
+            } else {
+                return compiler_script_fail(eval, "unknown build field " ++ method)
+            }
+            continue
+        }
         let args = compiler_script_arguments(eval, ")", depth)
+        if method == "option" && ivec_len(args) == 2 && compiler_script_take(eval, "orelse") {
+            let initial = compiler_script_expr(eval, depth + 1)
+            let _slot = ivec_push(args, eval.values.len())
+            eval.values.push(initial)
+        }
         if svec_len(eval.error) != 0 { break }
+        if !eval.evaluate { continue }
         value = if value.kind == "builder" { compiler_script_builder(eval, method, generic, args) }
             else if value.kind == "step" { compiler_script_node(eval, value.id, method, args) }
             else { compiler_script_fail(eval, "unknown build receiver for " ++ method) }
     }
     return value
+}
+
+fn compiler_script_operator(eval: CompilerScriptEval) -> String {
+    let index = ivec_get(eval.position, 0)
+    let left = ivec_get(eval.tokens.kinds, index)
+    let right = ivec_get(eval.tokens.kinds, index + 1)
+    if left == 124 && right == 124 { return "||" }
+    if left == 38 && right == 38 { return "&&" }
+    if left == 61 && right == 61 { return "==" }
+    if left == 33 && right == 61 { return "!=" }
+    if left == 43 && right == 43 { return "++" }
+    return ""
+}
+
+fn compiler_script_binary(eval: CompilerScriptEval, minimum: i64, depth: i64) -> CompilerScriptValue {
+    let mut left = compiler_script_postfix(eval, depth)
+    while svec_len(eval.error) == 0 {
+        let op = compiler_script_operator(eval)
+        let precedence = if op == "||" { 1 } else if op == "&&" { 2 }
+            else if op == "==" || op == "!=" { 3 } else if op == "++" { 4 } else { 0 }
+        if precedence < minimum { break }
+        ivec_set(eval.position, 0, ivec_get(eval.position, 0) + 2)
+        let logical = precedence <= 2
+        let short_circuit = logical && left.kind == "bool" &&
+            ((op == "&&" && left.text == "false") || (op == "||" && left.text == "true"))
+        let rhs = CompilerScriptEval { ..eval, evaluate: eval.evaluate && !short_circuit }
+        let right = compiler_script_binary(rhs, precedence + 1, depth + 1)
+        if !eval.evaluate || short_circuit { continue }
+        if left.kind != right.kind || !build_one_of(left.kind, "bool|i64|string|tag") {
+            return compiler_script_fail(eval, "invalid operands to " ++ op)
+        }
+        if op == "++" && left.kind == "string" {
+            if str_len(left.text) + str_len(right.text) > 16777216 {
+                return compiler_script_fail(eval, "build string exceeds size limit")
+            }
+            left = CompilerScriptValue { kind: "string", text: left.text ++ right.text }
+        } else if logical && left.kind == "bool" {
+            left = right
+        } else if op == "==" || op == "!=" {
+            let equal = left.text == right.text
+            left = CompilerScriptValue { kind: "bool", text: if equal == (op == "==") { "true" } else { "false" } }
+        } else { return compiler_script_fail(eval, "invalid operands to " ++ op) }
+    }
+    return left
+}
+
+fn compiler_script_expr(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
+    return compiler_script_binary(eval, 1, depth)
 }
 
 fn compiler_script_block(eval: CompilerScriptEval, depth: i64) -> CompilerScriptValue {
@@ -471,6 +577,58 @@ fn compiler_script_block(eval: CompilerScriptEval, depth: i64) -> CompilerScript
     return value
 }
 
+fn compiler_script_header(eval: CompilerScriptEval) {
+    if compiler_script_take(eval, "package") { compiler_script_expect(eval, "build") }
+    while compiler_script_take(eval, "import") || compiler_script_take(eval, "lazy") {
+        let _import = compiler_script_take(eval, "import")
+        compiler_script_expect(eval, "std")
+        compiler_script_expect(eval, ".")
+        compiler_script_expect(eval, "build")
+        if compiler_script_take(eval, ".") { compiler_script_skip_block(eval) }
+    }
+    while compiler_script_take(eval, "enum") {
+        let name = compiler_script_next(eval)
+        if !build_package_name(name) || build_string_index(eval.enum_names, name) >= 0 {
+            let _error = compiler_script_fail(eval, "invalid or duplicate option enum")
+            return
+        }
+        let tags = svec_new()
+        compiler_script_expect(eval, "{")
+        while svec_len(eval.error) == 0 && !compiler_script_take(eval, "}") {
+            let tag = compiler_script_next(eval)
+            if !build_package_name(tag) || build_string_index(tags, tag) >= 0 {
+                let _error = compiler_script_fail(eval, "invalid or duplicate enum tag")
+                return
+            }
+            let _tag = svec_push(tags, tag)
+            if !compiler_script_take(eval, ",") { compiler_script_expect(eval, "}"); break }
+        }
+        let _name = svec_push(eval.enum_names, name)
+        let _tags = ivec_push(eval.enum_tags, tags)
+    }
+    let _public = compiler_script_take(eval, "pub")
+    let _comptime = compiler_script_take(eval, "comptime")
+    compiler_script_expect(eval, "fn")
+    compiler_script_expect(eval, "build")
+    compiler_script_expect(eval, "(")
+    let _own = compiler_script_take(eval, "own")
+    let _mut = compiler_script_take(eval, "mut")
+    let builder = compiler_script_next(eval)
+    compiler_script_expect(eval, ":")
+    let parameter = compiler_script_next(eval)
+    if !build_identifier(builder) || !build_one_of(parameter, "Build|i64") {
+        let _error = compiler_script_fail(eval, "expected a Build parameter")
+        return
+    }
+    let _comma = compiler_script_take(eval, ",")
+    compiler_script_expect(eval, ")")
+    if compiler_script_take(eval, "-") {
+        compiler_script_expect(eval, ">")
+        compiler_script_expect(eval, "void")
+    }
+    eval.bindings.push(CompilerScriptBinding { name: builder, value: CompilerScriptValue { kind: "builder" } })
+}
+
 fn compiler_read_build_script(root: String, manifest: BuildDocument, triple: String, definitions: String,
                               scratch: String) -> CompilerBuildScript {
     let path = build_path(root, "build.keel")
@@ -488,30 +646,23 @@ fn compiler_read_build_script(root: String, manifest: BuildDocument, triple: Str
     let eval = CompilerScriptEval { tokens: tokens, position: build_int_buffer(1, 0),
         values: Vec[CompilerScriptValue].new(), bindings: Vec[CompilerScriptBinding].new(),
         graph: build_dag(), steps: Vec[CompilerBuildStep].new(), registry: registry,
-        definitions: flags, matched: build_int_buffer(svec_len(flags), 0), proc: proc,
-        root: root, triple: triple, error: svec_new(), choices: build_int_buffer(5, -1) }
+        enum_names: svec_new(), enum_tags: ivec_new(), definitions: flags, matched: build_int_buffer(svec_len(flags), 0), proc: proc,
+        root: root, triple: triple, host: compiler_host_script_target(), error: svec_new(), choices: build_int_buffer(5, -1) }
     let mut error = tokens.error
     if error == "" {
-        let builder = build_script_builder(tokens)
-        if builder == "" { error = "expected a Build parameter" }
-        else {
-            eval.bindings.push(CompilerScriptBinding { name: builder, value: CompilerScriptValue { kind: "builder" } })
-            while ivec_get(eval.position, 0) < svec_len(tokens.tokens) && compiler_script_kind(eval) != 123 {
-                let _token = compiler_script_next(eval)
-            }
-            let _result = compiler_script_block(eval, 0)
-            if ivec_get(eval.position, 0) != svec_len(tokens.tokens) {
-                let _trailing = compiler_script_fail(eval, "unexpected declaration after build function")
-            }
-            i = 0
-            while i < svec_len(flags) {
-                if svec_get(flags, i) != "" && ivec_get(eval.matched, i) == 0 {
-                    let _unknown = compiler_script_fail(eval, "unknown build option -D" ++ svec_get(flags, i))
-                }
-                i += 1
-            }
-            error = svec_get(eval.error, 0)
+        compiler_script_header(eval)
+        let _result = compiler_script_block(eval, 0)
+        if ivec_get(eval.position, 0) != svec_len(tokens.tokens) {
+            let _trailing = compiler_script_fail(eval, "unexpected declaration after build function")
         }
+        i = 0
+        while i < svec_len(flags) {
+            if svec_get(flags, i) != "" && ivec_get(eval.matched, i) == 0 {
+                let _unknown = compiler_script_fail(eval, "unknown build option -D" ++ svec_get(flags, i))
+            }
+            i += 1
+        }
+        error = svec_get(eval.error, 0)
     }
     let mut entry = ivec_get(eval.choices, 0)
     let explicit = ivec_get(eval.choices, 3)

@@ -860,10 +860,13 @@ fn compiler_default_project(command: String, opts: CliOptions, location: Compile
     return CompilerProject { ..project, cwd: root, output: output }
 }
 
-fn compiler_script_target(opts: CliOptions) -> String {
-    if opts.target != "" { return opts.target }
+fn compiler_host_script_target() -> String {
     return unsafe { keel_host_arch() } ++ (if build_native_os() == "macos" { "-macos-none" }
         else if build_native_os() == "windows" { "-windows-msvc" } else { "-linux-gnu" })
+}
+
+fn compiler_script_target(opts: CliOptions) -> String {
+    return if opts.target == "" { compiler_host_script_target() } else { opts.target }
 }
 
 fn compiler_script_artifact_build(resolved: CompilerProject, script: CompilerBuildScript, id: i64,
@@ -874,7 +877,7 @@ fn compiler_script_artifact_build(resolved: CompilerProject, script: CompilerBui
         return "cannot materialize build prerequisite for " ++ artifact.target
     }
     let opt = if artifact.optimize == "release_small" { 4 } else if artifact.optimize == "debug" { 0 } else { 3 }
-    let candidate = CliOptions { ..parse_cli(0, "build", 0), opt_level: opt, release: opt != 0 }
+    let candidate = CliOptions { ..default_cli_options(0), opt_level: opt, release: opt != 0 }
     let source = SourceProject { ..resolved.source, loaded_paths: build_int_buffer(1, 0) }
     let kir = compile_input(input, source, kind == "test", candidate, 0, FrontendCacheInput {}, 0, 0)
     if kir == "" { return "cannot compile build prerequisite " ++ input }
@@ -918,6 +921,10 @@ fn with_script_compiler_project(command: String, opts: CliOptions, resolved: Com
     let config = build_option_module(script.registry)
     let cfg_error = build_publish_text(build_path(resolved.zones.local_cache, "build_cfg.keel"), config, false)
     if cfg_error != "" { return visit(CompilerProject { ..resolved, error: cfg_error }) }
+    let script_source = build_read_text_file(build_path(root, "build.keel"), 16777216)
+    let key = build_blake3_text(script_source ++ "\n" ++ compiler_script_target(opts) ++ "\n" ++ config)
+    let key_error = build_publish_text(build_path(resolved.zones.local_cache, "graph.key"), str_slice(key, 0, 16) ++ "\n", false)
+    if key_error != "" { return visit(CompilerProject { ..resolved, error: key_error }) }
     let compile = |id: i64, input: String, output: String| -> String {
         return compiler_script_artifact_build(resolved, script, id, input, output)
     }
