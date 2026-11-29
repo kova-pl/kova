@@ -90,6 +90,56 @@ def verify_inspect(keelc, env, temporary):
     assert failed.returncode and failed.stderr and not failed.stdout
 
 
+def verify_metadata_import(keelc, env, temporary):
+    producer = temporary / "producer.keel"
+    producer.write_text("""
+package published
+
+pub enum Choice {
+    @json(rename: "first", aliases: ["old"]) First,
+    Second,
+}
+
+pub struct Published {
+    @json(rename: "setting", aliases: ["old_setting"]) pub count: i64 = 20 + 2,
+    @sensitive pub token: String = "private-token",
+    pub choice: Choice = Choice.Second,
+}
+""")
+    header = run([keelc, "check", producer, "--emit-bmeta"], env).stdout
+    (temporary / "published.bmeta").write_text(header)
+    consumer = temporary / "consumer.keel"
+    consumer.write_text("""
+package client
+
+import published
+import std.config
+import std.text.{contains}
+
+fn main() {
+    let empty = ConfigLayer.create()
+    let file = empty.set("old_setting", .Int(91)).set("choice", .Text("old"))
+    let result = load[Published](resolve(empty, file, empty, empty)) catch |err| {
+        assert_msg(false, err.path)
+        return
+    }
+    assert_eq(result.value.count, 91)
+    assert(result.value.choice == Choice.First)
+    assert(result.source("setting") == Some(ConfigSource.File))
+    assert(!contains(result.effective_json(), "private-token"))
+    assert(!contains(describe[Published]().json, "private-token"))
+}
+""")
+    run([keelc, "run", consumer, "--sanitize=mem"], env)
+    meta = json.loads(run([keelc, "inspect", "wire-shape", temporary / "published.bmeta", "--json"], env).stdout)
+    types = {item["name"]: item for item in meta["types"]}
+    fields = types["Published"]["deserialize"]["members"]
+    assert fields[0]["aliases"] == ["old_setting"] and fields[0]["default"] == "22"
+    assert fields[1]["default"] == "[REDACTED]"
+    assert types["Choice"]["deserialize"]["members"][0]["aliases"] == ["old"]
+
+
+
 def section_sizes(size, artifact, env):
     sections = {}
     for line in run([size, "-A", artifact], env).stdout.splitlines():
@@ -158,6 +208,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="keel-issue73-") as directory:
         temporary = Path(directory)
         verify_inspect(keelc, env, temporary)
+        verify_metadata_import(keelc, env, temporary)
         verify_footprint(keelc, args.llvm_size, env, temporary)
 
 

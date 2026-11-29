@@ -116,7 +116,8 @@ fn wire_member_indices(st: CompilerState, ty: i64, direction: i64) -> i64 {
     let mut i = 0
     while i < svec_len(member_names(st, ty)) {
         if aggregate_kind(st, ty) == AGG_ENUM || meta_field_is_pub(st, ty, i) ||
-            wire_transparent(st, ty) || annotation_named(st, meta_field_position(st, ty, i), "json") != 0 {
+            ((!metadata_declaration(st, meta_field_position(st, ty, i)) && wire_transparent(st, ty)) ||
+                annotation_named(st, meta_field_position(st, ty, i), "json") != 0) {
             let _entry = ivec_push(indices, i)
         }
         i += 1
@@ -147,15 +148,28 @@ fn wire_default_summary(st: CompilerState, owner: i64, index: i64, field: WireMe
     if !field.defaulted && !field.optional { return "" }
     if field.sensitive { return "[REDACTED]" }
     if !field.defaulted { return "None" }
-    let info = meta_field_info(st, owner, index)
+    let mut value_type = field.ty
+    while aggregate_kind(st, value_type) == AGG_OPTION {
+        value_type = type_component(st, value_type, 0)
+    }
     // Composite defaults can contain private fields or nested secrets.
-    if field.ty != TY_STRING && field.ty != TY_BOOL && !is_numeric_type(field.ty) {
-        if str_eq(token_text(st, ivec_get(info, 1)), "None") && ivec_get(info, 2) == ivec_get(info, 1) + 1 {
-            return "None"
-        }
+    if !field.optional && value_type != TY_STRING && value_type != TY_BOOL &&
+        !is_numeric_type(value_type) && aggregate_kind(st, value_type) != AGG_ENUM {
         return "<composite>"
     }
-    return bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2))
+    let vm = comptime_vm(st)
+    let value = comptime_field_default(vm, owner, index, 0)
+    if read_state_cell(vm.failed) != 0 { return "<default>" }
+    if value.result == 3 { return "None" }
+    if value_type == TY_STRING || value_type == TY_BOOL || is_numeric_type(value_type) {
+        return comptime_source_value(st, field.ty, value, 0)
+    }
+    if aggregate_kind(st, value_type) == AGG_ENUM && value.node < 0 &&
+        meta_variant_arity(st, value_type, value.bits) == 0 &&
+        !snapshot_sensitive(st, meta_variant_position(st, value_type, value.bits)) {
+        return comptime_source_value(st, field.ty, value, 0)
+    }
+    return "<composite>"
 }
 
 fn wire_aliases_json(aliases: i64) -> String {
@@ -168,8 +182,15 @@ fn wire_aliases_json(aliases: i64) -> String {
     return "[" ++ bmeta_join(out, ",") ++ "]"
 }
 
-fn wire_required(field: WireMember) -> bool {
-    return !field.skipped && !field.defaulted && !field.optional
+fn wire_required(st: CompilerState, field: WireMember, depth: i64) -> bool {
+    if field.skipped || field.defaulted || field.optional { return false }
+    if !field.flatten || depth == 64 || !is_struct_type(st, field.ty) { return true }
+    let mut i = 0
+    while i < svec_len(member_names(st, field.ty)) {
+        if wire_required(st, wire_member(st, field.ty, i, WIRE_READ), depth + 1) { return true }
+        i += 1
+    }
+    return false
 }
 
 fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -> String {
@@ -210,7 +231,7 @@ fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -
     } else {
         buf_push_str(out, ",\"aliases\":" ++ wire_aliases_json(member.aliases))
         if !variant {
-            buf_push_str(out, ",\"required\":" ++ bmeta_bool(wire_required(member)) ++
+            buf_push_str(out, ",\"required\":" ++ bmeta_bool(wire_required(st, member, 0)) ++
                 ",\"flatten\":" ++ bmeta_bool(member.flatten) ++
                 ",\"custom_decoder\":" ++ bmeta_bool(!str_eq(member.decoder, "")))
             if member.defaulted || member.optional {
@@ -283,7 +304,7 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
     if str_eq(property, "custom_decoder") { return comptime_bool(!str_eq(field.decoder, "")) }
     if str_eq(property, "arity") && variant { return comptime_value(0, meta_variant_arity(st, owner, index), "") }
     if !variant && direction == WIRE_READ {
-        if str_eq(property, "required") { return comptime_bool(wire_required(field)) }
+        if str_eq(property, "required") { return comptime_bool(wire_required(st, field, 0)) }
         if str_eq(property, "has_default") { return comptime_bool(field.defaulted) }
         if str_eq(property, "default_summary") {
             return comptime_value(TY_STRING, 0, wire_default_summary(st, owner, index, field))
@@ -381,10 +402,16 @@ fn wire_config_kind(st: CompilerState, ty: i64) -> i64 {
     return 0
 }
 
+fn wire_derived_json(st: CompilerState, ty: i64) -> bool {
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    return has_derive_recipe(st, pos - 1, "Json") ||
+        (metadata_declaration(st, pos) && lookup_fn(st, method_name(st, ty, "__keel_json_read")) >= 0)
+}
+
 fn wire_has_codec(st: CompilerState, ty: i64, read: bool) -> bool {
     if !wire_is_nominal(st, ty) { return false }
     if read && !str_eq(wire_decoder(st, ty), "") { return true }
-    if !read && !has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json") { return false }
+    if !read && !wire_derived_json(st, ty) { return false }
     let name = if read { "from_json" } else { "to_json" }
     return lookup_fn(st, method_name(st, ty, name)) >= 0
 }
