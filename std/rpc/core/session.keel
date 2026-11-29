@@ -565,6 +565,7 @@ fn server_send_control(
     address: SessionState,
     control: Result[Frame, RpcError],
     release_id: u64,
+    deadline_ns: i64,
     scope: TaskScope,
 ) -> void {
     let frame = control catch |error| {
@@ -575,7 +576,7 @@ fn server_send_control(
         server_stop_transport(address, error, scope)
         return
     }
-    server_enqueue(address, data, release_id, 0) catch |error| {
+    server_enqueue(address, data, release_id, deadline_ns) catch |error| {
         server_stop_transport(address, error, scope)
     }
 }
@@ -912,7 +913,7 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
     let id = frame.header.request_id
     if id == 0 {
         frame.destroy()
-        server_send_control(address, Frame.error(0, RpcError.EmptyRequestId), 0, scope)
+        server_send_control(address, Frame.error(0, RpcError.EmptyRequestId), 0, 0, scope)
         return
     }
 
@@ -928,7 +929,7 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
         server_store(address, current)
         address.gate.unlock()
         frame.destroy()
-        server_send_control(address, Frame.error(id, RpcError.DuplicateRequestId), 0, scope)
+        server_send_control(address, Frame.error(id, RpcError.DuplicateRequestId), 0, 0, scope)
         return
     }
     if current.active.len() >= current.max_inflight {
@@ -936,7 +937,7 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
         server_store(address, current)
         address.gate.unlock()
         frame.destroy()
-        server_send_control(address, Frame.error(id, RpcError.InflightLimit), 0, scope)
+        server_send_control(address, Frame.error(id, RpcError.InflightLimit), 0, 0, scope)
         return
     }
 
@@ -1077,7 +1078,7 @@ fn server_finish_handler(
         return
     }
     let data = encoded catch |error| {
-        server_send_control(address, Frame.error(id, error), id, scope)
+        server_send_control(address, Frame.error(id, error), id, deadline_ns, scope)
         return
     }
     server_enqueue(address, data, id, deadline_ns) catch |error| {
@@ -1098,6 +1099,7 @@ fn server_send_deadline(address: SessionState, id: u64, scope: TaskScope) -> voi
         address,
         server_deadline_frame(id),
         id,
+        0,
         scope,
     )
 }
@@ -1193,7 +1195,7 @@ fn server_wait_deadline(
     if status == RPC_CALL_DEADLINE {
         server_send_deadline(address, id, scope)
     } else {
-        server_send_control(address, Frame.error(id, RpcError.OutOfMemory), id, scope)
+        server_send_control(address, Frame.error(id, RpcError.OutOfMemory), id, 0, scope)
     }
 }
 
@@ -1300,7 +1302,7 @@ fn server_dispatch(address: SessionState, frame: Frame, handler: RpcHandler,
         MsgKind.Ping => {
             let id = frame.header.request_id
             frame.payload.destroy()
-            server_send_control(address, Frame.from_text(MsgKind.Ping, id, 0, ""), 0, scope)
+            server_send_control(address, Frame.from_text(MsgKind.Ping, id, 0, ""), 0, 0, scope)
             false
         },
         MsgKind.Close => {

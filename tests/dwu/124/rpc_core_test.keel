@@ -911,6 +911,9 @@ fn blocking_reply(payload: Bytes, size: i64) -> Result[Bytes, RpcError] {
     if payload.is_empty() {
         return sized_reply(payload, size)
     }
+    if text_of(payload) == "fail" {
+        return Err(RpcError.HandlerFailed)
+    }
     return Ok(payload)
 }
 
@@ -918,7 +921,7 @@ fn test_queued_server_reply_expires() -> Result[void, RpcError] {
     let (mut raw, stream) = try loopback_pair()
     defer raw.close()
     let limit = RPC_MAX_FRAME_BYTES
-    let server = try RpcServer.from_stream(stream, RpcConfig.new(limit, 2), blocking_reply, limit)
+    let server = try RpcServer.from_stream(stream, RpcConfig.new(limit, 3), blocking_reply, limit)
     defer server.destroy()
 
     try send_test_frame(raw, Frame.request(31, 0, bytes_of("")), limit)
@@ -931,11 +934,12 @@ fn test_queued_server_reply_expires() -> Result[void, RpcError] {
     )
     let expires = unix_now_ms() + 600
     try send_test_frame(raw, Frame.request(32, expires, bytes_of("queued response")), limit)
-    while server.handled_count() < 2 && unix_now_ms() < expires {
+    try send_test_frame(raw, Frame.request(33, expires, bytes_of("fail")), limit)
+    while server.handled_count() < 3 && unix_now_ms() < expires {
         sleep_ms(1)
     }
-    require("second handler finishes before its response expires",
-        server.handled_count() == 2 && unix_now_ms() < expires && server.active_count() == 2,
+    require("both timed handlers finish before their replies expire",
+        server.handled_count() == 3 && unix_now_ms() < expires && server.active_count() == 3,
     )
     while unix_now_ms() < expires {
         sleep_ms(1)
@@ -948,6 +952,8 @@ fn test_queued_server_reply_expires() -> Result[void, RpcError] {
     let decoder = try FrameDecoder.create(limit)
     defer decoder.destroy()
     let mut received = 0
+    let mut success_expired = false
+    let mut error_expired = false
     while true {
         let chunk = raw.recv_bytes(262144) catch |_| { return Err(RpcError.Disconnected) }
         defer chunk.destroy()
@@ -966,17 +972,20 @@ fn test_queued_server_reply_expires() -> Result[void, RpcError] {
                         frame.payload.len() == limit,
                     )
                 } else {
-                    require("the writer replaces queued success with DeadlineExceeded",
-                        frame.header.msg_kind == MsgKind.Cancel && frame.header.request_id == 32 &&
+                    require("the writer replaces each expired reply with DeadlineExceeded",
+                        frame.header.msg_kind == MsgKind.Cancel &&
                         frame.cancel_reason() == rpc_error_code(RpcError.DeadlineExceeded),
                     )
+                    success_expired = success_expired || frame.header.request_id == 32
+                    error_expired = error_expired || frame.header.request_id == 33
                 }
             }
         }
     }
     try decoder.finish()
-    require("both reservations drain with one terminal frame each",
-        received == 2 && server.canceled_count() == 1 && server.active_count() == 0,
+    require("all reservations drain with one terminal frame each",
+        received == 3 && success_expired && error_expired &&
+        server.canceled_count() == 2 && server.active_count() == 0,
     )
     return Ok(void)
 }
