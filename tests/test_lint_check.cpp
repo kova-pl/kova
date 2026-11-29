@@ -1556,6 +1556,37 @@ void test_check_stage1_result() {
             "check must support the lightweight snapshot and collect only requested fields");
 }
 
+void test_check_stage1_result_validation() {
+    keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
+        if (!entry) return nullptr;
+        const std::string_view path(entry);
+        if (path == "missing_diagnostics.keel") return "{}";
+        if (path == "invalid_diagnostics.keel") return R"({"diagnostics":{}})";
+        if (path == "invalid_lints.keel") return R"({"diagnostics":[],"lints":{}})";
+        if (path == "invalid_files.keel") return R"({"diagnostics":[],"files":{}})";
+        if (path == "valid.keel") return R"({"check_only":true,"diagnostics":[]})";
+        return nullptr;
+    });
+    const auto missing_diagnostics = keel::driver::check_with_stage1("missing_diagnostics.keel");
+    const auto invalid_diagnostics = keel::driver::check_with_stage1("invalid_diagnostics.keel");
+    const auto invalid_lints = keel::driver::check_with_stage1("invalid_lints.keel");
+    const auto invalid_files = keel::driver::check_with_stage1("invalid_files.keel");
+    const auto valid = keel::driver::check_with_stage1("valid.keel");
+    keel_host_register_stage1_analyzer(nullptr);
+
+    require(!missing_diagnostics,
+            "check must reject a lightweight snapshot without a diagnostics array");
+    require(!invalid_diagnostics,
+            "check must reject a lightweight snapshot whose diagnostics field is not an array");
+    require(!invalid_lints,
+            "check must reject a lightweight snapshot whose lints field is not an array");
+    require(!invalid_files,
+            "check must reject a lightweight snapshot whose files field is not an array");
+    require(valid && valid->diagnostics.empty() && valid->lints.empty() &&
+                valid->dependency_files.empty(),
+            "check must accept a check_only snapshot with an empty diagnostics array");
+}
+
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"watch\"}\n");
@@ -1640,6 +1671,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_check_stage1_result();
+        test_check_stage1_result_validation();
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
