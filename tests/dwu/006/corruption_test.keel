@@ -1,0 +1,141 @@
+//! Gzip corruption, truncation, and bounded-header rejection cases.
+
+package dwu006_corruption
+
+import std.compress.gzip.{GzipError, GzipLimits, decode, read_header}
+import std.encoding.{ByteString, hex_decode}
+import std.text.{byte_len, byte_slice}
+
+fn bytes(hex: String) -> ByteString {
+    return match hex_decode(hex) {
+        Ok(value) => value,
+        Err(_) => ByteString.from_str(""),
+    }
+}
+
+fn replace_byte(input: String, index: i64, value: String) -> String {
+    let prefix = byte_slice(input, 0, index * 2)
+    let suffix = byte_slice(input, index * 2 + 2, byte_len(input))
+    return prefix ++ value ++ suffix
+}
+
+fn truncate_end(input: String, bytes_removed: i64) -> String {
+    return byte_slice(input, 0, byte_len(input) - bytes_removed * 2)
+}
+
+fn decode_error_with(input: String, limits: GzipLimits) -> GzipError {
+    return match decode(bytes(input), limits) {
+        Err(error) => error,
+        Ok(output) => {
+            output.destroy()
+            GzipError.MalformedDeflate
+        },
+    }
+}
+
+fn decode_error(input: String) -> GzipError {
+    return decode_error_with(input, GzipLimits.new())
+}
+
+fn header_error_with(input: String, limits: GzipLimits) -> GzipError {
+    return match read_header(bytes(input), 0, limits) {
+        Err(error) => error,
+        Ok(parsed) => {
+            parsed.destroy()
+            GzipError.MalformedDeflate
+        },
+    }
+}
+
+fn header_error(input: String) -> GzipError {
+    return header_error_with(input, GzipLimits.new())
+}
+
+fn main() -> i64 {
+    let minimal = "1f8b0800785634120203010700f8ff7061796c6f6164156a2c4207000000"
+    let with_name = "1f8b08087856341202036e616d652e62696e00010700f8ff7061796c6f6164156a2c4207000000"
+    let with_comment = "1f8b0810785634120203636f6d6d656e7400010700f8ff7061796c6f6164156a2c4207000000"
+    let with_extra = "1f8b0804785634120203070041420300000102010700f8ff7061796c6f6164156a2c4207000000"
+    let with_header_crc = "1f8b08027856341202030ab8010700f8ff7061796c6f6164156a2c4207000000"
+
+    assert(header_error("") == GzipError.TruncatedHeader)
+    assert(header_error("1f") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b08") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b08007856341202") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b08047856341202030700414203") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b08087856341202036e616d65") == GzipError.TruncatedHeader)
+    assert(header_error("1f8b0810785634120203636f6d6d656e74") == GzipError.TruncatedHeader)
+    assert(header_error(byte_slice(with_header_crc, 0, 22)) == GzipError.TruncatedHeader)
+
+    assert(decode_error("") == GzipError.TruncatedHeader)
+    assert(decode_error(replace_byte(minimal, 0, "1e")) == GzipError.BadMagic)
+    assert(decode_error(replace_byte(minimal, 1, "8c")) == GzipError.BadMagic)
+    assert(decode_error(replace_byte(minimal, 2, "07")) == GzipError.UnsupportedMethod)
+    assert(decode_error(replace_byte(minimal, 3, "20")) == GzipError.ReservedFlags)
+    assert(decode_error(replace_byte(with_header_crc, 11, "b9")) == GzipError.HeaderCrcMismatch)
+
+    let mut removed = 1
+    while removed <= 8 {
+        assert(decode_error(truncate_end(minimal, removed)) == GzipError.TruncatedTrailer)
+        removed += 1
+    }
+    assert(decode_error(truncate_end(minimal, 9)) == GzipError.TruncatedDeflate)
+    assert(decode_error(truncate_end(minimal, 13)) == GzipError.TruncatedDeflate)
+    assert(decode_error(byte_slice(minimal, 0, 20)) == GzipError.TruncatedDeflate)
+
+    assert(match decode(bytes(replace_byte(minimal, 13, "f7")), GzipLimits.new()) {
+        Err(GzipError.MalformedDeflate) => true,
+        Ok(output) => {
+            output.destroy()
+            false
+        },
+        _ => false,
+    })
+    assert(decode_error(replace_byte(minimal, 10, "03")) == GzipError.UnsupportedDeflate)
+    assert(decode_error(replace_byte(minimal, 10, "05")) == GzipError.UnsupportedDeflate)
+    assert(decode_error(replace_byte(minimal, 10, "07")) == GzipError.MalformedDeflate)
+
+    assert(decode_error(replace_byte(minimal, 22, "00")) == GzipError.Crc32Mismatch)
+    assert(decode_error(replace_byte(minimal, 26, "06")) == GzipError.IsizeMismatch)
+    let both_bad = replace_byte(replace_byte(minimal, 22, "00"), 26, "06")
+    assert(decode_error(both_bad) == GzipError.Crc32Mismatch)
+
+    let bad_second_crc = minimal ++ replace_byte(minimal, 22, "00")
+    assert(decode_error(bad_second_crc) == GzipError.Crc32Mismatch)
+    let bad_second_size = minimal ++ replace_byte(minimal, 26, "06")
+    assert(decode_error(bad_second_size) == GzipError.IsizeMismatch)
+    let bad_second_magic = minimal ++ replace_byte(minimal, 0, "1e")
+    assert(decode_error(bad_second_magic) == GzipError.BadMagic)
+    let bad_second_method = minimal ++ replace_byte(minimal, 2, "09")
+    assert(decode_error(bad_second_method) == GzipError.UnsupportedMethod)
+    let truncated_second = minimal ++ truncate_end(minimal, 1)
+    assert(decode_error(truncated_second) == GzipError.TruncatedTrailer)
+    assert(decode_error(minimal ++ "ff") == GzipError.BadMagic)
+    assert(decode_error(minimal ++ "1f") == GzipError.TruncatedHeader)
+
+    let mut header_limit = GzipLimits.new()
+    header_limit.max_header_bytes = 9
+    assert(header_error_with(minimal, header_limit) == GzipError.HeaderLimitExceeded)
+    let mut extra_limit = GzipLimits.new()
+    extra_limit.max_extra_bytes = 3
+    assert(header_error_with(with_extra, extra_limit) == GzipError.HeaderLimitExceeded)
+    let mut name_limit = GzipLimits.new()
+    name_limit.max_name_bytes = 3
+    assert(header_error_with(with_name, name_limit) == GzipError.HeaderLimitExceeded)
+    let mut comment_limit = GzipLimits.new()
+    comment_limit.max_comment_bytes = 3
+    assert(header_error_with(with_comment, comment_limit) == GzipError.HeaderLimitExceeded)
+
+    let mut output_limit = GzipLimits.new()
+    output_limit.max_output_bytes = 6
+    assert(decode_error_with(minimal, output_limit) == GzipError.QuotaExceeded)
+    output_limit.max_output_bytes = 13
+    assert(decode_error_with(minimal ++ minimal, output_limit) == GzipError.QuotaExceeded)
+    let mut negative_limit = GzipLimits.new()
+    negative_limit.max_output_bytes = -1
+    assert(decode_error_with(minimal, negative_limit) == GzipError.InvalidLimit)
+
+    println("gzip corruption PASS")
+    return 0
+}

@@ -1,0 +1,184 @@
+//! Gzip stored-block member encode/decode vectors.
+
+package dwu006_stream
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.compress.gzip.{GzipError, GzipHeader, GzipLimits, decode, encode_stored, read_header}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+
+fn bytes(hex: String) -> ByteString {
+    return match hex_decode(hex) {
+        Ok(value) => value,
+        Err(_) => ByteString.from_str(""),
+    }
+}
+
+fn hex(buffer: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(buffer))
+}
+
+fn decode_error(blob: String, maximum: i64) -> GzipError {
+    let mut limits = GzipLimits.new()
+    limits.max_output_bytes = maximum
+    return match decode(bytes(blob), limits) {
+        Err(error) => error,
+        Ok(buffer) => {
+            buffer.destroy()
+            GzipError.MalformedDeflate
+        },
+    }
+}
+
+fn concat(left: ByteBuffer, right: ByteBuffer) -> ByteBuffer {
+    let output = Bytes.with_capacity(left.len() + right.len()) catch |_| {
+        assert_eq(0, 1)
+        return left
+    }
+    output.append_bytes(left) catch |_| { assert_eq(0, 1) }
+    output.append_bytes(right) catch |_| { assert_eq(0, 1) }
+    return output
+}
+
+fn main() -> i64 {
+    let limits = GzipLimits.new()
+
+    let mut invalid_extra = GzipHeader.new()
+    invalid_extra.flags = 4
+    invalid_extra.extra = bytes("41420300")
+    assert(match encode_stored(ByteString.from_str("x"), invalid_extra, limits) {
+        Err(GzipError.InvalidHeader) => true,
+        _ => false,
+    })
+
+    let empty = encode_stored(ByteString.from_str(""), GzipHeader.new(), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer empty.destroy()
+    assert_eq(hex(empty), "1f8b08000000000000ff010000ffff0000000000000000")
+
+    let rfc = encode_stored(ByteString.from_str("123456789"), GzipHeader.new(), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer rfc.destroy()
+    assert_eq(hex(rfc), "1f8b08000000000000ff010900f6ff3132333435363738392639f4cb09000000")
+
+    let decoded = decode(ByteString.from_bytes(rfc), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer decoded.destroy()
+    assert_eq(hex(decoded), "313233343536373839")
+
+    let binary = bytes("00010200ff80")
+    let binary_member = encode_stored(binary, GzipHeader.new(), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer binary_member.destroy()
+    let binary_round = decode(ByteString.from_bytes(binary_member), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer binary_round.destroy()
+    assert_eq(hex(binary_round), "00010200ff80")
+
+    let all_header = "1f8b081f7856341204030700414203000102036361742e62696e006477752d30303600154e"
+    let parsed = read_header(bytes(all_header), 0, limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer parsed.destroy()
+    let optional_member = encode_stored(
+        ByteString.from_str("cat"),
+        parsed.header,
+        limits,
+    ) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer optional_member.destroy()
+    assert_eq(hex(optional_member), all_header ++ "010300fcff636174a8435e9e03000000")
+    let optional_round = decode(ByteString.from_bytes(optional_member), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer optional_round.destroy()
+    assert_eq(hex(optional_round), "636174")
+
+    let multi_block = Bytes.with_capacity(65536) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer multi_block.destroy()
+    let mut filled = 0
+    while filled < 65536 {
+        multi_block.push_byte(97) catch |_| { assert_eq(0, 1) }
+        filled += 1
+    }
+    let multi_member = encode_stored(
+        ByteString.from_bytes(multi_block),
+        GzipHeader.new(),
+        limits,
+    ) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer multi_member.destroy()
+    assert_eq(ByteString.from_bytes(multi_member).at(10), Some(0 as u8))
+    let multi_round = decode(ByteString.from_bytes(multi_member), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer multi_round.destroy()
+    assert(multi_round.eq(multi_block))
+
+    let mut exact_limits = GzipLimits.new()
+    exact_limits.max_output_bytes = 9
+    let exact = decode(ByteString.from_bytes(rfc), exact_limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    exact.destroy()
+    assert(decode_error(hex(rfc), 8) == GzipError.QuotaExceeded)
+    assert(decode_error("1f8b08000000000000ff0300", 9) == GzipError.UnsupportedDeflate)
+    let mut zero_limits = GzipLimits.new()
+    zero_limits.max_output_bytes = 0
+    let zero = decode(ByteString.from_bytes(empty), zero_limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    zero.destroy()
+
+    let first = encode_stored(ByteString.from_str("hello "), GzipHeader.new(), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer first.destroy()
+    let second = encode_stored(ByteString.from_str("world"), GzipHeader.new(), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer second.destroy()
+    let joined = concat(first, second)
+    defer joined.destroy()
+    let joined_round = decode(ByteString.from_bytes(joined), limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    defer joined_round.destroy()
+    assert_eq(joined_round.to_str() catch |_| { "" }, "hello world")
+
+    let mut joined_limits = GzipLimits.new()
+    joined_limits.max_output_bytes = 11
+    let joined_exact = decode(ByteString.from_bytes(joined), joined_limits) catch |_| {
+        assert_eq(0, 1)
+        return 1
+    }
+    joined_exact.destroy()
+    assert(decode_error(hex(joined), 10) == GzipError.QuotaExceeded)
+
+    println("gzip stream PASS")
+    return 0
+}
