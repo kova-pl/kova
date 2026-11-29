@@ -25,6 +25,53 @@ import native_spawn
 import native_channel
 import const_generics
 import dyn_traits
+import kinds
+
+extern "c" fn keel_execution_stack_remaining() -> i64
+
+const MAX_SYNTAX_NESTING_DEPTH: i64 = 256
+
+fn syntax_depth_message() -> String {
+    return "maximum syntax nesting depth (" ++ i64_text(MAX_SYNTAX_NESTING_DEPTH) ++ ") exceeded"
+}
+
+fn report_syntax_depth(st: CompilerState, file: String, line: i64, col: i64) {
+    report_nesting_error(st, file, line, col, syntax_depth_message())
+}
+
+fn report_nesting_error(st: CompilerState, file: String, line: i64, col: i64, message: String) {
+    if read_state_cell(st.syntax_overflow) != 0 { return }
+    let suppressed = read_state_cell(st.suppress_diagnostics)
+    write_state_cell(st.suppress_diagnostics, 0)
+    report_error(st, "E0102", file, line, col, message)
+    write_state_cell(st.suppress_diagnostics, suppressed)
+    write_state_cell(st.syntax_overflow, 1)
+}
+
+fn enter_syntax_depth(st: CompilerState, counter: StateCell) -> bool {
+    let depth = read_state_cell(counter)
+    // Unoptimized code passes CompilerState by value. A production can
+    // consume much more native stack there than in the release compiler.
+    let remaining = if depth >= 2 { unsafe { keel_execution_stack_remaining() } } else { -1 }
+    let low_stack = remaining >= 0 && remaining < 1048576
+    if !low_stack && depth < MAX_SYNTAX_NESTING_DEPTH && read_state_cell(st.syntax_overflow) == 0 {
+        write_state_cell(counter, depth + 1)
+        return true
+    }
+    let pos = cur_pos(st)
+    let message = if low_stack { "insufficient parser stack for nested syntax" } else { syntax_depth_message() }
+    report_nesting_error(st, svec_get(st.tok_files, pos), token_line(st, pos),
+        ivec_get(st.tok_cols, pos), message)
+    // Unwind through the normal production exits at this source's EOF.
+    let mut end = pos
+    while ivec_get(st.tok_kinds, end) != TOK_EOF { end += 1 }
+    set_pos(st, end)
+    return false
+}
+
+fn leave_syntax_depth(counter: StateCell) {
+    write_state_cell(counter, read_state_cell(counter) - 1)
+}
 
 // ── Semantic snapshot capture ────────────────────────────────────────────────
 
@@ -3417,6 +3464,16 @@ fn lower_try_operator(st: CompilerState, pos: i64, operand: String) -> String {
 }
 
 fn parse_unary(st: CompilerState) -> String {
+    if !enter_syntax_depth(st, st.expr_depth) {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let value = parse_unary_inner(st)
+    leave_syntax_depth(st.expr_depth)
+    return value
+}
+
+fn parse_unary_inner(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
     if consume_kind(st, 42) {
@@ -4026,6 +4083,16 @@ fn parse_mutability(st: CompilerState) -> i64 {
 // Mode 0 is a statement, 1 requires a value, and 2 also permits a
 // trailing conditional to supply the value of its enclosing block.
 fn parse_if(st: CompilerState, mode: i64) -> String {
+    if !enter_syntax_depth(st, st.stmt_depth) {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let value = parse_if_inner(st, mode)
+    leave_syntax_depth(st.stmt_depth)
+    return value
+}
+
+fn parse_if_inner(st: CompilerState, mode: i64) -> String {
     advance(st)
     if consume_kw(st, "let") {
         if mode == 1 {
@@ -4856,6 +4923,13 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
 
 // A nonempty return value is the last expression of a value block.
 fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
+    if !enter_syntax_depth(st, st.stmt_depth) { return "" }
+    let value = parse_stmt_inner(st, allow_tail)
+    leave_syntax_depth(st.stmt_depth)
+    return value
+}
+
+fn parse_stmt_inner(st: CompilerState, allow_tail: bool) -> String {
     write_state_cell(st.kir_stmt_pos, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
@@ -8680,6 +8754,13 @@ fn parse_meta_for_body(st: CompilerState, first: i64, second: i64) {
 }
 
 fn parse_ct_int_atom(st: CompilerState) -> i64 {
+    if !enter_syntax_depth(st, st.expr_depth) { return 0 }
+    let value = parse_ct_int_atom_inner(st)
+    leave_syntax_depth(st.expr_depth)
+    return value
+}
+
+fn parse_ct_int_atom_inner(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     if consume_kind(st, 45) {
         return -parse_ct_int_atom(st)
@@ -8817,6 +8898,12 @@ fn parse_comptime_if(st: CompilerState, pos: i64) {
 }
 
 fn parse_comptime_branch(st: CompilerState, pos: i64, already_taken: bool) {
+    if !enter_syntax_depth(st, st.stmt_depth) { return }
+    parse_comptime_branch_inner(st, pos, already_taken)
+    leave_syntax_depth(st.stmt_depth)
+}
+
+fn parse_comptime_branch_inner(st: CompilerState, pos: i64, already_taken: bool) {
     if !consume_kw(st, "if") {
         report_error_at(st, pos, "E0101", "expected `if` after `comptime`")
         return

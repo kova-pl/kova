@@ -297,6 +297,10 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
                 ivec_set(delimiters, depth, close)
             }
             depth += 1
+            if depth > MAX_SYNTAX_NESTING_DEPTH {
+                report_syntax_depth(st, file, line, col + i - start)
+                return len
+            }
         } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
             if depth == 0 || ivec_get(delimiters, depth - 1) != byte {
                 report_error(st, "E0831", file, line, col + i - start, "unbalanced delimiter in interpolation hole")
@@ -429,7 +433,15 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         let retired = retired_generator_syntax(word)
         if !str_eq(retired, "") { report_error(st, "E0860", file, line, col, retired) }
         if scan_at(src, len, i) == BYTE_DQUOTE && template_tag(word) {
-            return lex_template(st, src, len, i, word, file, line, col + i - start)
+            let depth = read_state_cell(st.expr_depth)
+            if depth >= MAX_SYNTAX_NESTING_DEPTH {
+                report_syntax_depth(st, file, line, col)
+                return len
+            }
+            write_state_cell(st.expr_depth, depth + 1)
+            let end = lex_template(st, src, len, i, word, file, line, col + i - start)
+            write_state_cell(st.expr_depth, depth)
+            return end
         }
         let mut kind = TOK_IDENT
         if str_eq(word, "orelse") {
@@ -471,6 +483,7 @@ fn lex_source(st: CompilerState, src: String, file: String) {
     let mut i = 0
     let mut line = 1
     let mut col = 1
+    let mut delimiters = 0
     while i < n {
         let mut start = i
         let mut c = scan_at(src, n, i)
@@ -491,6 +504,17 @@ fn lex_source(st: CompilerState, src: String, file: String) {
             line += 1
             col = 1
         } else {
+            // Bound delimiter lookahead before constructing a full token stream.
+            // Allow outer declarations and mixed productions around a depth-limited term.
+            if c == TOK_LPAREN || c == TOK_LBRACKET || c == TOK_LBRACE {
+                delimiters += 1
+                if delimiters > 2 * MAX_SYNTAX_NESTING_DEPTH {
+                    report_syntax_depth(st, file, line, col)
+                    break
+                }
+            } else if delimiters > 0 && (c == TOK_RPAREN || c == TOK_RBRACKET || c == TOK_RBRACE) {
+                delimiters -= 1
+            }
             i = lex_token(st, src, n, i, file, line, col)
             col += i - start
         }
