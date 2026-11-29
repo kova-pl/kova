@@ -2,7 +2,7 @@ package tests.issues.i087_snapshot
 
 import std.fs.{OsFs}
 import std.os.{env_get}
-import std.testing.snapshot.{JsonRedactions, SnapshotAction, SnapshotErrorKind, SnapshotOptions,
+import std.testing.snapshot.{JsonRedactions, SnapshotAction, SnapshotErrorKind,
     expect_json_snapshot_with_options, expect_snapshot_with_options, snapshot_options_in,
 }
 import std.text.{contains, starts_with}
@@ -80,7 +80,7 @@ test "snapshot lifecycle preserves baseline and writes pending candidate" {
     let directory = make_temp_dir()
     let name = "lifecycle"
     let mut options = snapshot_options_in(directory)
-    options = options.with_environment_update(false).with_context_lines(2)
+    options = options.with_environment_update(false).with_context_lines(0)
     let baseline_path = directory ++ "/" ++ name ++ ".snap"
     let candidate_path = baseline_path ++ ".new"
 
@@ -105,7 +105,6 @@ test "snapshot lifecycle preserves baseline and writes pending candidate" {
     require("snapshot metadata", contains(pending, "name: \"lifecycle\""))
     require("snapshot normalized body", contains(pending, "\n\nalpha\nbeta\n"))
     write_text(baseline_path, pending)
-    remove_path(candidate_path)
 
     let matched = expect_snapshot_with_options(name, "alpha\nbeta\n", options)
     let matched_outcome = match matched {
@@ -132,24 +131,9 @@ test "snapshot lifecycle preserves baseline and writes pending candidate" {
     require("baseline preserved", read_text(baseline_path) == pending)
     let changed = read_text(candidate_path)
     require("candidate changed", contains(changed, "\n\nalpha\ngamma\n"))
-    require("diff removal", contains(mismatch_failure.diff, "\n-beta\n"))
-    require("diff addition", contains(mismatch_failure.diff, "\n+gamma\n"))
-    require("diff baseline label", contains(mismatch_failure.diff, "--- " ++ baseline_path))
-    require("diff candidate label", contains(mismatch_failure.diff, "+++ " ++ candidate_path))
-
-    let mut update_options = options.with_update(true)
-    let updated = expect_snapshot_with_options(name, "alpha\ngamma\n", update_options)
-    let update_outcome = match updated {
-        Ok(value) => value,
-        Err(_) => {
-            options.destroy()
-            assert(false)
-            return
-        },
-    }
-    require("update action", update_outcome.action == SnapshotAction.Updated)
-    require("update replaces baseline", read_text(baseline_path) == changed)
-    require("update removes candidate", !path_exists(candidate_path))
+    let expected_diff = "--- " ++ baseline_path ++ "\n+++ " ++ candidate_path ++
+        "\n@@ -8,1 +8,1 @@\n-beta\n+gamma\n"
+    require("exact unified diff", mismatch_failure.diff == expected_diff)
 
     options.destroy()
     cleanup_snapshot(directory, name)
@@ -185,22 +169,20 @@ test "KEEL_UPDATE_SNAPSHOTS exactly 1 accepts the pending baseline" {
     let directory = make_temp_dir()
     let name = "environment-update"
     let baseline_path = directory ++ "/" ++ name ++ ".snap"
-    let mut seed_options = snapshot_options_in(directory)
-    seed_options = seed_options.with_environment_update(false).with_update(true)
-    let seeded = expect_snapshot_with_options(name, "one\n", seed_options)
-    match seeded {
-        Ok(_) => {},
-        Err(_) => {
-            seed_options.destroy()
-            assert(false)
-            return
-        },
-    }
-
     let previous = env_get("KEEL_UPDATE_SNAPSHOTS")
+    defer restore_update_env(previous)
+    defer cleanup_snapshot(directory, name)
+    let options = snapshot_options_in(directory)
+    defer options.destroy()
+
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+    let seeded = expect_snapshot_with_options(name, "one\n", options) catch |_| {
+        assert(false)
+        return
+    }
+    require("baseline creation requires update environment", seeded.action == SnapshotAction.Created)
+
     assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "true", 1) }, 0)
-    let mut options = snapshot_options_in(directory)
-    options = options.with_environment_update(true)
     let not_exact = expect_snapshot_with_options(name, "two\n", options)
     match not_exact {
         Err(value) => require(
@@ -215,8 +197,6 @@ test "KEEL_UPDATE_SNAPSHOTS exactly 1 accepts the pending baseline" {
     let outcome = match exact {
         Ok(value) => value,
         Err(_) => {
-            options.destroy()
-            seed_options.destroy()
             assert(false)
             return
         },
@@ -225,13 +205,30 @@ test "KEEL_UPDATE_SNAPSHOTS exactly 1 accepts the pending baseline" {
     require("exact update replaces baseline", contains(read_text(baseline_path), "\n\ntwo\n"))
     require("exact update removes candidate", !path_exists(baseline_path ++ ".new"))
 
+}
+
+fn restore_update_env(previous: Option[String]) -> void {
     match previous {
         Some(value) => assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", value, 1) }, 0),
         None => assert_eq(unsafe { unsetenv("KEEL_UPDATE_SNAPSHOTS") }, 0),
     }
-    options.destroy()
-    seed_options.destroy()
-    cleanup_snapshot(directory, name)
+}
+
+test "nested snapshot names create their parent and retain suite metadata" {
+    let directory = make_temp_dir()
+    let parent = directory ++ "/group"
+    let name = "group/nested"
+    defer remove_path(directory)
+    defer cleanup_snapshot(parent, "nested")
+    let options = snapshot_options_in(directory).with_environment_update(false).with_suite("reporting")
+    defer options.destroy()
+    match expect_snapshot_with_options(name, "alpha", options) {
+        Err(failure) => require("nested baseline is missing", failure.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    require("nested baseline untouched", !path_exists(directory ++ "/" ++ name ++ ".snap"))
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
+    require("suite recorded", contains(content, "suite: \"reporting\""))
 }
 
 test "JSON snapshots sort keys, ordered arrays, and deterministic redactions" {
@@ -250,20 +247,13 @@ test "JSON snapshots sort keys, ordered arrays, and deterministic redactions" {
     redactions = redactions.add_unordered_path("$.tags")
     let mut options = snapshot_options_in(directory)
     options = options.with_environment_update(false)
-    .with_update(true)
     .with_redactions(redactions)
 
-    let created = expect_json_snapshot_with_options(name, actual, options)
-    let outcome = match created {
-        Ok(value) => value,
-        Err(_) => {
-            options.destroy()
-            assert(false)
-            return
-        },
+    match expect_json_snapshot_with_options(name, actual, options) {
+        Err(value) => require("JSON snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
     }
-    require("JSON snapshot created", outcome.action == SnapshotAction.Created)
-    let content = read_text(directory ++ "/" ++ name ++ ".snap")
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
     require("JSON metadata", contains(content, "kind: \"json\""))
     require("JSON key sorting", contains(content, "\"id\": \"[id]\"") &&
         contains(
@@ -292,16 +282,13 @@ test "text line sorting is opt-in and deterministic" {
     let name = "sorted-lines"
     let mut options = snapshot_options_in(directory)
     options = options.with_environment_update(false)
-    .with_update(true)
     .with_sort_lines(true)
-    let created = expect_snapshot_with_options(name, "z\na\nm\n", options)
-    match created {
-        Ok(_) => {
-            let content = read_text(directory ++ "/" ++ name ++ ".snap")
-            require("sorted text body", contains(content, "\n\na\nm\nz\n"))
-        },
-        Err(_) => assert(false),
+    match expect_snapshot_with_options(name, "z\na\nm\n", options) {
+        Err(value) => require("sorted snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
     }
+    let content = read_text(directory ++ "/" ++ name ++ ".snap.new")
+    require("sorted text body", contains(content, "\n\na\nm\nz\n"))
     options.destroy()
     cleanup_snapshot(directory, name)
 }
