@@ -2,6 +2,7 @@
 
 package std.task
 
+import std.err.{AnyError}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state}
@@ -22,6 +23,8 @@ extern "c" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
 extern "c" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
 extern "c" fn keel_vthread_scope_cancel(scope: i64) -> void
 extern "c" fn keel_vthread_scope_join(scope: i64) -> i64
+extern "c" fn keel_vthread_scope_join_error(scope: i64) -> i64
+extern "c" fn keel_vthread_scope_record_error(scope: i64, error: i64, fail_fast: bool) -> void
 extern "c" fn keel_vthread_scope_destroy(scope: i64) -> void
 
 pub enum SpawnErr {
@@ -112,6 +115,37 @@ impl TaskScope {
     // Uses the same application entry point as TaskMgr.spawn.
     pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
+    }
+
+    // A failing try child closes admission and cancels its siblings.
+    pub fn spawn_try(self, body: fn() -> Result[void, AnyError]) -> Result[void, SpawnErr] {
+        return self.spawn_result_child(body, true)
+    }
+
+    // Settled children report failures without initiating cancellation.
+    pub fn spawn_settled(self, body: fn() -> Result[void, AnyError]) -> Result[void, SpawnErr] {
+        return self.spawn_result_child(body, false)
+    }
+
+    fn spawn_result_child(self, body: fn() -> Result[void, AnyError], fail_fast: bool) -> Result[void, SpawnErr] {
+        let scope = self.handle
+        return self.spawn(move || {
+            if fail_fast && is_canceled() { return }
+            match body() {
+                Ok(_) => {},
+                Err(error) => {
+                    let packet = error.__take_raw()
+                    unsafe { keel_vthread_scope_record_error(scope, packet, fail_fast) }
+                },
+            };
+        })
+    }
+
+    // Joins and transfers the recorded failures. The caller owns the error.
+    pub fn join_result(self) -> Result[void, AnyError] {
+        let handle = unsafe { keel_vthread_scope_join_error(self.handle) }
+        if handle == 0 { return Ok(void) }
+        return Err(AnyError.__from_raw(handle))
     }
 
     pub fn cancel(self) -> void {
@@ -374,6 +408,29 @@ fn register_scope_cleanup(address: i64) -> void {
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
 pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
+    return try with_task_scope[Result[T, SpawnErr]](mgr, deadline_ns, |children| {
+        let result = body(children)
+        let status = children.join()
+        if status < 0 { return Err(SpawnErr.ShuttingDown) }
+        if status != 0 { return Err(SpawnErr.Other) }
+        return Ok(result)
+    })
+}
+
+// Runs a lexical scope and returns its child failures as an owned AnyError.
+pub fn scope_result[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, AnyError] {
+    return match with_task_scope[Result[T, AnyError]](mgr, deadline_ns, |children| {
+        let value = body(children)
+        try children.join_result()
+        return Ok(value)
+    }) {
+        Ok(result) => { return result },
+        Err(SpawnErr.ShuttingDown) => Err(AnyError.coded("TASK_CANCELED", "task scope canceled")),
+        Err(_) => Err(AnyError.coded("TASK_FAILED", "could not create task scope")),
+    }
+}
+
+fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_canceled() { return Err(SpawnErr.ShuttingDown) }
     let guard = __alloc_state(sizeof[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
@@ -391,15 +448,12 @@ pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Res
     with (TASK_SCOPE_CLEANUP: guard) {
         register_scope_cleanup(guard)
         let result = body(children)
-        let status = children.join()
         unsafe {
             keel_cleanup_pop(guard)
             keel_vthread_scope_destroy(handle)
         }
         __free_state(guard)
-        if status < 0 { return Err(SpawnErr.ShuttingDown) }
-        if status != 0 { return Err(SpawnErr.Other) }
-        return Ok(result)
+        return Ok(move result)
     }
     return Err(SpawnErr.Other)
 }

@@ -134,6 +134,8 @@ typedef struct {
 struct cold_err_packet {
     cold_err_view_t root;
     cold_err_block_t* blocks;
+    keel_cold_err_t causes;
+    keel_cold_err_t next_cause;
 };
 
 static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
@@ -189,6 +191,8 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const 
     cold_err_packet_t* packet = cold_err_alloc(NULL, size + extra);
     if (!packet) return 0;
     packet->root = (cold_err_view_t){.packet = packet, .depth = 1};
+    packet->causes = 0;
+    packet->next_cause = 0;
     char* text = (char*)(packet + 1);
     if (context_size) {
         cold_err_field_t* field = (void*)text;
@@ -268,10 +272,36 @@ KEEL_WASM_ABI const char* keel_cold_err_root_message(keel_cold_err_t h) {
 
 KEEL_WASM_ABI int64_t keel_cold_err_depth(keel_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
 
+keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h) {
+    return cold_err_view(h)->packet->next_cause;
+}
+
+void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next) {
+    cold_err_view(previous)->packet->next_cause = next;
+}
+
+keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
+    keel_cold_err_t group = keel_cold_err_new("TASK_FAILED", "multiple tasks failed");
+    cold_err_view(group)->packet->causes = causes;
+    return group;
+}
+
+KEEL_WASM_ABI int64_t keel_cold_err_cause_count(keel_cold_err_t h) {
+    if (!h) return 0;
+    int64_t count = 0;
+    for (keel_cold_err_t cause = cold_err_view(h)->packet->causes; cause;
+         cause = keel_cold_err_next_cause(cause)) ++count;
+    return count;
+}
+
 KEEL_WASM_ABI bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
     if (!h || !code) return false;
     for (const cold_err_frame_t* frame = &cold_err_view(h)->frame; frame; frame = frame->next) {
         if (strcmp(frame->code, code) == 0) return true;
+    }
+    for (keel_cold_err_t cause = cold_err_view(h)->packet->causes; cause;
+         cause = keel_cold_err_next_cause(cause)) {
+        if (keel_cold_err_has_code(cause, code)) return true;
     }
     return false;
 }
@@ -309,12 +339,21 @@ static void cold_err_render(const cold_err_frame_t* first, cold_err_render_t* ou
     }
 }
 
+static void cold_err_render_packet(const cold_err_view_t* view, cold_err_render_t* out) {
+    cold_err_render(&view->frame, out);
+    for (keel_cold_err_t cause = view->packet->causes; cause;
+         cause = keel_cold_err_next_cause(cause)) {
+        cold_err_append(out, "\n  caused by: ");
+        cold_err_render_packet(cold_err_view(cause), out);
+    }
+}
+
 KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) {
     if (!h) return "";
     cold_err_view_t* view = cold_err_view(h);
     if (view->formatted) return view->formatted;
     cold_err_render_t out = {0};
-    cold_err_render(&view->frame, &out);
+    cold_err_render_packet(view, &out);
     if (out.overflow) {
         keel_trap("cold error format overflow");
         return "";
@@ -322,7 +361,7 @@ KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) {
     out.data = cold_err_alloc(view->packet, out.len + 1);
     if (!out.data) return "";
     out.len = 0;
-    cold_err_render(&view->frame, &out);
+    cold_err_render_packet(view, &out);
     out.data[out.len] = '\0';
     view->formatted = out.data;
     return view->formatted;
@@ -330,7 +369,13 @@ KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) {
 
 KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     if (!h) return;
-    cold_err_block_t* block = cold_err_view(h)->packet->blocks;
+    cold_err_packet_t* packet = cold_err_view(h)->packet;
+    for (keel_cold_err_t cause = packet->causes; cause;) {
+        keel_cold_err_t next = keel_cold_err_next_cause(cause);
+        keel_cold_err_free(cause);
+        cause = next;
+    }
+    cold_err_block_t* block = packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;
 #if !defined(KEEL_WASM_MINIMAL)

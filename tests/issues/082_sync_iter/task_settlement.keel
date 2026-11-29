@@ -1,0 +1,70 @@
+import std.err.{AnyError}
+import std.sync.{Channel, SyncErr}
+import std.task.{TaskMgr, TaskScope, scope_result, with_cancel_shield}
+
+test "settled siblings complete and preserve every cause" {
+    let before = AnyError.live_count()
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let completed = Channel.create(3)
+    defer completed.destroy()
+
+    let result = scope_result[i64](manager, 0, |children| {
+        children.spawn_settled(move || {
+            completed.send(1) catch |_| {}
+            return Err(AnyError.coded("FIRST", "first failure"))
+        }) catch |_| { assert(false) }
+        children.spawn_settled(move || {
+            completed.send(2) catch |_| {}
+            return Err(AnyError.coded("SECOND", "second failure"))
+        }) catch |_| { assert(false) }
+        children.spawn_settled(move || {
+            completed.send(3) catch |_| {}
+            return Ok(void)
+        }) catch |_| { assert(false) }
+        return 42
+    })
+    match result {
+        Ok(_) => { assert(false) },
+        Err(error) => {
+            defer error.destroy()
+            assert_eq(error.cause_count(), 2)
+            assert(error.has_code("FIRST"))
+            assert(error.has_code("SECOND"))
+        },
+    };
+    let mut total = 0
+    for _ in 0..3 { total += completed.try_recv() orelse -100 }
+    assert_eq(total, 6)
+    assert_eq(AnyError.live_count(), before)
+}
+
+test "try failure cancels an admitted sibling" {
+    let before = AnyError.live_count()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    using let children = TaskScope.create(manager, 0)
+    let waiting = Channel.create(0)
+    defer waiting.destroy()
+    let observed = Channel.create(1)
+    defer observed.destroy()
+
+    children.spawn(move || {
+        assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
+        with_cancel_shield[void](1000, || { observed.send(1) catch |_| { assert(false) } })
+    }) catch |_| { assert(false); return }
+    children.spawn_try(|| {
+        return Err(AnyError.coded("FAIL_FAST", "cancel the sibling"))
+    }) catch |_| { assert(false); return }
+    assert(manager.join(0))
+
+    match children.join_result() {
+        Ok(_) => { assert(false) },
+        Err(error) => {
+            defer error.destroy()
+            assert(error.has_code("FAIL_FAST"))
+        },
+    };
+    assert_eq(observed.try_recv() orelse -1, 1)
+    assert_eq(AnyError.live_count(), before)
+}
