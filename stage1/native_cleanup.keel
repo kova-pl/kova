@@ -109,9 +109,8 @@ fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 
     return id
 }
 
-fn register_resource_cleanup(st: CompilerState, pos: i64, ty: i64, value: String, place: String) -> String {
-    let id = using_destructor(st, pos, ty, value)
-    if id < 0 { return "" }
+fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, place: String,
+                        id: i64) -> String {
     write_state_cell(st.cleanup_runtime, 1)
     let kir = ty_to_kir(st, ty)
     let callback = "$using.cleanup." ++ new_temporary(st)
@@ -138,6 +137,22 @@ fn register_resource_cleanup(st: CompilerState, pos: i64, ty: i64, value: String
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0))")
     emit_control(st, "ENDDEFER", "))")
     return record
+}
+
+fn register_resource_cleanup(st: CompilerState, pos: i64, ty: i64, value: String, place: String) -> String {
+    let id = using_destructor(st, pos, ty, value)
+    if id < 0 { return "" }
+    return register_cleanup_for(st, pos, ty, value, place, id)
+}
+
+fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let owner = pointee_type(st, ty)
+    let id = container_method(st, pos, value, owner, "__unpin_and_destroy")
+    if id < 0 || !validate_container_method(st, pos, id, "__unpin_and_destroy", owner, 1) {
+        report_error_at(st, pos, "E0910", "cold error guards require an ownership release")
+        return ""
+    }
+    return register_cleanup_for(st, pos, ty, value, "", id)
 }
 
 fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
@@ -172,7 +187,8 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     let err = type_component(st, ty, 1)
     if !declaration_in_package(st, err, "std.err", "AnyError") { return value }
     let same_packet = lookup_fn(st, method_name(st, err, "__shares_packet"))
-    if same_packet < 0 { return value }
+    let unpin = lookup_fn(st, method_name(st, err, "__unpin_packet"))
+    if same_packet < 0 || unpin < 0 { return value }
     let returned = new_temporary(st)
     let checks = buf_new()
     while guard != 0 {
@@ -181,8 +197,9 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
             ivec_get(guard, 3) == read_state_cell(st.closure_captures) {
             let names = ivec_get(guard, 4)
             let same = container_call(st, same_packet, svec_get(names, 1), " (var " ++ returned ++ ")")
-            buf_push_str(checks, " (if " ++ same ++ " (block (expr (call keel_cleanup_disarm (var " ++
-                svec_get(names, 0) ++ ")))))")
+            let release = container_call(st, unpin, svec_get(names, 1), "")
+            buf_push_str(checks, " (if " ++ same ++ " (block (expr " ++ release ++
+                ") (expr (call keel_cleanup_disarm (var " ++ svec_get(names, 0) ++ ")))))")
         }
         guard = ivec_get(guard, 0)
     }

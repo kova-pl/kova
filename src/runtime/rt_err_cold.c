@@ -141,6 +141,7 @@ struct cold_err_packet {
     cold_err_view_t root;
     cold_err_block_t* blocks;
     cold_err_block_t* tail;
+    int64_t pins;
     bool aggregate_seen;
 };
 
@@ -158,6 +159,28 @@ KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err
     return left && right && cold_err_view(left)->packet == cold_err_view(right)->packet;
 }
 
+KEEL_WASM_ABI bool keel_cold_err_packet_pinned(keel_cold_err_t h) {
+    return h && cold_err_view(h)->packet->pins > 0;
+}
+
+/* Pin the packet while a compiler enrichment guard owns the receiver. Every
+ * successful pin is paired with an unpin; the final unpin-and-destroy
+ * cleanup frees the packet exactly once. */
+KEEL_WASM_ABI bool keel_cold_err_pin_packet(keel_cold_err_t h) {
+    if (!h) return false;
+    cold_err_packet_t* packet = cold_err_view(h)->packet;
+    if (packet->pins == INT64_MAX) return false;
+    ++packet->pins;
+    return true;
+}
+
+KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
+    if (!h) return;
+    cold_err_packet_t* packet = cold_err_view(h)->packet;
+    if (packet->pins == 0) keel_rt_fatal_trap("cold error packet unpin underflow");
+    --packet->pins;
+}
+
 static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     cold_err_block_t* block = cold_err_alloc_block(size);
     if (!block) return NULL;
@@ -165,6 +188,7 @@ static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     if (!packet) {
         packet = (void*)block->data;
         packet->tail = block;
+        packet->pins = 0;
         packet->aggregate_seen = false;
     }
     block->next = next;
@@ -574,6 +598,7 @@ KEEL_WASM_ABI const char* keel_cold_err_format_json(keel_cold_err_t h) { return 
 
 KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     if (!h) return;
+    if (cold_err_view(h)->packet->pins > 0) return;
     cold_err_block_t* block = cold_err_view(h)->packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;

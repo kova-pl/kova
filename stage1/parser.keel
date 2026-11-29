@@ -2524,13 +2524,27 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
     let inline_mode = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let capture = begin_capture(st)
-    let guard = if source == target { register_resource_cleanup(st, pos, target, original, "") } else { "" }
+    let guard = if source == target {
+        let pin = container_method(st, pos, original, target, "__pin_packet")
+        if pin < 0 {
+            report_error_at(st, pos, "E0910", "cold error guards require packet ownership")
+            ""
+        } else {
+            emit_stmt(st, "EXPR", "expr", " (ASSERT " ++ container_call(st, pin, original, "") ++
+                " (str \"cannot pin cold error packet\"))")
+            register_cold_error_cleanup(st, pos, target, original)
+        }
+    } else { "" }
     let previous_guards = track_cold_error_guard(st, guard, original)
     let mut enriched = parse_method_call_with_type_parameter(st, target, converted, true, -1, source != target)
     write_state_cell(st.cold_error_guards, previous_guards)
     if guard != "" {
         // The enriched view owns the same packet after the call succeeds.
         enriched = temporary_value(st, target, enriched)
+        let unpin = container_method(st, pos, original, target, "__unpin_packet")
+        if unpin >= 0 {
+            emit_stmt(st, "EXPR", "expr", " " ++ container_call(st, unpin, original, ""))
+        }
         using_set_armed(st, guard, false)
     }
     let prelude = end_capture(st, capture)

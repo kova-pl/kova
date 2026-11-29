@@ -100,6 +100,12 @@ keel_cold_err_t keel_cold_err_aggregate(const char* code, const char* msg, uint3
                                        const keel_cold_err_t* children, size_t count);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
 bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right);
+/* An armed compiler guard pins the packet while an enrichment expression may
+ * aggregate views of it. Child cleanup cannot free a pinned packet; the
+ * guard's unpin-and-destroy cleanup releases it once the pin count is zero. */
+bool keel_cold_err_packet_pinned(keel_cold_err_t h);
+bool keel_cold_err_pin_packet(keel_cold_err_t h);
+void keel_cold_err_unpin_packet(keel_cold_err_t h);
 const char* keel_cold_err_code(keel_cold_err_t h);
 const char* keel_cold_err_message(keel_cold_err_t h);
 const char* keel_cold_err_root_code(keel_cold_err_t h);
@@ -117,6 +123,7 @@ const char* keel_cold_err_frame_message(keel_cold_err_cursor_t cursor);
 uint32_t keel_cold_err_frame_site_id(keel_cold_err_cursor_t cursor);
 const char* keel_cold_err_format_chain(keel_cold_err_t h);
 const char* keel_cold_err_format_json(keel_cold_err_t h);
+/* Frees the packet unless a guard still pins it. */
 void keel_cold_err_free(keel_cold_err_t h);
 int64_t keel_cold_err_live_count(void);
 
