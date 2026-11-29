@@ -59,6 +59,11 @@ precedence as a read-only sample. It does not record another isolation
 outcome, so middleware can honor cancellation observed after a boundary has
 already committed an outcome.
 
+`RequestScope.observe_cancellation(caller)` acquires a read-only observer
+while the scope and caller token are live. The observer retains the cancellation
+state of the caller, parent and child tokens and can sample it after their
+owners destroy them. Call the observer's `destroy()` once after the last read.
+
 The success payload `T` is discarded when cancellation wins. Keep owning
 resources in handler `defer`/`errdefer` cleanup and return only plain
 `ModeCrossing` values from the handler.

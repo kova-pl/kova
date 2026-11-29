@@ -66,30 +66,18 @@ impl FailureSink for String {
 const TOKEN_REASON_WORD: i64 = 0
 const TOKEN_CLOSED_WORD: i64 = 1
 const TOKEN_WAITERS_WORD: i64 = 2
-const TOKEN_WORDS: i64 = 3
+const TOKEN_REFS_WORD: i64 = 3
+const TOKEN_WORDS: i64 = 4
 
-// Sticky cancellation source. Copies share the native completion, the
-// arbitration gate and the atomic state. The owner destroys one copy only
-// after every borrowed copy and waiter has finished.
-pub struct CancelToken {
-    state: i64,
-    gate: CoMutex,
-    ready: Completion,
+// Cancellation observers own a reference to the atomic words independently
+// of the native gate and completion, which are owned by the token.
+struct CancelState {
+    address: i64,
 }
 
-impl CancelToken {
-    pub fn create() -> CancelToken {
-        let state = unsafe { keel_collection_words_create(TOKEN_WORDS) }
-        assert_msg(state != 0, "cancel token state allocation failed")
-        return CancelToken {
-            state: state,
-            gate: CoMutex.create(),
-            ready: Completion.create(),
-        }
-    }
-
+impl CancelState {
     @no_suspend fn word_address(self, word: i64) -> usize {
-        return (self.state + word * sizeof[i64]()) as usize
+        return (self.address + word * sizeof[i64]()) as usize
     }
 
     @no_suspend fn load(self, word: i64, order: i32) -> i64 {
@@ -100,13 +88,52 @@ impl CancelToken {
         unsafe { keel_atomic_i64_store(self.word_address(word), value, order) }
     }
 
-    @no_suspend fn add(self, word: i64, delta: i64) -> i64 {
-        return unsafe {
-            keel_atomic_i64_fetch_add(
-                self.word_address(word),
-                delta,
-                REQUEST_MEM_RELAXED,
-            )
+    @no_suspend fn add(self, word: i64, delta: i64, order: i32) -> i64 {
+        return unsafe { keel_atomic_i64_fetch_add(self.word_address(word), delta, order) }
+    }
+
+    @no_suspend fn retain(self) -> CancelState {
+        let _ = self.add(TOKEN_REFS_WORD, 1, REQUEST_MEM_RELAXED)
+        return self
+    }
+
+    fn release(self) -> void {
+        if self.add(TOKEN_REFS_WORD, -1, REQUEST_MEM_SEQ_CST) == 1 {
+            unsafe { keel_collection_words_destroy(self.address) }
+        }
+    }
+
+    @no_suspend fn is_canceled(self) -> bool {
+        return self.load(TOKEN_CLOSED_WORD, REQUEST_MEM_SEQ_CST) != 0
+    }
+
+    @no_suspend fn canceled_reason(self) -> Option[i64] {
+        if !self.is_canceled() {
+            return None
+        }
+        return Some(self.load(TOKEN_REASON_WORD, REQUEST_MEM_RELAXED))
+    }
+}
+
+// Sticky cancellation source. Copies share the native completion, the
+// arbitration gate and the atomic state. The owner destroys one copy only
+// after every borrowed copy and waiter has finished.
+pub struct CancelToken {
+    state: CancelState,
+    gate: CoMutex,
+    ready: Completion,
+}
+
+impl CancelToken {
+    pub fn create() -> CancelToken {
+        let address = unsafe { keel_collection_words_create(TOKEN_WORDS) }
+        assert_msg(address != 0, "cancel token state allocation failed")
+        let state = CancelState { address: address }
+        state.store(TOKEN_REFS_WORD, 1, REQUEST_MEM_RELAXED)
+        return CancelToken {
+            state: state,
+            gate: CoMutex.create(),
+            ready: Completion.create(),
         }
     }
 
@@ -133,8 +160,8 @@ impl CancelToken {
             self.gate.unlock()
             return false
         }
-        self.store(TOKEN_REASON_WORD, reason, REQUEST_MEM_RELAXED)
-        self.store(TOKEN_CLOSED_WORD, 1, REQUEST_MEM_SEQ_CST)
+        self.state.store(TOKEN_REASON_WORD, reason, REQUEST_MEM_RELAXED)
+        self.state.store(TOKEN_CLOSED_WORD, 1, REQUEST_MEM_SEQ_CST)
         self.gate.unlock()
         self.ready.complete()
         return true
@@ -145,14 +172,11 @@ impl CancelToken {
     }
 
     @no_suspend pub fn is_canceled(self) -> bool {
-        return self.load(TOKEN_CLOSED_WORD, REQUEST_MEM_SEQ_CST) != 0
+        return self.state.is_canceled()
     }
 
     @no_suspend pub fn canceled_reason(self) -> Option[i64] {
-        if !self.is_canceled() {
-            return None
-        }
-        return Some(self.load(TOKEN_REASON_WORD, REQUEST_MEM_RELAXED))
+        return self.state.canceled_reason()
     }
 
     pub fn reason(self) -> i64 {
@@ -169,9 +193,9 @@ impl CancelToken {
         if let Some(reason) = self.canceled_reason() {
             return Ok(reason)
         }
-        let _ = self.add(TOKEN_WAITERS_WORD, 1)
+        let _ = self.state.add(TOKEN_WAITERS_WORD, 1, REQUEST_MEM_RELAXED)
         defer {
-            let previous = self.add(TOKEN_WAITERS_WORD, -1)
+            let previous = self.state.add(TOKEN_WAITERS_WORD, -1, REQUEST_MEM_RELAXED)
             assert_msg(previous > 0, "cancel token waiter count underflow")
         }
         return match self.ready.wait_until(deadline_ns) {
@@ -191,7 +215,7 @@ impl CancelToken {
     }
 
     pub fn waiter_count(self) -> i64 {
-        return self.load(TOKEN_WAITERS_WORD, REQUEST_MEM_RELAXED)
+        return self.state.load(TOKEN_WAITERS_WORD, REQUEST_MEM_RELAXED)
     }
 
     pub fn destroy(self) -> void {
@@ -201,14 +225,60 @@ impl CancelToken {
         let ready = self.ready
         gate.destroy()
         ready.destroy()
-        unsafe { keel_collection_words_destroy(state) }
+        state.release()
     }
 }
 
-@no_suspend fn explicit_reason(token: Option[CancelToken]) -> Option[i64] {
-    return match token {
+@no_suspend fn explicit_reason(state: Option[CancelState]) -> Option[i64] {
+    return match state {
         Some(value) => value.canceled_reason(),
         None => None,
+    }
+}
+
+@no_suspend fn cancellation_snapshot(
+    caller: Option[CancelState],
+    parent: Option[CancelState],
+    child: CancelState,
+) -> Option[i64] {
+    while true {
+        let caller_reason = explicit_reason(caller)
+        let parent_reason = explicit_reason(parent)
+        let child_reason = child.canceled_reason()
+        // The closed flags are sequentially consistent and sticky. If the
+        // earlier sources are still open or were already closed, all
+        // three observations were valid at the child read. Each retry
+        // observes a new closure of the caller or parent.
+        if caller_reason == None && explicit_reason(caller) != None { continue }
+        if parent_reason == None && explicit_reason(parent) != None { continue }
+        if let Some(reason) = caller_reason { return Some(reason) }
+        if let Some(reason) = parent_reason { return Some(reason) }
+        return child_reason
+    }
+    return None
+}
+
+// An owned, read-only observation of the caller, parent and child tokens.
+// It can outlive those tokens and the scope. Destroy it once after use.
+@unique
+pub struct CancellationObserver {
+    caller: CancelState,
+    parent: Option[CancelState],
+    child: CancelState,
+}
+
+impl CancellationObserver {
+    pub fn canceled_reason(self) -> Option[i64] {
+        return check_cancellation(self.caller, self.parent, self.child)
+    }
+
+    pub fn destroy(move self) -> void {
+        let CancellationObserver { caller: caller, parent: parent, child: child } = move self
+        child.release()
+        if let Some(state) = parent {
+            state.release()
+        }
+        caller.release()
     }
 }
 
@@ -302,7 +372,7 @@ const SCOPE_WORDS: i64 = 14
 pub struct RequestScope {
     state: i64,
     token: CancelToken,
-    parent: Option[CancelToken],
+    parent: Option[CancelState],
 }
 
 impl RequestScope {
@@ -324,7 +394,10 @@ impl RequestScope {
         let scope = RequestScope {
             state: state,
             token: CancelToken.create(),
-            parent: parent,
+            parent: match parent {
+                Some(token) => Some(token.state),
+                None => None,
+            },
         }
         constructed = true
         return scope
@@ -453,7 +526,7 @@ impl RequestScope {
     }
 
     pub fn canceled_reason(self) -> Option[i64] {
-        return self.cancellation_snapshot(None)
+        return cancellation_snapshot(None, self.parent, self.token.state)
     }
 
     // Sample cancellation with the same precedence as an isolation boundary:
@@ -462,29 +535,24 @@ impl RequestScope {
     // record an outcome, so middleware can honor cancellation raised after a
     // boundary decision without unbalancing the scope counters.
     pub fn canceled_reason_with(self, caller: CancelToken) -> Option[i64] {
-        return check_cancellation(self, caller)
+        return check_cancellation(caller.state, self.parent, self.token.state)
+    }
+
+    // Acquire while the scope and caller token are live. The observer keeps
+    // cancellation readable even if a callback destroys any of the sources.
+    pub fn observe_cancellation(self, caller: CancelToken) -> CancellationObserver {
+        return CancellationObserver {
+            caller: caller.state.retain(),
+            parent: match self.parent {
+                Some(parent) => Some(parent.retain()),
+                None => None,
+            },
+            child: self.token.state.retain(),
+        }
     }
 
     @no_suspend pub fn parent_reason(self) -> Option[i64] {
         return explicit_reason(self.parent)
-    }
-
-    @no_suspend fn cancellation_snapshot(self, caller: Option[CancelToken]) -> Option[i64] {
-        while true {
-            let caller_reason = explicit_reason(caller)
-            let parent_reason = self.parent_reason()
-            let child_reason = self.token.canceled_reason()
-            // The closed flags are sequentially consistent and sticky. If the
-            // earlier sources are still open or were already closed, all
-            // three observations were valid at the child read. Each retry
-            // observes a new closure of the caller or parent.
-            if caller_reason == None && explicit_reason(caller) != None { continue }
-            if parent_reason == None && self.parent_reason() != None { continue }
-            if let Some(reason) = caller_reason { return Some(reason) }
-            if let Some(reason) = parent_reason { return Some(reason) }
-            return child_reason
-        }
-        return None
     }
 
     pub fn active_count(self) -> i64 {
@@ -596,9 +664,13 @@ impl RequestScope {
 
 // Cancellation precedence: the caller token wins, then the scope's parent
 // token, then its own child token, then ambient carrier cancellation.
-fn check_cancellation(scope: RequestScope, token: CancelToken) -> Option[i64] {
+fn check_cancellation(
+    caller: CancelState,
+    parent: Option[CancelState],
+    child: CancelState,
+) -> Option[i64] {
     let ambient = unsafe { keel_task_is_canceled_unshielded() }
-    if let Some(reason) = scope.cancellation_snapshot(Some(token)) {
+    if let Some(reason) = cancellation_snapshot(Some(caller), parent, child) {
         return Some(reason)
     }
     if ambient {
@@ -621,7 +693,7 @@ fn finish_outcome[T, E](
     observed: Option[i64],
     discard: fn(E) -> void,
 ) -> RequestOutcome[T, E] {
-    let final_reason = check_cancellation(scope, cancel_token)
+    let final_reason = scope.canceled_reason_with(cancel_token)
 
     if let Some(reason) = final_reason {
         match trapped {
@@ -684,7 +756,7 @@ pub fn request_isolate_with[T, E](
     scope.enter_isolation()
     defer scope.leave_isolation()
 
-    if let Some(reason) = check_cancellation(scope, cancel_token) {
+    if let Some(reason) = scope.canceled_reason_with(cancel_token) {
         scope.note_before()
         return canceled_outcome(scope, reason)
     }
@@ -695,20 +767,20 @@ pub fn request_isolate_with[T, E](
         scope.enter_hook()
         defer {
             scope.note_cleanup()
-            if let Some(reason) = check_cancellation(scope, cancel_token) {
+            if let Some(reason) = scope.canceled_reason_with(cancel_token) {
                 scope.note_cleanup_cancel(reason)
             }
             scope.leave_hook()
         }
         scope.note_before()
-        if let Some(reason) = check_cancellation(scope, cancel_token) {
+        if let Some(reason) = scope.canceled_reason_with(cancel_token) {
             return None
         }
         return Some(handler())
     })
 
     scope.note_after()
-    let observed = check_cancellation(scope, cancel_token)
+    let observed = scope.canceled_reason_with(cancel_token)
     return finish_outcome(scope, cancel_token, trapped, observed, discard)
 }
 
