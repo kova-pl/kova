@@ -22,6 +22,7 @@ import std.http.mw_compress.{
     vary_has_accept_encoding,
 }
 import std.http.{HttpRequest, HttpResponse}
+import std.mem.{ArenaMgr}
 import std.text.{contains}
 
 fn d103_request(method: String, headers: String) -> HttpRequest {
@@ -737,6 +738,41 @@ test "limits and incompressible bodies fail closed" {
         d103_zlib_roundtrip(deflate_excluded.body_bytes(), unique),
         "identity-excluded deflate zlib round trip",
     )
+}
+
+test "one-byte chunks stay within the compression memory budget in a scoped arena" {
+    let body = d103_repeat("abcéxyz", 128)
+    let request = d103_get("gzip")
+    let response = HttpResponse.ok(body)
+    let mut limits = CompressionLimits.new()
+    limits.max_chunk_bytes = 1
+    limits.max_memory_bytes = 39 * 1024
+
+    // Leave room to measure retained bytes even if compression exceeds its budget.
+    let arena = ArenaMgr.create(1024 * 1024)
+    defer arena.destroy()
+    with (mem: arena) {
+        assert_msg(
+            d103_expect_error(
+                d103_apply_with(limits, request, response, ""),
+                CompressError.MemoryLimitExceeded,
+            ),
+            "tight budget rejects one-byte chunks",
+        )
+
+        limits.max_memory_bytes = 64 * 1024
+        let before = arena.used()
+        let compressed = d103_apply_with(limits, request, response, "") catch |_| {
+            assert_msg(false, "one-byte chunks should compress within 64 KiB")
+            return
+        }
+        defer compressed.close()
+        assert_msg(
+            arena.used() - before <= limits.max_memory_bytes,
+            "compression arena allocations fit within the middleware budget",
+        )
+        assert_msg(d103_gzip_roundtrip(compressed.body_bytes(), body), "one-byte round trip")
+    }
 }
 
 test "chunked writes preserve bounded round trips" {

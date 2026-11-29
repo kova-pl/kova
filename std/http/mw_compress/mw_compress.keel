@@ -41,7 +41,6 @@ const MWC_ENCODER_SCRATCH_BYTES: i64 = 32768
 const MWC_DRAIN_SCRATCH_BYTES: i64 = 4096
 const MWC_BUFFER_HEADER_BYTES: i64 = 64
 const MWC_BUFFER_COUNT: i64 = 4
-const MWC_CHUNK_SLICE_OVERHEAD_BYTES: i64 = 64
 
 // Identity responses retain the original text and use an empty byte buffer.
 // Compressed responses use the byte buffer because HTTP payload bytes may
@@ -317,6 +316,7 @@ fn mwc_map_error(error: BoundedError) -> CompressError {
 
 fn mwc_payload_limit(
     source_bytes: i64,
+    chunk_capacity: i64,
     coding: ContentCoding,
     limits: CompressionLimits,
 ) -> Result[i64, CompressError] {
@@ -334,16 +334,16 @@ fn mwc_payload_limit(
     //   encoder output buffer (capacity grows by doubling, < 2P)
     //   response buffer (framing + actual payload <= framing + P)
     //   encoder hash table (32 KiB during finish)
-    //   drain copy plus chunk slice and ByteBuffer headers
+    //   drain copy, one reusable chunk buffer when splitting, and ByteBuffer headers
     // The source and both encoder buffers peak together at finalization, and
     // the encoder output and response buffer peak together while draining.
     // Conservatively require 3S + 3P plus the fixed scratch to fit.
-    let chunk_copy = mwc_chunk_copy_bytes(source_bytes, limits)
+    let chunk_scratch = if chunk_capacity > 0 { chunk_capacity + MWC_BUFFER_HEADER_BYTES } else { 0 }
     let fixed = source_bytes * 3 +
     overhead +
     MWC_ENCODER_SCRATCH_BYTES +
     MWC_DRAIN_SCRATCH_BYTES +
-    chunk_copy +
+    chunk_scratch +
     MWC_BUFFER_HEADER_BYTES * MWC_BUFFER_COUNT
     if fixed > limits.max_memory_bytes {
         return Err(CompressError.MemoryLimitExceeded)
@@ -355,14 +355,12 @@ fn mwc_payload_limit(
     return Ok(if wire_limit < payload_memory { wire_limit } else { payload_memory })
 }
 
-fn mwc_chunk_copy_bytes(
+fn mwc_chunk_capacity(
     source_bytes: i64,
     limits: CompressionLimits,
 ) -> i64 {
     if limits.max_chunk_bytes > 0 && limits.max_chunk_bytes < source_bytes {
-        // byte_slice builds a growable buffer (capacity less than twice the
-        // length) and then copies it into an exact-size String.
-        return limits.max_chunk_bytes * 3 + MWC_CHUNK_SLICE_OVERHEAD_BYTES
+        return limits.max_chunk_bytes
     }
     return 0
 }
@@ -395,7 +393,8 @@ fn mwc_encode(
     limits: CompressionLimits,
 ) -> Result[ByteBuffer, CompressError] {
     let source_bytes = byte_len(body)
-    let payload_limit = try mwc_payload_limit(source_bytes, coding, limits)
+    let chunk_capacity = mwc_chunk_capacity(source_bytes, limits)
+    let payload_limit = try mwc_payload_limit(source_bytes, chunk_capacity, coding, limits)
 
     let mut writer = DeflateWriter.create(mwc_wire_limits(
         source_bytes,
@@ -405,47 +404,51 @@ fn mwc_encode(
         return Err(mwc_map_error(error))
     }
 
-    let mut offset = 0
-    while offset < source_bytes {
-        let remaining = source_bytes - offset
-        let chunk_size = if limits.max_chunk_bytes > 0 && limits.max_chunk_bytes < remaining {
-            limits.max_chunk_bytes
-        } else {
-            remaining
-        }
-        // A single chunk can borrow the source directly instead of
-        // materializing a full-size String copy.
-        let wrote = if chunk_size == source_bytes {
-            writer.write_str(body)
-        } else {
-            writer.write_str(byte_slice(body, offset, offset + chunk_size))
-        }
-        wrote catch |error| {
-            writer.close()
+    defer writer.close()
+
+    if chunk_capacity == 0 {
+        writer.write_str(body) catch |error| {
             return Err(mwc_map_error(error))
         }
-        offset += chunk_size
+    } else {
+        // The writer copies each view into its input buffer before returning.
+        // Reuse owned storage so a scoped arena cannot retain a slice per write.
+        let chunk = Bytes.owned_with_capacity(chunk_capacity) catch |_| {
+            return Err(CompressError.AllocationFailed)
+        }
+        defer chunk.destroy()
+        let input = ByteString.from_str(body)
+        let mut offset = 0
+        while offset < source_bytes {
+            let remaining = source_bytes - offset
+            let end = offset + if chunk_capacity < remaining { chunk_capacity } else { remaining }
+            chunk.clear()
+            while offset < end {
+                let byte = input.at(offset) orelse { return Err(CompressError.EncodeFailed) }
+                try mwc_push_byte(chunk, byte as i64)
+                offset += 1
+            }
+            writer.write(ByteString.from_bytes(chunk)) catch |error| {
+                return Err(mwc_map_error(error))
+            }
+        }
     }
     writer.finish() catch |error| {
-        writer.close()
         return Err(mwc_map_error(error))
     }
 
     let overhead = mwc_framing_bytes(coding)
     let total = overhead + writer.compressed_bytes()
     let output = Bytes.owned_with_capacity(total) catch |_| {
-        writer.close()
         return Err(CompressError.AllocationFailed)
     }
     if coding == ContentCoding.Gzip {
         mwc_push_gzip_header(output) catch |error| {
-            writer.close()
             output.destroy()
             return Err(error)
         }
     } else if coding == ContentCoding.Deflate {
         mwc_push_zlib_header(output) catch |error| {
-            writer.close()
             output.destroy()
             return Err(error)
         }
@@ -456,14 +459,11 @@ fn mwc_encode(
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
-                writer.close()
                 output.destroy()
                 return Err(mwc_map_error(error))
             },
         }
     }
-    writer.close()
-
     if coding == ContentCoding.Gzip {
         mwc_push_gzip_trailer(output, body) catch |error| {
             output.destroy()
