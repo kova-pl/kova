@@ -65,10 +65,57 @@ fn exercise_slots() {
     assert_eq(trailing.get(0), Some("-x"))
 }
 
+fn expect_error(command: Command, args: []String, kind: CommandErrKind, flag: String) {
+    match command.parse_slice(args) {
+        Err(error) => {
+            assert_eq(error.kind, kind)
+            assert_eq(error.arg, flag)
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn exercise_local_options() {
+    let child = Command.new("run").opt(Opt.str("port")).opt(Opt.flag("quiet"))
+    let required = Command.new("tool").opt(Opt.int("port").required()).subcommand(child)
+    expect_error(required, ["run", "--port=text"], CommandErrKind.MissingRequiredOpt, "--port")
+
+    let command = Command.new("tool").opt(Opt.int("port").default_val("80")).subcommand(child)
+    let defaults = matches_ok(command, ["run", "--port=text"])
+    assert_eq(defaults.get_i64("port"), Some(80))
+    assert_eq(defaults.value_source("port"), Some(ValueSource.Default))
+
+    let matches = matches_ok(command, ["--port=81", "run", "--port=text", "--quiet"])
+    let port = matches.slot(0) orelse { assert(false); return }
+    assert_eq(port.i64_value(), Some(81))
+    assert_eq(port.occurrences(), 1)
+    assert(matches.has_flag("quiet"))
+    let sub = matches.subcommand_matches() orelse { assert(false); return }
+    assert_eq(sub.get_str("port"), Some("text"))
+}
+
+fn exercise_global_scalar() {
+    let command = Command.new("tool").global_opt(Opt.int("port").short("p"))
+        .subcommand(Command.new("run").subcommand(Command.new("leaf")))
+    expect_error(command, ["--port=80", "run", "-p81"], CommandErrKind.DuplicateOption, "--port")
+    expect_error(command, ["-p80", "run", "leaf", "--port", "81"], CommandErrKind.DuplicateOption, "--port")
+    expect_error(command, ["run", "--port=80", "leaf", "-p81"], CommandErrKind.DuplicateOption, "--port")
+
+    let matches = matches_ok(command, ["run", "leaf", "--port=81"])
+    assert_eq(matches.get_i64("port"), Some(81))
+    assert_eq(matches.get_count("port"), 1)
+    let sub = matches.subcommand_matches() orelse { assert(false); return }
+    assert_eq(sub.get_i64("port"), Some(81))
+}
+
 fn main() {
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
-    with (mem: arena) { exercise_slots() }
+    with (mem: arena) {
+        exercise_slots()
+        exercise_local_options()
+        exercise_global_scalar()
+    }
 }
 
 test "indexed match storage and provenance" {
