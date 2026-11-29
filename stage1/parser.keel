@@ -36,17 +36,8 @@ fn snapshot_owner(st: CompilerState) -> String {
     return ""
 }
 
-fn reference_recorded(st: CompilerState, file: String, offset: i64, name: String) -> bool {
-    let mut i: i64 = 0
-    while i < ivec_len(st.snapshot_references) {
-        if ivec_get(st.snapshot_references, i) == offset &&
-            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5), name) &&
-            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5 + 1), file) {
-            return true
-        }
-        i += 8
-    }
-    return false
+fn snapshot_reference_location_key(file: String, offset: i64) -> String {
+    return file ++ "\n" ++ i64_text(offset)
 }
 
 fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i64,
@@ -58,7 +49,9 @@ fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i
             !str_eq(target_name, "IsolateTask")) { return }
     let offset: i64 = token_offset(st, use_pos)
     let file: String = svec_get(st.tok_files, use_pos)
-    if reference_recorded(st, file, offset, name) { return }
+    let key = snapshot_reference_location_key(file, offset) ++ "\n" ++ name
+    if sym_index_find(st.snapshot_ref_seen, key) >= 0 { return }
+    sym_index_insert(st.snapshot_ref_seen, key, 0)
     let mut target_file: String = ""
     let mut target_offset: i64 = 0
     let mut target_line: i64 = 0
@@ -82,15 +75,21 @@ fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i
     let _target_file: i64 = svec_push(st.snapshot_reference_strings, target_file)
     let _target_name: i64 = svec_push(st.snapshot_reference_strings, target_name)
     let _target_kind: i64 = svec_push(st.snapshot_reference_strings, target_kind)
+
+    let target_key = snapshot_reference_location_key(target_file, target_offset)
+    let slot = sym_index_find(st.snapshot_ref_target_counts, target_key)
+    if slot < 0 {
+        sym_index_insert(st.snapshot_ref_target_counts, target_key, ivec_len(st.snapshot_ref_target_hits))
+        let _count = ivec_push(st.snapshot_ref_target_hits, 1)
+    } else {
+        ivec_set(st.snapshot_ref_target_hits, slot, ivec_get(st.snapshot_ref_target_hits, slot) + 1)
+    }
 }
 
 fn record_local(st: CompilerState, pos: i64, ty: i64, is_mut: i64, owner: String) {
     if read_state_cell(st.structured_output) == 0 || pos < 0 { return }
-    let mut i: i64 = 0
-    while i < ivec_len(st.snapshot_locals) {
-        if ivec_get(st.snapshot_locals, i) == pos { return }
-        i += 4
-    }
+    if pair_index_find(st.snapshot_local_seen, pos, 0) != 0 { return }
+    pair_index_insert(st.snapshot_local_seen, pos, 0, 1)
     let _pos: i64 = ivec_push(st.snapshot_locals, pos)
     let _ty: i64 = ivec_push(st.snapshot_locals, ty)
     let _mut: i64 = ivec_push(st.snapshot_locals, is_mut)

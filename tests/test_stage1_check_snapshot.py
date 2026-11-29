@@ -28,9 +28,10 @@ fn main() -> i64 {
 
 def snapshots(harness, entry):
     result = subprocess.run(
-        [harness, entry], check=True, capture_output=True, text=True,
+        [harness, entry], capture_output=True, text=True,
         env={**os.environ, "KEEL_KIR_LOCS": "1"}, timeout=30,
     )
+    assert result.returncode == 0, (result.stdout, result.stderr)
     full, full_lints, check, check_lints = map(json.loads, result.stdout.splitlines())
     assert "check_only" not in full and "check_only" not in full_lints
     for snapshot in (full, full_lints, check, check_lints):
@@ -66,23 +67,38 @@ def main():
         )
 
         entry = root / "example.keel"
-        entry.write_text('''package example
+        program = '''package example
 import helper.{value}
 
 fn unused() -> i64 { return 0 }
 fn main() -> i64 {
-    let mut result = value()
+    let mut result = value() + value()
     return result
 }
-''')
-        (root / "helper.keel").write_text("package helper\npub fn value() -> i64 { return 1 }\n")
+'''
+        entry.write_text(program, newline="\n")
+        # A different file has a referenced declaration at the same byte offset.
+        unused_offset = program.index("unused")
+        helper_prefix = "package helper\n"
+        padding = "\n" * (unused_offset - len(helper_prefix) - len("pub fn "))
+        (root / "helper.keel").write_text(
+            helper_prefix + padding + "pub fn value() -> i64 { return 1 }\n", newline="\n",
+        )
         full, full_lints = snapshots(harness, entry)
         assert {file["path"] for file in full["files"]} == {"example.keel", "helper.keel"}
         assert not full["diagnostics"], full["diagnostics"]
         for snapshot in (full, full_lints):
             assert snapshot["symbols"] and snapshot["references"], snapshot
             assert snapshot["body_facts_available"] is True, snapshot
+            refs = snapshot["references"]
+            assert len({(ref["file"], ref["offset"], ref["name"]) for ref in refs}) == len(refs)
+            assert sum(ref["target_file"] == "helper.keel" and ref["target_offset"] == unused_offset
+                       for ref in refs) == 2
+            assert sum(symbol["kind"] == "local" and symbol["name"] == "result"
+                       for symbol in snapshot["symbols"]) == 1
         assert {lint["rule"] for lint in full_lints["lints"]} == {"dead_code", "unused_mut"}
+        dead_code, = (lint for lint in full_lints["lints"] if lint["rule"] == "dead_code")
+        assert (dead_code["file"], dead_code["offset"]) == ("example.keel", unused_offset), dead_code
 
         entry.write_text('''import std.err.{ErrorManagerV1, TrapInfo, TrapDecision}
 
