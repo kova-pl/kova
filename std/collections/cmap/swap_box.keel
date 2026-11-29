@@ -32,7 +32,8 @@ impl[T] SwapBox[T] {
     pub fn from_frozen(move initial: FrozenIsland[T]) -> SwapBox[T] {
         let words = __alloc_state(16)
         assert_msg(words != 0, "could not allocate SwapBox")
-        let snapshot = swap_snapshot_allocate[T](move initial)
+        let FrozenIsland { handle: handle } = move initial
+        let snapshot = swap_snapshot_allocate(handle)
         unsafe {
             keel_atomic_i64_store(words as usize, snapshot, SWAP_SEQ_CST)
             keel_atomic_i64_store((words + 8) as usize, 0, SWAP_SEQ_CST)
@@ -81,11 +82,17 @@ impl[T] SwapBox[T] {
     // Publish immediately, then wait for reader quiescence before transferring
     // ownership of the retired island. Readers never wait on writers or peers.
     pub fn swap_frozen(self, move next: FrozenIsland[T]) -> FrozenIsland[T] {
-        let snapshot = swap_snapshot_allocate[T](move next)
+        let FrozenIsland { handle: next_handle } = move next
+        let mut published = false
+        defer {
+            if !published { unsafe { keel_island_release_frozen(next_handle) } }
+        }
         self.writers.lock()
         defer self.writers.unlock()
+        let snapshot = swap_snapshot_allocate(next_handle)
         let previous = unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
         unsafe { keel_atomic_i64_store(self.words as usize, snapshot, SWAP_SEQ_CST) }
+        published = true
         while unsafe { keel_atomic_i64_load((self.words + 8) as usize, SWAP_SEQ_CST) } != 0 {
             unsafe { keel_coro_yield() }
         }
@@ -104,10 +111,9 @@ impl[T] SwapBox[T] {
     }
 }
 
-fn swap_snapshot_allocate[T](move island: FrozenIsland[T]) -> i64 {
-    let snapshot = __alloc_state(sizeof[FrozenIsland[T]]())
+fn swap_snapshot_allocate(handle: *mut void) -> i64 {
+    let snapshot = __alloc_state(sizeof[*mut void]())
     assert_msg(snapshot != 0, "could not allocate a SwapBox snapshot")
-    let FrozenIsland { handle: handle } = move island
     unsafe { ptr_store[*mut void](snapshot, 0, handle) }
     return snapshot
 }

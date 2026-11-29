@@ -1,10 +1,12 @@
 package issue_077_swap_box
 
 import std.collections.cmap.{SwapBox}
+import std.err.{isolate}
 import std.mem.{MutIsland}
 import std.sync.{Completion}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
+import std.text.{contains}
 
 pub struct Snapshot {
     pub generation: i64,
@@ -96,4 +98,31 @@ test "retained snapshots keep island-owned buffers alive" {
     assert(matches)
     retained.destroy()
     assert(domain.audit())
+}
+
+test "a canceled swap releases its unpublished frozen island" {
+    let domain = TestDomain.create(80)
+    defer domain.destroy()
+    assert(domain.track_alloc("island"))
+    defer domain.stop_tracking()
+    let box = SwapBox[Snapshot].create(snapshot(1))
+    let tasks = TaskMgr.isolated(2, 4)
+    let spawned = tasks.spawn(move || {
+        cancel_current()
+        assert(is_canceled())
+        let attempted = isolate(|| -> i64 {
+            let next = MutIsland[Snapshot].create(65536, snapshot(2))
+            let previous = box.swap_frozen(next.freeze())
+            previous.destroy()
+            return 0
+        })
+        assert(match attempted { Err(_) => true, Ok(_) => false })
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+    assert_eq(box.load().generation, 1)
+    box.destroy()
+    let audit = domain.audit_json()
+    assert_msg(contains(audit, "\"clean\":true"), audit)
 }
