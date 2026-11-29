@@ -3,7 +3,7 @@
 package std.http.alpn
 
 import std.net.{TcpStream}
-import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
+import std.tls.{TlsAlpnErr, TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
 
 pub enum HttpAlpnProtocol {
     H2,
@@ -32,6 +32,13 @@ pub enum HttpAlpnErr {
     MissingAlpn,
     NoCommonProtocol,
     Tls(TlsErr),
+}
+
+fn tls_alpn_error(error: TlsAlpnErr) -> HttpAlpnErr {
+    return match error {
+        TlsAlpnErr.NoCommonProtocol => HttpAlpnErr.NoCommonProtocol,
+        TlsAlpnErr.Tls(cause) => HttpAlpnErr.Tls(cause),
+    }
 }
 
 pub struct HttpAlpnConfig {
@@ -111,24 +118,39 @@ impl HttpAlpnHandshake {
         return Ok(HttpAlpnHandshake { stream: move stream, protocol: protocol })
     }
 
-    // The current std.tls provider omits ALPN. These upgrades support explicit
-    // HTTP/1.1 fallback and consume the TCP socket even when TLS fails.
-    pub fn connect_without_alpn(move tcp: TcpStream, tls: TlsClientConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+    // Offer the configured HTTP protocols and consume the TCP socket even
+    // when the handshake or HTTP policy fails.
+    pub fn connect(move tcp: TcpStream, tls: TlsClientConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
         let mut tcp = move tcp
-        let stream = TlsStream.connect(tcp, tls) catch |error| {
+        let second = config.second() orelse { "" }
+        let protocols = [config.first(), second]
+        let count = if second == "" { 1 } else { 2 }
+        let stream = TlsStream.connect_with_alpn(tcp, tls, protocols[..count]) catch |error| {
             tcp.close()
-            return Err(HttpAlpnErr.Tls(error))
+            return Err(tls_alpn_error(error))
         }
-        return HttpAlpnHandshake.from_tls(move stream, None, config)
+        return HttpAlpnHandshake.from_negotiated_tls(move stream, config)
     }
 
-    pub fn accept_without_alpn(move tcp: TcpStream, tls: TlsServerConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+    // Select a mutually supported HTTP protocol in local preference order.
+    pub fn accept(move tcp: TcpStream, tls: TlsServerConfig, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
         let mut tcp = move tcp
-        let stream = TlsStream.accept(tcp, tls) catch |error| {
+        let second = config.second() orelse { "" }
+        let protocols = [config.first(), second]
+        let count = if second == "" { 1 } else { 2 }
+        let stream = TlsStream.accept_with_alpn(tcp, tls, protocols[..count]) catch |error| {
             tcp.close()
+            return Err(tls_alpn_error(error))
+        }
+        return HttpAlpnHandshake.from_negotiated_tls(move stream, config)
+    }
+
+    fn from_negotiated_tls(move stream: TlsStream, config: HttpAlpnConfig) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
+        let negotiated = stream.negotiated_alpn() catch |error| {
+            stream.abort()
             return Err(HttpAlpnErr.Tls(error))
         }
-        return HttpAlpnHandshake.from_tls(move stream, None, config)
+        return HttpAlpnHandshake.from_tls(move stream, negotiated, config)
     }
 
     pub fn protocol(self) -> HttpAlpnProtocol {

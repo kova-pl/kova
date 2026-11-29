@@ -1,11 +1,11 @@
 import std.bytes.{Bytes}
 import std.http.{HttpResponse, format_http_response_with_connection, parse_http_request, parse_http_response}
-import std.http.alpn.{HttpAlpnConfig, HttpAlpnErr, HttpAlpnHandshake, HttpAlpnProtocol}
+import std.http.alpn.{HttpAlpnConfig, HttpAlpnErr, HttpAlpnHandshake, HttpAlpnPreference, HttpAlpnProtocol}
 import std.http.h2_connection.{H2Connection, H2ConnectionConfig, H2Role, destroy_events}
 import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.scan.{byte_len}
-import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
+import std.tls.{TlsAlpnErr, TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
 
 const CERT: String = "tests/dwu/098/localhost-cert.pem"
 const KEY: String = "tests/dwu/098/localhost-key.pem"
@@ -26,6 +26,12 @@ fn server_config() -> TlsServerConfig {
 fn fallback_config() -> HttpAlpnConfig {
     let mut config = HttpAlpnConfig.defaults()
     config.allow_http11_fallback = true
+    return config
+}
+
+fn http11_first() -> HttpAlpnConfig {
+    let mut config = HttpAlpnConfig.defaults()
+    config.preference = HttpAlpnPreference.Http11First
     return config
 }
 
@@ -102,7 +108,7 @@ fn close_tls(stream: TlsStream) {
 }
 
 fn fallback_server(tcp: TcpStream) {
-    let conn = HttpAlpnHandshake.accept_without_alpn(move tcp, server_config(), fallback_config()) catch |_| {
+    let conn = HttpAlpnHandshake.accept(move tcp, server_config(), fallback_config()) catch |_| {
         assert_msg(false, "TLS server fallback")
         return
     }
@@ -111,7 +117,7 @@ fn fallback_server(tcp: TcpStream) {
 }
 
 fn fallback_client(tcp: TcpStream) {
-    let conn = HttpAlpnHandshake.connect_without_alpn(move tcp, client_config("localhost"), fallback_config()) catch |_| {
+    let conn = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), fallback_config()) catch |_| {
         assert_msg(false, "TLS client fallback")
         return
     }
@@ -119,21 +125,42 @@ fn fallback_client(tcp: TcpStream) {
     conn.dispatch(wrong_handler, http11_client_handler)
 }
 
+fn http11_server_without_alpn(mut tcp: TcpStream) {
+    let stream = TlsStream.accept(tcp, server_config()) catch |_| {
+        tcp.close()
+        assert_msg(false, "accept TCP peer without ALPN")
+        return
+    }
+    http11_server_handler(stream)
+}
+
+fn http11_client_without_alpn(mut tcp: TcpStream) {
+    let stream = TlsStream.connect(tcp, client_config("localhost")) catch |_| {
+        tcp.close()
+        assert_msg(false, "connect without ALPN offer")
+        return
+    }
+    http11_client_handler(stream)
+}
+
 fn close_client(tcp: TcpStream) {
-    let conn = HttpAlpnHandshake.connect_without_alpn(move tcp, client_config("localhost"), fallback_config()) catch |_| {
+    let conn = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), HttpAlpnConfig.defaults()) catch |_| {
         assert_msg(false, "connect TLS before close")
         return
     }
+    assert_msg(conn.protocol() == HttpAlpnProtocol.H2, "close negotiated h2 handshake")
     conn.close(deadline()) catch |_| { assert_msg(false, "close completed handshake") }
 }
 
 fn close_server(mut tcp: TcpStream) {
-    let stream = TlsStream.accept(tcp, server_config()) catch |_| {
+    let stream = TlsStream.accept_with_alpn(tcp, server_config(), ["h2"]) catch |_| {
         tcp.close()
         assert_msg(false, "accept TLS before peer close")
         return
     }
     defer stream.abort()
+    let token = stream.negotiated_alpn() catch |_| { assert_msg(false, "read negotiated ALPN"); return }
+    assert_msg(token == Some("h2"), "TLS peer negotiated h2")
     require_close_notify(stream)
 }
 
@@ -154,7 +181,12 @@ fn require_rejection(move result: Result[HttpAlpnHandshake, HttpAlpnErr], expect
 }
 
 fn strict_client(tcp: TcpStream) {
-    let result = HttpAlpnHandshake.connect_without_alpn(move tcp, client_config("localhost"), HttpAlpnConfig.defaults())
+    let result = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), HttpAlpnConfig.defaults())
+    require_rejection(move result, HttpAlpnErr.MissingAlpn)
+}
+
+fn strict_server(tcp: TcpStream) {
+    let result = HttpAlpnHandshake.accept(move tcp, server_config(), HttpAlpnConfig.defaults())
     require_rejection(move result, HttpAlpnErr.MissingAlpn)
 }
 
@@ -178,13 +210,22 @@ fn strict_server_peer(mut tcp: TcpStream) {
     peer_aborted(stream)
 }
 
+fn strict_client_peer(mut tcp: TcpStream) {
+    let stream = TlsStream.connect(tcp, client_config("localhost")) catch |_| {
+        tcp.close()
+        assert_msg(false, "client completes TLS before server ALPN policy rejection")
+        return
+    }
+    peer_aborted(stream)
+}
+
 fn bad_hostname_client(tcp: TcpStream) {
-    let result = HttpAlpnHandshake.connect_without_alpn(move tcp, client_config("wrong.localhost"), fallback_config())
+    let result = HttpAlpnHandshake.connect(move tcp, client_config("wrong.localhost"), fallback_config())
     require_rejection(move result, HttpAlpnErr.Tls(TlsErr.VerificationFailed))
 }
 
 fn bad_hostname_server(tcp: TcpStream) {
-    let result = HttpAlpnHandshake.accept_without_alpn(move tcp, server_config(), fallback_config())
+    let result = HttpAlpnHandshake.accept(move tcp, server_config(), fallback_config())
     require_rejection(move result, HttpAlpnErr.Tls(TlsErr.HandshakeFailed))
 }
 
@@ -219,60 +260,77 @@ fn h2_server_handler(stream: TlsStream) {
     h2_exchange(stream, H2Role.Server)
 }
 
-// Inject provider-reported metadata to exercise the handoff on a real TLS
-// stream. The current std.tls handshake itself has no ALPN extension.
-fn connect_with_fixture_selection(mut tcp: TcpStream, token: String) -> Result[HttpAlpnHandshake, HttpAlpnErr] {
-    let stream = TlsStream.connect(tcp, client_config("localhost")) catch |error| {
+fn unsupported_client(mut tcp: TcpStream) {
+    let stream = TlsStream.connect_with_alpn(tcp, client_config("localhost"), ["unsupported"]) catch |error| {
         tcp.close()
-        return Err(HttpAlpnErr.Tls(error))
+        assert_msg(error == TlsAlpnErr.NoCommonProtocol, "client received no_application_protocol alert")
+        return
     }
-    return HttpAlpnHandshake.from_tls(move stream, Some(token), fallback_config())
+    stream.abort()
+    assert_msg(false, "server accepted an unsupported offer")
 }
 
-fn unsupported_selection_client(tcp: TcpStream) {
-    let result = connect_with_fixture_selection(tcp, "unsupported")
+fn mismatch_client(tcp: TcpStream) {
+    let mut config = fallback_config()
+    config.preference = HttpAlpnPreference.H2Only
+    let result = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), config)
     require_rejection(move result, HttpAlpnErr.NoCommonProtocol)
 }
 
-fn http11_selection_client(tcp: TcpStream) {
-    let conn = connect_with_fixture_selection(tcp, "http/1.1") catch |_| {
-        assert_msg(false, "validate http/1.1 metadata")
+fn mismatch_server(tcp: TcpStream) {
+    let mut config = fallback_config()
+    config.preference = HttpAlpnPreference.Http11Only
+    let result = HttpAlpnHandshake.accept(move tcp, server_config(), config)
+    require_rejection(move result, HttpAlpnErr.NoCommonProtocol)
+}
+
+fn http11_client(tcp: TcpStream) {
+    let conn = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), HttpAlpnConfig.defaults()) catch |_| {
+        assert_msg(false, "client TLS with http/1.1")
         return
     }
-    assert_msg(conn.protocol() == HttpAlpnProtocol.Http11, "http/1.1 metadata")
+    assert_msg(conn.protocol() == HttpAlpnProtocol.Http11, "client negotiated server's http/1.1 preference")
     conn.dispatch(wrong_handler, http11_client_handler)
 }
 
-fn h2_client(tcp: TcpStream) {
-    let conn = connect_with_fixture_selection(tcp, "h2") catch |_| {
-        assert_msg(false, "validate h2 metadata")
+fn http11_server(tcp: TcpStream) {
+    let conn = HttpAlpnHandshake.accept(move tcp, server_config(), http11_first()) catch |_| {
+        assert_msg(false, "server TLS with http/1.1")
         return
     }
-    assert_msg(conn.protocol() == HttpAlpnProtocol.H2, "h2 metadata")
+    assert_msg(conn.protocol() == HttpAlpnProtocol.Http11, "server negotiated http/1.1")
+    conn.dispatch(wrong_handler, http11_server_handler)
+}
+
+fn h2_client(tcp: TcpStream) {
+    let conn = HttpAlpnHandshake.connect(move tcp, client_config("localhost"), http11_first()) catch |_| {
+        assert_msg(false, "client TLS with h2")
+        return
+    }
+    assert_msg(conn.protocol() == HttpAlpnProtocol.H2, "client negotiated server's h2 preference")
     conn.dispatch(h2_client_handler, wrong_handler)
 }
 
-fn h2_server(mut tcp: TcpStream) {
-    let stream = TlsStream.accept(tcp, server_config()) catch |_| {
-        tcp.close()
-        assert_msg(false, "accept TLS for HTTP/2 handoff")
+fn h2_server(tcp: TcpStream) {
+    let conn = HttpAlpnHandshake.accept(move tcp, server_config(), HttpAlpnConfig.defaults()) catch |_| {
+        assert_msg(false, "server TLS with h2")
         return
     }
-    let conn = HttpAlpnHandshake.from_tls(move stream, Some("h2"), HttpAlpnConfig.defaults()) catch |_| {
-        assert_msg(false, "validate h2 metadata")
-        return
-    }
+    assert_msg(conn.protocol() == HttpAlpnProtocol.H2, "server negotiated h2")
     conn.dispatch(h2_server_handler, wrong_handler)
 }
 
 fn main() -> i32 {
     assert_msg(backend_available(), "OpenSSL 3 is required")
-    run_case(fallback_client, fallback_server)
+    run_case(fallback_client, http11_server_without_alpn)
+    run_case(http11_client_without_alpn, fallback_server)
     run_case(close_client, close_server)
     run_case(strict_client, strict_server_peer)
+    run_case(strict_client_peer, strict_server)
     run_case(bad_hostname_client, bad_hostname_server)
-    run_case(unsupported_selection_client, strict_server_peer)
-    run_case(http11_selection_client, fallback_server)
+    run_case(unsupported_client, mismatch_server)
+    run_case(mismatch_client, mismatch_server)
+    run_case(http11_client, http11_server)
     run_case(h2_client, h2_server)
     return 0
 }
