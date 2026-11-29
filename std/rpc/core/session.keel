@@ -1472,6 +1472,26 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                             continue
                         }
                     }
+                    if deadline_ns != 0 {
+                        // Recheck immediately before the first send. A writable
+                        // poll or scheduler delay since the loop-entry check
+                        // must not leak a stale prefix of an expired reply.
+                        let now = monotonic_now_ns()
+                        if now >= deadline_ns {
+                            data.destroy()
+                            data = server_encode_deadline(address, reply.release_id) catch |error| {
+                                server_stop_transport(address, error, scope)
+                                return
+                            }
+                            rpc_lock(address.gate)
+                            let mut latest = server_state(address)
+                            latest.canceled += 1
+                            server_store(address, latest)
+                            address.gate.unlock()
+                            deadline_ns = 0
+                            continue
+                        }
+                    }
                     let total = data.len()
                     let chunk = if offset == 0 {
                         data
@@ -1530,13 +1550,8 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                     }
                     offset += sent
                     if deadline_ns != 0 {
-                        // The first send completed after expiry. A prefix may
-                        // already be on the wire, so retire the connection.
-                        if monotonic_now_ns() >= deadline_ns {
-                            failed = true
-                            break
-                        }
                         // Once the first bytes are sent, complete this frame.
+                        // A later deadline cannot tear down a partial frame.
                         deadline_ns = 0
                     }
                 }
