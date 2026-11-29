@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <set>
 #include <sstream>
@@ -1593,12 +1594,24 @@ void test_check_stage1_result_validation() {
 void test_stage1_analyzer_arena_cleanup() {
     static keel_managed_ref_t request_ref;
     static constexpr char json[] = R"({"diagnostics":[]})";
+    static int destroyed = 0;
+    static bool destroyed_in_request_arena = false;
+    struct TrapResource {
+        void* arena;
+        ~TrapResource() {
+            ++destroyed;
+            destroyed_in_request_arena = keel_mem_current() == arena;
+        }
+    };
     keel_host_register_stage1_analyzer([](const char* entry, int64_t, int64_t) -> const char* {
         request_ref = keel_chunk_mgr_alloc(static_cast<keel_chunk_mgr_t*>(keel_mem_current()),
                                           sizeof(json));
         require(request_ref.ptr, "could not allocate analyzer response");
         const std::string_view path(entry);
-        if (path == "trap.keel") keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer test trap");
+        if (path == "trap.keel") {
+            const auto resource = std::make_unique<TrapResource>(keel_mem_current());
+            keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "analyzer test trap");
+        }
         if (path == "throw.keel") throw std::runtime_error("analyzer test exception");
         return static_cast<const char*>(std::memcpy(request_ref.ptr, json, sizeof(json)));
     });
@@ -1614,6 +1627,8 @@ void test_stage1_analyzer_arena_cleanup() {
     const auto trapped = keel::driver::check_with_stage1("trap.keel");
     require(!trapped && std::string_view(keel_rt_last_trap_message()) == "analyzer test trap",
             "the analyzer trap must fail the check");
+    require(destroyed == 1 && destroyed_in_request_arena,
+            "trap recovery must destroy the analyzer's unique_ptr resource in the request arena");
     require(scope_restored() && request_ref.ptr && !keel_chunk_validate(request_ref),
             "trap recovery must restore the caller scope and retire the request allocation");
 
