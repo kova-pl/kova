@@ -3,6 +3,7 @@ package issue_077_s3fifo
 import std.cache.s3fifo.{S3FifoCache}
 import std.collections.{Vec}
 import std.rand.{Rng}
+import std.task.{TaskMgr, monotonic_now_ns}
 
 fn unit_weight(_key: i64, _value: i64) -> u32 { return 1 }
 fn byte_weight(_key: i64, value: i64) -> u32 { return value as u32 }
@@ -96,7 +97,7 @@ test "BatchScan and skewed mixed traffic retain more hot hits than plain LRU" {
     }
     assert_eq(scan_hits, 400)
     assert_eq(lru_scan_hits, 0)
-    assert(mixed_hits >= lru_mixed_hits)
+    assert(mixed_hits > lru_mixed_hits)
 }
 
 test "weighted admission respects both caps and bypasses oversized entries" {
@@ -150,4 +151,42 @@ test "a Small eviction records a hash and admits a returning key to Main" {
         key += 1
     }
     assert_eq(cache.get(1) orelse -1, 1)
+}
+
+test "concurrent admissions maintain one byte and entry budget across shards" {
+    let cache = S3FifoCache[i64, i64].create(150, 12, byte_weight)
+    let tasks = TaskMgr.isolated(4, 8)
+    let mut worker = 0
+    while worker < 4 {
+        let start = worker * 100
+        let spawned = tasks.spawn(move || {
+            let mut key = start
+            while key < start + 100 {
+                let value = 1 + key % 35
+                assert_eq(cache.get_or_insert(key, value), value)
+                let usage = cache.usage()
+                assert(usage.entries <= 12 && usage.bytes <= 150)
+                key += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        worker += 1
+    }
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+
+    let mut entries = 0
+    let mut bytes = 0
+    let mut key = 0
+    while key < 400 {
+        if let Some(value) = cache.get(key) {
+            entries += 1
+            bytes += value
+        }
+        key += 1
+    }
+    let usage = cache.usage()
+    assert_eq(usage.entries, entries)
+    assert_eq(usage.bytes, bytes)
+    cache.destroy()
 }
