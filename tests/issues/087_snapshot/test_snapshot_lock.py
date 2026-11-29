@@ -50,7 +50,7 @@ def assert_outcome(process, expected):
 def test_sidecar_must_be_regular(compiler, work, sanitize):
     directory = work / "snapshots"
     directory.mkdir()
-    sidecar = directory / "shared.lock"
+    sidecar = directory / "shared.lock!"
     target = work / "unrelated"
     target.write_bytes(b"untouched\n")
 
@@ -83,7 +83,7 @@ def test_snapshot_lock(compiler, work, sanitize):
 
     # Stand in for a writer that has acquired the lock and is about to publish.
     # The matching assertion must inspect the candidate after the replacement.
-    with (directory / "shared.lock").open("a+b") as lock:
+    with (directory / "shared.lock!").open("r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with start_assertion(compiler, work, sanitize, "baseline") as process:
             assert_blocked(process)
