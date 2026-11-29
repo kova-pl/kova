@@ -3376,58 +3376,6 @@ extern "C" int64_t keel_host_frontend_begin(int64_t handle, const char* options_
     return begin_frontend_cache(handle, options_key ? options_key : "") ? 1 : 0;
 }
 
-namespace {
-
-// Root, base count, base paths, then (source path, digest, imports) triples.
-bool copy_frontend_package_inputs(int64_t fields, const FrontendCacheSession& session) {
-    const auto push = [fields](const std::string& text) { return keel_svec_push(fields, text.c_str()) >= 0; };
-    const auto bases = build::current_cache_zones().read_only_base_dirs;
-    if (!push(session.root.generic_string()) || !push(std::to_string(bases.size()))) return false;
-    for (const auto& base : bases) {
-        if (!push(base.generic_string())) return false;
-    }
-    const auto* changed = session.patches[session.next_patch].package;
-    for (const auto& id : session.base.loaded) {
-        const auto* package = package_for_file(session.base, id);
-        if (!package || package == changed || package->has_main || package->files.size() != 1) continue;
-        const auto path = session.source_paths.find(id);
-        if (path != session.source_paths.end() &&
-            (!push(path->second) || !push(package->bmeta_digest) || !push(package->imports))) return false;
-    }
-    return true;
-}
-
-bool copy_frontend_input(int64_t fields, int64_t packages = 0) {
-    const auto& session = *frontend_session;
-    if (session.mode == 1) return keel_svec_push(fields, session.base.kir.c_str()) >= 0;
-    if (session.mode == 2) {
-        const auto& patch = session.patches[session.next_patch];
-        if (keel_svec_push(fields, patch.absolute.c_str()) < 0 ||
-            keel_svec_push(fields, patch.package->name.c_str()) < 0 ||
-            keel_svec_push(fields, patch.package->imports.c_str()) < 0 ||
-            keel_svec_push(fields, patch.package->surface_digest.c_str()) < 0 ||
-            keel_svec_push(fields, patch.digest.c_str()) < 0) return false;
-        for (const auto& name : session.base.shadowed_builtins) {
-            if (keel_svec_push(fields, name.c_str()) < 0) return false;
-        }
-        if (packages && !copy_frontend_package_inputs(packages, session)) return false;
-    }
-    return true;
-}
-
-}  // namespace
-
-// fields holds the whole KIR on a hit, or the package source contract and shadowed builtins for a patch.
-extern "C" int64_t keel_host_frontend_begin_input(int64_t handle, const char* options_key, int64_t fields,
-                                              int64_t packages) {
-    if (handle) host_project(handle).loaded_paths.clear();
-    if (!begin_frontend_cache(handle, options_key ? options_key : "")) return -1;
-    if (copy_frontend_input(fields, packages)) return frontend_session->mode;
-    frontend_session->project->loaded_paths.clear();
-    frontend_session.reset();
-    return -1;
-}
-
 extern "C" void keel_host_frontend_end() { frontend_session.reset(); }
 
 extern "C" int64_t keel_host_frontend_mode() {
@@ -3525,40 +3473,9 @@ extern "C" int64_t keel_host_frontend_store_package(const char* name, const char
     return store_frontend_package(name, files_json, functions_json, has_main, body) ? 1 : 0;
 }
 
-extern "C" int64_t keel_host_frontend_store_package_snapshot(const char* name, int64_t files,
-                                                             const char* functions_json, int64_t has_main,
-                                                             const char* body) {
-    if (!frontend_session || !frontend_session->cacheable || !name || !*name || !functions_json || !body)
-        return 0;
-    const auto count = keel_svec_len(files);
-    if (count % 3 != 0) return 0;
-    try {
-        FrontendCachePackage package;
-        package.name = name;
-        std::unordered_set<std::string> seen;
-        for (int64_t i = 0; i < count; i += 3) {
-            const auto source = frontend_session->source_ids.find(keel_svec_get(files, i));
-            if (source == frontend_session->source_ids.end() || !seen.insert(source->second).second) continue;
-            if (package.files.empty()) package.imports = keel_svec_get(files, i + 1);
-            else package.imports.clear();
-            const auto* surface = keel_svec_get(files, i + 2);
-            if (*surface) package.surface_digest = surface;
-            package.files.push_back(source->second);
-        }
-        return store_frontend_package_summary(std::move(package), functions_json, has_main, body);
-    } catch (const std::exception&) {
-        return 0;
-    }
-}
-
 extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_json) {
     if (!kir || !bmeta_json) return 0;
     return patch_frontend_session(kir, bmeta_json);
-}
-
-extern "C" int64_t keel_host_frontend_patch_input(const char* kir, const char* bmeta_json, int64_t fields) {
-    const auto status = keel_host_frontend_patch(kir, bmeta_json);
-    return status != 0 && copy_frontend_input(fields) ? status : 0;
 }
 
 extern "C" const char* keel_host_package_fingerprint(const char* package) {
@@ -3609,16 +3526,6 @@ extern "C" void keel_host_frontend_disable_patch() {
     frontend_session->base_valid = false;
 }
 
-extern "C" int64_t keel_host_frontend_apply_patch(const char* kir, const char* bmeta, int64_t fields,
-                                                  int64_t accepted, int64_t packages) {
-    if (accepted && kir && bmeta) {
-        const auto status = patch_frontend_session(kir, bmeta, true);
-        if (status != 0 && copy_frontend_input(fields, packages)) return status;
-    }
-    keel_host_frontend_disable_patch();
-    return 0;
-}
-
 extern "C" const char* keel_host_frontend_stat(const char* name) {
     thread_local std::string result = "0";
     if (!frontend_session || !name) return result.c_str();
@@ -3632,25 +3539,6 @@ extern "C" const char* keel_host_frontend_stat(const char* name) {
     else if (key == "mode") value = static_cast<uint64_t>(frontend_session->mode);
     result = std::to_string(value);
     return result.c_str();
-}
-
-extern "C" int64_t keel_host_cache_timing_snapshot(int64_t fields, int64_t include_io) {
-    const auto push = [fields](const std::string& value) { return keel_svec_push(fields, value.c_str()) >= 0; };
-    for (const auto* name : {"whole_hits", "patch_hits", "package_hits", "package_misses", "invalidations"}) {
-        if (!push(keel_host_frontend_stat(name))) return 0;
-    }
-    if (!include_io) return 1;
-    const auto zones = build::current_cache_zones();
-    const auto& io = build::cache_io_stats();
-    if (!push(std::string(build::io_profile_name(zones.profile))) ||
-        !push(zones.workspace.generic_string()) || !push(zones.scratch.generic_string()) ||
-        !push(zones.hot_exec.generic_string()) || !push(zones.cold_shared.generic_string()) ||
-        !push(std::to_string(io.source_files_read)) || !push(std::to_string(io.stat_count)) ||
-        !push(std::to_string(io.sequential_bytes))) return 0;
-    for (const auto& base : zones.read_only_base_dirs) {
-        if (!push(base.generic_string())) return 0;
-    }
-    return 1;
 }
 
 extern "C" int64_t keel_host_create_output_directory(const char* path) {

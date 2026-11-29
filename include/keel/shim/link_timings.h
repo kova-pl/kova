@@ -15,6 +15,8 @@ typedef struct {
     int64_t cgu_hits;
     int64_t cgu_misses;
     int64_t kir_materialization_skipped;
+    int64_t cache_stat_count;
+    int64_t cache_sequential_bytes;
 } keel_link_timings_t;
 
 /* The result is owned by the calling thread. */

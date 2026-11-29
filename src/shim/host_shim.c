@@ -117,6 +117,8 @@ int64_t keel_backend_last_timing_us(int64_t which) {
         case 5: return last_link_timings.cgu_hits;
         case 6: return last_link_timings.cgu_misses;
         case 7: return last_link_timings.kir_materialization_skipped;
+        case 8: return last_link_timings.cache_stat_count;
+        case 9: return last_link_timings.cache_sequential_bytes;
         default: return 0;
     }
 }

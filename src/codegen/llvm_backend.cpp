@@ -10076,6 +10076,14 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool archive = false, const CodegenOptions* native_options = nullptr) {
     auto& timings = *keel_host_last_link_timings();
     timings = {};
+    struct ReportCacheIo {
+        keel_link_timings_t& timings;
+        ~ReportCacheIo() {
+            const auto& stats = build::cache_io_stats();
+            timings.cache_stat_count = static_cast<int64_t>(stats.stat_count);
+            timings.cache_sequential_bytes = static_cast<int64_t>(stats.sequential_bytes);
+        }
+    } report_cache_io{timings};
     const bool require_materialization = keel_host_take_kir_materialization_request() != 0;
     if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
     const std::string_view kir(kir_text);

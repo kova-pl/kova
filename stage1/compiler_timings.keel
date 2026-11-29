@@ -2,9 +2,9 @@ package keelc_stage1
 
 import build_cache_file
 
-extern "c" fn keel_host_cache_timing_snapshot(fields: i64, include_io: i64) -> i64
-
 const COMPILER_TIMING_SPANS: i64 = 16
+const COMPILER_CACHE_BACKEND_STATS: i64 = 17
+const COMPILER_CACHE_DELIVERY_BYTES: i64 = 18
 
 struct CompilerCacheTimings {
     whole_hits: String = "0",
@@ -15,31 +15,13 @@ struct CompilerCacheTimings {
     io: String = "{}",
 }
 
-fn compiler_cache_zone(name: String, path: String, storage: String) -> String {
-    return bmeta_quote(name) ++ ":{\"path\":" ++ bmeta_quote(path) ++ ",\"storage\":" ++ bmeta_quote(storage) ++ "}"
-}
-
-fn compiler_cache_io(fields: i64, stats: i64) -> String {
-    let bases = buf_new()
-    let mut i = 13
-    while i < svec_len(fields) {
-        if i > 13 { buf_push_byte(bases, 44) }
-        buf_push_str(bases, "{\"path\":" ++ bmeta_quote(svec_get(fields, i)) ++ ",\"storage\":\"immutable_pack\"}")
-        i += 1
-    }
-    return "{\"io_profile\":" ++ bmeta_quote(svec_get(fields, 5)) ++ ",\"zones\":{" ++
-        compiler_cache_zone("workspace", svec_get(fields, 6), "virtual_ro_tree") ++ "," ++
-        compiler_cache_zone("scratch", svec_get(fields, 7), "loose_mmap") ++ "," ++
-        compiler_cache_zone("hot_exec", svec_get(fields, 8), "loose_mmap") ++ "," ++
-        compiler_cache_zone("cold_shared", svec_get(fields, 9), "stream_bundle") ++
-        "},\"read_only_base_dirs\":[" ++ buf_as_str(bases) ++ "],\"source_files_read\":" ++ i64_text(build_uint(svec_get(fields, 10), 9223372036854775807) + ivec_get(stats, FRONTEND_FILE_READS)) ++
-        ",\"stat_count\":" ++ i64_text(build_uint(svec_get(fields, 11), 9223372036854775807) + ivec_get(stats, FRONTEND_STAT_COUNT)) ++ ",\"cross_zone_sequential_bytes\":" ++ svec_get(fields, 12) ++ "}"
-}
-
-fn compiler_cache_timings(stats: i64, include_io: bool) -> CompilerCacheTimings {
-    let fields = svec_new()
-    let io = if include_io && unsafe { keel_host_cache_timing_snapshot(fields, 1) } != 0 {
-        compiler_cache_io(fields, stats)
+fn compiler_cache_timings(stats: i64, zones: BuildCacheZones, timings: i64, include_io: bool) -> CompilerCacheTimings {
+    let io = if include_io {
+        build_cache_zones_json(zones, BuildCacheStats {
+            source_files_read: ivec_get(stats, FRONTEND_FILE_READS),
+            stat_count: ivec_get(stats, FRONTEND_STAT_COUNT) + ivec_get(timings, COMPILER_CACHE_BACKEND_STATS),
+            sequential_bytes: ivec_get(timings, COMPILER_CACHE_DELIVERY_BYTES),
+        })
     } else { "{}" }
     return CompilerCacheTimings { whole_hits: i64_text(ivec_get(stats, FRONTEND_WHOLE_HITS)),
         patch_hits: i64_text(ivec_get(stats, FRONTEND_PATCH_HITS)),
