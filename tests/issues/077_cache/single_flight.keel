@@ -235,3 +235,63 @@ test "a follower drops its flight reference after the enclosing shield expires" 
     assert(tasks.join(deadline()))
     assert_eq(cache.get(72) orelse -1, 88)
 }
+
+test "a nested loader may start a new key but cannot wait on its own flight" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    defer cache.destroy()
+    verify_result(cache.get_or_try_init(81, || -> Result[i64, CacheLoadErr] {
+        match cache.get_or_try_init(81, unexpected_loader) {
+            Err(CacheLoadErr.Aborted) => {},
+            _ => assert_msg(false, "loader waited on its own flight"),
+        }
+        return cache.get_or_try_init(82, reload)
+    }), 0)
+    assert_eq(cache.get(81) orelse -1, 88)
+    assert_eq(cache.get(82) orelse -1, 88)
+}
+
+fn cycle_loader(cache: S3FifoCache[i64, i64], other: i64, ready: Completion,
+                other_ready: Completion, checked: Completion, other_checked: Completion) -> Result[i64, CacheLoadErr] {
+    ready.complete()
+    await_signal(other_ready)
+    match cache.get_or_try_init(other, unexpected_loader) {
+        Err(CacheLoadErr.Aborted) => {},
+        _ => assert_msg(false, "nested wait on an active flight succeeded"),
+    }
+    checked.complete()
+    await_signal(other_checked)
+    return Ok(88)
+}
+
+test "two active loaders reject cross-key waits and finish both flights" {
+    let cache = S3FifoCache[i64, i64].create(100, 100, weight)
+    defer cache.destroy()
+    let first_ready = Completion.create()
+    defer first_ready.destroy()
+    let second_ready = Completion.create()
+    defer second_ready.destroy()
+    let first_checked = Completion.create()
+    defer first_checked.destroy()
+    let second_checked = Completion.create()
+    defer second_checked.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+
+    let first = tasks.spawn(move || {
+        verify_result(cache.get_or_try_init(91, move || -> Result[i64, CacheLoadErr] {
+            return cycle_loader(cache, 92, first_ready, second_ready, first_checked, second_checked)
+        }), 0)
+    })
+    assert(match first { Ok(_) => true, Err(_) => false })
+    let second = tasks.spawn(move || {
+        verify_result(cache.get_or_try_init(92, move || -> Result[i64, CacheLoadErr] {
+            return cycle_loader(cache, 91, second_ready, first_ready, second_checked, first_checked)
+        }), 0)
+    })
+    assert(match second { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(deadline()))
+    assert_eq(cache.waiter_count(91), 0)
+    assert_eq(cache.waiter_count(92), 0)
+    assert_eq(cache.get(91) orelse -1, 88)
+    assert_eq(cache.get(92) orelse -1, 88)
+}
