@@ -1,0 +1,253 @@
+package keelc_stage1
+
+import snapshot_forms
+import bridge_kir
+import build_cache_file
+import std.collections.{HashMap}
+
+struct CHeaderArray {
+    length: String,
+    element: String,
+}
+
+struct CompilerCHeader {
+    records: HashMap[String, SnapshotForm],
+    arrays: HashMap[String, CHeaderArray],
+    alignments: HashMap[String, i64],
+    declared: i64,
+    defined: HashMap[String, bool],
+    definitions: i64,
+    exports: HashMap[String, String],
+    error: i64,
+    pointer_alignment: i64,
+}
+
+fn header_identifier(name: String) -> bool {
+    return build_identifier(name) && !build_one_of(name,
+        "_Alignas|_Alignof|_Atomic|_Bool|_Complex|_Generic|_Imaginary|_Noreturn|_Static_assert|_Thread_local|" ++
+        "auto|bool|break|case|char|const|continue|default|do|double|else|enum|extern|false|float|for|goto|" ++
+        "if|inline|int|long|register|restrict|return|short|signed|sizeof|static|struct|switch|true|typedef|" ++
+        "union|unsigned|void|volatile|while")
+}
+
+fn header_error(header: CompilerCHeader, error: String) {
+    if svec_len(header.error) == 0 { let _error = svec_push(header.error, error) }
+}
+
+fn header_type_name(spelling: String) -> String {
+    if spelling == "isize" { return "intptr_t" }
+    if spelling == "usize" { return "size_t" }
+    if spelling == "f32" { return "float" }
+    if spelling == "f64" { return "double" }
+    if spelling == "char" { return "uint32_t" }
+    if spelling == "void" || spelling == "bool" { return spelling }
+    if build_one_of(spelling, "i8|i16|i32|i64|u8|u16|u32|u64") {
+        return (if str_at(spelling, 0) == 105 { "int" } else { "uint" }) ++ build_tail(spelling, 1) ++ "_t"
+    }
+    return ""
+}
+
+fn header_alignment(header: CompilerCHeader, spelling: String) -> i64 {
+    if spelling == "str" || spelling == "usize" || spelling == "isize" ||
+        str_starts_with(spelling, "ptr:") || str_starts_with(spelling, "ptr_mut:") { return header.pointer_alignment }
+    if spelling == "f64" || spelling == "i64" || spelling == "u64" { return 8 }
+    if spelling == "f32" || spelling == "i32" || spelling == "u32" || spelling == "char" { return 4 }
+    if spelling == "i16" || spelling == "u16" { return 2 }
+    if !str_starts_with(spelling, "struct:") { return 1 }
+    let name = build_tail(spelling, 7)
+    if let Some(array) = header.arrays.get(name) { return header_alignment(header, array.element) }
+    let record = header.records.get(name) orelse { return 1 }
+    let mut alignment = header.alignments.get(name) orelse { 1 }
+    let mut i = 2
+    while i < svec_len(record.tokens) {
+        let token = body_token(record, i)
+        if token != "[" && token != "]" {
+            let split = build_find_byte(token, 58, 0)
+            let field = str_slice(token, 0, split)
+            let explicit = header.alignments.get(name ++ " " ++ field) orelse { 1 }
+            let natural = header_alignment(header, build_tail(token, split + 1))
+            if explicit > alignment { alignment = explicit }
+            if natural > alignment { alignment = natural }
+        }
+        i += 1
+    }
+    return alignment
+}
+
+fn header_declare_record(header: CompilerCHeader, name: String) {
+    if !header_identifier(name) { header_error(header, "invalid C identifier: " ++ name) }
+    if build_string_index(header.declared, name) < 0 { build_sorted_insert(header.declared, name) }
+}
+
+fn header_declarator(header: CompilerCHeader, spelling: String, name: String, read_only: bool, indirect: bool) -> String {
+    let writable = str_starts_with(spelling, "ptr_mut:")
+    if writable || str_starts_with(spelling, "ptr:") {
+        let item = build_tail(spelling, if writable { 8 } else { 4 })
+        let pointer = (if read_only { "* const " } else { "*" }) ++ name
+        let nested = if str_starts_with(item, "struct:") && header.arrays.contains(build_tail(item, 7)) {
+            "(" ++ pointer ++ ")"
+        } else { pointer }
+        return header_declarator(header, item, nested, !writable, true)
+    }
+    if spelling == "str" { return (if read_only { "const char * const " } else { "const char *" }) ++ name }
+    let mut base = header_type_name(spelling)
+    if str_starts_with(spelling, "struct:") {
+        let record = build_tail(spelling, 7)
+        if let Some(array) = header.arrays.get(record) {
+            return header_declarator(header, array.element, name ++ "[" ++ array.length ++ "]", read_only, false)
+        }
+        if header.records.contains(record) {
+            if indirect { header_declare_record(header, record) }
+            else { header_define_record(header, record) }
+            base = record
+        }
+    }
+    if base == "" {
+        if !indirect { header_error(header, "no C11 declarator for " ++ spelling) }
+        base = "void"
+    }
+    return (if read_only { "const " } else { "" }) ++ base ++ (if name == "" { "" } else { " " ++ name })
+}
+
+fn header_define_record(header: CompilerCHeader, name: String) {
+    header_declare_record(header, name)
+    if header.defined.contains(name) { return }
+    let record = header.records.get(name) orelse { return }
+    let _defined = header.defined.insert(name, true)
+    let out = buf_new()
+    buf_push_str(out, "\nstruct " ++ name ++ " {\n")
+    let mut first = true
+    let mut i = 2
+    while i < svec_len(record.tokens) {
+        let token = body_token(record, i)
+        if token != "[" && token != "]" {
+            let split = build_find_byte(token, 58, 0)
+            let field = str_slice(token, 0, split)
+            let spelling = build_tail(token, split + 1)
+            if !header_identifier(field) { header_error(header, "invalid C identifier: " ++ field) }
+            let mut alignment = header.alignments.get(name ++ " " ++ field) orelse { 0 }
+            if first {
+                let record_alignment = header.alignments.get(name) orelse { 0 }
+                if record_alignment > alignment { alignment = record_alignment }
+                first = false
+            }
+            buf_push_str(out, "    ")
+            if alignment > 1 && alignment >= header_alignment(header, spelling) {
+                buf_push_str(out, "_Alignas(" ++ i64_text(alignment) ++ ") ")
+            }
+            buf_push_str(out, header_declarator(header, spelling, field, false, false) ++ ";\n")
+        }
+        i += 1
+    }
+    buf_push_str(out, "};\n")
+    let _record = svec_push(header.definitions, buf_as_str(out))
+}
+
+fn header_export(header: CompilerCHeader, name: String, signature: SnapshotForm) {
+    if !header_identifier(name) { header_error(header, "invalid C identifier: " ++ name) }
+    let params = svec_new()
+    let limit = svec_len(signature.tokens)
+    let mut i = 3
+    while i < limit {
+        let token = body_token(signature, i)
+        if token != "[" && token != "]" {
+            let colon = build_find_byte(token, 58, 0)
+            let _declaration = header_declarator(header, build_tail(token, colon + 1), "", false, false)
+        }
+        i += 1
+    }
+    i = 3
+    while i < limit {
+        let token = body_token(signature, i)
+        if token != "[" && token != "]" {
+            let colon = build_find_byte(token, 58, 0)
+            let label = str_slice(token, 0, colon)
+            let dot = build_find_byte(label, 46, 0)
+            let arg = str_slice(label, 0, dot)
+            let identifier = if header_identifier(arg) && build_string_index(header.declared, arg) < 0 { arg } else { "" }
+            let _param = svec_push(params, header_declarator(header, build_tail(token, colon + 1), identifier, false, false))
+        }
+        i += 1
+    }
+    let arguments = if svec_len(params) == 0 { "void" } else { llvm_join(params, ", ") }
+    let prototype = header_declarator(header, body_token(signature, 2), name ++ "(" ++ arguments ++ ")", false, false)
+    let _exported = header.exports.insert(name, prototype ++ ";\n")
+}
+
+fn compiler_c_header(kir: String, path: String) -> String {
+    let header = CompilerCHeader {
+        records: HashMap[String, SnapshotForm].new(), arrays: HashMap[String, CHeaderArray].new(),
+        alignments: HashMap[String, i64].new(), declared: svec_new(), defined: HashMap[String, bool].new(),
+        definitions: svec_new(), exports: HashMap[String, String].new(), error: svec_new(),
+        pointer_alignment: bridge_codegen_target().pointer_bits / 8,
+    }
+    let records = svec_new()
+    let exported = svec_new()
+    let symbols = HashMap[String, String].new()
+    let mut offset = 0
+    while offset < str_len(kir) {
+        let end = build_find_byte(kir, 10, offset)
+        let line = str_slice(kir, offset, end)
+        offset = end + 1
+        if str_starts_with(line, "STRUCT ") || str_starts_with(line, "STRUCT_C ") {
+            let form = snapshot_form(line)
+            let name = body_token(form, 1)
+            let _record = header.records.insert(name, form)
+            if body_token(form, 0) == "STRUCT_C" { let _c = svec_push(records, name) }
+        } else if str_starts_with(line, "ATTR ") {
+            let form = snapshot_form(line)
+            let kind = body_token(form, 1)
+            let name = body_token(form, 2)
+            let attribute = body_token(form, 3)
+            if kind == "struct" && attribute == "c_array" {
+                let _array = header.arrays.insert(name, CHeaderArray {
+                    length: body_token(form, 4), element: body_token(form, 6) })
+            } else if kind == "struct" && attribute == "align" {
+                let _alignment = header.alignments.insert(name, build_uint(body_token(form, 4), 2147483647))
+            } else if kind == "field" && body_token(form, 4) == "align" {
+                let _alignment = header.alignments.insert(name ++ " " ++ attribute, build_uint(body_token(form, 5), 2147483647))
+            } else if kind == "fn" && attribute == "export" {
+                let symbol = bridge_kir_string(body_token(form, 4)) orelse { return "invalid C export name" }
+                let _symbol = symbols.insert(name, symbol)
+            }
+        }
+    }
+    let mut i = 0
+    while i < svec_len(records) {
+        header_define_record(header, svec_get(records, i))
+        i += 1
+    }
+    offset = 0
+    while offset < str_len(kir) && symbols.len() != 0 {
+        let end = build_find_byte(kir, 10, offset)
+        let line = str_slice(kir, offset, end)
+        offset = end + 1
+        if str_starts_with(line, "FN ") {
+            let first = build_find_byte(line, 32, 3)
+            if let Some(symbol) = symbols.get(str_slice(line, 3, first)) {
+                header_export(header, symbol, snapshot_form(line))
+                build_sorted_insert(exported, symbol)
+            }
+        }
+    }
+    if svec_len(header.error) != 0 { return svec_get(header.error, 0) }
+    let out = buf_new()
+    buf_push_str(out, "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n")
+    if svec_len(header.declared) > 0 { buf_push_byte(out, 10) }
+    i = 0
+    while i < svec_len(header.declared) {
+        let name = svec_get(header.declared, i)
+        buf_push_str(out, "typedef struct " ++ name ++ " " ++ name ++ ";\n")
+        i += 1
+    }
+    buf_push_str(out, llvm_join(header.definitions, ""))
+    if svec_len(exported) > 0 { buf_push_byte(out, 10) }
+    i = 0
+    while i < svec_len(exported) {
+        let name = svec_get(exported, i)
+        if build_string_index(header.declared, name) >= 0 { return "C name collision: " ++ name }
+        buf_push_str(out, header.exports.get(name) orelse { return "missing C prototype for " ++ name })
+        i += 1
+    }
+    return build_publish_text(path, buf_as_str(out), false)
+}
