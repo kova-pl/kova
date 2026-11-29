@@ -1,0 +1,258 @@
+import std.bytes.bytesize.{ByteSize, ByteSizeErr}
+import std.bytes.{Bytes}
+
+fn expect_size(actual: Option[ByteSize], expected: u64) -> void {
+    match actual {
+        Some(value) => assert_eq(value.as_bytes(), expected),
+        None => assert_eq(0, 1),
+    }
+}
+
+fn expect_parse(text: String, expected: u64) -> void {
+    let value = match ByteSize.parse(text) {
+        Ok(size) => size,
+        Err(_) => {
+            assert_eq(0, 1)
+            ByteSize.b(0)
+        },
+    }
+    assert_eq(value.as_bytes(), expected)
+}
+
+fn error_code(error: ByteSizeErr) -> i64 {
+    return match error {
+        ByteSizeErr.InvalidFormat => 1,
+        ByteSizeErr.Overflow => 2,
+        ByteSizeErr.Inexact => 3,
+        ByteSizeErr.BufferTooSmall => 4,
+    }
+}
+
+fn expect_parse_error(text: String, expected: i64) -> void {
+    match ByteSize.parse(text) {
+        Ok(_) => assert_eq(0, 1),
+        Err(error) => assert_eq(error_code(error), expected),
+    }
+}
+
+fn expect_text(out: []mut u8, actual: i64, expected: String) -> void {
+    assert_eq(actual, expected.len)
+    let mut index = 0
+    while index < actual {
+        assert_eq(out[index] as i64, expected[index] as i64)
+        index += 1
+    }
+}
+
+fn expect_binary(out: []mut u8, value: ByteSize, expected: String) -> void {
+    let length = match value.format_binary(out) {
+        Ok(written) => written,
+        Err(_) => {
+            assert_eq(0, 1)
+            -1
+        },
+    }
+    expect_text(out, length, expected)
+}
+
+fn expect_decimal(out: []mut u8, value: ByteSize, expected: String) -> void {
+    let length = match value.format_decimal(out) {
+        Ok(written) => written,
+        Err(_) => {
+            assert_eq(0, 1)
+            -1
+        },
+    }
+    expect_text(out, length, expected)
+}
+
+fn round_trip(out: []mut u8, value: ByteSize, binary: bool) -> void {
+    let length = match if binary {
+        value.format_binary(out)
+    } else {
+        value.format_decimal(out)
+    } {
+        Ok(written) => written,
+        Err(_) => {
+            assert_eq(0, 1)
+            return
+        },
+    }
+    let buffer = Bytes.with_capacity(length) catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    defer buffer.destroy()
+    let mut index = 0
+    while index < length {
+        buffer.push_byte(out[index]) catch |_| {
+            assert_eq(0, 1)
+            return
+        }
+        index += 1
+    }
+    let text = buffer.to_str() catch |_| {
+        assert_eq(0, 1)
+        return
+    }
+    let parsed = match ByteSize.parse(text) {
+        Ok(size) => size,
+        Err(_) => {
+            assert_eq(0, 1)
+            return
+        },
+    }
+    assert_eq(parsed.eq(value), true)
+}
+
+fn main() -> i64 {
+    assert_eq(ByteSize.b(0).as_bytes(), 0)
+    assert_eq(ByteSize.b(18446744073709551615).as_bytes(), 18446744073709551615)
+
+    expect_size(ByteSize.kib(1), 1024)
+    expect_size(ByteSize.kib(64), 65536)
+    expect_size(ByteSize.mib(1), 1048576)
+    expect_size(ByteSize.gib(1), 1073741824)
+    expect_size(ByteSize.tib(1), 1099511627776)
+    expect_size(ByteSize.kb(1), 1000)
+    expect_size(ByteSize.kb(500), 500000)
+    expect_size(ByteSize.mb(1), 1000000)
+    expect_size(ByteSize.gb(1), 1000000000)
+    expect_size(ByteSize.tb(1), 1000000000000)
+
+    assert_eq(ByteSize.kib(18014398509481983).is_some(), true)
+    assert_eq(ByteSize.kib(18014398509481984).is_none(), true)
+    assert_eq(ByteSize.mib(17592186044415).is_some(), true)
+    assert_eq(ByteSize.mib(17592186044416).is_none(), true)
+    assert_eq(ByteSize.gib(17179869183).is_some(), true)
+    assert_eq(ByteSize.gib(17179869184).is_none(), true)
+    assert_eq(ByteSize.tib(16777215).is_some(), true)
+    assert_eq(ByteSize.tib(16777216).is_none(), true)
+
+    let max = ByteSize.b(18446744073709551615)
+    let zero = ByteSize.b(0)
+    let one = ByteSize.b(1)
+    let size = ByteSize.b(1536)
+
+    assert_eq(max.checked_add(one).is_none(), true)
+    assert_eq(max.checked_add(ByteSize.b(1)).is_none(), true)
+    expect_size(max.checked_add(zero), 18446744073709551615)
+    expect_size(size.checked_add(ByteSize.b(512)), 2048)
+
+    expect_size(size.checked_sub(ByteSize.b(512)), 1024)
+    expect_size(max.checked_sub(max), 0)
+    assert_eq(zero.checked_sub(one).is_none(), true)
+
+    expect_size(size.checked_mul(2), 3072)
+    expect_size(max.checked_mul(1), 18446744073709551615)
+    assert_eq(max.checked_mul(2).is_none(), true)
+
+    expect_size(size.checked_div(2), 768)
+    expect_size(size.checked_div(1), 1536)
+    assert_eq(size.checked_div(0).is_none(), true)
+
+    assert_eq(max.saturating_add(one).as_bytes(), 18446744073709551615)
+    assert_eq(zero.saturating_sub(one).as_bytes(), 0)
+    assert_eq(max.saturating_mul(2).as_bytes(), 18446744073709551615)
+    assert_eq(size.saturating_mul(2).as_bytes(), 3072)
+
+    assert_eq(size.eq(ByteSize.b(1536)), true)
+    assert_eq(size.eq(max), false)
+    assert_eq(one.cmp(size), -1)
+    assert_eq(size.cmp(one), 1)
+    assert_eq(size.cmp(ByteSize.b(1536)), 0)
+
+    expect_parse("0 B", 0)
+    expect_parse("1 B", 1)
+    expect_parse("64 KiB", 65536)
+    expect_parse("1.5 MiB", 1572864)
+    expect_parse("1.25 GiB", 1342177280)
+    expect_parse("2 TiB", 2199023255552)
+    expect_parse("0.0000000000009094947017729282379150390625 TiB", 1)
+    expect_parse("500 MB", 500000000)
+    expect_parse("1.5 GB", 1500000000)
+    expect_parse("2 TB", 2000000000000)
+    expect_parse("1.000000000000 TB", 1000000000000)
+    expect_parse("1.0000000000000000000000000000000000000000 KiB", 1024)
+    expect_parse("18446744073709551615 B", 18446744073709551615)
+    expect_parse("18446744073709551615.0 B", 18446744073709551615)
+    expect_parse("18446744.073709551615 TB", 18446744073709551615)
+
+    expect_parse_error("", 1)
+    expect_parse_error("1", 1)
+    expect_parse_error("1B", 1)
+    expect_parse_error("1  B", 1)
+    expect_parse_error(" 1 B", 1)
+    expect_parse_error("1. B", 1)
+    expect_parse_error(".5 B", 1)
+    expect_parse_error("1.5.0 B", 1)
+    expect_parse_error("1 kB", 1)
+    expect_parse_error("1 KIB", 1)
+    expect_parse_error("1 PiB", 1)
+    expect_parse_error("1 KiB ", 1)
+    expect_parse_error("+1 B", 1)
+    expect_parse_error("-1 B", 1)
+    expect_parse_error("1.5 B", 3)
+    expect_parse_error("1.1 KiB", 3)
+    expect_parse_error("0.0001 KB", 3)
+    expect_parse_error("18446744073709551616 B", 2)
+    expect_parse_error("18446744.073709551616 TB", 2)
+    expect_parse_error("1.00000000000000000000000000000000000000000 KiB", 1)
+    expect_parse_error("99999999999999999999999999999999999999999999999999999999999999999 B", 1)
+
+    let mut out: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+    ]
+    expect_binary(out, ByteSize.b(0), "0 B")
+    expect_decimal(out, ByteSize.b(0), "0 B")
+    expect_binary(out, ByteSize.b(1000), "1000 B")
+    expect_decimal(out, ByteSize.b(1000), "1 KB")
+    expect_binary(out, ByteSize.b(1024), "1 KiB")
+    expect_decimal(out, ByteSize.b(1024), "1.024 KB")
+    expect_binary(out, ByteSize.b(1025), "1.0009765625 KiB")
+    expect_binary(out, ByteSize.b(1536), "1.5 KiB")
+    expect_binary(out, ByteSize.b(65536), "64 KiB")
+    expect_decimal(out, ByteSize.b(500000000), "500 MB")
+    expect_decimal(out, ByteSize.b(1500000000), "1.5 GB")
+    expect_binary(out, ByteSize.b(1099511627777), "1.0000000000009094947017729282379150390625 TiB")
+    expect_decimal(out, ByteSize.b(1000000000001), "1.000000000001 TB")
+
+    expect_binary(out, max, "16777215.9999999999990905052982270717620849609375 TiB")
+    expect_decimal(out, max, "18446744.073709551615 TB")
+
+    let mut exact: []mut u8 = [0, 0, 0]
+    assert_eq(exact.len, 3)
+    expect_text(exact, ByteSize.b(1).format_binary(exact).unwrap_or(-1), "1 B")
+    expect_text(exact, ByteSize.b(1).format_decimal(exact).unwrap_or(-1), "1 B")
+
+    let mut short_binary: []mut u8 = [91, 91]
+    match ByteSize.b(1).format_binary(short_binary) {
+        Ok(_) => assert_eq(0, 1),
+        Err(error) => assert_eq(error_code(error), 4),
+    }
+    assert_eq(short_binary[0] as i64, 91)
+    assert_eq(short_binary[1] as i64, 91)
+
+    let mut short_decimal: []mut u8 = [92, 92]
+    match ByteSize.b(1).format_decimal(short_decimal) {
+        Ok(_) => assert_eq(0, 1),
+        Err(error) => assert_eq(error_code(error), 4),
+    }
+    assert_eq(short_decimal[0] as i64, 92)
+    assert_eq(short_decimal[1] as i64, 92)
+
+    round_trip(out, ByteSize.b(0), true)
+    round_trip(out, ByteSize.b(1), true)
+    round_trip(out, ByteSize.b(1025), true)
+    round_trip(out, ByteSize.b(1099511627777), true)
+    round_trip(out, max, true)
+    round_trip(out, ByteSize.b(1000000000001), false)
+    round_trip(out, ByteSize.b(500000000), false)
+    round_trip(out, max, false)
+
+    println("ByteSize constructors, arithmetic, parsing, and formatting PASS")
+    return 0
+}
