@@ -20,40 +20,11 @@ static int64_t keel_isolated_host_unavailable(const char* operation) {
 #define KEEL_ISOLATED_ALIAS(name)
 #endif
 
-typedef int64_t (*keel_isolated_complete_fn)(int64_t);
-typedef int64_t (*keel_isolated_visit_fn)(int64_t, int64_t, keel_isolated_complete_fn);
-
-KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_with_project_snapshot)(
-    const char* input, const char* command, const char* target, int64_t system_libs,
-    int64_t eject, int64_t help, const char* definitions, const char* cache, int64_t fields,
-    int64_t inputs, const char* root, int64_t directory, int64_t layout, int64_t split_request,
-    int64_t publication, int64_t context, keel_isolated_visit_fn visit) {
-    (void)input;
-    (void)command;
-    (void)target;
-    (void)system_libs;
-    (void)eject;
-    (void)help;
-    (void)definitions;
-    (void)cache;
-    (void)fields;
-    (void)inputs;
-    (void)root;
-    (void)directory;
-    (void)layout;
-    (void)split_request;
-    (void)publication;
-    (void)context;
-    (void)visit;
-    return keel_isolated_host_unavailable("project snapshot");
-}
-
-KEEL_ISOLATED_ALIAS(keel_host_with_project_snapshot)
-
 KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_build_wasm_package)(
     int64_t project, const char* input, const char* target, int64_t opt, const char* output,
     int64_t emit, const char* manifest, const char* base_url, int64_t wasm_debug, const char* kir,
-    const char* snapshot, int64_t trace, const char* object, const char* libraries, int64_t sources) {
+    const char* snapshot, int64_t trace, const char* object, const char* libraries, int64_t sources,
+    int64_t split_request, int64_t context, int64_t (*visit)(int64_t, int64_t, int64_t)) {
     (void)project;
     (void)input;
     (void)target;
@@ -69,6 +40,9 @@ KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_build_wasm_package)(
     (void)object;
     (void)libraries;
     (void)sources;
+    (void)split_request;
+    (void)context;
+    (void)visit;
     return keel_isolated_host_unavailable("Wasm package dispatch");
 }
 

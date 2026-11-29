@@ -43,15 +43,12 @@ import driver_analysis
 import std.mem.{__alloc_state, __free_state}
 import std.collections.{Vec}
 
-extern "c" fn keel_host_with_project_snapshot(path: String, command: String, target: String,
-    system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64,
-    root: String, directory: i64, layout: i64, split_request: i64, publication: i64, context_address: i64,
-    visit: fn(i64, i64, extern "c" fn(i64) -> i64) -> i64) -> i64
 extern "c" fn keel_backend_configure_cache(workspace: String, global_cache: String) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_build_wasm_package(project: i64, input: String, target: String, opt: i64,
     output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String,
-    snapshot: String, trace: i64, object: String, libraries: String, sources: i64) -> i64
+    snapshot: String, trace: i64, object: String, libraries: String, sources: i64, split_request: i64,
+    context: i64, visit: fn(i64, i64, i64) -> i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
@@ -772,35 +769,20 @@ struct CompilerProject {
     publication: i64,
     script: Option[CompilerBuildScript] = None,
     steps: i64 = 0,
+    wasm_split: i64 = 0,
     error: String,
 }
 
-struct CompilerProjectScope {
-    fields: i64,
-    inputs: i64,
-    publication: i64,
-    visit: fn(CompilerProject) -> i64,
-}
-
-fn visit_compiler_project(address: i64, handle: i64, complete: extern "c" fn(i64) -> i64) -> i64 {
-    let scope = unsafe { ptr_load[CompilerProjectScope](address, 0) }
-    let visit = scope.visit
-    let message = svec_get(scope.fields, 0)
-    let error = if handle == 0 && message == "" { "cannot allocate project information" } else { message }
-    let status = visit(read_compiler_project(handle, scope.fields, scope.inputs, scope.publication, error))
-    if status == 0 && svec_len(scope.publication) >= 2 {
-        return unsafe { complete(handle) }
-    }
-    return status
+fn compiler_empty_project(inputs: i64, error: String) -> CompilerProject {
+    let zones = BuildCacheZones { workspace: "", os: build_native_os(), workspace_id: "", profile: "",
+        scratch: "", local_cache: "", hot_exec: "", cold_shared: "", overlay_upperdir: "", bases: 0, error: "" }
+    return CompilerProject { zones: zones, source: SourceProject {}, inputs: inputs, output: "", cwd: "",
+        library_output: 0, native_dependencies: false, publication: 0, error: error }
 }
 
 fn with_compiler_project(command: String, opts: CliOptions, root: String, visit: fn(CompilerProject) -> i64) -> i64 {
     let location = compiler_project_location(opts.input, root)
-    if location.error != "" {
-        return visit(read_compiler_project(0, 0, 0, 0, location.error))
-    }
-    // The standalone frontend does not cache whole programs. An explicit
-    // profile or workspace configuration still needs validation.
+    if location.error != "" { return visit(compiler_empty_project(0, location.error)) }
     let standalone_self_link = opts.self_link && prefer_verified_native_release(command, opts, location.root) &&
         !opts.emit_llvm && bridge_backend_response() != ""
     if (command == "check" || standalone_self_link) && location.root == "" &&
@@ -808,22 +790,23 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
         !build_path_has_kind(build_path(path_dirname(location.input), "zones.keel"), 1) {
         let inputs = svec_new()
         let error = if svec_push(inputs, location.input) < 0 { "cannot allocate project information" } else { "" }
-        return visit(read_compiler_project(0, 0, inputs, 0, error))
+        return visit(compiler_empty_project(inputs, error))
     }
-    if command == "check" && location.root != "" &&
-        !opts.eject && !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" &&
-        build_env("KEEL_IO_PROFILE") == "" && !build_path_has_kind(build_path(location.root, "zones.keel"), 1) &&
-        (!location.directory || build_file_stat(build_path(location.root, "build.keel")).kind == 0) {
-        if let Some(project) = compiler_default_check_project(location) { return visit(project) }
+    let resolved = compiler_default_project(command, opts, location)
+    if resolved.error != "" { return visit(resolved) }
+    let compile = |project: CompilerProject| -> i64 {
+        if project.error != "" || opts.wasm_split_plan == "" { return visit(project) }
+        return with_compiler_wasm_split(project, opts, visit)
     }
-    if opts.wasm_split_plan == "" && !opts.eject {
-        let resolved = compiler_default_project(command, opts, location)
-        if resolved.error != "" || !location.directory || !build_path_has_kind(build_path(location.root, "build.keel"), 1) {
-            return visit(resolved)
-        }
-        return with_script_compiler_project(command, opts, resolved, visit)
+    if !location.directory { return compile(resolved) }
+    if opts.eject {
+        let error = compiler_eject_build(location.root)
+        return visit(CompilerProject { ..resolved, inputs: svec_new(), error: error })
     }
-    return with_host_compiler_project(command, opts, location, visit)
+    if build_path_has_kind(build_path(location.root, "build.keel"), 1) {
+        return with_script_compiler_project(command, opts, resolved, compile)
+    }
+    return compile(resolved)
 }
 
 fn compiler_project_zones(location: CompilerProjectLocation, opts: CliOptions) -> BuildCacheZones {
@@ -854,6 +837,7 @@ fn compiler_default_project(command: String, opts: CliOptions, location: Compile
         return project
     }
 
+    if command != "test" && opts.eject { return project }
     if build_path_has_kind(build_path(root, "build.keel"), 1) && !opts.eject { return CompilerProject { ..project, cwd: root } }
     let layout = compiler_default_project_layout(root, command == "test")
     let main = svec_get(layout, 0)
@@ -981,109 +965,6 @@ fn with_script_compiler_project(command: String, opts: CliOptions, resolved: Com
     let error = compiler_script_prerequisites(script, script.target, script.entry, compile)
     if error != "" { cli_error(error); return 1 }
     return 0
-}
-
-fn compiler_default_check_project(location: CompilerProjectLocation) -> Option[CompilerProject] {
-    let manifest = build_read_keel_manifest(location.root)
-    if manifest.error != "" { return None }
-    let local = compiler_check_local_cache(location.root)
-    if local == "" { return None }
-    let sources = compiler_project_sources(location.root, local, manifest)
-    if sources.error != "" { return None }
-    let source = sources.source
-    let mut input = location.input
-    if location.directory {
-        let layout = compiler_default_project_layout(location.root, false)
-        input = svec_get(layout, 0)
-        if input == "" { input = svec_get(layout, 1) }
-        if input == "" { return None }
-    }
-    let inputs = svec_new()
-    if svec_push(inputs, input) < 0 { return None }
-    let resolved = read_compiler_project(0, 0, inputs, 0, "")
-    return Some(CompilerProject { ..resolved, source: source, native_dependencies: source.dependency_index != 0 })
-}
-
-fn with_host_compiler_project(command: String, opts: CliOptions, location: CompilerProjectLocation,
-                              visit: fn(CompilerProject) -> i64) -> i64 {
-    let fields = svec_new()
-    let inputs = svec_new()
-    let layout = if location.directory && !opts.eject {
-        compiler_default_project_layout(location.root, command == "test")
-    } else { 0 }
-    let split = if opts.wasm_split_plan == "" { 0 } else {
-        let request = svec_new()
-        let _plan = svec_push(request, opts.wasm_split_plan)
-        let _apply = svec_push(request, i64_text(flag(opts.apply_plan)))
-        let _dry_run = svec_push(request, i64_text(flag(opts.dry_run)))
-        request
-    }
-    let address = __alloc_state(sizeof[CompilerProjectScope]())
-    if address == 0 {
-        return visit(read_compiler_project(0, fields, inputs, 0, "cannot allocate project scope"))
-    }
-    defer __free_state(address)
-    let publication = if command == "build" { svec_new() } else { 0 }
-    unsafe {
-        ptr_store[CompilerProjectScope](address, 0, CompilerProjectScope {
-            fields: fields, inputs: inputs, publication: publication, visit: visit })
-        return keel_host_with_project_snapshot(location.input, command, opts.target, flag(opts.system_libs), flag(opts.eject),
-            flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs,
-            location.root, flag(location.directory), layout, split, publication, address, visit_compiler_project)
-    }
-}
-
-fn read_compiler_project(handle: i64, fields: i64, inputs: i64, publication: i64, error: String) -> CompilerProject {
-    let bases = svec_new()
-    let overlays = svec_new()
-    let dependencies = svec_new()
-    let dependency_link = svec_new()
-    let dependency_index = sym_index_new()
-    if handle != 0 {
-        let count = build_uint(svec_get(fields, 14), svec_len(fields))
-        let mut i = 15
-        while i < 15 + count {
-            let _base = svec_push(bases, svec_get(fields, i))
-            i += 1
-        }
-        let overlay_count = build_uint(svec_get(fields, i), svec_len(fields))
-        i += 1
-        let end = i + overlay_count * 2
-        while i < end {
-            let path = svec_get(fields, i)
-            let text = svec_get(fields, i + 1)
-            let _path = svec_push(overlays, path)
-            sym_index_insert(dependency_index, path, svec_push(overlays, text))
-            i += 2
-        }
-        while i < svec_len(fields) {
-            let path = svec_get(fields, i)
-            let digest = svec_get(fields, i + 2)
-            let _path = svec_push(dependencies, path)
-            if digest != "" {
-                let _mounted = svec_push(dependency_link, path)
-                let _name = svec_push(dependency_link, svec_get(fields, i + 1))
-                let _digest = svec_push(dependency_link, digest)
-            }
-            i += 3
-        }
-    }
-    let zones = BuildCacheZones { workspace: svec_get(fields, 7), os: unsafe { keel_host_os() },
-        workspace_id: "", profile: svec_get(fields, 8), scratch: svec_get(fields, 9),
-        local_cache: svec_get(fields, 10), hot_exec: svec_get(fields, 11), cold_shared: svec_get(fields, 12),
-        overlay_upperdir: svec_get(fields, 13), bases: bases, error: "" }
-    return CompilerProject {
-        zones: zones,
-        source: SourceProject { handle: handle, root: svec_get(fields, 1), x_dependency: svec_get(fields, 2) == "1",
-            dependencies: dependencies, dependency_index: dependency_index,
-            dependency_sources: overlays, local_cache: zones.local_cache },
-        inputs: inputs, output: svec_get(fields, 3), cwd: svec_get(fields, 4),
-        library_output: if handle == 0 { 0 } else { build_uint(svec_get(fields, 5), 2) },
-        native_dependencies: svec_get(fields, 6) == "1",
-        dependency_link: dependency_link,
-        publication: publication,
-        error: error,
-    }
 }
 
 fn frontend_cache_options_key(command: String, opts: CliOptions, root: String, input: String) -> String {
@@ -1478,20 +1359,72 @@ fn publish_project_artifact(publication: i64, output: String) -> i64 {
     return 0
 }
 
-fn compiler_wasm_package(source: SourceProject, paths: i64, input: String, opts: CliOptions, output: String,
-                         emit: bool, kir: String, snapshot: String, libraries: String) -> i64 {
+struct CompilerWasmSplitScope {
+    project: CompilerProject,
+    visit: fn(CompilerProject) -> i64,
+}
+
+fn visit_compiler_wasm_split(address: i64, split: i64, overlay: i64) -> i64 {
+    let scope = unsafe { ptr_load[CompilerWasmSplitScope](address, 0) }
+    let project = scope.project
+    let visit = scope.visit
+    return visit(CompilerProject { ..project, wasm_split: split,
+        source: SourceProject { ..project.source, worker_overlay: overlay } })
+}
+
+fn compiler_wasm_source_header(source: SourceProject) -> i64 {
     let fields = svec_new()
     if svec_push(fields, source.root) < 0 || svec_push(fields, i64_text(flag(source.x_dependency))) < 0 {
-        cli_error("cannot allocate Wasm source snapshot")
+        return 0
+    }
+    return fields
+}
+
+fn with_compiler_wasm_split(project: CompilerProject, opts: CliOptions, visit: fn(CompilerProject) -> i64) -> i64 {
+    if svec_len(project.inputs) != 1 {
+        cli_error("WASM split plan requires exactly one application entry")
         return 1
     }
+    let fields = compiler_wasm_source_header(project.source)
+    if fields == 0 { cli_error("cannot allocate Wasm source snapshot"); return 1 }
+    let mut i = 0
+    while i < svec_len(project.source.dependencies) {
+        let path = svec_get(project.source.dependencies, i)
+        let text = svec_get(project.source.dependency_sources, i)
+        if svec_push(fields, path) < 0 || svec_push(fields, text) < 0 {
+            cli_error("cannot allocate Wasm source snapshot")
+            return 1
+        }
+        i += 1
+    }
+    let request = svec_new()
+    let _plan = svec_push(request, opts.wasm_split_plan)
+    let _apply = svec_push(request, i64_text(flag(opts.apply_plan)))
+    let _dry_run = svec_push(request, i64_text(flag(opts.dry_run)))
+    let _cache = svec_push(request, project.source.local_cache)
+    let address = __alloc_state(sizeof[CompilerWasmSplitScope]())
+    if address == 0 { cli_error("cannot allocate Wasm split context"); return 1 }
+    defer __free_state(address)
+    unsafe {
+        ptr_store[CompilerWasmSplitScope](address, 0, CompilerWasmSplitScope { project: project, visit: visit })
+        return keel_host_build_wasm_package(0, svec_get(project.inputs, 0), opts.target, opts.opt_level,
+            "", 0, "", "", 0, "", "", 0, "", "", fields, request, address, visit_compiler_wasm_split)
+    }
+}
+
+fn compiler_wasm_package(project: CompilerProject, paths: i64, input: String, opts: CliOptions, output: String,
+                         emit: bool, kir: String, snapshot: String, libraries: String) -> i64 {
+    let source = project.source
+    let fields = compiler_wasm_source_header(source)
+    if fields == 0 { cli_error("cannot allocate Wasm source snapshot"); return 1 }
     let mut i = 0
     while i < svec_len(paths) {
         let path = svec_get(paths, i)
-        let edit = project_overlay_slot(source, path)
+        let edit = unsafe { keel_host_overlay_has(source.worker_overlay, path) } != 0
         let mounted = source_dependency_slot(source, path)
-        if edit >= 0 || mounted >= 0 {
-            let text = if edit >= 0 { svec_get(source.overlay_text, edit) } else { svec_get(source.dependency_sources, mounted) }
+        if edit || mounted >= 0 {
+            let text = if edit { unsafe { keel_host_overlay_read(source.worker_overlay, path) } }
+                else { svec_get(source.dependency_sources, mounted) }
             if svec_push(fields, path) < 0 || svec_push(fields, text) < 0 {
                 cli_error("cannot allocate Wasm source snapshot")
                 return 1
@@ -1499,9 +1432,9 @@ fn compiler_wasm_package(source: SourceProject, paths: i64, input: String, opts:
         }
         i += 1
     }
-    return unsafe { keel_host_build_wasm_package(source.handle, input, opts.target, opts.opt_level, output,
-        flag(emit), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot,
-        flag(opts.wasm_trace), opts.object_path, libraries, fields) }
+    return unsafe { keel_host_build_wasm_package(project.wasm_split, input, opts.target, opts.opt_level, output,
+        flag(emit), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug),
+        kir, snapshot, flag(opts.wasm_trace), opts.object_path, libraries, fields, 0, 0, visit_compiler_wasm_split) }
 }
 
 fn compiler_observation_requested(opts: CliOptions) -> bool {
@@ -1558,7 +1491,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let paths = ivec_get(source.loaded_paths, 0)
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let status = compiler_wasm_package(source, paths, input, opts, opts.output, command == "build", kir, snapshot, "")
+        let status = compiler_wasm_package(resolved, paths, input, opts, opts.output, command == "build", kir, snapshot, "")
         if timings != 0 { backend_timing_span(timings, started) }
         return status
     }
@@ -1674,7 +1607,7 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
         } else if archive {
             compile_archive(kir, output, object_path, libraries, workspace, opts, resolved, input, paths)
         } else if opts.wasm_trace {
-            compiler_wasm_package(source, paths, input, opts, output, true, kir, snapshot, libraries)
+            compiler_wasm_package(resolved, paths, input, opts, output, true, kir, snapshot, libraries)
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
             compiler_observed_build(workspace, input, kir, snapshot, output, opts, libraries)
         } else {

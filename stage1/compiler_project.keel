@@ -60,16 +60,6 @@ fn compiler_default_project_layout(root: String, testing: bool) -> i64 {
     return layout
 }
 
-fn compiler_check_local_cache(root: String) -> String {
-    let cwd = build_realpath(".")
-    let config = build_zone_config("")
-    let scratch = build_zone_path(config, "KEEL_SCRATCH_DIR", "scratch", cwd, root, "")
-    let local = build_zone_path(config, "KEEL_LOCAL_CACHE_DIR", "local_cache", cwd, root, scratch)
-    let base = if local == "" { compiler_scratch_root("") } else { local }
-    if base == "" { return "" }
-    return build_path(base, "workspaces/" ++ build_blake3_text(root))
-}
-
 fn compiler_mount_file(project: SourceProject, origins: i64, target: String, path: String, import_path: String) -> bool {
     if build_path_has_kind(target, 1) { return true }
     let mounted = build_weakly_canonical(target)
@@ -220,4 +210,32 @@ fn compiler_project_sources(root: String, local_cache: String, manifest: BuildDo
         i += 3
     }
     return CompilerProjectSources { source: project }
+}
+
+
+fn compiler_eject_build(root: String) -> String {
+    let destination = build_path(root, "build.keel")
+    if build_file_stat(destination).kind != 0 { return "cannot create " ++ destination ++ ": file already exists" }
+    let manifest = build_read_keel_manifest(root)
+    if manifest.error != "" { return manifest.error }
+    let name = build_quote(build_field_text(manifest.data, manifest.root, "name"))
+    let layout = compiler_default_project_layout(root, true)
+    let text = buf_new()
+    buf_push_str(text, "package build\n\nimport std.build.{Build}\n\npub fn build(mut b: Build) -> void {\n")
+    if svec_get(layout, 0) != "" {
+        buf_push_str(text, "    let exe = b.add_exe(name: " ++ name ++ ", root: b.path(\"src/main.keel\"))\n" ++
+            "    b.install_artifact(exe)\n")
+    }
+    if svec_get(layout, 1) != "" {
+        buf_push_str(text, "    let lib = b.add_lib(name: " ++ name ++ ", root: b.path(\"src/lib.keel\"))\n" ++
+            "    b.install_artifact(lib)\n")
+    }
+    let mut i = 2
+    while i < svec_len(layout) {
+        let path = build_quote("tests/" ++ path_basename(svec_get(layout, i)))
+        buf_push_str(text, "    b.add_test(b.path(" ++ path ++ "))\n")
+        i += 1
+    }
+    buf_push_str(text, "}\n")
+    return build_publish_text(destination, buf_as_str(text), true)
 }
