@@ -53,6 +53,17 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         option.args.push(item)
         return kir_intern_type(types, option)
     }
+    if str_starts_with(name, "res:") {
+        let separator = bridge_kir_type_end(name, 4, 0)
+        if separator < 0 || separator >= str_len(name) { return TypeId {} }
+        let ok = bridge_kir_type(module, str_slice(name, 4, separator))
+        let err = bridge_kir_type(module, build_tail(name, separator + 1))
+        if ok.key == "" || err.key == "" { return TypeId {} }
+        let result = kir_type(KIR_T_RESULT)
+        result.args.push(ok)
+        result.args.push(err)
+        return kir_intern_type(types, result)
+    }
     if str_starts_with(name, "ref:") {
         let item = bridge_kir_type(module, build_tail(name, 4))
         if !kir_value_type(types, item) { return TypeId {} }
@@ -67,6 +78,23 @@ fn bridge_kir_type(module: KirModule, name: String) -> TypeId {
         return bridge_kir_pointer(module, item, writable)
     }
     return TypeId {}
+}
+
+fn bridge_kir_type_end(text: String, start: i64, depth: i64) -> i64 {
+    if depth >= 128 || start >= str_len(text) { return -1 }
+    let end = build_find_byte(text, 58, start)
+    let head = str_slice(text, start, end)
+    if build_one_of(head, "struct|dyn") {
+        return build_find_byte(text, 58, end + 1)
+    }
+    if build_one_of(head, "opt|ptr|ptr_mut|ref") {
+        return bridge_kir_type_end(text, end + 1, depth + 1)
+    }
+    if head == "res" {
+        let ok = bridge_kir_type_end(text, end + 1, depth + 1)
+        return if ok < 0 { -1 } else { bridge_kir_type_end(text, ok + 1, depth + 1) }
+    }
+    return end
 }
 
 struct BridgeKirType {
@@ -333,6 +361,7 @@ struct BridgeKirBody {
     assignments: HashMap[String, i64],
     borrowed: HashMap[String, i64],
     vtables: HashMap[String, String],
+    result: TypeId,
     loops: Vec[BridgeKirLoop],
 }
 
@@ -623,6 +652,62 @@ fn bridge_kir_invoke(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm,
     return Some(BridgeKirValue { block: block, operand: value })
 }
 
+fn bridge_kir_payload(body: BridgeKirBody, block: KirBlockId, value: KirOperand, index: i64) -> KirOperand {
+    let ty = kir_op_payload(kir_get_type(body.module.types, value.ty), index, 0)
+    if !kir_value_type(body.module.types, ty) { return KirOperand {} }
+    let inst = KirInstruction { ..kir_instruction(KIR_OP_PAYLOAD), index: index }
+    inst.operands.push(value)
+    return kir_emit_value(body.cfg, block, inst, KirValue { ty: ty })
+}
+
+fn bridge_kir_unwrap(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, op: String,
+                     first: i64, end: i64, depth: i64) -> Option[BridgeKirValue] {
+    let fallback = body_next(form, first)
+    let propagate = op == "try"
+    if first >= end || fallback > end || (propagate && fallback != end) ||
+        (!propagate && (fallback == end || body_next(form, fallback) != end)) { return None }
+    let wrapped = bridge_kir_expr(body, entry, form, first, depth + 1) orelse { return None }
+    if wrapped.block.slot < 0 { return Some(wrapped) }
+    let input = wrapped.operand
+    let types = body.module.types
+    let ty = kir_get_type(types, input.ty)
+    if ty.kind != (if propagate { KIR_T_RESULT } else { KIR_T_OPTION }) { return None }
+    let result = kir_get_type(types, body.result)
+    if propagate && (result.kind != KIR_T_RESULT ||
+        !kir_type_eq(result.args.index_get(1), ty.args.index_get(1))) { return None }
+    let tag = kir_instruction(KIR_OP_TAG)
+    tag.operands.push(input)
+    let discriminator = kir_emit_value(body.cfg, wrapped.block, tag, KirValue { ty: bridge_kir_type(body.module, "i64") })
+    let scope = KirScopeId { slot: 0 }
+    let success = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let failure = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+    let success_index = if propagate { 0 } else { 1 }
+    let term = KirTerminator { ..kir_term(KIR_TERM_SWITCH, KirSpan {}), value: discriminator }
+    term.cases.push(KirSwitchCase { key: KirConstant { kind: KIR_CONST_INT, lo: success_index as u64 },
+        edge: kir_edge(success) })
+    if propagate {
+        let invalid = kir_add_block(body.cfg, scope, KirCleanupId {}, KirSpan {})
+        term.cases.push(KirSwitchCase { key: KirConstant { kind: KIR_CONST_INT, lo: 1 }, edge: kir_edge(failure) })
+        term.first.push(kir_edge(invalid))
+        if !kir_terminate(body.cfg, invalid, kir_term(KIR_TERM_UNREACHABLE, KirSpan {})) { return None }
+    } else {
+        term.first.push(kir_edge(failure))
+    }
+    if !kir_terminate(body.cfg, wrapped.block, term) { return None }
+    let ok = BridgeKirValue { block: success, operand: bridge_kir_payload(body, success, input, success_index) }
+    if !propagate {
+        let alternate = bridge_kir_arm(body, failure, form, fallback, depth + 1) orelse { return None }
+        return bridge_kir_merge(body, ok, alternate, ty.args.index_get(0))
+    }
+    let err = bridge_kir_payload(body, failure, input, 1)
+    let failed = KirInstruction { ..kir_instruction(KIR_OP_WRAP), index: 1 }
+    if err.kind != 0 { failed.operands.push(err) }
+    let value = kir_emit_value(body.cfg, failure, failed, KirValue { ty: body.result })
+    let exit = kir_exit_term(KirExit { reason: KIR_EXIT_ERROR }, value, KirSpan {})
+    if !kir_terminate(body.cfg, failure, exit) { return None }
+    return Some(ok)
+}
+
 fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, start: i64, depth: i64) -> Option[BridgeKirValue] {
     let mut block = entry
     if depth >= 128 || body_token(form, start) != "(" { return None }
@@ -635,6 +720,7 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
     if op == "dyn_call" { return bridge_kir_dyn_call(body, block, form, first, end, depth) }
     if op == "FN_ADDR" || op == "CLOSURE" { return bridge_kir_callable_value(body, block, form, op, first, end, depth) }
     if op == "INVOKE" { return bridge_kir_invoke(body, block, form, first, end, depth) }
+    if op == "orelse" || op == "try" { return bridge_kir_unwrap(body, block, form, op, first, end, depth) }
     if op == "ifexpr" {
         return bridge_kir_ifexpr(body, block, form, first, end, depth + 1)
     }
@@ -679,13 +765,15 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
         let ty = bridge_kir_type(body.module, "str")
         return Some(BridgeKirValue { block: block, operand: kir_literal(ty, KirConstant { kind: KIR_CONST_STRING, bytes: decoded }) })
     }
-    if op == "wrap" && (operand == "none" || operand == "some") {
-        let ty = bridge_kir_type(body.module, body_token(form, first + 1))
-        if kir_type_kind(types, ty) != KIR_T_OPTION { return None }
-        let some = operand == "some"
-        let inst = KirInstruction { ..kir_instruction(KIR_OP_WRAP), index: if some { 1 } else { 0 } }
-        let payload = first + 2
-        if some {
+    if op == "wrap" {
+        let parsed = bridge_kir_type_at(body.module, form, first + 1, 0) orelse { return None }
+        let ty = kir_get_type(types, parsed.ty)
+        let index = if ty.kind == KIR_T_OPTION && operand == "none" || ty.kind == KIR_T_RESULT && operand == "ok" { 0 }
+            else if ty.kind == KIR_T_OPTION && operand == "some" || ty.kind == KIR_T_RESULT && operand == "err" { 1 }
+            else { return None }
+        let inst = KirInstruction { ..kir_instruction(KIR_OP_WRAP), index: index }
+        let payload = parsed.next
+        if kir_value_type(types, kir_op_payload(ty, index, 0)) {
             if payload >= end || body_next(form, payload) != end { return None }
             let evaluated = bridge_kir_expr(body, block, form, payload, depth + 1) orelse { return None }
             if evaluated.block.slot < 0 { return Some(evaluated) }
@@ -693,7 +781,7 @@ fn bridge_kir_expr(body: BridgeKirBody, entry: KirBlockId, form: SnapshotForm, s
             let value = evaluated.operand
             inst.operands.push(value)
         } else if payload != end { return None }
-        return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: ty }) })
+        return Some(BridgeKirValue { block: block, operand: kir_emit_value(body.cfg, block, inst, KirValue { ty: parsed.ty }) })
     }
     if op == "struct" || op == "struct_spread" {
         return bridge_kir_record(body, block, form, first, end, depth, op == "struct_spread")
@@ -911,7 +999,10 @@ fn bridge_kir_statement(body: BridgeKirBody, entry: KirBlockId, form: SnapshotFo
         if !kir_type_eq(declared.ty, operand.ty) { return None }
         bridge_kir_bind(body, block, body_token(form, start + 1), operand)
     } else if returning {
-        let exit = kir_exit_term(KirExit { reason: KIR_EXIT_RETURN }, operand, KirSpan {})
+        let reason = if body_token(form, expression + 1) == "wrap" && body_token(form, expression + 2) == "err" {
+            KIR_EXIT_ERROR
+        } else { KIR_EXIT_RETURN }
+        let exit = kir_exit_term(KirExit { reason: reason }, operand, KirSpan {})
         if !kir_terminate(body.cfg, block, exit) { return None }
         return Some(KirBlockId {})
     }
@@ -1127,11 +1218,11 @@ fn bridge_kir_body(program: KirProgram, function: BridgeKirFunction, lines: i64,
                    vtables: HashMap[String, String]) -> bool {
     let form = bridge_kir_function_form(function, lines) orelse { return false }
     let cfg = kir_cfg()
+    let decl = function.decl
     let body = BridgeKirBody { module: program.module, cfg: cfg, assignments: bridge_kir_assignments(form, borrowed),
-        borrowed: borrowed, vtables: vtables,
+        borrowed: borrowed, vtables: vtables, result: decl.signature.result,
         locals: Vec[HashMap[String, BridgeKirLocal]].new(), loops: Vec[BridgeKirLoop].new() }
     body.locals.push(HashMap[String, BridgeKirLocal].new())
-    let decl = function.decl
     let mut i = 0
     while i < svec_len(function.parameters) {
         let ty = decl.signature.params.index_get(i)
