@@ -1,0 +1,519 @@
+//! Transport-neutral CORS policy and HTTP middleware helpers.
+//!
+//! The middleware understands preflight requests, reflects allowed origins and
+//! requested headers when credentials are enabled, and adds the `Vary` fields
+//! needed by shared caches without replacing headers supplied by the handler.
+
+package std.http.mw_cors
+
+import std.fmt.{fmt_i64}
+import std.http.{
+    HttpErr,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseWithHeaders,
+    header_value,
+}
+import std.text
+
+pub struct CorsConfig {
+    pub allowed_origins: []String,
+    pub allowed_methods: []String,
+    // Header names are matched case-insensitively. "*" allows every requested
+    // header when credentials are disabled.
+    pub allowed_headers: []String,
+    pub exposed_headers: []String,
+    pub allow_credentials: bool,
+    // A negative value omits Access-Control-Max-Age.
+    pub max_age_seconds: i64,
+}
+
+pub type CorsPolicy = CorsConfig
+pub type CorsOptions = CorsConfig
+
+impl CorsConfig {
+    pub fn create(
+        allowed_origins: []String,
+        allowed_methods: []String,
+        allowed_headers: []String,
+    ) -> CorsConfig {
+        let exposed: []String = []
+        return CorsConfig {
+            allowed_origins: allowed_origins,
+            allowed_methods: allowed_methods,
+            allowed_headers: allowed_headers,
+            exposed_headers: exposed,
+            allow_credentials: false,
+            max_age_seconds: -1,
+        }
+    }
+
+    // Allow every origin and method, with the usual ordinary HTTP methods.
+    // Any requested header is accepted when request credentials are enabled
+    // only by reflecting that request's header list.
+    pub fn permissive() -> CorsConfig {
+        let origins: []String = ["*"]
+        let methods: []String = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        let headers: []String = ["*"]
+        return CorsConfig.create(origins, methods, headers)
+    }
+
+    pub fn with_credentials(mut self, enabled: bool) -> CorsConfig {
+        self.allow_credentials = enabled
+        return self
+    }
+
+    pub fn with_exposed_headers(mut self, headers: []String) -> CorsConfig {
+        self.exposed_headers = headers
+        return self
+    }
+
+    pub fn with_max_age(mut self, seconds: i64) -> CorsConfig {
+        self.max_age_seconds = seconds
+        return self
+    }
+}
+
+// A middleware value is cheap to copy and holds only borrowed policy lists.
+pub struct Cors {
+    config: CorsConfig,
+}
+
+pub type CorsMiddleware = Cors
+pub type CorsHandler = fn(HttpRequest) -> Result[HttpResponse, HttpErr]
+pub type CorsHeaderHandler = fn(HttpRequest) -> Result[HttpResponseWithHeaders, HttpErr]
+
+impl Cors {
+    pub fn create(config: CorsConfig) -> Cors {
+        return Cors { config: config }
+    }
+
+    pub fn new(config: CorsConfig) -> Cors {
+        return Cors.create(config)
+    }
+
+    // Handles a CORS preflight request. Non-preflight requests return None.
+    // A malformed or disallowed preflight returns a bodyless 403 response with
+    // the preflight Vary fields but no Access-Control-Allow-* grant.
+    pub fn preflight(
+        self,
+        request: HttpRequest,
+    ) -> Option[Result[HttpResponseWithHeaders, HttpErr]] {
+        if request.method != "OPTIONS" {
+            return None
+        }
+        let requested_method = match header_value(
+            request.headers,
+            "Access-Control-Request-Method",
+        ) {
+            Some(value) => value,
+            None => { return None },
+        }
+        return Some(self.preflight_response(
+            header_value(request.headers, "Origin"),
+            requested_method,
+            header_value(request.headers, "Access-Control-Request-Headers"),
+        ))
+    }
+
+    fn preflight_response(
+        self,
+        maybe_origin: Option[String],
+        requested_method: String,
+        requested_headers: Option[String],
+    ) -> Result[HttpResponseWithHeaders, HttpErr] {
+        let origin = match maybe_origin {
+            Some(value) => value,
+            None => { return self.reject_preflight() },
+        }
+        if !self.origin_allowed(origin) || !cors_is_token(requested_method) ||
+        !self.method_allowed(requested_method) {
+            return self.reject_preflight()
+        }
+
+        let allow_request_headers: Option[String] = match requested_headers {
+            Some(value) => {
+                if !self.requested_headers_allowed(value) {
+                    return self.reject_preflight()
+                }
+                Some(value)
+            },
+            None => None,
+        }
+
+        let mut response = HttpResponseWithHeaders {
+            response: HttpResponse.no_content(),
+            extra_headers: "",
+        }
+        response = try response.try_header(
+            "Access-Control-Allow-Origin",
+            self.allow_origin_value(origin),
+        )
+        response = try response.try_header(
+            "Access-Control-Allow-Methods",
+            self.allow_methods_value(requested_method),
+        )
+        match allow_request_headers {
+            Some(value) => {
+                response = try response.try_header(
+                    "Access-Control-Allow-Headers",
+                    self.allow_headers_value(value),
+                )
+            },
+            None => {},
+        }
+        if self.config.allow_credentials {
+            response = try response.try_header(
+                "Access-Control-Allow-Credentials",
+                "true",
+            )
+        }
+        if self.config.max_age_seconds >= 0 {
+            response = try response.try_header(
+                "Access-Control-Max-Age",
+                fmt_i64(self.config.max_age_seconds),
+            )
+        }
+        response = try cors_append_missing_vary(response, "Origin")
+        response = try cors_append_missing_vary(response, "Access-Control-Request-Method")
+        response = try cors_append_missing_vary(response, "Access-Control-Request-Headers")
+        return Ok(response)
+    }
+
+    fn reject_preflight(self) -> Result[HttpResponseWithHeaders, HttpErr] {
+        let mut response = HttpResponseWithHeaders {
+            response: HttpResponse.text(403, ""),
+            extra_headers: "",
+        }
+        response = try cors_append_missing_vary(response, "Origin")
+        response = try cors_append_missing_vary(response, "Access-Control-Request-Method")
+        response = try cors_append_missing_vary(response, "Access-Control-Request-Headers")
+        return Ok(response)
+    }
+
+    // Adds CORS response headers to a handler response. Disallowed origins are
+    // passed through without an allow grant; Origin remains in Vary when the
+    // policy decision depends on it.
+    pub fn apply(
+        self,
+        request: HttpRequest,
+        response: HttpResponse,
+    ) -> Result[HttpResponseWithHeaders, HttpErr] {
+        return self.apply_with_headers(request, HttpResponseWithHeaders {
+            response: response,
+            extra_headers: "",
+        },
+        )
+    }
+
+    pub fn apply_with_headers(
+        self,
+        request: HttpRequest,
+        response: HttpResponseWithHeaders,
+    ) -> Result[HttpResponseWithHeaders, HttpErr] {
+        let origin = match header_value(request.headers, "Origin") {
+            Some(value) => value,
+            None => { return Ok(response) },
+        }
+
+        let mut decorated = response
+        if self.origin_depends_on_request() {
+            decorated = try cors_append_missing_vary(decorated, "Origin")
+        }
+        if !self.origin_allowed(origin) {
+            return Ok(decorated)
+        }
+
+        decorated = try decorated.try_header(
+            "Access-Control-Allow-Origin",
+            self.allow_origin_value(origin),
+        )
+        if self.config.allow_credentials {
+            decorated = try decorated.try_header(
+                "Access-Control-Allow-Credentials",
+                "true",
+            )
+        }
+        let exposed = self.exposed_headers_value()
+        if exposed != "" {
+            decorated = try decorated.try_header(
+                "Access-Control-Expose-Headers",
+                exposed,
+            )
+        }
+        return Ok(decorated)
+    }
+
+    // Preflights short-circuit the handler. Other requests run through the
+    // handler and then receive the applicable CORS response fields.
+    pub fn handle(
+        self,
+        request: HttpRequest,
+        next: CorsHandler,
+    ) -> Result[HttpResponseWithHeaders, HttpErr] {
+        match self.preflight(request) {
+            Some(result) => { return result },
+            None => {},
+        }
+        let response = try next(request)
+        return self.apply(request, response)
+    }
+
+    pub fn handle_with_headers(
+        self,
+        request: HttpRequest,
+        next: CorsHeaderHandler,
+    ) -> Result[HttpResponseWithHeaders, HttpErr] {
+        match self.preflight(request) {
+            Some(result) => { return result },
+            None => {},
+        }
+        let response = try next(request)
+        return self.apply_with_headers(request, response)
+    }
+
+    fn origin_allowed(self, origin: String) -> bool {
+        return cors_list_contains_ci(self.config.allowed_origins, "*") ||
+        cors_list_contains(self.config.allowed_origins, origin)
+    }
+
+    fn origin_depends_on_request(self) -> bool {
+        return !cors_list_contains_ci(self.config.allowed_origins, "*") ||
+        self.config.allow_credentials
+    }
+
+    fn allow_origin_value(self, origin: String) -> String {
+        if cors_list_contains_ci(self.config.allowed_origins, "*") &&
+        !self.config.allow_credentials {
+            return "*"
+        }
+        return origin
+    }
+
+    fn method_allowed(self, method: String) -> bool {
+        return cors_list_contains_ci(self.config.allowed_methods, "*") ||
+        cors_list_contains(self.config.allowed_methods, method)
+    }
+
+    fn allow_methods_value(self, requested_method: String) -> String {
+        if cors_list_contains_ci(self.config.allowed_methods, "*") {
+            if self.config.allow_credentials {
+                return requested_method
+            }
+            return "*"
+        }
+        return cors_join_names(self.config.allowed_methods)
+    }
+
+    fn requested_headers_allowed(self, requested: String) -> bool {
+        if byte_len(requested) == 0 {
+            return false
+        }
+        let allow_all = cors_list_contains_ci(self.config.allowed_headers, "*")
+        let size = byte_len(requested)
+        let mut offset = 0
+        while offset < size {
+            let end = find_byte_offset(requested, ",", offset) orelse size
+            let name = cors_trim_ows(byte_slice(requested, offset, end))
+            if !cors_is_token(name) ||
+            (!allow_all && !cors_list_contains_ci(self.config.allowed_headers, name)) {
+                return false
+            }
+            offset = end + 1
+        }
+        return true
+    }
+
+    fn allow_headers_value(self, requested: String) -> String {
+        if cors_list_contains_ci(self.config.allowed_headers, "*") {
+            if self.config.allow_credentials {
+                return cors_normalize_name_list(requested)
+            }
+            return "*"
+        }
+        return cors_join_names(self.config.allowed_headers)
+    }
+
+    fn exposed_headers_value(self) -> String {
+        if cors_list_contains_ci(self.config.exposed_headers, "*") &&
+        !self.config.allow_credentials {
+            return "*"
+        }
+        return cors_join_non_wildcard(self.config.exposed_headers)
+    }
+}
+
+fn cors_is_ows(ch: i64) -> bool {
+    return ch == 32 || ch == 9
+}
+
+fn cors_trim_ows(value: String) -> String {
+    let size = byte_len(value)
+    let mut start = 0
+    let mut end = size
+    while start < end && cors_is_ows(byte_at(value, start)) {
+        start += 1
+    }
+    while end > start && cors_is_ows(byte_at(value, end - 1)) {
+        end -= 1
+    }
+    if start == 0 && end == size {
+        return value
+    }
+    return byte_slice(value, start, end)
+}
+
+fn cors_ascii_fold(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 {
+        return ch + 32
+    }
+    return ch
+}
+
+fn cors_ascii_ci_eq(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if cors_ascii_fold(byte_at(left, index)) != cors_ascii_fold(byte_at(right, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn cors_list_contains(values: []String, wanted: String) -> bool {
+    let mut index = 0
+    while index < values.len {
+        if values[index] == wanted {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn cors_list_contains_ci(values: []String, wanted: String) -> bool {
+    let mut index = 0
+    while index < values.len {
+        if cors_ascii_ci_eq(values[index], wanted) {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn cors_join_names(values: []String) -> String {
+    let mut joined = ""
+    let mut index = 0
+    while index < values.len {
+        let value = values[index]
+        if value != "" {
+            if joined != "" {
+                joined = joined ++ ", "
+            }
+            joined = joined ++ value
+        }
+        index += 1
+    }
+    return joined
+}
+
+fn cors_join_non_wildcard(values: []String) -> String {
+    let mut joined = ""
+    let mut index = 0
+    while index < values.len {
+        let value = values[index]
+        if value != "" && value != "*" {
+            if joined != "" {
+                joined = joined ++ ", "
+            }
+            joined = joined ++ value
+        }
+        index += 1
+    }
+    return joined
+}
+
+fn cors_normalize_name_list(values: String) -> String {
+    let size = byte_len(values)
+    let mut normalized = ""
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(values, ",", offset) orelse size
+        let name = cors_trim_ows(byte_slice(values, offset, end))
+        if name != "" {
+            if normalized != "" {
+                normalized = normalized ++ ", "
+            }
+            normalized = normalized ++ name
+        }
+        offset = end + 1
+    }
+    return normalized
+}
+
+fn cors_is_token(value: String) -> bool {
+    let size = byte_len(value)
+    if size == 0 {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        let ch = byte_at(value, index)
+        let valid = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) || ch == 33 || (ch >= 35 && ch <= 39) ||
+        ch == 42 || ch == 43 || ch == 45 || ch == 46 || ch == 94 ||
+        ch == 95 || ch == 96 || ch == 124 || ch == 126
+        if !valid {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn cors_field_has_token(headers: String, field: String, token: String) -> bool {
+    let size = byte_len(headers)
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse {
+            return false
+        }
+        if colon < end &&
+        cors_ascii_ci_eq(byte_slice(headers, offset, colon), field) &&
+        cors_comma_list_has_token(byte_slice(headers, colon + 1, end), token) {
+            return true
+        }
+        offset = end + 2
+    }
+    return false
+}
+
+fn cors_comma_list_has_token(values: String, token: String) -> bool {
+    let size = byte_len(values)
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(values, ",", offset) orelse size
+        if cors_ascii_ci_eq(cors_trim_ows(byte_slice(values, offset, end)), token) {
+            return true
+        }
+        offset = end + 1
+    }
+    return false
+}
+
+fn cors_append_missing_vary(
+    response: HttpResponseWithHeaders,
+    field: String,
+) -> Result[HttpResponseWithHeaders, HttpErr] {
+    if cors_field_has_token(response.extra_headers, "Vary", field) {
+        return Ok(response)
+    }
+    return response.try_header("Vary", field)
+}
