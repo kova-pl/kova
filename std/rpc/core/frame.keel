@@ -495,18 +495,24 @@ impl FrameDecoder {
     }
 
     // Returns the number of bytes consumed starting at offset. A complete
-    // buffered frame applies backpressure by consuming zero bytes.
+    // buffered frame applies backpressure by consuming zero bytes. On
+    // allocation failure the buffered prefix is unchanged, so retry with
+    // the same chunk and offset.
     pub fn feed_from(self, chunk: Bytes, offset: i64) -> Result[i64, RpcError] {
         if offset < 0 || offset > chunk.len() {
             return Err(RpcError.Malformed)
         }
+        let original_length = self.buffer.len()
         let header_bytes = try self.copy_prefix(chunk, offset, RPC_HEADER_BYTES)
         if self.buffer.len() < RPC_HEADER_BYTES {
             return Ok(header_bytes)
         }
         let header = try decode_header(self.buffer, self.max_frame_bytes)
         let total = RPC_HEADER_BYTES + (header.payload_len as i64)
-        let body_bytes = try self.copy_prefix(chunk, offset + header_bytes, total)
+        let body_bytes = self.copy_prefix(chunk, offset + header_bytes, total) catch |error| {
+            self.buffer.set_len(original_length)
+            return Err(error)
+        }
         return Ok(header_bytes + body_bytes)
     }
 

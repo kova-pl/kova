@@ -254,6 +254,42 @@ fn test_partial_and_truncated() -> void {
     wire.destroy()
 }
 
+fn test_decoder_retry_after_allocation_failure() -> Result[void, RpcError] {
+    let frame = Frame.request(
+        42,
+        0,
+        bytes_of("body larger than the arena budget for a copy of the payload"),
+    )
+    defer frame.destroy()
+    let wire = try encode_frame(frame, 128)
+    defer wire.destroy()
+    let decoder = try FrameDecoder.create(128)
+    defer decoder.destroy()
+
+    let prefix = wire.slice(0, 13) catch |_| { return Err(RpcError.OutOfMemory) }
+    defer prefix.destroy()
+    require("buffer a partial header before running out of memory", try decoder.feed(prefix) == 13)
+    // The arena can hold the remaining header slice or the body slice by
+    // itself. Only the header slice fits once both allocations are charged.
+    let arena = ArenaMgr.create(128)
+    defer arena.destroy()
+    let failed = with (mem: arena) {
+        match decoder.feed_from(wire, 13) {
+            Err(RpcError.OutOfMemory) => true,
+            _ => false,
+        }
+    }
+    require("body copy fails in the bounded arena", failed)
+    require("failed feed preserves the previously buffered prefix", decoder.buffered() == 13)
+    require("retry consumes the same suffix", try decoder.feed_from(wire, 13) == wire.len() - 13)
+    let decoded = (try decoder.next()) orelse { return Err(RpcError.Truncated) }
+    defer decoded.destroy()
+    require("retry reconstructs the original frame",
+        decoded.header.request_id == 42 && text_of(decoded.payload) == text_of(frame.payload),
+    )
+    return Ok(void)
+}
+
 fn test_incremental_multiplex_order() -> void {
     let first = Frame.new(MsgKind.Response, 2, 0, bytes_of("two"))
     let second = Frame.new(MsgKind.Error, 1, 0, bytes_of("one"))
@@ -1288,6 +1324,9 @@ fn main() {
     test_oversized_before_payload()
     test_partial_and_truncated()
     test_incremental_multiplex_order()
+    test_decoder_retry_after_allocation_failure() catch |_| {
+        require("decoder allocation failure fixture", false)
+    }
     test_loopback_echo()
     test_oversized_reply()
     test_request_id_reserved_during_write()
