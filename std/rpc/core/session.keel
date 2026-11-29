@@ -69,6 +69,7 @@ struct ClientState {
 }
 
 struct ActiveRequest {
+    generation: u64,
     status: i64,
     task_exec: i64,
     timer: Option[Completion],
@@ -84,6 +85,7 @@ struct ServerReply {
 struct ServerState {
     active: HashMap[u64, ActiveRequest],
     outbound: HashMap[i64, ServerReply],
+    next_generation: u64,
     next_outbound_id: i64,
     max_inflight: i64,
     closed: i64,
@@ -938,7 +940,11 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
     let deadline_ns = rpc_wait_deadline_ns(deadline_ms)
     let expired = deadline_ns != 0 && monotonic_now_ns() >= deadline_ns
     let status = if expired { RPC_SERVER_REPLYING } else { RPC_CALL_WAITING }
+    let generation = current.next_generation
+    current.next_generation = rpc_next_request_id(generation)
+    server_store(address, current)
     let _ = current.active.insert(id, ActiveRequest {
+        generation: generation,
         status: status,
         task_exec: 0,
         timer: None,
@@ -955,7 +961,17 @@ fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHand
 
     let payload = frame.payload
     scope.spawn(move || {
-        server_worker(address, id, payload, handler, handler_state, scope, deadline_ms, deadline_ns)
+        server_worker(
+            address,
+            id,
+            generation,
+            payload,
+            handler,
+            handler_state,
+            scope,
+            deadline_ms,
+            deadline_ns,
+        )
     }) catch |_| {
         payload.destroy()
         server_finish_handler(address, id, deadline_ns, false, Err(RpcError.HandlerFailed), scope)
@@ -988,7 +1004,6 @@ fn server_begin_handler(
     address: SessionState,
     id: u64,
     task_exec: i64,
-    timer: Option[Completion],
 ) -> bool {
     rpc_lock(address.gate)
     defer address.gate.unlock()
@@ -999,7 +1014,6 @@ fn server_begin_handler(
         return false
     }
     call.task_exec = task_exec
-    call.timer = timer
     let _ = current.active.insert(id, call)
     return true
 }
@@ -1084,50 +1098,105 @@ fn server_send_deadline(address: SessionState, id: u64, scope: TaskScope) -> voi
     )
 }
 
-fn server_claim_deadline(address: SessionState, id: u64, task_exec: i64, timed_out: bool) -> bool {
+fn server_attach_timer(
+    address: SessionState,
+    id: u64,
+    generation: u64,
+    finished: Completion,
+) -> bool {
+    rpc_lock(address.gate)
+    defer address.gate.unlock()
+    let current = server_state(address)
+    let mut call = current.active.get(id) orelse { return false }
+    if call.generation != generation || call.task_exec == 0 || call.status != RPC_CALL_WAITING {
+        return false
+    }
+    call.timer = Some(finished)
+    let _ = current.active.insert(id, call)
+    return true
+}
+
+fn server_claim_timer_reply(address: SessionState, id: u64, generation: u64, status: i64) -> i64 {
     rpc_lock(address.gate)
     defer address.gate.unlock()
     let mut current = server_state(address)
-    let mut call = current.active.get(id) orelse { return false }
-    if call.task_exec != task_exec {
-        return false
+    let mut call = current.active.get(id) orelse { return 0 }
+    if call.generation != generation || call.task_exec == 0 {
+        return 0
     }
-    // The timer owns the completion and detaches it under the gate before
-    // destroying it. A finishing handler can signal it only under this gate.
+    // Detach the borrowed completion before the timer destroys it.
     call.timer = None
-    let expired = timed_out && current.closed == 0 && call.status == RPC_CALL_WAITING
-    if expired {
-        call.status = RPC_CALL_DEADLINE
-        current.canceled += 1
+    let mut task_exec = 0
+    if status != RPC_CALL_WAITING && call.status == RPC_CALL_WAITING {
+        call.status = status
+        if status == RPC_CALL_DEADLINE {
+            current.canceled += 1
+        } else {
+            current.rejected += 1
+        }
         server_store(address, current)
+        // The handler can finish as soon as we release the gate.
+        task_exec = call.task_exec
+        unsafe { keel_exec_retain(task_exec) }
     }
     let _ = current.active.insert(id, call)
-    return expired
+    return task_exec
+}
+
+fn server_cancel_retained_task(task_exec: i64) -> void {
+    unsafe {
+        keel_task_cancel_exec(task_exec)
+        keel_exec_release(task_exec)
+    }
 }
 
 fn server_wait_deadline(
     address: SessionState,
     id: u64,
-    task_exec: i64,
-    finished: Completion,
+    generation: u64,
     deadline_ns: i64,
     scope: TaskScope,
 ) -> void {
-    defer finished.destroy()
-    defer { unsafe { keel_exec_release(task_exec) } }
-    let timed_out = match finished.wait_until(deadline_ns) {
-        Err(SyncErr.TimedOut) => true,
-        _ => false,
+    if is_canceled() {
+        return
     }
-    if server_claim_deadline(address, id, task_exec, timed_out) {
-        unsafe { keel_task_cancel_exec(task_exec) }
+    // A scope may skip a canceled child before dispatch. Only an entered
+    // timer allocates a completion, and it retains the handler only when
+    // claiming a terminal reply for the same request generation.
+    let completion = Completion.try_create()
+    defer {
+        if let Some(finished) = completion {
+            finished.destroy()
+        }
+    }
+    let status = match completion {
+        Some(finished) => {
+            if !server_attach_timer(address, id, generation, finished) {
+                return
+            }
+            match finished.wait_until(deadline_ns) {
+                Err(SyncErr.TimedOut) => RPC_CALL_DEADLINE,
+                _ => RPC_CALL_WAITING,
+            }
+        },
+        None => RPC_SERVER_REPLYING,
+    }
+    let task_exec = server_claim_timer_reply(address, id, generation, status)
+    if task_exec == 0 {
+        return
+    }
+    server_cancel_retained_task(task_exec)
+    if status == RPC_CALL_DEADLINE {
         server_send_deadline(address, id, scope)
+    } else {
+        server_send_control(address, Frame.error(id, RpcError.OutOfMemory), id, scope)
     }
 }
 
 fn server_worker(
     address: SessionState,
     id: u64,
+    generation: u64,
     payload: Bytes,
     handler: RpcHandler,
     handler_state: i64,
@@ -1137,27 +1206,13 @@ fn server_worker(
 ) -> void {
     defer payload.destroy()
     let task_exec = unsafe { keel_task_current_exec() }
-    let timer: Option[Completion] = if deadline_ns == 0 {
-        None
-    } else {
-        let finished = Completion.try_create() orelse {
-            server_finish_handler(address, id, deadline_ns, false, Err(RpcError.OutOfMemory), scope)
-            return
-        }
-        Some(finished)
-    }
-    if !server_begin_handler(address, id, task_exec, timer) {
-        if let Some(finished) = timer {
-            finished.destroy()
-        }
+    if !server_begin_handler(address, id, task_exec) {
         return
     }
-    if let Some(finished) = timer {
-        unsafe { keel_exec_retain(task_exec) }
+    if deadline_ns != 0 {
         scope.spawn(move || {
-            server_wait_deadline(address, id, task_exec, finished, deadline_ns, scope)
+            server_wait_deadline(address, id, generation, deadline_ns, scope)
         }) catch |_| {
-            unsafe { keel_exec_release(task_exec) }
             server_finish_handler(
                 address,
                 id,
@@ -1166,7 +1221,6 @@ fn server_worker(
                 Err(RpcError.HandlerFailed),
                 scope,
             )
-            finished.destroy()
             return
         }
     }
@@ -1223,10 +1277,7 @@ fn server_dispatch_cancel(address: SessionState, frame: Frame) -> void {
     address.gate.unlock()
     frame.destroy()
     if task_to_cancel != 0 {
-        unsafe {
-            keel_task_cancel_exec(task_to_cancel)
-            keel_exec_release(task_to_cancel)
-        }
+        server_cancel_retained_task(task_to_cancel)
     }
 }
 
@@ -1836,6 +1887,7 @@ impl RpcServer {
         server_store(address, ServerState {
             active: active,
             outbound: outbound,
+            next_generation: 1,
             next_outbound_id: 1,
             max_inflight: config.max_inflight,
             closed: 0,

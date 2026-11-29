@@ -33,6 +33,7 @@ import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset}
 import std.time.{unix_now_ms}
 
 extern "c" fn shutdown(socket: i64, how: i32) -> i32
+extern "c" fn keel_rt_audit_live_handles() -> i64
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -843,6 +844,69 @@ fn test_server_deadline_without_peer_cancel() -> Result[void, RpcError] {
     return Ok(void)
 }
 
+struct TimerShutdownState {
+    server: RpcServer,
+    live_handles: i64,
+}
+
+fn shutdown_from_handler(payload: Bytes, address: i64) -> Result[Bytes, RpcError] {
+    let mut state = unsafe { ptr_load[TimerShutdownState](address, 0) }
+    state.live_handles = unsafe { keel_rt_audit_live_handles() }
+    unsafe { ptr_store[TimerShutdownState](address, 0, state) }
+    state.server.shutdown()
+    return Ok(payload)
+}
+
+fn run_shutdown_before_timer_dispatch(timed: bool) -> Result[i64, RpcError] {
+    let (mut raw, stream) = try loopback_pair()
+    defer raw.close()
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let address = __alloc_state(sizeof[TimerShutdownState]())
+    require("allocate shutdown handler state", address != 0)
+    defer __free_state(address)
+    let halves = TcpHalves.split(move stream) catch |_| { return Err(RpcError.Disconnected) }
+    let server = try RpcServer.open_with_manager(
+        move halves,
+        RpcConfig.new(128, 1),
+        shutdown_from_handler,
+        address,
+        manager,
+    )
+    defer server.destroy()
+    unsafe { ptr_store[TimerShutdownState](address, 0, TimerShutdownState {
+        server: server,
+        live_handles: -1,
+    },
+    ) }
+
+    // The handler runs on the only carrier and shuts down the scope without
+    // yielding, after any timer was admitted and before it can enter.
+    let deadline = if timed { unix_now_ms() + 5000 } else { 0 }
+    try send_test_frame(raw, Frame.request(33, deadline, bytes_of("shutdown")), 128)
+    require(
+        "canceled timer and transport tasks drain",
+        manager.join(monotonic_now_ns() + 3000000000),
+    )
+    let tasks = if timed { 4 } else { 3 }
+    require("the timer was admitted before the handler canceled the scope",
+        server.is_closed() && manager.spawned() == tasks && manager.completed() == tasks,
+    )
+    let state = unsafe { ptr_load[TimerShutdownState](address, 0) }
+    return Ok(state.live_handles)
+}
+
+fn test_timer_cleanup_on_scope_cancel() -> Result[void, RpcError] {
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let without_timer = try run_shutdown_before_timer_dispatch(false)
+    let undispatched_timer = try run_shutdown_before_timer_dispatch(true)
+    require("a timer owns no completion before dispatch", without_timer == undispatched_timer)
+    require("scope cancellation before dispatch leaves no timer handle",
+        unsafe { keel_rt_audit_live_handles() } == baseline,
+    )
+    return Ok(void)
+}
+
 fn blocking_reply(payload: Bytes, size: i64) -> Result[Bytes, RpcError] {
     if payload.is_empty() {
         return sized_reply(payload, size)
@@ -1516,6 +1580,7 @@ fn main() {
         require("raw server deadline fixture", false)
     }
     test_deadline_with_stalled_writer()
+    test_timer_cleanup_on_scope_cancel() catch |_| { require("canceled timer fixture", false) }
     test_queued_server_reply_expires() catch |_| { require(
         "queued server deadline fixture",
         false,
