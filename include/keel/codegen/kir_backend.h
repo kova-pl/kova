@@ -144,14 +144,12 @@ int64_t keel_backend_archive_kir(const char* kir, const char* output, const char
 int64_t keel_host_project_library_output(int64_t project);
 void keel_host_reset_loaded_sources(int64_t project);
 void keel_host_record_loaded_source(int64_t project, const char* path);
-/* Replace the loaded source list with a copy of the caller's compiler vector. */
-int64_t keel_host_set_loaded_sources(int64_t project, int64_t paths);
 int64_t keel_host_prepare_native_link(int64_t project, int64_t index, const char* target,
                                       int64_t testing, const char* libraries, const char* cache, int64_t archive);
 /* Copies discovered paths into the caller's compiler string vectors. */
 int64_t keel_host_prepare_native_inputs(int64_t project, int64_t index, const char* target,
                                         int64_t testing, const char* cache, int64_t archive,
-                                        int64_t objects, int64_t libraries);
+                                        int64_t objects, int64_t libraries, int64_t paths);
 int64_t keel_host_finish_project_build(int64_t project, int64_t index, const char* output);
 const char* keel_host_native_link_args(int64_t project);
 

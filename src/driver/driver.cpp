@@ -3662,9 +3662,9 @@ extern "C" int64_t keel_host_create_output_directory(const char* path) {
 
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_compile_build_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                           const char*, int64_t, const char*, int64_t);
+                                                           const char*, int64_t, const char*, int64_t, int64_t);
 extern "C" const char* keel_missing_stage1_compile_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                              const char*, int64_t, const char*, int64_t) { return nullptr; }
+                                                              const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
 #pragma comment(linker, "/alternatename:keel_stage1_compile_build_artifact_ex=keel_missing_stage1_compile_artifact_ex")
 extern "C" const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t);
 extern "C" const char* keel_missing_stage1_compile_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
@@ -3672,12 +3672,20 @@ extern "C" const char* keel_missing_stage1_compile_artifact(const char*, int64_t
 #else
 extern "C" __attribute__((weak))
 const char* keel_stage1_compile_build_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                 const char*, int64_t, const char*, int64_t) { return nullptr; }
+                                                 const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
 extern "C" __attribute__((weak))
 const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
 #endif
 
 namespace {
+
+std::vector<std::string> source_paths_from_vector(int64_t paths) {
+    std::vector<std::string> sources;
+    const auto count = keel_svec_len(paths);
+    sources.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) sources.emplace_back(keel_svec_get(paths, i));
+    return sources;
+}
 
 struct SourceOverlayView {
     keel_host_overlay_t view;
@@ -3726,8 +3734,10 @@ void compile_stage1_prerequisite(const HostProject& parent, const build::BuildSt
     const auto input = source.string();
     const SourceOverlayView overlay(project.overlay);
     const auto local = build::current_cache_zones().local_cache.generic_string();
+    int64_t paths = 0;
     const auto* kir = keel_stage1_compile_build_artifact_ex(input.c_str(), handle, artifact.target.c_str(), testing,
-        project.root.c_str(), project.x_dependency, local.c_str(), overlay.handle());
+        project.root.c_str(), project.x_dependency, local.c_str(), overlay.handle(), reinterpret_cast<uintptr_t>(&paths));
+    if (paths) project.loaded_paths = source_paths_from_vector(paths);
     if (!kir) kir = keel_stage1_compile_build_artifact(input.c_str(), handle, artifact.target.c_str(), testing);
     if (!kir || !*kir) throw std::runtime_error("failed to compile build prerequisite " + artifact.name);
     const auto inputs = resolve_native_inputs(parent.root, parent.native, project.loaded_paths, source, artifact.target,
@@ -4057,20 +4067,6 @@ extern "C" void keel_host_record_loaded_source(int64_t handle, const char* path)
     if (handle) host_project(handle).loaded_paths.emplace_back(path);
 }
 
-extern "C" int64_t keel_host_set_loaded_sources(int64_t handle, int64_t paths) {
-    if (!handle) return 0;
-    try {
-        std::vector<std::string> sources;
-        const auto count = keel_svec_len(paths);
-        sources.reserve(static_cast<size_t>(count));
-        for (int64_t i = 0; i < count; ++i) sources.emplace_back(keel_svec_get(paths, i));
-        host_project(handle).loaded_paths = std::move(sources);
-        return 1;
-    } catch (const std::exception&) {
-        return 0;
-    }
-}
-
 extern "C" int64_t keel_host_has_native_dependencies(int64_t handle) {
     return handle != 0 && !host_project(handle).native.dependency_lock_digests.empty();
 }
@@ -4080,7 +4076,7 @@ extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output
                                              int64_t verify_llvm, int64_t retain, int64_t artifact_kind,
                                              int64_t line_tables, int64_t release, const char* linkage,
                                              const char* linker, int64_t handle, int64_t index,
-                                             const char* global_cache) {
+                                             const char* global_cache, int64_t paths) {
     if (artifact_kind == 2) return keel_backend_archive_kir(kir, output, object, opt, libraries, verify_llvm);
     const bool shared = artifact_kind != 0;
     const auto mode = build::parse_linkage_mode(linkage);
@@ -4106,8 +4102,8 @@ extern "C" int64_t keel_host_link_native_kir(const char* kir, const char* output
             dependencies.sources.emplace(display, codegen::NativeDependencySource{manifest.name, digest->second});
         }
         if (!dependencies.sources.empty()) {
-            for (const auto& loaded : project.loaded_paths) {
-                const auto path = fs::path(loaded);
+            for (int64_t i = 0; i < keel_svec_len(paths); ++i) {
+                const auto path = fs::path(keel_svec_get(paths, i));
                 const auto relative = path.lexically_relative(project.root);
                 if (relative.empty() || *relative.begin() == "..") continue;
                 auto display = path.lexically_relative(entry_dir).generic_string();
@@ -4146,9 +4142,12 @@ extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, 
 
 extern "C" int64_t keel_host_prepare_native_inputs(int64_t handle, int64_t index, const char* target,
                                                     int64_t testing, const char* cache, int64_t archive,
-                                                    int64_t objects, int64_t libraries) {
+                                                    int64_t objects, int64_t libraries, int64_t paths) {
     try {
-        const auto inputs = resolve_host_native_inputs(host_project(handle), index, target, testing, cache);
+        const auto& project = host_project(handle);
+        const auto& entry = project.inputs.at(static_cast<size_t>(index));
+        const auto inputs = resolve_native_inputs(project.root, project.native, source_paths_from_vector(paths), entry.source,
+            target, testing != 0, *cache ? fs::path(cache) : frontend_root(), entry.step);
         const auto copy_paths = [](int64_t vector, const auto& paths) {
             for (const auto& path : paths) {
                 if (keel_svec_push(vector, path.c_str()) < 0) throw std::bad_alloc();
@@ -4389,9 +4388,9 @@ extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t sour
 
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*, const char*,
-                                                       const char*, int64_t, const char*, int64_t, int64_t);
+                                                       const char*, int64_t, const char*, int64_t, int64_t, int64_t);
 extern "C" const char* keel_missing_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*,
-                                                               const char*, const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
+                                                               const char*, const char*, int64_t, const char*, int64_t, int64_t, int64_t) { return nullptr; }
 #pragma comment(linker, "/alternatename:keel_stage1_analysis_document_ex=keel_missing_stage1_analysis_document_ex")
 extern "C" const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*);
 extern "C" const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*);
@@ -4403,7 +4402,7 @@ extern "C" const char* keel_missing_stage1_check_analysis(const char*, int64_t, 
 #else
 extern "C" __attribute__((weak))
 const char* keel_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*, const char*,
-                                            const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
+                                            const char*, int64_t, const char*, int64_t, int64_t, int64_t) { return nullptr; }
 extern "C" __attribute__((weak))
 const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*) {
     return nullptr;
@@ -4579,8 +4578,10 @@ private:
         const SourceOverlayView overlay(host.overlay);
         const SourceOverlayView worker(host.analysis_sources->overlays);
         const auto local = build::current_cache_zones().local_cache.generic_string();
+        int64_t paths = 0;
         const auto* result = keel_stage1_analysis_document_ex(entry.c_str(), project, target.c_str(),
-            filter.c_str(), path, host.root.c_str(), host.x_dependency, local.c_str(), overlay.handle(), worker.handle());
+            filter.c_str(), path, host.root.c_str(), host.x_dependency, local.c_str(), overlay.handle(), worker.handle(), reinterpret_cast<uintptr_t>(&paths));
+        if (paths) host_project(project).loaded_paths = source_paths_from_vector(paths);
         if (!result) result = keel_stage1_analysis_document(entry.c_str(), project, target.c_str(), filter.c_str(), path);
         if (result) {
             if (!std::string_view(result).starts_with("{\"schema\":\"keel.analysis.v1\",")) return result;
