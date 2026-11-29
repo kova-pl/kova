@@ -104,7 +104,18 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
 
     cleanup = work / "cleanup.kova"
     cleanup.write_text(
+        'fn input(ok: bool) -> Result[i64, i64] {\n'
+        '    if ok { return Ok(42) }\n'
+        '    return Err(7)\n'
+        '}\n'
+        'fn forward(ok: bool) -> Result[i64, i64] {\n'
+        '    defer println("outer")\n'
+        '    let value = if true { defer println("inner"); try input(ok) } else { 0 }\n'
+        '    return Ok(value)\n'
+        '}\n'
         'fn main() -> i64 {\n'
+        '    if let Err(code) = forward(false) { print_i64(code) }\n'
+        '    if let Ok(value) = forward(true) { print_i64(value) }\n'
         '    let mut i = 0\n'
         '    defer print_i64(i)\n'
         '    defer { defer println("nested"); println("return"); i = 9 }\n'
@@ -126,7 +137,9 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
                  f"--linker={linker}", "--emit-llvm", "--verify-llvm", cwd=work)
         if linker == "stage1":
             assert 'source_filename = "module.kova"' in ir
-        assert run(output, cwd=work, status=5) == "1\n2\n3\n3\nreturn\nnested\n9\n"
+        assert run(output, cwd=work, status=5) == (
+            "inner\nouter\n7\ninner\nouter\n42\n1\n2\n3\n3\nreturn\nnested\n9\n"
+        )
 
     slices = work / "slices.kova"
     slices.write_text(
