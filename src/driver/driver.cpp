@@ -3785,6 +3785,19 @@ extern "C" void keel_host_finalize_project(int64_t handle) {
     keel_host_close_project(handle);
 }
 
+extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char* command, const char* target,
+    int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
+    int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout, int64_t context,
+    int64_t (*visit)(int64_t, int64_t)) {
+    const auto handle = keel_host_resolve_project_snapshot(input, command, target, system_libs, eject, help,
+        definitions, cache, fields, inputs, root, directory, layout);
+    struct ProjectScope {
+        int64_t handle;
+        ~ProjectScope() { if (handle) keel_host_finalize_project(handle); }
+    } project{handle};
+    return visit(context, handle);
+}
+
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t, const char*, int64_t);
 extern "C" const char* keel_missing_split_source_verifier_ex(const char*, int64_t, const char*, const char*, int64_t, const char*, int64_t) {

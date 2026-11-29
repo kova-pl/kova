@@ -109,13 +109,21 @@ fn analysis_worker_check(data: BuildData, request: i64) -> String {
 
     let target = build_field_text(data, request, "target")
     let opts = CliOptions { ..default_cli_options(0), input: entry, target: target }
-    let resolved = resolve_compiler_project("check", opts, root)
-    if resolved.source.handle == 0 { return analysis_worker_error(resolved.error) }
-    defer { unsafe { keel_host_finalize_project(resolved.source.handle) } }
-    let project = SourceProject { ..resolved.source, overlay_index: index, overlay_text: sources }
     let name_filter = build_field_text(data, request, "filter")
     let filter = if contracts_value == "true" { "@referenced-contracts:" ++ name_filter } else { name_filter }
-    let document = compiler_analysis_document(entry, project, target, filter, if output == "" { entry } else { output })
+    let path = if output == "" { entry } else { output }
+    let response = svec_new()
+    let status = with_compiler_project("check", opts, root, |resolved: CompilerProject| -> i64 {
+        if resolved.source.handle == 0 {
+            let _error = svec_push(response, analysis_worker_error(resolved.error))
+            return 1
+        }
+        let project = SourceProject { ..resolved.source, overlay_index: index, overlay_text: sources }
+        let _document = svec_push(response, compiler_analysis_document(entry, project, target, filter, path))
+        return 0
+    })
+    let document = svec_get(response, 0)
+    if status != 0 { return document }
     if !str_starts_with(document, "{\"schema\":\"keel.analysis.v1\",") { return analysis_worker_diagnostics(document) }
 
     let mut payload = ""

@@ -128,6 +128,13 @@ int64_t keel_host_resolve_project_snapshot(const char* input, const char* comman
                                           const char* definitions, const char* cache,
                                           int64_t fields, int64_t inputs, const char* root,
                                           int64_t directory, int64_t layout);
+/* Visit synchronously with a borrowed project handle, or zero on discovery failure. */
+int64_t keel_host_with_project_snapshot(const char* input, const char* command, const char* target,
+                                       int64_t system_libs, int64_t eject, int64_t help,
+                                       const char* definitions, const char* cache,
+                                       int64_t fields, int64_t inputs, const char* root,
+                                       int64_t directory, int64_t layout, int64_t context,
+                                       int64_t (*visit)(int64_t context, int64_t project));
 void keel_host_close_project(int64_t project);
 /* End the frontend cache session belonging to this project and close it. */
 void keel_host_finalize_project(int64_t project);
