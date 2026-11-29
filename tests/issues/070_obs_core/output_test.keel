@@ -1,0 +1,462 @@
+package issue070_output
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.output.{
+    BinaryLayout, BufferSink, HumanLayout, JsonLayout, LogErr, LogLayout, LogRecord,
+    LogSink, LogSinkErr, LogfmtLayout, StreamSink,
+}
+import std.obs.logging.types.{LogLevel, LogValue}
+import std.text.{byte_at, byte_len}
+
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+struct RecordingSink {
+    buffer: Bytes,
+    writes: Vec[i64],
+    fail: bool,
+}
+
+fn new_recording_sink(fail: bool) -> Result[RecordingSink, LogSinkErr] {
+    let buffer = match Bytes.with_capacity(64) {
+        Ok(value) => value,
+        Err(_) => { return Err(LogSinkErr.OutOfMemory) },
+    }
+    let writes = Vec[i64].with_capacity(1)
+    writes.push(0)
+    return Ok(RecordingSink {
+        buffer: buffer,
+        writes: writes,
+        fail: fail,
+    })
+}
+
+impl RecordingSink {
+    fn write_count(self) -> i64 {
+        if self.writes.len() == 1 {
+            return self.writes.index_get(0)
+        }
+        return 0
+    }
+
+    fn text(self) -> String {
+        return self.buffer.to_str() catch |_| { "" }
+    }
+
+    fn destroy(self) -> void {
+        let buffer = self.buffer
+        let writes = self.writes
+        buffer.destroy()
+        writes.destroy()
+    }
+}
+
+impl LogSink for RecordingSink {
+    pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        let count = self.write_count()
+        let _ = self.writes.set(0, count + 1)
+        if self.fail {
+            return Err(LogSinkErr.Closed)
+        }
+        return match self.buffer.append_bytes(frame) {
+            Ok(_) => Ok(void),
+            Err(_) => Err(LogSinkErr.OutOfMemory),
+        }
+    }
+}
+
+fn sample_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("n", LogValue.Int(42)), true)
+    assert_eq(fields.set("ok", LogValue.Bool(true)), true)
+    assert_eq(fields.set("text", LogValue.Text("a b")), true)
+    return fields
+}
+
+fn sample_record(fields: LogFields) -> LogRecord {
+    return LogRecord.create(LogLevel.Info, "api", 7 as u32, "hi", fields)
+}
+
+fn render_json(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = JsonLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_human(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = HumanLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_logfmt(record: LogRecord) -> String {
+    let sink = BufferSink.create() catch |_| { return "" }
+    defer sink.destroy()
+    let layout = LogfmtLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    return sink.text() catch |_| { "" }
+}
+
+fn render_binary(record: LogRecord) -> Result[Bytes, LogErr] {
+    let sink = BufferSink.create() catch |_| { return Err(LogErr.OutOfMemory) }
+    let layout = BinaryLayout.create()
+    match layout.write_record(record, sink) {
+        Ok(_) => {},
+        Err(error) => {
+            sink.destroy()
+            return Err(error)
+        },
+    }
+    let frame = match sink.bytes().slice_owned(0, sink.len()) {
+        Ok(value) => value,
+        Err(_) => {
+            sink.destroy()
+            return Err(LogErr.OutOfMemory)
+        },
+    }
+    sink.destroy()
+    return Ok(frame)
+}
+
+fn frame_u32(frame: Bytes, offset: i64) -> i64 {
+    let first = frame.at(offset) orelse { return -1 }
+    let second = frame.at(offset + 1) orelse { return -1 }
+    let third = frame.at(offset + 2) orelse { return -1 }
+    let fourth = frame.at(offset + 3) orelse { return -1 }
+    return (first as i64) | ((second as i64) << 8) | ((third as i64) << 16) |
+        ((fourth as i64) << 24)
+}
+
+fn assert_frame(frame: Bytes, expected: [68]u8) -> void {
+    assert_eq(frame.len(), 68)
+    let mut index = 0
+    while index < 68 {
+        let actual = frame.at(index) orelse { 0 as u8 }
+        assert_eq(actual, expected[index])
+        index += 1
+    }
+}
+
+fn noop_write(frame: Bytes) -> Result[void, LogSinkErr] {
+    let _ = frame
+    return Ok(void)
+}
+
+fn rejected_write(frame: Bytes) -> Result[void, LogSinkErr] {
+    let _ = frame
+    return Err(LogSinkErr.WriteFailed)
+}
+
+test "all text layouts exact" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    assert_eq(render_json(record),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"hi\",\"fields\":{\"n\":42,\"ok\":true,\"text\":\"a b\"}}\n")
+    assert_eq(render_human(record), "INFO api#7 msg=\"hi\" n=42 ok=true text=\"a b\"\n")
+    assert_eq(render_logfmt(record),
+        "level=info target=\"api\" callsite=7 msg=\"hi\" n=42 ok=true text=\"a b\"\n")
+}
+
+test "escaping is layout specific" {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("text", LogValue.Text("q\"\\")), true)
+    let record = LogRecord.create(LogLevel.Warn, "api\"x", 9 as u32, "a\nb", fields)
+    assert_eq(render_json(record),
+        "{\"level\":\"warn\",\"target\":\"api\\\"x\",\"callsite_id\":9,\"msg\":\"a\\u000ab\",\"fields\":{\"text\":\"q\\\"\\\\\"}}\n")
+    assert_eq(render_human(record), "WARN api\"x#9 msg=\"a\\nb\" text=\"q\\\"\\\\\"\n")
+    assert_eq(render_logfmt(record),
+        "level=warn target=\"api\\\"x\" callsite=9 msg=\"a\\nb\" text=\"q\\\"\\\\\"\n")
+}
+
+test "human layout escapes control characters in keys and target" {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("bad\nkey", LogValue.Int(1)), true)
+    assert_eq(fields.set("bad\rkey", LogValue.Int(2)), true)
+    let record = LogRecord.create(LogLevel.Info, "bad\ntarget", 7 as u32, "hi", fields)
+    assert_eq(render_human(record),
+        "INFO \"bad\\ntarget\"#7 msg=\"hi\" \"bad\\nkey\"=1 \"bad\\rkey\"=2\n")
+}
+
+fn byte_text(first: u8, second: u8, third: u8, size: i64) -> String {
+    let buffer = Bytes.with_capacity(size) catch |_| { return "" }
+    defer buffer.destroy()
+    match buffer.push_byte(first) {
+        Ok(_) => {},
+        Err(_) => { return "" },
+    }
+    if size > 1 {
+        match buffer.push_byte(second) {
+            Ok(_) => {},
+            Err(_) => { return "" },
+        }
+    }
+    if size > 2 {
+        match buffer.push_byte(third) {
+            Ok(_) => {},
+            Err(_) => { return "" },
+        }
+    }
+    return buffer.to_str() catch |_| { "" }
+}
+
+fn is_hex_digit(byte: i64) -> bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+}
+
+// Check that every \x and \u escape carries all of its hex digits.
+fn escapes_are_complete(text: String) -> bool {
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        if byte_at(text, index) == 92 && index + 1 < size {
+            let marker = byte_at(text, index + 1)
+            if marker == 120 {
+                if index + 3 >= size {
+                    return false
+                }
+                if !is_hex_digit(byte_at(text, index + 2)) ||
+                    !is_hex_digit(byte_at(text, index + 3)) {
+                    return false
+                }
+                index += 4
+                continue
+            }
+            if marker == 117 {
+                if index + 5 >= size {
+                    return false
+                }
+                let mut offset = 2
+                while offset < 6 {
+                    if !is_hex_digit(byte_at(text, index + offset)) {
+                        return false
+                    }
+                    offset += 1
+                }
+                index += 6
+                continue
+            }
+        }
+        index += 1
+    }
+    return true
+}
+
+// Advance the one-shot allocation failure across the render until it succeeds,
+// then require that the emitted frame contains no truncated escape.
+fn oom_render_is_complete(layout: dyn LogLayout, record: LogRecord, sink: BufferSink) -> bool {
+    let mut fail_after = 0
+    while fail_after < 64 {
+        sink.clear()
+        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        let result = layout.write_record(record, sink)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match result {
+            Ok(_) => { return escapes_are_complete(sink.text() catch |_| { "" }) },
+            Err(_) => {},
+        }
+        fail_after += 1
+    }
+    return false
+}
+
+test "human layout escapes unicode line separators in keys and target" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set(nel ++ "key", LogValue.Int(1)), true)
+    assert_eq(fields.set(line_separator ++ "key", LogValue.Int(2)), true)
+    assert_eq(fields.set(paragraph_separator ++ "key", LogValue.Int(3)), true)
+    let record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ line_separator ++ paragraph_separator ++ "target",
+        7 as u32, "hi", fields)
+    assert_eq(render_human(record),
+        "INFO \"bad\\xc2\\x85\\xe2\\x80\\xa8\\xe2\\x80\\xa9target\"#7 msg=\"hi\" " ++
+        "\"\\xc2\\x85key\"=1 \"\\xe2\\x80\\xa8key\"=2 \"\\xe2\\x80\\xa9key\"=3\n")
+}
+
+test "allocation failure never truncates hex escapes" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let sink = BufferSink.create() catch |_| { return }
+    defer sink.destroy()
+
+    let human_record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ "target", 7 as u32, "hi", LogFields.empty())
+    assert_msg(oom_render_is_complete(HumanLayout.create(), human_record, sink),
+        "human layout emitted a truncated hex escape after allocation failure")
+
+    let json_record = LogRecord.create(LogLevel.Info,
+        "bad\ntarget", 7 as u32, "hi", LogFields.empty())
+    assert_msg(oom_render_is_complete(JsonLayout.create(), json_record, sink),
+        "json layout emitted a truncated unicode escape after allocation failure")
+}
+
+test "logfmt escapes unicode line separators in target" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    let record = LogRecord.create(LogLevel.Info,
+        "bad" ++ nel ++ line_separator ++ paragraph_separator ++ "target",
+        7 as u32, "hi", LogFields.empty())
+    assert_eq(render_logfmt(record),
+        "level=info target=\"bad\\xc2\\x85\\xe2\\x80\\xa8\\xe2\\x80\\xa9target\" callsite=7 msg=\"hi\"\n")
+}
+
+fn logfmt_key_status(key: String) -> i64 {
+    let mut fields = LogFields.empty()
+    if !fields.set(key, LogValue.Int(1)) {
+        return 0
+    }
+    let record = LogRecord.create(LogLevel.Info, "api", 7 as u32, "hi", fields)
+    let sink = BufferSink.create() catch |_| { return 0 }
+    defer sink.destroy()
+    let layout = LogfmtLayout.create()
+    return match layout.write_record(record, sink) {
+        Err(LogErr.InvalidFieldKey) => if sink.len() == 0 { 1 } else { 0 },
+        Ok(_) => if sink.len() > 0 { 2 } else { 0 },
+        Err(_) => 0,
+    }
+}
+
+test "logfmt rejects unsafe field keys before framing" {
+    assert_eq(logfmt_key_status("bad\nkey"), 1)
+    assert_eq(logfmt_key_status("bad key"), 1)
+    assert_eq(logfmt_key_status("bad\tkey"), 1)
+    assert_eq(logfmt_key_status("bad=key"), 1)
+    assert_eq(logfmt_key_status("bad\"key"), 1)
+    assert_eq(logfmt_key_status(""), 1)
+    assert_eq(logfmt_key_status("good-key_1"), 2)
+}
+
+test "logfmt rejects unicode line separators in field keys" {
+    let nel = byte_text(194 as u8, 133 as u8, 0 as u8, 2)
+    let line_separator = byte_text(226 as u8, 128 as u8, 168 as u8, 3)
+    let paragraph_separator = byte_text(226 as u8, 128 as u8, 169 as u8, 3)
+    assert_eq(logfmt_key_status(nel ++ "key"), 1)
+    assert_eq(logfmt_key_status(line_separator ++ "key"), 1)
+    assert_eq(logfmt_key_status(paragraph_separator ++ "key"), 1)
+}
+
+test "sink failures propagate" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    let failing = new_recording_sink(true) catch |_| { return }
+    defer failing.destroy()
+    let layout = JsonLayout.create()
+    match layout.write_record(record, failing) {
+        Err(LogErr.Sink(LogSinkErr.Closed)) => {},
+        _ => assert_msg(false, "sink failure must propagate"),
+    }
+    assert_eq(failing.write_count(), 1)
+
+    let stream_failure = StreamSink.create(rejected_write)
+    match layout.write_record(record, stream_failure) {
+        Err(LogErr.Sink(LogSinkErr.WriteFailed)) => {},
+        _ => assert_msg(false, "stream sink failure must propagate"),
+    }
+}
+
+test "stream sink delegates successfully" {
+    let fields = sample_fields()
+    let record = sample_record(fields)
+    let sink = StreamSink.create(noop_write)
+    let layout = LogfmtLayout.create()
+    assert_eq(match layout.write_record(record, sink) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+}
+
+test "recording sink is fixture-owned" {
+    let sink = new_recording_sink(false) catch |_| { return }
+    defer sink.destroy()
+    let first = Bytes.from_str("a") catch |_| { return }
+    defer first.destroy()
+    let second = Bytes.from_str("b") catch |_| { return }
+    defer second.destroy()
+    assert_eq(match sink.write(first) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(match sink.write(second) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(sink.write_count(), 2)
+    assert_eq(sink.text(), "ab")
+}
+
+test "buffer sink keeps allocation and text failures distinct" {
+    let sink = BufferSink.create() catch |_| { return }
+    defer sink.destroy()
+    let invalid = Bytes.with_capacity(1) catch |_| { return }
+    defer invalid.destroy()
+    assert_eq(match invalid.push_byte(255 as u8) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    assert_eq(match sink.write(invalid) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    match sink.text() {
+        Err(LogSinkErr.InvalidText) => {},
+        _ => assert_msg(false, "invalid UTF-8 must map to InvalidText"),
+    }
+
+    sink.clear()
+    let valid = Bytes.from_str("ok") catch |_| { return }
+    defer valid.destroy()
+    assert_eq(match sink.write(valid) {
+        Ok(_) => true,
+        Err(_) => false,
+    }, true)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let result = sink.text()
+    unsafe { keel_rt_audit_oom_disarm() }
+    match result {
+        Err(LogSinkErr.OutOfMemory) => {},
+        Err(LogSinkErr.InvalidText) => assert_msg(false, "allocation failure reported as invalid text"),
+        _ => assert_msg(false, "allocation failure must propagate"),
+    }
+}
+
+test "binary frame is exact and little endian" {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("n", LogValue.Int(42)), true)
+    assert_eq(fields.set("ok", LogValue.Bool(true)), true)
+    assert_eq(fields.set("text", LogValue.Text("x")), true)
+    let record = sample_record(fields)
+    let frame = render_binary(record) catch |_| {
+        assert_msg(false, "binary layout failed")
+        return
+    }
+    defer frame.destroy()
+    let expected: [68]u8 = [
+        75, 76, 79, 71, 1, 0, 0, 0, 56, 0, 0, 0,
+        1, 7, 0, 0, 0, 3, 0, 0, 0, 97, 112, 105,
+        2, 0, 0, 0, 104, 105, 3, 0,
+        1, 0, 0, 0, 110, 2, 42, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 111, 107, 3, 1,
+        4, 0, 0, 0, 116, 101, 120, 116, 1, 1, 0, 0, 0, 120,
+    ]
+    assert_frame(frame, expected)
+    assert_eq(frame_u32(frame, 8), 56)
+    assert_eq(frame_u32(frame, 13), 7)
+    assert_eq(frame_u32(frame, 63), 1)
+}

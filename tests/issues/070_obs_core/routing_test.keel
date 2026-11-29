@@ -1,0 +1,109 @@
+package issue070_routing
+
+import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter, RoutingErr}
+import std.obs.logging.types.{LogLevel}
+
+fn register_known(mut registry: CallsiteRegistry) -> bool {
+    match registry.register(Callsite.create(7), "api.orders") {
+        Ok(_) => {},
+        Err(_) => { return false },
+    }
+    match registry.register(Callsite.create(9), "api.orders") {
+        Ok(_) => {},
+        Err(_) => { return false },
+    }
+    match registry.register(Callsite.create(11), "worker") {
+        Ok(_) => {},
+        Err(_) => { return false },
+    }
+    return true
+}
+
+test "callsite descriptor is one u32" {
+    assert_eq(sizeof[Callsite](), 4)
+    let callsite = Callsite.create(42)
+    assert_eq(callsite.raw(), 42 as u32)
+}
+
+test "registry shares targets and rejects duplicate ids" {
+    let mut registry = CallsiteRegistry.create()
+    defer registry.destroy()
+    assert_eq(register_known(mut registry), true)
+    assert_eq(registry.len(), 3)
+    assert_eq(registry.target_count(), 2)
+    assert_eq(registry.lookup_count(), 0)
+
+    match registry.register(Callsite.create(0), "invalid") {
+        Err(RoutingErr.InvalidId) => {},
+        _ => assert_msg(false, "zero callsite id must be rejected"),
+    }
+    match registry.register(Callsite.create(7), "duplicate") {
+        Err(RoutingErr.DuplicateId) => {},
+        _ => assert_msg(false, "duplicate callsite id must be rejected"),
+    }
+    assert_eq(registry.len(), 3)
+}
+
+test "unknown ids are denied" {
+    let mut registry = CallsiteRegistry.create()
+    defer registry.destroy()
+    assert_eq(register_known(mut registry), true)
+    match registry.lookup(Callsite.create(7)) {
+        Some(target) => assert_eq(target, "api.orders"),
+        None => assert_msg(false, "known callsite must resolve"),
+    }
+    assert_eq(registry.lookup_count(), 1)
+    assert_eq(registry.lookup(Callsite.create(99)).is_none(), true)
+    assert_eq(registry.lookup_count(), 2)
+
+    let filter = LogFilter.create(LogLevel.Info)
+    defer filter.destroy()
+    assert_eq(filter.enabled(LogLevel.Info, mut registry, Callsite.create(99)), false)
+    assert_eq(registry.lookup_count(), 3)
+}
+
+test "level gate skips registry lookup" {
+    let mut registry = CallsiteRegistry.create()
+    defer registry.destroy()
+    assert_eq(register_known(mut registry), true)
+    let filter = LogFilter.create(LogLevel.Warn)
+    defer filter.destroy()
+
+    assert_eq(filter.enabled(LogLevel.Debug, mut registry, Callsite.create(7)), false)
+    assert_eq(filter.enabled(LogLevel.Info, mut registry, Callsite.create(7)), false)
+    assert_eq(registry.lookup_count(), 0)
+
+    assert_eq(filter.enabled(LogLevel.Warn, mut registry, Callsite.create(7)), true)
+    assert_eq(registry.lookup_count(), 1)
+}
+
+test "longest target rule wins" {
+    let mut registry = CallsiteRegistry.create()
+    defer registry.destroy()
+    assert_eq(register_known(mut registry), true)
+    match registry.register(Callsite.create(12), "api.metrics") {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "metrics callsite registration failed"),
+    }
+
+    let filter = LogFilter.create(LogLevel.Info)
+        .allow_target("api", LogLevel.Warn)
+        .allow_target("api.orders", LogLevel.Error)
+        .allow_target("worker", LogLevel.Debug)
+    defer filter.destroy()
+
+    assert_eq(filter.enabled(LogLevel.Warn, mut registry, Callsite.create(7)), false)
+    assert_eq(filter.enabled(LogLevel.Error, mut registry, Callsite.create(7)), true)
+    assert_eq(filter.enabled(LogLevel.Info, mut registry, Callsite.create(12)), false)
+    assert_eq(filter.enabled(LogLevel.Warn, mut registry, Callsite.create(12)), true)
+    assert_eq(filter.enabled(LogLevel.Info, mut registry, Callsite.create(11)), true)
+}
+
+test "pre-resolved target filtering" {
+    let filter = LogFilter.create(LogLevel.Info).allow_target("noisy", LogLevel.Error)
+    defer filter.destroy()
+    assert_eq(filter.enabled_for(LogLevel.Info, Some("quiet")), true)
+    assert_eq(filter.enabled_for(LogLevel.Info, Some("noisy.path")), false)
+    assert_eq(filter.enabled_for(LogLevel.Error, Some("noisy.path")), true)
+    assert_eq(filter.enabled_for(LogLevel.Info, None), false)
+}

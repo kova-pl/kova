@@ -1,0 +1,330 @@
+package issue070_logger
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.obs.logging.fields.{LogFields}
+import std.obs.logging.logger.{
+    LOG_CONTEXT, LogContext, LogContextSource, Logger, LoggerErr,
+}
+import std.obs.logging.output.{
+    JsonLayout, LogSink, LogSinkErr,
+}
+import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
+import std.obs.logging.types.{LogLevel, LogValue}
+import std.text.{contains}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+struct CountingSink {
+    buffer: Bytes,
+    writes: Vec[i64],
+}
+
+fn new_counting_sink() -> Result[CountingSink, LogSinkErr] {
+    let buffer = match Bytes.with_capacity(512) {
+        Ok(value) => value,
+        Err(_) => { return Err(LogSinkErr.OutOfMemory) },
+    }
+    let writes = Vec[i64].with_capacity(1)
+    writes.push(0)
+    return Ok(CountingSink { buffer: buffer, writes: writes })
+}
+
+impl CountingSink {
+    fn write_count(self) -> i64 {
+        return self.writes.index_get(0)
+    }
+
+    fn text(self) -> String {
+        return self.buffer.to_str() catch |_| { "" }
+    }
+
+    fn clear(self) -> void {
+        self.buffer.clear()
+    }
+
+    fn destroy(self) -> void {
+        let buffer = self.buffer
+        let writes = self.writes
+        buffer.destroy()
+        writes.destroy()
+    }
+}
+
+impl LogSink for CountingSink {
+    pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        let count = self.write_count()
+        let _ = self.writes.set(0, count + 1)
+        return match self.buffer.append_bytes(frame) {
+            Ok(_) => Ok(void),
+            Err(_) => Err(LogSinkErr.OutOfMemory),
+        }
+    }
+}
+
+struct CountingSource {
+    reads: Vec[i64],
+    context: Option[LogContext],
+}
+
+fn new_counting_source(value: Option[LogContext]) -> CountingSource {
+    let reads = Vec[i64].with_capacity(1)
+    reads.push(0)
+    return CountingSource { reads: reads, context: value }
+}
+
+impl CountingSource {
+    fn read_count(self) -> i64 {
+        return self.reads.index_get(0)
+    }
+
+    fn destroy(self) -> void {
+        self.reads.destroy()
+    }
+}
+
+impl LogContextSource for CountingSource {
+    pub fn current(self) -> Option[LogContext] {
+        let count = self.reads.index_get(0)
+        let _ = self.reads.set(0, count + 1)
+        return self.context
+    }
+}
+
+fn new_logger(minimum: LogLevel, sink: CountingSink) -> Logger {
+    let mut registry = CallsiteRegistry.create()
+    match registry.register(Callsite.create(7), "api") {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "api callsite registration failed"),
+    }
+    match registry.register(Callsite.create(8), "worker") {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "worker callsite registration failed"),
+    }
+    let filter = LogFilter.create(minimum)
+    let layout = JsonLayout.create()
+    return Logger.create(filter, registry, layout, sink)
+}
+
+fn one_field() -> LogFields {
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("n", LogValue.Int(1)), true)
+    return fields
+}
+
+fn distinct_key(index: i64) -> String {
+    return "field-" ++ fmt_i64(index)
+}
+
+fn spilled_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    let mut index = 0
+    while index < 9 {
+        assert_eq(fields.set(distinct_key(index), LogValue.Int(index)), true)
+        index += 1
+    }
+    return fields
+}
+
+fn eight_inline_fields() -> LogFields {
+    let mut fields = LogFields.empty()
+    let mut index = 0
+    while index < 8 {
+        assert_eq(fields.set_inline(distinct_key(index), LogValue.Int(index)), true)
+        index += 1
+    }
+    return fields
+}
+
+fn emit_ok(logger: Logger, level: LogLevel, callsite: Callsite,
+    message: String, fields: LogFields) -> void {
+    let mut state = logger
+    match state.emit_enabled(level, callsite, message, fields) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "enabled emit failed"),
+    }
+}
+
+test "disabled path avoids evaluation lookup and context" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(None)
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Warn, sink).with_context_source(source)
+    defer logger.destroy()
+
+    let mut evaluated = 0
+    if logger.enabled(LogLevel.Info, Callsite.create(7)) {
+        evaluated += 1
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "expensive", one_field())
+    }
+    assert_eq(evaluated, 0)
+    assert_eq(sink.write_count(), 0)
+    assert_eq(source.read_count(), 0)
+    assert_eq(logger.lookup_count(), 0)
+}
+
+test "context is read once and missing fields are appended" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("trace-1", "span-1")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    match logger.emit_enabled(LogLevel.Info, Callsite.create(7), "hello", one_field()) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "enabled emit failed"),
+    }
+    assert_eq(source.read_count(), 1)
+    assert_eq(sink.write_count(), 1)
+    assert_eq(sink.text(),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"hello\",\"fields\":{\"n\":1,\"trace_id\":\"trace-1\",\"span_id\":\"span-1\"}}\n")
+}
+
+test "partial context appends only the present correlation field" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("trace-only", "")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(7), "partial", one_field())
+    assert_eq(sink.text(),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"partial\",\"fields\":{\"n\":1,\"trace_id\":\"trace-only\"}}\n")
+}
+
+test "explicit correlation fields win" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("ambient", "ambient-span")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+
+    let mut fields = LogFields.empty()
+    assert_eq(fields.set("trace_id", LogValue.Text("explicit")), true)
+    assert_eq(fields.set("n", LogValue.Int(2)), true)
+    assert_eq(fields.set("span_id", LogValue.Text("explicit-span")), true)
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(7), "explicit", fields)
+    assert_eq(source.read_count(), 1)
+    assert_eq(sink.text(),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"explicit\",\"fields\":{\"trace_id\":\"explicit\",\"n\":2,\"span_id\":\"explicit-span\"}}\n")
+}
+
+test "scoped ambient context nests restores and disappears" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink)
+    defer logger.destroy()
+
+    with (LOG_CONTEXT: LogContext.create("outer", "outer-span")) {
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "outer", one_field())
+        let outer = sink.text()
+        assert_eq(outer,
+            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"outer\",\"fields\":{\"n\":1,\"trace_id\":\"outer\",\"span_id\":\"outer-span\"}}\n")
+        sink.clear()
+
+        with (LOG_CONTEXT: LogContext.create("inner", "inner-span")) {
+            assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+            emit_ok(logger, LogLevel.Info, Callsite.create(7), "inner", one_field())
+            assert_eq(sink.text(),
+                "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"inner\",\"fields\":{\"n\":1,\"trace_id\":\"inner\",\"span_id\":\"inner-span\"}}\n")
+        }
+        sink.clear()
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "restored", one_field())
+        assert_eq(sink.text(),
+            "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"restored\",\"fields\":{\"n\":1,\"trace_id\":\"outer\",\"span_id\":\"outer-span\"}}\n")
+    }
+    sink.clear()
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(7), "absent", one_field())
+    assert_eq(sink.text(),
+        "{\"level\":\"info\",\"target\":\"api\",\"callsite_id\":7,\"msg\":\"absent\",\"fields\":{\"n\":1}}\n")
+}
+
+test "provider hook and unknown callsites" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("hooked", "span")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+
+    match logger.emit_enabled(LogLevel.Info, Callsite.create(99), "missing", one_field()) {
+        Err(LoggerErr.UnknownCallsite) => {},
+        _ => assert_msg(false, "unknown callsite must be denied"),
+    }
+    assert_eq(source.read_count(), 0)
+    assert_eq(sink.write_count(), 0)
+
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(8)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(8), "hooked", one_field())
+    assert_eq(source.read_count(), 1)
+    assert_eq(sink.text(),
+        "{\"level\":\"info\",\"target\":\"worker\",\"callsite_id\":8,\"msg\":\"hooked\",\"fields\":{\"n\":1,\"trace_id\":\"hooked\",\"span_id\":\"span\"}}\n")
+}
+
+test "reused spilled fields keep per-context correlation" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink)
+    defer logger.destroy()
+    let mut fields = spilled_fields()
+    defer fields.destroy()
+    assert_eq(fields.len(), 9)
+
+    with (LOG_CONTEXT: LogContext.create("trace-a", "span-a")) {
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "first", fields)
+    }
+    let first = sink.text()
+    assert_eq(contains(first, "\"trace_id\":\"trace-a\""), true)
+    assert_eq(contains(first, "\"span_id\":\"span-a\""), true)
+    assert_eq(fields.len(), 9)
+    assert_eq(fields.get("trace_id").is_none(), true)
+    assert_eq(fields.get("span_id").is_none(), true)
+
+    sink.clear()
+    with (LOG_CONTEXT: LogContext.create("trace-b", "span-b")) {
+        assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+        emit_ok(logger, LogLevel.Info, Callsite.create(7), "second", fields)
+    }
+    let second = sink.text()
+    assert_eq(contains(second, "\"trace_id\":\"trace-b\""), true)
+    assert_eq(contains(second, "\"span_id\":\"span-b\""), true)
+    assert_eq(contains(second, "trace-a"), false)
+    assert_eq(contains(second, "span-a"), false)
+    assert_eq(fields.len(), 9)
+}
+
+test "eight inline fields emit without promotion or leak" {
+    let sink = new_counting_sink() catch |_| { return }
+    defer sink.destroy()
+    let source = new_counting_source(Some(LogContext.create("trace-spill", "span-spill")))
+    defer source.destroy()
+    let mut logger = new_logger(LogLevel.Info, sink).with_context_source(source)
+    defer logger.destroy()
+    let mut fields = eight_inline_fields()
+    defer fields.destroy()
+    assert_eq(fields.len(), 8)
+    assert_eq(fields.has_spilled(), false)
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let live_bytes = unsafe { keel_rt_audit_live_bytes() }
+    assert_eq(logger.enabled(LogLevel.Info, Callsite.create(7)), true)
+    emit_ok(logger, LogLevel.Info, Callsite.create(7), "temporary", fields)
+    assert_eq(fields.has_spilled(), false)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
+    assert_eq(source.read_count(), 1)
+    assert_eq(sink.write_count(), 1)
+}

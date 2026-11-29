@@ -1,0 +1,603 @@
+//! Log record layouts and synchronous byte sinks.
+
+package std.obs.logging.output
+
+import std.bytes.{Bytes, BytesErr}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.obs.logging.fields.{LogFieldView, LogFields}
+import std.obs.logging.types.{LogLevel, LogValue, level_name, level_rank}
+import std.text.{byte_at, byte_len, is_valid_utf8}
+
+pub enum LogSinkErr {
+    Closed,
+    WriteFailed,
+    OutOfMemory,
+    InvalidText,
+}
+
+pub enum LogErr {
+    Sink(LogSinkErr),
+    InvalidFieldKey,
+    OutOfMemory,
+    PayloadTooLarge,
+}
+
+pub struct LogRecord {
+    pub level: LogLevel,
+    pub target: String,
+    pub callsite_id: u32,
+    pub message: String,
+    pub fields: LogFields,
+    overlay: LogFields,
+}
+
+impl LogRecord {
+    pub fn create(level: LogLevel, target: String, callsite_id: u32,
+        message: String, fields: LogFields) -> LogRecord {
+        return LogRecord {
+            level: level,
+            target: target,
+            callsite_id: callsite_id,
+            message: message,
+            fields: fields,
+            overlay: LogFields.empty(),
+        }
+    }
+
+    pub fn with_overlay(self, overlay: LogFields) -> LogRecord {
+        return LogRecord {
+            level: self.level,
+            target: self.target,
+            callsite_id: self.callsite_id,
+            message: self.message,
+            fields: self.fields,
+            overlay: overlay,
+        }
+    }
+
+    pub fn field_count(self) -> i64 {
+        return self.fields.len() + self.overlay.len()
+    }
+
+    pub fn field_at(self, position: i64) -> Option[LogFieldView] {
+        if position < 0 {
+            return None
+        }
+        let explicit = self.fields.len()
+        if position < explicit {
+            return self.fields.entry_at(position)
+        }
+        return self.overlay.entry_at(position - explicit)
+    }
+}
+
+// A sink borrows the completed frame for the duration of write. A sink that
+// retains bytes must copy them; a shared stream requires caller synchronization.
+pub trait LogSink {
+    fn write(self, frame: Bytes) -> Result[void, LogSinkErr]
+}
+
+pub trait LogLayout {
+    fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr]
+}
+
+pub type LogWriteFn = fn(Bytes) -> Result[void, LogSinkErr]
+
+pub struct BufferSink {
+    buffer: Bytes,
+}
+
+impl BufferSink {
+    pub fn create() -> Result[BufferSink, LogSinkErr] {
+        return match Bytes.with_capacity(256) {
+            Ok(buffer) => Ok(BufferSink { buffer: buffer }),
+            Err(_) => Err(LogSinkErr.OutOfMemory),
+        }
+    }
+
+    pub fn bytes(self) -> Bytes {
+        return self.buffer
+    }
+
+    pub fn len(self) -> i64 {
+        return self.buffer.len()
+    }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        return self.buffer.at(index)
+    }
+
+    pub fn text(self) -> Result[String, LogSinkErr] {
+        return match self.buffer.to_str() {
+            Ok(text) => Ok(text),
+            Err(BytesErr.OutOfMemory) => Err(LogSinkErr.OutOfMemory),
+            Err(_) => Err(LogSinkErr.InvalidText),
+        }
+    }
+
+    pub fn clear(self) -> void {
+        self.buffer.clear()
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}
+
+impl LogSink for BufferSink {
+    pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        return match self.buffer.append_bytes(frame) {
+            Ok(_) => Ok(void),
+            Err(_) => Err(LogSinkErr.OutOfMemory),
+        }
+    }
+}
+
+// StreamSink delegates to a caller-owned writer. The callback must finish
+// before returning and must copy the frame if it retains it.
+pub struct StreamSink {
+    writer: LogWriteFn,
+}
+
+impl StreamSink {
+    pub fn create(writer: LogWriteFn) -> StreamSink {
+        return StreamSink { writer: writer }
+    }
+}
+
+impl LogSink for StreamSink {
+    pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        return self.writer(frame)
+    }
+}
+
+fn push_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    return match buffer.append_str(text) {
+        Ok(_) => Ok(void),
+        Err(_) => Err(LogErr.OutOfMemory),
+    }
+}
+
+fn push_byte(buffer: Bytes, value: u8) -> Result[void, LogErr] {
+    return match buffer.push_byte(value) {
+        Ok(_) => Ok(void),
+        Err(_) => Err(LogErr.OutOfMemory),
+    }
+}
+
+fn push_payload_bytes(buffer: Bytes, payload: Bytes) -> Result[void, LogErr] {
+    return match buffer.append_bytes(payload) {
+        Ok(_) => Ok(void),
+        Err(_) => Err(LogErr.OutOfMemory),
+    }
+}
+
+fn stream_frame(buffer: Bytes, sink: dyn LogSink) -> Result[void, LogErr] {
+    return match sink.write(buffer) {
+        Ok(_) => Ok(void),
+        Err(error) => Err(LogErr.Sink(error)),
+    }
+}
+
+fn new_buffer(capacity: i64) -> Result[Bytes, LogErr] {
+    return match Bytes.with_capacity(capacity) {
+        Ok(buffer) => Ok(buffer),
+        Err(_) => Err(LogErr.OutOfMemory),
+    }
+}
+
+fn write_json_string(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    try push_byte(buffer, 34 as u8)
+    let size = byte_len(text)
+    let valid_utf8 = is_valid_utf8(text)
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        if byte == 34 || byte == 92 {
+            try push_byte(buffer, 92 as u8)
+            try push_byte(buffer, byte as u8)
+        } else if byte < 32 || (!valid_utf8 && byte >= 128) {
+            try push_text(buffer, "\\u00")
+            try write_hex_byte(buffer, byte)
+        } else {
+            try push_byte(buffer, byte as u8)
+        }
+        index += 1
+    }
+    try push_byte(buffer, 34 as u8)
+    return Ok(void)
+}
+
+fn hex_digit(byte: i64) -> u8 {
+    if byte < 10 {
+        return (48 + byte) as u8
+    }
+    return (87 + byte) as u8
+}
+
+fn write_hex_byte(buffer: Bytes, byte: i64) -> Result[void, LogErr] {
+    try push_byte(buffer, hex_digit((byte >> 4) & 15))
+    try push_byte(buffer, hex_digit(byte & 15))
+    return Ok(void)
+}
+
+fn write_escaped_byte(buffer: Bytes, byte: i64) -> Result[void, LogErr] {
+    try push_text(buffer, "\\x")
+    try write_hex_byte(buffer, byte)
+    return Ok(void)
+}
+
+// C1 controls (U+0080..U+009F) include NEL (U+0085); U+2028 and U+2029 are
+// the Unicode line and paragraph separators. Escape them so a text record
+// cannot split across physical lines.
+fn unicode_control_width(text: String, index: i64) -> i64 {
+    let first = byte_at(text, index)
+    if first == 194 {
+        let second = byte_at(text, index + 1)
+        if second >= 128 && second <= 159 {
+            return 2
+        }
+        return 0
+    }
+    if first == 226 {
+        let second = byte_at(text, index + 1)
+        if second == 128 {
+            let third = byte_at(text, index + 2)
+            if third == 168 || third == 169 {
+                return 3
+            }
+        }
+    }
+    return 0
+}
+
+fn write_quoted_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    try push_byte(buffer, 34 as u8)
+    let size = byte_len(text)
+    let valid_utf8 = is_valid_utf8(text)
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        let control_width = unicode_control_width(text, index)
+        if control_width > 0 {
+            let mut offset = 0
+            while offset < control_width {
+                try write_escaped_byte(buffer, byte_at(text, index + offset))
+                offset += 1
+            }
+            index += control_width
+        } else {
+            if byte == 34 {
+                try push_text(buffer, "\\\"")
+            } else if byte == 92 {
+                try push_text(buffer, "\\\\")
+            } else if byte == 10 {
+                try push_text(buffer, "\\n")
+            } else if byte == 13 {
+                try push_text(buffer, "\\r")
+            } else if byte == 9 {
+                try push_text(buffer, "\\t")
+            } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
+                try write_escaped_byte(buffer, byte)
+            } else {
+                try push_byte(buffer, byte as u8)
+            }
+            index += 1
+        }
+    }
+    try push_byte(buffer, 34 as u8)
+    return Ok(void)
+}
+
+fn write_json_value(buffer: Bytes, value: LogValue) -> Result[void, LogErr] {
+    return match value {
+        LogValue.Text(text) => write_json_string(buffer, text),
+        LogValue.Int(number) => push_text(buffer, fmt_i64(number)),
+        LogValue.Bool(flag) => push_text(buffer, if flag { "true" } else { "false" }),
+    }
+}
+
+fn write_logfmt_value(buffer: Bytes, value: LogValue) -> Result[void, LogErr] {
+    return match value {
+        LogValue.Text(text) => write_quoted_text(buffer, text),
+        LogValue.Int(number) => push_text(buffer, fmt_i64(number)),
+        LogValue.Bool(flag) => push_text(buffer, if flag { "true" } else { "false" }),
+    }
+}
+
+fn needs_quoted_token(text: String) -> bool {
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        if byte < 32 || byte == 127 || unicode_control_width(text, index) > 0 {
+            return true
+        }
+        index += 1
+    }
+    return !is_valid_utf8(text)
+}
+
+fn write_human_token(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    if needs_quoted_token(text) {
+        return write_quoted_text(buffer, text)
+    }
+    return push_text(buffer, text)
+}
+
+fn is_valid_logfmt_key(key: String) -> bool {
+    let size = byte_len(key)
+    if size == 0 || !is_valid_utf8(key) {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(key, index)
+        if byte <= 32 || byte == 34 || byte == 61 || byte == 127 ||
+            unicode_control_width(key, index) > 0 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn write_json_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    try push_text(buffer, "{\"level\":")
+    try write_json_string(buffer, level_name(record.level))
+    try push_text(buffer, ",\"target\":")
+    try write_json_string(buffer, record.target)
+    try push_text(buffer, ",\"callsite_id\":")
+    try push_text(buffer, fmt_u64(record.callsite_id as u64))
+    try push_text(buffer, ",\"msg\":")
+    try write_json_string(buffer, record.message)
+    try push_text(buffer, ",\"fields\":{")
+    let mut index = 0
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
+        if index != 0 {
+            try push_byte(buffer, 44 as u8)
+        }
+        try write_json_string(buffer, entry.key)
+        try push_byte(buffer, 58 as u8)
+        try write_json_value(buffer, entry.value)
+        index += 1
+    }
+    try push_text(buffer, "}}\n")
+    return Ok(void)
+}
+
+fn level_upper(level: LogLevel) -> String {
+    return match level {
+        LogLevel.Debug => "DEBUG",
+        LogLevel.Info => "INFO",
+        LogLevel.Warn => "WARN",
+        LogLevel.Error => "ERROR",
+    }
+}
+
+fn write_human_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    try push_text(buffer, level_upper(record.level))
+    try push_byte(buffer, 32 as u8)
+    try write_human_token(buffer, record.target)
+    try push_byte(buffer, 35 as u8)
+    try push_text(buffer, fmt_u64(record.callsite_id as u64))
+    try push_text(buffer, " msg=")
+    try write_quoted_text(buffer, record.message)
+    let mut index = 0
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
+        try push_byte(buffer, 32 as u8)
+        try write_human_token(buffer, entry.key)
+        try push_byte(buffer, 61 as u8)
+        try write_logfmt_value(buffer, entry.value)
+        index += 1
+    }
+    try push_byte(buffer, 10 as u8)
+    return Ok(void)
+}
+
+fn write_logfmt_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    let mut index = 0
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { return Err(LogErr.InvalidFieldKey) }
+        if !is_valid_logfmt_key(entry.key) {
+            return Err(LogErr.InvalidFieldKey)
+        }
+        index += 1
+    }
+    try push_text(buffer, "level=")
+    try push_text(buffer, level_name(record.level))
+    try push_text(buffer, " target=")
+    try write_quoted_text(buffer, record.target)
+    try push_text(buffer, " callsite=")
+    try push_text(buffer, fmt_u64(record.callsite_id as u64))
+    try push_text(buffer, " msg=")
+    try write_quoted_text(buffer, record.message)
+    index = 0
+    while index < record.field_count() {
+        let entry = record.field_at(index) orelse { break }
+        try push_byte(buffer, 32 as u8)
+        try push_text(buffer, entry.key)
+        try push_byte(buffer, 61 as u8)
+        try write_logfmt_value(buffer, entry.value)
+        index += 1
+    }
+    try push_byte(buffer, 10 as u8)
+    return Ok(void)
+}
+
+// Binary frame, little-endian throughout:
+//   0..4 magic "KLOG"; 4 version (1); 5 flags (0); 6..8 reserved (0);
+//   8..12 payload byte length (u32); 12.. payload.
+// Payload: level tag (u8), callsite id (u32), target (length-prefixed u32),
+// message (length-prefixed u32), field count (u16), then for each field:
+// key (length-prefixed u32), tag (u8), value.
+// Value tags: 1 = text (length-prefixed u32), 2 = i64, 3 = bool (u8).
+fn push_u16_le(buffer: Bytes, value: u16) -> Result[void, LogErr] {
+    try push_byte(buffer, (value & 255) as u8)
+    try push_byte(buffer, ((value >> 8) & 255) as u8)
+    return Ok(void)
+}
+
+fn push_u32_le(buffer: Bytes, value: u32) -> Result[void, LogErr] {
+    try push_byte(buffer, (value & 255) as u8)
+    try push_byte(buffer, ((value >> 8) & 255) as u8)
+    try push_byte(buffer, ((value >> 16) & 255) as u8)
+    try push_byte(buffer, ((value >> 24) & 255) as u8)
+    return Ok(void)
+}
+
+fn push_i64_le(buffer: Bytes, value: i64) -> Result[void, LogErr] {
+    let bits = value as u64
+    try push_byte(buffer, (bits & 255) as u8)
+    try push_byte(buffer, ((bits >> 8) & 255) as u8)
+    try push_byte(buffer, ((bits >> 16) & 255) as u8)
+    try push_byte(buffer, ((bits >> 24) & 255) as u8)
+    try push_byte(buffer, ((bits >> 32) & 255) as u8)
+    try push_byte(buffer, ((bits >> 40) & 255) as u8)
+    try push_byte(buffer, ((bits >> 48) & 255) as u8)
+    try push_byte(buffer, ((bits >> 56) & 255) as u8)
+    return Ok(void)
+}
+
+fn push_counted_text(buffer: Bytes, text: String) -> Result[void, LogErr] {
+    let size = byte_len(text)
+    if size > 4294967295 {
+        return Err(LogErr.PayloadTooLarge)
+    }
+    try push_u32_le(buffer, size as u32)
+    try push_text(buffer, text)
+    return Ok(void)
+}
+
+fn write_binary_payload(payload: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    try push_byte(payload, level_rank(record.level) as u8)
+    try push_u32_le(payload, record.callsite_id)
+    try push_counted_text(payload, record.target)
+    try push_counted_text(payload, record.message)
+    let field_count = record.field_count()
+    if field_count < 0 || field_count > 65535 {
+        return Err(LogErr.PayloadTooLarge)
+    }
+    try push_u16_le(payload, field_count as u16)
+    let mut index = 0
+    while index < field_count {
+        let entry = record.field_at(index) orelse { return Err(LogErr.PayloadTooLarge) }
+        try push_counted_text(payload, entry.key)
+        match entry.value {
+            LogValue.Text(text) => {
+                try push_byte(payload, 1 as u8)
+                try push_counted_text(payload, text)
+            },
+            LogValue.Int(number) => {
+                try push_byte(payload, 2 as u8)
+                try push_i64_le(payload, number)
+            },
+            LogValue.Bool(flag) => {
+                try push_byte(payload, 3 as u8)
+                try push_byte(payload, if flag { 1 as u8 } else { 0 as u8 })
+            },
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn build_binary_payload(record: LogRecord) -> Result[Bytes, LogErr] {
+    let payload = try new_buffer(128)
+    match write_binary_payload(payload, record) {
+        Ok(_) => Ok(payload),
+        Err(error) => {
+            payload.destroy()
+            Err(error)
+        },
+    }
+}
+
+fn write_binary_record(buffer: Bytes, record: LogRecord) -> Result[void, LogErr] {
+    let payload = try build_binary_payload(record)
+    defer payload.destroy()
+    let payload_len = payload.len()
+    if payload_len > 4294967295 {
+        return Err(LogErr.PayloadTooLarge)
+    }
+    try push_byte(buffer, 75 as u8)
+    try push_byte(buffer, 76 as u8)
+    try push_byte(buffer, 79 as u8)
+    try push_byte(buffer, 71 as u8)
+    try push_byte(buffer, 1 as u8)
+    try push_byte(buffer, 0 as u8)
+    try push_u16_le(buffer, 0 as u16)
+    try push_u32_le(buffer, payload_len as u32)
+    try push_payload_bytes(buffer, payload)
+    return Ok(void)
+}
+
+pub struct JsonLayout {}
+
+impl JsonLayout {
+    pub fn create() -> JsonLayout {
+        return JsonLayout {}
+    }
+}
+
+impl LogLayout for JsonLayout {
+    pub fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let buffer = try new_buffer(256)
+        defer buffer.destroy()
+        try write_json_record(buffer, record)
+        return stream_frame(buffer, sink)
+    }
+}
+
+pub struct HumanLayout {}
+
+impl HumanLayout {
+    pub fn create() -> HumanLayout {
+        return HumanLayout {}
+    }
+}
+
+impl LogLayout for HumanLayout {
+    pub fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let buffer = try new_buffer(256)
+        defer buffer.destroy()
+        try write_human_record(buffer, record)
+        return stream_frame(buffer, sink)
+    }
+}
+
+pub struct LogfmtLayout {}
+
+impl LogfmtLayout {
+    pub fn create() -> LogfmtLayout {
+        return LogfmtLayout {}
+    }
+}
+
+impl LogLayout for LogfmtLayout {
+    pub fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let buffer = try new_buffer(256)
+        defer buffer.destroy()
+        try write_logfmt_record(buffer, record)
+        return stream_frame(buffer, sink)
+    }
+}
+
+pub struct BinaryLayout {}
+
+impl BinaryLayout {
+    pub fn create() -> BinaryLayout {
+        return BinaryLayout {}
+    }
+}
+
+impl LogLayout for BinaryLayout {
+    pub fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let buffer = try new_buffer(256)
+        defer buffer.destroy()
+        try write_binary_record(buffer, record)
+        return stream_frame(buffer, sink)
+    }
+}
