@@ -1094,6 +1094,21 @@ fn server_encode_deadline(address: SessionState, id: u64) -> Result[Bytes, RpcEr
     return server_encode_control(address, try server_deadline_frame(id))
 }
 
+fn server_expire_reply(
+    address: SessionState,
+    id: u64,
+    data: Bytes,
+) -> Result[Bytes, RpcError] {
+    data.destroy()
+    let replacement = try server_encode_deadline(address, id)
+    rpc_lock(address.gate)
+    let mut latest = server_state(address)
+    latest.canceled += 1
+    server_store(address, latest)
+    address.gate.unlock()
+    return Ok(replacement)
+}
+
 fn server_send_deadline(address: SessionState, id: u64, scope: TaskScope) -> void {
     server_send_control(
         address,
@@ -1453,16 +1468,14 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                     if deadline_ns != 0 {
                         let now = monotonic_now_ns()
                         if now >= deadline_ns {
-                            data.destroy()
-                            data = server_encode_deadline(address, reply.release_id) catch |error| {
+                            data = server_expire_reply(
+                                address,
+                                reply.release_id,
+                                data,
+                            ) catch |error| {
                                 server_stop_transport(address, error, scope)
                                 return
                             }
-                            rpc_lock(address.gate)
-                            let mut latest = server_state(address)
-                            latest.canceled += 1
-                            server_store(address, latest)
-                            address.gate.unlock()
                             deadline_ns = 0
                             continue
                         }
@@ -1473,16 +1486,14 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                         // must not leak a stale prefix of an expired reply.
                         let now = monotonic_now_ns()
                         if now >= deadline_ns {
-                            data.destroy()
-                            data = server_encode_deadline(address, reply.release_id) catch |error| {
+                            data = server_expire_reply(
+                                address,
+                                reply.release_id,
+                                data,
+                            ) catch |error| {
                                 server_stop_transport(address, error, scope)
                                 return
                             }
-                            rpc_lock(address.gate)
-                            let mut latest = server_state(address)
-                            latest.canceled += 1
-                            server_store(address, latest)
-                            address.gate.unlock()
                             deadline_ns = 0
                             continue
                         }
@@ -1517,6 +1528,19 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                         // writable wake without ignoring session teardown for
                         // longer than one poll interval.
                         let previous = unsafe { keel_cancel_shield_enter(wait_ns as u64) }
+                        if monotonic_now_ns() >= deadline_ns {
+                            unsafe { keel_cancel_shield_leave(previous) }
+                            data = server_expire_reply(
+                                address,
+                                reply.release_id,
+                                data,
+                            ) catch |error| {
+                                server_stop_transport(address, error, scope)
+                                return
+                            }
+                            deadline_ns = 0
+                            continue
+                        }
                         let attempted = writer.send_bytes(chunk)
                         unsafe { keel_cancel_shield_leave(previous) }
                         attempted
@@ -1528,11 +1552,12 @@ fn server_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
                         Ok(count) => count,
                         Err(error) => {
                             // TcpHalfErr folds WouldBlock/timeout and permanent
-                            // socket failures into IoFailed. A return at or
-                            // after the short write deadline was a writable
-                            // timeout; anything earlier is a dead socket and
-                            // must not stall the queue until the reply
-                            // deadline.
+                            // socket failures into IoFailed. A call that
+                            // consumed its full short wait budget was blocked
+                            // on writability, or failed after a wait; retry it
+                            // so the next attempt can observe the socket state.
+                            // An earlier failure is a dead socket and must not
+                            // stall the queue until the reply deadline.
                             if error == TcpHalfErr.IoFailed && wait_until != 0 &&
                             monotonic_now_ns() >= wait_until {
                                 continue
