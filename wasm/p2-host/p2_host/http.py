@@ -64,10 +64,23 @@ def valid_value(value):
     return all(byte == 9 or 32 <= byte < 127 or byte >= 128 for byte in value)
 
 
+def fields_fit(entries):
+    return len(entries) <= 256 and sum(len(name) + len(value) for name, value in entries) <= 65536
+
+
 class HttpFailure(IoFailure):
     def __init__(self, code):
         super().__init__(code.tag, "http")
         self.variant = code
+
+
+def validate_outgoing_fields(entries, *, trailers=False):
+    forbidden = FORBIDDEN | {"content-length"} if trailers else FORBIDDEN
+    if not fields_fit(entries) or any(
+        name in forbidden or not TOKEN.fullmatch(name) or not valid_value(value)
+        for name, value in entries
+    ):
+        raise HttpFailure(Case("HTTP-protocol-error"))
 
 
 @dataclass
@@ -87,7 +100,7 @@ class Fields:
         if action in ("set", "delete"):
             entries = [(key, value) for key, value in entries if key != name]
         updated = entries + [(name, bytes(value)) for value in values]
-        if len(updated) > 256 or sum(len(key) + len(value) for key, value in updated) > 65536:
+        if not fields_fit(updated):
             return err("invalid-syntax")
         self.entries = updated
         return ok()
@@ -366,8 +379,11 @@ class Http:
     def finish_outgoing_body(self, handle, trailers):
         body = self.table.take(handle, OUT_BODY).value
         trailers = None if trailers is None else self._take_fields(trailers)
-        if trailers is not None and any(name == "content-length" for name, _ in trailers):
-            body.failure = Case("HTTP-protocol-error")
+        if trailers is not None:
+            try:
+                validate_outgoing_fields(trailers, trailers=True)
+            except HttpFailure as failure:
+                body.failure = failure.variant
         if self.host.wakeup.cancelled:
             body.failure = TERMINATED
         body.finish(trailers)
@@ -418,6 +434,7 @@ class Http:
 
     def _assemble(self, message):
         value, body = message.value, message.body
+        validate_outgoing_fields(value.headers)
         if body is not None:
             if body.failure is not None:
                 raise HttpFailure(body.failure)

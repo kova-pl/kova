@@ -185,6 +185,61 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(http.finish_outgoing_body(body, None), err(Case("HTTP-request-body-size", 3)))
             self.assertEqual(broker.calls, [])
 
+    def test_cloned_incoming_fields_are_validated_on_request_dispatch(self):
+        for fields in (
+            (("Host", b"api.test"),),
+            (("invalid name", b"value"),),
+            (("x-invalid", b"\0"),),
+            (("x-many", b"value"),) * 257,
+            (("x-large", b"a" * 65536),),
+        ):
+            with self.subTest(field=fields[0][0]):
+                broker = Broker()
+                with host(grant=grant(AUTHORITY), transport=broker.start) as vm:
+                    http = vm.http
+
+                    def guest(incoming, outparam):
+                        view = http.message_headers(incoming)
+                        headers = http.fields_clone(view)
+                        vm.resources.drop(view)
+                        vm.resources.drop(incoming)
+                        outgoing = self.request(vm, headers=headers)
+                        future = http.outgoing_handle(outgoing, None).value
+                        self.assertEqual(http.response_get(future), ok(err(Case("HTTP-protocol-error"))))
+                        vm.resources.drop(future)
+                        http.response_set(outparam, ok(http.response(http.fields(), 204)))
+
+                    self.assertEqual(http.incoming_handle("127.0.0.1", 8080, Request(headers=fields), guest),
+                                     ok(Response(204)))
+                    self.assertEqual(broker.calls, [])
+                    self.assertEqual(len(vm.resources), 0)
+
+    def test_cloned_incoming_fields_are_validated_on_response_return(self):
+        for section in ("headers", "trailers"):
+            with self.subTest(section=section), host(grant=grant(AUTHORITY)) as vm:
+                http = vm.http
+                invalid = err(Case("HTTP-protocol-error"))
+
+                def guest(incoming, outparam):
+                    if section == "headers":
+                        fields = http.message_headers(incoming)
+                        response = http.response(http.fields_clone(fields), 200)
+                    else:
+                        body = http.incoming_body(incoming).value
+                        trailers = http.finish_incoming_body(body)
+                        fields = http.trailers_get(trailers).value.value
+                        vm.resources.drop(trailers)
+                        response = http.response(http.fields(), 200)
+                        body = http.outgoing_body(response).value
+                        self.assertEqual(http.finish_outgoing_body(body, http.fields_clone(fields)), invalid)
+                    vm.resources.drop(fields)
+                    vm.resources.drop(incoming)
+                    http.response_set(outparam, ok(response))
+
+                request = Request(**{section: (("Transfer-Encoding", b"chunked"),)})
+                self.assertEqual(http.incoming_handle("127.0.0.1", 8080, request, guest), invalid)
+                self.assertEqual(len(vm.resources), 0)
+
     def test_pending_http_cancel_drop_timeout_and_teardown(self):
         for action in ("cancel", "drop", "timeout", "teardown"):
             with self.subTest(action=action):
