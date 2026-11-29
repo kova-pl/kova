@@ -1,0 +1,176 @@
+package keelc_stage1
+
+import state
+import templates
+import std.collections.{Vec}
+
+// Work on the complete, resolved Stage-1 KIR (including specializations and
+// cached packages) before codegen partitions functions into compilation units.
+struct RecursionNode {
+    successors: Vec[i64],
+    predecessors: Vec[i64],
+    result: String,
+}
+
+struct RecursionEdge {
+    caller: i64,
+    callee: i64,
+}
+
+struct RecursionBoundary {
+    offset: i64,
+    edge: RecursionEdge,
+    opening: bool,
+}
+
+struct RecursionGraph {
+    symbols: i64,
+    guard_declared: bool = false,
+    nodes: Vec[RecursionNode],
+    boundaries: Vec[RecursionBoundary],
+}
+
+fn recursion_symbol(graph: RecursionGraph, name: String) -> i64 {
+    let found = sym_index_find(graph.symbols, name)
+    if found >= 0 { return found }
+    let id = graph.nodes.len()
+    sym_index_insert(graph.symbols, name, id)
+    graph.nodes.push(RecursionNode { successors: Vec[i64].new(), predecessors: Vec[i64].new(), result: "" })
+    return id
+}
+
+fn recursion_word_end(kir: String, start: i64) -> i64 {
+    let mut i = start
+    while i < kir.len() && kir[i] > 32 && kir[i] != 41 { i += 1 }
+    return i
+}
+
+fn recursion_graph(kir: String) -> RecursionGraph {
+    let mut graph = RecursionGraph { symbols: sym_index_new(), nodes: Vec[RecursionNode].new(),
+        boundaries: Vec[RecursionBoundary].new() }
+    let open = Vec[i64].new()
+    let mut caller = -1
+    let mut i = 0
+    while i < kir.len() {
+        if i == 0 || kir[i - 1] == 10 {
+            if kir[i] == 59 {
+                while i < kir.len() && kir[i] != 10 { i += 1 }
+                continue
+            }
+            if i + 3 < kir.len() && kir[i..i + 3] == "FN " {
+                let end = recursion_word_end(kir, i + 3)
+                caller = recursion_symbol(graph, kir[i + 3..end])
+                i = end + 1
+                let start = i
+                while i < kir.len() && kir[i] > 32 { i += 1 }
+                let mut node = graph.nodes.index_get(caller)
+                node.result = kir[start..i]
+                let _updated = graph.nodes.set(caller, node)
+                while i < kir.len() && kir[i] != 10 { i += 1 }
+                continue
+            }
+            if kir[i] == 69 && i + 3 < kir.len() && kir[i..i + 4] == "EXT " {
+                let end = recursion_word_end(kir, i + 4)
+                if kir[i + 4..end] == "keel_coro_check_recursion" { graph.guard_declared = true }
+            }
+            if i + 5 <= kir.len() && kir[i..i + 5] == "ENDFN" { caller = -1 }
+        }
+        let ch = kir[i]
+        if ch == 34 {
+            i += 1
+            while i < kir.len() && kir[i] != 34 {
+                if kir[i] == 92 { i += 1 }
+                i += 1
+            }
+        } else if caller >= 0 && ch == 40 {
+            let mut opening = -1
+            if i + 6 < kir.len() && kir[i + 1..i + 6] == "call " {
+                let end = recursion_word_end(kir, i + 6)
+                let callee = recursion_symbol(graph, kir[i + 6..end])
+                graph.nodes.index_get(caller).successors.push(callee)
+                graph.nodes.index_get(callee).predecessors.push(caller)
+                opening = graph.boundaries.len()
+                graph.boundaries.push(RecursionBoundary { offset: i,
+                    edge: RecursionEdge { caller: caller, callee: callee }, opening: true })
+            }
+            open.push(opening)
+        } else if caller >= 0 && ch == 41 {
+            let opening = open.pop() orelse -1
+            if opening >= 0 {
+                graph.boundaries.push(RecursionBoundary { offset: i + 1,
+                    edge: graph.boundaries.index_get(opening).edge, opening: false })
+            }
+        }
+        i += 1
+    }
+    open.destroy()
+    return graph
+}
+
+// Kosaraju's two DFS passes use explicit worklists. A complemented node ID
+// marks the postorder event below its pending successors.
+fn recursion_components(graph: RecursionGraph) -> Vec[i64] {
+    let component = Vec[i64].new()
+    let work = Vec[i64].new()
+    let order = Vec[i64].new()
+    let mut i = 0
+    while i < graph.nodes.len() { component.push(-1); i += 1 }
+    i = 0
+    while i < graph.nodes.len() {
+        work.push(i)
+        while !work.is_empty() {
+            let node = work.pop() orelse -1
+            if node < 0 { order.push(~node); continue }
+            if component.index_get(node) != -1 { continue }
+            let _seen = component.set(node, -2)
+            work.push(~node)
+            let next = graph.nodes.index_get(node).successors
+            let mut j = 0
+            while j < next.len() { work.push(next.index_get(j)); j += 1 }
+        }
+        i += 1
+    }
+    while !order.is_empty() {
+        let root = order.pop() orelse -1
+        work.push(root)
+        while !work.is_empty() {
+            let node = work.pop() orelse -1
+            if component.index_get(node) >= 0 { continue }
+            let _marked = component.set(node, root)
+            let prev = graph.nodes.index_get(node).predecessors
+            let mut j = 0
+            while j < prev.len() { work.push(prev.index_get(j)); j += 1 }
+        }
+    }
+    work.destroy()
+    order.destroy()
+    return component
+}
+
+fn instrument_recursive_calls(kir: String) -> String {
+    let graph = recursion_graph(kir)
+    let components = recursion_components(graph)
+    let out = buf_new()
+    let mut cursor = 0
+    let mut i = 0
+    while i < graph.boundaries.len() {
+        let site = graph.boundaries.index_get(i)
+        i += 1
+        if components.index_get(site.edge.caller) != components.index_get(site.edge.callee) { continue }
+        buf_push_str(out, kir[cursor..site.offset])
+        cursor = site.offset
+        if site.opening {
+            let result = graph.nodes.index_get(site.edge.callee).result
+            let name = kir[cursor + 6..recursion_word_end(kir, cursor + 6)]
+            let invoke = if result == "void" { "(expr " } else { "(tail " }
+            buf_push_str(out, "(with_expr " ++ result ++ " none (block (expr (call keel_coro_check_recursion (str " ++
+                kir_quote(name) ++ "))) " ++ invoke)
+        } else { buf_push_str(out, ")))") }
+    }
+    if cursor == 0 { return kir }
+    buf_push_str(out, kir[cursor..])
+    if !graph.guard_declared {
+        buf_push_str(out, "\nEXT keel_coro_check_recursion void str\n")
+    }
+    return buf_as_str(out)
+}
