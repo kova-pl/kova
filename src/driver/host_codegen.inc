@@ -649,129 +649,21 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     if (!write_atomic(manifest_path, manifest.to_json())) throw std::runtime_error("cannot write " + manifest_path);
     if (!opts.verify_perf_lock) return 0;
 
-    auto lock = build::KeelPerfLock::from_json(read_wasm_input(root / "keel.perf-lock.json"));
-    for (auto& rule : lock.frame_budgets) {
-        build::TargetTriple target;
-        if (!build::TargetTriple::parse(rule.target, target) || target.abi != "gnu") continue;
-        if (target.arch == "arm64") target.arch = "aarch64";
-        if (target.os.starts_with("darwin") || target.os.starts_with("macosx")) target.os = "macos";
-        if (target.arch == native_target_arch && target.os == native_target_os) rule.target = manifest.target;
-    }
-    bool passed = true;
-    for (const auto& effect : lock.check_effects(snapshot)) {
-        if (effect.passed()) continue;
-        std::cerr << "perf-lock: " << effect.symbol << " " << effect.effect << ": "
-                  << (effect.observed ? "forbidden effect" : "missing semantic evidence") << '\n';
-        passed = false;
-    }
+    const auto lock = read_wasm_input(root / "keel.perf-lock.json");
     const auto opt = build_opt_name(opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
-    for (const auto& frame : lock.check_frames(manifest, manifest.target, opt)) {
-        if (frame.passed) continue;
-        std::cerr << "perf-lock: " << frame.symbol << ": " << frame.status;
-        if (frame.coro_frame_bytes) std::cerr << " (" << *frame.coro_frame_bytes << " B)";
-        std::cerr << '\n';
-        passed = false;
-    }
-    return passed ? 0 : 1;
-}
-
-build::ProbeScalar probe_scalar(const kir::TypePool& types, kir::SemTypeId id, bool& is_signed) {
-    if (id == kir::kInvalidType) return build::ProbeScalar::unsupported;
-    const auto* primitive = std::get_if<kir::PrimType>(&types.get(id).kind);
-    if (!primitive) return build::ProbeScalar::unsupported;
-    using Kind = kir::PrimType::Kind;
-    switch (primitive->kind) {
-    case Kind::Bool: return build::ProbeScalar::boolean;
-    case Kind::U8: case Kind::U16: case Kind::U32: return build::ProbeScalar::integer;
-    case Kind::I8: case Kind::I16: case Kind::I32: case Kind::I64: case Kind::ISize:
-        is_signed = true;
-        return build::ProbeScalar::integer;
-    default: return build::ProbeScalar::unsupported;
-    }
-}
-
-struct BoundProbeSymbol {
-    build::ProbeCguSymbol metadata;
-    std::unordered_map<std::string, codegen::ProbeArgument> arguments;
-};
-
-BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const kir::TypePool& types,
-                                   std::string target, const std::string& key,
-                                   const common::Json::Array& declarations) {
-    BoundProbeSymbol result{{std::move(target), fn.name, key, 0, {}}, {}};
-    const auto field = [&](std::string name, kir::SemTypeId type, unsigned argument,
-                           std::optional<unsigned> index, std::vector<build::ProbeFieldOrigin> origins = {}) {
-        bool is_signed = false;
-        const auto scalar = probe_scalar(types, type, is_signed);
-        if (scalar == build::ProbeScalar::unsupported) return;
-        result.metadata.fields.push_back({name, scalar, std::move(origins), false});
-        result.arguments.emplace(std::move(name), codegen::ProbeArgument{argument, index, is_signed});
-    };
-    for (unsigned argument = 0; argument < fn.params.size(); ++argument) {
-        const auto& parameter = fn.params[argument];
-        if (parameter.type == kir::kInvalidType || parameter.borrowed || (argument == 0 && fn.borrow_mut_self)) continue;
-        auto name = std::string_view(parameter.name);
-        if (const auto suffix = name.rfind('.'); suffix != name.npos &&
-            build::parse_cli_uint(name.substr(suffix + 1))) name = name.substr(0, suffix);
-        field(std::string(name), parameter.type, argument, std::nullopt);
-        const auto* structure = std::get_if<kir::StructTypeSem>(&types.get(parameter.type).kind);
-        if (!structure || structure->transparent || structure->is_unique || structure->is_view) continue;
-        const auto type = std::string_view(structure->name);
-        const auto base = type.substr(0, type.find('$'));
-        std::vector<std::string> owners;
-        for (const auto& declaration : declarations) {
-            if (declaration.at("kind").text() != "struct") continue;
-            const auto name = declaration.at("name").text();
-            const auto qualified = declaration.at("qualified_name").text();
-            if (name != base && qualified != base && name != structure->generic_name) continue;
-            const auto dot = qualified.rfind('.');
-            const auto package = dot == std::string::npos ? std::string_view{} : std::string_view(qualified).substr(0, dot);
-            if (structure->package_fingerprint.empty() || build::package_fingerprint(package) == structure->package_fingerprint)
-                owners.push_back(qualified);
-        }
-        // KIR retains a package fingerprint even when the source package name
-        // was omitted. An unbound aggregate has no trusted sensitivity mask.
-        if (owners.empty()) continue;
-        for (unsigned index = 0; index < structure->fields.size(); ++index) {
-            const auto& member = structure->fields[index];
-            std::vector<build::ProbeFieldOrigin> origins;
-            for (const auto& owner : owners) origins.push_back({owner, index});
-            field(member.name, member.type, argument, index, std::move(origins));
-        }
-    }
-    return result;
+    return codegen::check_observation_lock(lock, snapshot, manifest, opt);
 }
 
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
                       bool self_link, bool release_symbols) {
-    kir::TypePool types;
-    ir::IrModule module;
-    codegen::KirModuleContracts contracts;
-    codegen::KirSourceLocationTable locations;
-    std::vector<codegen::CoroFrameEvidence> frames;
-    std::string error;
-    if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
-        throw std::runtime_error(error);
     const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-observed-");
     const auto object = *keep_object ? std::string(keep_object) : (scratch.path / "program.o").string();
-    auto link = self_link ? codegen::LlvmBackend::bootstrap_link_libraries() : std::vector<std::string>{};
-    std::istringstream requested(libraries);
-    for (std::string library; std::getline(requested, library);)
-        if (!library.empty()) link.push_back(std::move(library));
-#if defined(__linux__)
-    link.emplace_back(options.native_linker == build::NativeLinker::Mold ? "-Wl,--build-id" : "--build-id");
-#endif
-    codegen::LlvmBackend backend;
-    const codegen::CodegenOptions codegen_options{.release_opt = options.release_opt,
-        .opt_level = options.opt_level, .verify_llvm = true,
-        .contracts = &contracts, .release_symbols = release_symbols ? codegen::CodegenOptions::ReleaseSymbols::LineTables :
-            codegen::CodegenOptions::ReleaseSymbols::None, .coro_frame_evidence = &frames,
-        .linkage = self_link ? codegen::LinkageMode::Static : options.linkage,
-        .use_mold = options.native_linker == build::NativeLinker::Mold};
-    if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
-        !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
-        throw std::runtime_error(error);
+    std::vector<codegen::CoroFrameEvidence> frames;
+    codegen::KirSourceLocationTable locations;
+    codegen::link_observation_object(kir, output, object.c_str(), libraries, options.opt_level, options.release_opt,
+        self_link, release_symbols, options.linkage, options.native_linker == build::NativeLinker::Mold,
+        frames, locations);
     return finish_observed_build(options, output, project, &overlay, frames, &locations);
 }
 
@@ -779,83 +671,6 @@ void print_probe_status(std::string_view status, std::string_view data) {
     std::cout << "{\"schema_version\":1,\"build_id\":null,\"status\":" << json_string(status)
               << ",\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"probe_capture\"]},\"data\":"
               << data << "}\n";
-}
-
-ProbeLinkResult link_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
-                              std::size_t input_count, const char* input, const char* kir, const char* text,
-                              const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                              const std::string& executable, const std::string& object) {
-    try {
-        const auto spec = build::parse_ephemeral_probe(text);
-        if (!spec)
-            return {.status = 2, .failure = "denied", .data = R"({"reason":"invalid probe specification"})"};
-        if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
-        const auto snapshot = observation_snapshot(input, &overlay);
-        const auto semantic = common::JsonReader(snapshot).read();
-        const auto& declarations = semantic.at("symbols").items();
-        const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
-            return item.at("kind").text() == "fn" && item.at("qualified_name").text() == spec->target();
-        });
-        kir::TypePool types;
-        ir::IrModule module;
-        codegen::KirSourceLocationTable locations;
-        codegen::KirModuleContracts contracts;
-        std::string error;
-        if (!codegen::deserialize_kir_module(kir, types, module, error, &locations, &contracts))
-            throw std::runtime_error(error);
-        const auto root = wasm_project_root(input, project);
-        const auto key = build::blake3_hex(kir);
-        std::vector<BoundProbeSymbol> bound;
-        std::vector<build::ProbeCguSymbol> symbols;
-        if (declaration != declarations.end()) {
-            const auto name = declaration->at("name").text();
-            const auto file = fs::weakly_canonical(fs::path(input).parent_path() / declaration->at("file").text());
-            const auto line = declaration->at("line").number<uint32_t>().value_or(0);
-            for (const auto& fn : module.functions) {
-                if (fn.is_extern || fn.from_metadata) continue;
-                const auto loc = locations.functions.find(fn.name);
-                if (loc == locations.functions.end() ||
-                    fs::weakly_canonical(fs::path(input).parent_path() / loc->second.file) != file) continue;
-                const bool same_name = fn.name == name || fn.name == spec->target();
-                if (!same_name && loc->second.first.line != line) continue;
-                bound.push_back(bind_probe_symbol(fn, types, spec->target(), key, declarations));
-                symbols.push_back(bound.back().metadata);
-            }
-        }
-        const auto resolution = build::resolve_ephemeral_probe(*spec, snapshot, symbols);
-        auto toolchain = codegen::executable_build_id(compiler);
-        if (toolchain.empty()) toolchain = build::blake3_hex(read_wasm_input(compiler));
-        toolchain += coro_mode;
-        const auto shadow = build::plan_ephemeral_probe_shadow(root, resolution, 1, toolchain);
-        if (!shadow) {
-            const auto status = resolution.status() == build::ProbeStatus::denied ? "denied" : "unavailable";
-            return {.status = 1, .failure = status, .data = resolution.json()};
-        }
-
-        const codegen::EphemeralProbeOptions probe{shadow->site().symbol, &*spec, std::move(bound.front().arguments)};
-        const codegen::CodegenOptions options{.opt_level = 0, .enable_cgu_cache = false, .verify_llvm = true,
-            .contracts = &contracts, .ephemeral_probe = &probe};
-        if (!fs::is_regular_file(shadow->object_path())) {
-            codegen::LlvmBackend backend;
-            if (!backend.compile_object(module, object, error, options, &locations)) throw std::runtime_error(error);
-            if (!shadow->store_object(read_wasm_input(object))) throw std::runtime_error("cannot publish the local shadow CGU");
-        }
-        std::vector<std::string> link;
-        std::istringstream requested(libraries);
-        for (std::string library; std::getline(requested, library);)
-            if (!library.empty()) link.push_back(std::move(library));
-#if defined(__linux__)
-        link.emplace_back("--build-id");
-#endif
-        if (!codegen::LlvmBackend::link_executable(shadow->object_path().string(), executable, error, link, options))
-            throw std::runtime_error(error);
-        auto build_id = codegen::executable_build_id(executable);
-        if (build_id.empty()) build_id = "blake3:" + build::blake3_hex(read_wasm_input(executable));
-        return {.build_id = std::move(build_id), .max_hits = spec->max_hits(),
-                .fields = static_cast<unsigned>(spec->capture().size())};
-    } catch (const std::exception& error) {
-        return {.status = 1, .failure = "unavailable", .data = "{\"reason\":" + json_string(error.what()) + "}"};
-    }
 }
 
 // The bootstrap seed still uses the callback-based probe runner.
@@ -867,7 +682,8 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
         const ScratchDirectory scratch(build::current_cache_zones().scratch, "keel-probe-");
         const auto object = (scratch.path / "probe.o").string();
         const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
-        const auto result = link_probe_kir(project, overlay, input_count, input, kir, text, libraries,
+        const auto result = codegen::link_probe_kir(wasm_project_root(input, project), observation_snapshot(input, &overlay),
+                                           input_count, input, kir, text, libraries,
                                            compiler, coro_mode, executable, object);
         if (result.status) {
             print_probe_status(result.failure, result.data);

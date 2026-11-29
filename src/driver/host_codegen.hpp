@@ -89,20 +89,6 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
                       bool self_link, bool release_symbols);
 
-struct ProbeLinkResult {
-    int64_t status = 0;
-    std::string failure;
-    std::string data;
-    std::string build_id;
-    unsigned max_hits = 0;
-    unsigned fields = 0;
-};
-
-ProbeLinkResult link_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
-                              std::size_t input_count, const char* input, const char* kir, const char* text,
-                              const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                              const std::string& executable, const std::string& object);
-
 using RunProbeProgram = std::function<int64_t(const std::string&, const std::string&, const std::string&)>;
 int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
                       std::size_t input_count, const char* input, const char* kir, const char* text,

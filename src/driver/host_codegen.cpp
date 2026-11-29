@@ -1,4 +1,5 @@
 #include "host_codegen.hpp"
+#include "../codegen/kir_instrumentation.hpp"
 #include "json_string.hpp"
 
 #include "keel/build/ephemeral_probe.hpp"

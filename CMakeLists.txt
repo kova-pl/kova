@@ -374,6 +374,7 @@ keel_enable_warnings(keel_kir_analysis)
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
 add_library(keel_codegen STATIC
     src/codegen/llvm_backend.cpp
+    src/codegen/kir_instrumentation.cpp
     src/codegen/llvm_stackless.cpp
     src/codegen/debug_decode.cpp
     src/driver/host_codegen.cpp

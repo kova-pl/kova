@@ -1,0 +1,179 @@
+package keelc_stage1
+
+import build_cache_file
+import build_manifest
+import process
+import std.collections.{Vec}
+
+extern "c" fn keel_backend_link_observed(kir: String, output: String, object: String, libraries: String,
+    opt: i64, release: i64, self_link: i64, line_tables: i64, linkage: String, linker: String, fields: i64) -> i64
+extern "c" fn keel_backend_check_observation_lock(lock: String, snapshot: String, manifest: String, opt: String) -> i64
+
+struct CompilerObservationSite {
+    id: i64,
+    tier: i64,
+    symbol: String,
+    file: String,
+    line: i64,
+    specialization: String = "",
+    frame_bytes: String = "null",
+    fallback: String = "false",
+}
+
+fn compiler_observation_source(root: String, input: String, prefix: String, path: String) -> String {
+    if str_starts_with(path, "/keel-ws/") || str_starts_with(path, "/keel-pkg/") { return path }
+    let absolute = build_weakly_canonical(build_path(path_dirname(input), path))
+    let relative = build_relative(root, absolute)
+    return prefix ++ "/" ++ (if relative == "" { path_basename(path) } else { relative })
+}
+
+fn compiler_observation_id(file: String, symbol: String, ids: i64) -> i64 {
+    let digest = build_blake3_text("coro-frame\n" ++ file ++ "\n" ++ symbol)
+    let mut id = 0
+    let mut i = 0
+    while i < 8 {
+        id = id * 16 + build_hex_value(str_at(digest, i))
+        i += 1
+    }
+    while id == 0 || sym_index_find(ids, i64_text(id)) >= 0 { id = (id + 1) % 4294967296 }
+    return id
+}
+
+fn compiler_observation_site_json(site: CompilerObservationSite) -> String {
+    return "{\"site_id\":" ++ i64_text(site.id) ++ ",\"tier\":" ++ i64_text(site.tier) ++
+        ",\"symbol\":" ++ bmeta_quote(site.symbol) ++ ",\"virtual_file\":" ++ bmeta_quote(site.file) ++
+        ",\"line\":" ++ i64_text(site.line) ++ ",\"generic_specialization\":" ++ bmeta_quote(site.specialization) ++
+        ",\"coro_resume_point\":null,\"inlined_into\":\"\",\"elided_reason\":\"\",\"allowed_fields\":[]," ++
+        "\"sensitive_mask\":0,\"coro_frame_bytes\":" ++ site.frame_bytes ++
+        ",\"coro_frame_includes_header_align\":" ++ (if site.frame_bytes == "null" { "null" } else { "true" }) ++
+        ",\"stackful_fallback\":" ++ site.fallback ++ "}"
+}
+
+fn compiler_observation_frame(doc: BuildDocument, root: String, input: String, prefix: String,
+                              fields: i64, start: i64, ids: i64) -> CompilerObservationSite {
+    let kir_symbol = svec_get(fields, start)
+    let specialization = svec_get(fields, start + 1)
+    let name = if specialization == "" { kir_symbol } else {
+        str_slice(specialization, 0, build_find_byte(specialization, 91, 0))
+    }
+    let location = svec_get(fields, start + 4)
+    let mut line = build_uint(svec_get(fields, start + 5), 4294967295)
+    let mut file = compiler_observation_source(root, input, prefix, if location == "" { input } else { location })
+    let mut symbol = kir_symbol
+    let symbols = build_children(doc.data, build_field(doc.data, doc.root, "symbols"))
+    let mut i = 0
+    while i < ivec_len(symbols) {
+        let row = ivec_get(symbols, i)
+        let qualified = build_field_text(doc.data, row, "qualified_name")
+        let source = compiler_observation_source(root, input, prefix, build_field_text(doc.data, row, "file"))
+        let declaration_line = build_uint(build_field_text(doc.data, row, "line"), 4294967295)
+        if build_field_text(doc.data, row, "kind") == "fn" && (qualified == kir_symbol ||
+            (build_field_text(doc.data, row, "name") == name &&
+                (if line <= 0 { specialization == "" } else { source == file && (specialization == "" || line == declaration_line) }))) {
+            symbol = qualified
+            file = source
+            if declaration_line >= 0 { line = declaration_line }
+            break
+        }
+        i += 1
+    }
+    return CompilerObservationSite { id: compiler_observation_id(file, kir_symbol, ids), tier: 0,
+        symbol: symbol, file: file, line: if line < 0 { 0 } else { line }, specialization: specialization,
+        frame_bytes: svec_get(fields, start + 2), fallback: svec_get(fields, start + 3) }
+}
+
+fn compiler_observation_manifest(snapshot: String, fields: i64, root: String, input: String) -> String {
+    let doc = build_parse_data(snapshot, "semantic snapshot", true)
+    if doc.error != "" { return "" }
+    let diagnostics = build_children(doc.data, build_field(doc.data, doc.root, "diagnostics"))
+    let mut i = 0
+    while i < ivec_len(diagnostics) {
+        if build_field_text(doc.data, ivec_get(diagnostics, i), "severity") == "error" { return "" }
+        i += 1
+    }
+    let files = build_children(doc.data, build_field(doc.data, doc.root, "files"))
+    let package = if ivec_len(files) == 0 { path_basename(root) } else {
+        build_field_text(doc.data, ivec_get(files, 0), "package")
+    }
+    let prefix = "/keel-ws/" ++ (if package == "" { "program" } else { package })
+    let anchors = build_children(doc.data, build_field(doc.data, doc.root, "obs_anchors"))
+    let ids = sym_index_new()
+    let sites = Vec[CompilerObservationSite].new()
+    i = 0
+    while i < ivec_len(anchors) {
+        let row = ivec_get(anchors, i)
+        let tier = build_uint(build_field_text(doc.data, row, "tier"), 2)
+        let id = build_uint(build_field_text(doc.data, row, "site_id"), 4294967295)
+        let key = i64_text(id)
+        if tier != 2 && id >= 0 && sym_index_find(ids, key) < 0 {
+            sym_index_insert(ids, key, sites.len())
+            let line = build_uint(build_field_text(doc.data, row, "line"), 4294967295)
+            let file = build_field_text(doc.data, row, "file")
+            sites.push(CompilerObservationSite { id: id, tier: if tier < 0 { 1 } else { tier },
+                symbol: build_field_text(doc.data, row, "qualified_name"),
+                file: compiler_observation_source(root, input, prefix, if file == "" { input } else { file }),
+                line: if line < 0 { 0 } else { line } })
+        }
+        i += 1
+    }
+    let mut fallbacks = 0
+    i = 2
+    while i + 5 < svec_len(fields) {
+        let site = compiler_observation_frame(doc, root, input, prefix, fields, i, ids)
+        sym_index_insert(ids, i64_text(site.id), sites.len())
+        sites.push(site)
+        if site.fallback == "true" { fallbacks += 1 }
+        i += 6
+    }
+    let order = ivec_new()
+    i = 0
+    while i < sites.len() {
+        let site = sites.get(i) orelse { return "" }
+        let mut position = ivec_len(order)
+        let _slot = ivec_push(order, i)
+        while position > 0 {
+            let previous = ivec_get(order, position - 1)
+            let prior = sites.get(previous) orelse { return "" }
+            if prior.id <= site.id { break }
+            ivec_set(order, position, previous)
+            position -= 1
+        }
+        ivec_set(order, position, i)
+        i += 1
+    }
+    let out = buf_new()
+    buf_push_str(out, "{\"schema\":\"keel.obs-manifest.v1\",\"build_id\":" ++ bmeta_quote(svec_get(fields, 0)) ++
+        ",\"target\":" ++ bmeta_quote(svec_get(fields, 1)) ++ ",\"anchor_mode\":\"explicit\",\"stackful_fallbacks\":" ++
+        i64_text(fallbacks) ++ ",\"sites\":[")
+    i = 0
+    while i < ivec_len(order) {
+        let site = sites.get(ivec_get(order, i)) orelse { return "" }
+        if i != 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, compiler_observation_site_json(site))
+        i += 1
+    }
+    buf_push_str(out, "]}")
+    return buf_as_str(out)
+}
+
+fn compiler_observed_build(workspace: String, input: String, kir: String, snapshot: String,
+                           output: String, opts: CliOptions, libraries: String) -> i64 {
+    let scratch = if opts.object_path == "" { scratch_directory(workspace) } else { "" }
+    if opts.object_path == "" && scratch == "" { return 1 }
+    defer { if scratch != "" { let _removed = build_remove_tree(scratch) } }
+    let object = if scratch == "" { opts.object_path } else { build_path(scratch, "program.o") }
+    let fields = svec_new()
+    let status = unsafe { keel_backend_link_observed(kir, output, object, libraries, opts.opt_level, flag(opts.release),
+        flag(opts.self_link), flag(opts.release_symbols == "line-tables"), opts.linkage, opts.linker, fields) }
+    if status != 0 { return status }
+    let manifest = compiler_observation_manifest(snapshot, fields, workspace, input)
+    if manifest == "" { cli_error("cannot construct observation manifest"); return 1 }
+    let error = build_publish_text(output ++ ".obs-manifest.json", manifest, false)
+    if error != "" { cli_error(error); return 1 }
+    if !opts.verify_perf_lock { return 0 }
+    let path = build_path(workspace, "keel.perf-lock.json")
+    let lock = build_read_text_file(path, BUILD_CACHE_MAX_FILE)
+    if lock == "" { cli_error("cannot read " ++ path); return 1 }
+    let opt = if opts.opt_level == 4 { "-Os" } else if opts.opt_level == 5 { "-Oz" } else { "-O" ++ i64_text(opts.opt_level) }
+    return unsafe { keel_backend_check_observation_lock(lock, snapshot, manifest, opt) }
+}

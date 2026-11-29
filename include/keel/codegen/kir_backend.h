@@ -39,6 +39,17 @@ int64_t keel_backend_link_native(const char* kir, const char* output, const char
                                  const char* linker, const char* cache, const char* root, const char* entry,
                                  int64_t dependencies, int64_t paths);
 
+/* Observed linker returns build ID, target and frame evidence in fields.
+ * Each frame appends symbol, specialization, bytes, fallback, file and line. */
+int64_t keel_backend_link_observed(const char* kir, const char* output, const char* object,
+    const char* libraries, int64_t opt, int64_t release, int64_t self_link, int64_t line_tables,
+    const char* linkage, const char* linker, int64_t fields);
+int64_t keel_backend_check_observation_lock(const char* lock, const char* snapshot,
+    const char* manifest, const char* opt);
+int64_t keel_backend_link_probe(const char* root, const char* snapshot, int64_t count,
+    const char* input, const char* kir, const char* spec, const char* libraries, const char* compiler,
+    const char* coro_mode, const char* executable, const char* object, int64_t fields);
+
 const char* keel_backend_bridge_data_layout(void);
 const char* keel_backend_bridge_runtime_dir(void);
 const char* keel_backend_bridge_sdk(void);

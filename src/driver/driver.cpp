@@ -3953,54 +3953,24 @@ extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const
                                        wasm_debug, kir, "", 1, keep_object, libraries, 0);
 }
 
-extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
+// The checked-in bootstrap KIR still calls the legacy observed build entry.
+extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
     const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols, int64_t release,
-    const char* linkage, const char* linker, const char* probe, int64_t probe_fields) {
-    if (probe && *probe) {
-        const auto& project = host_project(handle);
-        const auto result = link_probe_kir({project.root, project.x_dependency}, project.overlay,
-            project.inputs.size(), input, kir, probe, libraries, current_executable_path(nullptr),
-            selected_coro_mode_name(), output, keep_object);
-        const auto push = [probe_fields](const std::string& value) {
-            return keel_svec_push(probe_fields, value.c_str()) >= 0;
-        };
-        if (result.status) {
-            if (!push(result.failure) || !push(result.data)) return 1;
-        } else if (!push(result.build_id) || !push(std::to_string(result.max_hits)) || !push(std::to_string(result.fields))) {
-            return 1;
-        }
-        return result.status;
-    }
-    const auto mode = build::parse_linkage_mode(linkage);
-    const auto selected = build::parse_native_linker(linker);
-    if (!mode || !selected || !build::valid_opt_level(opt)) return 2;
-    if (*anchors && !validate_obs_anchors(anchors)) return 2;
+    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
+    if (!build::valid_opt_level(opt) || (*anchors && !validate_obs_anchors(anchors))) return 2;
     const auto& project = host_project(handle);
     try {
         Options options;
         options.input_path = input;
-        options.target_triple.clear();
         options.obs_anchors = anchors;
         options.verify_perf_lock = verify_lock != 0;
         options.opt_level = static_cast<int>(opt);
-        options.release_opt = release != 0;
-        options.linkage = *mode;
-        options.native_linker = *selected;
         return link_observed_kir(options, {project.root, project.x_dependency}, project.overlay,
                                  kir, output, keep_object, libraries, self_link != 0, release_symbols != 0);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
-}
-
-// Keep the original entry point for the checked-in bootstrap KIR.
-extern "C" int64_t keel_host_observed_build(int64_t handle, const char* input, const char* kir,
-    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols) {
-    return keel_host_observed_build_ex(handle, input, kir, output, keep_object, opt, libraries, self_link,
-                                      anchors, verify_lock, release_symbols, 0, "auto", "lld", "", 0);
 }
 
 extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const char* kir,

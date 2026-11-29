@@ -67,32 +67,6 @@ KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_prepare_native_input
 
 KEEL_ISOLATED_ALIAS(keel_host_prepare_native_inputs)
 
-KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_observed_build_ex)(
-    int64_t project, const char* input, const char* kir, const char* output, const char* object,
-    int64_t opt, const char* libraries, int64_t self_link, const char* anchors,
-    int64_t verify_lock, int64_t release_symbols, int64_t release, const char* linkage,
-    const char* linker, const char* probe, int64_t probe_fields) {
-    (void)project;
-    (void)input;
-    (void)kir;
-    (void)output;
-    (void)object;
-    (void)opt;
-    (void)libraries;
-    (void)self_link;
-    (void)anchors;
-    (void)verify_lock;
-    (void)release_symbols;
-    (void)release;
-    (void)linkage;
-    (void)linker;
-    (void)probe;
-    (void)probe_fields;
-    return keel_isolated_host_unavailable("observed build");
-}
-
-KEEL_ISOLATED_ALIAS(keel_host_observed_build_ex)
-
 KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_build_wasm_package)(
     int64_t project, const char* input, const char* target, int64_t opt, const char* output,
     int64_t emit, const char* manifest, const char* base_url, int64_t wasm_debug, const char* kir,

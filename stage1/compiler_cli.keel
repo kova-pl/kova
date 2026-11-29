@@ -31,6 +31,7 @@ import bridge_link
 import build_wasm_split
 import compiler_timings
 import compiler_probe
+import compiler_observation
 import compiler_project
 import compiler_native
 import compiler_build_script
@@ -53,9 +54,6 @@ extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_build_wasm_package(project: i64, input: String, target: String, opt: i64,
     output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String,
     snapshot: String, trace: i64, object: String, libraries: String, sources: i64) -> i64
-extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: String, output: String, object: String,
-    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64,
-    release: i64, linkage: String, linker: String, probe: String, probe_fields: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
@@ -820,7 +818,7 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
         (!location.directory || build_file_stat(build_path(location.root, "build.keel")).kind == 0) {
         if let Some(project) = compiler_default_check_project(location) { return visit(project) }
     }
-    if opts.wasm_split_plan == "" && !opts.eject && opts.probe == "" && !opts.verify_perf_lock && opts.obs_anchors == "" &&
+    if opts.wasm_split_plan == "" && !opts.eject &&
         (location.root == "" || compiler_project_without_dependencies(location.root)) {
         let resolved = compiler_default_project(command, opts, location)
         if resolved.error != "" || !location.directory || !build_path_has_kind(build_path(location.root, "build.keel"), 1) {
@@ -1161,6 +1159,7 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
         write_state_cell(st.analysis_site_index, sym_index_new())
     }
     if opts.emit_sema_json || wasm_snapshot != 0 { write_state_cell(st.structured_output, 1) }
+    if compiler_observation_requested(opts) { write_state_cell(st.snapshot_schema, 2) }
     if opts.emit_sema_json { write_state_cell(st.json_diagnostics, 1) }
     if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
@@ -1230,9 +1229,9 @@ fn compile_input(in_path: String, project: SourceProject, testing: bool, opts: C
     if !opts.syntax_only && !str_eq(kir, "") &&
         (str_eq(opts.wasm_chunks, "layered") || opts.wasm_trace) {
         kir = kir ++ wasm_package_contracts(st)
-        if wasm_snapshot != 0 {
-            let _snapshot = svec_push(wasm_snapshot, semantic_snapshot(st, false))
-        }
+    }
+    if wasm_snapshot != 0 && !opts.syntax_only && kir != "" {
+        let _snapshot = svec_push(wasm_snapshot, semantic_snapshot(st, false))
     }
     return kir
 }
@@ -1466,6 +1465,10 @@ fn compiler_wasm_package(source: SourceProject, paths: i64, input: String, opts:
         flag(opts.wasm_trace), opts.object_path, libraries, fields) }
 }
 
+fn compiler_observation_requested(opts: CliOptions) -> bool {
+    return opts.verify_perf_lock || opts.obs_anchors != "" || opts.probe != ""
+}
+
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
     let source = SourceProject { ..resolved.source, cache_stats: cache_stats, loaded_paths: build_int_buffer(1, 0) }
     let input = svec_get(resolved.inputs, index)
@@ -1505,7 +1508,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
             }
         }
     }
-    let wasm_snapshot = if opts.wasm_trace || opts.wasm_chunks == "layered" {
+    let wasm_snapshot = if opts.wasm_trace || opts.wasm_chunks == "layered" || compiler_observation_requested(opts) {
         svec_new()
     } else { 0 }
     let kir = if frontend.mode == 1 { frontend.kir }
@@ -1580,7 +1583,6 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
                         kir: String, snapshot: String, paths: i64, bridge_ir: Option[LlvmEmitResult], stage1_link: bool,
                         response: String) -> i64 {
     let source = resolved.source
-    let project = source.handle
     let input = svec_get(resolved.inputs, index)
     let testing = command == "test"
     let library_output = resolved.library_output
@@ -1592,7 +1594,7 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
         else { prepare_native_libraries(resolved, index, opts, testing, archive, paths) orelse { return 1 } }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        return run_compiler_probe(resolved, input, kir, libraries, workspace, opts, testing)
+        return run_compiler_probe(resolved, input, kir, snapshot, libraries, workspace, opts, testing)
     }
     if str_eq(command, "build") {
         let mut output: String = opts.output
@@ -1635,9 +1637,7 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
         } else if opts.wasm_trace {
             compiler_wasm_package(source, paths, input, opts, output, true, kir, snapshot, libraries)
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
-            unsafe { keel_host_observed_build_ex(project, input, kir, output, object_path, opts.opt_level, libraries,
-                flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")),
-                flag(opts.release), opts.linkage, opts.linker, "", 0) }
+            compiler_observed_build(workspace, input, kir, snapshot, output, opts, libraries)
         } else {
             if opts.emit_llvm || opts.dump_ir || opts.graph != "" || opts.header_path != "" {
                 unsafe { keel_backend_require_kir_materialization() }
