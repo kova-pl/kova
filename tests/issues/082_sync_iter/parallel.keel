@@ -3,6 +3,7 @@ import std.fmt.{fmt_i64}
 import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.sync.{Channel}
+import std.task.{TaskMgr}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 
@@ -90,4 +91,34 @@ test "two chunks can rendezvous before the lexical join" {
     assert_eq(jobs[0], 42)
     assert_eq(jobs[1], 7)
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
+}
+
+
+test "parallel map borrows a coroutine stack slice until join" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let proceed = Channel.create(0)
+    defer proceed.destroy()
+    manager.spawn(move || {
+        let input: [4]i64 = [1, 2, 3, 4]
+        let output: []mut i64 = [0, 0, 0, 0]
+        par_map_into[i64, i64](input[..], output, options(), |value| {
+            let ready = select biased {
+                recv(proceed) => |result| { result catch |_| { -1 } },
+                tick(1000) => -1,
+            }
+            assert_eq(ready, 2)
+            return value * 2
+        }) catch |_| { assert(false); return }
+        for index in 0..output.len { assert_eq(output[index], (index + 1) * 2) }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        for _ in 0..4 {
+            assert(select biased {
+                send(proceed, 2) => true,
+                tick(1000) => false,
+            })
+        }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(0))
 }
