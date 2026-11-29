@@ -1,0 +1,17 @@
+(core module $storage (memory (export "mem") 1) (data (i32.const 0) "X"))
+(core instance $store (instantiate $storage))
+(alias core export $store "mem" (core memory $mem))
+(core func $stdout (canon lower (func @stdout@)))
+(core func $write (canon lower (func @write@) (memory $mem)))
+(core module $m
+  (import "host" "stdout" (func $stdout (result i32)))
+  (import "host" "write" (func $write (param i32 i32 i32 i32)))
+  (func (export "run") (result i32)
+    (call $write (call $stdout) (i32.const 0) (i32.const 1) (i32.const 8))
+    (loop $forever (br $forever))
+    unreachable))
+(core instance $i (instantiate $m (with "host" (instance
+  (export "stdout" (func $stdout))
+  (export "write" (func $write))))))
+(func $run (result (result)) (canon lift (core func $i "run")))
+(instance (export "wasi:cli/run@0.2.0") (export "run" (func $run)))

@@ -105,17 +105,26 @@ class Io:
         except EndOfStream:
             return err(Case("closed"))
         except (IoFailure, Cancelled) as failure:
-            handle = self.table.add(ERROR, failure)
-            return err(Case("last-operation-failed", handle))
+            return self._failed(failure)
+        except OSError as failure:
+            return self._failed(IoFailure(f"io-error:{failure.errno}"))
+
+    def _failed(self, failure):
+        handle = self.table.add(ERROR, failure)
+        return err(Case("last-operation-failed", handle))
 
     def read(self, handle, length, *, blocking=False, skip=False):
         source = self.table.get(handle, INPUT)
 
         def read():
-            if length and blocking:
-                self.wakeup.wait(source.ready)
-            data = source.read(min(length, CHUNK)) if length else b""
-            return len(data) if skip else data
+            if not length:
+                return 0 if skip else b""
+            while True:
+                if blocking:
+                    self.wakeup.wait(source.ready)
+                data = source.read(min(length, CHUNK))
+                if data or not blocking:
+                    return len(data) if skip else data
 
         return self._operation(read)
 
