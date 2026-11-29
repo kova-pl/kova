@@ -1,0 +1,287 @@
+package keelc_stage1
+
+import build_options
+import symbol_index
+
+struct FrontendKir {
+    lines: i64 = 0,
+    names: i64 = 0,
+    offsets: i64 = 0,
+    functions: i64 = 0,
+    valid: bool = false,
+}
+
+fn frontend_kir(text: String) -> FrontendKir {
+    let lines = build_strings(text, 10)
+    let names = svec_new()
+    let offsets = ivec_new()
+    let functions = sym_index_new()
+    let mut i = 0
+    while i < svec_len(lines) {
+        let line = svec_get(lines, i)
+        if build_ends(line, "\r") { svec_set(lines, i, str_slice(line, 0, str_len(line) - 1)) }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(lines) {
+        let line = svec_get(lines, i)
+        let mut name = ""
+        let _start = ivec_push(offsets, i)
+        i += 1
+        if str_starts_with(line, "FN ") {
+            let end = build_find_byte(line, 32, 3)
+            let tab = build_find_byte(line, 9, 3)
+            name = str_slice(line, 3, if tab < end { tab } else { end })
+            if name == "" || sym_index_find(functions, name) >= 0 { return FrontendKir {} }
+            sym_index_insert(functions, name, svec_len(names))
+            while i < svec_len(lines) && svec_get(lines, i) != "ENDFN" { i += 1 }
+            if i == svec_len(lines) { return FrontendKir {} }
+            i += 1
+        }
+        let _name = svec_push(names, name)
+    }
+    let _end = ivec_push(offsets, i)
+    return FrontendKir { lines: lines, names: names, offsets: offsets, functions: functions, valid: true }
+}
+
+fn frontend_kir_header(kir: FrontendKir, segment: i64) -> String {
+    return svec_get(kir.lines, ivec_get(kir.offsets, segment))
+}
+
+// Metadata gives imported functions EXT headers with types but no parameter names.
+fn frontend_kir_extern(header: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "EXT")
+    let mut start = 3
+    let mut depth = 0
+    let mut operand = 0
+    let mut i = start
+    while i <= str_len(header) {
+        let ch = if i == str_len(header) { 32 } else { str_at(header, i) }
+        if ch == 40 || ch == 91 { depth += 1 }
+        if ch == 41 || ch == 93 { depth -= 1 }
+        if ch == 32 && depth == 0 {
+            if operand >= 2 {
+                start = build_find_byte(header, 58, start) + 1
+                if start > i { return "" }
+            }
+            buf_push_str(out, " " ++ str_slice(header, start, i))
+            start = i + 1
+            operand += 1
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn frontend_generated_tokens(kir: FrontendKir, segment: i64, prefix: String, names: i64, seen: i64) {
+    let mut i = ivec_get(kir.offsets, segment)
+    while i < ivec_get(kir.offsets, segment + 1) {
+        let line = svec_get(kir.lines, i)
+        let _text = frontend_rename_tokens(line, prefix, seen, names, 0)
+        i += 1
+    }
+}
+
+// Collect tokens when replacements is zero. Quoted literals retain their bytes.
+fn frontend_rename_tokens(line: String, prefix: String, index: i64, names: i64, replacements: i64) -> String {
+    let mut out = 0
+    let mut copied = 0
+    let mut i = 0
+    let mut quoted = false
+    let width = str_len(prefix)
+    let size = str_len(line)
+    while i < size {
+        let ch = unsafe { keel_str_byte_at_known(line, size, i) }
+        if ch == 92 && quoted {
+            i += 2
+        } else if ch == 34 {
+            quoted = !quoted
+            i += 1
+        } else if !quoted && ch == 36 && i + width < size && str_slice(line, i, i + width) == prefix {
+            let start = i
+            i += width
+            while i < size {
+                let digit = unsafe { keel_str_byte_at_known(line, size, i) }
+                if digit < 48 || digit > 57 { break }
+                i += 1
+            }
+            if i > start + width {
+                let token = str_slice(line, start, i)
+                let slot = sym_index_find(index, token)
+                if replacements == 0 {
+                    if slot < 0 { sym_index_insert(index, token, svec_push(names, token)) }
+                } else if slot >= 0 {
+                    if out == 0 { out = buf_new() }
+                    buf_push_str(out, str_slice(line, copied, start))
+                    buf_push_str(out, svec_get(replacements, slot))
+                    copied = i
+                }
+            }
+        } else { i += 1 }
+    }
+    if out == 0 { return line }
+    buf_push_str(out, build_tail(line, copied))
+    return buf_as_str(out)
+}
+
+fn frontend_kir_directives_match(cached: FrontendKir, fresh: FrontendKir) -> bool {
+    let index = sym_index_new()
+    let counts = ivec_new()
+    let mut i = 0
+    while i < svec_len(cached.names) {
+        if svec_get(cached.names, i) == "" {
+            let line = frontend_kir_header(cached, i)
+            let slot = sym_index_find(index, line)
+            if slot < 0 { sym_index_insert(index, line, ivec_push(counts, 1)) }
+            else { ivec_set(counts, slot, ivec_get(counts, slot) + 1) }
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(fresh.names) {
+        let name = svec_get(fresh.names, i)
+        let line = frontend_kir_header(fresh, i)
+        if name == "" && line != "KIR 2" {
+            let slot = sym_index_find(index, line)
+            if slot >= 0 && ivec_get(counts, slot) > 0 {
+                ivec_set(counts, slot, ivec_get(counts, slot) - 1)
+            } else {
+                if !str_starts_with(line, "EXT ") { return false }
+                let external = str_slice(line, 4, build_find_byte(line, 32, 4))
+                let definition = sym_index_find(cached.functions, external)
+                if definition < 0 || frontend_kir_extern(frontend_kir_header(cached, definition)) != line { return false }
+            }
+        } else if name != "" && !str_starts_with(name, "$closure.") {
+            let definition = sym_index_find(cached.functions, name)
+            if definition < 0 || frontend_kir_header(cached, definition) != line { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn frontend_kir_closures(kir: FrontendKir, functions: i64, selected: bool) -> i64 {
+    let names = svec_new()
+    let seen = sym_index_new()
+    let mut i = 0
+    while i < svec_len(kir.names) {
+        let name = svec_get(kir.names, i)
+        if name != "" && !str_starts_with(name, "$closure.") &&
+            (sym_index_find(functions, name) >= 0) == selected {
+            frontend_generated_tokens(kir, i, "$closure.", names, seen)
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(names) {
+        let closure = sym_index_find(kir.functions, svec_get(names, i))
+        if closure < 0 { return 0 }
+        frontend_generated_tokens(kir, closure, "$closure.", names, seen)
+        i += 1
+    }
+    return names
+}
+
+fn frontend_kir_order_closures(names: i64) {
+    let mut i = 1
+    while i < svec_len(names) {
+        let name = svec_get(names, i)
+        let number = build_uint(build_tail(name, 9), 9223372036854775807)
+        let mut at = i
+        while at > 0 && build_uint(build_tail(svec_get(names, at - 1), 9), 9223372036854775807) > number {
+            svec_set(names, at, svec_get(names, at - 1))
+            at -= 1
+        }
+        svec_set(names, at, name)
+        i += 1
+    }
+}
+
+fn frontend_kir_replace(out: i64, cached: FrontendKir, old: i64, fresh: FrontendKir, replacement: i64,
+                        closure_index: i64, closures: i64) {
+    let temps = svec_new()
+    let fresh_temps = svec_new()
+    let temp_index = sym_index_new()
+    frontend_generated_tokens(cached, old, "$tmp.", temps, sym_index_new())
+    frontend_generated_tokens(fresh, replacement, "$tmp.", fresh_temps, temp_index)
+    let mut i = ivec_get(fresh.offsets, replacement)
+    while i < ivec_get(fresh.offsets, replacement + 1) {
+        let mut line = frontend_rename_tokens(svec_get(fresh.lines, i), "$closure.", closure_index, 0, closures)
+        // Equal counts give an injective positional mapping.
+        if svec_len(temps) == svec_len(fresh_temps) {
+            line = frontend_rename_tokens(line, "$tmp.", temp_index, 0, temps)
+        }
+        buf_push_str(out, line)
+        buf_push_byte(out, 10)
+        i += 1
+    }
+}
+
+// Splice only definitions owned by the edited package after checking that all
+// references and declarations remain compatible with the cached whole program.
+fn frontend_patch_kir(base: String, changed: String, functions: i64) -> String {
+    let cached = frontend_kir(base)
+    let fresh = frontend_kir(changed)
+    if !cached.valid || !fresh.valid || svec_len(fresh.names) == 0 { return "" }
+    let selected = sym_index_new()
+    let mut i = 0
+    while i < svec_len(functions) {
+        let name = svec_get(functions, i)
+        if sym_index_find(cached.functions, name) < 0 || sym_index_find(fresh.functions, name) < 0 { return "" }
+        sym_index_insert(selected, name, i)
+        i += 1
+    }
+    let traps = svec_new()
+    let trap_index = sym_index_new()
+    i = 0
+    while i < svec_len(fresh.names) {
+        let name = svec_get(fresh.names, i)
+        if str_starts_with(name, "$") && !str_starts_with(name, "$closure.") { return "" }
+        frontend_generated_tokens(fresh, i, "$trap.", traps, trap_index)
+        if svec_len(traps) != 0 { return "" }
+        i += 1
+    }
+    if !frontend_kir_directives_match(cached, fresh) { return "" }
+
+    let closures = frontend_kir_closures(cached, selected, true)
+    let other = frontend_kir_closures(cached, selected, false)
+    let replacements = frontend_kir_closures(fresh, selected, true)
+    if closures == 0 || other == 0 || replacements == 0 || svec_len(closures) != svec_len(replacements) { return "" }
+    frontend_kir_order_closures(closures)
+    let closure_index = sym_index_new()
+    i = 0
+    while i < svec_len(closures) {
+        let name = svec_get(closures, i)
+        if build_string_index(other, name) >= 0 { return "" }
+        sym_index_insert(closure_index, svec_get(replacements, i), i)
+        sym_index_insert(selected, name, i + svec_len(functions))
+        i += 1
+    }
+
+    let out = buf_new()
+    i = 0
+    while i < svec_len(cached.names) {
+        let name = svec_get(cached.names, i)
+        let edit = sym_index_find(selected, name)
+        if edit >= 0 {
+            let replacement = if edit < svec_len(functions) { name } else { svec_get(replacements, edit - svec_len(functions)) }
+            frontend_kir_replace(out, cached, i, fresh, sym_index_find(fresh.functions, replacement), closure_index, closures)
+        } else {
+            let mut line = ivec_get(cached.offsets, i)
+            while line < ivec_get(cached.offsets, i + 1) {
+                buf_push_str(out, svec_get(cached.lines, line))
+                buf_push_byte(out, 10)
+                line += 1
+            }
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+// The native driver retains its splice for the checked-in bootstrap seed.
+@export(symbol: "keel_stage1_patch_frontend_kir")
+fn stage1_patch_frontend_kir(base: String, changed: String, functions: i64) -> String {
+    return frontend_patch_kir(base, changed, functions)
+}

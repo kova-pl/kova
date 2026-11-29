@@ -2580,6 +2580,18 @@ bool frontend_extern_matches(std::string_view ext, std::string_view definition) 
     return signature == ext;
 }
 
+extern "C" int64_t keel_svec_new(void);
+
+// The checked-in bootstrap seed does not export the Stage-1 splice.
+#if defined(_MSC_VER)
+extern "C" const char* keel_stage1_patch_frontend_kir(const char*, const char*, int64_t);
+extern "C" const char* keel_missing_stage1_patch_frontend_kir(const char*, const char*, int64_t) { return nullptr; }
+#pragma comment(linker, "/alternatename:keel_stage1_patch_frontend_kir=keel_missing_stage1_patch_frontend_kir")
+#else
+extern "C" __attribute__((weak))
+const char* keel_stage1_patch_frontend_kir(const char*, const char*, int64_t) { return nullptr; }
+#endif
+
 bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
                         const FrontendCacheEntry& base_entry,
                         const FrontendCachePackage& changed_package,
@@ -3165,9 +3177,29 @@ int64_t patch_frontend_session(std::string_view kir, std::string_view bmeta_json
     }
 
     std::string patched;
-    if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
-        frontend_debug("patch: " + error);
-        return 0;
+    {
+        const std::unique_ptr<keel_chunk_mgr_t, decltype(&keel_chunk_mgr_dispose)> arena(
+            keel_chunk_mgr_create(std::numeric_limits<int64_t>::max()), keel_chunk_mgr_dispose);
+        if (!arena) return 0;
+        struct Scope {
+            explicit Scope(keel_chunk_mgr_t* arena) { keel_mem_push(arena); }
+            ~Scope() { keel_mem_pop(); }
+        } scope(arena.get());
+        const auto functions = keel_svec_new();
+        if (!functions) return 0;
+        for (const auto& name : package->functions)
+            if (keel_svec_push(functions, name.c_str()) < 0) return 0;
+        const auto* stage1 = keel_stage1_patch_frontend_kir(session.base.kir.c_str(), kir.data(), functions);
+        if (stage1) {
+            if (!*stage1) {
+                frontend_debug("patch: incompatible KIR");
+                return 0;
+            }
+            patched.assign(stage1);
+        } else if (!patch_frontend_kir(session.base.kir, kir, session.base, *package, patched, error)) {
+            frontend_debug("patch: " + error);
+            return 0;
+        }
     }
     slice_ms("splice");
 
