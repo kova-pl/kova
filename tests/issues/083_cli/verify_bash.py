@@ -48,6 +48,7 @@ def verify(bash, adapter, app):
         cases = [
             ("--mode=s", ["--mode=safe"]),
             ("--profile=", ["--profile=production"]),
+            ("--dest ~/", ["--dest", "~/item"]),
             ("--package quoted", ["--package", special]),
             ("--package='quoted v", ["--package=" + special]),
             ('--package="quoted v', ["--package=" + special]),

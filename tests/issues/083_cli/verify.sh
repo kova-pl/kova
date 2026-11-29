@@ -61,6 +61,13 @@ expect_output $'packages/api\\ v2\npackages/api-tests\n' bash --noprofile --norc
     _issue83_cli_completions "$2" packages/api --package
     printf "%s\n" "${COMPREPLY[@]}"
 ' bash "$scratch/completion.bash" "$app"
+expect_output $'\\~/item\n' bash --noprofile --norc -c '
+    source "$1"
+    COMP_WORDS=("$2" s --dest "~/")
+    COMP_CWORD=3
+    _issue83_cli_completions "$2" "~/" --dest
+    printf "%s\n" "${COMPREPLY[@]}"
+' bash "$scratch/completion.bash" "$app"
 python3 "$fixtures/verify_bash.py" "$BASH" "$scratch/completion.bash" "$app"
 
 if command -v zsh > /dev/null; then
