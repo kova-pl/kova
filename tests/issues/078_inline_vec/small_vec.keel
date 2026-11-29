@@ -1,6 +1,7 @@
 import std.collections.{Vec}
 import std.collections.inline_vec.array_vec.{InsertError}
 import std.collections.inline_vec.small_vec.{SmallVec}
+import std.mem.{ArenaMgr}
 import std.testing.{TestContext, TestDomain}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -19,7 +20,7 @@ fn main() -> i64 {
     let mut req = TestContext.create("issue-078 SmallVec")
 
     let before_allocs = unsafe { keel_rt_audit_alloc_total() }
-    let mut inline = SmallVec[i64, 4].create()
+    let mut inline = SmallVec[i64, 4].create([None; 4])
     assert(!inline.spilled())
     inline.push(10)
     inline.push(20)
@@ -39,9 +40,23 @@ fn main() -> i64 {
     req.expect_eq_i64(after_allocs, before_allocs,
         "SmallVec operations allocate nothing below inline capacity")
 
+    let arena = ArenaMgr.create(4096)
+    with (mem: arena) {
+        let before = arena.used()
+        let mut large = SmallVec[i64, 48].create([None; 48])
+        let mut index = 0
+        while index < 48 {
+            large.push(index)
+            index += 1
+        }
+        assert(!large.spilled() && large.len() == 48 && arena.used() == before)
+        large.destroy()
+    }
+    arena.destroy()
+
     let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
     let baseline_handles = unsafe { keel_rt_audit_live_handles() }
-    let mut spill = SmallVec[i64, 3].create()
+    let mut spill = SmallVec[i64, 3].create([None; 3])
     spill.push(1)
     spill.push(2)
     spill.push(3)
@@ -55,15 +70,21 @@ fn main() -> i64 {
     req.expect_eq_i64(spill.get(3) orelse -1, 4, "spill appends the triggering value")
     req.expect_true(unsafe { keel_rt_audit_alloc_total() } > before_spill,
         "spill performs the first allocation")
+    let after_spill = unsafe { keel_rt_audit_alloc_total() }
     req.expect_true(spill.insert(1, 9).is_ok(), "spilled insert succeeds")
     req.expect_eq_i64(spill.get(1) orelse -1, 9, "spilled insert shifts the suffix")
     req.expect_eq_i64(spill.remove(1) orelse -1, 9, "spilled remove returns the inserted value")
+    req.expect_eq_i64(unsafe { keel_rt_audit_alloc_total() }, after_spill,
+        "spilled operations within reserved capacity allocate nothing")
+    let mut spilled_snapshot = spill.slice()
     req.expect_false(spill.shrink_to_inline(), "shrink rejects lengths above N")
     req.expect_eq_i64(spill.pop() orelse -1, 4, "spilled pop preserves order")
     req.expect_true(spill.shrink_to_inline(), "shrink moves a short prefix back inline")
     req.expect_false(spill.spilled(), "shrink clears the spill mode")
     req.expect_eq_i64(spill.len(), 3, "shrink preserves the length")
     req.expect_eq_i64(spill.get(2) orelse -1, 3, "shrink preserves values")
+    req.expect_eq_i64(spilled_snapshot.pop() orelse -1, 4, "spilled snapshot owns its buffer")
+    spilled_snapshot.destroy()
     spill.clear()
     spill.destroy()
     req.expect_eq_i64(unsafe { keel_rt_audit_live_bytes() }, baseline_bytes,
@@ -71,7 +92,7 @@ fn main() -> i64 {
     req.expect_eq_i64(unsafe { keel_rt_audit_live_handles() }, baseline_handles,
         "small-vector handles are released")
 
-    let mut empty = SmallVec[i64, 0].create()
+    let mut empty = SmallVec[i64, 0].create([None; 0])
     req.expect_eq_i64(empty.inline_capacity(), 0, "N = 0 reports zero inline capacity")
     empty.push(7)
     req.expect_true(empty.spilled(), "N = 0 spills on the first push")
@@ -82,7 +103,7 @@ fn main() -> i64 {
     req.expect_false(empty.spilled(), "N = 0 shrinks after removing the last value")
     empty.destroy()
 
-    let mut bad = SmallVec[i64, 2].create()
+    let mut bad = SmallVec[i64, 2].create([None; 2])
     bad.push(1)
     let rejected = match bad.insert(2, 9) {
         Ok(_) => false,
@@ -95,7 +116,7 @@ fn main() -> i64 {
 
     let cleanup_bytes = unsafe { keel_rt_audit_live_bytes() }
     let cleanup_handles = unsafe { keel_rt_audit_live_handles() }
-    let mut nested = SmallVec[Vec[i64], 2].create()
+    let mut nested = SmallVec[Vec[i64], 2].create([None; 2])
     let mut index = 0
     while index < 3 {
         let item = Vec[i64].with_capacity(1)
@@ -103,7 +124,8 @@ fn main() -> i64 {
         nested.push(item)
         index += 1
     }
-    nested.clear_with(destroy_vec)
+    let removed = nested.pop() orelse { return 1 }
+    removed.destroy()
     nested.destroy_with(destroy_vec)
     req.expect_eq_i64(unsafe { keel_rt_audit_live_bytes() }, cleanup_bytes,
         "SmallVec clear_with releases spilled element resources")

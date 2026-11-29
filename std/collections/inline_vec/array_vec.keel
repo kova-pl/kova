@@ -2,12 +2,6 @@
 
 package std.collections.inline_vec
 
-// Keel currently requires a literal array-repeat count, so a const-generic
-// `[N]T` cannot be constructed inside a generic method. Keep one physical slot
-// bank and enforce the caller's `N` as the logical capacity. This preserves a
-// zero-allocation hot path for the small capacities the type is intended for.
-const ARRAY_VEC_INLINE_CAPACITY: i64 = 32
-
 pub enum CapacityExceeded {
     Full,
 }
@@ -17,35 +11,42 @@ pub enum InsertError {
     IndexOutOfBounds,
 }
 
+// Each vacant slot is None. Only the prefix [0..length) holds values.
 pub struct ArrayVec[T, const N: usize] {
-    slots: [32]Option[T],
+    slots: [N]Option[T],
     length: i64,
 }
 
 impl[T, const N: usize] ArrayVec[T, N] {
-    pub fn create() -> ArrayVec[T, N] {
-        assert_msg(N as i64 <= ARRAY_VEC_INLINE_CAPACITY,
-            "ArrayVec capacity exceeds the supported inline slot bank")
-        return ArrayVec[T, N] { slots: [None; 32], length: 0 }
+    // Pass an array of None, for example ArrayVec[i64, 4].create([None; 4]).
+    // Keel currently requires a literal repeat count at the construction site.
+    @no_alloc
+    pub fn create(slots: [N]Option[T]) -> ArrayVec[T, N] {
+        let mut index = 0
+        while index < slots.len {
+            assert_msg(slots[index].is_none(), "ArrayVec requires empty slots")
+            index += 1
+        }
+        return ArrayVec[T, N] { slots: slots, length: 0 }
     }
 
-    pub fn len(self) -> i64 {
+    @no_alloc pub fn len(self) -> i64 {
         return self.length
     }
 
-    pub fn capacity(self) -> i64 {
+    @no_alloc pub fn capacity(self) -> i64 {
         return N as i64
     }
 
-    pub fn is_empty(self) -> bool {
+    @no_alloc pub fn is_empty(self) -> bool {
         return self.length == 0
     }
 
-    pub fn is_full(self) -> bool {
+    @no_alloc pub fn is_full(self) -> bool {
         return self.length >= self.capacity()
     }
 
-    pub fn try_push(mut self, value: T) -> Result[void, CapacityExceeded] {
+    @no_alloc pub fn try_push(mut self, value: T) -> Result[void, CapacityExceeded] {
         if self.is_full() {
             return Err(CapacityExceeded.Full)
         }
@@ -54,7 +55,7 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return Ok(void)
     }
 
-    pub fn pop(mut self) -> Option[T] {
+    @no_alloc pub fn pop(mut self) -> Option[T] {
         if self.length == 0 {
             return None
         }
@@ -65,7 +66,7 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return value
     }
 
-    pub fn insert(mut self, index: i64, value: T) -> Result[void, InsertError] {
+    @no_alloc pub fn insert(mut self, index: i64, value: T) -> Result[void, InsertError] {
         if index < 0 || index > self.length {
             return Err(InsertError.IndexOutOfBounds)
         }
@@ -82,7 +83,7 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return Ok(void)
     }
 
-    pub fn remove(mut self, index: i64) -> Option[T] {
+    @no_alloc pub fn remove(mut self, index: i64) -> Option[T] {
         if index < 0 || index >= self.length {
             return None
         }
@@ -97,7 +98,7 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return value
     }
 
-    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+    @no_alloc pub fn swap_remove(mut self, index: i64) -> Option[T] {
         if index < 0 || index >= self.length {
             return None
         }
@@ -111,27 +112,21 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return value
     }
 
-    pub fn get(self, index: i64) -> Option[T] {
+    @no_alloc pub fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.length {
             return None
         }
         return self.slots[index]
     }
 
-    pub fn index_get(self, index: i64) -> T {
-        if index < 0 || index >= self.length {
+    @no_alloc pub fn index_get(self, index: i64) -> T {
+        return self.get(index) orelse {
             assert_msg(false, "ArrayVec index out of bounds")
-        }
-        return self.slots[index] orelse {
-            assert_msg(false, "ArrayVec slot is not initialized")
-            return self.slots[0] orelse {
-                assert_msg(false, "ArrayVec is empty")
-                return self.slots[0] orelse unreachable_value()
-            }
+            return unreachable_value[T]()
         }
     }
 
-    pub fn set(mut self, index: i64, value: T) -> bool {
+    @no_alloc pub fn set(mut self, index: i64, value: T) -> bool {
         if index < 0 || index >= self.length {
             return false
         }
@@ -139,7 +134,7 @@ impl[T, const N: usize] ArrayVec[T, N] {
         return true
     }
 
-    pub fn clear(mut self) -> void {
+    @no_alloc pub fn clear(mut self) -> void {
         let mut index = 0
         while index < self.length {
             self.slots[index] = None
@@ -148,60 +143,47 @@ impl[T, const N: usize] ArrayVec[T, N] {
         self.length = 0
     }
 
-    // Clear the initialized prefix while visiting each live value exactly once.
+    // Pop each live value before invoking its cleanup, from last to first.
     // The callback owns nested resource cleanup because Keel has no implicit Drop.
     pub fn clear_with(mut self, cleanup: fn(T) -> void) -> void {
-        let mut index = 0
-        while index < self.length {
-            if let Some(value) = self.slots[index] {
-                cleanup(value)
-            }
-            self.slots[index] = None
-            index += 1
+        while let Some(value) = self.pop() {
+            cleanup(value)
         }
-        self.length = 0
     }
 
     // Keel cannot return a borrowed slice from an owned value receiver, so this
-    // returns a zero-allocation snapshot of the initialized prefix.
-    pub fn slice(self) -> ArrayVec[T, N] {
-        let mut output = ArrayVec[T, N].create()
-        let mut index = 0
-        while index < self.length {
-            if let Some(value) = self.slots[index] {
-                let pushed = output.try_push(value)
-                assert_msg(pushed.is_ok(), "ArrayVec slice copy overflow")
-            }
-            index += 1
-        }
-        return output
-    }
+    // returns a shallow, zero-allocation snapshot of the initialized prefix.
+    @no_alloc pub fn slice(self) -> ArrayVec[T, N] { return self }
 
-    pub fn slice_range(self, start: i64, end: i64) -> ArrayVec[T, N] {
-        let mut output = ArrayVec[T, N].create()
+    @no_alloc pub fn slice_range(self, start: i64, end: i64) -> ArrayVec[T, N] {
+        let mut output = self
         if start < 0 || end < start || end > self.length {
+            output.clear()
             return output
         }
-        let mut index = start
-        while index < end {
-            if let Some(value) = self.slots[index] {
-                let pushed = output.try_push(value)
-                assert_msg(pushed.is_ok(), "ArrayVec range copy overflow")
-            }
+        let count = end - start
+        let mut index = 0
+        while index < count {
+            output.slots[index] = self.slots[start + index]
             index += 1
         }
+        while index < self.length {
+            output.slots[index] = None
+            index += 1
+        }
+        output.length = count
         return output
     }
 
-    pub fn iter_len(self) -> i64 {
+    @no_alloc pub fn iter_len(self) -> i64 {
         return self.length
     }
 
-    pub fn iter_get(self, index: i64) -> T {
+    @no_alloc pub fn iter_get(self, index: i64) -> T {
         return self.index_get(index)
     }
 
-    pub fn destroy(mut self) -> void {
+    @no_alloc pub fn destroy(mut self) -> void {
         self.clear()
     }
 
@@ -210,7 +192,6 @@ impl[T, const N: usize] ArrayVec[T, N] {
     }
 }
 
-fn unreachable_value[T]() -> T {
-    assert_msg(false, "unreachable")
+@no_alloc fn unreachable_value[T]() -> T {
     return unreachable_value[T]()
 }

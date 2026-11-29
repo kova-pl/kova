@@ -10,25 +10,22 @@ pub struct SmallVec[T, const N: usize] {
     heap: Option[Vec[T]],
 }
 
-fn heap_insert[T](heap: Vec[T], index: i64, value: T) -> bool {
+fn heap_insert[T](heap: Vec[T], index: i64, value: T) -> void {
     let count = heap.len()
     heap.push(value)
     let mut cursor = count
     while cursor > index {
-        let moved = heap.get(cursor - 1) orelse {
-            assert_msg(false, "SmallVec heap insert lost a prefix value")
-            return false
-        }
-        let _written = heap.set(cursor, moved)
+        let _ = heap.set(cursor, heap.index_get(cursor - 1))
         cursor -= 1
     }
-    return heap.set(index, value)
+    let _ = heap.set(index, value)
 }
 
 impl[T, const N: usize] SmallVec[T, N] {
-    pub fn create() -> SmallVec[T, N] {
+    // Pass an array of None, for example SmallVec[i64, 4].create([None; 4]).
+    @no_alloc pub fn create(slots: [N]Option[T]) -> SmallVec[T, N] {
         return SmallVec[T, N] {
-            inline: ArrayVec[T, N].create(),
+            inline: ArrayVec[T, N].create(slots),
             heap: None,
         }
     }
@@ -63,21 +60,17 @@ impl[T, const N: usize] SmallVec[T, N] {
         return self.heap.is_some()
     }
 
-    fn spill(mut self) -> void {
-        if self.heap.is_some() {
-            return
-        }
+    fn spill(mut self) -> Vec[T] {
         let target = if N < 4 { 8 } else { (N as i64) * 2 }
         let heap = Vec[T].with_capacity(target)
         let mut index = 0
         while index < self.inline.len() {
-            if let Some(value) = self.inline.get(index) {
-                heap.push(value)
-            }
+            heap.push(self.inline.index_get(index))
             index += 1
         }
         self.inline.clear()
         self.heap = Some(heap)
+        return heap
     }
 
     pub fn push(mut self, value: T) -> void {
@@ -90,10 +83,8 @@ impl[T, const N: usize] SmallVec[T, N] {
             assert_msg(pushed.is_ok(), "SmallVec inline push failed below capacity")
             return
         }
-        self.spill()
-        if let Some(heap) = self.heap {
-            heap.push(value)
-        }
+        let heap = self.spill()
+        heap.push(value)
     }
 
     pub fn pop(mut self) -> Option[T] {
@@ -109,18 +100,14 @@ impl[T, const N: usize] SmallVec[T, N] {
             return Err(InsertError.IndexOutOfBounds)
         }
         if let Some(heap) = self.heap {
-            let inserted = heap_insert(heap, index, value)
-            assert_msg(inserted, "SmallVec heap insert failed after bounds check")
+            heap_insert(heap, index, value)
             return Ok(void)
         }
         if self.inline.len() < N as i64 {
             return self.inline.insert(index, value)
         }
-        self.spill()
-        if let Some(heap) = self.heap {
-            let inserted = heap_insert(heap, index, value)
-            assert_msg(inserted, "SmallVec spilled insert failed after bounds check")
-        }
+        let heap = self.spill()
+        heap_insert(heap, index, value)
         return Ok(void)
     }
 
@@ -171,14 +158,10 @@ impl[T, const N: usize] SmallVec[T, N] {
     // owns nested cleanup because Keel has no implicit Drop.
     pub fn clear_with(mut self, cleanup: fn(T) -> void) -> void {
         if let Some(heap) = self.heap {
-            while true {
-                let value = match heap.pop() {
-                    Some(value) => value,
-                    None => { break },
-                }
+            while let Some(value) = heap.pop() {
                 cleanup(value)
             }
-            heap.clear()
+            return
         }
         self.inline.clear_with(cleanup)
     }
@@ -192,14 +175,9 @@ impl[T, const N: usize] SmallVec[T, N] {
         if length > N as i64 {
             return false
         }
-        self.inline.clear()
         let mut index = 0
         while index < length {
-            let value = heap.get(index) orelse {
-                assert_msg(false, "SmallVec spilled value disappeared during shrink")
-                return false
-            }
-            let pushed = self.inline.try_push(value)
+            let pushed = self.inline.try_push(heap.index_get(index))
             assert_msg(pushed.is_ok(), "SmallVec shrink exceeded inline capacity")
             index += 1
         }
@@ -208,16 +186,12 @@ impl[T, const N: usize] SmallVec[T, N] {
         return true
     }
 
+    // Shallow snapshot. A spilled snapshot owns its own Vec storage.
     pub fn slice(self) -> SmallVec[T, N] {
-        let mut output = SmallVec[T, N].create()
-        let mut index = 0
-        while index < self.len() {
-            if let Some(value) = self.get(index) {
-                output.push(value)
-            }
-            index += 1
+        if let Some(heap) = self.heap {
+            return SmallVec[T, N] { inline: self.inline, heap: Some(heap.clone()) }
         }
-        return output
+        return self
     }
 
     pub fn iter_len(self) -> i64 {
