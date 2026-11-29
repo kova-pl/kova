@@ -6,7 +6,7 @@ import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.net.{TcpStream}
-import std.text.scan.{byte_len}
+import std.text.scan.{byte_at, byte_len}
 
 extern "c" fn keel_tls_backend_status() -> i32
 extern "c" fn keel_tls_connect_fd(fd: i64, host: String, ca_file: String, deadline_ns: u64) -> i64
@@ -39,7 +39,8 @@ pub fn encode_alpn(protocols: []String, wire: ByteBuffer) -> Result[void, TlsAlp
     // The TLS extensions vector must fit the type, extension length and list length.
     // Validate the complete list before publishing any bytes so BadConfig leaves
     // the caller's buffer untouched.
-    let mut encoded_size = wire.len()
+    let start_len = wire.len()
+    let mut encoded_size = start_len
     for protocol in protocols {
         let size = byte_len(protocol)
         encoded_size += 1 + size
@@ -49,8 +50,25 @@ pub fn encode_alpn(protocols: []String, wire: ByteBuffer) -> Result[void, TlsAlp
     }
     for protocol in protocols {
         let size = byte_len(protocol)
-        wire.push_byte(size as u8) catch |_| { return Err(TlsAlpnErr.Tls(TlsErr.OutOfMemory)) }
-        wire.append_str(protocol) catch |_| { return Err(TlsAlpnErr.Tls(TlsErr.OutOfMemory)) }
+        wire.push_byte(size as u8) catch |_| {
+            wire.set_len(start_len)
+            return Err(TlsAlpnErr.Tls(TlsErr.OutOfMemory))
+        }
+        // Copy by the string's byte length. append_str goes through a C string
+        // boundary and truncates protocol names at an embedded NUL.
+        let mut index = 0
+        while index < size {
+            let byte = byte_at(protocol, index)
+            if byte < 0 {
+                wire.set_len(start_len)
+                return Err(TlsAlpnErr.Tls(TlsErr.BadConfig))
+            }
+            wire.push_byte(byte as u8) catch |_| {
+                wire.set_len(start_len)
+                return Err(TlsAlpnErr.Tls(TlsErr.OutOfMemory))
+            }
+            index += 1
+        }
     }
     return Ok(void)
 }
