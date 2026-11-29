@@ -537,16 +537,14 @@ impl Xxh3State {
         }
     }
 
-    fn drain_stripes(mut self, target: i64) -> void {
-        while self.stripes < target && self.buffered >= 64 {
-            let secret_offset = (self.stripes % XXH3_BLOCK_STRIPES) * 8
-            self.accumulate_buffer_stripe(0, secret_offset)
-            self.stripes += 1
-            if self.stripes % XXH3_BLOCK_STRIPES == 0 {
-                self.scramble_acc()
-            }
-            self.shift_buffer(64)
+    fn consume_buffer_stripe(mut self) -> void {
+        let secret_offset = (self.stripes % XXH3_BLOCK_STRIPES) * 8
+        self.accumulate_buffer_stripe(0, secret_offset)
+        self.stripes += 1
+        if self.stripes % XXH3_BLOCK_STRIPES == 0 {
+            self.scramble_acc()
         }
+        self.shift_buffer(64)
     }
 
     pub fn update(mut self, input: ByteString) -> void {
@@ -565,24 +563,28 @@ impl Xxh3State {
             self.long_mode = true
         }
 
-        let target = (self.total_len.wrapping_sub(1) / (XXH3_STRIPE_BYTES as u64)) as i64
-        self.drain_stripes(target)
-        let mut consumed = 0
-        while consumed < length {
+        let mut offset: i64 = 0
+        while offset < length {
             if self.buffered == XXH3_BUFFER_BYTES {
-                self.drain_stripes(target)
+                self.consume_buffer_stripe()
+                continue
             }
             let space = XXH3_BUFFER_BYTES - self.buffered
-            let remaining = length - consumed
+            let remaining = length - offset
             let take = if remaining < space { remaining } else { space }
             let mut index = 0
             while index < take {
-                self.buffer[self.buffered + index] = input.at(consumed + index) orelse 0
+                self.buffer[self.buffered + index] = input.at(offset + index) orelse 0
                 index += 1
             }
             self.buffered += take
-            consumed += take
-            self.drain_stripes(target)
+            offset += take
+            while offset < length && self.buffered >= XXH3_STRIPE_BYTES {
+                self.consume_buffer_stripe()
+            }
+        }
+        while self.buffered > XXH3_STRIPE_BYTES {
+            self.consume_buffer_stripe()
         }
     }
 
