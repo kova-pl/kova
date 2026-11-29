@@ -15,6 +15,7 @@ const CHOICE_LIMIT: i64 = 256
 const REPLAY_HEADER: String = "keel-prop-v1 "
 
 pub enum PropError {
+    InvalidConfig,
     ChoiceLimit,
     InvalidReplay,
     ReplayMismatch,
@@ -252,4 +253,180 @@ pub fn replay_property(replay: PropReplay, property: Property) -> Result[bool, P
     let passed = evaluated.passed
     evaluated.replay.destroy()
     return Ok(passed)
+}
+
+// Owns the minimized replay. case_index is zero-based.
+pub struct PropFailure {
+    pub case_index: i64,
+    pub original_choices: i64,
+    pub candidates_tested: i64,
+    pub replay: PropReplay,
+}
+
+struct ShrinkState {
+    best: PropReplay,
+    tested: i64,
+    accepted: i64,
+    budget: i64,
+}
+
+fn smaller_tape(candidate: DecisionLogView, best: DecisionLogView) -> bool {
+    if candidate.len() != best.len() { return candidate.len() < best.len() }
+    let mut index = 0
+    while index < candidate.len() {
+        let left = candidate.get(index) orelse { return false }
+        let right = best.get(index) orelse { return false }
+        if left.value != right.value { return left.value < right.value }
+        index += 1
+    }
+    return false
+}
+
+impl ShrinkState {
+    // A missing replacement deletes the block. During the trial, choices
+    // missing from the edited tape fall back to zero. run_case records the
+    // actual choices so an accepted trial always supports strict replay.
+    fn attempt(
+        mut self,
+        property: Property,
+        start: i64,
+        count: i64,
+        replacement: Option[u64],
+    ) -> bool {
+        if self.tested >= self.budget { return false }
+        let best = self.best.log.view()
+        let edited = DecisionLog.create()
+        defer edited.destroy()
+        let mut changed = false
+        let mut index = 0
+        while index < best.len() {
+            let decision = best.get(index) orelse { return false }
+            let in_block = index >= start && index < start + count
+            if !in_block || replacement != None {
+                let value = if in_block { replacement orelse 0 } else { decision.value }
+                assert_msg(
+                    edited.push(PAYLOAD_BYTES, decision.subject, value),
+                    "could not edit property choice",
+                )
+                if value != decision.value { changed = true }
+            } else {
+                changed = true
+            }
+            index += 1
+        }
+        if !changed { return false }
+
+        self.tested += 1
+        let trial = run_case(self.best.seed, Some(edited.view()), false, property) catch |_| {
+            return false
+        }
+        let passed = trial.passed
+        let replay = trial.replay
+        if passed || !smaller_tape(replay.log.view(), best) {
+            replay.destroy()
+            return false
+        }
+        let previous_log = self.best.log
+        self.best = replay
+        previous_log.destroy()
+        self.accepted += 1
+        return true
+    }
+
+    fn shrink_structure(mut self, property: Property) -> void {
+        let mut width = self.best.len()
+        while width > 0 && self.tested < self.budget {
+            let mut start = 0
+            while start < self.best.len() && self.tested < self.budget {
+                let remaining = self.best.len() - start
+                let size = if width < remaining { width } else { remaining }
+                if self.attempt(property, start, size, None) ||
+                (size > 1 && self.attempt(property, start, size, Some(0))) {
+                    start = 0
+                } else {
+                    start += size
+                }
+            }
+            width = width / 2
+        }
+    }
+
+    fn shrink_values(mut self, property: Property) -> void {
+        let length = self.best.len()
+        let mut index = 0
+        while index < length && self.tested < self.budget {
+            let choice = self.best.log.view().get(index) orelse { return }
+            if choice.value > 0 && !self.attempt(property, index, 1, Some(0)) {
+                let mut low: u64 = 0
+                let mut high = choice.value
+                if high > 1 {
+                    if self.attempt(property, index, 1, Some(1)) {
+                        if self.best.len() < length { return }
+                        high = 1
+                    } else {
+                        low = 1
+                    }
+                }
+                // Keep the current failing choice as the upper bound while
+                // probing smaller values. The surrounding passes can revisit
+                // positions whose predicate changed after other edits.
+                while high - low > 1 && self.tested < self.budget {
+                    let middle = low + (high - low) / 2
+                    if self.attempt(property, index, 1, Some(middle)) {
+                        if self.best.len() < length { return }
+                        high = middle
+                    } else {
+                        low = middle
+                    }
+                }
+            }
+            if self.best.len() < length { return }
+            index += 1
+        }
+    }
+}
+
+// Check cases from a deterministic seed. True passes and false fails.
+// shrink_budget counts re-evaluations after the first failure. The callback
+// must be deterministic and may be invoked repeatedly with the same choices.
+pub fn check_property(
+    seed: u64,
+    cases: i64,
+    shrink_budget: i64,
+    property: Property,
+) -> Result[Option[PropFailure], PropError] {
+    if cases < 0 || shrink_budget < 0 { return Err(PropError.InvalidConfig) }
+    let mut seeds = Rng.seeded(seed)
+    let mut case_seed = seed
+    let mut case_index = 0
+    while case_index < cases {
+        let run = try record_property(case_seed, property)
+        let passed = run.passed
+        let replay = run.replay
+        if !passed {
+            let original_choices = replay.len()
+            let mut state = ShrinkState {
+                best: replay,
+                tested: 0,
+                accepted: 0,
+                budget: shrink_budget,
+            }
+            while state.tested < state.budget {
+                let before = state.accepted
+                state.shrink_structure(property)
+                state.shrink_values(property)
+                if state.accepted == before { break }
+            }
+            return Ok(Some(PropFailure {
+                case_index: case_index,
+                original_choices: original_choices,
+                candidates_tested: state.tested,
+                replay: state.best,
+            }))
+        }
+        replay.destroy()
+        case_seed = seeds.next_u64()
+        case_index += 1
+    }
+    return Ok(None)
 }
