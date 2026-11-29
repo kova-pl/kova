@@ -2,8 +2,15 @@
 
 #include "lint_tool.hpp"
 
+#include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace keel::driver::detail {
 
@@ -74,26 +81,80 @@ inline std::size_t count_passed(const std::vector<CheckOutcome>& outcomes) {
     }));
 }
 
+inline void print_check_result(const CheckOutcome& outcome) {
+    for (const auto& diagnostic : outcome.diagnostics) {
+        std::cout << detail::display_path(diagnostic.file) << ':' << diagnostic.line << ':'
+                  << diagnostic.col << ": " << diagnostic.severity << '[' << diagnostic.code
+                  << "]: " << diagnostic.message;
+        if (!diagnostic.hint.empty()) std::cout << " (" << diagnostic.hint << ')';
+        std::cout << '\n';
+    }
+    std::cout << (outcome.pass ? "  ok\n" : "  failed\n");
+}
+
 inline void print_check_human(const std::vector<CheckOutcome>& outcomes) {
     for (const auto& outcome : outcomes) {
         std::cout << "checking " << display_path(outcome.target) << '\n';
-        for (const auto& diagnostic : outcome.diagnostics) {
-            std::cout << detail::display_path(diagnostic.file) << ':' << diagnostic.line << ':'
-                      << diagnostic.col << ": " << diagnostic.severity << '[' << diagnostic.code
-                      << "]: " << diagnostic.message;
-            if (!diagnostic.hint.empty()) std::cout << " (" << diagnostic.hint << ')';
-            std::cout << '\n';
-        }
-        if (outcome.pass)
-            std::cout << "  ok\n";
-        else
-            std::cout << "  failed\n";
+        print_check_result(outcome);
     }
     const auto passed = count_passed(outcomes);
     std::cout << "checked " << outcomes.size() << " target(s): " << passed << " passed, "
               << outcomes.size() - passed << " failed\n";
     std::cout.flush();
 }
+
+inline void flush_check_streams() {
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+}
+
+#if !defined(_WIN32)
+inline int wait_check_worker(pid_t pid, int& status) {
+    for (;;) {
+        const pid_t waited = waitpid(pid, &status, 0);
+        if (waited == pid) return 0;
+        if (waited < 0 && errno == EINTR) continue;
+        return -1;
+    }
+}
+
+inline int run_human_check_isolated(const std::vector<std::string>& targets,
+                                    const std::string& compiler) {
+    std::size_t passed = 0;
+    for (const auto& target : targets) {
+        const auto canonical_target = canonical_string(target);
+        std::cout << "checking " << display_path(canonical_target) << '\n';
+        flush_check_streams();
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const auto outcome = check_target(target, compiler, false, false);
+            print_check_result(outcome);
+            flush_check_streams();
+            _exit(outcome.pass ? 0 : 1);
+        }
+        if (pid < 0) {
+            const auto outcome = check_target(target, compiler, false, false);
+            print_check_result(outcome);
+            if (outcome.pass) ++passed;
+            continue;
+        }
+        int status = 0;
+        const bool waited = wait_check_worker(pid, status) == 0;
+        if (waited && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            ++passed;
+        } else if (!waited || !WIFEXITED(status)) {
+            std::cout << "  failed\n";
+        }
+    }
+    const auto failed = targets.size() - passed;
+    std::cout << "checked " << targets.size() << " target(s): " << passed << " passed, "
+              << failed << " failed\n";
+    std::cout.flush();
+    return failed == 0 ? 0 : 1;
+}
+#endif
 
 inline std::string check_json(const std::vector<CheckOutcome>& outcomes,
                               std::string_view timestamp = {},
@@ -461,6 +522,10 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
     };
 
     if (!watch) {
+#if !defined(_WIN32)
+        if (!json && discovery.files.size() > 1 && has_stage1_analyzer())
+            return detail::run_human_check_isolated(discovery.files, compiler_exe);
+#endif
         const auto outcomes = run_cycle(discovery.files, true);
         return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
     }
