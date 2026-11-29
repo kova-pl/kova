@@ -1650,7 +1650,9 @@ void test_stage1_analyzer_arena_cleanup() {
 }
 
 void test_stage1_analyzer_trap_cleanup_guard() {
-    constexpr int guard_count = 9;
+    // Two nodes per guard exceed the runtime's bounded detached-address table,
+    // so this exercises both exact tracking and the allocation-free fallback.
+    constexpr int guard_count = 72;
     static int cleanup_calls = 0;
     static int released_nodes = 0;
     static auto cleanup_reason = KEEL_CLEANUP_NORMAL;
