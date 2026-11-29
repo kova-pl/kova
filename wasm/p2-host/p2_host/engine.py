@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from threading import Lock
 
 import wasmtime
+from wasmtime import _ffi
 from wasmtime import component as wasm
 
 from .cli import CliExit
@@ -254,15 +255,42 @@ class Component:
             params = tuple(param for _, param in ty.params)
             result = ty.result
 
-        def invoke(*arguments):
+        def invoke(*arguments, owned=None):
             args = [self.values.lower(ty, arg) for ty, arg in zip(params, arguments)]
-            value = self._enter(function, self.store, *args)
+            if owned is None:
+                value = self._enter(function, self.store, *args)
+            else:
+                value = self._invoke_owned(function, args, owned)
             try:
                 return self.values.lift(self.store, result, value)
             finally:
                 self._enter(function.post_return, self.store)
 
         return invoke
+
+    def _invoke_owned(self, function, args, owned):
+        with ExitStack() as stack:
+            staged = []
+            copies = []
+            try:
+                for handle, arg in zip(owned, args, strict=True):
+                    resource = stack.enter_context(arg.to_any(self.store))
+                    staged.append((handle, resource))
+                    # Wasmtime's Python call consumes the wrapper. A second
+                    # wrapper for the same store index lets us reclaim it on error.
+                    ptr = _ffi.wasmtime_component_resource_any_clone(resource.ptr())
+                    copies.append(stack.enter_context(wasm.ResourceAny._from_ptr(ptr)))
+                result = self._enter(function, self.store, *copies)
+            except BaseException:
+                for handle, resource in reversed(staged):
+                    try:
+                        resource.drop(self.store)
+                    except wasmtime.WasmtimeError:
+                        # Canonical lowering removes transferred store indices.
+                        owned.remove(handle)
+                raise
+            owned.clear()
+            return result
 
     def run(self):
         """Run the command export and return a component-local exit status."""
@@ -273,10 +301,10 @@ class Component:
             return 0 if exit_status.success else 1
 
     def handle(self, listener, port, request):
-        def handle(*args):
-            self._export("wasi:http/incoming-handler@0.2.0", "handle")(*args)
+        def resolve():
+            return self._export("wasi:http/incoming-handler@0.2.0", "handle")
 
-        return self.host.http.incoming_handle(listener, port, request, handle)
+        return self.host.http.incoming_handle(listener, port, request, resolve=resolve)
 
 
 @contextmanager

@@ -3,6 +3,10 @@ import json
 from pathlib import Path
 from threading import Event
 import unittest
+from unittest.mock import patch
+
+import wasmtime
+from wasmtime import component as wasm
 
 from support import ROOT, grant, host
 from component_fixture import WitImports
@@ -195,6 +199,73 @@ def proxy():
 class ProxyTests(unittest.TestCase):
     listen = {"actions": ["listen"], "hosts": ["127.0.0.1"], "ports": [8080]}
     connect = {"actions": ["connect"], "hosts": ["api.test"], "ports": [443]}
+
+    def test_ingress_checks_export_before_allocating_resources(self):
+        wrong_signature = """(component
+          (core module $m (func (export "handle")))
+          (core instance $i (instantiate $m))
+          (func $handle (canon lift (core func $i "handle")))
+          (instance (export "wasi:http/incoming-handler@0.2.0") (export "handle" (func $handle))))"""
+        for wat, trap in (("(component)", "missing-wit-export"), (wrong_signature, "invalid-wit-signature")):
+            with self.subTest(trap=trap):
+                vm = host(grant=grant({"net": [self.listen]}))
+                with instantiate(vm, wat) as guest, patch.object(vm.resources, "add") as add:
+                    for _ in range(2):
+                        self.assertEqual(guest.handle("127.0.0.1", 8081, Request()), err(Case("HTTP-request-denied")))
+                        with self.assertRaisesRegex(Trap, trap):
+                            guest.handle("127.0.0.1", 8080, Request(body=b"hello"))
+                        self.assertEqual(len(vm.resources), 0)
+                    add.assert_not_called()
+
+    def test_ingress_reclaims_resources_after_pre_transfer_failure(self):
+        vm = host(grant=grant({"net": [self.listen]}))
+        with instantiate(vm, proxy()) as guest:
+            request = Request(body=b"echo")
+            add = vm.resources.add
+            convert = wasm.OwnType.convert_to_c
+            outparam_type = wasm.ResourceType.host(guest.ids["response-outparam"])
+
+            def fail_outparam_allocation(kind, value):
+                if kind == "response-outparam":
+                    raise Trap("resource-limit")
+                return add(kind, value)
+
+            def fail_outparam_conversion(ty, store, value, ptr):
+                if ty.ty == outparam_type:
+                    raise RuntimeError("cannot convert response outparam")
+                return convert(ty, store, value, ptr)
+
+            with patch.object(vm.resources, "add", side_effect=fail_outparam_allocation):
+                with self.assertRaisesRegex(Trap, "resource-limit"):
+                    guest.handle("127.0.0.1", 8080, request)
+            self.assertEqual(len(vm.resources), 0)
+            with patch.object(wasm.OwnType, "convert_to_c", fail_outparam_conversion):
+                with self.assertRaisesRegex(RuntimeError, "cannot convert response outparam"):
+                    guest.handle("127.0.0.1", 8080, request)
+            self.assertEqual(len(vm.resources), 0)
+            self.assertEqual(guest.handle("127.0.0.1", 8080, request), ok(Response(403, body=b"echo")))
+            self.assertEqual(len(vm.resources), 0)
+
+    def test_ingress_trap_preserves_transferred_resources_until_teardown(self):
+        program = """
+        (core module $m (func (export "handle") (param i32 i32) unreachable))
+        (core instance $i (instantiate $m))
+        (func $handle (param "request" (own @incoming@)) (param "response-out" (own @outparam@))
+          (canon lift (core func $i "handle")))
+        (instance (export "wasi:http/incoming-handler@0.2.0") (export "handle" (func $handle)))
+        """
+        wat = component(program, {
+            "consume": (HTTP, "[method]incoming-request.consume"),
+            "respond": (HTTP, "[static]response-outparam.set"),
+            "incoming": (HTTP, "type:incoming-request"),
+            "outparam": (HTTP, "type:response-outparam"),
+        })
+        vm = host(grant=grant({"net": [self.listen]}))
+        with instantiate(vm, wat) as guest:
+            with self.assertRaisesRegex(wasmtime.WasmtimeError, "unreachable"):
+                guest.handle("127.0.0.1", 8080, Request())
+            self.assertEqual(len(vm.resources), 2)
+        self.assertEqual(len(vm.resources), 0)
 
     def test_proxy_ingress_egress_and_denial(self):
         def transport(destination, request, options):

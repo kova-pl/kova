@@ -586,7 +586,7 @@ class Http:
             raise Trap("response-outparam-expired")
         slot.response = response
 
-    def incoming_handle(self, listener, port, request, guest):
+    def incoming_handle(self, listener, port, request, guest=None, *, resolve=None):
         if self.host.wakeup.cancelled:
             return err(TERMINATED)
         try:
@@ -599,17 +599,30 @@ class Http:
             return err(Case(BODY_SIZE, self.body_limit))
         if self.active_ingress:
             raise Trap("incoming-handler-active")
+        if resolve is not None:
+            guest = resolve()
+        if not callable(guest):
+            raise TypeError("incoming handler must be callable")
         slot = ResponseSlot()
-        resource = self.table.add(IN_REQUEST, Message(request))
-        outparam = self.table.add(OUTPARAM, slot)
+        owned = []
         self.active_ingress = True
         try:
-            guest(resource, outparam)
+            resource = self.table.add(IN_REQUEST, Message(request))
+            owned.append(resource)
+            outparam = self.table.add(OUTPARAM, slot)
+            owned.append(outparam)
+            if resolve is None:
+                owned.clear()
+                guest(resource, outparam)
+            else:
+                guest(resource, outparam, owned=owned)
         except Cancelled:
             return err(TERMINATED)
         finally:
             slot.active = False
             self.active_ingress = False
+            for handle in reversed(owned):
+                self.table.drop(handle)
         if self.host.wakeup.cancelled:
             return err(TERMINATED)
         if slot.response is None:
