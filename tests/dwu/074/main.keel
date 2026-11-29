@@ -886,26 +886,29 @@ fn test_trapping_discard() -> void {
     let token = CancelToken.create()
     let calls = Mutex[i64].create(0)
     let cleanups = Mutex[i64].create(0)
-    let outcome = scope.isolate_with(
-        token,
-        || -> AnyIntResult {
-            require("trapping discard cancels request", token.cancel(21))
-            return Err(bail("E_DISCARD", "discard this error before trapping"))
-        },
-        |error: AnyError| {
-            calls.set(calls.get() + 1)
-            defer { cleanups.set(cleanups.get() + 1) }
-            error.destroy()
-            assert_msg(false, "bounded disposal panic")
-        },
-    )
-    expect_canceled(outcome, 21)
+    let handler = || -> AnyIntResult {
+        require("trapping discard cancels request", token.cancel(21))
+        return Err(bail("E_DISCARD", "discard this error before trapping"))
+    }
+    let discard = |error: AnyError| {
+        calls.set(calls.get() + 1)
+        defer { cleanups.set(cleanups.get() + 1) }
+        error.destroy()
+        assert_msg(false, "disposal panic with a message longer than the inline string capacity")
+    }
+    let quota = QuotaArenaMgr.create(0)
+    with (mem: quota) {
+        let outcome = scope.isolate_with(token, handler, discard)
+        expect_canceled(outcome, 21)
+    }
     require("discard called once", calls.get() == 1)
     require("discard unwind cleanup ran", cleanups.get() == 1)
     require("discard released error", AnyError.live_count() == baseline)
     require("discard trap records cancellation once", scope.canceled_count() == 1)
     require("discard trap stays inside disposal", scope.fault_count() == 0)
+    require("discard recovery made no quota allocation", quota.quota_exceeded_count() == 0)
     expect_zero_lifecycle(scope, token)
+    quota.destroy()
     calls.destroy()
     cleanups.destroy()
     token.destroy()

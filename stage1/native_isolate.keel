@@ -107,14 +107,12 @@ fn isolate_trap_kind(st: CompilerState, ty: i64, code: String) -> String {
     return value
 }
 
-fn isolate_trap_info(st: CompilerState, ty: i64, trap: String, copy_message: bool) -> String {
+fn isolate_trap_info(st: CompilerState, ty: i64, trap: String) -> String {
     let info = "(var " ++ trap ++ ")"
     let kind = type_component(st, ty, lookup_member(st, ty, "kind"))
-    let message = "(field " ++ info ++ " message 1)"
-    let text = if copy_message { "(bin ++ (str \"\") " ++ message ++ ")" } else { message }
     return "(struct " ++ aggregate_name(st, ty) ++
         " kind=" ++ isolate_trap_kind(st, kind, "(field " ++ info ++ " kind 0)") ++
-        " message=" ++ text ++ " pcs=(field " ++ info ++ " pcs 2)" ++
+        " message=(field " ++ info ++ " message 1) pcs=(field " ++ info ++ " pcs 2)" ++
         " pc_count=(field " ++ info ++ " pc_count 3)" ++
         " holding_shared_lock=(field " ++ info ++ " holding_shared_lock 4))"
 }
@@ -125,34 +123,23 @@ fn emit_isolate_runtime(st: CompilerState) {
     let pcs = type_component(st, trap_ty, lookup_member(st, trap_ty, "pcs"))
     emit_line(st, "STRUCT_C $isolate.native_trap [ kind:i32 message:str pcs:" ++ ty_to_kir(st, pcs) ++
         " pc_count:u32 holding_shared_lock:bool ]")
-    if lookup_fn(st, "keel_rt_isolate_call") < 0 {
-        emit_line(st, "EXT keel_rt_isolate_call bool (fnptr:((i64)):(i64)) i64 i64 i64 i64 i64")
-    }
 }
 
-fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_ty: i64, output_ty: i64, output_slot: String) {
-    let captured = aggregate_kind(st, body_ty) == AGG_CLOSURE
-    let mut invoke = "(INVOKE (field (var $env) body 0))"
-    if captured {
+fn emit_isolate_body(st: CompilerState, target: String, body_ty: i64, output_ty: i64) {
+    let mut invoke = "(INVOKE (var $body))"
+    if aggregate_kind(st, body_ty) == AGG_CLOSURE {
         let captures = member_types(st, body_ty)
         invoke = "(call " ++ closure_function_name(type_component(st, body_ty, 1))
         let mut i = 2
         while i < ivec_len(captures) {
             let index = i64_text(i - 2)
-            invoke = invoke ++ " (field (field (var $env) body 0) capture" ++ index ++ " " ++ index ++ ")"
+            invoke = invoke ++ " (field (var $body) capture" ++ index ++ " " ++ index ++ ")"
             i += 1
         }
         invoke = invoke ++ ")"
     }
-    let mut code = "FN " ++ entry ++ " i64 $raw:i64\n" ++
-        "LET $env " ++ env_type ++ " (PTR_LOAD " ++ env_type ++ " (var $raw) (int 0))\n"
-    if output_ty == TY_VOID {
-        code = code ++ "EXPR " ++ invoke
-    } else {
-        code = code ++ "EXPR (PTR_STORE " ++ output_slot ++ " (field (var $env) out 1) (int 0)" ++
-            " (wrap some " ++ output_slot ++ " " ++ invoke ++ "))"
-    }
-    let _entry = svec_push(st.closure_functions, code ++ "\nRET (int 0)\nENDFN")
+    let code = "FN " ++ target ++ " " ++ ty_to_kir(st, output_ty) ++ " $body:" ++ ty_to_kir(st, body_ty) ++ "\n"
+    let _body = svec_push(st.closure_functions, code ++ "RET " ++ invoke ++ "\nENDFN")
 }
 
 fn parse_isolate(st: CompilerState, pos: i64) -> String {
@@ -213,42 +200,9 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    write_state_cell(st.isolate_trap_ty, trap_ty)
     let result_ty = result_type(st, pos, output_ty, trap_ty)
-    let result_kir = ty_to_kir(st, result_ty)
-    let output_slot = if output_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, output_ty)) }
-    let slot = new_temporary(st)
-    let raw_trap = new_temporary(st)
-    let native_trap = new_temporary(st)
-    let environment_slot = new_temporary(st)
-    let entry = "$isolate.entry." ++ new_temporary(st)
-    let env = "$isolate.env." ++ new_temporary(st)
-    let env_type = "struct:" ++ env
-    let body_kir = ty_to_kir(st, body_ty)
-    let _struct = svec_push(st.closure_structs, "STRUCT " ++ env ++ " body:" ++ body_kir ++ " out:i64")
-    emit_isolate_entry(st, entry, env_type, body_ty, output_ty, output_slot)
-    let output_storage = if output_ty == TY_VOID { "(int 0)" } else {
-        stack_slot(st, pos, "isolate_result:" ++ output_slot, "(wrap none " ++ output_slot ++ ")")
-    }
-    let success = if output_ty == TY_VOID { "(wrap ok " ++ result_kir ++ ")" } else {
-        "(wrap ok " ++ result_kir ++ " (orelse (PTR_LOAD " ++ output_slot ++ " (var " ++ slot ++ ") (int 0))" ++
-            " " ++ pattern_unreachable_value(st, output_ty) ++ "))"
-    }
-    let mut entry_ptr = "(FN_ADDR (fnptr:((i64)):(i64)) " ++ entry ++ ")"
-    let runtime = lookup_fn(st, "keel_rt_isolate_call")
-    if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 0) == 0 {
-        entry_ptr = "(PTR_LOAD i64 " ++ stack_slot(st, pos, "isolate_callback", entry_ptr) ++ " (int 0))"
-    }
-    let invoke = "(call keel_rt_isolate_call " ++ entry_ptr ++ " (var " ++ environment_slot ++ ")" ++
-        " (int 0) (int 0) (int 0) (var " ++ raw_trap ++ "))"
-    let failed = "(block (let " ++ native_trap ++ " struct:$isolate.native_trap" ++
-        " (PTR_LOAD struct:$isolate.native_trap (var " ++ raw_trap ++ ") (int 0)))" ++
-        " (tail (wrap err " ++ result_kir ++ " " ++ isolate_trap_info(st, trap_ty, native_trap, true) ++ ")))"
-    let closure_value = "(struct " ++ env ++ " body=" ++ body ++ " out=(var " ++ slot ++ "))"
-    let init = " (let " ++ slot ++ " i64 " ++ output_storage ++ ")" ++
-        " (let " ++ raw_trap ++ " i64 " ++ stack_words(st, pos, "isolate_trap", 11) ++ ")" ++
-        " (let " ++ environment_slot ++ " i64 " ++ stack_slot(st, pos, "isolate_env:" ++ env, closure_value) ++ ")"
+    let target = "$isolate.body." ++ new_temporary(st)
+    emit_isolate_body(st, target, body_ty, output_ty)
     set_last_ty(st, result_ty)
-    return "(with_expr " ++ result_kir ++ " none (block" ++ init ++
-        " (tail (ifexpr " ++ result_kir ++ " " ++ invoke ++ " " ++ success ++ " " ++ failed ++ "))))"
+    return "(ISOLATE " ++ ty_to_kir(st, result_ty) ++ " " ++ target ++ " " ++ body ++ ")"
 }
