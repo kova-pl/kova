@@ -121,6 +121,17 @@ extern "C" void keel_backend_set_global_cache_dir(const char* path) {
     keel::build::set_cli_hot_cache(path ? path : "");
 }
 
+extern "C" int64_t keel_backend_configure_cache(const char* workspace, const char* global) {
+    try {
+        keel::build::set_cli_hot_cache(global);
+        keel::build::set_cache_workspace(workspace);
+        return 0;
+    } catch (const std::exception& error) {
+        fprintf(stderr, "error: %s\n", error.what());
+        return 1;
+    }
+}
+
 namespace keel::codegen {
 
 const std::string* KirSourceLocationTable::file(uint32_t id) const noexcept {

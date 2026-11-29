@@ -47,6 +47,7 @@ extern "c" fn keel_host_with_project_snapshot(path: String, command: String, tar
     visit: fn(i64, i64, extern "c" fn(i64) -> i64) -> i64) -> i64
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64, paths: i64) -> i64
+extern "c" fn keel_backend_configure_cache(workspace: String, global_cache: String) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_build_wasm_package(project: i64, input: String, target: String, opt: i64,
     output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String,
@@ -816,7 +817,67 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
         (!location.directory || build_file_stat(build_path(location.root, "build.keel")).kind == 0) {
         if let Some(project) = compiler_default_check_project(location) { return visit(project) }
     }
+    if opts.wasm_split_plan == "" && !opts.eject && opts.probe == "" && !opts.verify_perf_lock && opts.obs_anchors == "" &&
+        (location.root == "" || (!build_path_has_kind(build_path(location.root, "build.keel"), 1) &&
+            compiler_project_without_dependencies(location.root))) {
+        return visit(compiler_default_project(command, opts, location))
+    }
     return with_host_compiler_project(command, opts, location, visit)
+}
+
+fn compiler_project_without_dependencies(root: String) -> bool {
+    let manifest = build_read_keel_manifest(root)
+    if manifest.error != "" { return false }
+    let data = manifest.data
+    let node = manifest.root
+    return build_field(data, node, "deps") == 0 && build_field(data, node, "build_deps") == 0 &&
+        build_field(data, node, "dev_deps") == 0
+}
+
+fn compiler_project_zones(location: CompilerProjectLocation, opts: CliOptions) -> BuildCacheZones {
+    let workspace = if location.root == "" { path_dirname(location.input) } else { location.root }
+    let cwd = build_realpath(".")
+    let scratch = path_dirname(compiler_scratch_root(""))
+    let os = build_native_os()
+    let medium = if build_volume_medium(workspace) == 1 { "network" } else { "local" }
+    return build_cache_zones(workspace, cwd, scratch, os, opts.io_profile, medium, opts.global_cache_dir, "")
+}
+
+fn compiler_default_project(command: String, opts: CliOptions, location: CompilerProjectLocation) -> CompilerProject {
+    let zones = compiler_project_zones(location, opts)
+    let inputs = svec_new()
+    let root = location.root
+    let source = SourceProject { root: root, local_cache: zones.local_cache }
+    let project = CompilerProject { zones: zones, source: source, inputs: inputs, output: "", cwd: "",
+        library_output: 0, native_dependencies: false, publication: 0, error: zones.error }
+    if zones.error != "" { return project }
+    if unsafe { keel_backend_configure_cache(zones.workspace, opts.global_cache_dir) } != 0 {
+        return CompilerProject { ..project, error: "cannot configure backend cache" }
+    }
+    if !location.directory {
+        let _input = svec_push(inputs, location.input)
+        return project
+    }
+
+    let layout = compiler_default_project_layout(root, command == "test")
+    let main = svec_get(layout, 0)
+    let input = if main == "" { svec_get(layout, 1) } else { main }
+    if input != "" { let _input = svec_push(inputs, input) }
+    if command == "test" {
+        let mut i = 2
+        while i < svec_len(layout) {
+            let _test = svec_push(inputs, svec_get(layout, i))
+            i += 1
+        }
+    }
+    if svec_len(inputs) == 0 {
+        return CompilerProject { ..project, error: if command == "test" { "no project test sources found" } else { "project has no entry source" } }
+    }
+    let manifest = build_read_keel_manifest(root)
+    let name = build_field_text(manifest.data, manifest.root, "name")
+    let suffix = if wasm_target(opts.target) { ".wasm" } else { unsafe { keel_host_executable_suffix() } }
+    let output = if command == "build" { build_path(root, "keel-out/bin/" ++ name ++ suffix) } else { "" }
+    return CompilerProject { ..project, cwd: root, output: output }
 }
 
 fn compiler_default_check_project(location: CompilerProjectLocation) -> Option[CompilerProject] {
@@ -1278,7 +1339,6 @@ fn compiler_wasm_package(source: SourceProject, paths: i64, input: String, opts:
 
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
     let source = SourceProject { ..resolved.source, cache_stats: cache_stats, loaded_paths: build_int_buffer(1, 0) }
-    let project = source.handle
     let input = svec_get(resolved.inputs, index)
     let testing = str_eq(command, "test")
     let library_output = resolved.library_output
@@ -1378,12 +1438,10 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         if !opts.shared { return 0 }
     }
     if str_eq(command, "check") { return 0 }
-    if project == 0 && opts.self_link && (!stage1_link || compiler_loads_extension_package(paths)) {
-        // Legacy lowering and native extensions require the host cache scope.
-        let location = CompilerProjectLocation { input: input }
-        return with_host_compiler_project(command, opts, location, |host: CompilerProject| -> i64 {
-            if host.error != "" { cli_error(host.error); return 1 }
-            return link_compiler_target(command, opts, host, index, timings, kir, snapshot, paths, bridge_ir, stage1_link, response)
+    if resolved.zones.workspace == "" && opts.self_link && (!stage1_link || compiler_loads_extension_package(paths)) {
+        return with_compiler_project(command, CliOptions { ..opts, self_link: false }, "", |snapshot_project: CompilerProject| -> i64 {
+            if snapshot_project.error != "" { cli_error(snapshot_project.error); return 1 }
+            return link_compiler_target(command, opts, snapshot_project, index, timings, kir, snapshot, paths, bridge_ir, stage1_link, response)
         })
     }
     return link_compiler_target(command, opts, resolved, index, timings, kir, snapshot, paths, bridge_ir, stage1_link, response)

@@ -44,6 +44,8 @@ const char* keel_backend_bridge_runtime_dir(void);
 const char* keel_backend_bridge_sdk(void);
 int64_t keel_backend_bridge_debug_crt(void);
 
+int64_t keel_backend_configure_cache(const char* workspace, const char* global_cache);
+
 // Bypass the whole-module index for the next KIR link on this thread.
 void keel_backend_require_kir_materialization(void);
 int64_t keel_backend_last_timing_us(int64_t which);
