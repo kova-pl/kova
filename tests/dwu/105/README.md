@@ -16,6 +16,8 @@ and requires a clean worktree.
 - panic and arithmetic-trap containment into a fixed safe 500 response;
 - structured reporting of the request method, path and trap kind;
 - reporter traps contained without replacing the safe recovery response;
+- cancellation raised by the reporter while handling an isolated fault, which
+  must return `Canceled(reason)` instead of a 500;
 - pre-canceled requests and cancellation racing a handler trap, both preserving
   the cancellation reason instead of producing a 500;
 - cancellation raised while a trapped handler unwinds, which must suppress both
