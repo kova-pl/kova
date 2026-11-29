@@ -397,27 +397,19 @@ fn hir_modal_outlives(hir: HirModule, world: HirIslandId, use_world: HirIslandId
 }
 
 fn hir_modal_buffer_crosses(a: HirModalAnalysis, scope: i64, id: HirExprId, destination: HirIslandId) -> bool {
-    let expr = a.hir.exprs.index_get(id.slot)
-    let value = hir_modal_value(a, scope, id)
-    let facts = hir_modal_type_facts(a.hir.types, value.type_id, a.visiting)
-    if (facts & HIR_MODAL_BUFFER) == 0 || expr.kind == HIR_EXPR_STR {
-        return true
-    }
-    if expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM {
-        let mut i = 0
-        while i < expr.args.len() {
-            if !hir_modal_buffer_crosses(a, scope, expr.args.index_get(i), destination) {
-                return false
-            }
-            i += 1
+    return hir_visit(a.hir, HirNode.Expr(id), |visit: HirVisit| {
+        if let HirNode.Expr(child) = visit.node {
+            let expr = a.hir.exprs.index_get(child.slot)
+            let value = hir_modal_value(a, scope, child)
+            let facts = hir_modal_type_facts(a.hir.types, value.type_id, a.visiting)
+            if (facts & HIR_MODAL_BUFFER) == 0 || expr.kind == HIR_EXPR_STR { return HirVisitAction.Prune }
+            if expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM ||
+                expr.kind == HIR_EXPR_MOVE || expr.kind == HIR_EXPR_CAST { return HirVisitAction.Descend }
+            if (value.island.slot < 0 && expr.kind != HIR_EXPR_EVACUATE) ||
+                !hir_modal_outlives(a.hir, value.island, destination) { return HirVisitAction.Stop }
         }
-        return true
-    }
-    if expr.kind == HIR_EXPR_MOVE || expr.kind == HIR_EXPR_CAST {
-        return hir_modal_buffer_crosses(a, scope, expr.operand, destination)
-    }
-    return (value.island.slot >= 0 || expr.kind == HIR_EXPR_EVACUATE) &&
-        hir_modal_outlives(a.hir, value.island, destination)
+        return HirVisitAction.Prune
+    })
 }
 
 fn hir_modal_return(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {

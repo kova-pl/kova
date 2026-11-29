@@ -415,3 +415,70 @@ fn hir_diagnose(out: Vec[HirDiagnostic], code: String, pos: i64, message: String
     }
     out.push(HirDiagnostic { code: code, pos: pos, message: message, causal_trace: trace })
 }
+
+// Child ownership is structural: e.g. a new statement opcode with a body
+// automatically visits that body. Callees, bindings and types are references,
+// not children. Typed arena IDs let a mutating visitor replace a node before
+// its children are read.
+enum HirNode { Expr(HirExprId), Stmt(HirStmtId), Body(HirBodyId) }
+enum HirVisitAction { Descend, Prune, Stop }
+struct HirVisit { node: HirNode, depth: i64 }
+
+fn hir_schedule(work: Vec[HirVisit], node: HirNode, depth: i64) {
+    let slot = match node {
+        HirNode.Expr(id) => id.slot,
+        HirNode.Stmt(id) => id.slot,
+        HirNode.Body(id) => id.slot,
+    }
+    if slot >= 0 { work.push(HirVisit { node: node, depth: depth }) }
+}
+
+fn hir_schedule_children(hir: HirModule, work: Vec[HirVisit], visit: HirVisit) {
+    let depth = visit.depth + 1
+    match visit.node {
+        HirNode.Expr(id) => {
+            let expr = hir.exprs.index_get(id.slot)
+            let mut i = expr.args.len()
+            while i > 0 {
+                i -= 1
+                hir_schedule(work, HirNode.Expr(expr.args.index_get(i)), depth)
+            }
+            hir_schedule(work, HirNode.Expr(expr.right), depth)
+            hir_schedule(work, HirNode.Expr(expr.operand), depth)
+        },
+        HirNode.Stmt(id) => {
+            let stmt = hir.stmts.index_get(id.slot)
+            let mut i = stmt.arms.len()
+            while i > 0 {
+                i -= 1
+                hir_schedule(work, HirNode.Body(stmt.arms.index_get(i).body), depth)
+            }
+            hir_schedule(work, HirNode.Body(stmt.else_body), depth)
+            hir_schedule(work, HirNode.Body(stmt.body), depth)
+            hir_schedule(work, HirNode.Expr(stmt.value), depth)
+            hir_schedule(work, HirNode.Expr(stmt.target), depth)
+        },
+        HirNode.Body(id) => {
+            let stmts = hir.bodies.index_get(id.slot).stmts
+            let mut i = stmts.len()
+            while i > 0 {
+                i -= 1
+                hir_schedule(work, HirNode.Stmt(stmts.index_get(i)), depth)
+            }
+        },
+    }
+}
+
+fn hir_visit(hir: HirModule, root: HirNode, visitor: fn(HirVisit) -> HirVisitAction) -> bool {
+    let work = Vec[HirVisit].new()
+    defer work.destroy()
+    hir_schedule(work, root, 0)
+    while let Some(visit) = work.pop() {
+        match visitor(visit) {
+            HirVisitAction.Descend => { hir_schedule_children(hir, work, visit) },
+            HirVisitAction.Prune => {},
+            HirVisitAction.Stop => { return false },
+        }
+    }
+    return true
+}
