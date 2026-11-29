@@ -8206,6 +8206,15 @@ fn parse_meta_primary(st: CompilerState, pos: i64, qualified: bool) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
+    if str_eq(package_name(st, pos), "std.config") &&
+        (str_eq(member, "config_decode") || str_eq(member, "config_encode")) {
+        let types = parse_meta_type_arguments(st)
+        let ty = ivec_get(types, 0)
+        let read = str_eq(member, "config_decode")
+        let decoder = wire_decoder(st, ty)
+        let method = if read { if str_eq(decoder, "") { "from_json" } else { decoder } } else { "to_json" }
+        return parse_wire_codec_call(st, pos, ty, method, read)
+    }
     if wire_direction(member) != 0 {
         let _type = read_wire_shape_type(st, pos, true)
         report_error_at(st, pos, "E0813", "wire shapes require a comptime expression or loop")
@@ -8280,6 +8289,25 @@ fn parse_meta_descriptor_member(st: CompilerState, pos: i64, index: i64, member:
     let owner: i64 = meta_binding_index(st, index, 2)
     let item: i64 = meta_binding_index(st, index, 3)
     if kind == META_WIRE_FIELD || kind == META_WIRE_VARIANT {
+        if str_eq(package_name(st, pos), "std.config") {
+            if kind == META_WIRE_FIELD && str_eq(member, "get") {
+                let _open = expect_kind(st, TOK_LPAREN, "`(` before the wire field receiver")
+                let input = parse_expected(st, owner)
+                let receiver = coerce_value(st, pos, owner, input, "wire field receiver")
+                let _end = expect_kind(st, TOK_RPAREN, "`)` after the wire field receiver")
+                set_last_ty(st, meta_field_type(st, owner, item))
+                return "(field " ++ receiver ++ " " ++ svec_get(member_names(st, owner), item) ++ " " ++ i64_text(item) ++ ")"
+            }
+            if kind == META_WIRE_FIELD && str_eq(member, "decode") {
+                let field = wire_member(st, owner, item, WIRE_READ)
+                return parse_wire_codec_call(st, pos, field.ty, field.decoder, true)
+            }
+            if kind == META_WIRE_VARIANT && str_eq(member, "value") && meta_variant_arity(st, owner, item) == 0 {
+                set_last_ty(st, owner)
+                let value = comptime_value(owner, item, "")
+                return comptime_kir_value(st, pos, owner, value, 0)
+            }
+        }
         let vm = comptime_vm(st)
         let direction = meta_binding_index(st, index, 5)
         let value = wire_descriptor_value(vm, pos, owner, item, direction, member, 0)
@@ -8454,7 +8482,9 @@ fn parse_builder_method(st: CompilerState, pos: i64, index: i64) -> String {
         let descriptor: i64 = meta_binding_find(st, name)
         let mut valid: bool = false
         if descriptor >= 0 {
-            if meta_binding_index(st, descriptor, 1) == META_FIELD {
+            let descriptor_kind = meta_binding_index(st, descriptor, 1)
+            if descriptor_kind == META_FIELD ||
+                (descriptor_kind == META_WIRE_FIELD && meta_field_is_pub(st, owner, meta_binding_index(st, descriptor, 3))) {
                 if meta_binding_index(st, descriptor, 2) == owner { valid = true }
             }
         }
@@ -8522,8 +8552,15 @@ fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> Stri
         if slot >= 0 {
             if meta_binding_index(st, slot, 5) != 0 { initialized = true }
         }
-        if !initialized {
-            let _name: i64 = svec_push(missing, svec_get(names, i))
+        if !initialized && str_eq(package_name(st, pos), "std.config") && meta_field_has_default(st, owner, i) {
+            let vm = comptime_vm(st)
+            let value = comptime_field_default(vm, owner, i, 0)
+            buf_push_str(out, " " ++ svec_get(names, i) ++ "=" ++ comptime_kir_value(st, pos, value.ty, value, 0))
+        } else if !initialized {
+            let name = if meta_field_is_pub(st, owner, i) || !meta_foreign_fields(st, pos, owner) {
+                svec_get(names, i)
+            } else { "<private field>" }
+            let _name: i64 = svec_push(missing, name)
         } else {
             let id: i64 = meta_binding_index(st, slot, 4)
             buf_push_str(out, " " ++ svec_get(names, i) ++ "=(var " ++ var_kir_name(st, id) ++ ")")
@@ -8719,13 +8756,36 @@ fn parse_ct_int_atom(st: CompilerState) -> i64 {
         let _checked: String = checked_integer_literal_text(st, pos, 14, false, "E0813")
         return const_decimal_bits(token_text(st, pos))
     }
+    let prefix = meta_prefix_length(st, pos)
+    if prefix > 0 && str_eq(package_name(st, pos), "std.config") {
+        set_pos(st, pos + prefix)
+        let member = peek_text(st)
+        let _member = expect_kind(st, TOK_IDENT, "a config type query")
+        let ty = read_wire_shape_type(st, pos, true)
+        if str_eq(member, "config_kind") { return wire_config_kind(st, ty) }
+        if str_eq(member, "config_has_codec") {
+            return flag(wire_has_codec(st, ty, true))
+        }
+        if str_eq(member, "config_can_encode") {
+            return flag(wire_has_codec(st, ty, false))
+        }
+        report_error_at(st, pos, "E0815", "unknown compile-time config query")
+        return 0
+    }
     if peek_kind(st) == 1 {
         let name: String = peek_text(st)
         advance(st)
         let meta_index: i64 = meta_binding_find(st, name)
         if meta_index >= 0 {
-            if meta_binding_index(st, meta_index, 1) == META_INT {
-                return meta_binding_index(st, meta_index, 2)
+            let kind = meta_binding_index(st, meta_index, 1)
+            if kind == META_INT { return meta_binding_index(st, meta_index, 2) }
+            if (kind == META_WIRE_FIELD || kind == META_WIRE_VARIANT) && consume_kind(st, TOK_DOT) {
+                let member = peek_text(st)
+                let _member = expect_kind(st, TOK_IDENT, "a compile-time wire descriptor property")
+                let vm = comptime_vm(st)
+                let value = wire_descriptor_value(vm, pos, meta_binding_index(st, meta_index, 2),
+                    meta_binding_index(st, meta_index, 3), meta_binding_index(st, meta_index, 5), member, 0)
+                if value.ty == TY_BOOL || is_integer_type(value.ty) { return value.bits }
             }
         }
         let params: i64 = read_state_cell(st.active_type_params)

@@ -270,6 +270,12 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
     }
     if str_eq(property, "aliases_json") { return comptime_value(TY_STRING, 0, wire_aliases_json(field.aliases)) }
     if str_eq(property, "sensitive") { return comptime_bool(field.sensitive) }
+    if str_eq(property, "is_pub") { return comptime_bool(public) }
+    if !variant && str_eq(property, "type_name") { return comptime_value(TY_STRING, 0, wire_type_name(st, field.ty)) }
+    if !variant && str_eq(property, "nested") {
+        return comptime_bool(wire_config_kind(st, field.ty) == 0 && str_eq(wire_kind(st, field.ty, WIRE_READ), "object") &&
+            str_eq(field.decoder, ""))
+    }
     if str_eq(property, "skipped") { return comptime_bool(field.skipped) }
     if str_eq(property, "flatten") { return comptime_bool(field.flatten) }
     if str_eq(property, "omit_none") { return comptime_bool(field.omit_none) }
@@ -282,7 +288,7 @@ fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
         if str_eq(property, "default_summary") {
             return comptime_value(TY_STRING, 0, wire_default_summary(st, owner, index, field))
         }
-        if str_eq(property, "default_value") && public && !field.sensitive {
+        if str_eq(property, "default_value") && public && (!field.sensitive || str_eq(package_name(st, pos), "std.config")) {
             return comptime_field_default(vm, owner, index, depth)
         }
     }
@@ -360,4 +366,43 @@ fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
         }
         i += 1
     }
+}
+
+// Used by the std.config adapter at specialization time. The standard types
+// use their existing constructors and codecs.
+fn wire_config_kind(st: CompilerState, ty: i64) -> i64 {
+    if ty == TY_STRING { return 1 }
+    if ty == TY_BOOL { return 2 }
+    if is_integer_type(ty) { return if is_unsigned_type(ty) { 4 } else { 3 } }
+    if is_float_type(ty) { return 5 }
+    if wire_secret_string(st, ty) { return 6 }
+    if aggregate_kind(st, ty) == AGG_ENUM { return 7 }
+    if declaration_in_package(st, ty, "std.time", "Duration") { return 8 }
+    return 0
+}
+
+fn wire_has_codec(st: CompilerState, ty: i64, read: bool) -> bool {
+    if !wire_is_nominal(st, ty) { return false }
+    if read && !str_eq(wire_decoder(st, ty), "") { return true }
+    if !read && !has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json") { return false }
+    let name = if read { "from_json" } else { "to_json" }
+    return lookup_fn(st, method_name(st, ty, name)) >= 0
+}
+
+fn parse_wire_codec_call(st: CompilerState, pos: i64, ty: i64, method: String, read: bool) -> String {
+    let _open = expect_kind(st, TOK_LPAREN, "`(` before the wire codec argument")
+    let args = operand_list()
+    let target = method_name(st, ty, method)
+    let id = lookup_fn(st, target)
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 16) || has_receiver(st, id) == read {
+        report_error_at(st, pos, "E0827", "configuration codec requires a public `" ++ method ++ "` method")
+        let _skip = parse_arguments(st, pos, method, 0, 0, args)
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let params = fn_param_types(st, id)
+    check_call_effects(st, pos, method, effect_mask(ivec_get(st.fn_flags, id)))
+    let text = parse_arguments(st, pos, method, params, 0, args)
+    set_last_ty(st, fn_ret(st, id))
+    return "(call " ++ kir_function_name(st, target) ++ text ++ ")"
 }

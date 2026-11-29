@@ -1,0 +1,165 @@
+package issue73_config
+
+import std.config
+import std.time.{Duration}
+import std.text.{contains}
+
+pub struct Server {
+    pub read_timeout: Duration,
+    @json(rename: "workers", aliases: ["threads"])
+    pub worker_count: u8 = 3,
+}
+
+pub struct Cache {
+    pub quota: u64 = 44,
+    pub enabled: bool = true,
+}
+
+pub enum Mode {
+    @json(rename: "strict", aliases: ["old"])
+    Strict,
+    Relaxed,
+}
+
+pub struct Credentials {
+    pub user: String = "admin",
+    pub password: String = "plain-default",
+}
+
+pub struct Options {
+    @json(aliases: ["http"]) pub server: Server,
+    pub cache: Cache = Cache { quota: 64 },
+    pub mode: Mode = Mode.Relaxed,
+    pub token: SecretString,
+    @sensitive pub password: String = "password-default",
+    @sensitive pub credentials: Credentials,
+    pub label: Option[String],
+    @json(skip_deserializing: true) pub sample: i64 = 11,
+    private_state: i64 = 7,
+}
+
+fn layers() -> Config {
+    let empty = ConfigLayer.create()
+    let defaults = empty.set("server.workers", .Int(2)).set("token", .Text("default-token"))
+    let file = empty.set("http.threads", .Int(4)).set("cache.enabled", .Bool(false)).set("label", .Text("file-label"))
+    let env = empty.set("APP_SERVER_READ_TIMEOUT", .Text("250ms")).set("APP_SERVER_WORKERS", .Text("5"))
+        .set("APP_CREDENTIALS_PASSWORD", .Text("env-password")).set("APP_MODE", .Text("old"))
+    let cli = empty.set("server.workers", .Int(6)).set("label", .Null).set("sample", .Int(99))
+    return resolve(defaults, file, env, cli)
+}
+
+test "typed config binds nested paths with provenance and redaction" {
+    let effective = load[Options](layers()) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert_eq(effective.value.server.read_timeout.as_ns(), 250000000)
+    assert_eq(effective.value.server.worker_count as i64, 6)
+    assert_eq(effective.value.cache.quota as i64, 64)
+    assert(!effective.value.cache.enabled)
+    assert(effective.value.mode == Mode.Strict)
+    assert(effective.value.token.expose() == "default-token")
+    assert(effective.value.password == "password-default")
+    assert(effective.value.credentials.password == "env-password")
+    assert(effective.value.label == None)
+    assert_eq(effective.value.sample, 11)
+    assert_eq(effective.value.private_state, 7)
+
+    assert(effective.source("server.read_timeout") == Some(ConfigSource.Env))
+    assert(effective.source("server.workers") == Some(ConfigSource.Cli))
+    assert(effective.source("cache.enabled") == Some(ConfigSource.File))
+    assert(effective.source("cache.quota") == Some(ConfigSource.Default))
+    assert(effective.source("token") == Some(ConfigSource.Default))
+    assert(effective.source("sample") == None)
+    let report = effective.effective_json()
+    assert(contains(report, "\"password\":{\"source\":\"Default\",\"value\":\"[REDACTED]\"}"))
+    assert(contains(report, "\"credentials.password\":{\"source\":\"Env\",\"value\":\"[REDACTED]\"}"))
+    assert(!contains(report, "default-token") && !contains(report, "env-password"))
+}
+
+test "descriptions are deterministic and do not expose sensitive defaults" {
+    let docs = describe[Options]()
+    assert(docs.json == describe[Options]().json)
+    assert(docs.markdown == describe[Options]().markdown)
+    assert(contains(docs.json, "\"env\":\"APP_SERVER_READ_TIMEOUT\""))
+    assert(contains(docs.json, "\"http.threads\""))
+    assert(contains(docs.markdown, "| cache.quota | APP_CACHE_QUOTA | u64 | 64 |"))
+    assert(contains(docs.markdown, "| credentials.password | APP_CREDENTIALS_PASSWORD | String | [REDACTED] |"))
+    assert(!contains(docs.json, "password-default") && !contains(docs.markdown, "plain-default"))
+    assert(!contains(docs.json, "private_state") && !contains(docs.markdown, "sample"))
+}
+
+test "failed inputs identify only their path and provenance" {
+    let empty = ConfigLayer.create()
+    let file = empty.set("server.read_timeout", .Text("40ms"))
+    let env = empty.set("APP_SERVER_WORKERS", .Text("300"))
+    let err = match load[Options](resolve(empty, file, env, empty)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(err.path == "server.workers" && err.source == Some(ConfigSource.Env))
+    assert(err.reason == "invalid configuration value")
+}
+
+test "layers stay immutable and preserve string bytes" {
+    let empty = ConfigLayer.create()
+    let older = empty.set("a:è", .Text("abc\0def")).set("b", .Int(-9223372036854775807 - 1))
+    let newer = older.set("a:è", .Text("changed"))
+    let a = resolve(older, empty, empty, empty).get("a:è") orelse { assert(false); return }
+    let b = resolve(newer, empty, empty, empty).get("b") orelse { assert(false); return }
+    assert(a.value == ConfigValue.Text("abc\0def"))
+    assert(b.value == ConfigValue.Int(-9223372036854775807 - 1))
+}
+
+pub struct CustomValue {
+    raw: String,
+}
+
+impl CustomValue {
+    pub fn decode(raw: String) -> Result[CustomValue, String] {
+        if raw != "123" { return Err(raw) }
+        return Ok(CustomValue { raw: raw })
+    }
+}
+
+pub struct ExtraOptions {
+    @json(aliases: ["size"]) pub count: u64,
+}
+
+pub struct MoreOptions {
+    @json(flatten: true) pub extra: ExtraOptions,
+    @sensitive @json(decoder: "decode") pub custom: CustomValue,
+    pub secret_input: String,
+}
+
+test "flat aliases, opaque decoders and secret sources use typed binding" {
+    let empty = ConfigLayer.create()
+    let files = empty.set("size", .Text("18446744073709551615")).set("custom", .Json("123"))
+        .set("secret_input", .Secret(SecretString.create("secret-input-value")))
+    let effective = load[MoreOptions](resolve(empty, files, empty, empty)) catch |err| {
+        assert_msg(false, err.path ++ " " ++ err.reason)
+        return
+    }
+    assert(effective.value.extra.count == 18446744073709551615)
+    assert(effective.value.custom.raw == "123")
+    assert(effective.value.secret_input == "secret-input-value")
+    assert(effective.source("count") == Some(ConfigSource.File))
+    assert(!contains(effective.effective_json(), "secret-input-value"))
+    assert(contains(effective.effective_json(), "\"secret_input\":{\"source\":\"File\",\"value\":\"[REDACTED]\"}"))
+    assert(contains(describe[MoreOptions]().json, "\"env\":\"APP_COUNT\""))
+    let cli = empty.set("custom", .Json("\"sensitive-error-text\""))
+    let failed = match load[MoreOptions](resolve(empty, files, empty, cli)) {
+        Err(error) => error,
+        Ok(_) => { assert(false); return },
+    }
+    assert(failed.path == "custom" && failed.source == Some(ConfigSource.Cli))
+    assert(!contains(failed.reason, "sensitive-error-text"))
+}
+
+fn main() {
+    let effective = load[Options](layers()) catch |err| {
+        assert_msg(false, err.reason)
+        return
+    }
+    println(effective.effective_json())
+}
