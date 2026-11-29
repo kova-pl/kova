@@ -14,6 +14,10 @@ extern "C" {
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
 void keel_vthread_destroy(int64_t manager);
+/* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
+ * and complete before return. */
+typedef int64_t (*keel_cpu_entry_fn_t)(int64_t arg);
+int64_t keel_vthread_offload_cpu(int64_t manager, keel_cpu_entry_fn_t entry, int64_t arg);
 
 /* Spawn returns a KEEL_SPAWN_* status. The dispatch variant links against
  * one top-level Keel function in the application:
@@ -63,10 +67,18 @@ int64_t keel_vthread_scope_create(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg);
 void keel_vthread_scope_cancel(int64_t scope);
 int64_t keel_vthread_scope_join(int64_t scope);
+void keel_vthread_scope_record_error(int64_t scope, int64_t error, bool fail_fast);
+int64_t keel_vthread_scope_join_error(int64_t scope);
 void keel_vthread_scope_destroy(int64_t scope);
 
 /* Scoped children can cancel or time out these waits. Slots follow the same
  * ownership rules as the vthread channel ABI above. */
+int64_t keel_sync_chan_create_with_permits(int64_t capacity);
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size,
+                               int64_t alignment, int64_t out);
+int64_t keel_sync_permit_storage(int64_t handle);
+void keel_sync_permit_send(int64_t handle);
+void keel_sync_permit_abort(int64_t handle);
 int64_t keel_sync_chan_send(int64_t channel, int64_t value);
 int64_t keel_sync_chan_recv(int64_t channel, int64_t slot);
 void keel_sync_chan_destroy(int64_t channel);
@@ -81,6 +93,8 @@ void keel_abi_select_set_send(int64_t sel, int64_t index, int64_t channel_handle
 void keel_abi_select_set_tick(int64_t sel, int64_t index, int64_t delay_ns);
 void keel_abi_select_set_canceled(int64_t sel, int64_t index);
 int64_t keel_abi_select_wait(int64_t sel);
+/* cursor points to a zero-initialized atomic uint64_t owned by the select site. */
+int64_t keel_abi_select_wait_fair(int64_t sel, void* cursor);
 int64_t keel_abi_select_status(int64_t sel); /* KEEL_SYNC_WAIT_* */
 int64_t keel_abi_select_value(int64_t sel);  /* valid for a successful recv */
 void keel_abi_select_destroy(int64_t sel);

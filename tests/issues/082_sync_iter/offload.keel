@@ -1,0 +1,193 @@
+import std.bytes.{ByteBuffer}
+import std.mem.{ArenaMgr}
+import std.sync.{Channel}
+import std.task.{TaskMgr, cancel_current, monotonic_now_ns, worker_index}
+
+@cfg(target_os: "macos")
+extern "c" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn dup(fd: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn dup(fd: i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn dup2(source: i32, destination: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn dup2(source: i32, destination: i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn close(fd: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn close(fd: i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> isize
+@cfg(target_os: "linux")
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> isize
+
+@cfg(target_os: "macos")
+@repr(.c)
+struct PipeEnds {
+    reader: i32,
+    writer: i32,
+}
+
+@cfg(target_os: "linux")
+@repr(.c)
+struct PipeEnds {
+    reader: i32,
+    writer: i32,
+}
+
+test "offloaded CPU work leaves the local carrier available" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let started = Channel.create(1)
+    defer started.destroy()
+    let observed = Channel.create(1)
+    defer observed.destroy()
+    let input = 21
+    manager.spawn(move || {
+        started.send(0) catch |_| { assert(false); return }
+        let output = manager.offload_cpu[i64](|| {
+            assert_eq(worker_index(), -1)
+            let end = monotonic_now_ns() + 15000000
+            while monotonic_now_ns() < end {}
+            return input * 2
+        }) catch |_| { assert(false); return }
+        assert_eq(output, 42)
+        assert_eq(observed.try_recv() orelse -1, 1)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = started.recv() catch |_| { assert(false); return }
+        observed.send(1) catch |_| { assert(false); return }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+}
+
+test "CPU offload declines canceled calls" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        cancel_current()
+        assert(match manager.offload_cpu[i64](|| { assert(false); return 0 }) {
+            Err(_) => true,
+            Ok(_) => false,
+        })
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+}
+
+@cfg(target_os: "macos")
+fn run_stalled_carrier(stderr_writer: i32) -> bool {
+    let saved = unsafe { dup(2) }
+    assert(saved >= 0)
+    defer { let _ = unsafe { close(saved) } }
+    assert_eq(unsafe { dup2(stderr_writer, 2) }, 2)
+    defer { let _ = unsafe { dup2(saved, 2) } }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(|| {
+        let end = monotonic_now_ns() + 8000000
+        while monotonic_now_ns() < end {}
+    }) catch |_| { return false }
+    return manager.join(monotonic_now_ns() + 2000000000)
+}
+
+@cfg(target_os: "linux")
+fn run_stalled_carrier(stderr_writer: i32) -> bool {
+    let saved = unsafe { dup(2) }
+    assert(saved >= 0)
+    defer { let _ = unsafe { close(saved) } }
+    assert_eq(unsafe { dup2(stderr_writer, 2) }, 2)
+    defer { let _ = unsafe { dup2(saved, 2) } }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(|| {
+        let end = monotonic_now_ns() + 8000000
+        while monotonic_now_ns() < end {}
+    }) catch |_| { return false }
+    return manager.join(monotonic_now_ns() + 2000000000)
+}
+
+@cfg(target_os: "windows")
+fn run_stalled_carrier(stderr_writer: i32) -> bool {
+    let _ = stderr_writer
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    return manager.join(monotonic_now_ns() + 2000000000)
+}
+
+@cfg(target_os: "macos")
+test "a non-yielding carrier slice emits a stall warning" {
+    let output = ByteBuffer.owned_with_capacity(1024) catch |_| { assert(false); return }
+    defer output.destroy()
+    let storage = output.as_mut_ptr()
+    assert_eq(unsafe { pipe(storage as *mut i32) }, 0)
+    let fds = unsafe { *(storage as *mut PipeEnds) }
+    defer { let _ = unsafe { close(fds.reader) } }
+    let joined = run_stalled_carrier(fds.writer)
+    assert_eq(unsafe { close(fds.writer) }, 0)
+    assert(joined)
+
+    let size = unsafe { read(fds.reader, storage, 1024) }
+    assert_msg(size > 0, "expected a stall warning on stderr")
+    output.set_len(size as i64)
+    let warning = output.to_str() catch |_| { assert(false); return }
+    let prefix = "keel: carrier stalled for "
+    let suffix = " ns; consider TaskMgr.offload_cpu\n"
+    assert(warning.len > prefix.len + suffix.len)
+    assert(warning[0..prefix.len] == prefix)
+    assert(warning[(warning.len - suffix.len)..warning.len] == suffix)
+}
+
+@cfg(target_os: "linux")
+test "a non-yielding carrier slice emits a stall warning" {
+    let output = ByteBuffer.owned_with_capacity(1024) catch |_| { assert(false); return }
+    defer output.destroy()
+    let storage = output.as_mut_ptr()
+    assert_eq(unsafe { pipe(storage as *mut i32) }, 0)
+    let fds = unsafe { *(storage as *mut PipeEnds) }
+    defer { let _ = unsafe { close(fds.reader) } }
+    let joined = run_stalled_carrier(fds.writer)
+    assert_eq(unsafe { close(fds.writer) }, 0)
+    assert(joined)
+
+    let size = unsafe { read(fds.reader, storage, 1024) }
+    assert_msg(size > 0, "expected a stall warning on stderr")
+    output.set_len(size as i64)
+    let warning = output.to_str() catch |_| { assert(false); return }
+    let prefix = "keel: carrier stalled for "
+    let suffix = " ns; consider TaskMgr.offload_cpu\n"
+    assert(warning.len > prefix.len + suffix.len)
+    assert(warning[0..prefix.len] == prefix)
+    assert(warning[(warning.len - suffix.len)..warning.len] == suffix)
+}
+
+@align(64)
+struct AlignedResult {
+    value: i64,
+}
+
+test "CPU offload supports over-aligned results" {
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let result = manager.offload_cpu[AlignedResult](|| {
+        return AlignedResult { value: 42 }
+    }) catch |_| { assert(false); return }
+    assert_eq(result.value, 42)
+    manager.offload_cpu[void](|| { assert_eq(worker_index(), -1) }) catch |_| { assert(false) }
+}
+
+test "CPU offload allocates managed results in the caller arena" {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let manager = TaskMgr.local(0)
+        let result = manager.offload_cpu[ref AlignedResult](|| {
+            return new AlignedResult { value: 42 }
+        }) catch |_| { manager.destroy(); assert(false); return }
+        manager.destroy()
+        assert(arena.used() > 0)
+        assert_eq(result.value, 42)
+    }
+}

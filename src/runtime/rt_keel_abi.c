@@ -2,6 +2,8 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -26,6 +28,8 @@ typedef struct {
         keel_local_sched_t* local;
     } sched;
     _Atomic(keel_sl_sched_t*) stackless;
+    keel_os_mutex_t cpu_gate;
+    keel_offload_pool_t* cpu;
 } vthread_manager_t;
 
 static atomic_flag stackless_gate = ATOMIC_FLAG_INIT;
@@ -137,6 +141,11 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     if (!fits_size(workers) || !fits_size(max_tasks)) return 0;
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
+    if (!keel_os_mutex_init(&manager->cpu_gate)) {
+        free(manager);
+        return 0;
+    }
+    manager->cpu = NULL;
     manager->isolated = true;
     manager->workers = (size_t)workers;
     manager->max_tasks = (size_t)max_tasks;
@@ -144,6 +153,7 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     atomic_init(&manager->stackless, NULL);
     manager->sched.ws = keel_ws_sched_create((size_t)workers, (size_t)max_tasks);
     if (!manager->sched.ws) {
+        keel_os_mutex_destroy(&manager->cpu_gate);
         free(manager);
         return 0;
     }
@@ -154,6 +164,11 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     if (!fits_size(max_tasks)) return 0;
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
+    if (!keel_os_mutex_init(&manager->cpu_gate)) {
+        free(manager);
+        return 0;
+    }
+    manager->cpu = NULL;
     manager->isolated = false;
     manager->workers = 0;
     manager->max_tasks = (size_t)max_tasks;
@@ -161,6 +176,7 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     atomic_init(&manager->stackless, NULL);
     manager->sched.local = keel_local_sched_create((size_t)max_tasks);
     if (!manager->sched.local) {
+        keel_os_mutex_destroy(&manager->cpu_gate);
         free(manager);
         return 0;
     }
@@ -185,7 +201,63 @@ void keel_vthread_destroy(int64_t handle) {
     }
     if (manager->isolated) keel_ws_sched_destroy(manager->sched.ws);
     else keel_local_sched_destroy(manager->sched.local);
+    keel_offload_pool_destroy(manager->cpu);
+    keel_os_mutex_destroy(&manager->cpu_gate);
     free(manager);
+}
+
+typedef struct {
+    keel_cpu_entry_fn_t entry;
+    int64_t arg;
+    keel_domain_t* domain;
+    void* arena;
+    keel_attenuation_cap_t cap;
+} cpu_call_t;
+
+static int64_t run_cpu_call(void* arg) {
+    const cpu_call_t* call = arg;
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_context_frame_t* previous = *slot;
+    keel_context_frame_t frame = {.domain = call->domain};
+    *slot = &frame;
+    keel_mem_push(call->arena);
+    keel_cap_scope_t cap;
+    keel_cap_scope_push(&cap, call->cap);
+    const int64_t result = call->entry(call->arg);
+    keel_cap_scope_pop(&cap);
+    keel_mem_pop();
+    *slot = previous;
+    return result;
+}
+
+int64_t keel_vthread_offload_cpu(int64_t handle, keel_cpu_entry_fn_t entry, int64_t arg) {
+    vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
+    if (!manager || !entry || keel_task_is_canceled() ||
+        keel_cancel_is_canceled(keel_task_ambient_cancel()) ||
+        atomic_load_explicit(&manager->shutting_down, memory_order_acquire)) {
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+
+    keel_os_mutex_lock(&manager->cpu_gate);
+    if (!manager->cpu) {
+        size_t workers = manager->isolated ? keel_ws_sched_num_workers(manager->sched.ws) : 2;
+        manager->cpu = keel_offload_pool_create(workers, manager->max_tasks ? manager->max_tasks : 64);
+    }
+    keel_offload_pool_t* cpu = manager->cpu;
+    keel_os_mutex_unlock(&manager->cpu_gate);
+    if (!cpu) return KEEL_SPAWN_OVERLOADED;
+
+    /* The caller lends its arena and job storage until the callback finishes.
+     * Managed values returned by the callback then live in the caller's arena. */
+    cpu_call_t call = {
+        .entry = entry, .arg = arg, .domain = keel_current_frame()->domain,
+        .arena = keel_mem_current(), .cap = keel_cap_snapshot(),
+    };
+    keel_io_err_t status = keel_offload_pool_run(cpu, run_cpu_call, &call, NULL, NULL);
+    if (status == KEEL_IO_OK) return KEEL_SPAWN_OK;
+    if (status == KEEL_IO_WOULD_BLOCK) return KEEL_SPAWN_OVERLOADED;
+    if (status == KEEL_IO_CLOSED) return KEEL_SPAWN_SHUTTING_DOWN;
+    return -1;
 }
 
 int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) {
@@ -450,6 +522,80 @@ static void unshare_sync_handle(int64_t handle, int64_t kind) {
     free(share);
 }
 
+typedef struct {
+    keel_mpmc_chan_t* channel;
+    void* box;
+    void* storage;
+    size_t size;
+    int64_t word;
+} abi_send_permit_t;
+
+int64_t keel_sync_chan_create_with_permits(int64_t capacity) {
+    if (!fits_size(capacity)) return 0;
+    return (int64_t)(intptr_t)keel_mpmc_chan_create_with_permits((size_t)capacity);
+}
+
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size,
+                               int64_t alignment, int64_t out) {
+    if (!channel || !out || !fits_size(size) || !fits_size(alignment) ||
+        alignment <= 0 || (alignment & (alignment - 1))) return KEEL_SYNC_WAIT_INIT_FAILED;
+    /* A channel's boxed slot is released with free(). Stage over-aligned
+     * payloads inside the permit, then copy them into that box at commit. */
+    size_t extra = 0;
+    if ((uint64_t)alignment > _Alignof(max_align_t)) {
+        if ((size_t)size > SIZE_MAX - sizeof(abi_send_permit_t) - ((size_t)alignment - 1))
+            return KEEL_SYNC_WAIT_INIT_FAILED;
+        extra = (size_t)size + (size_t)alignment - 1;
+    }
+    abi_send_permit_t* permit = calloc(1, sizeof(*permit) + extra);
+    if (!permit) return KEEL_SYNC_WAIT_INIT_FAILED;
+    permit->storage = &permit->word;
+    permit->size = (size_t)size;
+    if (size > 8) {
+        permit->box = malloc((size_t)size);
+        if (!permit->box) {
+            free(permit);
+            return KEEL_SYNC_WAIT_INIT_FAILED;
+        }
+        permit->storage = permit->box;
+    }
+    if (extra) {
+        uintptr_t mask = (uintptr_t)alignment - 1;
+        permit->storage = (void*)(((uintptr_t)(permit + 1) + mask) & ~mask);
+    }
+    permit->channel = (keel_mpmc_chan_t*)(intptr_t)channel;
+    keel_wait_status_t status = keel_mpmc_chan_reserve_wait(
+        permit->channel, keel_task_ambient_cancel(), deadline_ns);
+    if (status == KEEL_WAIT_OK) {
+        *(int64_t*)(intptr_t)out = (int64_t)(intptr_t)permit;
+    } else {
+        free(permit->box);
+        free(permit);
+    }
+    return status;
+}
+
+int64_t keel_sync_permit_storage(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    return (int64_t)(intptr_t)permit->storage;
+}
+
+void keel_sync_permit_send(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    void* slot = permit->box ? permit->box : &permit->word;
+    if (slot != permit->storage) memcpy(slot, permit->storage, permit->size);
+    int64_t value = permit->box ? (int64_t)(intptr_t)permit->box : permit->word;
+    keel_mpmc_chan_finish_permit(permit->channel, true, value);
+    free(permit);
+}
+
+void keel_sync_permit_abort(int64_t handle) {
+    abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    keel_mpmc_chan_finish_permit(permit->channel, false, 0);
+    free(permit->box);
+    free(permit);
+}
+
 int64_t keel_sync_chan_send(int64_t channel, int64_t value) {
     if (!channel) return KEEL_SYNC_WAIT_INIT_FAILED;
     return keel_mpmc_chan_send_wait((keel_mpmc_chan_t*)(intptr_t)channel, value, keel_task_ambient_cancel(), 0);
@@ -521,9 +667,7 @@ static int64_t abi_select_origin(bool has_deadline, keel_cancel_state_t* cancel)
     return origin ? origin : 1; /* Zero is the runtime's indefinite deadline. */
 }
 
-int64_t keel_abi_select_wait(int64_t sel) {
-    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
-    if (!select) return -1;
+static int64_t abi_select_wait(abi_select_t* select, size_t start) {
     select->status = KEEL_SYNC_WAIT_INIT_FAILED;
     select->value = 0;
     bool has_deadline = false;
@@ -547,7 +691,7 @@ int64_t keel_abi_select_wait(int64_t sel) {
     const size_t offset = 1;
     for (size_t i = 0; i < select->count; ++i) {
         keel_select_arm_t* arm = &arms[offset + i];
-        *arm = select->arms[i];
+        *arm = select->arms[(i + start) % select->count];
         if (arm->kind == KEEL_SELECT_RECV) {
             arm->as.recv.out = &select->value;
         } else if (has_deadline && arm->kind == KEEL_SELECT_DEADLINE) {
@@ -559,18 +703,36 @@ int64_t keel_abi_select_wait(int64_t sel) {
     }
 
     size_t winner;
-    // Tick arms already carry absolute deadlines and compete by source order.
+    /* Tick arms already carry absolute deadlines and compete in probe order. */
     select->status = keel_select_wait(arms, count, cancel, 0, &winner);
     if (arms != local) free(arms);
     if (winner == KEEL_SELECT_NO_ARM) {
         if (select->status == KEEL_SYNC_WAIT_CLOSED) select->status = KEEL_SYNC_WAIT_INIT_FAILED;
         return -1;
     }
+    winner = (winner + start) % select->count;
     if (select->status == KEEL_SYNC_WAIT_TIMED_OUT) {
         if (select->arms[winner].kind == KEEL_SELECT_DEADLINE) select->status = KEEL_WAIT_OK;
         if (select->arms[winner].kind == KEEL_SELECT_CANCEL) select->status = KEEL_SYNC_WAIT_CANCELED;
     }
     return (int64_t)winner;
+}
+
+int64_t keel_abi_select_wait(int64_t sel) {
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    return select ? abi_select_wait(select, 0) : -1;
+}
+
+int64_t keel_abi_select_wait_fair(int64_t sel, void* cursor) {
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    if (!select) return -1;
+    const keel_domain_t* domain = keel_current_frame()->domain;
+    uint64_t seed = keel_test_seed_from_environment(domain ? domain->rng_seed : 0);
+    /* Each expression rotates independently, even when a loop interleaves
+     * several selects with the same number of arms. */
+    uint64_t turn = atomic_fetch_add_explicit((_Atomic uint64_t*)cursor, 1, memory_order_relaxed);
+    size_t start = (turn % select->count + seed % select->count) % select->count;
+    return abi_select_wait(select, start);
 }
 
 int64_t keel_abi_select_status(int64_t sel) {

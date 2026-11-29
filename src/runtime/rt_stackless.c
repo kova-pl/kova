@@ -463,6 +463,7 @@ static void task_run(keel_sl_task_t* task) {
     sl_current_task = task;
     sl_last_status = task->last_status;
     task->state = KEEL_SL_RUNNING;
+    const uint64_t started_ns = keel_monotonic_now_ns();
 
     bool done = false;
     if (!task->handle) {
@@ -470,6 +471,7 @@ static void task_run(keel_sl_task_t* task) {
         if (!task->handle) done = true;
     }
     if (!done) done = keel_sl_coro_step(task->handle) == 0;
+    keel_carrier_warn_stall(started_ns);
 
     if (done) {
         if (task->handle) {

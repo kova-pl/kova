@@ -341,6 +341,7 @@ void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t al
 void keel_trap(const char* msg);
 
 /* Terminal runtime faults that must bypass user trap handlers. */
+uint64_t keel_test_seed_from_environment(uint64_t seed);
 void keel_rt_fatal_trap(const char* msg);
 
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
@@ -551,6 +552,7 @@ keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
 /* Returns true when the task has terminated, granting permission to dispose.
  * On a nonterminal return another worker may already have acquired the stack. */
+void keel_carrier_warn_stall(uint64_t started_ns);
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);

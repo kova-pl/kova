@@ -12,6 +12,11 @@ extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
 extern "c" fn keel_vthread_slot_create() -> i64
 extern "c" fn keel_vthread_slot_value(slot: i64) -> i64
 extern "c" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "c" fn keel_sync_chan_create_with_permits(capacity: i64) -> i64
+extern "c" fn keel_sync_chan_reserve(channel: i64, deadline_ns: i64, size: i64, alignment: i64, out: i64) -> i64
+@no_suspend @no_alloc extern "c" fn keel_sync_permit_storage(permit: i64) -> i64
+@no_suspend @no_alloc extern "c" fn keel_sync_permit_send(permit: i64) -> void
+@no_suspend @no_alloc extern "c" fn keel_sync_permit_abort(permit: i64) -> void
 extern "c" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
 extern "c" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
 extern "c" fn keel_sync_chan_destroy(channel: i64) -> void
@@ -119,7 +124,24 @@ pub struct ChannelOf[T] {
 
 impl [T] ChannelOf[T] {
     pub fn create(capacity: i64) -> ChannelOf[T] {
-        return ChannelOf[T] { raw: Channel.create(capacity) }
+        let handle = unsafe { keel_sync_chan_create_with_permits(capacity) }
+        assert_msg(handle != 0, "cannot allocate typed channel")
+        return ChannelOf[T] { raw: Channel { handle: handle, owned: true } }
+    }
+
+    pub fn reserve(self) -> Result[SendPermit[T], SyncErr] {
+        return self.reserve_deadline(0)
+    }
+
+    // The deadline is absolute monotonic time in nanoseconds. Zero uses the
+    // ambient deadline, if any. Close rejects future reservations and allows
+    // outstanding permits to finish before receivers observe terminal closure.
+    pub fn reserve_deadline(self, deadline_ns: i64) -> Result[SendPermit[T], SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_reserve(self.raw.handle, deadline_ns, sizeof[T](), alignof[T](), slot) }
+        if status != 1 { return Err(wait_error(status)) }
+        return Ok(SendPermit[T] { handle: unsafe { keel_vthread_slot_value(slot) } })
     }
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
@@ -164,6 +186,35 @@ impl [T] ChannelOf[T] {
             }
         }
         self.raw.destroy()
+    }
+}
+
+// Holds one send credit. Use `using let` to abort automatically on scope exit
+// unless ownership was consumed by send or abort. Resolve permits before destroy.
+@unique @must_use("send or abort the permit")
+pub struct SendPermit[T] {
+    handle: i64,
+}
+
+impl[T] SendPermit[T] {
+    @no_suspend @no_alloc
+    pub fn send(move self, value: T) -> void {
+        let SendPermit { handle: handle } = move self
+        unsafe {
+            ptr_store[T](keel_sync_permit_storage(handle), 0, value)
+            keel_sync_permit_send(handle)
+        }
+    }
+
+    @no_suspend @no_alloc
+    pub fn abort(move self) -> void {
+        let SendPermit { handle: handle } = move self
+        unsafe { keel_sync_permit_abort(handle) }
+    }
+
+    @no_suspend @no_alloc
+    pub fn close(move self) -> void {
+        self.abort()
     }
 }
 

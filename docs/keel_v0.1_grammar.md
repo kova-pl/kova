@@ -229,7 +229,7 @@ IfStmt       ::= 'if' ( 'let' Pattern '=' Expr | NoStructExpr ) Block
 MatchStmt    ::= 'match' NoStructExpr '{' MatchArm* '}' ;
 MatchArm     ::= Pattern ( 'if' Expr )? '=>' ( Block | Expr ','? ) ;
 
-SelectExpr   ::= 'select' '{' SelectArm* '}' ;
+SelectExpr   ::= 'select' 'biased'? '{' SelectArm* '}' ;   (* `biased` 为上下文关键字 *)
 SelectArm    ::= SelectPat '=>' ( '|' Ident '|' )? ( Block | Expr ','? ) ;
 SelectPat    ::= 'canceled' | Ident '(' CallArgList? ')' ;   (* `canceled` 在此处为上下文关键字 *)
 

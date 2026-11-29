@@ -100,6 +100,12 @@ const char* keel_cold_err_message(keel_cold_err_t h);
 const char* keel_cold_err_root_code(keel_cold_err_t h);
 const char* keel_cold_err_root_message(keel_cold_err_t h);
 int64_t keel_cold_err_depth(keel_cold_err_t h);
+/* The scope links owned packets before publishing the group. Freeing a group
+ * also frees its causes. Unattached lists are freed by their owner. */
+keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h);
+void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next);
+keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes);
+int64_t keel_cold_err_cause_count(keel_cold_err_t h);
 bool keel_cold_err_has_code(keel_cold_err_t h, const char* code);
 const char* keel_cold_err_format_chain(keel_cold_err_t h);
 void keel_cold_err_free(keel_cold_err_t h);

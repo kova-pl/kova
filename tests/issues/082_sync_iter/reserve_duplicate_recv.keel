@@ -1,0 +1,67 @@
+import std.io.{Reactor}
+import std.sync.{Channel, ChannelOf}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn check_duplicate_receive_reservation(commit: bool) {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel.create(1)
+    defer admitted.destroy()
+    let attempted = Channel.create(1)
+    defer attempted.destroy()
+    let selected = Channel.create(1)
+    defer selected.destroy()
+    let select_done = Channel.create(1)
+    defer select_done.destroy()
+    let sent = Channel.create(1)
+    defer sent.destroy()
+    let released = Channel.create(1)
+    defer released.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        let value = select {
+            recv(channel) => |result| { result catch |_| { -1 } },
+            recv(channel) => |result| { result catch |_| { -1 } },
+        }
+        selected.send(value) catch |_| { assert(false); return }
+        select_done.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+
+    manager.spawn(move || {
+        using let permit = channel.reserve() catch |_| { assert(false); return }
+        let reactor = Reactor.create()
+        defer reactor.destroy()
+        admitted.send(1) catch |_| { assert(false); return }
+        let _ = attempted.recv() catch |_| { assert(false); return }
+        reactor.sleep_ns(10000000) catch |_| { assert(false); return }
+        let early = match sent.try_recv() { Some(_) => true, None => false }
+        assert(!early)
+        if commit { permit.send(42) } else { permit.abort() }
+        released.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+
+    manager.spawn(move || {
+        let _ = admitted.recv() catch |_| { assert(false); return }
+        attempted.send(1) catch |_| { assert(false); return }
+        channel.send(7) catch |_| { assert(false); return }
+        sent.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+
+    if commit {
+        manager.spawn(move || {
+            let _ = released.recv() catch |_| { assert(false); return }
+            let _ = select_done.recv() catch |_| { assert(false); return }
+            assert_eq(channel.recv() catch |_| { -1 }, 7)
+        }) catch |_| { assert(false); return }
+    }
+
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+    assert_eq(selected.try_recv() orelse -1, if commit { 42 } else { 7 })
+}
+
+test "a zero-capacity reservation excludes every receive arm in one select" {
+    check_duplicate_receive_reservation(true)
+    check_duplicate_receive_reservation(false)
+}

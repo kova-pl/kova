@@ -6,6 +6,8 @@
 #endif
 
 #include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1064,6 +1066,14 @@ static bool freeze_record(keel_exec_rec_t* rec) {
     (void)rec;
     return false;
 #endif
+}
+
+void keel_carrier_warn_stall(uint64_t started_ns) {
+    uint64_t elapsed_ns = keel_monotonic_now_ns() - started_ns;
+    if (elapsed_ns > UINT64_C(5000000)) {
+        fprintf(stderr, "keel: carrier stalled for %" PRIu64 " ns; consider TaskMgr.offload_cpu\n",
+                elapsed_ns);
+    }
 }
 
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {

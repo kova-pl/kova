@@ -1,0 +1,197 @@
+import std.sync.{Channel, ChannelOf, SyncErr}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.testing.sim.{SimUniverse}
+
+struct Item {
+    sequence: i64,
+    checksum: i64,
+}
+
+fn publish(channel: ChannelOf[Item], sequence: i64) {
+    using let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+    cancel_current()
+    permit.send(Item { sequence: sequence, checksum: sequence * 7 })
+}
+
+test "seeded cancellation fuzz" {
+    let sim = SimUniverse.create(82, 0)
+    defer sim.destroy()
+    let channel = ChannelOf[Item].create(1)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let mut sequence = 0
+    while sequence < 96 {
+        let number = sequence
+        let decision = sim.next_u64() % 4
+        manager.spawn(move || {
+            if decision == 0 {
+                cancel_current()
+                assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
+            } else if decision == 1 {
+                using let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+                cancel_current()
+            } else if decision == 2 {
+                let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+                permit.abort()
+            } else {
+                publish(channel, number)
+            }
+        }) catch |_| { assert_msg(false, "spawn failed"); return }
+        assert(manager.join(0))
+        if decision == 3 {
+            let value = channel.try_recv() orelse { assert_msg(false, "committed item lost"); return }
+            assert_eq(value.sequence, number)
+            assert_eq(value.checksum, number * 7)
+        }
+        assert(match channel.try_recv() { None => true, Some(_) => false })
+        let credit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch |_| {
+            assert_msg(false, "send credit leaked"); return
+        }
+        credit.abort()
+        sequence += 1
+    }
+}
+
+test "permit deadline and close" {
+    let channel = ChannelOf[Item].create(2)
+    defer channel.destroy()
+    using let first = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+    let second = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+    assert(match channel.reserve_deadline(monotonic_now_ns() + 1000000) {
+        Err(SyncErr.TimedOut) => true,
+        _ => false,
+    })
+    second.abort()
+    channel.send(Item { sequence: 1, checksum: 7 }) catch |_| { assert_msg(false, "send failed"); return }
+    channel.close()
+    assert(match channel.reserve() { Err(SyncErr.Closed) => true, _ => false })
+    first.send(Item { sequence: 2, checksum: 14 })
+    assert_eq((channel.recv() catch |_| { assert_msg(false, "recv failed"); return }).sequence, 1)
+    assert_eq((channel.recv() catch |_| { assert_msg(false, "recv failed"); return }).sequence, 2)
+    assert(match channel.recv() { Err(SyncErr.Closed) => true, _ => false })
+}
+
+test "rendezvous permit" {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+        permit.send(42)
+    }) catch |_| { assert_msg(false, "spawn failed"); return }
+    manager.spawn(move || {
+        assert_eq(channel.recv() catch |_| { assert_msg(false, "recv failed"); return }, 42)
+    }) catch |_| { assert_msg(false, "spawn failed"); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+}
+
+fn check_reserved_rendezvous(commit: bool) {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel.create(1)
+    defer admitted.destroy()
+    let attempted = Channel.create(1)
+    defer attempted.destroy()
+    let completed = Channel.create(1)
+    defer completed.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        let first = channel.recv() catch |_| { assert(false); return }
+        assert_eq(first, if commit { 42 } else { 7 })
+        if commit { assert_eq(channel.recv() catch |_| { assert(false); return }, 7) }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        using let permit = channel.reserve() catch |_| { assert(false); return }
+        admitted.send(1) catch |_| { assert(false); return }
+        let _ = attempted.recv() catch |_| { assert(false); return }
+        assert(match completed.try_recv() { None => true, Some(_) => false })
+        if commit { permit.send(42) } else { permit.abort() }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = admitted.recv() catch |_| { assert(false); return }
+        attempted.send(1) catch |_| { assert(false); return }
+        channel.send(7) catch |_| { assert(false); return }
+        completed.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+    assert_eq(completed.try_recv() orelse -1, 1)
+}
+
+test "rendezvous permit keeps an ordinary sender from taking its receiver" {
+    check_reserved_rendezvous(true)
+}
+
+test "aborting a rendezvous permit wakes the ordinary sender and receiver" {
+    check_reserved_rendezvous(false)
+}
+
+test "an ordinary send can match a different receiver while a permit is held" {
+    let channel = ChannelOf[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel.create(1)
+    defer admitted.destroy()
+    let paired = Channel.create(1)
+    defer paired.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        assert_eq(channel.recv() catch |_| { assert(false); return }, 42)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        using let permit = channel.reserve() catch |_| { assert(false); return }
+        admitted.send(1) catch |_| { assert(false); return }
+        let _ = paired.recv() catch |_| { assert(false); return }
+        permit.send(42)
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        let _ = admitted.recv() catch |_| { assert(false); return }
+        assert_eq(channel.recv() catch |_| { assert(false); return }, 7)
+        paired.send(1) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+    manager.spawn(move || {
+        channel.send(7) catch |_| { assert(false) }
+    }) catch |_| { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+}
+
+test "cancellation removes a queued reservation" {
+    let channel = ChannelOf[i64].create(1)
+    defer channel.destroy()
+    channel.send(41) catch |_| { assert_msg(false, "send failed"); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let children = TaskScope.create(manager, 0)
+    defer children.destroy()
+
+    children.spawn(move || {
+        assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
+    }) catch |_| { assert_msg(false, "spawn failed"); return }
+    manager.spawn(move || { children.cancel() }) catch |_| { assert_msg(false, "spawn failed"); return }
+    assert(manager.join(monotonic_now_ns() + 1000000000))
+    assert_eq(channel.try_recv() orelse -1, 41)
+    let permit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch |_| {
+        assert_msg(false, "send credit leaked")
+        return
+    }
+    permit.send(42)
+    assert_eq(channel.try_recv() orelse -1, 42)
+}
+
+@align(64)
+struct AlignedItem {
+    value: i64,
+}
+
+test "permit supports over-aligned payloads" {
+    let channel = ChannelOf[AlignedItem].create(1)
+    defer channel.destroy()
+    let permit = channel.reserve() catch |_| { assert(false); return }
+    permit.send(AlignedItem { value: 42 })
+    let item = channel.recv() catch |_| { assert(false); return }
+    assert_eq(item.value, 42)
+}

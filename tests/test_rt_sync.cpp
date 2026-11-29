@@ -2107,6 +2107,181 @@ static void test_mpmc_arm_rendezvous_retire() {
     keel_mpmc_chan_destroy(channel);
 }
 
+struct ReservedSelectTest {
+    keel_mpmc_chan_t* channel;
+    keel_completion_t select_parked;
+    keel_completion_t select_done;
+    keel_completion_t sender_parked;
+    keel_completion_t sender_done;
+    keel_completion_t cleanup_done;
+    int64_t deadline;
+    keel_wait_status_t select_status = KEEL_SYNC_WAIT_CLOSED;
+    keel_wait_status_t send_status = KEEL_SYNC_WAIT_CLOSED;
+    keel_wait_status_t cleanup_status = KEEL_SYNC_WAIT_CLOSED;
+    size_t winner = KEEL_WAIT_NO_ARM;
+    int64_t first = -1;
+    int64_t second = -1;
+    int64_t cleanup = -1;
+};
+
+static void reserved_select_receiver(void* arg) {
+    auto& test = *static_cast<ReservedSelectTest*>(arg);
+    keel_select_arm_t arms[2] = {
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {test.channel, &test.first}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {test.channel, &test.second}}},
+    };
+    keel_carrier_set_switch_observer(announce_park, &test.select_parked);
+    test.select_status = keel_select_wait(arms, 2, nullptr, test.deadline, &test.winner);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(test.select_status == KEEL_WAIT_OK && (test.winner == 0 || test.winner == 1),
+          "a reserved rendezvous select did not complete through one receive arm");
+    keel_completion_signal(&test.select_done);
+}
+
+static void reserved_select_sender(void* arg) {
+    auto& test = *static_cast<ReservedSelectTest*>(arg);
+    keel_carrier_set_switch_observer(announce_park, &test.sender_parked);
+    test.send_status = keel_mpmc_chan_send_wait(test.channel, 7, nullptr, test.deadline);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(test.send_status == KEEL_WAIT_OK, "the queued ordinary sender did not complete");
+    keel_completion_signal(&test.sender_done);
+}
+
+static void reserved_select_cleanup_receiver(void* arg) {
+    auto& test = *static_cast<ReservedSelectTest*>(arg);
+    test.cleanup_status = keel_mpmc_chan_recv_wait(test.channel, &test.cleanup, nullptr,
+                                                   test.deadline);
+    check(test.cleanup_status == KEEL_WAIT_OK && test.cleanup == 7,
+          "the ordinary sender did not retain its value until another receiver arrived");
+    keel_completion_signal(&test.cleanup_done);
+}
+
+static void check_reserved_select(bool commit) {
+    ReservedSelectTest test{
+        keel_mpmc_chan_create_with_permits(0),
+        {}, {}, {}, {}, {},
+        after(5 * second),
+    };
+    check(test.channel, "create reserved select-group channel");
+    for (auto* event : {&test.select_parked, &test.select_done, &test.sender_parked,
+                        &test.sender_done, &test.cleanup_done}) {
+        keel_completion_init(event);
+    }
+    auto* scheduler = keel_ws_sched_create(2, 0);
+    check(scheduler, "create reserved select-group scheduler");
+    check(keel_ws_sched_spawn(scheduler, reserved_select_receiver, &test) == KEEL_SPAWN_OK,
+          "spawn select with duplicate receive arms");
+    check(keel_completion_wait(&test.select_parked, nullptr, test.deadline) == KEEL_WAIT_OK,
+          "duplicate receive arms did not park");
+    check(keel_mpmc_chan_reserve_wait(test.channel, nullptr, test.deadline) == KEEL_WAIT_OK,
+          "reservation did not claim the parked selection");
+
+    check(keel_ws_sched_spawn(scheduler, reserved_select_sender, &test) == KEEL_SPAWN_OK,
+          "spawn ordinary sender beside the reservation");
+    check(keel_completion_wait(&test.sender_parked, nullptr, test.deadline) == KEEL_WAIT_OK,
+          "an ordinary sender consumed a reserved selection arm instead of parking");
+    check(!keel_completion_is_done(&test.select_done),
+          "an ordinary sender completed the reserved selection before the permit resolved");
+
+    if (commit) {
+        keel_mpmc_chan_finish_permit(test.channel, true, 42);
+        check(keel_completion_wait(&test.select_done, nullptr, test.deadline) == KEEL_WAIT_OK,
+              "committing the permit did not complete the reserved selection");
+        int64_t received = test.winner == 0 ? test.first : test.second;
+        int64_t untouched = test.winner == 0 ? test.second : test.first;
+        check(received == 42 && untouched == -1,
+              "committing the permit did not deliver to exactly one selection arm");
+        check(!keel_completion_is_done(&test.sender_done),
+              "committing the permit released the ordinary sender early");
+        check(keel_ws_sched_spawn(scheduler, reserved_select_cleanup_receiver, &test) == KEEL_SPAWN_OK,
+              "spawn cleanup receiver for the parked ordinary sender");
+        check(keel_completion_wait(&test.cleanup_done, nullptr, test.deadline) == KEEL_WAIT_OK &&
+                  keel_completion_wait(&test.sender_done, nullptr, test.deadline) == KEEL_WAIT_OK,
+              "cleanup receiver did not release the ordinary sender");
+    } else {
+        keel_mpmc_chan_finish_permit(test.channel, false, 0);
+        check(keel_completion_wait(&test.select_done, nullptr, test.deadline) == KEEL_WAIT_OK &&
+                  keel_completion_wait(&test.sender_done, nullptr, test.deadline) == KEEL_WAIT_OK,
+              "dropping the permit did not release exactly one reserved receive arm");
+        int64_t received = test.winner == 0 ? test.first : test.second;
+        int64_t untouched = test.winner == 0 ? test.second : test.first;
+        check(received == 7 && untouched == -1,
+              "dropping the permit did not let the queued send reach exactly one arm");
+    }
+    check(keel_ws_sched_wait_idle(scheduler, test.deadline), "reserved select-group tasks did not drain");
+    keel_ws_sched_destroy(scheduler);
+    keel_mpmc_chan_destroy(test.channel);
+}
+
+static void test_reserved_select_group() {
+    check_reserved_select(true);
+    check_reserved_select(false);
+}
+
+static void test_reserved_select_registration_order() {
+    for (bool sender_first : {true, false}) {
+        auto* channel = keel_mpmc_chan_create_with_permits(0);
+        check(channel, "create reservation registration channel");
+        keel_wait_op_t recv_op;
+        check(keel_wait_op_init(&recv_op), "initialize reservation registration operation");
+        keel_carrier_wait_node_t first_node{}, second_node{}, send_node{};
+        keel_wait_status_t status = KEEL_WAIT_PENDING;
+        int64_t first = -1, second_value = -1, drained = -1;
+        std::binary_semaphore sender_armed{0};
+        std::atomic<bool> sender_done{false};
+        std::thread sender;
+        check(!keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &first_node, &first, &status),
+              "first receive arm must register");
+        check(keel_mpmc_chan_reserve_wait(channel, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+              "reserve the first receive arm");
+        auto arm_sender = [&] {
+            sender = std::thread([&] {
+                keel_wait_op_t send_op;
+                keel_wait_status_t send_status = KEEL_WAIT_PENDING;
+                check(keel_wait_op_init(&send_op), "initialize sender operation");
+                check(!keel_mpmc_chan_wait_op_arm_send(channel, 7, &send_op, &send_node,
+                                                       &send_status),
+                      "ordinary sender must remain queued");
+                sender_armed.release();
+                check(keel_wait_op_park(&send_op, static_cast<uint64_t>(after(5 * second))) ==
+                          KEEL_WAIT_COMPLETED, "ordinary sender must complete once");
+                sender_done = true;
+                keel_mpmc_chan_wait_op_cancel_send(channel, &send_op, &send_node);
+                keel_wait_op_destroy(&send_op);
+            });
+            check(sender_armed.try_acquire_for(std::chrono::seconds(5)),
+                  "ordinary sender did not register in time");
+        };
+        auto arm_second = [&] {
+            check(!keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &second_node,
+                                                   &second_value, &status),
+                  "sibling receive arm must remain queued");
+        };
+        if (sender_first) { arm_sender(); arm_second(); }
+        else { arm_second(); arm_sender(); }
+        keel_wait_gate_lock(&recv_op.gate);
+        check(recv_op.outcome == KEEL_WAIT_PENDING, "reserved selection completed early");
+        keel_wait_gate_unlock(&recv_op.gate);
+        check(!sender_done, "ordinary sender completed early");
+        check(first == -1 && second_value == -1, "ordinary sender delivered before permit");
+
+        keel_mpmc_chan_finish_permit(channel, true, 42);
+        check(keel_wait_op_park(&recv_op, static_cast<uint64_t>(after(5 * second))) ==
+                  KEEL_WAIT_COMPLETED &&
+                  ((first == 42 && second_value == -1) || (first == -1 && second_value == 42)),
+              "permit must deliver exactly once to the selection");
+        keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &first_node);
+        keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &second_node);
+        check(keel_mpmc_chan_recv_wait(channel, &drained, nullptr, after(5 * second)) ==
+                  KEEL_WAIT_OK && drained == 7,
+              "another receiver must drain the ordinary sender");
+        sender.join();
+        check(sender_done, "ordinary sender did not finish");
+        keel_wait_op_destroy(&recv_op);
+        keel_mpmc_chan_destroy(channel);
+    }
+}
+
 struct StickyCancelTest {
     keel_mpmc_chan_t* channel;
     int64_t reactor;
@@ -2529,6 +2704,8 @@ int main() {
     test_supervisor_drain();
     test_mpmc_wait_op_arm();
     test_mpmc_arm_rendezvous_retire();
+    test_reserved_select_group();
+    test_reserved_select_registration_order();
     test_buffered_direct_handoff_fifo();
     test_abi_select_channel_hammer();
     test_wait_gate_contention();
