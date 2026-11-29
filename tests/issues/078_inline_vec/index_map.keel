@@ -198,9 +198,16 @@ fn test_sort_scratch() -> void {
     assert_index(map, 15, 15, 15)
 }
 
-fn test_insert_oom(capacity: i64, successful_allocations: i64) -> void {
+fn test_insert_oom(capacity: i64, count: i64, successful_allocations: i64) -> void {
     let map = IndexMap[CollisionKey, i64].with_capacity(capacity)
     defer map.destroy()
+    let alias = map
+    let mut id = 0
+    while id < count {
+        assert(map.insert(key(id), id * 10).is_none())
+        id += 1
+    }
+    let handles = unsafe { keel_rt_audit_live_handles() }
     let result = isolate(|| -> void {
         defer { unsafe { keel_rt_audit_oom_disarm() } }
         unsafe { keel_rt_audit_oom_arm(successful_allocations) }
@@ -211,13 +218,87 @@ fn test_insert_oom(capacity: i64, successful_allocations: i64) -> void {
         "injected allocation failure must trap",
     )
     assert_msg(
-        map.is_empty() && map.get_index(0).is_none(),
-        "failed insert must leave dense entries empty",
+        alias.len() == count && alias.get_index(count).is_none(),
+        "failed insert must preserve the dense length",
     )
-    assert(map.index_of(key(42)).is_none() && map.get(key(42)).is_none())
+    assert(unsafe { keel_rt_audit_live_handles() } == handles)
+    assert(alias.index_of(key(42)).is_none() && alias.get(key(42)).is_none())
+    id = 0
+    while id < count {
+        assert_index(alias, id, id, id * 10)
+        id += 1
+    }
     assert(map.insert(key(42), 101).is_none())
-    assert(map.len() == 1)
-    assert_index(map, 0, 42, 101)
+    assert(alias.len() == count + 1)
+    assert_index(alias, count, 42, 101)
+    id = 0
+    while id < count {
+        assert_index(alias, id, id, id * 10)
+        id += 1
+    }
+}
+
+fn test_create_oom() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let result = isolate(|| -> void {
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        // Entry storage and both slot vectors are allocated before the header.
+        unsafe { keel_rt_audit_oom_arm(5) }
+        let map = IndexMap[CollisionKey, i64].with_capacity(8)
+        map.destroy()
+    })
+    assert_msg(match result { Err(_) => true, Ok(_) => false }, "header allocation must trap")
+    assert(unsafe { keel_rt_audit_live_handles() } == handles)
+}
+
+fn test_compaction_oom() -> void {
+    let set = IndexSet[i64].with_capacity(8)
+    defer set.destroy()
+    let mut value = 0
+    while value < 6 {
+        assert(set.insert(value))
+        value += 1
+    }
+    while value > 2 {
+        value -= 1
+        assert(set.swap_remove(value))
+    }
+
+    let result = isolate(|| -> void {
+        defer { unsafe { keel_rt_audit_oom_disarm() } }
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let _ = set.insert(42)
+    })
+    assert_msg(match result { Err(_) => true, Ok(_) => false }, "slot compaction must trap on OOM")
+    assert(set.len() == 2 && !set.contains(42))
+    assert(set.index_of(0) == Some(0) && set.index_of(1) == Some(1))
+    assert(set.insert(42) && set.index_of(42) == Some(2))
+    assert(set.index_of(0) == Some(0) && set.index_of(1) == Some(1))
+}
+
+fn test_rehash_in_nested_arena() -> void {
+    let outer = ArenaMgr.create(16384)
+    defer outer.destroy()
+    let inner = ArenaMgr.create(4096)
+    with (mem: outer) {
+        let map = IndexMap[CollisionKey, i64].with_capacity(8)
+        defer map.destroy()
+        with (mem: inner) {
+            let before = inner.used()
+            let mut id = 0
+            while id < 16 {
+                assert(map.insert(key(id), id * 10).is_none())
+                id += 1
+            }
+            assert(inner.used() == before)
+        }
+        inner.destroy()
+        let mut id = 0
+        while id < 16 {
+            assert_index(map, id, id, id * 10)
+            id += 1
+        }
+    }
 }
 
 fn main() -> i64 {
@@ -225,8 +306,13 @@ fn main() -> i64 {
     test_set()
     test_comparator_trap()
     test_sort_scratch()
-    test_insert_oom(1, 0) // The first index allocation fails with dense space already reserved.
-    test_insert_oom(0, 1) // Dense growth succeeds before the index allocation fails.
+    test_create_oom()
+    test_insert_oom(0, 0, 0) // Initial dense growth fails.
+    test_insert_oom(8, 6, 0) // Slot growth fails with dense space available.
+    test_insert_oom(6, 6, 1) // Dense growth succeeds before slot growth fails.
+    test_insert_oom(8, 12, 0) // The first rehash has already swapped the tables.
+    test_compaction_oom()
+    test_rehash_in_nested_arena()
     println("issue 078 IndexMap and IndexSet PASS")
     return 0
 }

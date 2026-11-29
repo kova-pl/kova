@@ -1,0 +1,203 @@
+//! Open-addressed slot index shared by IndexMap and IndexSet.
+
+// HashKey's methods are package-private in std.collections.
+package std.collections
+
+import std.collections.{HashKey, MapEntryView, Vec}
+
+pub fn index_hash[K: HashKey](key: K) -> i64 {
+    return unsafe { keel_collection_mix_hash(key.hash()) }
+}
+
+// Cache hashes so rehashing and offset repairs never call user code.
+pub struct IndexedEntry[K, V] {
+    pub view: MapEntryView[K, V],
+    pub hash: i64,
+}
+
+fn empty_slot() -> i64 { return -1 }
+fn tombstone_slot() -> i64 { return -2 }
+
+struct SlotIndexHeader {
+    slots: Vec[i64],
+    spare: Vec[i64],
+    used: i64, // Includes tombstones.
+}
+
+pub struct SlotIndex {
+    header: Vec[SlotIndexHeader],
+}
+
+fn slot_capacity(capacity: i64) -> i64 {
+    let mut buckets = 8
+    while buckets < capacity {
+        buckets = buckets.checked_mul(2) orelse {
+            assert_msg(false, "IndexMap slot capacity overflow")
+            return 0
+        }
+    }
+    return buckets
+}
+
+fn fill_slots(slots: Vec[i64], capacity: i64) -> void {
+    slots.clear()
+    let mut bucket = 0
+    while bucket < capacity {
+        slots.push(empty_slot())
+        bucket += 1
+    }
+}
+
+fn find_bucket[K: HashKey, V](
+    slots: Vec[i64],
+    entries: Vec[IndexedEntry[K, V]],
+    key: K,
+    hash: i64,
+) -> i64 {
+    let mask = slots.len() - 1
+    let mut bucket = hash & mask
+    // The load limit always leaves an empty bucket to end an unsuccessful probe.
+    while true {
+        let dense = slots.index_get(bucket)
+        if dense == empty_slot() { return -1 }
+        if dense >= 0 {
+            let entry = entries.index_get(dense)
+            if entry.hash == hash && entry.view.key.equal(key) { return bucket }
+        }
+        bucket = (bucket + 1) & mask
+    }
+    return -1
+}
+
+// The caller has already established that the key is absent.
+fn insert_bucket(slots: Vec[i64], hash: i64, dense: i64) -> bool {
+    let mask = slots.len() - 1
+    let mut bucket = hash & mask
+    while slots.index_get(bucket) >= 0 {
+        bucket = (bucket + 1) & mask
+    }
+    let was_empty = slots.index_get(bucket) == empty_slot()
+    let _ = slots.set(bucket, dense)
+    return was_empty
+}
+
+fn index_entries[K, V](slots: Vec[i64], entries: Vec[IndexedEntry[K, V]]) -> void {
+    let count = entries.len()
+    let mut dense = 0
+    while dense < count {
+        let _ = insert_bucket(slots, entries.index_get(dense).hash, dense)
+        dense += 1
+    }
+}
+
+impl SlotIndex {
+    pub fn with_capacity(capacity: i64) -> SlotIndex {
+        let buckets = slot_capacity(capacity)
+        let slots = Vec[i64].with_capacity(buckets)
+        errdefer slots.destroy()
+        let spare = Vec[i64].create()
+        errdefer spare.destroy()
+        let header = Vec[SlotIndexHeader].with_capacity(1)
+        fill_slots(slots, buckets)
+        header.push(SlotIndexHeader { slots: slots, spare: spare, used: 0 })
+        return SlotIndex { header: header }
+    }
+
+    fn load(self) -> SlotIndexHeader {
+        return self.header.index_get(0)
+    }
+
+    fn publish(self, state: SlotIndexHeader) -> void {
+        let _ = self.header.set(0, state)
+    }
+
+    pub fn find[K: HashKey, V](
+        self,
+        entries: Vec[IndexedEntry[K, V]],
+        key: K,
+        hash: i64,
+    ) -> Option[i64] {
+        let slots = self.load().slots
+        let bucket = find_bucket(slots, entries, key, hash)
+        if bucket < 0 { return None }
+        return Some(slots.index_get(bucket))
+    }
+
+    pub fn insert[K, V](self, entries: Vec[IndexedEntry[K, V]], hash: i64) -> void {
+        let mut state = self.load()
+        let capacity = state.slots.len()
+        let dense = entries.len()
+        if state.used >= capacity - capacity / 4 {
+            let next = if dense >= capacity / 2 {
+                capacity.checked_mul(2) orelse {
+                    assert_msg(false, "IndexMap slot capacity overflow")
+                    return
+                }
+            } else {
+                capacity
+            }
+            // Both vectors retain the allocator selected at construction. Grow
+            // and populate the spare before publishing it through the shared header.
+            state.spare.clear()
+            state.spare.reserve(next)
+            fill_slots(state.spare, next)
+            index_entries(state.spare, entries)
+            let _ = insert_bucket(state.spare, hash, dense)
+            self.publish(SlotIndexHeader {
+                slots: state.spare,
+                spare: state.slots,
+                used: dense + 1,
+            })
+            return
+        }
+        if insert_bucket(state.slots, hash, dense) {
+            state.used += 1
+            self.publish(state)
+        }
+    }
+
+    pub fn remove[K: HashKey, V](
+        self,
+        entries: Vec[IndexedEntry[K, V]],
+        key: K,
+        hash: i64,
+    ) -> Option[i64] {
+        let slots = self.load().slots
+        let bucket = find_bucket(slots, entries, key, hash)
+        if bucket < 0 { return None }
+        let dense = slots.index_get(bucket)
+        let _ = slots.set(bucket, tombstone_slot())
+        return Some(dense)
+    }
+
+    // The old offset uniquely identifies the slot inside this probe chain.
+    pub fn relocate(self, hash: i64, from: i64, to: i64) -> void {
+        let slots = self.load().slots
+        let mask = slots.len() - 1
+        let mut bucket = hash & mask
+        let mut offset = slots.index_get(bucket)
+        while offset != from {
+            assert_msg(offset != empty_slot(), "IndexMap lost an entry")
+            bucket = (bucket + 1) & mask
+            offset = slots.index_get(bucket)
+        }
+        let _ = slots.set(bucket, to)
+    }
+
+    pub fn rebuild[K, V](self, entries: Vec[IndexedEntry[K, V]]) -> void {
+        let mut state = self.load()
+        fill_slots(state.slots, state.slots.len())
+        index_entries(state.slots, entries)
+        state.used = entries.len()
+        self.publish(state)
+    }
+
+    pub fn destroy(self) -> void {
+        let state = self.load()
+        let slots = state.slots
+        let spare = state.spare
+        slots.destroy()
+        spare.destroy()
+        self.header.destroy()
+    }
+}

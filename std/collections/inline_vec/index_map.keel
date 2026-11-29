@@ -2,14 +2,15 @@
 
 package std.collections.inline_vec
 
-import std.collections.{HashKey, HashMap, MapEntryView, Vec}
+import std.collections.inline_vec.slot_index.{IndexedEntry, SlotIndex, index_hash}
+import std.collections.{HashKey, MapEntryView, Vec}
 
-// The vector determines iteration order. The open-addressed map indexes keys
+// The vector determines iteration order. The open-addressed table indexes keys
 // into that vector. Copies alias the same storage. Serialize access and
 // destroy once, after the last use of any copy.
 pub struct IndexMap[K, V] {
-    entries: Vec[MapEntryView[K, V]],
-    indices: HashMap[K, i64],
+    entries: Vec[IndexedEntry[K, V]],
+    indices: SlotIndex,
 }
 
 impl[K: HashKey, V] IndexMap[K, V] {
@@ -18,26 +19,26 @@ impl[K: HashKey, V] IndexMap[K, V] {
     }
 
     pub fn with_capacity(capacity: i64) -> IndexMap[K, V] {
-        return IndexMap[K, V] {
-            entries: Vec[MapEntryView[K, V]].with_capacity(capacity),
-            indices: HashMap[K, i64].with_capacity(capacity),
-        }
+        let entries = Vec[IndexedEntry[K, V]].with_capacity(capacity)
+        errdefer entries.destroy()
+        return IndexMap[K, V] { entries: entries, indices: SlotIndex.with_capacity(capacity) }
     }
 
     pub fn len(self) -> i64 { return self.entries.len() }
     pub fn is_empty(self) -> bool { return self.entries.is_empty() }
 
     pub fn index_of(self, key: K) -> Option[i64] {
-        return self.indices.get(key)
+        return self.indices.find(self.entries, key, index_hash(key))
     }
 
     pub fn get_index(self, index: i64) -> Option[MapEntryView[K, V]] {
-        return self.entries.get(index)
+        let entry = self.entries.get(index) orelse { return None }
+        return Some(entry.view)
     }
 
     pub fn get(self, key: K) -> Option[V] {
         let index = self.index_of(key) orelse { return None }
-        return Some(self.entries.index_get(index).value)
+        return Some(self.entries.index_get(index).view.value)
     }
 
     pub fn contains(self, key: K) -> bool {
@@ -46,10 +47,15 @@ impl[K: HashKey, V] IndexMap[K, V] {
 
     // Replacing a value preserves both the original key and its position.
     pub fn insert(self, key: K, value: V) -> Option[V] {
-        if let Some(index) = self.index_of(key) {
+        let hash = index_hash(key)
+        if let Some(index) = self.indices.find(self.entries, key, hash) {
             let old = self.entries.index_get(index)
-            let _ = self.entries.set(index, MapEntryView[K, V] { key: old.key, value: value })
-            return Some(old.value)
+            let _ = self.entries.set(index, IndexedEntry[K, V] {
+                view: MapEntryView[K, V] { key: old.view.key, value: value },
+                hash: old.hash,
+            },
+            )
+            return Some(old.view.value)
         }
         let index = self.entries.len()
         // Reserve first so the dense append cannot allocate after publishing
@@ -57,35 +63,39 @@ impl[K: HashKey, V] IndexMap[K, V] {
         if index == self.entries.capacity() {
             self.entries.reserve(if index == 0 { 8 } else { index * 2 })
         }
-        let _ = self.indices.insert(key, index)
-        self.entries.push(MapEntryView[K, V] { key: key, value: value })
+        self.indices.insert(self.entries, hash)
+        self.entries.push(IndexedEntry[K, V] {
+            view: MapEntryView[K, V] { key: key, value: value },
+            hash: hash,
+        })
         return None
-    }
-
-    fn reindex_from(self, first: i64) -> void {
-        let mut index = first
-        while index < self.entries.len() {
-            let _ = self.indices.insert(self.entries.index_get(index).key, index)
-            index += 1
-        }
     }
 
     // Preserve the relative order of all surviving entries.
     pub fn shift_remove(self, key: K) -> Option[V] {
-        let index = self.indices.remove(key) orelse { return None }
+        let index = self.indices.remove(self.entries, key, index_hash(key)) orelse { return None }
         let removed = self.entries.remove(index) orelse { return None }
-        self.reindex_from(index)
-        return Some(removed.value)
+        // Repair offsets in ascending order so the original offset still
+        // identifies each entry when its slot is updated.
+        let mut cursor = index
+        while cursor < self.entries.len() {
+            let moved = self.entries.index_get(cursor)
+            self.indices.relocate(moved.hash, cursor + 1, cursor)
+            cursor += 1
+        }
+        return Some(removed.view.value)
     }
 
     // Fill the vacated position with the previous last entry in expected O(1).
     pub fn swap_remove(self, key: K) -> Option[V] {
-        let index = self.indices.remove(key) orelse { return None }
-        let removed = self.entries.swap_remove(index) orelse { return None }
-        if let Some(moved) = self.entries.get(index) {
-            let _ = self.indices.insert(moved.key, index)
+        let index = self.indices.remove(self.entries, key, index_hash(key)) orelse { return None }
+        let last = self.entries.len() - 1
+        if index != last {
+            let moved = self.entries.index_get(last)
+            self.indices.relocate(moved.hash, last, index)
         }
-        return Some(removed.value)
+        let removed = self.entries.swap_remove(index) orelse { return None }
+        return Some(removed.view.value)
     }
 
     // Stable insertion sort: entries comparing equal keep their relative order.
@@ -104,11 +114,11 @@ impl[K: HashKey, V] IndexMap[K, V] {
         let mut index = 1
         while index < count {
             order.push(index)
-            let current = self.entries.index_get(index)
+            let current = self.entries.index_get(index).view
             let mut cursor = index
             while cursor > 0 {
                 let previous = order.index_get(cursor - 1)
-                if !less(current, self.entries.index_get(previous)) {
+                if !less(current, self.entries.index_get(previous).view) {
                     break
                 }
                 let _ = order.set(cursor, previous)
@@ -137,16 +147,18 @@ impl[K: HashKey, V] IndexMap[K, V] {
             }
             index += 1
         }
-        self.reindex_from(0)
+        self.indices.rebuild(self.entries)
     }
 
     pub fn clear(self) -> void {
         self.entries.clear()
-        self.indices.clear()
+        self.indices.rebuild(self.entries)
     }
 
     pub fn iter_len(self) -> i64 { return self.len() }
-    pub fn iter_get(self, index: i64) -> MapEntryView[K, V] { return self.entries.iter_get(index) }
+    pub fn iter_get(self, index: i64) -> MapEntryView[K, V] {
+        return self.entries.iter_get(index).view
+    }
 
     pub fn destroy(self) -> void {
         let entries = self.entries
