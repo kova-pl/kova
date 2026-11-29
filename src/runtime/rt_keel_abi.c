@@ -574,9 +574,7 @@ static int64_t abi_select_origin(bool has_deadline, keel_cancel_state_t* cancel)
     return origin ? origin : 1; /* Zero is the runtime's indefinite deadline. */
 }
 
-int64_t keel_abi_select_wait(int64_t sel) {
-    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
-    if (!select) return -1;
+static int64_t abi_select_wait(abi_select_t* select, size_t start) {
     select->status = KEEL_SYNC_WAIT_INIT_FAILED;
     select->value = 0;
     bool has_deadline = false;
@@ -600,7 +598,7 @@ int64_t keel_abi_select_wait(int64_t sel) {
     const size_t offset = 1;
     for (size_t i = 0; i < select->count; ++i) {
         keel_select_arm_t* arm = &arms[offset + i];
-        *arm = select->arms[i];
+        *arm = select->arms[(i + start) % select->count];
         if (arm->kind == KEEL_SELECT_RECV) {
             arm->as.recv.out = &select->value;
         } else if (has_deadline && arm->kind == KEEL_SELECT_DEADLINE) {
@@ -612,18 +610,36 @@ int64_t keel_abi_select_wait(int64_t sel) {
     }
 
     size_t winner;
-    // Tick arms already carry absolute deadlines and compete by source order.
+    /* Tick arms already carry absolute deadlines and compete in probe order. */
     select->status = keel_select_wait(arms, count, cancel, 0, &winner);
     if (arms != local) free(arms);
     if (winner == KEEL_SELECT_NO_ARM) {
         if (select->status == KEEL_SYNC_WAIT_CLOSED) select->status = KEEL_SYNC_WAIT_INIT_FAILED;
         return -1;
     }
+    winner = (winner + start) % select->count;
     if (select->status == KEEL_SYNC_WAIT_TIMED_OUT) {
         if (select->arms[winner].kind == KEEL_SELECT_DEADLINE) select->status = KEEL_WAIT_OK;
         if (select->arms[winner].kind == KEEL_SELECT_CANCEL) select->status = KEEL_SYNC_WAIT_CANCELED;
     }
     return (int64_t)winner;
+}
+
+int64_t keel_abi_select_wait(int64_t sel) {
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    return select ? abi_select_wait(select, 0) : -1;
+}
+
+int64_t keel_abi_select_wait_fair(int64_t sel, void* cursor) {
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    if (!select) return -1;
+    const keel_domain_t* domain = keel_current_frame()->domain;
+    uint64_t seed = keel_test_seed_from_environment(domain ? domain->rng_seed : 0);
+    /* Each expression rotates independently, even when a loop interleaves
+     * several selects with the same number of arms. */
+    uint64_t turn = atomic_fetch_add_explicit((_Atomic uint64_t*)cursor, 1, memory_order_relaxed);
+    size_t start = (turn % select->count + seed % select->count) % select->count;
+    return abi_select_wait(select, start);
 }
 
 int64_t keel_abi_select_status(int64_t sel) {

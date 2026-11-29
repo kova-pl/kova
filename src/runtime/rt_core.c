@@ -967,7 +967,7 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     return w.len;
 }
 
-static uint64_t test_seed_from_environment(uint64_t seed) {
+uint64_t keel_test_seed_from_environment(uint64_t seed) {
     const char* value = getenv("KEEL_SIM_SEED");
     if (!value || !*value) return seed;
     uint64_t parsed = 0;
@@ -1004,7 +1004,7 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
     if (!td) return 0;
-    keel_test_domain_init(td, test_seed_from_environment(seed));
+    keel_test_domain_init(td, keel_test_seed_from_environment(seed));
     keel_context_frame_t* frame = keel_current_frame();
     td->prev_domain = frame ? frame->domain : NULL;
     if (frame) frame->domain = &td->domain;
@@ -1665,7 +1665,7 @@ bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_
 int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns) {
     if (max_drift_ns < 0) return 0;
     keel_sim_universe_t* sim = malloc(sizeof(*sim));
-    if (sim) keel_sim_universe_init(sim, test_seed_from_environment(seed), max_drift_ns);
+    if (sim) keel_sim_universe_init(sim, keel_test_seed_from_environment(seed), max_drift_ns);
     return (int64_t)(intptr_t)sim;
 }
 

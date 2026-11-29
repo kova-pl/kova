@@ -3631,6 +3631,17 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$kir.select.wait.fair") {
+                        auto* select = emit_expr(*e.args[0]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* cursor = new llvm::GlobalVariable(
+                            *llvm_mod_, i64_ty(), false, llvm::GlobalValue::PrivateLinkage,
+                            builder_.getInt64(0), "select.cursor");
+                        cursor->setAlignment(llvm::Align(8));
+                        auto wait = llvm_mod_->getOrInsertFunction("keel_abi_select_wait_fair",
+                                                                   i64_ty(), i64_ty(), ptr_ty());
+                        return builder_.CreateCall(wait, {select, cursor});
+                    }
                     if (e.callee == "$kir.array.lit") return emit_array_lit(e, expr.type);
                     if (e.callee == "$kir.array.repeat") return emit_array_repeat(e, expr.type);
                     if (e.callee == "$kir.array.get") return emit_array_get(e, expr.type);
@@ -7570,6 +7581,13 @@ private:
             std::vector<ir::IrExprPtr> args;
             args.push_back(condition(line, scope));
             return expr(tp_.bool_type(), ir::IrCall{"__keel_" + head, std::move(args)});
+        }
+        if (!legacy_ && head == "SELECT_WAIT_FAIR") {
+            auto select = parse_expr(line, scope);
+            check_type(tp_.i64_type(), select->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(select));
+            return expr(tp_.i64_type(), ir::IrCall{"$kir.select.wait.fair", std::move(args)});
         }
         if (head == "call") {
             auto name = line.word();

@@ -86,6 +86,8 @@ void keel_abi_select_set_send(int64_t sel, int64_t index, int64_t channel_handle
 void keel_abi_select_set_tick(int64_t sel, int64_t index, int64_t delay_ns);
 void keel_abi_select_set_canceled(int64_t sel, int64_t index);
 int64_t keel_abi_select_wait(int64_t sel);
+/* cursor points to a zero-initialized atomic uint64_t owned by the select site. */
+int64_t keel_abi_select_wait_fair(int64_t sel, void* cursor);
 int64_t keel_abi_select_status(int64_t sel); /* KEEL_SYNC_WAIT_* */
 int64_t keel_abi_select_value(int64_t sel);  /* valid for a successful recv */
 void keel_abi_select_destroy(int64_t sel);

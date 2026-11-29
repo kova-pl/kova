@@ -341,6 +341,7 @@ void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t al
 void keel_trap(const char* msg);
 
 /* Terminal runtime faults that must bypass user trap handlers. */
+uint64_t keel_test_seed_from_environment(uint64_t seed);
 void keel_rt_fatal_trap(const char* msg);
 
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.

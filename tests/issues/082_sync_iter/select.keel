@@ -1,0 +1,67 @@
+import std.sync.{Channel}
+import std.task.{TaskMgr, cancel_current}
+import std.testing.{TestDomain}
+
+test "ready arms rotate independently at each select site" {
+    let domain = TestDomain.create(82)
+    defer domain.destroy()
+    let left = Channel.create(1)
+    defer left.destroy()
+    let right = Channel.create(1)
+    defer right.destroy()
+    left.send(1) catch |_| { assert(false); return }
+    right.send(2) catch |_| { assert(false); return }
+    let mut left_count = 0
+    let mut right_count = 0
+    let mut tick_count = 0
+    for _ in 0..30 {
+        let winner = select {
+            recv(left) => |value| { value catch |_| { -1 } },
+            recv(right) => |value| { value catch |_| { -1 } },
+            tick(0) => 3,
+        }
+        if winner == 1 {
+            left.send(1) catch |_| { assert(false); return }
+        }
+        if winner == 2 {
+            right.send(2) catch |_| { assert(false); return }
+        }
+
+        let other = select {
+            tick(0) => 1,
+            tick(0) => 2,
+            tick(0) => 3,
+        }
+        assert_eq(other, winner)
+        if winner == 1 { left_count += 1 }
+        if winner == 2 { right_count += 1 }
+        if winner == 3 { tick_count += 1 }
+    }
+    assert_eq(left_count, 10)
+    assert_eq(right_count, 10)
+    assert_eq(tick_count, 10)
+}
+
+test "biased cancellation wins before ready receive and timer" {
+    let channel = Channel.create(1)
+    defer channel.destroy()
+    channel.send(42) catch |_| { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        cancel_current()
+        let winner = select biased {
+            canceled => 1,
+            recv(channel) => |_| 2,
+            tick(0) => 3,
+        }
+        assert_eq(winner, 1)
+        let tick = select biased {
+            tick(0) => 2,
+            canceled => 1,
+        }
+        assert_eq(tick, 2)
+    }) catch |_| { assert(false); return }
+    assert(manager.join(0))
+    assert_eq(channel.try_recv() orelse -1, 42)
+}

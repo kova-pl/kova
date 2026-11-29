@@ -1577,18 +1577,14 @@ static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t ind
     }
 }
 
-/* The language ABI resolves entry-ready arms by source ordinal, including
- * zero ticks and the explicit arm for an already interrupted scope. */
+/* The language ABI supplies probe order, including zero ticks and the
+ * explicit arm for an already interrupted scope. */
 static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, size_t count,
                                                   int64_t origin, int64_t deadline_ns, const sync_limits_t* limits,
                                                   size_t* winner) {
-    if (keel_task_exec_canceled(limits->task)) {
-        *winner = limits->cancel_arm;
-        return KEEL_WAIT_CANCELED;
-    }
     uint64_t shield_deadline = keel_task_shield_state().deadline_ns;
     if (shield_deadline && keel_monotonic_now_ns() >= shield_deadline) return KEEL_WAIT_TIMED_OUT;
-    bool canceled = keel_cancel_is_canceled(limits->cancel);
+    bool canceled = keel_task_exec_canceled(limits->task) || keel_cancel_is_canceled(limits->cancel);
     int64_t deadline = limits->cancel ? limits->cancel->deadline_ns : 0;
     keel_wait_outcome_t interruption = canceled ? KEEL_WAIT_CANCELED
         : deadline > 0 && (uint64_t)deadline <= keel_monotonic_now_ns()
