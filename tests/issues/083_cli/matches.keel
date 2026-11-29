@@ -1,0 +1,76 @@
+import std.cli
+import std.mem.{ArenaMgr}
+
+fn matches_ok(command: Command, args: []String) -> Matches {
+    match command.parse_slice(args) {
+        Ok(ParseResult.Matched(matches)) => { return matches },
+        _ => { assert(false) },
+    }
+    return matches_ok(command, args)
+}
+
+fn exercise_slots() {
+    let command = Command.new("tool")
+        .global_opt(Opt.count("verbose").short("v"))
+        .opt(Opt.str("config").default_val("default.toml"))
+        .opt(Opt.multi_str("include").delimiter(","))
+        .subcommand(Command.new("run").alias("r").arg(Arg.variadic("inputs")))
+    let matches = matches_ok(command, ["-vv", "--include", "a,b", "r", "-v", "one", "two", "--", "-x"])
+    assert_eq(matches.get_count("verbose"), 3)
+    assert_eq(matches.value_source("verbose"), Some(ValueSource.Cli))
+    assert_eq(matches.value_source("config"), Some(ValueSource.Default))
+    assert_eq(matches.value_source("run"), Some(ValueSource.Subcommand))
+    match matches.slot(-1) {
+        Some(_) => { assert(false) },
+        None => {},
+    }
+    match matches.slot(matches.slot_count()) {
+        Some(_) => { assert(false) },
+        None => {},
+    }
+
+    let mut index = 0
+    let mut saw_verbose = false
+    let mut saw_command = false
+    while index < matches.slot_count() {
+        let slot = matches.slot(index) orelse { assert(false); return }
+        if slot.name == "verbose" {
+            assert_eq(slot.source, Some(ValueSource.CliArg))
+            assert_eq(slot.occurrences(), 3)
+            saw_verbose = true
+        }
+        if slot.name == "run" {
+            assert_eq(slot.source, Some(ValueSource.Subcommand))
+            assert_eq(slot.raw(), Some("run"))
+            saw_command = true
+        }
+        index += 1
+    }
+    assert(saw_verbose && saw_command)
+
+    let includes = matches.get_all_str("include")
+    defer includes.destroy()
+    assert_eq(includes.len(), 2)
+    assert_eq(includes.get(0), Some("a"))
+    assert_eq(includes.get(1), Some("b"))
+    let child = matches.subcommand_matches() orelse { assert(false); return }
+    assert_eq(child.get_count("verbose"), 1)
+    assert_eq(child.get_arg("inputs"), Some("two"))
+    let inputs = child.get_arg_all("inputs")
+    defer inputs.destroy()
+    assert_eq(inputs.get(0), Some("one"))
+    assert_eq(inputs.get(1), Some("two"))
+    let trailing = child.trailing()
+    defer trailing.destroy()
+    assert_eq(trailing.get(0), Some("-x"))
+}
+
+fn main() {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) { exercise_slots() }
+}
+
+test "indexed match storage and provenance" {
+    main()
+}

@@ -176,67 +176,9 @@ fn arg_spec_at(list: Option[ref ArgNode], ordinal: i64) -> Option[Arg] {
     return None
 }
 
-fn arg_count(cursor0: Option[ref ArgValueNode], name: String) -> i64 {
-    let mut count = 0
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name {
-                    count += 1
-                }
-                cursor = node.next
-            },
-            None => { return count },
-        }
-    }
-    return count
-}
-
-fn has_entry(cursor0: Option[ref MatchNode], name: String, cli_only: bool) -> bool {
-    let mut cursor = cursor0
-    while true {
-        match cursor {
-            Some(node) => {
-                if node.item.name == name && (!cli_only || node.item.source == ValueSource.Cli) {
-                    return true
-                }
-                cursor = node.next
-            },
-            None => { return false },
-        }
-    }
-    return false
-}
-
-fn reverse_matches(extra0: Option[ref MatchNode]) -> Option[ref MatchNode] {
-    let mut out: Option[ref MatchNode] = None
-    let mut cursor = extra0
-    while true {
-        match cursor {
-            Some(node) => {
-                out = match_push(node.item, out)
-                cursor = node.next
-            },
-            None => { return out },
-        }
-    }
-    return out
-}
-
-fn merge_entries(base0: Option[ref MatchNode], extra0: Option[ref MatchNode]) -> Option[ref MatchNode] {
-    let mut base = base0
-    let mut extra = reverse_matches(extra0)
-    while true {
-        match extra {
-            Some(node) => {
-                base = match_push(node.item, base)
-                extra = node.next
-            },
-            None => { return base },
-        }
-    }
-    return base
+fn has_entry(entries: MatchTable, name: String, cli_only: bool) -> bool {
+    let slot = entries.find(name, MatchKind.NamedOption) orelse { return false }
+    return if cli_only { slot.saw_cli } else { slot.occurrences() > 0 }
 }
 
 fn choice_has(choices: Vec[String], raw: String) -> bool {
@@ -260,35 +202,28 @@ fn usage_error(kind: CommandErrKind, message: String, arg: String, usage: String
     return error
 }
 
-fn apply_one(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
-             usage: String) -> Result[Option[ref MatchNode], CommandError] {
+fn apply_one(mut entries: MatchTable, opt: Opt, raw: String, source: ValueSource,
+             usage: String) -> Result[MatchTable, CommandError] {
     let name = "--" ++ opt.long
     if opt.kind == OptKind.Flag {
         if raw != "" && !truthy(raw) {
             return Ok(entries)
         }
-        return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries))
+        return Ok(entries.record(opt.long, MatchKind.NamedOption, None, 1, source))
     }
     if opt.kind == OptKind.Count {
         let mut times = 1
         if raw != "" {
             times = parse_i64(raw) orelse 1
         }
-        let mut index = 0
-        while index < times {
-            entries = match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries)
-            index += 1
-        }
-        return Ok(entries)
+        return Ok(entries.record(opt.long, MatchKind.NamedOption, None, times, source))
     }
     if opt.kind == OptKind.BoolNegatable {
         let value = cli_parse_bool(raw) orelse {
             return Err(usage_error(CommandErrKind.InvalidBool,
                 "invalid boolean '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
         }
-        return Ok(match_push(MatchEntry {
-            name: opt.long, value: MatchValue.Value(if value { "true" } else { "false" }), source: source,
-        }, entries))
+        return Ok(entries.record(opt.long, MatchKind.NamedOption, Some(if value { "true" } else { "false" }), 1, source))
     }
     if opt.kind == OptKind.Choice && !choice_has(opt.choices, raw) {
         let allowed = join(opt.choices, ", ")
@@ -316,14 +251,15 @@ fn apply_one(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: 
             },
         }
     }
-    return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Value(raw), source: source }, entries))
+    return Ok(entries.record(opt.long, MatchKind.NamedOption, Some(raw), 1, source))
 }
 
-fn apply_value(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
-               usage: String) -> Result[Option[ref MatchNode], CommandError] {
+fn apply_value(mut entries: MatchTable, opt: Opt, raw: String, source: ValueSource,
+               usage: String) -> Result[MatchTable, CommandError] {
     if (opt.kind == OptKind.MultiStr || opt.kind == OptKind.MultiInt) && opt.delimiter != None {
         let delimiter = opt.delimiter orelse ","
         let parts = split_vec(raw, delimiter)
+        defer parts.destroy()
         let mut index = 0
         while index < parts.len() {
             entries = try apply_one(entries, opt, parts.get(index) orelse "", source, usage)
@@ -443,7 +379,9 @@ fn sub_candidates(cmd: Command) -> Vec[String] {
 
 fn unknown_flag_error(cmd: Command, inherited: Option[ref OptNode], shown: String,
                       usage: String) -> CommandError {
-    let guess = suggest(flag_candidates(cmd, inherited), shown)
+    let candidates = flag_candidates(cmd, inherited)
+    defer candidates.destroy()
+    let guess = suggest(candidates, shown)
     let mut error = command_error(CommandErrKind.UnknownFlag, "unknown option '" ++ shown ++ "'", shown)
     error.suggestion = guess
     error.usage = usage
@@ -451,14 +389,16 @@ fn unknown_flag_error(cmd: Command, inherited: Option[ref OptNode], shown: Strin
 }
 
 fn unknown_sub_error(cmd: Command, token: String, usage: String) -> CommandError {
-    let guess = suggest(sub_candidates(cmd), token)
+    let candidates = sub_candidates(cmd)
+    defer candidates.destroy()
+    let guess = suggest(candidates, token)
     let mut error = command_error(CommandErrKind.UnknownSubcommand, "unknown subcommand '" ++ token ++ "'", token)
     error.suggestion = guess
     error.usage = usage
     return error
 }
 
-fn ensure_not_duplicate(entries: Option[ref MatchNode], opt: Opt, usage: String) -> Result[void, CommandError] {
+fn ensure_not_duplicate(entries: MatchTable, opt: Opt, usage: String) -> Result[void, CommandError] {
     if is_scalar(opt.kind) && has_entry(entries, opt.long, false) {
         return Err(usage_error(CommandErrKind.DuplicateOption,
             "option '--" ++ opt.long ++ "' may only be provided once", "--" ++ opt.long, usage))

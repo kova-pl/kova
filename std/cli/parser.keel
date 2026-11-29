@@ -15,10 +15,9 @@ import env
 fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                env: fn(String) -> Option[String], root: Command) -> Result[ParseResult, CommandError] {
     let usage = cmd.usage_line()
-    let mut entries: Option[ref MatchNode] = None
-    let mut arg_values: Option[ref ArgValueNode] = None
-    let mut positionals = Vec[String].create()
-    let mut trailing = Vec[String].create()
+    let mut slots = MatchTable.create(0)
+    let mut positionals = MatchStrings.empty()
+    let mut trailing = MatchStrings.empty()
     let mut ordinal: i64 = 0
     let mut options_enabled = true
     let mut sub_name = ""
@@ -31,7 +30,7 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
             options_enabled = false
             index += 1
             while index < args.len() {
-                trailing.push(args.get(index) orelse "")
+                trailing = trailing.push(args.get(index) orelse "")
                 index += 1
             }
             break
@@ -87,9 +86,9 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                         },
                         None => {},
                     }
-                    try ensure_not_duplicate(entries, option, usage)
-                    entries = try apply_value(entries, option, if negated { "false" } else { "" },
-                        ValueSource.Cli, usage)
+                    try ensure_not_duplicate(slots, option, usage)
+                    slots = try apply_value(slots, option, if negated { "false" } else { "" },
+                        ValueSource.CliArg, usage)
                     index += 1
                     continue
                 }
@@ -102,11 +101,11 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                             None => "true",
                         }
                     }
-                    entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                    slots = try apply_value(slots, option, raw, ValueSource.CliArg, usage)
                     index += 1
                     continue
                 }
-                try ensure_not_duplicate(entries, option, usage)
+                try ensure_not_duplicate(slots, option, usage)
                 let mut raw = ""
                 let mut attached = false
                 match split.attached {
@@ -133,7 +132,7 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                     raw = next
                     index += 1
                 }
-                entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                slots = try apply_value(slots, option, raw, ValueSource.CliArg, usage)
                 index += 1
                 continue
             }
@@ -160,23 +159,23 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                     },
                 }
                 if option.kind == OptKind.Flag || option.kind == OptKind.Count {
-                    try ensure_not_duplicate(entries, option, usage)
-                    entries = try apply_value(entries, option, "", ValueSource.Cli, usage)
+                    try ensure_not_duplicate(slots, option, usage)
+                    slots = try apply_value(slots, option, "", ValueSource.CliArg, usage)
                     pos += 1
                     continue
                 }
                 if option.kind == OptKind.BoolNegatable {
-                    entries = try apply_value(entries, option, "true", ValueSource.Cli, usage)
+                    slots = try apply_value(slots, option, "true", ValueSource.CliArg, usage)
                     pos += 1
                     continue
                 }
-                try ensure_not_duplicate(entries, option, usage)
+                try ensure_not_duplicate(slots, option, usage)
                 if pos + 1 < body_len {
                     let mut raw = unsafe { keel_str_slice_cstr(body, pos + 1, body_len) }
                     if unsafe { keel_str_byte_len(raw) } > 0 && unsafe { keel_str_byte_at(raw, 0) } == 61 {
                         raw = unsafe { keel_str_slice_cstr(raw, 1, unsafe { keel_str_byte_len(raw) }) }
                     }
-                    entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                    slots = try apply_value(slots, option, raw, ValueSource.CliArg, usage)
                 } else {
                     if index + 1 >= args.len() {
                         let mut error = command_error(CommandErrKind.MissingValue,
@@ -191,7 +190,7 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                         error.usage = usage
                         return Err(error)
                     }
-                    entries = try apply_value(entries, option, next, ValueSource.Cli, usage)
+                    slots = try apply_value(slots, option, next, ValueSource.CliArg, usage)
                     consumed = 2
                 }
                 pos = body_len
@@ -212,13 +211,15 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                     return completion_outcome(root, args, index + 1, usage)
                 }
                 let rest = vec_from(args, index + 1)
+                defer rest.destroy()
                 let child_inherited = opt_append_all(inherited, cmd.globals)
                 let child_result = try parse_level(sub, rest, child_inherited, env, root)
                 let child = match child_result {
                     ParseResult.Matched(value) => value,
                     ParseResult.ExitText(value) => { return Ok(ParseResult.ExitText(value)) },
                 }
-                entries = merge_entries(entries, child.entries)
+                slots = slots.merge_options(child.slots)
+                slots = slots.record(sub.name, MatchKind.Subcommand, Some(sub.name), 1, ValueSource.Subcommand)
                 sub_name = sub.name
                 sub_path = if child.sub_path == "" {
                     sub.name
@@ -243,18 +244,18 @@ fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
                 return Err(error)
             },
         }
-        arg_values = arg_value_push(ArgValue { name: spec.name, value: arg, source: ValueSource.Cli }, arg_values)
-        positionals.push(arg)
+        slots = slots.record(spec.name, MatchKind.Positional, Some(arg), 1, ValueSource.CliArg)
+        positionals = positionals.push(arg)
         ordinal += 1
         index += 1
     }
-    let finalized = try finalize_opts(cmd, entries, env, usage)
-    let finalized_args = try finalize_args(cmd, arg_values, usage)
-    try check_relations(cmd, finalized, usage)
+    slots = try finalize_opts(cmd, slots, env, usage)
+    slots = try finalize_args(cmd, slots, usage)
+    try check_relations(cmd, slots, usage)
     let matches = Matches {
-        entries: finalized, args: finalized_args, positionals: positionals,
+        slots: slots, positionals: positionals,
         trailing_values: trailing, sub_name: sub_name, sub_path: sub_path,
-        sub: sub_matches, cmd_name: cmd.name,
+        sub: sub_matches,
     }
     return Ok(ParseResult.Matched(matches))
 }
@@ -267,6 +268,7 @@ impl Command {
 
     pub fn parse_slice(self, args: []String) -> Result[ParseResult, CommandError] {
         let values = Vec[String].create()
+        defer values.destroy()
         let mut index = 0
         while index < args.len {
             values.push(args[index])
@@ -277,6 +279,7 @@ impl Command {
 
     pub fn parse_argv(self) -> Result[ParseResult, CommandError] {
         let values = Vec[String].create()
+        defer values.destroy()
         let count = unsafe { keel_argc() }
         let mut index = 1
         while index < count {
