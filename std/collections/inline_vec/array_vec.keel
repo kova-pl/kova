@@ -1,0 +1,216 @@
+//! Fixed-capacity vector with storage inline in the value.
+
+package std.collections.inline_vec
+
+// Keel currently requires a literal array-repeat count, so a const-generic
+// `[N]T` cannot be constructed inside a generic method. Keep one physical slot
+// bank and enforce the caller's `N` as the logical capacity. This preserves a
+// zero-allocation hot path for the small capacities the type is intended for.
+const ARRAY_VEC_INLINE_CAPACITY: i64 = 32
+
+pub enum CapacityExceeded {
+    Full,
+}
+
+pub enum InsertError {
+    CapacityExceeded,
+    IndexOutOfBounds,
+}
+
+pub struct ArrayVec[T, const N: usize] {
+    slots: [32]Option[T],
+    length: i64,
+}
+
+impl[T, const N: usize] ArrayVec[T, N] {
+    pub fn create() -> ArrayVec[T, N] {
+        assert_msg(N as i64 <= ARRAY_VEC_INLINE_CAPACITY,
+            "ArrayVec capacity exceeds the supported inline slot bank")
+        return ArrayVec[T, N] { slots: [None; 32], length: 0 }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.length
+    }
+
+    pub fn capacity(self) -> i64 {
+        return N as i64
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.length == 0
+    }
+
+    pub fn is_full(self) -> bool {
+        return self.length >= self.capacity()
+    }
+
+    pub fn try_push(mut self, value: T) -> Result[void, CapacityExceeded] {
+        if self.is_full() {
+            return Err(CapacityExceeded.Full)
+        }
+        self.slots[self.length] = Some(value)
+        self.length += 1
+        return Ok(void)
+    }
+
+    pub fn pop(mut self) -> Option[T] {
+        if self.length == 0 {
+            return None
+        }
+        let index = self.length - 1
+        let value = self.slots[index]
+        self.slots[index] = None
+        self.length = index
+        return value
+    }
+
+    pub fn insert(mut self, index: i64, value: T) -> Result[void, InsertError] {
+        if index < 0 || index > self.length {
+            return Err(InsertError.IndexOutOfBounds)
+        }
+        if self.is_full() {
+            return Err(InsertError.CapacityExceeded)
+        }
+        let mut cursor = self.length
+        while cursor > index {
+            self.slots[cursor] = self.slots[cursor - 1]
+            cursor -= 1
+        }
+        self.slots[index] = Some(value)
+        self.length += 1
+        return Ok(void)
+    }
+
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.length {
+            return None
+        }
+        let value = self.slots[index]
+        let mut cursor = index
+        while cursor + 1 < self.length {
+            self.slots[cursor] = self.slots[cursor + 1]
+            cursor += 1
+        }
+        self.slots[self.length - 1] = None
+        self.length -= 1
+        return value
+    }
+
+    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.length {
+            return None
+        }
+        let value = self.slots[index]
+        let last = self.length - 1
+        if index != last {
+            self.slots[index] = self.slots[last]
+        }
+        self.slots[last] = None
+        self.length = last
+        return value
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.length {
+            return None
+        }
+        return self.slots[index]
+    }
+
+    pub fn index_get(self, index: i64) -> T {
+        if index < 0 || index >= self.length {
+            assert_msg(false, "ArrayVec index out of bounds")
+        }
+        return self.slots[index] orelse {
+            assert_msg(false, "ArrayVec slot is not initialized")
+            return self.slots[0] orelse {
+                assert_msg(false, "ArrayVec is empty")
+                return self.slots[0] orelse unreachable_value()
+            }
+        }
+    }
+
+    pub fn set(mut self, index: i64, value: T) -> bool {
+        if index < 0 || index >= self.length {
+            return false
+        }
+        self.slots[index] = Some(value)
+        return true
+    }
+
+    pub fn clear(mut self) -> void {
+        let mut index = 0
+        while index < self.length {
+            self.slots[index] = None
+            index += 1
+        }
+        self.length = 0
+    }
+
+    // Clear the initialized prefix while visiting each live value exactly once.
+    // The callback owns nested resource cleanup because Keel has no implicit Drop.
+    pub fn clear_with(mut self, cleanup: fn(T) -> void) -> void {
+        let mut index = 0
+        while index < self.length {
+            if let Some(value) = self.slots[index] {
+                cleanup(value)
+            }
+            self.slots[index] = None
+            index += 1
+        }
+        self.length = 0
+    }
+
+    // Keel cannot return a borrowed slice from an owned value receiver, so this
+    // returns a zero-allocation snapshot of the initialized prefix.
+    pub fn slice(self) -> ArrayVec[T, N] {
+        let mut output = ArrayVec[T, N].create()
+        let mut index = 0
+        while index < self.length {
+            if let Some(value) = self.slots[index] {
+                let pushed = output.try_push(value)
+                assert_msg(pushed.is_ok(), "ArrayVec slice copy overflow")
+            }
+            index += 1
+        }
+        return output
+    }
+
+    pub fn slice_range(self, start: i64, end: i64) -> ArrayVec[T, N] {
+        let mut output = ArrayVec[T, N].create()
+        if start < 0 || end < start || end > self.length {
+            return output
+        }
+        let mut index = start
+        while index < end {
+            if let Some(value) = self.slots[index] {
+                let pushed = output.try_push(value)
+                assert_msg(pushed.is_ok(), "ArrayVec range copy overflow")
+            }
+            index += 1
+        }
+        return output
+    }
+
+    pub fn iter_len(self) -> i64 {
+        return self.length
+    }
+
+    pub fn iter_get(self, index: i64) -> T {
+        return self.index_get(index)
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.clear()
+    }
+
+    pub fn destroy_with(mut self, cleanup: fn(T) -> void) -> void {
+        self.clear_with(cleanup)
+    }
+}
+
+fn unreachable_value[T]() -> T {
+    assert_msg(false, "unreachable")
+    return unreachable_value[T]()
+}

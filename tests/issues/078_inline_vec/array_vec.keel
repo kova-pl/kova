@@ -1,0 +1,100 @@
+import std.collections.{Vec}
+import std.collections.inline_vec.array_vec.{ArrayVec, CapacityExceeded, InsertError}
+import std.testing.{TestContext, TestDomain}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+
+fn ignore_i64(_value: i64) -> void {}
+
+fn destroy_vec(value: Vec[i64]) -> void {
+    value.destroy()
+}
+
+fn main() -> i64 {
+    let domain = TestDomain.create(78)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+
+    let mut req = TestContext.create("issue-078 ArrayVec")
+
+    let before_allocs = unsafe { keel_rt_audit_alloc_total() }
+    let mut values = ArrayVec[i64, 4].create()
+    assert(values.try_push(10).is_ok())
+    assert(values.try_push(20).is_ok())
+    assert(values.try_push(30).is_ok())
+    assert(values.insert(1, 15).is_ok())
+    assert(values.remove(2) == Some(20))
+    assert(values.swap_remove(0) == Some(10))
+    assert(values.pop() == Some(15))
+    assert(values.try_push(40).is_ok())
+    let snapshot = values.slice()
+    assert(snapshot.len() == 2 && snapshot.get(0) == Some(30) && snapshot.get(1) == Some(40))
+    values.clear_with(ignore_i64)
+    values.destroy()
+    let after_allocs = unsafe { keel_rt_audit_alloc_total() }
+    req.expect_eq_i64(after_allocs, before_allocs, "ArrayVec operations allocate no memory")
+
+    let mut full = ArrayVec[i64, 2].create()
+    assert(full.try_push(1).is_ok())
+    assert(full.try_push(2).is_ok())
+    let rejected = match full.try_push(3) {
+        Ok(_) => false,
+        Err(CapacityExceeded.Full) => true,
+    }
+    req.expect_true(rejected, "full capacity returns CapacityExceeded")
+    req.expect_eq_i64(full.len(), 2, "capacity failure keeps the vector intact")
+    req.expect_eq_i64(full.get(1) orelse -1, 2, "capacity failure keeps existing values")
+
+    let mut ordered = ArrayVec[i64, 4].create()
+    assert(ordered.try_push(10).is_ok())
+    assert(ordered.try_push(20).is_ok())
+    assert(ordered.try_push(30).is_ok())
+    assert(ordered.insert(1, 15).is_ok())
+    req.expect_eq_i64(ordered.get(1) orelse -1, 15, "insert shifts the suffix")
+    req.expect_eq_i64(ordered.remove(2) orelse -1, 20, "remove returns the old value")
+    req.expect_eq_i64(ordered.get(1) orelse -1, 15, "remove preserves order")
+    req.expect_eq_i64(ordered.swap_remove(0) orelse -1, 10, "swap_remove returns the old value")
+    req.expect_eq_i64(ordered.get(0) orelse -1, 30, "swap_remove moves the last value")
+    let too_high = match ordered.insert(4, 99) {
+        Ok(_) => false,
+        Err(InsertError.IndexOutOfBounds) => true,
+        Err(_) => false,
+    }
+    req.expect_true(too_high, "insert checks bounds before shifting")
+
+    let mut empty = ArrayVec[i64, 0].create()
+    req.expect_eq_i64(empty.capacity(), 0, "N = 0 reports zero capacity")
+    req.expect_true(empty.is_empty() && empty.is_full(), "N = 0 is empty and full")
+    req.expect_true(empty.pop().is_none(), "N = 0 pop is None")
+    let zero_rejected = match empty.try_push(1) {
+        Ok(_) => false,
+        Err(CapacityExceeded.Full) => true,
+    }
+    req.expect_true(zero_rejected, "N = 0 rejects every push")
+
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+    let mut nested = ArrayVec[Vec[i64], 4].create()
+    let mut index = 0
+    while index < 3 {
+        let item = Vec[i64].with_capacity(1)
+        item.push(index)
+        assert(nested.try_push(item).is_ok())
+        index += 1
+    }
+    nested.clear_with(destroy_vec)
+    nested.destroy_with(destroy_vec)
+    req.expect_eq_i64(unsafe { keel_rt_audit_live_bytes() }, baseline_bytes,
+        "clear_with releases every initialized prefix value")
+    req.expect_eq_i64(unsafe { keel_rt_audit_live_handles() }, baseline_handles,
+        "clear_with leaves no container handles behind")
+
+    req.assert_all_passed()
+    req.destroy()
+    domain.stop_tracking()
+    assert(domain.audit())
+    println("issue 078 ArrayVec PASS")
+    return 0
+}
