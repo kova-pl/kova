@@ -10,6 +10,7 @@ import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_bu
 import std.json.builder.{JsonBuilder}
 
 @pure extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
+@pure extern "c" fn keel_buf_byte_len(h: i64) -> usize
 extern "c" fn keel_buf_take_text_value(h: i64) -> i64
 
 pub enum Severity {
@@ -77,6 +78,7 @@ impl SourceDiag {
     // and preserves label order within each line. ANSI respects NO_COLOR.
     // JSON preserves the original spans and includes one-based display
     // positions for known files, with a null location for missing sources.
+    // Allocation failures trap.
     pub fn render(self, sources: []SourceFile, format: RenderFormat) -> String {
         return match format {
             RenderFormat.Plain => render_text(self, sources, false),
@@ -165,6 +167,10 @@ struct TextOutput {
     buffer: i64,
 }
 
+fn require_output_size(actual: i64, expected: i64) -> void {
+    assert_msg(actual == expected, "out of memory growing diagnostic output")
+}
+
 impl TextOutput {
     fn create() -> TextOutput {
         let buffer = unsafe { keel_buf_new() }
@@ -177,7 +183,14 @@ impl TextOutput {
     }
 
     fn write_slice(self, value: String, start: i64, end: i64) -> void {
+        if start == end { return }
+        let before = self.len()
         unsafe { keel_buf_push_text_slice(self.buffer, value, start, end) }
+        require_output_size(self.len() - before, end - start)
+    }
+
+    fn len(self) -> i64 {
+        return unsafe { keel_buf_byte_len(self.buffer) } as i64
     }
 
     fn finish(self) -> String {
@@ -201,15 +214,19 @@ impl TextOutput {
     }
 
     fn number(self, value: i64) -> void {
+        let before = self.len()
         unsafe { keel_buf_push_i64(self.buffer, value) }
+        require_output_size(self.len() - before, decimal_width(value))
     }
 
     fn repeat(self, byte: i64, count: i64) -> void {
+        let before = self.len()
         let mut index = 0
         while index < count {
             unsafe { keel_buf_push_byte(self.buffer, byte) }
             index += 1
         }
+        require_output_size(self.len() - before, count)
     }
 
     fn color(self, level: Severity) -> void {
@@ -310,9 +327,10 @@ fn render_text_list(out: TextOutput, prefix: String, items: Vec[String]) -> void
     }
 }
 
-fn decimal_digits(mut number: i64) -> i64 {
-    let mut digits = 1
-    while number >= 10 {
+fn decimal_width(mut number: i64) -> i64 {
+    let mut digits = if number < 0 { 2 } else { 1 }
+    if number > 0 { number = -number }
+    while number <= -10 {
         number = number / 10
         digits += 1
     }
@@ -339,7 +357,7 @@ fn render_file(out: TextOutput, file: SourceFile, labels: Vec[LabeledSpan], colo
 
     let mut line = line_at(input, first_offset)
     let last_line = line_at(input, last_offset).number
-    let gutter = decimal_digits(last_line)
+    let gutter = decimal_width(last_line)
     out.repeat(32, gutter + 1)
     out.write("--> ")
     out.caller_text(file.name)
@@ -381,7 +399,7 @@ fn render_labeled_line(
                 out.repeat(32, gutter + 1)
                 out.write("| ...\n")
             }
-            out.repeat(32, gutter - decimal_digits(line.number))
+            out.repeat(32, gutter - decimal_width(line.number))
             out.number(line.number)
             out.write(" |")
             if line.start < line.end {
@@ -471,13 +489,95 @@ fn json_text(value: String) -> String {
     return value
 }
 
+fn json_quoted_size(value: String) -> i64 {
+    let mut size = value.len() + 2
+    let mut index = 0
+    while index < value.len() {
+        size += match value[index] as i64 {
+            8 | 9 | 10 | 12 | 13 | 34 | 92 => 1,
+            byte => if byte < 0x20 { 5 } else { 0 },
+        }
+        index += 1
+    }
+    return size
+}
+
+// JsonBuilder writes have no status. Count the bytes each operation should
+// append so a dropped write is detectable even if the result is valid JSON.
+struct JsonOutput {
+    builder: JsonBuilder,
+    expected: i64,
+    nonempty: u64,
+}
+
+impl JsonOutput {
+    fn value(mut self, size: i64) -> void {
+        // The low bit belongs to the current container. Its next value
+        // needs a comma once that container already has an entry.
+        self.expected += size + (self.nonempty & 1) as i64
+        self.nonempty = self.nonempty | 1
+    }
+
+    fn open(mut self, key_size: i64) -> void {
+        self.value(key_size + 2)
+        self.nonempty = self.nonempty << 1
+    }
+
+    fn begin_object(mut self) -> void {
+        self.open(0)
+        self.builder.begin_object()
+    }
+
+    fn begin_field_object(mut self, key: String) -> void {
+        self.open(json_quoted_size(key) + 1)
+        self.builder.begin_field_object(key)
+    }
+
+    fn end_object(mut self) -> void {
+        self.builder.end_object()
+        self.nonempty = self.nonempty >> 1
+    }
+
+    fn begin_field_array(mut self, key: String) -> void {
+        self.open(json_quoted_size(key) + 1)
+        self.builder.begin_field_array(key)
+    }
+
+    fn end_array(mut self) -> void {
+        self.builder.end_array()
+        self.nonempty = self.nonempty >> 1
+    }
+
+    fn field_str(mut self, key: String, raw: String) -> void {
+        let value = json_text(raw)
+        self.value(json_quoted_size(key) + 1 + json_quoted_size(value))
+        self.builder.field_str(key, value)
+    }
+
+    fn field_i64(mut self, key: String, value: i64) -> void {
+        self.value(json_quoted_size(key) + 1 + decimal_width(value))
+        self.builder.field_i64(key, value)
+    }
+
+    fn field_null(mut self, key: String) -> void {
+        self.value(json_quoted_size(key) + 1 + 4)
+        self.builder.field_null(key)
+    }
+
+    fn elem_str(mut self, raw: String) -> void {
+        let value = json_text(raw)
+        self.value(json_quoted_size(value))
+        self.builder.elem_str(value)
+    }
+}
+
 fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
-    let mut out = JsonBuilder.create()
-    defer out.close()
+    let mut out = JsonOutput { builder: JsonBuilder.create(), expected: 0, nonempty: 0 }
+    defer out.builder.close()
     out.begin_object()
-    out.field_str("code", json_text(diag.code))
+    out.field_str("code", diag.code)
     out.field_str("severity", severity_name(diag.severity))
-    out.field_str("message", json_text(diag.message))
+    out.field_str("message", diag.message)
     out.begin_field_array("labels")
     let mut index = 0
     while index < diag.labels.len() {
@@ -488,43 +588,45 @@ fn render_json(diag: SourceDiag, sources: []SourceFile) -> String {
         out.field_i64("start", label.span.start)
         out.field_i64("end", label.span.end)
         out.end_object()
-        out.field_str("label", json_text(label.label))
+        out.field_str("label", label.label)
         out.field_str("severity", severity_name(label.severity))
         match source_by_id(sources, label.span.file_id) {
-            Some(file) => render_json_location(out, file, label.span),
+            Some(file) => render_json_location(mut out, file, label.span),
             None => out.field_null("location"),
         }
         out.end_object()
         index += 1
     }
     out.end_array()
-    render_json_list(out, "notes", diag.notes)
-    render_json_list(out, "help", diag.help)
+    render_json_list(mut out, "notes", diag.notes)
+    render_json_list(mut out, "help", diag.help)
     out.end_object()
-    return out.finish()
+    let result = out.builder.finish()
+    require_output_size(result.len(), out.expected)
+    return result
 }
 
-fn render_json_list(mut out: JsonBuilder, key: String, items: Vec[String]) -> void {
+fn render_json_list(mut out: JsonOutput, key: String, items: Vec[String]) -> void {
     out.begin_field_array(key)
     let mut index = 0
     while index < items.len() {
-        out.elem_str(json_text(items[index]))
+        out.elem_str(items[index])
         index += 1
     }
     out.end_array()
 }
 
-fn render_json_location(mut out: JsonBuilder, file: SourceFile, raw: SourceSpan) -> void {
+fn render_json_location(mut out: JsonOutput, file: SourceFile, raw: SourceSpan) -> void {
     let input = Scanner.create(file.text)
     let span = display_span(raw, input.len())
     out.begin_field_object("location")
-    out.field_str("file", json_text(file.name))
-    render_json_position(out, "start", input, span.start, false)
-    render_json_position(out, "end", input, span.end, span.end > span.start)
+    out.field_str("file", file.name)
+    render_json_position(mut out, "start", input, span.start, false)
+    render_json_position(mut out, "end", input, span.end, span.end > span.start)
     out.end_object()
 }
 
-fn render_json_position(mut out: JsonBuilder, key: String, input: Scanner, offset: i64, round_up: bool) -> void {
+fn render_json_position(mut out: JsonOutput, key: String, input: Scanner, offset: i64, round_up: bool) -> void {
     let line = line_at(input, offset)
     out.begin_field_object(key)
     out.field_i64("line", line.number)

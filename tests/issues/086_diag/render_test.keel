@@ -1,11 +1,17 @@
 package issue086_diag_render
 
 import std.diag.{ByteSpan, LabeledSpan, RenderFormat, Scanner, Severity, SourceDiag, SourceFile, SourceSpan}
+import std.err.{isolate}
 import std.internal.rt.{byte_slice_raw}
 import std.json.{JsonCursor}
 
 extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
 extern "c" fn unsetenv(name: String) -> i32
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_live_bytes() -> i64
 
 fn label(file_id: i64, start: i64, end: i64, text: String, severity: Severity) -> LabeledSpan {
     return LabeledSpan {
@@ -164,4 +170,32 @@ test "JSON replaces malformed UTF-8 in every caller string field" {
         "\"notes\":[\"��\"],\"help\":[\"replace �\"]}"
     let output = diag.render(sources, RenderFormat.Json)
     assert_msg(output == expected, output)
+}
+
+fn assert_growth_failure(format: RenderFormat, message: String, note: String) -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let result = isolate(|| -> i64 {
+        let diag = SourceDiag.create("", Severity.Note, message)
+        defer diag.destroy()
+        if note != "" { diag.notes.push(note) }
+        // Let the buffer header and initial payload allocate. Fail growth.
+        unsafe { keel_rt_audit_oom_arm(2) }
+        return diag.render([], format).len()
+    })
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+    match result {
+        Err(info) => { assert_eq(info.message, "out of memory growing diagnostic output") },
+        Ok(_) => assert_msg(false, "render returned after buffer growth failed"),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+}
+
+test "buffer growth failure traps in plain text and JSON" {
+    let long = "This diagnostic needs more than sixty-four bytes in the output buffer."
+    assert_growth_failure(RenderFormat.Plain, long, "")
+    // The prefix fills 63 bytes. A dropped first note still leaves valid JSON.
+    assert_growth_failure(RenderFormat.Json, "", long)
 }
