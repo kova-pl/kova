@@ -3,6 +3,8 @@
 package std.cli
 
 import std.collections.{Vec}
+import std.internal.rt
+import matches
 import std.text
 import types
 import spec
@@ -214,17 +216,300 @@ fn pwsh_script(root: CliCommandSpec) -> String {
     return out
 }
 
-impl Command {
+// The words exclude argv[0]. The last word is the prefix at the cursor.
+// field names the option or positional taking that prefix, when known.
+pub struct CompletionCtx {
+    pub shell: Shell,
+    pub words: []String,
+    pub command_path: String,
+    pub field: Option[String],
+    pub prefix: String,
+    pub after_double_dash: bool,
+}
+
+pub struct CompletionCandidate {
+    pub value: String,
+    pub description: String = "",
+}
+
+struct CompletionWord {
+    slot: i64,
+    prefix: String,
+    stem: String,
+    waiting: bool,
+}
+
+fn completion_option(scope: CliScope, word: String) -> CompletionWord {
+    let mut result = CompletionWord { slot: -1, prefix: word, stem: "", waiting: false }
+    if !is_option(word) { return result }
+    if unsafe { keel_str_byte_at(word, 1) } == 45 {
+        let split = split_long(word)
+        let slot = locate_opt(scope, split.name)
+        if slot >= 0 && option_takes_value(scope.field(slot).opt_kind()) {
+            result.slot = slot
+            match split.attached {
+                Some(raw) => {
+                    result.prefix = raw
+                    result.stem = "--" ++ split.name ++ "="
+                },
+                None => { result.waiting = true },
+            }
+        }
+        return result
+    }
+    let mut index = 1
+    while index < word.len() {
+        let slot = locate_short(scope, unsafe { keel_str_byte_at(word, index) })
+        if slot < 0 { return result }
+        index += 1
+        if option_takes_value(scope.field(slot).opt_kind()) {
+            result.slot = slot
+            result.waiting = index == word.len()
+            if !result.waiting {
+                if unsafe { keel_str_byte_at(word, index) } == 61 { index += 1 }
+                result.prefix = unsafe { keel_str_slice_cstr(word, index, word.len()) }
+                result.stem = unsafe { keel_str_slice_cstr(word, 0, index) }
+            }
+            return result
+        }
+    }
+    return result
+}
+
+fn completion_positional(cmd: CliCommandSpec, start: i64) -> i64 {
+    let mut index = start
+    while index < cmd.fields.len {
+        if !cmd.fields[index].is_option() { return index }
+        index += 1
+    }
+    return -1
+}
+
+fn completion_line(candidate: CompletionCandidate, prefix: String, stem: String, shell: Shell) -> String {
+    let value = candidate.value
+    if value == "" || !starts_with(value, prefix) { return "" }
+    let mut index = 0
+    while index < value.len() {
+        let byte = unsafe { keel_str_byte_at(value, index) }
+        if byte == 0 || byte == 10 || byte == 13 || (byte == 9 && shell == Shell.Fish) { return "" }
+        index += 1
+    }
+    let mut out = stem ++ value
+    if shell == Shell.Fish && candidate.description != "" {
+        let line = replace_all(completion_one_line(candidate.description), "\t", " ")
+        out = out ++ "\t" ++ replace_all(line, "\0", " ")
+    }
+    return out ++ "\n"
+}
+
+fn complete_static(scope: CliScope, slot: i64, ctx: CompletionCtx, stem: String) -> String {
+    let mut out = ""
+    if ctx.after_double_dash { return out }
+    if slot >= 0 && scope.field(slot).is_option() {
+        let field = scope.field(slot)
+        if field.hidden { return out }
+        let choices = field.choices orelse []
+        for choice in choices {
+            out = out ++ completion_line(CompletionCandidate { value: choice }, ctx.prefix, stem, ctx.shell)
+        }
+        return out
+    }
+    for sub in scope.command.subcommands {
+        out = out ++ completion_line(CompletionCandidate { value: sub.name, description: sub.about },
+            ctx.prefix, "", ctx.shell)
+        for alias in sub.aliases {
+            out = out ++ completion_line(CompletionCandidate { value: alias, description: sub.about },
+                ctx.prefix, "", ctx.shell)
+        }
+    }
+    let mut index = 0
+    while index < scope.field_count() {
+        let field = scope.field(index)
+        if field.is_option() && !field.hidden {
+            out = out ++ completion_line(CompletionCandidate { value: "--" ++ field.name, description: field.help },
+                ctx.prefix, "", ctx.shell)
+            if field.short != "" {
+                out = out ++ completion_line(CompletionCandidate { value: "-" ++ field.short, description: field.help },
+                    ctx.prefix, "", ctx.shell)
+            }
+            if field.opt_kind() == OptKind.BoolNegatable {
+                out = out ++ completion_line(CompletionCandidate { value: "--no-" ++ field.name, description: field.help },
+                    ctx.prefix, "", ctx.shell)
+            }
+        }
+        index += 1
+    }
+    return out
+}
+
+fn completion_text(root: CliCommandSpec, shell: Shell, words: []String) -> String {
+    let mut scope = CliScope { command: root, inherited: [] }
+    let mut callback = root.completer
+    let mut path = root.name
+    let mut pending = -1
+    let mut positional = completion_positional(root, 0)
+    let mut trailing = false
+    let current = words.len - 1
+    let mut index = 0
+    while index < current {
+        let word = words[index]
+        index += 1
+        if trailing { continue }
+        if pending >= 0 {
+            // Bash may split --name=value into "--name", "=", and "value".
+            if shell == Shell.Bash && word == "=" { continue }
+            let consumes = cli_can_take_value(word, scope.field(pending).opt_kind())
+            pending = -1
+            if consumes { continue }
+        }
+        if word == "--" {
+            trailing = true
+            continue
+        }
+        if is_option(word) {
+            let option = completion_option(scope, word)
+            if option.waiting { pending = option.slot }
+            continue
+        }
+        let selected = find_sub(scope.command, word)
+        if selected >= 0 {
+            let sub = scope.command.subcommands[selected]
+            scope = scope.child(sub)
+            path = path ++ " " ++ sub.name
+            positional = completion_positional(sub, 0)
+            match sub.completer {
+                Some(_) => { callback = sub.completer },
+                None => {},
+            }
+        } else if positional >= 0 && scope.field(positional).kind != CliFieldKind.Variadic {
+            positional = completion_positional(scope.command, positional + 1)
+        }
+    }
+
+    let mut prefix = if current >= 0 { words[current] } else { "" }
+    let mut stem = ""
+    let mut slot = -1
+    if !trailing {
+        if pending >= 0 && (cli_can_take_value(prefix, scope.field(pending).opt_kind()) ||
+            (shell == Shell.Bash && prefix == "=")) {
+            slot = pending
+            if shell == Shell.Bash && prefix == "=" { prefix = "" }
+        } else if is_option(prefix) {
+            let option = completion_option(scope, prefix)
+            if option.slot >= 0 && !option.waiting {
+                slot = option.slot
+                prefix = option.prefix
+                stem = option.stem
+            }
+        } else {
+            slot = positional
+        }
+    }
+    let ctx = CompletionCtx {
+        shell: shell, words: words, command_path: path, prefix: prefix, after_double_dash: trailing,
+        field: if slot >= 0 { Some(scope.field(slot).name) } else { None },
+    }
+    match callback {
+        Some(complete) => {
+            let mut out = ""
+            for candidate in complete(ctx) { out = out ++ completion_line(candidate, prefix, stem, shell) }
+            if out != "" { return out }
+        },
+        None => {},
+    }
+    return complete_static(scope, slot, ctx, stem)
+}
+
+fn completion_argv(root: CliCommandSpec, shell: Shell, argc: i64) -> String {
+    if argc <= 1 { return completion_text(root, shell, []) }
+    let count = argc - 1
+    let data = keel_typed_alloc_raw[String](count)
+    let mut index = 0
+    while index < count {
+        unsafe { ptr_store[String](data, index, keel_argv(index + 1)) }
+        index += 1
+    }
+    let words = unsafe { ptr_load[[]String](cli_slice_header(data, count), 0) }
+    return completion_text(root, shell, words)
+}
+
+fn has_completer(root: CliCommandSpec) -> bool {
+    match root.completer {
+        Some(_) => { return true },
+        None => {},
+    }
+    for sub in root.subcommands {
+        if has_completer(sub) { return true }
+    }
+    return false
+}
+
+fn bash_dynamic_script(root: CliCommandSpec) -> String {
+    let name = "_" ++ completion_ident(root.name) ++ "_completions"
+    return "# bash completion for " ++ completion_one_line(root.name) ++ "\n" ++
+        name ++ "() {\n" ++
+        "  local candidate\n" ++
+        "  local -a args\n" ++
+        "  args=(\"${COMP_WORDS[@]:1:COMP_CWORD-1}\" \"${COMP_WORDS[COMP_CWORD]}\")\n" ++
+        "  COMPREPLY=()\n" ++
+        "  while IFS= read -r candidate; do\n" ++
+        "    if [[ -n \"$candidate\" ]]; then COMPREPLY+=(\"$candidate\"); fi\n" ++
+        "  done < <(KEEL_COMPLETE=bash \"${COMP_WORDS[0]}\" \"${args[@]}\")\n" ++
+        "}\n" ++
+        "complete -F " ++ name ++ " -- '" ++ completion_posix_quote(root.name) ++ "'\n"
+}
+
+fn zsh_dynamic_script(root: CliCommandSpec) -> String {
+    let name = "_" ++ completion_ident(root.name)
+    return "#compdef " ++ completion_one_line(root.name) ++ "\n" ++
+        name ++ "() {\n" ++
+        "  local -a candidates\n" ++
+        "  candidates=(\"${(@f)$(KEEL_COMPLETE=zsh \"${words[1]}\" \"${words[@]:1:$((CURRENT - 2))}\" \"$PREFIX\")}\")\n" ++
+        "  (( ${#candidates} )) && compadd -- \"${candidates[@]}\"\n" ++
+        "}\n" ++
+        "compdef " ++ name ++ " '" ++ completion_posix_quote(root.name) ++ "'\n"
+}
+
+fn fish_dynamic_script(root: CliCommandSpec) -> String {
+    let name = "__" ++ completion_ident(root.name) ++ "_completions"
+    return "# fish completion for " ++ completion_one_line(root.name) ++ "\n" ++
+        "function " ++ name ++ "\n" ++
+        "    set -l tokens (commandline -opc)\n" ++
+        "    set -l current (commandline -ct)\n" ++
+        "    env KEEL_COMPLETE=fish $tokens \"$current\"\n" ++
+        "end\n" ++
+        "complete -c '" ++ completion_fish_quote(root.name) ++ "' -f -a '(" ++ name ++ ")'\n"
+}
+
+impl CliCommandSpec {
+    pub fn complete(self, shell: Shell, words: []String) -> String {
+        return completion_text(self, shell, words)
+    }
+
     pub fn completion_script(self, shell: Shell) -> String {
-        if shell == Shell.Bash {
-            return bash_script(self.spec)
+        if shell == Shell.PowerShell { return pwsh_script(self) }
+        if has_completer(self) {
+            if shell == Shell.Bash { return bash_dynamic_script(self) }
+            if shell == Shell.Zsh { return zsh_dynamic_script(self) }
+            return fish_dynamic_script(self)
         }
-        if shell == Shell.Zsh {
-            return zsh_script(self.spec)
-        }
-        if shell == Shell.Fish {
-            return fish_script(self.spec)
-        }
-        return pwsh_script(self.spec)
+        if shell == Shell.Bash { return bash_script(self) }
+        if shell == Shell.Zsh { return zsh_script(self) }
+        return fish_script(self)
+    }
+}
+
+impl Command {
+    pub fn complete_with(mut self, callback: fn(CompletionCtx) -> []CompletionCandidate) -> Command {
+        self.spec.completer = Some(callback)
+        return self
+    }
+
+    pub fn complete(self, shell: Shell, words: []String) -> String {
+        return self.spec.complete(shell, words)
+    }
+
+    pub fn completion_script(self, shell: Shell) -> String {
+        return self.spec.completion_script(shell)
     }
 }
