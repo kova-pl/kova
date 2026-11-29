@@ -4083,28 +4083,6 @@ extern "C" int64_t keel_host_prepare_native_link(int64_t handle, int64_t index, 
     }
 }
 
-extern "C" int64_t keel_host_prepare_native_inputs(int64_t handle, int64_t index, const char* target,
-                                                    int64_t testing, const char* cache, int64_t archive,
-                                                    int64_t objects, int64_t libraries, int64_t paths) {
-    try {
-        const auto& project = host_project(handle);
-        const auto& entry = project.inputs.at(static_cast<size_t>(index));
-        const auto inputs = resolve_native_inputs(project.root, project.native, source_paths_from_vector(paths), entry.source,
-            target, testing != 0, *cache ? fs::path(cache) : frontend_root(), entry.step);
-        const auto copy_paths = [](int64_t vector, const auto& paths) {
-            for (const auto& path : paths) {
-                if (keel_svec_push(vector, path.c_str()) < 0) throw std::bad_alloc();
-            }
-        };
-        copy_paths(objects, inputs.objects);
-        if (!archive) copy_paths(libraries, inputs.libraries);
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 1;
-    }
-}
-
 extern "C" int64_t keel_host_finish_project_build(int64_t handle, int64_t index, const char* output) {
     try {
         auto& project = host_project(handle);

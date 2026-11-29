@@ -136,39 +136,55 @@ fn compiler_global_package_cache() -> String {
     return ""
 }
 
-fn compiler_check_sources(root: String, local_cache: String, manifest: BuildDocument) -> Option[SourceProject] {
+struct CompilerProjectSources {
+    source: SourceProject,
+    error: String = "",
+}
+
+fn compiler_manifest_has_sources(manifest: BuildDocument) -> bool {
+    let groups = build_strings("deps build_deps dev_deps", 32)
+    let mut group = 0
+    while group < svec_len(groups) {
+        let data = manifest.data
+        let deps = build_children(data, build_field(data, manifest.root, svec_get(groups, group)))
+        let mut i = 0
+        while i < ivec_len(deps) {
+            let dep = ivec_get(deps, i)
+            if build_field_text(data, dep, "path") != "" || build_field_text(data, dep, "git") != "" { return true }
+            i += 1
+        }
+        group += 1
+    }
+    return false
+}
+
+fn compiler_project_sources(root: String, local_cache: String, manifest: BuildDocument) -> CompilerProjectSources {
     let data = manifest.data
     let deps = build_field(data, manifest.root, "deps")
     let build_deps = build_field(data, manifest.root, "build_deps")
     let dev_deps = build_field(data, manifest.root, "dev_deps")
     let x_dependency = build_field(data, deps, "x") != 0 || build_field(data, build_deps, "x") != 0 || build_field(data, dev_deps, "x") != 0
     let base = SourceProject { root: root, local_cache: local_cache, x_dependency: x_dependency }
-    if deps == 0 && build_deps == 0 && dev_deps == 0 { return Some(base) }
+    if manifest.error != "" { return CompilerProjectSources { source: base, error: manifest.error } }
+    if !compiler_manifest_has_sources(manifest) { return CompilerProjectSources { source: base } }
 
     let lock = build_path(root, "keel.lock")
-    if build_file_stat(lock).kind != 1 { return None }
+    if build_file_stat(lock).kind != 1 {
+        return CompilerProjectSources { source: base, error: "cannot read " ++ lock ++ "; run keelc fetch" }
+    }
     let prior = build_read_manifest_file(lock, "lock")
-    if prior.error != "" || !prior.data.json { return None }
-    let entries = build_children(prior.data, build_field(prior.data, prior.root, "packages"))
-    let mut i = 0
-    while i < ivec_len(entries) {
-        let entry = ivec_get(entries, i)
-        let url = build_field_text(prior.data, entry, "url")
-        let git = str_starts_with(url, "git+https://") || str_starts_with(url, "git+file://")
-        if !build_keel_package_name(build_field_text(prior.data, entry, "name")) ||
-            (!str_starts_with(url, "path:") && !git) ||
-            (git && str_len(build_field_text(prior.data, entry, "rev")) != 40) ||
-            build_field(prior.data, entry, "fingerprint") != 0 { return None }
-        i += 1
+    if prior.error != "" || !prior.data.json {
+        let error = if prior.error == "" { "invalid keel.lock" } else { prior.error }
+        return CompilerProjectSources { source: base, error: error ++ "; run keelc fetch" }
     }
     let mounts = svec_new()
-    if mounts == 0 { return None }
+    let digests = svec_new()
     let local_override = build_env("KEEL_CACHE_DIR")
     let global = build_env("KEEL_GLOBAL_CACHE_DIR") != "" ||
         (local_override == "" && build_env_enabled(build_env("KEEL_GLOBAL_CACHE")))
     let cache = if global {
         let configured = compiler_global_package_cache()
-        if configured == "" { return None }
+        if configured == "" { return CompilerProjectSources { source: base, error: "cannot resolve global package cache" } }
         build_weakly_canonical(build_path(build_realpath("."), configured))
     } else {
         build_normal_path(build_path(root, if local_override == "" { ".keel-cache" } else { local_override }))
@@ -176,38 +192,32 @@ fn compiler_check_sources(root: String, local_cache: String, manifest: BuildDocu
     let state = BuildFetchState { root: root, cache: cache, global: global,
         policy: BuildFetchPolicy { offline: true, cold_start: false, update: false }, tidy: false, prior: prior,
         active: svec_new(), native_names: svec_new(), native_owners: svec_new(), identities: svec_new(),
-        versions: svec_new(), roots: svec_new(), records: 0, compiler_mounts: mounts }
-    if build_fetch_visit(state, root, "", manifest, svec_new(), 0) != "" { return None }
-    if svec_len(mounts) == 0 { return Some(base) }
-    let project = SourceProject { ..base, dependencies: svec_new(), dependency_index: sym_index_new(), dependency_sources: svec_new() }
-    let origins = svec_new()
-    i = 0
+        versions: svec_new(), roots: svec_new(), records: 0, compiler_mounts: mounts, compiler_digests: digests }
+    let error = build_fetch_visit(state, root, "", manifest, svec_new(), 0)
+    if error != "" { return CompilerProjectSources { source: base, error: error } }
+    if svec_len(mounts) == 0 { return CompilerProjectSources { source: base } }
+    let project = SourceProject { ..base, dependencies: svec_new(), dependency_index: sym_index_new(),
+        dependency_sources: svec_new(), dependency_roots: svec_new(), dependency_origins: svec_new(),
+        dependency_link: svec_new() }
+    let mut i = 0
     while i < svec_len(mounts) {
-        if !compiler_mount_dependency(project, origins, svec_get(mounts, i), svec_get(mounts, i + 1), svec_get(mounts, i + 2)) {
-            return None
+        let alias = svec_get(mounts, i)
+        let name = svec_get(mounts, i + 1)
+        let dependency = svec_get(mounts, i + 2)
+        let mut start = svec_len(project.dependencies)
+        if !compiler_mount_dependency(project, project.dependency_origins, alias, name, dependency) {
+            return CompilerProjectSources { source: base, error: "cannot mount dependency " ++ alias }
+        }
+        let mut digest = 0
+        while digest < svec_len(digests) && svec_get(digests, digest) != dependency { digest += 2 }
+        while start < svec_len(project.dependencies) {
+            let _root = svec_push(project.dependency_roots, dependency)
+            let _mounted = svec_push(project.dependency_link, svec_get(project.dependencies, start))
+            let _name = svec_push(project.dependency_link, name)
+            let _digest = svec_push(project.dependency_link, svec_get(digests, digest + 1))
+            start += 1
         }
         i += 3
     }
-    return Some(project)
-}
-
-// A standalone source can still load a native extension from an x package.
-fn compiler_loads_extension_package(paths: i64) -> bool {
-    let mut i = 0
-    while i < svec_len(paths) {
-        let mut directory = path_dirname(svec_get(paths, i))
-        let mut parent = path_dirname(directory)
-        while parent != directory {
-            if path_basename(parent) == "x" &&
-                (build_path_has_kind(build_path(directory, "keel.mod"), 1) ||
-                build_path_has_kind(build_path(directory, "build.keel"), 1) ||
-                build_path_has_kind(build_path(directory, "native"), 2)) {
-                return true
-            }
-            directory = parent
-            parent = path_dirname(directory)
-        }
-        i += 1
-    }
-    return false
+    return CompilerProjectSources { source: project }
 }

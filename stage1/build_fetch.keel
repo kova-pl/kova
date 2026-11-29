@@ -31,6 +31,7 @@ struct BuildFetchState {
     roots: i64,
     records: i64,
     compiler_mounts: i64 = 0,
+    compiler_digests: i64 = 0,
 }
 
 struct BuildFetchEntry {
@@ -306,7 +307,7 @@ fn build_local_checkout(state: BuildFetchState, declaring: String, git_root: Str
     if pin < 0 || str_eq(hash, "") { return build_fetch_error("ambiguous pin or invalid package tree for " ++ name) }
     if !state.tidy && (state.policy.offline || state.policy.cold_start) && (pin == 0 ||
         !str_eq(hash, build_integrity_hash(build_field_text(state.prior.data, pin, "hash")))) {
-        return build_fetch_error("offline path dependency does not match kovar.lock: " ++ name)
+        return build_fetch_error("offline path dependency does not match " ++ (if keel_layout { "keel.lock" } else { "kovar.lock" }) ++ ": " ++ name)
     }
     return BuildFetchEntry { name: name, version: "", url: url, revision: "", hash: hash, root: root, error: "" }
 }
@@ -395,9 +396,9 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
             let min_version = build_field_text(d, dep, "version")
             let relative = build_field_text(d, dep, "path")
             let git = build_field_text(d, dep, "git")
-            if state.compiler_mounts != 0 && ((relative == "" && git == "") || build_field(d, dep, "options") != 0 ||
-                build_field(d, dep, "fingerprint") != 0 || !build_keel_package_name(alias) ||
-                !build_keel_package_name(name)) { return "dependency requires host resolution: " ++ alias }
+            if state.compiler_mounts != 0 && (!build_keel_package_name(alias) || !build_keel_package_name(name)) {
+                return "invalid dependency name: " ++ alias
+            }
             let mut entry = build_fetch_error("fetch supports path and Git dependencies: " ++ alias)
             if !str_eq(relative, "") { entry = build_local_checkout(state, root, git_root, name, min_version, relative) }
             if !str_eq(git, "") { entry = build_git_checkout(state, root, git_root, d, dep, name, min_version) }
@@ -433,7 +434,9 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
                 return "package identity or version mismatch for " ++ alias
             }
             if state.compiler_mounts != 0 && git != "" &&
-                (version != entry.version || build_field(p, nested.root, "fingerprint") != 0) {
+                (version != entry.version ||
+                    build_field_text(p, nested.root, "fingerprint") !=
+                    build_field_text(state.prior.data, build_fetch_pin(state, name, entry.url, min_version), "fingerprint")) {
                 return "Git package identity differs from the lockfile pin: " ++ alias
             }
             let key = name ++ "@" ++ build_compat_family(version)
@@ -457,8 +460,12 @@ fn build_fetch_visit(state: BuildFetchState, root: String, git_root: String, doc
                 if !str_eq(error, "") { return error }
                 let record = BuildFetchEntry { name: name, version: version, url: entry.url, revision: entry.revision,
                     hash: entry.hash, root: entry.root, error: "" }
+                let rendered = build_fetch_record(record, nested, d, dep, build_fetch_join(child_deps, ","))
                 if state.compiler_mounts == 0 {
-                    build_sorted_insert(state.records, build_fetch_record(record, nested, d, dep, build_fetch_join(child_deps, ",")))
+                    build_sorted_insert(state.records, rendered)
+                } else if state.compiler_digests != 0 {
+                    let _root = svec_push(state.compiler_digests, entry.root)
+                    let _digest = svec_push(state.compiler_digests, build_blake3_text(rendered))
                 }
             }
             let previous = build_string_index(aliases, alias)
