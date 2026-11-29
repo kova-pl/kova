@@ -565,6 +565,7 @@ void test_issue13_chunk_abi_and_borrow_guard() {
     // Destroy advances generation and recycles chunk without munmap
     keel_chunk_mgr_destroy(mgr);
     check(!keel_chunk_validate(ref), "stale ref after destroy must fail generation validation");
+    keel_chunk_mgr_dispose(mgr);
 }
 
 void test_issue12_runtime_core() {
@@ -883,6 +884,8 @@ static void test_rt_task_scope_cancel_and_supervisor() {
           "Supervisor shutdown freezes stuck I/O chunk");
     check(keel_supervisor_spawn_detached(&sup, nullptr, nullptr) == KEEL_SPAWN_SHUTTING_DOWN,
           "Stopped Supervisor rejects new detached tasks");
+    // The simulated native I/O owner has finished with its frozen chunk.
+    keel_chunk_pool_release_64k(&pool, ch, false);
     keel_chunk_pool_destroy(&pool);
 }
 

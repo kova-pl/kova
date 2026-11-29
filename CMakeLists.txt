@@ -770,6 +770,34 @@ add_test(NAME keelc_issue071_err_guard_fault COMMAND "${_keel_public_exe}" run
 add_test(NAME keelc_issue071_err_guard_fault_sanitize COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/guard_fault.keel" --sanitize=mem)
 
+option(KEEL_NATIVE_SANITIZER_TESTS "Verify generated error guards and runtime with ASan/UBSan/LSan" OFF)
+if(KEEL_NATIVE_SANITIZER_TESTS)
+    if(NOT UNIX OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "KEEL_NATIVE_SANITIZER_TESTS requires a Unix Clang toolchain with LeakSanitizer")
+    endif()
+    find_program(KEEL_SANITIZER_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+    # This archive replaces keel_rt only in sanitizer tests. Keep the compiler's
+    # runtime uninstrumented: its embedded linker does not link sanitizer runtimes.
+    add_library(keel_rt_native_sanitizers STATIC)
+    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+        get_target_property(sources ${objects} SOURCES)
+        target_sources(keel_rt_native_sanitizers PRIVATE ${sources})
+    endforeach()
+    target_include_directories(keel_rt_native_sanitizers PUBLIC include)
+    target_compile_options(keel_rt_native_sanitizers PUBLIC
+        -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
+    target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
+    target_link_libraries(keel_rt_native_sanitizers PUBLIC ${_keel_rt_system_libraries})
+    add_executable(keelc_runtime_native_sanitizers tests/test_runtime.cpp)
+    target_link_libraries(keelc_runtime_native_sanitizers PRIVATE keel_rt_native_sanitizers)
+    add_test(NAME keelc_runtime_native_sanitizers COMMAND keelc_runtime_native_sanitizers)
+    set_tests_properties(keelc_runtime_native_sanitizers PROPERTIES ENVIRONMENT
+        "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
+    add_test(NAME keelc_issue071_err_guard_fault_native_sanitizers
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_err_guard_native_sanitizers.py"
+            "${_keel_public_exe}" "${KEEL_SANITIZER_CLANG}" "$<TARGET_FILE:keel_rt_native_sanitizers>")
+endif()
+
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e
