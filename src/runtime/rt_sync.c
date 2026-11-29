@@ -667,7 +667,10 @@ struct keel_mpmc_chan {
      * A permit holds capacity without occupying a FIFO position. */
     bool permits;
     size_t reserved;
-    keel_carrier_wait_node_t* reserved_receiver;
+    /* A rendezvous reservation claims the reserving selection's receive
+     * opportunity. Every arm of one select shares its wait op, so excluding
+     * that op keeps an ordinary sender from consuming a different arm. */
+    keel_wait_op_t* reserved_receiver_op;
     size_t ring_size;
     size_t mask;
     /* (position << 1) | closed */
@@ -844,7 +847,11 @@ static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
                  * to reserve. If it cancels, the committed value remains queued. */
                 if (!limit && ch->recv_queue.head) limit = 1;
                 if (used >= limit) return false;
-                if (!ch->capacity) ch->reserved_receiver = ch->recv_queue.head;
+                if (!ch->capacity) {
+                    sync_waiter_t* receiver = ch->recv_queue.head
+                        ? ch->recv_queue.head->owner_ctx : NULL;
+                    ch->reserved_receiver_op = receiver ? receiver->node->op : NULL;
+                }
                 ++ch->reserved;
                 return true;
             }
@@ -878,7 +885,7 @@ static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
 
 static void channel_retire(sync_waiter_t* waiter) {
     keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
-    if (ch->reserved_receiver == waiter->node) ch->reserved_receiver = NULL;
+    if (ch->reserved_receiver_op == waiter->node->op) ch->reserved_receiver_op = NULL;
 }
 
 static keel_mpmc_chan_t* chan_create(size_t capacity, bool permits) {
@@ -993,13 +1000,13 @@ static bool channel_rendezvous_locked(sync_waiter_t* waiter, const sync_limits_t
     const keel_mpmc_chan_t* ch = waiter->owner;
     if (atomic_load_explicit(&ch->closed, memory_order_acquire)) return false;
     const channel_transfer_t* transfer = waiter->data;
-    if (transfer->reserve || (ch->permits && chan_count(ch)) ||
-        ch->reserved_receiver == waiter->node) return false;
+    if (transfer->reserve || (ch->permits && chan_count(ch))) return false;
     const keel_carrier_wait_queue_t* opposite = transfer->send ? &ch->recv_queue : &ch->send_queue;
     for (keel_carrier_wait_node_t* node = opposite->head; node;) {
         sync_waiter_t* peer = node->owner_ctx;
         node = node->next;
-        if (peer->node != ch->reserved_receiver && !((channel_transfer_t*)peer->data)->reserve &&
+        if (peer->node->op != ch->reserved_receiver_op &&
+            !((channel_transfer_t*)peer->data)->reserve &&
             channel_pair_locked(waiter, peer, limits, wakes)) return true;
     }
     return false;
@@ -1233,7 +1240,7 @@ keel_wait_status_t keel_mpmc_chan_reserve_wait(keel_mpmc_chan_t* ch,
 void keel_mpmc_chan_finish_permit(keel_mpmc_chan_t* ch, bool send, int64_t value) {
     keel_os_mutex_lock(&ch->source.gate);
     --ch->reserved;
-    ch->reserved_receiver = NULL;
+    ch->reserved_receiver_op = NULL;
     if (send && !chan_publish(ch, value, true)) {
         keel_os_mutex_unlock(&ch->source.gate);
         keel_rt_fatal_trap("channel send permit lost its reserved capacity");
