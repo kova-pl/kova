@@ -8206,6 +8206,12 @@ fn parse_meta_primary(st: CompilerState, pos: i64, qualified: bool) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
+    if wire_direction(member) != 0 {
+        let _type = read_wire_shape_type(st, pos, true)
+        report_error_at(st, pos, "E0813", "wire shapes require a comptime expression or loop")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
     let types: i64 = parse_meta_type_arguments(st)
     if meta_is_layout_query(member) {
         let metric = meta_read_layout_query(st, pos, member, types, true)
@@ -8273,6 +8279,13 @@ fn parse_meta_descriptor_member(st: CompilerState, pos: i64, index: i64, member:
     let kind: i64 = meta_binding_index(st, index, 1)
     let owner: i64 = meta_binding_index(st, index, 2)
     let item: i64 = meta_binding_index(st, index, 3)
+    if kind == META_WIRE_FIELD || kind == META_WIRE_VARIANT {
+        let vm = comptime_vm(st)
+        let direction = meta_binding_index(st, index, 5)
+        let value = wire_descriptor_value(vm, pos, owner, item, direction, member, 0)
+        set_last_ty(st, if read_state_cell(vm.failed) == 0 { value.ty } else { -1 })
+        return comptime_kir_value(st, pos, value.ty, value, 0)
+    }
     if kind == META_FIELD {
         if str_eq(member, "name") {
             set_last_ty(st, 1)
@@ -8593,7 +8606,8 @@ fn parse_unrolled_body(st: CompilerState) {
     restore_vars(st, base)
 }
 
-fn unroll_meta_fields(st: CompilerState, owner: i64, indices: i64, first: i64, second: i64) {
+fn unroll_meta_fields(st: CompilerState, owner: i64, indices: i64, first: i64, second: i64, direction: i64) {
+    let kind = if direction == 0 { META_FIELD } else if aggregate_kind(st, owner) == AGG_ENUM { META_WIRE_VARIANT } else { META_WIRE_FIELD }
     let count = ivec_len(indices)
     if count == 0 {
         let _skip: bool = skip_braced_body(st)
@@ -8608,9 +8622,9 @@ fn unroll_meta_fields(st: CompilerState, owner: i64, indices: i64, first: i64, s
         meta_binding_restore(st, scope)
         if second >= 0 {
             let _index: i64 = meta_binding_push(st, first, META_INT, i, 0, 0, 0)
-            let _item: i64 = meta_binding_push(st, second, META_FIELD, owner, ivec_get(indices, i), i, 0)
+            let _item: i64 = meta_binding_push(st, second, kind, owner, ivec_get(indices, i), i, direction)
         } else {
-            let _item: i64 = meta_binding_push(st, first, META_FIELD, owner, ivec_get(indices, i), i, 0)
+            let _item: i64 = meta_binding_push(st, first, kind, owner, ivec_get(indices, i), i, direction)
         }
         set_pos(st, body)
         parse_unrolled_body(st)
@@ -8635,7 +8649,18 @@ fn parse_meta_for_body(st: CompilerState, first: i64, second: i64) {
             return
         }
         meta_record_reflection(st, owner)
-        unroll_meta_fields(st, owner, meta_visible_field_indices(st, pos, owner), first, second)
+        unroll_meta_fields(st, owner, meta_visible_field_indices(st, pos, owner), first, second, 0)
+        return
+    }
+    let direction = wire_direction(member)
+    if direction != 0 {
+        let owner = read_wire_shape_type(st, pos, true)
+        if owner < 0 {
+            if peek_kind(st) == 123 { let _skip = skip_braced_body(st) }
+            return
+        }
+        meta_record_reflection(st, owner)
+        unroll_meta_fields(st, owner, wire_member_indices(st, owner, direction), first, second, direction)
         return
     }
     let types = parse_meta_type_arguments(st)
@@ -8676,7 +8701,7 @@ fn parse_meta_for_body(st: CompilerState, first: i64, second: i64) {
         set_block_exit(st, exits)
         return
     }
-    report_error_at(st, pos, "E0813", "a comptime for source must be meta.fields or meta.variants")
+    report_error_at(st, pos, "E0813", "a comptime for source must be a range or a meta descriptor query")
 }
 
 fn parse_ct_int_atom(st: CompilerState) -> i64 {

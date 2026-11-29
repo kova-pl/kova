@@ -1,0 +1,87 @@
+package issue73_shape
+
+import std.meta
+
+@derive(Json)
+pub struct Network {
+    @json(rename: "timeout", aliases: ["old_timeout"])
+    pub read_timeout: i64 = 20,
+}
+
+@derive(Json)
+@json(transparent: true)
+pub struct Port {
+    number: i64,
+}
+
+@derive(Json)
+pub enum Mode {
+    @json(rename: "active", aliases: ["on"])
+    Active(i64),
+    Off,
+}
+
+@derive(Json)
+pub struct Settings {
+    @json(flatten: true) pub network: Network,
+    @sensitive pub token: String = "compiled-token",
+    @json(skip_serializing: true) pub input_only: i64,
+    @json(skip_deserializing: true) pub output_only: i64 = 8,
+    @json(omit_none: true) pub extra: Option[i64],
+    @json(decoder: "decode") pub port: Port,
+    pub mode: Mode,
+    private_state: i64 = 1,
+}
+
+impl Port {
+    pub fn decode(raw: String) -> Result[Port, String] {
+        if raw == "\"default\"" { return Ok(Port { number: 80 }) }
+        return Port.from_json(raw)
+    }
+}
+
+comptime fn reads[T]() -> bool {
+    let shape: WireShape = meta.deserialize_shape[T]()
+    if shape.kind != "object" || shape.member_count != 1 { return false }
+    for field in shape {
+        if field.wire_name != "timeout" || field.required || field.default_value != 20 { return false }
+        if field.aliases_json != "[\"old_timeout\"]" { return false }
+    }
+    return true
+}
+
+comptime fn writes[T]() -> bool {
+    let shape: WireShape = meta.serialize_shape[T]()
+    if shape.member_count != 7 { return false }
+    let mut found = false
+    for field in shape {
+        if field.wire_name == "token" { found = field.sensitive }
+    }
+    return found
+}
+
+const READS: bool = reads[Network]()
+const WRITES: bool = writes[Settings]()
+
+test "directional shape matches derived codecs" {
+    assert(READS && WRITES)
+    let value = Settings.from_json("{\"old_timeout\":4,\"token\":\"secret\",\"input_only\":3,\"output_only\":55,\"port\":\"default\",\"mode\":[\"on\",7]}") catch |err| {
+        assert_msg(false, err)
+        return
+    }
+    assert_eq(value.network.read_timeout, 4)
+    assert_eq(value.output_only, 8)
+    assert(value.to_json() == "{\"timeout\":4,\"token\":\"[REDACTED]\",\"output_only\":8,\"port\":80,\"mode\":[\"active\",7],\"private_state\":1}")
+    let defaults = Settings.from_json("{\"input_only\":3,\"port\":90,\"mode\":[\"Off\"]}") catch |err| {
+        assert_msg(false, err)
+        return
+    }
+    assert_eq(defaults.network.read_timeout, 20)
+    assert(defaults.token == "compiled-token")
+    let duplicate = Settings.from_json("{\"timeout\":1,\"old_timeout\":2,\"input_only\":3,\"port\":90,\"mode\":[\"Off\"]}")
+    assert(duplicate.is_err())
+}
+
+fn main() {
+    assert(READS && WRITES)
+}

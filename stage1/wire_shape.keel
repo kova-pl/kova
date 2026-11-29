@@ -1,0 +1,363 @@
+package keelc_stage1
+
+const WIRE_WRITE: i64 = 1
+const WIRE_READ: i64 = 2
+const META_WIRE_FIELD: i64 = 6
+const META_WIRE_VARIANT: i64 = 7
+
+struct WireMember {
+    name: String,
+    ty: i64,
+    subject: i64,
+    wire_name: String,
+    aliases: i64,
+    sensitive: bool,
+    skipped: bool,
+    omit_none: bool,
+    flatten: bool,
+    decoder: String,
+    defaulted: bool,
+    optional: bool,
+}
+
+fn wire_direction(query: String) -> i64 {
+    if str_eq(query, "serialize_shape") { return WIRE_WRITE }
+    if str_eq(query, "deserialize_shape") { return WIRE_READ }
+    return 0
+}
+
+fn wire_direction_name(direction: i64) -> String {
+    return if direction == WIRE_WRITE { "serialize" } else { "deserialize" }
+}
+
+fn wire_json_string(st: CompilerState, entry: i64, name: String) -> String {
+    let pos = annotation_arg(st, entry, name)
+    if pos < 0 || ivec_get(st.tok_kinds, pos) != TOK_STR { return "" }
+    return template_text(token_text(st, pos))
+}
+
+fn wire_json_flag(st: CompilerState, entry: i64, name: String) -> bool {
+    let pos = annotation_arg(st, entry, name)
+    return pos >= 0 && str_eq(token_text(st, pos), "true")
+}
+
+fn wire_type_annotation(st: CompilerState, ty: i64) -> i64 {
+    if !wire_is_nominal(st, ty) { return 0 }
+    return annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "json")
+}
+
+fn wire_is_nominal(st: CompilerState, ty: i64) -> bool {
+    let kind = aggregate_kind(st, ty)
+    return kind >= AGG_STRUCT && kind <= AGG_ENUM
+}
+
+fn wire_secret_string(st: CompilerState, ty: i64) -> bool {
+    return is_struct_type(st, ty) && str_eq(qualified_aggregate_name(st, ty), "std.config.SecretString")
+}
+
+fn wire_sensitive_type(st: CompilerState, ty: i64) -> bool {
+    let mut item = ty
+    while aggregate_kind(st, item) == AGG_OPTION || json_vec_element(st, item) >= 0 {
+        if aggregate_kind(st, item) == AGG_OPTION { item = type_component(st, item, 0) }
+        else { item = json_vec_element(st, item) }
+    }
+    return wire_secret_string(st, item) ||
+        (wire_is_nominal(st, item) && snapshot_sensitive(st, ivec_get(aggregate_entry(st, item), 0) - 1))
+}
+
+fn wire_decoder(st: CompilerState, ty: i64) -> String {
+    return wire_json_string(st, wire_type_annotation(st, ty), "decoder")
+}
+
+fn wire_transparent(st: CompilerState, ty: i64) -> bool {
+    return wire_json_flag(st, wire_type_annotation(st, ty), "transparent")
+}
+
+fn wire_member(st: CompilerState, owner: i64, index: i64, direction: i64) -> WireMember {
+    let variant = aggregate_kind(st, owner) == AGG_ENUM
+    let subject = if variant { meta_variant_position(st, owner, index) } else { meta_field_position(st, owner, index) }
+    let ty = if variant { -1 } else { meta_field_type(st, owner, index) }
+    let name = svec_get(member_names(st, owner), index)
+    let annotation = annotation_named(st, subject, "json")
+    let rename = wire_json_string(st, annotation, "rename")
+    let read = direction == WIRE_READ
+    let mut aliases = 0
+    if read {
+        let start = annotation_arg(st, annotation, "aliases")
+        if start >= 0 && ivec_get(st.tok_kinds, start) == TOK_LBRACKET {
+            aliases = svec_new()
+            let mut pos = start + 1
+            while ivec_get(st.tok_kinds, pos) == TOK_STR {
+                let _alias = svec_push(aliases, template_text(token_text(st, pos)))
+                pos += 1
+                if ivec_get(st.tok_kinds, pos) != TOK_COMMA { break }
+                pos += 1
+            }
+        }
+    }
+    return WireMember {
+        name: name, ty: ty, subject: subject, wire_name: if str_eq(rename, "") { name } else { rename },
+        aliases: aliases,
+        sensitive: wire_sensitive_type(st, owner) || snapshot_sensitive(st, subject) || wire_sensitive_type(st, ty),
+        skipped: wire_json_flag(st, annotation, if read { "skip_deserializing" } else { "skip_serializing" }),
+        omit_none: !read && wire_json_flag(st, annotation, "omit_none"),
+        flatten: wire_json_flag(st, annotation, "flatten"),
+        decoder: if read { wire_json_string(st, annotation, "decoder") } else { "" },
+        defaulted: !variant && meta_field_has_default(st, owner, index),
+        optional: aggregate_kind(st, ty) == AGG_OPTION,
+    }
+}
+
+fn wire_member_indices(st: CompilerState, ty: i64, direction: i64) -> i64 {
+    let indices = ivec_new()
+    if (direction == WIRE_WRITE && wire_sensitive_type(st, ty)) ||
+        (direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "")) { return indices }
+    if !wire_is_nominal(st, ty) || wire_secret_string(st, ty) { return indices }
+    let mut i = 0
+    while i < svec_len(member_names(st, ty)) {
+        if aggregate_kind(st, ty) == AGG_ENUM || meta_field_is_pub(st, ty, i) ||
+            wire_transparent(st, ty) || annotation_named(st, meta_field_position(st, ty, i), "json") != 0 {
+            let _entry = ivec_push(indices, i)
+        }
+        i += 1
+    }
+    return indices
+}
+
+fn wire_kind(st: CompilerState, ty: i64, direction: i64) -> String {
+    if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { return "redacted" }
+    if direction == WIRE_READ && !str_eq(wire_decoder(st, ty), "") { return "custom" }
+    if wire_secret_string(st, ty) || ty == TY_STRING { return "string" }
+    if wire_transparent(st, ty) { return "transparent" }
+    if is_struct_type(st, ty) && json_vec_element(st, ty) < 0 { return "object" }
+    if aggregate_kind(st, ty) == AGG_ENUM { return "tagged_array" }
+    if aggregate_kind(st, ty) == AGG_OPTION { return "nullable" }
+    if json_vec_element(st, ty) >= 0 { return "array" }
+    if ty == TY_BOOL { return "boolean" }
+    if is_integer_type(ty) { return "integer" }
+    if is_float_type(ty) { return "number" }
+    return "opaque"
+}
+
+fn wire_type_name(st: CompilerState, ty: i64) -> String {
+    return if wire_is_nominal(st, ty) { qualified_aggregate_name(st, ty) } else { bmeta_type(st, ty) }
+}
+
+fn wire_default_summary(st: CompilerState, owner: i64, index: i64, field: WireMember) -> String {
+    if !field.defaulted && !field.optional { return "" }
+    if field.sensitive { return "[REDACTED]" }
+    if !field.defaulted { return "None" }
+    let info = meta_field_info(st, owner, index)
+    // Composite defaults can contain private fields or nested secrets.
+    if field.ty != TY_STRING && field.ty != TY_BOOL && !is_numeric_type(field.ty) {
+        if str_eq(token_text(st, ivec_get(info, 1)), "None") && ivec_get(info, 2) == ivec_get(info, 1) + 1 {
+            return "None"
+        }
+        return "<composite>"
+    }
+    return bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2))
+}
+
+fn wire_aliases_json(aliases: i64) -> String {
+    let out = svec_new()
+    let mut i = 0
+    while i < svec_len(aliases) {
+        let _alias = svec_push(out, bmeta_quote(svec_get(aliases, i)))
+        i += 1
+    }
+    return "[" ++ bmeta_join(out, ",") ++ "]"
+}
+
+fn wire_required(field: WireMember) -> bool {
+    return !field.skipped && !field.defaulted && !field.optional
+}
+
+fn wire_member_json(st: CompilerState, owner: i64, index: i64, direction: i64) -> String {
+    let member = wire_member(st, owner, index, direction)
+    let variant = aggregate_kind(st, owner) == AGG_ENUM
+    let transparent = wire_transparent(st, owner)
+    let public = variant || meta_field_is_pub(st, owner, index)
+    let out = buf_new()
+    buf_push_str(out, "{")
+    let redacted = direction == WIRE_WRITE && member.sensitive && !member.skipped
+    if !transparent && !(variant && redacted) {
+        buf_push_str(out, "\"wire_name\":" ++ bmeta_quote(member.wire_name) ++ ",")
+        if public { buf_push_str(out, "\"name\":" ++ bmeta_quote(member.name) ++ ",") }
+    }
+    buf_push_str(out, "\"sensitive\":" ++ bmeta_bool(member.sensitive) ++ ",\"skipped\":" ++ bmeta_bool(member.skipped))
+    if variant {
+        let payload = ivec_get(member_types(st, owner), index)
+        let types = svec_new()
+        let mut i = 0
+        while i < ivec_len(payload) && !redacted {
+            let ty = ivec_get(payload, i)
+            let type_name = if direction == WIRE_WRITE && wire_sensitive_type(st, ty) { "[REDACTED]" }
+                else { wire_type_name(st, ty) }
+            let _type = svec_push(types, bmeta_quote(type_name))
+            i += 1
+        }
+        buf_push_str(out, ",\"payload\":[" ++ bmeta_join(types, ",") ++ "]")
+    } else if !redacted && !(direction == WIRE_READ && !str_eq(member.decoder, "")) {
+        buf_push_str(out, ",\"type\":" ++ bmeta_quote(wire_type_name(st, member.ty)))
+    }
+    if direction == WIRE_WRITE {
+        buf_push_str(out, ",\"redacted\":" ++ bmeta_bool(redacted))
+        if redacted { buf_push_str(out, ",\"redacted_value\":\"[REDACTED]\"") }
+        if !variant {
+            buf_push_str(out, ",\"omit_none\":" ++ bmeta_bool(member.omit_none) ++
+                ",\"flatten\":" ++ bmeta_bool(member.flatten))
+        }
+    } else {
+        buf_push_str(out, ",\"aliases\":" ++ wire_aliases_json(member.aliases))
+        if !variant {
+            buf_push_str(out, ",\"required\":" ++ bmeta_bool(wire_required(member)) ++
+                ",\"flatten\":" ++ bmeta_bool(member.flatten) ++
+                ",\"custom_decoder\":" ++ bmeta_bool(!str_eq(member.decoder, "")))
+            if member.defaulted || member.optional {
+                buf_push_str(out, ",\"default\":" ++ bmeta_quote(wire_default_summary(st, owner, index, member)))
+            }
+        }
+    }
+    buf_push_str(out, "}")
+    return buf_as_str(out)
+}
+
+fn wire_shape_json(st: CompilerState, ty: i64, direction: i64, indices: i64) -> String {
+    let members = svec_new()
+    let mut i = 0
+    while i < ivec_len(indices) {
+        let _member = svec_push(members, wire_member_json(st, ty, ivec_get(indices, i), direction))
+        i += 1
+    }
+    let kind = wire_kind(st, ty, direction)
+    let incomplete = (str_eq(kind, "object") || str_eq(kind, "transparent")) &&
+        ivec_len(indices) != svec_len(member_names(st, ty))
+    let tag_layout = if str_eq(kind, "tagged_array") { ",\"tag_index\":0" } else { "" }
+    return "{\"direction\":" ++ bmeta_quote(wire_direction_name(direction)) ++
+        ",\"type\":" ++ bmeta_quote(wire_type_name(st, ty)) ++ ",\"kind\":" ++ bmeta_quote(kind) ++ tag_layout ++
+        ",\"has_unreflected_members\":" ++ bmeta_bool(incomplete) ++
+        ",\"members\":[" ++ bmeta_join(members, ",") ++ "]}"
+}
+
+fn comptime_wire_shape(vm: ComptimeVM, pos: i64, ty: i64, direction: i64) -> ComptimeValue {
+    let st = vm.st
+    let shape = lookup_aggregate(st, "WireShape")
+    if shape < 0 || !str_eq(qualified_aggregate_name(st, shape), "std.meta.WireShape") {
+        comptime_fail(vm, pos, "E0815", "import std.meta to use WireShape values")
+        return comptime_void()
+    }
+    meta_record_reflection(st, ty)
+    let indices = wire_member_indices(st, ty, direction)
+    let node = comptime_alloc(vm, pos, COMPTIME_NODE_STRUCT, shape, 0, 5)
+    comptime_elem_set(st, node, 0, comptime_value(TY_STRING, 0, wire_direction_name(direction)))
+    comptime_elem_set(st, node, 1, comptime_value(TY_STRING, 0, wire_type_name(st, ty)))
+    comptime_elem_set(st, node, 2, comptime_value(TY_STRING, 0, wire_kind(st, ty, direction)))
+    comptime_elem_set(st, node, 3, comptime_value(0, ivec_len(indices), ""))
+    comptime_elem_set(st, node, 4, comptime_value(TY_STRING, 0, wire_shape_json(st, ty, direction, indices)))
+    return ComptimeValue { ty: shape, bits: direction, text: "", result: 0, node: node, payload: ty }
+}
+
+fn wire_descriptor_value(vm: ComptimeVM, pos: i64, owner: i64, index: i64,
+                         direction: i64, property: String, depth: i64) -> ComptimeValue {
+    let st = vm.st
+    let field = wire_member(st, owner, index, direction)
+    let variant = aggregate_kind(st, owner) == AGG_ENUM
+    let public = variant || meta_field_is_pub(st, owner, index)
+    let hidden_name = wire_transparent(st, owner) || (direction == WIRE_WRITE && variant && field.sensitive)
+    if str_eq(property, "name") { return comptime_value(TY_STRING, 0, if public && !hidden_name { field.name } else { "" }) }
+    if str_eq(property, "wire_name") {
+        return comptime_value(TY_STRING, 0, if hidden_name { "" } else { field.wire_name })
+    }
+    if str_eq(property, "aliases_json") { return comptime_value(TY_STRING, 0, wire_aliases_json(field.aliases)) }
+    if str_eq(property, "sensitive") { return comptime_bool(field.sensitive) }
+    if str_eq(property, "skipped") { return comptime_bool(field.skipped) }
+    if str_eq(property, "flatten") { return comptime_bool(field.flatten) }
+    if str_eq(property, "omit_none") { return comptime_bool(field.omit_none) }
+    if str_eq(property, "optional") { return comptime_bool(field.optional) }
+    if str_eq(property, "custom_decoder") { return comptime_bool(!str_eq(field.decoder, "")) }
+    if str_eq(property, "arity") && variant { return comptime_value(0, meta_variant_arity(st, owner, index), "") }
+    if !variant && direction == WIRE_READ {
+        if str_eq(property, "required") { return comptime_bool(wire_required(field)) }
+        if str_eq(property, "has_default") { return comptime_bool(field.defaulted) }
+        if str_eq(property, "default_summary") {
+            return comptime_value(TY_STRING, 0, wire_default_summary(st, owner, index, field))
+        }
+        if str_eq(property, "default_value") && public && !field.sensitive {
+            return comptime_field_default(vm, owner, index, depth)
+        }
+    }
+    return comptime_not_allowed(vm, pos, "read this wire descriptor member")
+}
+
+fn read_wire_shape_type(st: CompilerState, pos: i64, enabled: bool) -> i64 {
+    let _bracket = expect_kind(st, TOK_LBRACKET, "`[` before the wire shape type")
+    let _explicit = consume_kw(st, "comptime")
+    let start = cur_pos(st)
+    let ty = parse_type(st)
+    record_type_reference_span(st, start, cur_pos(st))
+    let _end = expect_kind(st, TOK_RBRACKET, "`]` after the wire shape type") &&
+        expect_kind(st, TOK_LPAREN, "`(` after the wire shape type") &&
+        expect_kind(st, TOK_RPAREN, "`)` after the wire shape query")
+    if !enabled || !meta_require_concrete(st, pos, ty, "wire shape") { return -1 }
+    return ty
+}
+
+fn is_comptime_wire_shape(st: CompilerState, value: ComptimeValue) -> bool {
+    return value.payload >= 0 && value.node >= 0 && value.result == 0 &&
+        is_struct_type(st, value.ty) && str_eq(qualified_aggregate_name(st, value.ty), "std.meta.WireShape")
+}
+
+fn validate_wire_aliases(st: CompilerState, start: i64, end: i64) -> bool {
+    if ivec_get(st.tok_kinds, start) != TOK_LBRACKET ||
+        ivec_get(st.tok_kinds, end - 1) != TOK_RBRACKET { return false }
+    let mut i = start + 1
+    while i < end - 1 {
+        if ivec_get(st.tok_kinds, i) != TOK_STR || str_eq(token_text(st, i), "") { return false }
+        i += 1
+        if i < end - 1 {
+            if ivec_get(st.tok_kinds, i) != TOK_COMMA { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
+    let args = annotation_arguments(st, entry)
+    let field = str_eq(target, "field")
+    let variant = str_eq(target, "variant")
+    let structure = str_eq(target, "struct")
+    let mut i = 0
+    while i < ivec_len(args) {
+        let arg = ivec_get(args, i)
+        let label = ivec_get(arg, 0)
+        let start = ivec_get(arg, 1)
+        let end = ivec_get(arg, 2)
+        let name = if label >= 0 { token_text(st, label) } else { "" }
+        let value = token_text(st, start)
+        let mut valid = false
+        if str_eq(name, "rename") || str_eq(name, "decoder") {
+            let allowed = if str_eq(name, "rename") { field || variant } else { !variant }
+            valid = allowed && end == start + 1 && ivec_get(st.tok_kinds, start) == TOK_STR && !str_eq(value, "")
+            if valid && str_eq(name, "decoder") {
+                let mut j = 0
+                while j < str_len(value) {
+                    let char = str_at(value, j)
+                    if !is_alpha(char) && char != 95 && !(j > 0 && is_digit(char)) { valid = false }
+                    j += 1
+                }
+            }
+        } else if str_eq(name, "aliases") {
+            valid = (field || variant) && validate_wire_aliases(st, start, end)
+        } else {
+            let allowed = (structure && str_eq(name, "transparent")) ||
+                (field && (str_eq(name, "flatten") || str_eq(name, "omit_none") ||
+                    str_eq(name, "skip_serializing") || str_eq(name, "skip_deserializing")))
+            valid = allowed && end == start + 1 && (str_eq(value, "true") || str_eq(value, "false"))
+        }
+        if !valid || annotation_argument_named(st, args, name) != arg {
+            report_error_at(st, start, "E0803", "invalid or repeated @json argument `" ++ name ++ "` on " ++ target)
+        }
+        i += 1
+    }
+}
