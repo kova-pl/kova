@@ -10,8 +10,6 @@ import annotations
 import kinds
 import frontend_cache
 
-extern "c" fn keel_host_read_source(project: i64, path: String, origin: *mut i64) -> String
-
 struct SourceProject {
     handle: i64 = 0,
     root: String = "",
@@ -19,6 +17,13 @@ struct SourceProject {
     overlay_index: i64 = 0,
     overlay_text: i64 = 0,
     dependencies: i64 = 0,
+    dependency_index: i64 = 0,
+    dependency_sources: i64 = 0,
+    dependency_overlay: i64 = 0,
+    worker_overlay: i64 = 0,
+    local_cache: String = "",
+    bundled_root: String = "",
+    cache_stats: i64 = 0,
 }
 
 struct FrontendCacheInput {
@@ -114,19 +119,95 @@ fn project_overlay_slot(project: SourceProject, path: String) -> i64 {
     return sym_index_find(project.overlay_index, path)
 }
 
+fn source_dependency_slot(project: SourceProject, path: String) -> i64 {
+    if project.dependency_index == 0 { return -1 }
+    return sym_index_find(project.dependency_index, path)
+}
+
+fn source_is_virtual(st: CompilerState, project: SourceProject, path: String) -> bool {
+    return project_overlay_slot(project, path) >= 0 || source_dependency_slot(project, path) >= 0 ||
+        unsafe { keel_host_overlay_has(project.dependency_overlay, path) } != 0 ||
+        unsafe { keel_host_overlay_has(project.worker_overlay, path) } != 0 ||
+        unsafe { keel_host_overlay_has(read_state_cell(st.overlay_handle), path) } != 0
+}
+
 fn source_candidate(st: CompilerState, project: SourceProject, path: String) -> String {
-    if project_overlay_slot(project, path) >= 0 { return path }
-    let overlay_handle = read_state_cell(st.overlay_handle)
-    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, path) } != 0 {
-        return path
+    if path == "" { return "" }
+    if source_is_virtual(st, project, path) { return path }
+    let cwd = if build_absolute(path) { "" } else { build_realpath(".") }
+    let mut candidate = build_normal_path(build_path(cwd, path))
+    if project.root != "" && project.local_cache != "" &&
+        path_dirname(candidate) == build_path(project.root, ".keel-cache") {
+        candidate = build_path(project.local_cache, path_basename(candidate))
     }
-    let virtual_path = unsafe { keel_host_source_path(project.handle, path) }
-    if virtual_path != "" { return str_slice(virtual_path, 0, str_len(virtual_path)) }
+    if candidate != path && source_is_virtual(st, project, candidate) { return candidate }
+    frontend_count(project.cache_stats, FRONTEND_STAT_COUNT, 1)
+    let kind = build_file_stat(candidate).kind
+    if kind == 1 || kind == 3 {
+        let absolute = build_realpath(candidate)
+        if absolute != "" && (kind == 1 || build_file_stat(absolute).kind == 1) { return absolute }
+    }
     if project.overlay_index != 0 {
-        let normalized = build_weakly_canonical(path)
-        if project_overlay_slot(project, normalized) >= 0 { return normalized }
+        let canonical = build_weakly_canonical(candidate)
+        if project_overlay_slot(project, canonical) >= 0 { return canonical }
     }
     return ""
+}
+
+struct LoaderSource {
+    text: String = "",
+    origin: i64 = -1,
+    digest: String = "",
+}
+
+fn read_loader_source(st: CompilerState, project: SourceProject, path: String) -> LoaderSource {
+    let edit = project_overlay_slot(project, path)
+    if edit >= 0 { return LoaderSource { text: svec_get(project.overlay_text, edit), origin: 3 } }
+    let worker = project.worker_overlay
+    if unsafe { keel_host_overlay_has(worker, path) } != 0 {
+        return LoaderSource { text: unsafe { keel_host_overlay_read(worker, path) }, origin: 3 }
+    }
+    let overlay = read_state_cell(st.overlay_handle)
+    if unsafe { keel_host_overlay_has(overlay, path) } != 0 {
+        return LoaderSource { text: unsafe { keel_host_overlay_read(overlay, path) }, origin: 3 }
+    }
+    let dependency = source_dependency_slot(project, path)
+    let mounted = project.dependency_overlay
+    let caching = read_state_cell(st.frontend_caching) != 0
+    if dependency >= 0 || unsafe { keel_host_overlay_has(mounted, path) } != 0 {
+        let text = if dependency >= 0 { svec_get(project.dependency_sources, dependency) }
+            else { unsafe { keel_host_overlay_read(mounted, path) } }
+        return LoaderSource { text: text, origin: 1, digest: if caching { build_blake3_text(text) } else { "" } }
+    }
+
+    let bundled = project.bundled_root
+    let origin = if bundled != "" && (str_starts_with(path, bundled ++ "/std/") ||
+        str_starts_with(path, bundled ++ "/x/")) { 2 } else { 0 }
+    let mut attempt = 0
+    while attempt < 3 {
+        frontend_count(project.cache_stats, FRONTEND_STAT_COUNT, 1)
+        let before = build_file_stat(path)
+        if before.kind != 1 { return LoaderSource {} }
+        frontend_count(project.cache_stats, FRONTEND_FILE_READS, 1)
+        let data = build_read_file_with_stat(path, 536870912, before)
+        frontend_count(project.cache_stats, FRONTEND_STAT_COUNT, 1)
+        let after = build_file_stat(path)
+        if build_same_stat(before, after) {
+            if data == 0 || build_bytes_len(data) != after.size {
+                build_bytes_drop(data)
+                return LoaderSource {}
+            }
+            let mut length = 0
+            while length < after.size && build_byte(data, length) != 0 { length += 1 }
+            let text = build_byte_text(data, 0, length)
+            let digest = if caching { build_blake3(data) } else { "" }
+            build_bytes_drop(data)
+            return LoaderSource { text: text, origin: origin, digest: digest }
+        }
+        build_bytes_drop(data)
+        attempt += 1
+    }
+    return LoaderSource {}
 }
 
 fn resolve_x_dependency(st: CompilerState, project: SourceProject, root: String, relative: String, leaf: String,
@@ -276,7 +357,6 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
-    let project = root_project.handle
     let path_index = ivec_get(loader, 3)
     let id = svec_push(paths, file)
     if id < 0 {
@@ -292,33 +372,15 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let mut source = cached.text
     let mut origin = 0
     let mut digest = ""
-    let mut from_overlay = 0
-    let overlay_handle = read_state_cell(st.overlay_handle)
-    let overlay_slot = project_overlay_slot(root_project, file)
-    if !metadata && overlay_slot >= 0 {
-        source = svec_get(root_project.overlay_text, overlay_slot)
-        from_overlay = 1
-        origin = 3
-    }
-    if !metadata && from_overlay == 0 && overlay_handle != 0 &&
-        unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
-        source = unsafe { keel_host_overlay_read(overlay_handle, file) }
-        from_overlay = 1
-    }
-    if !metadata && from_overlay == 0 {
-        let status = unsafe { keel_bytes_create_owned(8) }
-        if status == 0 {
-            report_error(st, "E0151", display, 1, 1, "cannot allocate a source read status")
-            return false
-        }
-        source = unsafe { keel_host_read_source(project, file, keel_bytes_data(status) as *mut i64) }
-        origin = unsafe { ptr_load[i64](build_bytes_address(status), 0) }
-        build_bytes_drop(status)
+    if !metadata {
+        let read = read_loader_source(st, root_project, file)
+        origin = read.origin
         if origin < 0 {
             report_error(st, "E0151", display, 1, 1, "cannot read a stable source file")
             return false
         }
-        if read_state_cell(st.frontend_caching) != 0 { digest = build_blake3_text(source) }
+        source = read.text
+        digest = read.digest
         if (origin == 0 || origin == 2) && source_has_extension(file, ".bmeta") {
             source = loader_comptime_asset(file, source)
         }
@@ -375,9 +437,7 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
     if read_state_cell(st.frontend_caching) != 0 {
-        let source_index = svec_push(st.frontend_sources, if !metadata { source } else { "" })
-        // Recursive imports can reuse the host reader's buffer.
-        if !metadata { source = svec_get(st.frontend_sources, source_index) }
+        let _source = svec_push(st.frontend_sources, if !metadata { source } else { "" })
         let _path = svec_push(st.frontend_sources, file)
         let _imports = svec_push(st.frontend_sources, "")
         let _surface = svec_push(st.frontend_sources, "")
@@ -457,7 +517,7 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
         let x_package = str_eq(first, "x") && !str_eq(name, first)
         if str_eq(first, "std") || x_package {
             let mut project_root = ""
-            if x_package && project != 0 {
+            if x_package && root_project.root != "" {
                 project_root = root_project.root
                 if root_project.x_dependency {
                     resolved = resolve_x_dependency(st, root_project, project_root, relative, leaf, ".keel")
@@ -524,7 +584,8 @@ fn load_module(st: CompilerState, loader: i64, root_project: SourceProject, root
 
 fn load_program(st: CompilerState, entry: String, starts: i64, root_project: SourceProject,
                 frontend: FrontendCacheInput) -> bool {
-    let file = source_candidate(st, root_project, entry)
+    let project = SourceProject { ..root_project, bundled_root: build_realpath(unsafe { keel_host_configured_source_root() }) }
+    let file = source_candidate(st, project, entry)
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
         return false
@@ -548,15 +609,15 @@ fn load_program(st: CompilerState, entry: String, starts: i64, root_project: Sou
     let package_cache = frontend_package_cache(frontend.package_inputs)
     defer build_close_base_packs(package_cache.packs)
     if frontend.mode == 2 && frontend.patch_file != "" && frontend.changed_package != "" {
-        if !load_module(st, loader, root_project, root, frontend.patch_file, frontend.changed_package, package_cache) {
+        if !load_module(st, loader, project, root, frontend.patch_file, frontend.changed_package, package_cache) {
             return false
         }
-    } else if !load_module(st, loader, root_project, root, file, logical_name, package_cache) {
+    } else if !load_module(st, loader, project, root, file, logical_name, package_cache) {
         return false
     }
     let json_derive: i64 = derive_recipe_token(st, "Json")
     if json_derive >= 0 &&
-        !load_derive_module(st, loader, root_project, root, json_derive, "Json", "std/json", "json", "std.json", package_cache) {
+        !load_derive_module(st, loader, project, root, json_derive, "Json", "std/json", "json", "std.json", package_cache) {
         return false
     }
     if root_project.handle != 0 && unsafe { keel_host_set_loaded_sources(root_project.handle, paths) } == 0 {

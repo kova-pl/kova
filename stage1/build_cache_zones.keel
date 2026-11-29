@@ -327,6 +327,24 @@ fn build_normal_path(path: String) -> String {
     return buf_as_str(out)
 }
 
+fn build_realpath_at(path: String, bytes: i64, length: i64) -> String {
+    if unsafe { keel_host_realpath(path, keel_bytes_data(bytes), 65536, keel_bytes_data(length) as *mut u64) } != 0 {
+        return ""
+    }
+    let size = unsafe { ptr_load[i64](build_bytes_address(length), 0) }
+    unsafe { keel_bytes_commit(bytes, size) }
+    return build_normal_path(build_byte_text(bytes, 0, size))
+}
+
+fn build_realpath(path: String) -> String {
+    let bytes = unsafe { keel_bytes_create_owned(65536) }
+    let length = unsafe { keel_bytes_create_owned(8) }
+    defer build_bytes_drop(bytes)
+    defer build_bytes_drop(length)
+    if bytes == 0 || length == 0 { return "" }
+    return build_realpath_at(path, bytes, length)
+}
+
 // Resolve the existing prefix of an absolute path, including symlinks,
 // before normalizing the missing suffix of an unsaved file.
 fn build_weakly_canonical(path: String) -> String {
@@ -338,15 +356,8 @@ fn build_weakly_canonical(path: String) -> String {
     let mut prefix = path
     let mut suffix = ""
     while true {
-        let status = unsafe {
-            keel_host_realpath(prefix, keel_bytes_data(bytes), 65536, keel_bytes_data(length) as *mut u64)
-        }
-        if status == 0 {
-            let size = unsafe { ptr_load[i64](build_bytes_address(length), 0) }
-            unsafe { keel_bytes_commit(bytes, size) }
-            let resolved = build_byte_text(bytes, 0, size)
-            return build_normal_path(build_path(resolved, suffix))
-        }
+        let resolved = build_realpath_at(prefix, bytes, length)
+        if resolved != "" { return build_normal_path(build_path(resolved, suffix)) }
         let parent = path_dirname(prefix)
         if parent == prefix { return build_normal_path(path) }
         suffix = build_path(path_basename(prefix), suffix)

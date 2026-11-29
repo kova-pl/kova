@@ -3662,9 +3662,9 @@ extern "C" int64_t keel_host_create_output_directory(const char* path) {
 
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_compile_build_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                           const char*, int64_t);
+                                                           const char*, int64_t, const char*, int64_t);
 extern "C" const char* keel_missing_stage1_compile_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                              const char*, int64_t) { return nullptr; }
+                                                              const char*, int64_t, const char*, int64_t) { return nullptr; }
 #pragma comment(linker, "/alternatename:keel_stage1_compile_build_artifact_ex=keel_missing_stage1_compile_artifact_ex")
 extern "C" const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t);
 extern "C" const char* keel_missing_stage1_compile_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
@@ -3672,12 +3672,29 @@ extern "C" const char* keel_missing_stage1_compile_artifact(const char*, int64_t
 #else
 extern "C" __attribute__((weak))
 const char* keel_stage1_compile_build_artifact_ex(const char*, int64_t, const char*, int64_t,
-                                                 const char*, int64_t) { return nullptr; }
+                                                 const char*, int64_t, const char*, int64_t) { return nullptr; }
 extern "C" __attribute__((weak))
 const char* keel_stage1_compile_build_artifact(const char*, int64_t, const char*, int64_t) { return ""; }
 #endif
 
 namespace {
+
+struct SourceOverlayView {
+    keel_host_overlay_t view;
+
+    explicit SourceOverlayView(const SourceOverlay& sources) : view{&sources, find} {}
+    [[nodiscard]] int64_t handle() const { return static_cast<int64_t>(reinterpret_cast<uintptr_t>(&view)); }
+
+    static const char* find(const void* context, const char* path) noexcept {
+        try {
+            const auto& sources = *static_cast<const SourceOverlay*>(context);
+            const auto found = sources.find(fs::path(path).make_preferred().string());
+            return found == sources.end() ? nullptr : found->second.c_str();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+};
 
 std::string native_link_arguments(const NativeLinkInputs& inputs, std::string_view libraries, bool archive) {
     std::string args;
@@ -3707,8 +3724,10 @@ void compile_stage1_prerequisite(const HostProject& parent, const build::BuildSt
         ~RestoreFrontend() { frontend_session = std::move(previous); }
     } restore;
     const auto input = source.string();
+    const SourceOverlayView overlay(project.overlay);
+    const auto local = build::current_cache_zones().local_cache.generic_string();
     const auto* kir = keel_stage1_compile_build_artifact_ex(input.c_str(), handle, artifact.target.c_str(), testing,
-                                                            project.root.c_str(), project.x_dependency);
+        project.root.c_str(), project.x_dependency, local.c_str(), overlay.handle());
     if (!kir) kir = keel_stage1_compile_build_artifact(input.c_str(), handle, artifact.target.c_str(), testing);
     if (!kir || !*kir) throw std::runtime_error("failed to compile build prerequisite " + artifact.name);
     const auto inputs = resolve_native_inputs(parent.root, parent.native, project.loaded_paths, source, artifact.target,
@@ -3859,8 +3878,8 @@ extern "C" void keel_host_finalize_project(int64_t handle) {
 }
 
 #if defined(_MSC_VER)
-extern "C" const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t);
-extern "C" const char* keel_missing_split_source_verifier_ex(const char*, int64_t, const char*, const char*, int64_t) {
+extern "C" const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t, const char*, int64_t);
+extern "C" const char* keel_missing_split_source_verifier_ex(const char*, int64_t, const char*, const char*, int64_t, const char*, int64_t) {
     return nullptr;
 }
 #pragma comment(linker, "/alternatename:keel_stage1_verify_split_sources_ex=keel_missing_split_source_verifier_ex")
@@ -3871,7 +3890,7 @@ extern "C" const char* keel_missing_split_source_verifier(const char*, int64_t, 
 }
 #else
 extern "C" __attribute__((weak))
-const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t) {
+const char* keel_stage1_verify_split_sources_ex(const char*, int64_t, const char*, const char*, int64_t, const char*, int64_t) {
     return nullptr;
 }
 extern "C" __attribute__((weak))
@@ -3895,8 +3914,10 @@ extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan
         for (const auto& [file, source] : candidates)
             candidate.overlay.insert_or_assign((root / file).string(), source);
         const auto handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&candidate));
+        const SourceOverlayView overlay(candidate.overlay);
+        const auto local = build::current_cache_zones().local_cache.generic_string();
         const auto* diagnostic = keel_stage1_verify_split_sources_ex(input.c_str(), handle, target.c_str(),
-                                                                  candidate.root.c_str(), candidate.x_dependency);
+            candidate.root.c_str(), candidate.x_dependency, local.c_str(), overlay.handle());
         if (!diagnostic) diagnostic = keel_stage1_verify_split_sources(input.c_str(), handle, target.c_str());
         return diagnostic ? diagnostic : "Stage-1 source verifier is unavailable";
     };
@@ -4357,11 +4378,6 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
     return text;
 }
 
-extern "C" const char* keel_host_read_source(int64_t handle, const char* path, int64_t* origin) {
-    if (!origin) return "";
-    return read_stage1_source(handle, path, *origin, false);
-}
-
 // The KIR seed repairs its snapshot after reading an empty overlay as a space.
 extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t source) {
     const auto& project = host_project(handle);
@@ -4373,9 +4389,9 @@ extern "C" int64_t keel_host_analysis_empty_overlay(int64_t handle, int64_t sour
 
 #if defined(_MSC_VER)
 extern "C" const char* keel_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*, const char*,
-                                                       const char*, int64_t);
+                                                       const char*, int64_t, const char*, int64_t, int64_t);
 extern "C" const char* keel_missing_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*,
-                                                               const char*, const char*, int64_t) { return nullptr; }
+                                                               const char*, const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
 #pragma comment(linker, "/alternatename:keel_stage1_analysis_document_ex=keel_missing_stage1_analysis_document_ex")
 extern "C" const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*);
 extern "C" const char* keel_stage1_check_analysis(const char*, int64_t, const char*, const char*, const char*);
@@ -4387,7 +4403,7 @@ extern "C" const char* keel_missing_stage1_check_analysis(const char*, int64_t, 
 #else
 extern "C" __attribute__((weak))
 const char* keel_stage1_analysis_document_ex(const char*, int64_t, const char*, const char*, const char*,
-                                            const char*, int64_t) { return nullptr; }
+                                            const char*, int64_t, const char*, int64_t, int64_t) { return nullptr; }
 extern "C" __attribute__((weak))
 const char* keel_stage1_analysis_document(const char*, int64_t, const char*, const char*, const char*) {
     return nullptr;
@@ -4560,8 +4576,11 @@ private:
         } scope(arena.get());
         const auto* path = output.empty() ? entry.c_str() : output.c_str();
         const auto& host = host_project(project);
+        const SourceOverlayView overlay(host.overlay);
+        const SourceOverlayView worker(host.analysis_sources->overlays);
+        const auto local = build::current_cache_zones().local_cache.generic_string();
         const auto* result = keel_stage1_analysis_document_ex(entry.c_str(), project, target.c_str(),
-                                                             filter.c_str(), path, host.root.c_str(), host.x_dependency);
+            filter.c_str(), path, host.root.c_str(), host.x_dependency, local.c_str(), overlay.handle(), worker.handle());
         if (!result) result = keel_stage1_analysis_document(entry.c_str(), project, target.c_str(), filter.c_str(), path);
         if (result) {
             if (!std::string_view(result).starts_with("{\"schema\":\"keel.analysis.v1\",")) return result;

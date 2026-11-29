@@ -751,7 +751,6 @@ fn wasm_target(target: String) -> bool {
 
 struct CompilerProject {
     zones: BuildCacheZones,
-    overlays: i64,
     source: SourceProject,
     inputs: i64,
     output: String,
@@ -773,6 +772,7 @@ fn resolve_compiler_project(command: String, opts: CliOptions, root: String) -> 
     let bases = svec_new()
     let overlays = svec_new()
     let dependencies = svec_new()
+    let dependency_index = sym_index_new()
     if handle != 0 {
         let count = build_uint(svec_get(fields, 14), svec_len(fields))
         let mut i = 15
@@ -784,8 +784,11 @@ fn resolve_compiler_project(command: String, opts: CliOptions, root: String) -> 
         i += 1
         let end = i + overlay_count * 2
         while i < end {
-            let _item = svec_push(overlays, svec_get(fields, i))
-            i += 1
+            let path = svec_get(fields, i)
+            let text = svec_get(fields, i + 1)
+            let _path = svec_push(overlays, path)
+            sym_index_insert(dependency_index, path, svec_push(overlays, text))
+            i += 2
         }
         while i < svec_len(fields) {
             let _path = svec_push(dependencies, svec_get(fields, i))
@@ -797,9 +800,10 @@ fn resolve_compiler_project(command: String, opts: CliOptions, root: String) -> 
         local_cache: svec_get(fields, 10), hot_exec: svec_get(fields, 11), cold_shared: svec_get(fields, 12),
         overlay_upperdir: svec_get(fields, 13), bases: bases, error: "" }
     return CompilerProject {
-        zones: zones, overlays: overlays,
+        zones: zones,
         source: SourceProject { handle: handle, root: svec_get(fields, 1), x_dependency: svec_get(fields, 2) == "1",
-            dependencies: dependencies },
+            dependencies: dependencies, dependency_index: dependency_index,
+            dependency_sources: overlays, local_cache: zones.local_cache },
         inputs: inputs, output: svec_get(fields, 3), cwd: svec_get(fields, 4),
         library_output: build_uint(svec_get(fields, 5), 2), native_dependencies: svec_get(fields, 6) == "1",
         error: error,
@@ -1034,7 +1038,8 @@ fn prepare_native_libraries(project: i64, index: i64, opts: CliOptions, testing:
 }
 
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
-    let project = resolved.source.handle
+    let source = SourceProject { ..resolved.source, cache_stats: cache_stats }
+    let project = source.handle
     let input = svec_get(resolved.inputs, index)
     let testing = str_eq(command, "test")
     let library_output = resolved.library_output
@@ -1058,10 +1063,10 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let mut frontend = FrontendCacheInput {}
     if frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, resolved.source.root, input)
-        if let Some(cache) = frontend_cache_open(resolved.zones, resolved.source.root, key, resolved.overlays, cache_stats) {
+        if let Some(cache) = frontend_cache_open(resolved.zones, resolved.source.root, key, source.dependency_sources, cache_stats) {
             if cache.old.key == cache.key {
                 let paths = frontend_paths(cache.inputs, cache.old.loaded)
-                if paths != 0 && frontend_publish_paths(resolved.source, paths) {
+                if paths != 0 && frontend_publish_paths(source, paths) {
                     frontend = FrontendCacheInput { mode: 1, kir: cache.old.kir }
                 }
             } else if ivec_len(cache.patches) != 0 {
@@ -1072,7 +1077,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         }
     }
     let kir = if frontend.mode == 1 { frontend.kir }
-        else { compile_input(input, resolved.source, testing, opts, timings, frontend, 0) }
+        else { compile_input(input, source, testing, opts, timings, frontend, 0) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
@@ -1230,8 +1235,9 @@ fn stage1_analyzer_available() -> i64 {
 
 @export(symbol: "keel_stage1_analysis_document_ex")
 fn stage1_analysis_document(input: String, handle: i64, target: String, filter: String, path: String,
-                            root: String, x_dependency: i64) -> String {
-    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
+                            root: String, x_dependency: i64, local_cache: String, dependency_overlay: i64, worker_overlay: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0,
+        local_cache: local_cache, dependency_overlay: dependency_overlay, worker_overlay: worker_overlay }
     return compiler_analysis_document(input, project, target, filter, path)
 }
 
@@ -1261,8 +1267,9 @@ fn compiler_analysis_document(input: String, project: SourceProject, target: Str
 
 @export(symbol: "keel_stage1_compile_build_artifact_ex")
 fn stage1_compile_build_artifact(input: String, handle: i64, target: String, testing: i64,
-                                 root: String, x_dependency: i64) -> String {
-    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
+                                 root: String, x_dependency: i64, local_cache: String, dependency_overlay: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0,
+        local_cache: local_cache, dependency_overlay: dependency_overlay }
     let mut opts = default_cli_options(0)
     opts.target = target
     return compile_input(input, project, testing != 0, opts, 0, FrontendCacheInput {}, 0)
@@ -1270,8 +1277,9 @@ fn stage1_compile_build_artifact(input: String, handle: i64, target: String, tes
 
 @export(symbol: "keel_stage1_verify_split_sources_ex")
 fn stage1_verify_split_sources(entry_path: String, handle: i64, target: String,
-                               root: String, x_dependency: i64) -> String {
-    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0 }
+                               root: String, x_dependency: i64, local_cache: String, dependency_overlay: i64) -> String {
+    let project = SourceProject { handle: handle, root: root, x_dependency: x_dependency != 0,
+        local_cache: local_cache, dependency_overlay: dependency_overlay }
     let st: CompilerState = st_new(false)
     configure_annotation_target_triple(st, target)
     write_state_cell(st.structured_output, 1)
