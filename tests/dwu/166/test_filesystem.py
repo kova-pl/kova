@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from support import grant, host
 from p2_host.core import Case, Trap, err, ok
@@ -89,3 +90,43 @@ class FilesystemTests(unittest.TestCase):
             self.assertEqual(vm.fs.stat(file), err("access"))
             self.assertEqual(vm.fs.read(file, 0, 100), err("bad-descriptor"))
             self.assertEqual(vm.fs.write(file, 0, b"x"), ok(1))
+
+    def test_live_handle_limit_precedes_snapshot_and_open_mutations(self):
+        tree = Root({"data": b"original"})
+        with host(preopens=[Preopen("/cap", tree, writable=True)], fs_handle_limit=3,
+                  grant=grant({"fs": READ + WRITE})) as vm:
+            [(root, _)] = vm.fs.directories()
+            file = vm.fs.open_at(root, set(), "data", set(), {"read", "write"}).value
+            snapshot = vm.fs.read_directory(root).value
+            exhausted = err("insufficient-space")
+            with patch.object(vm.fs, "_allows", side_effect=AssertionError("built a snapshot")):
+                self.assertEqual(vm.fs.read_directory(root), exhausted)
+            self.assertEqual(vm.fs.open_at(root, set(), "data", set(), {"read"}), exhausted)
+            self.assertEqual(vm.fs.open_at(root, set(), "new", {"create"}, {"write"}), exhausted)
+            self.assertEqual(vm.fs.open_at(root, set(), "data", {"truncate"}, {"write"}), exhausted)
+            self.assertEqual(vm.fs.read(file, 0, 8), ok((b"original", True)))
+            self.assertEqual(vm.fs.read_via_stream(file, 0), exhausted)
+            self.assertEqual(vm.fs.write_via_stream(file, 0), exhausted)
+            self.assertEqual(vm.fs.append_via_stream(file), exhausted)
+            self.assertEqual(len(vm.resources), 3)
+
+            vm.resources.drop(snapshot)
+            self.assertEqual(vm.fs.open_at(root, set(), "new", set(), {"read"}), err("no-entry"))
+            source = vm.fs.read_via_stream(file, 0).value
+            self.assertEqual(vm.fs.read_directory(root), exhausted)
+            vm.resources.drop(source)
+            created = vm.fs.open_at(root, set(), "new", {"create"}, {"write"})
+            self.assertEqual(created.tag, "ok")
+        self.assertEqual(vm.fs.live_handles, 0)
+
+    def test_preopen_batch_traps_without_allocating_partial_results(self):
+        mounts = [Preopen("/cap/first", Root()), Preopen("/cap/second", Root())]
+        with host(preopens=mounts, fs_handle_limit=3, grant=grant({"fs": READ})) as vm:
+            preopens = vm.fs.directories()
+            self.assertEqual(len(preopens), 2)
+            with self.assertRaisesRegex(Trap, "resource-limit"):
+                vm.fs.directories()
+            self.assertEqual(len(vm.resources), 2)
+            for descriptor, _ in preopens:
+                vm.resources.drop(descriptor)
+            self.assertEqual(len(vm.fs.directories()), 2)

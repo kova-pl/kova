@@ -7,8 +7,8 @@ from threading import RLock
 from time import time_ns
 
 from .clocks import datetime
-from .core import err, ok
-from .io import CHUNK, EndOfStream, Input, IoFailure, Output
+from .core import Trap, err, ok
+from .io import CHUNK, INPUT, OUTPUT, EndOfStream, Input, IoFailure, Output
 
 
 DESCRIPTOR = "descriptor"
@@ -147,14 +147,22 @@ def fs_result(method):
             return ok(method(self, *args))
         except FsFailure as failure:
             return err(failure.code)
+        except Trap as failure:
+            if failure.code != "resource-limit":
+                raise
+            return err("insufficient-space")
 
     return call
 
 
 class Filesystem:
-    def __init__(self, host, preopens):
+    def __init__(self, host, preopens, handle_limit):
+        if not isinstance(handle_limit, int) or handle_limit < 1:
+            raise ValueError("invalid filesystem handle limit")
         self.host = host
         self.table = host.resources
+        self.handle_limit = handle_limit
+        self.live_handles = 0
         self.preopens = tuple(preopens)
         paths = {mount.path for mount in self.preopens}
         if len(paths) != len(self.preopens):
@@ -162,8 +170,21 @@ class Filesystem:
         if len({mount.root for mount in self.preopens}) != len(self.preopens):
             raise ValueError("a root cannot be mounted under multiple authority paths")
 
+    def _check_capacity(self, count=1):
+        if self.live_handles + count > self.handle_limit:
+            raise Trap("resource-limit")
+        self.table.check_capacity(count)
+
+    def _add_handle(self, kind, value):
+        handle = self.table.add(kind, value, release=self._release_handle)
+        self.live_handles += 1
+        return handle
+
+    def _release_handle(self):
+        self.live_handles -= 1
+
     def directories(self):
-        result = []
+        descriptors = []
         for mount in self.preopens:
             flags = set()
             if self.host.permits("fs", "read", "path", mount.path):
@@ -171,9 +192,9 @@ class Filesystem:
             if mount.writable and self.host.permits("fs", "write", "path", mount.path):
                 flags.add("mutate-directory")
             if flags:
-                descriptor = Descriptor(mount, (), mount.root.nodes[()], frozenset(flags))
-                result.append((self.table.add(DESCRIPTOR, descriptor), mount.path))
-        return result
+                descriptors.append(Descriptor(mount, (), mount.root.nodes[()], frozenset(flags)))
+        self._check_capacity(len(descriptors))
+        return [(self._add_handle(DESCRIPTOR, desc), desc.mount.path) for desc in descriptors]
 
     def _descriptor(self, handle):
         return self.table.get(handle, DESCRIPTOR)
@@ -218,17 +239,19 @@ class Filesystem:
                     raise FsFailure("no-entry")
                 if mutate:
                     raise FsFailure("not-directory")
-                node = root.add(target, b"")
             elif exclusive:
                 raise FsFailure("exist")
-            if node.data is None:
+            elif node.data is None:
                 if write:
                     raise FsFailure("is-directory")
             elif directory or mutate:
                 raise FsFailure("not-directory")
+            self._check_capacity()
+            if node is None:
+                node = root.add(target, b"")
             if truncate:
                 root.resize(node, 0)
-            return self.table.add(DESCRIPTOR, Descriptor(base.mount, target, node, frozenset(flags)))
+            return self._add_handle(DESCRIPTOR, Descriptor(base.mount, target, node, frozenset(flags)))
 
     @staticmethod
     def _file(desc, right):
@@ -279,6 +302,7 @@ class Filesystem:
     def read_via_stream(self, handle, offset):
         desc = self._descriptor(handle)
         self._file(desc, "read")
+        self._check_capacity()
 
         def read(length):
             nonlocal offset
@@ -288,11 +312,12 @@ class Filesystem:
             offset += len(data)
             return data
 
-        return self.host.io.input(Input(read))
+        return self._add_handle(INPUT, Input(read))
 
     def _output(self, handle, offset):
         desc = self._descriptor(handle)
         self._file(desc, "write")
+        self._check_capacity()
 
         def write(contents):
             nonlocal offset
@@ -300,7 +325,7 @@ class Filesystem:
             if offset is not None:
                 offset += written
 
-        return self.host.io.output(Output(write))
+        return self._add_handle(OUTPUT, Output(write))
 
     @fs_result
     def write_via_stream(self, handle, offset):
@@ -364,13 +389,14 @@ class Filesystem:
             raise FsFailure("not-directory")
         if "read" not in desc.flags:
             raise FsFailure("access")
+        self._check_capacity()
         with desc.root.lock:
             snapshot = [
                 {"type": node.kind, "name": path[-1]}
                 for path, node in sorted(desc.root.nodes.items())
                 if path and path[:-1] == desc.path and self._allows(desc, "read", path)
             ]
-        return self.table.add(DIRECTORY, iter(snapshot))
+        return self._add_handle(DIRECTORY, iter(snapshot))
 
     @fs_result
     def read_directory_entry(self, handle):

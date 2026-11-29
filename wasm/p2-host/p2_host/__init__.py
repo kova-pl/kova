@@ -19,10 +19,10 @@ from .io import Io
 
 class Host(HostState):
     def __init__(self, *, grant, manifest=None, auditor=None, cli=None, preopens=(),
-                 transport=None, http_body_limit=8 * 1024 * 1024):
+                 fs_handle_limit=128, transport=None, http_body_limit=8 * 1024 * 1024):
         super().__init__(grant=grant, manifest=manifest, auditor=auditor)
         self.io = Io(self)
         self.cli = Cli(self, cli if cli is not None else CliConfig())
         self.clocks = Clocks(self.io)
-        self.fs = Filesystem(self, preopens)
+        self.fs = Filesystem(self, preopens, fs_handle_limit)
         self.http = Http(self, transport, http_body_limit)

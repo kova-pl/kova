@@ -64,11 +64,14 @@ class Resources:
     def __len__(self):
         return len(self._entries)
 
-    def add(self, kind, value, *, parent=None, release=None):
+    def check_capacity(self, count=1):
         if self._closed:
             raise Trap("component-closed")
-        if self._next > 0xffffffff:
+        if self._next + count - 1 > 0xffffffff:
             raise Trap("resource-limit")
+
+    def add(self, kind, value, *, parent=None, release=None):
+        self.check_capacity()
         owner = self._entry(parent) if parent is not None else None
         handle = Handle(self._next, kind, self._scope)
         self._next += 1

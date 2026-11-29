@@ -42,6 +42,10 @@ with instantiate(host, Path("guest.wasm").read_bytes()) as guest:
   POSIX component conventions from `std.path.components`. Virtual roots take
   bytes supplied by the embedder and have no ambient filesystem access, links,
   or nested mount traversal. Writes update the virtual tree for its lifetime.
+  `Host(fs_handle_limit=128)` sets the component-wide limit for live preopens,
+  descriptors, directory snapshots, and file streams. Dropping a handle frees
+  a slot. Fallible operations return `insufficient-space` at the limit, and
+  `get-directories` traps if its full result cannot fit.
 - **HTTP.** An embedder passes inbound messages to
   `guest.handle(listener, port, Request(...))` after receiving them on its
   listener. The host checks `net.listen` and invokes the component's
