@@ -73,7 +73,8 @@ void keel_vthread_scope_destroy(int64_t scope);
 /* Scoped children can cancel or time out these waits. Slots follow the same
  * ownership rules as the vthread channel ABI above. */
 int64_t keel_sync_chan_create_with_permits(int64_t capacity);
-int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size, int64_t out);
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size,
+                               int64_t alignment, int64_t out);
 int64_t keel_sync_permit_storage(int64_t handle);
 void keel_sync_permit_send(int64_t handle);
 void keel_sync_permit_abort(int64_t handle);

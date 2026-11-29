@@ -518,6 +518,8 @@ static void unshare_sync_handle(int64_t handle, int64_t kind) {
 typedef struct {
     keel_mpmc_chan_t* channel;
     void* box;
+    void* storage;
+    size_t size;
     int64_t word;
 } abi_send_permit_t;
 
@@ -526,16 +528,33 @@ int64_t keel_sync_chan_create_with_permits(int64_t capacity) {
     return (int64_t)(intptr_t)keel_mpmc_chan_create_with_permits((size_t)capacity);
 }
 
-int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size, int64_t out) {
-    if (!channel || !out || !fits_size(size)) return KEEL_SYNC_WAIT_INIT_FAILED;
-    abi_send_permit_t* permit = calloc(1, sizeof(*permit));
+int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t size,
+                               int64_t alignment, int64_t out) {
+    if (!channel || !out || !fits_size(size) || !fits_size(alignment) ||
+        alignment <= 0 || (alignment & (alignment - 1))) return KEEL_SYNC_WAIT_INIT_FAILED;
+    /* A channel's boxed slot is released with free(). Stage over-aligned
+     * payloads inside the permit, then copy them into that box at commit. */
+    size_t extra = 0;
+    if ((uint64_t)alignment > _Alignof(max_align_t)) {
+        if ((size_t)size > SIZE_MAX - sizeof(abi_send_permit_t) - ((size_t)alignment - 1))
+            return KEEL_SYNC_WAIT_INIT_FAILED;
+        extra = (size_t)size + (size_t)alignment - 1;
+    }
+    abi_send_permit_t* permit = calloc(1, sizeof(*permit) + extra);
     if (!permit) return KEEL_SYNC_WAIT_INIT_FAILED;
+    permit->storage = &permit->word;
+    permit->size = (size_t)size;
     if (size > 8) {
         permit->box = malloc((size_t)size);
         if (!permit->box) {
             free(permit);
             return KEEL_SYNC_WAIT_INIT_FAILED;
         }
+        permit->storage = permit->box;
+    }
+    if (extra) {
+        uintptr_t mask = (uintptr_t)alignment - 1;
+        permit->storage = (void*)(((uintptr_t)(permit + 1) + mask) & ~mask);
     }
     permit->channel = (keel_mpmc_chan_t*)(intptr_t)channel;
     keel_wait_status_t status = keel_mpmc_chan_reserve_wait(
@@ -551,11 +570,13 @@ int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t siz
 
 int64_t keel_sync_permit_storage(int64_t handle) {
     abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
-    return (int64_t)(intptr_t)(permit->box ? permit->box : &permit->word);
+    return (int64_t)(intptr_t)permit->storage;
 }
 
 void keel_sync_permit_send(int64_t handle) {
     abi_send_permit_t* permit = (abi_send_permit_t*)(intptr_t)handle;
+    void* slot = permit->box ? permit->box : &permit->word;
+    if (slot != permit->storage) memcpy(slot, permit->storage, permit->size);
     int64_t value = permit->box ? (int64_t)(intptr_t)permit->box : permit->word;
     keel_mpmc_chan_finish_permit(permit->channel, true, value);
     free(permit);

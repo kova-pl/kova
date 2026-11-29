@@ -54,7 +54,7 @@ type TaskScopeWord = i64
 
 struct CpuJob[T] {
     body: @no_suspend fn() -> T,
-    output: Option[T],
+    output: Result[T, SpawnErr],
 }
 
 // The owner destroys the manager once, after all of its scopes are destroyed.
@@ -84,19 +84,20 @@ impl TaskMgr {
     // Runs a CPU callback on this manager's separate, bounded OS thread
     // pool. Once admitted, the caller waits until the callback completes.
     pub fn offload_cpu[T](self, body: @no_suspend fn() -> T) -> Result[T, SpawnErr] {
-        let job = __alloc_state(sizeof[CpuJob[T]]())
-        if job == 0 { return Err(SpawnErr.Overloaded) }
-        defer __free_state(job)
-        unsafe { ptr_store[CpuJob[T]](job, 0, CpuJob[T] { body: body, output: None }) }
+        let mask = alignof[CpuJob[T]]() - 1
+        let storage = __alloc_state(sizeof[CpuJob[T]]() + mask)
+        if storage == 0 { return Err(SpawnErr.Overloaded) }
+        defer __free_state(storage)
+        let job = (storage + mask) & ~mask
+        unsafe { ptr_store[CpuJob[T]](job, 0, CpuJob[T] { body: body, output: Err(SpawnErr.Other) }) }
         let run: extern "c" fn(i64) -> i64 = |address: i64| {
             let work = unsafe { ptr_load[CpuJob[T]](address, 0) }
-            let value = work.body()
-            unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Some(value) }) }
+            unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Ok(work.body()) }) }
             return 0
         }
         try spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })
         let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
-        return match work.output { Some(value) => Ok(value), None => Err(SpawnErr.Other) }
+        return work.output
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
