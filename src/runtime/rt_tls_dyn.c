@@ -461,8 +461,8 @@ static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uin
 static bool tls_alpn_list(int64_t protocols, tls_alpn_list_t* list) {
     if (!protocols) return true;
     int64_t length = keel_bytes_len(protocols);
-    /* The extension payload includes two bytes for the list length. */
-    if (length < 0 || length > UINT16_MAX - 2) return false;
+    /* The TLS extensions vector must fit the type, extension length and list length. */
+    if (length < 0 || length > UINT16_MAX - 6) return false;
     list->data = (const unsigned char*)keel_bytes_data(protocols);
     list->length = (unsigned int)length;
     for (unsigned int pos = 0; pos < list->length;) {

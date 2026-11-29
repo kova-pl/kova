@@ -499,11 +499,47 @@ void test_tls_timeout(const Certificates& certs) {
             "handshake timed out waiting for peer");
 }
 
+void test_tls_alpn_list_bounds() {
+    Socket listener(keel_tcp_listen_loopback(0));
+    Socket client(keel_tcp_connect_loopback(keel_tcp_local_port(listener.fd)));
+    Socket server(keel_tcp_accept(listener.fd));
+    Buffer protocols(65530);
+    const std::string full_name(255, 'x');
+    for (int i = 0; i < 255; ++i) {
+        require(keel_bytes_push(protocols.handle, full_name.size()) == 1, "append ALPN name length");
+        append(protocols, full_name);
+    }
+    const auto last_prefix = keel_bytes_len(protocols.handle);
+    require(keel_bytes_push(protocols.handle, 248) == 1, "append final ALPN name length");
+    append(protocols, std::string_view(full_name).substr(0, 248));
+    require(keel_bytes_len(protocols.handle) == 65529, "maximum ALPN list size");
+
+    // An expired deadline distinguishes valid configuration without exchanging handshake bytes.
+    constexpr uint64_t expired = 1;
+    require(keel_tls_connect_fd_with_alpn(client.fd, "localhost", nullptr, expired, protocols.handle) ==
+                KEEL_TLS_TIMED_OUT,
+            "client accepts a 65529-byte ALPN list");
+    require(keel_tls_accept_fd_with_alpn(server.fd, "cert.pem", "key.pem", expired, protocols.handle) ==
+                KEEL_TLS_TIMED_OUT,
+            "server accepts a 65529-byte ALPN list");
+
+    require(keel_bytes_set(protocols.handle, last_prefix, 249) == 1, "extend final ALPN name length");
+    append(protocols, "x");
+    require(keel_bytes_len(protocols.handle) == 65530, "first oversized ALPN list size");
+    require(keel_tls_connect_fd_with_alpn(client.fd, "localhost", nullptr, expired, protocols.handle) ==
+                KEEL_TLS_BAD_CONFIG,
+            "client rejects a 65530-byte ALPN list");
+    require(keel_tls_accept_fd_with_alpn(server.fd, "cert.pem", "key.pem", expired, protocols.handle) ==
+                KEEL_TLS_BAD_CONFIG,
+            "server rejects a 65530-byte ALPN list");
+}
+
 void test_tls() {
     if (keel_tls_backend_status() != KEEL_TLS_OK) {
         std::puts("TLS exchange skipped: OpenSSL 3 backend unavailable");
         return;
     }
+    test_tls_alpn_list_bounds();
     Scratch scratch;
     const auto log = scratch.path / "openssl.log";
     const auto openssl = openssl_cli(log);
