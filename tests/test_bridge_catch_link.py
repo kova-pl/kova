@@ -102,6 +102,32 @@ with tempfile.TemporaryDirectory(prefix="keel-bridge-catch-") as tmp:
         assert 'insertvalue' in ir and 'load i64, ptr' in ir and '@"keel_str_value_concat"' in ir
         assert run(output, cwd=work, status=5) == "right first\nleft second\nverified LLVM\n"
 
+    cleanup = work / "cleanup.kova"
+    cleanup.write_text(
+        'fn main() -> i64 {\n'
+        '    let mut i = 0\n'
+        '    defer print_i64(i)\n'
+        '    defer { defer println("nested"); println("return"); i = 9 }\n'
+        '    while i < 3 {\n'
+        '        defer print_i64(i)\n'
+        '        i += 1\n'
+        '        if i == 2 { continue }\n'
+        '        if i == 3 { break }\n'
+        '    }\n'
+        '    let saved = if i == 3 { defer { i = 5 }; i } else { 0 }\n'
+        '    print_i64(saved)\n'
+        '    return i\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    for linker in ("lld", "stage1"):
+        output = work / (linker + suffix)
+        ir = run(compiler, "build", cleanup, "-o", output, "--opt=0",
+                 f"--linker={linker}", "--emit-llvm", "--verify-llvm", cwd=work)
+        if linker == "stage1":
+            assert 'source_filename = "module.kova"' in ir
+        assert run(output, cwd=work, status=5) == "1\n2\n3\n3\nreturn\nnested\n9\n"
+
     exported = work / "exported.kova"
     exported.write_text(
         '@export(symbol: "bridge_answer")\n'
