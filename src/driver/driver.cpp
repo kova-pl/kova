@@ -3731,11 +3731,13 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
     return resolve_host_project(input, command, target, system_libs, eject, help, definitions, nullptr);
 }
 
-extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
-                                                      int64_t system_libs, int64_t eject, int64_t help,
-                                                      const char* definitions, const char* cache,
-                                                      int64_t fields, int64_t inputs, const char* root,
-                                                      int64_t directory, int64_t layout) {
+extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan, const char* target,
+                                                int64_t apply, int64_t dry_run);
+
+static int64_t resolve_project_snapshot(const char* input, const char* command, const char* target,
+    int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
+    int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout,
+    int64_t split_request, int64_t& split_status) {
     try {
         if (cache && *cache) build::set_cli_hot_cache(cache);
     } catch (const std::exception& error) {
@@ -3749,6 +3751,12 @@ extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const c
         return 0;
     }
     std::unique_ptr<HostProject> project(&host_project(handle));
+    if (split_request) {
+        split_status = keel_host_prepare_wasm_split(handle, keel_svec_get(split_request, 0), target,
+            std::string_view(keel_svec_get(split_request, 1)) == "1",
+            std::string_view(keel_svec_get(split_request, 2)) == "1");
+        if (split_status != 0) return 0;
+    }
     const auto library_kind = project->library_output == 0 ? "0" : project->library_output == 1 ? "1" : "2";
     const auto native_dependencies = project->native.dependency_lock_digests.empty() ? "0" : "1";
     for (const auto& entry : project->inputs) {
@@ -3776,6 +3784,14 @@ extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const c
     return handle;
 }
 
+extern "C" int64_t keel_host_resolve_project_snapshot(const char* input, const char* command, const char* target,
+    int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
+    int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout) {
+    int64_t split_status = 0;
+    return resolve_project_snapshot(input, command, target, system_libs, eject, help,
+                                    definitions, cache, fields, inputs, root, directory, layout, 0, split_status);
+}
+
 extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
@@ -3787,10 +3803,12 @@ extern "C" void keel_host_finalize_project(int64_t handle) {
 
 extern "C" int64_t keel_host_with_project_snapshot(const char* input, const char* command, const char* target,
     int64_t system_libs, int64_t eject, int64_t help, const char* definitions, const char* cache,
-    int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout, int64_t context,
-    int64_t (*visit)(int64_t, int64_t)) {
-    const auto handle = keel_host_resolve_project_snapshot(input, command, target, system_libs, eject, help,
-        definitions, cache, fields, inputs, root, directory, layout);
+    int64_t fields, int64_t inputs, const char* root, int64_t directory, int64_t layout, int64_t split_request,
+    int64_t context, int64_t (*visit)(int64_t, int64_t)) {
+    int64_t split_status = 0;
+    const auto handle = resolve_project_snapshot(input, command, target, system_libs, eject, help,
+        definitions, cache, fields, inputs, root, directory, layout, split_request, split_status);
+    if (split_status != 0) return split_status < 0 ? 0 : split_status;
     struct ProjectScope {
         int64_t handle;
         ~ProjectScope() { if (handle) keel_host_finalize_project(handle); }

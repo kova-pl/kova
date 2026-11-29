@@ -38,14 +38,13 @@ import std.mem.{__alloc_state, __free_state}
 
 extern "c" fn keel_host_with_project_snapshot(path: String, command: String, target: String,
     system_libs: i64, eject: i64, help: i64, definitions: String, cache: String, fields: i64, inputs: i64,
-    root: String, directory: i64, layout: i64, context_address: i64, visit: fn(i64, i64) -> i64) -> i64
+    root: String, directory: i64, layout: i64, split_request: i64, context_address: i64, visit: fn(i64, i64) -> i64) -> i64
 extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: String,
     testing: i64, cache: String, archive: i64, objects: i64, libraries: i64, paths: i64) -> i64
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_build_wasm_package(project: i64, input: String, target: String, opt: i64,
     output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String,
     snapshot: String, trace: i64, object: String, libraries: String) -> i64
-extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, target: String, apply: i64, dry_run: i64) -> i64
 extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: String, output: String, object: String,
     opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64,
     release: i64, linkage: String, linker: String, probe: String, probe_fields: i64) -> i64
@@ -787,6 +786,13 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     let layout = if location.directory && !opts.eject {
         compiler_default_project_layout(location.root, command == "test")
     } else { 0 }
+    let split = if opts.wasm_split_plan == "" { 0 } else {
+        let request = svec_new()
+        let _plan = svec_push(request, opts.wasm_split_plan)
+        let _apply = svec_push(request, i64_text(flag(opts.apply_plan)))
+        let _dry_run = svec_push(request, i64_text(flag(opts.dry_run)))
+        request
+    }
     let address = __alloc_state(sizeof[CompilerProjectScope]())
     if address == 0 {
         return visit(read_compiler_project(0, fields, inputs, "cannot allocate project scope"))
@@ -796,7 +802,7 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
         ptr_store[CompilerProjectScope](address, 0, CompilerProjectScope { fields: fields, inputs: inputs, visit: visit })
         return keel_host_with_project_snapshot(location.input, command, opts.target, flag(opts.system_libs), flag(opts.eject),
             flag(opts.help), buf_as_str(opts.definitions), opts.global_cache_dir, fields, inputs,
-            location.root, flag(location.directory), layout, address, visit_compiler_project)
+            location.root, flag(location.directory), layout, split, address, visit_compiler_project)
     }
 }
 
@@ -1166,7 +1172,7 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
             }
         }
     }
-    let wasm_snapshot = if opts.wasm_trace || (opts.wasm_chunks == "layered" && opts.wasm_split_plan == "") {
+    let wasm_snapshot = if opts.wasm_trace || opts.wasm_chunks == "layered" {
         svec_new()
     } else { 0 }
     let kir = if frontend.mode == 1 { frontend.kir }
@@ -1516,13 +1522,6 @@ fn compile_project(command: String, opts: CliOptions, resolved: CompilerProject,
         return 1
     }
     if timings != 0 { timing_mark(timings, 1) }
-    if !str_eq(opts.wasm_split_plan, "") {
-        let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
-        if status != 0 {
-            if status < 0 { return 0 }
-            return status
-        }
-    }
     let count = svec_len(resolved.inputs)
     if !str_eq(opts.analysis_path, "") && count != 1 {
         cli_error("--emit-analysis requires one checked input")
