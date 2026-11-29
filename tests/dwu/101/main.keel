@@ -9,6 +9,7 @@ import std.err.request_isolation.{
     request_isolate_with,
 }
 import std.http.mw_concurrency.{
+    ConcurrencyInitError,
     ConcurrencyLimit,
     ConcurrencyRejection,
     Permit,
@@ -28,12 +29,22 @@ import std.task.{
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
         eprintln("FAIL: " ++ label)
     }
     assert_msg(passed, label)
+}
+
+fn make_limit(capacity: i64) -> ConcurrencyLimit {
+    match ConcurrencyLimit.create(capacity) {
+        Ok(limit) => { return limit },
+        Err(_) => { require("concurrency limiter construction succeeded", false) },
+    }
+    while true {}
 }
 
 fn test_request() -> HttpRequest {
@@ -97,7 +108,7 @@ fn wait_for_waiter(limit: ConcurrencyLimit, expected: i64, reactor: Reactor) -> 
 }
 
 fn test_try_acquire_and_idempotent_release() -> void {
-    let limit = ConcurrencyLimit.create(2)
+    let limit = make_limit(2)
     defer limit.destroy()
 
     let first = match limit.try_acquire() {
@@ -142,7 +153,7 @@ fn test_try_acquire_and_idempotent_release() -> void {
 fn test_returned_permit_after_teardown() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     let permit = match limit.try_acquire() {
         Some(value) => value,
         None => {
@@ -157,7 +168,7 @@ fn test_returned_permit_after_teardown() -> void {
     require("returned copy is released after teardown", copy.is_released())
     copy.release()
 
-    let replacement = ConcurrencyLimit.create(1)
+    let replacement = make_limit(1)
     let active = match replacement.try_acquire() {
         Some(value) => value,
         None => {
@@ -175,7 +186,7 @@ fn test_returned_permit_after_teardown() -> void {
 }
 
 fn test_returned_permit_during_teardown() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     let permit = match limit.try_acquire() {
         Some(value) => value,
         None => {
@@ -217,7 +228,7 @@ fn test_returned_permit_during_teardown() -> void {
 }
 
 fn test_http_success_error_and_rejection() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let request = test_request()
 
@@ -288,7 +299,7 @@ fn test_http_success_error_and_rejection() -> void {
 }
 
 fn test_repeated_admissions_do_not_leak_release_state() -> void {
-    let limit = ConcurrencyLimit.create(2)
+    let limit = make_limit(2)
     defer limit.destroy()
     let request = test_request()
 
@@ -336,7 +347,7 @@ fn test_repeated_admissions_do_not_leak_release_state() -> void {
 }
 
 fn test_expired_outer_shield_returns_permit() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let manager = TaskMgr.isolated(1, 16)
     defer manager.destroy()
@@ -385,6 +396,29 @@ fn test_expired_outer_shield_returns_permit() -> void {
     }
 }
 
+fn test_constructor_failure() -> void {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    match ConcurrencyLimit.create(9223372036854775807) {
+        Err(ConcurrencyInitError.CapacityOverflow) => {},
+        _ => { require("unrepresentable release table returns an error", false) },
+    }
+    // Allow the table header allocation, then fail its backing storage allocation.
+    unsafe { keel_rt_audit_oom_arm(1) }
+    let result = ConcurrencyLimit.create(2)
+    unsafe { keel_rt_audit_oom_disarm() }
+    match result {
+        Err(ConcurrencyInitError.AllocationFailed) => {},
+        _ => { require("release table allocation failure returns an error", false) },
+    }
+    require("constructor failure frees bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
+    require("constructor failure frees handles", unsafe { keel_rt_audit_live_handles() } == handles)
+
+    let limit = make_limit(0)
+    require("constructor still normalizes non-positive limits", limit.max_concurrent() == 1)
+    limit.destroy()
+}
+
 fn test_canceled_constructor() -> void {
     let manager = TaskMgr.isolated(1, 16)
     defer manager.destroy()
@@ -396,7 +430,7 @@ fn test_canceled_constructor() -> void {
         require("constructor task is canceled before seeding", is_canceled())
         let bytes = unsafe { keel_rt_audit_live_bytes() }
         let handles = unsafe { keel_rt_audit_live_handles() }
-        let limit = ConcurrencyLimit.create(2)
+        let limit = make_limit(2)
         require("constructor preserves task cancellation", is_canceled())
         let first = limit.try_acquire()
         let second = limit.try_acquire()
@@ -425,7 +459,7 @@ fn test_canceled_constructor() -> void {
 }
 
 fn test_concurrent_saturation() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let manager = TaskMgr.isolated(2, 16)
     defer manager.destroy()
@@ -519,7 +553,7 @@ fn test_concurrent_saturation() -> void {
 }
 
 fn test_backpressure_releases_capacity() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let held = match limit.try_acquire() {
         Some(value) => value,
@@ -591,7 +625,7 @@ fn test_backpressure_releases_capacity() -> void {
 }
 
 fn test_http_waiting_policy() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let held = match limit.try_acquire() {
         Some(value) => value,
@@ -652,7 +686,7 @@ fn test_http_waiting_policy() -> void {
 }
 
 fn test_waiting_cancellation() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let held = match limit.try_acquire() {
         Some(value) => value,
@@ -712,7 +746,7 @@ fn test_waiting_cancellation() -> void {
 }
 
 fn test_trap_and_panic_return_permits() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let scope = RequestScope.create()
     defer scope.destroy()
@@ -750,7 +784,7 @@ fn test_trap_and_panic_return_permits() -> void {
 }
 
 fn test_cancellation_returns_permit() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let scope = RequestScope.create()
     defer scope.destroy()
@@ -782,7 +816,7 @@ fn test_cancellation_returns_permit() -> void {
 }
 
 fn test_ambient_cancellation_returns_permit() -> void {
-    let limit = ConcurrencyLimit.create(1)
+    let limit = make_limit(1)
     defer limit.destroy()
     let manager = TaskMgr.isolated(2, 16)
     defer manager.destroy()
@@ -820,6 +854,7 @@ fn main() -> i64 {
     test_http_success_error_and_rejection()
     test_repeated_admissions_do_not_leak_release_state()
     test_expired_outer_shield_returns_permit()
+    test_constructor_failure()
     test_canceled_constructor()
     test_concurrent_saturation()
     test_backpressure_releases_capacity()

@@ -30,6 +30,12 @@ pub enum ConcurrencyRejection {
     Other,
 }
 
+pub enum ConcurrencyInitError {
+    CapacityOverflow,
+    AllocationFailed,
+    SeedFailed(SyncErr),
+}
+
 pub enum SaturationPolicy {
     Reject,
     Wait,
@@ -139,15 +145,17 @@ struct LimiterLiveness {
 }
 
 impl LimiterLiveness {
-    fn create() -> LimiterLiveness {
+    fn create() -> Result[LimiterLiveness, ConcurrencyInitError] {
         let pool = unsafe { keel_pool_mgr_create(1) }
-        assert_msg(pool != 0, "concurrency limiter liveness pool allocation failed")
+        if pool == 0 {
+            return Err(ConcurrencyInitError.AllocationFailed)
+        }
+        errdefer { let _ = unsafe { keel_pool_mgr_destroy(pool) } }
         let slot = unsafe { keel_pool_mgr_alloc_raw(pool) }
         if slot.address == 0 {
-            let _ = unsafe { keel_pool_mgr_destroy(pool) }
-            assert_msg(false, "concurrency limiter liveness slot allocation failed")
+            return Err(ConcurrencyInitError.AllocationFailed)
         }
-        return LimiterLiveness { pool: pool, slot: slot }
+        return Ok(LimiterLiveness { pool: pool, slot: slot })
     }
 
     fn try_pin(self) -> bool {
@@ -224,27 +232,30 @@ impl Permit {
 impl ConcurrencyLimit {
     // Non-positive limits are normalized to one, matching the existing task
     // limiter's admission behavior.
-    pub fn create(max_concurrent: i64) -> ConcurrencyLimit {
+    pub fn create(max_concurrent: i64) -> Result[ConcurrencyLimit, ConcurrencyInitError] {
         // Seeding fills a private buffer without waiting for another task.
         let previous = enter_internal_shield()
         defer leave_internal_shield(previous)
         let limit = if max_concurrent > 0 { max_concurrent } else { 1 }
+        let word_count = limit.checked_mul(2) orelse {
+            return Err(ConcurrencyInitError.CapacityOverflow)
+        }
+        let release_words = Vec[i64].try_owned_with_capacity(word_count) orelse {
+            return Err(ConcurrencyInitError.AllocationFailed)
+        }
+        errdefer release_words.destroy()
         let permits = Channel.create(limit)
         errdefer permits.destroy()
         let mut slot = 0
         while slot < limit {
             match permits.send(slot) {
                 Ok(_) => {},
-                Err(_) => {
-                    assert_msg(false, "concurrency permit pool allocation failed")
-                },
+                Err(error) => { return Err(ConcurrencyInitError.SeedFailed(error)) },
             }
             slot += 1
         }
-        let release_words = Vec[i64].with_capacity(limit * 2)
-        errdefer release_words.destroy()
         let mut release_word = 0
-        while release_word < limit * 2 {
+        while release_word < word_count {
             release_words.push(0)
             release_word += 1
         }
@@ -256,15 +267,15 @@ impl ConcurrencyLimit {
             canceled: 0,
         })
         errdefer stats.destroy()
-        let liveness = LimiterLiveness.create()
+        let liveness = try LimiterLiveness.create()
         errdefer liveness.destroy()
-        return ConcurrencyLimit {
+        return Ok(ConcurrencyLimit {
             limit: limit,
             permits: permits,
             stats: stats,
             release_state: Mutex[Vec[i64]].create(release_words),
             liveness: liveness,
-        }
+        })
     }
 
     fn make_permit(self, slot: i64) -> Permit {
