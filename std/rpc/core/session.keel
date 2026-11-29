@@ -9,7 +9,7 @@
 package std.rpc.core
 
 import std.bytes.{Bytes}
-import std.collections.{HashMap}
+import std.collections.{Deque, HashMap}
 import std.net.tcp_halves.{TcpHalfErr, TcpHalves, TcpReadHalf, TcpWriteHalf}
 import std.net.{TcpStream, tcp_connect_loopback}
 import std.sync.{Channel, CoMutex, Completion, SyncErr}
@@ -51,7 +51,13 @@ struct SessionState {
     max_frame_bytes: i64,
 }
 
+struct ClientCancel {
+    request_id: u64,
+    reason: i64,
+}
+
 struct ClientState {
+    cancels: Deque[ClientCancel],
     pending: HashMap[u64, PendingCall],
     outbound: HashMap[i64, Bytes],
     next_request_id: u64,
@@ -128,6 +134,7 @@ fn client_release_state(address: SessionState) -> void {
     let outbound = state.outbound
     pending.destroy()
     outbound.destroy()
+    state.cancels.destroy()
     let outbox = address.outbox
     let gate = address.gate
     let storage = address.address
@@ -394,6 +401,7 @@ fn client_mark_closed(address: SessionState, error: RpcError, failure_status: i6
         client_store(address, current)
         client_fail_all_locked(current, failure_status)
         client_clear_outbound_locked(current)
+        current.cancels.clear()
     }
     address.gate.unlock()
     return first
@@ -430,16 +438,12 @@ fn server_stop_transport(address: SessionState, error: RpcError, scope: TaskScop
     scope.cancel()
 }
 
-fn client_remove_outbound(address: SessionState, sequence: i64) -> bool {
+fn client_remove_outbound(address: SessionState, sequence: i64) -> void {
     rpc_lock(address.gate)
     let data = client_state(address).outbound.remove(sequence)
     address.gate.unlock()
-    match data {
-        Some(bytes) => {
-            bytes.destroy()
-            return true
-        },
-        None => { return false },
+    if let Some(bytes) = data {
+        bytes.destroy()
     }
 }
 
@@ -447,7 +451,6 @@ fn client_enqueue(
     address: SessionState,
     frame: Frame,
     deadline_ns: i64,
-    control: bool,
 ) -> Result[i64, RpcError] {
     let encoded = try encode_owned_frame(frame, address.max_frame_bytes)
     rpc_lock(address.gate)
@@ -470,9 +473,9 @@ fn client_enqueue(
     address.gate.unlock()
 
     let outbox = address.outbox
-    let sent = client_admit_outbound(outbox, sequence, deadline_ns, control)
+    let sent = client_admit_outbound(outbox, sequence, deadline_ns)
     sent catch |error| {
-        let _ = client_remove_outbound(address, sequence)
+        client_remove_outbound(address, sequence)
         return Err(error)
     }
     return Ok(sequence)
@@ -482,18 +485,7 @@ fn client_admit_outbound(
     outbox: Channel,
     sequence: i64,
     deadline_ns: i64,
-    control: bool,
 ) -> Result[void, RpcError] {
-    if control {
-        // Cancellation must never make a caller wait for queue space.
-        return with_cancel_shield[Result[void, RpcError]](5000, move || {
-            return select {
-                send(outbox, sequence) => Ok(void),
-                tick(0) => Err(RpcError.InflightLimit),
-            }
-        },
-        )
-    }
     if deadline_ns == 0 {
         return match outbox.send(sequence) {
             Ok(_) => Ok(void),
@@ -591,23 +583,35 @@ fn client_writer(address: SessionState, write_slot: Bytes, outbox: Channel,
         None => { return },
     }
     using let writer = move write_half
+    let mut wake: Option[i64] = None
     while true {
-        let sequence = match outbox.recv() {
-            Ok(value) => value,
-            Err(_) => { return },
+        let sequence = wake orelse {
+            let value = outbox.recv() catch |_| { return }
+            wake = Some(value)
+            value
         }
         rpc_lock(address.gate)
         let current = client_state(address)
         if current.closed != 0 {
-            match current.outbound.remove(sequence) {
-                Some(data) => data.destroy(),
-                None => {},
-            }
             address.gate.unlock()
             return
         }
-        let encoded = current.outbound.remove(sequence)
-        address.gate.unlock()
+        let encoded: Option[Bytes] = match current.cancels.pop_front() {
+            Some(cancel) => {
+                address.gate.unlock()
+                let data = client_encode_cancel(address, cancel) catch |error| {
+                    client_stop_transport(address, error, scope)
+                    return
+                }
+                Some(data)
+            },
+            None => {
+                let data = current.outbound.remove(sequence)
+                wake = None
+                address.gate.unlock()
+                data
+            },
+        }
         match encoded {
             Some(data) => {
                 let total = data.len()
@@ -831,24 +835,69 @@ fn client_reader(address: SessionState, read_slot: Bytes, scope: TaskScope) -> v
     }
 }
 
-fn client_send_cancel(address: SessionState, request_id: u64, status: i64) -> void {
+fn client_encode_cancel(address: SessionState, cancel: ClientCancel) -> Result[Bytes, RpcError] {
+    let frame = try Frame.cancel(cancel.request_id, cancel.reason)
+    defer frame.destroy()
+    return encode_owned_frame(frame, address.max_frame_bytes)
+}
+
+fn client_call_abandoned(wait_status: i64, pending_status: i64) -> bool {
+    return wait_status == RPC_CALL_DEADLINE || wait_status == RPC_CALL_CANCELED ||
+    pending_status == RPC_CALL_WAITING
+}
+
+fn client_finish_call(
+    address: SessionState,
+    request_id: u64,
+    sequence: i64,
+    status: i64,
+) -> Option[PendingCall] {
+    rpc_lock(address.gate)
+    let current = client_state(address)
+    let call = current.pending.remove(request_id) orelse {
+        address.gate.unlock()
+        return None
+    }
+    if current.closed != 0 || !client_call_abandoned(status, call.status) {
+        address.gate.unlock()
+        return Some(call)
+    }
+    if let Some(data) = current.outbound.remove(sequence) {
+        address.gate.unlock()
+        data.destroy()
+        return Some(call)
+    }
+
+    // Publish the cancellation before freeing the gate for another call.
+    // The writer drains these before taking another request, so at most
+    // max_inflight cancellations can accumulate while a write is blocked.
     let reason = if status == RPC_CALL_DEADLINE {
         rpc_error_code(RpcError.DeadlineExceeded)
     } else {
         rpc_error_code(RpcError.Canceled)
     }
-    let frame = Frame.cancel(request_id, reason) catch |_| { return }
-    defer frame.destroy()
-    let _ = client_enqueue(address, frame, 0, true) catch |_| 0
+    let notify = current.cancels.is_empty()
+    current.cancels.push_back(ClientCancel { request_id: request_id, reason: reason })
+    address.gate.unlock()
+    if notify {
+        let outbox = address.outbox
+        with_cancel_shield[void](5000, move || {
+            // Zero only wakes the writer. If the channel is full, a queued
+            // request already provides a wake and the cancellation stays queued.
+            select {
+                send(outbox, 0) => {},
+                tick(0) => {},
+            }
+        },
+        )
+    }
+    return Some(call)
 }
 
 fn client_remove_pending(address: SessionState, request_id: u64) -> Option[PendingCall] {
     rpc_lock(address.gate)
-    let current = client_state(address)
-    let removed = current.pending.remove(request_id)
-
-    address.gate.unlock()
-    return removed
+    defer address.gate.unlock()
+    return client_state(address).pending.remove(request_id)
 }
 
 fn server_dispatch_request(address: SessionState, frame: Frame, handler: RpcHandler,
@@ -1434,6 +1483,7 @@ impl RpcClient {
         rpc_put_read(read_slot, move read_half)
         rpc_put_write(write_slot, move write_half)
         let pending = HashMap[u64, PendingCall].with_capacity(config.max_inflight)
+        let cancels = Deque[ClientCancel].with_capacity(config.max_inflight)
         let outbound = HashMap[i64, Bytes].with_capacity(8)
         let outbox = Channel.create(rpc_channel_capacity(config.max_inflight))
         let storage = __alloc_state(sizeof[ClientState]())
@@ -1443,6 +1493,7 @@ impl RpcClient {
             read_slot.destroy()
             write_slot.destroy()
             pending.destroy()
+            cancels.destroy()
             outbound.destroy()
             outbox.destroy()
             return Err(RpcError.OutOfMemory)
@@ -1454,6 +1505,7 @@ impl RpcClient {
             max_frame_bytes: config.max_frame_bytes,
         }
         client_store(address, ClientState {
+            cancels: cancels,
             pending: pending,
             outbound: outbound,
             next_request_id: 1,
@@ -1611,7 +1663,7 @@ impl RpcClient {
         self.state.gate.unlock()
 
         let frame = Frame.new(MsgKind.Request, request_id, deadline_ms, payload)
-        let sequence = client_enqueue(self.state, frame, deadline_ns, false) catch |error| {
+        let sequence = client_enqueue(self.state, frame, deadline_ns) catch |error| {
             let removed = client_remove_pending(self.state, request_id)
             match removed {
                 Some(call) => {
@@ -1632,20 +1684,10 @@ impl RpcClient {
             Err(SyncErr.TimedOut) => RPC_CALL_DEADLINE,
             Err(_) => RPC_CALL_DISCONNECTED,
         }
-        let removed = client_remove_pending(self.state, request_id)
+        let removed = client_finish_call(self.state, request_id, sequence, wait_status)
         completion.destroy()
-        let pending = match removed {
-            Some(call) => call,
-            None => {
-                return Err(RpcError.Disconnected)
-            },
-        }
-        if wait_status == RPC_CALL_DEADLINE || wait_status == RPC_CALL_CANCELED ||
-        pending.status == RPC_CALL_WAITING {
-            let removed_from_queue = client_remove_outbound(self.state, sequence)
-            if !removed_from_queue {
-                client_send_cancel(self.state, request_id, wait_status)
-            }
+        let pending = removed orelse { return Err(RpcError.Disconnected) }
+        if client_call_abandoned(wait_status, pending.status) {
             match pending.payload {
                 Some(data) => data.destroy(),
                 None => {},

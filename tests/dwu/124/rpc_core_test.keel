@@ -964,6 +964,94 @@ fn test_deadline_with_stalled_writer() -> void {
     client.destroy()
 }
 
+fn test_cancel_with_full_client_queue() -> Result[void, RpcError] {
+    let (stream, mut raw) = try loopback_pair()
+    defer raw.close()
+    let limit = RPC_MAX_FRAME_BYTES
+    let client = try RpcClient.from_stream(stream, RpcConfig.new(limit, 3))
+    defer client.destroy()
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let first_status = Mutex[i64].create(0)
+    defer first_status.destroy()
+    let first = TaskScope.create(manager, 0)
+    defer first.destroy()
+    let other = TaskScope.create(manager, 0)
+    defer other.destroy()
+    defer client.shutdown()
+
+    first.spawn(move || {
+        match client.call_text("a") {
+            Err(RpcError.Canceled) => { let _ = first_status.update(|_| { return 1 }) },
+            Ok(data) => data.destroy(),
+            Err(_) => {},
+        }
+    }) catch |_| { return Err(RpcError.HandlerFailed) }
+    let started = try read_single_frame(raw, limit)
+    defer started.destroy()
+    require("peer receives the deadline-free request before cancellation",
+        started.header.msg_kind == MsgKind.Request && text_of(started.payload) == "a",
+    )
+
+    other.spawn(move || {
+        let large = Bytes.with_capacity(limit) catch |_| { return }
+        defer large.destroy()
+        large.set_len(limit)
+        match client.call(large) {
+            Ok(data) => data.destroy(),
+            Err(_) => {},
+        }
+    }) catch |_| { return Err(RpcError.HandlerFailed) }
+    let prefix = raw.recv_bytes(RPC_HEADER_BYTES) catch |_| { return Err(RpcError.Disconnected) }
+    let mut received = prefix.len()
+    prefix.destroy()
+    require("large request begins writing and stalls", received > 0)
+
+    let tiny = bytes_of("x")
+    defer tiny.destroy()
+    let mut attempt = 0
+    while attempt < 30 {
+        require("timed-out requests fill the stalled outbox",
+            match client.call_timeout(tiny, 10) {
+                Err(RpcError.DeadlineExceeded) => true,
+                _ => false,
+            },
+        )
+        attempt += 1
+    }
+    first.cancel()
+    require("caller returns Canceled while the writer still stalls",
+        first.join() == -1 && first_status.get() == 1,
+    )
+
+    other.spawn(move || {
+        match client.call_text("b") {
+            Ok(data) => data.destroy(),
+            Err(_) => {},
+        }
+    }) catch |_| { return Err(RpcError.HandlerFailed) }
+    let total = RPC_HEADER_BYTES + limit
+    while received < total {
+        let remaining = total - received
+        let size = if remaining < 262144 { remaining } else { 262144 }
+        let chunk = raw.recv_bytes(size) catch |_| { return Err(RpcError.Disconnected) }
+        received += chunk.len()
+        let eof = chunk.is_empty()
+        chunk.destroy()
+        if eof {
+            return Err(RpcError.Truncated)
+        }
+    }
+    let next = try read_single_frame(raw, limit)
+    defer next.destroy()
+    require("the saturated client sends Cancel before the next request",
+        next.header.msg_kind == MsgKind.Cancel &&
+        next.header.request_id == started.header.request_id &&
+        next.cancel_reason() == rpc_error_code(RpcError.Canceled),
+    )
+    return Ok(void)
+}
+
 fn test_caller_cancellation() -> void {
     let config = RpcConfig.new(4096, 8)
     let (client, server) = open_pair(config) catch |_| {
@@ -1433,6 +1521,10 @@ fn main() {
         false,
     ) }
     test_caller_cancellation()
+    test_cancel_with_full_client_queue() catch |_| { require(
+        "saturated client cancel fixture",
+        false,
+    ) }
     test_peer_disconnect_inflight()
     test_inflight_limit()
     test_session_version_mismatch()
