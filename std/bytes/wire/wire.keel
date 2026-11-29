@@ -45,26 +45,24 @@ pub struct FieldSpec {
     pub fields: []FieldSpec,
 }
 
-// Owns a sealed copy of a verified frame. Field spans borrow that copy.
-// Destroy the view once, after the last use of the view and its fields.
+// Owns a sealed copy of a verified frame. Destroy the view after its last use.
+@unique
 pub struct WireSliceView {
     frame: ByteBuffer,
     field_count: i64,
 }
 
-// A read-only span that lives as long as its originating WireSliceView.
+// Owns a read-only copy of a field. Destroy the field after its last use.
+@unique
 pub struct WireField {
-    frame: ByteBuffer,
-    start: i64,
-    length: i64,
+    bytes: ByteBuffer,
 }
 
 impl WireField {
-    pub fn len(self) -> i64 { return self.length }
+    pub fn len(self) -> i64 { return self.bytes.len() }
 
     pub fn at(self, index: i64) -> Option[u8] {
-        if index < 0 || index >= self.length { return None }
-        return self.frame.at(self.start + index)
+        return self.bytes.at(index)
     }
 
     pub fn index_get(self, index: i64) -> u8 {
@@ -73,6 +71,10 @@ impl WireField {
             None => { assert_eq(0, 1) },
         }
         return 0
+    }
+
+    pub fn destroy(move self) -> void {
+        self.bytes.destroy()
     }
 }
 
@@ -91,19 +93,19 @@ impl WireSliceView {
         return 0
     }
 
-    // Release the sealed frame. Destroy it once, after the last field use.
-    pub fn destroy(self) -> void {
+    // Copy a schema field so it remains readable after this view is destroyed.
+    pub fn field_bytes(self, index: i64) -> Result[WireField, WireErr] {
+        if index < 0 || index >= self.field_count { return Err(WireErr.OutOfBounds) }
+        let entry = HEADER_LEN + index * ENTRY_LEN
+        let start = read_u32(self.frame, entry) as i64
+        let length = read_u32(self.frame, entry + 4) as i64
+        let bytes = self.frame.slice_owned(start, start + length) catch { return Err(WireErr.OutOfMemory) }
+        return Ok(WireField { bytes: bytes })
+    }
+
+    pub fn destroy(move self) -> void {
         self.frame.destroy()
     }
-}
-
-// Field indices belong to the schema used to verify this frame.
-pub fn field_bytes(frame: WireSliceView, index: i64) -> Option[WireField] {
-    if index < 0 || index >= frame.field_count { return None }
-    let entry = HEADER_LEN + index * ENTRY_LEN
-    let start = read_u32(frame.frame, entry) as i64
-    let length = read_u32(frame.frame, entry + 4) as i64
-    return Some(WireField { frame: frame.frame, start: start, length: length })
 }
 
 // Validate the same copy that the view serves to callers.

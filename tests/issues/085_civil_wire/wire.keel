@@ -1,4 +1,4 @@
-import std.bytes.wire.{FieldKind, FieldSpec, SchemaSpec, WireErr, WireSliceView, field_bytes, verify_range, verify_slice}
+import std.bytes.wire.{FieldKind, FieldSpec, SchemaSpec, WireErr, WireSliceView, verify_range, verify_slice}
 
 const MAGIC: u32 = 0x4c45454b
 const HASH: u32 = 0x89abcdef
@@ -26,24 +26,34 @@ fn verify_valid() -> void {
     let checked = verify_slice(data[0..FRAME_LEN], schema) catch { assert_eq(0, 1); return }
     defer checked.destroy()
     assert_eq(checked.len(), FRAME_LEN)
-    let label = field_bytes(checked, 0) orelse { assert_eq(0, 1); return }
+    let label = checked.field_bytes(0) catch { assert_eq(0, 1); return }
+    defer label.destroy()
     assert_eq(label.len(), 11)
     assert_eq(label[1] as i64, 0)
     assert_eq(label[10] as i64, 128)
-    let tag = field_bytes(checked, 1) orelse { assert_eq(0, 1); return }
+    let tag = checked.field_bytes(1) catch { assert_eq(0, 1); return }
+    defer tag.destroy()
     assert_eq(tag.len(), 1)
     assert_eq(tag[0] as i64, 2)
-    let payload = field_bytes(checked, 2) orelse { assert_eq(0, 1); return }
+    let payload = checked.field_bytes(2) catch { assert_eq(0, 1); return }
+    defer payload.destroy()
     assert_eq(payload.len(), 4)
     assert_eq(payload[0] as i64, 255)
     // Mutate a source tag and its table entry after verification.
     data[44] = 255
     data[16] = 48
     assert_eq(tag[0] as i64, 2)
-    let sealed_tag = field_bytes(checked, 1) orelse { assert_eq(0, 1); return }
+    let sealed_tag = checked.field_bytes(1) catch { assert_eq(0, 1); return }
+    defer sealed_tag.destroy()
     assert_eq(sealed_tag[0] as i64, 2)
-    if let Some(_) = field_bytes(checked, -1) { assert_eq(0, 1) }
-    if let Some(_) = field_bytes(checked, 3) { assert_eq(0, 1) }
+    match checked.field_bytes(-1) {
+        Err(WireErr.OutOfBounds) => {},
+        _ => assert_eq(0, 1),
+    }
+    match checked.field_bytes(3) {
+        Err(WireErr.OutOfBounds) => {},
+        _ => assert_eq(0, 1),
+    }
 
     let empty_fields: [0]FieldSpec = []
     let header_only = SchemaSpec { magic: MAGIC, schema_hash: HASH, fields: empty_fields[0..0] }
@@ -59,7 +69,8 @@ fn verify_valid() -> void {
     empty_label_frame[44] = 255
     let empty_label_view = verify_slice(empty_label_frame[0..FRAME_LEN], empty_label_schema) catch { assert_eq(0, 1); return }
     defer empty_label_view.destroy()
-    let empty_label = field_bytes(empty_label_view, 0) orelse { assert_eq(0, 1); return }
+    let empty_label = empty_label_view.field_bytes(0) catch { assert_eq(0, 1); return }
+    defer empty_label.destroy()
     assert_eq(empty_label.len(), 0)
 
     let mut enclosing: [56]u8 = [0 as u8; 56]
@@ -75,13 +86,12 @@ fn verify_valid() -> void {
 }
 
 fn expect_error(result: Result[WireSliceView, WireErr], expected: WireErr) -> void {
-    match result {
-        Err(actual) => assert_eq(error_code(actual), error_code(expected)),
-        Ok(view) => {
-            view.destroy()
-            assert_eq(0, 1)
-        },
+    let view = result catch |actual| {
+        assert_eq(error_code(actual), error_code(expected))
+        return
     }
+    view.destroy()
+    assert_eq(0, 1)
 }
 
 @no_alloc fn error_code(error: WireErr) -> i64 {
@@ -210,28 +220,27 @@ fn fuzz_frames() -> void {
         let length = if i % 2 == 0 { FRAME_LEN } else { ((state >> 8) % 57) as i64 }
         let mut data = good
         data[position] = value
-        match verify_slice(data[0..length], schema) {
-            Ok(view) => {
-                defer view.destroy()
-                assert_eq(length, FRAME_LEN)
-                assert_eq(view.len(), FRAME_LEN)
-                // Every byte in the stamp must match, regardless of the payload.
-                let mut j = 0
-                while j < 8 {
-                    assert_eq(view[j] as i64, good[j] as i64)
-                    j += 1
-                }
-                let tag = field_bytes(view, 1) orelse { assert_eq(0, 1); return }
-                assert_eq(tag.len(), 1)
-                assert_eq(if tag[0] < 3 { 1 } else { 0 }, 1)
-            },
-            Err(_) => {
-                if length == FRAME_LEN && (position >= FRAME_LEN || position == 43 ||
-                    position > 44 || value == good[position]) {
-                    assert_eq(0, 1)
-                }
-            },
+        let view = verify_slice(data[0..length], schema) catch {
+            if length == FRAME_LEN && (position >= FRAME_LEN || position == 43 ||
+                position > 44 || value == good[position]) {
+                assert_eq(0, 1)
+            }
+            i += 1
+            continue
         }
+        defer view.destroy()
+        assert_eq(length, FRAME_LEN)
+        assert_eq(view.len(), FRAME_LEN)
+        // Every byte in the stamp must match, regardless of the payload.
+        let mut j = 0
+        while j < 8 {
+            assert_eq(view[j] as i64, good[j] as i64)
+            j += 1
+        }
+        let tag = view.field_bytes(1) catch { assert_eq(0, 1); return }
+        defer tag.destroy()
+        assert_eq(tag.len(), 1)
+        assert_eq(if tag[0] < 3 { 1 } else { 0 }, 1)
         i += 1
     }
 }
