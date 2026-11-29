@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import {spawnSync} from "node:child_process"
 import {createHash} from "node:crypto"
-import {cp, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
+import {cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
 import {basename, join} from "node:path"
 import test from "node:test"
 import {fileURLToPath, pathToFileURL} from "node:url"
@@ -344,6 +344,26 @@ async function layered(compiler, work, t) {
     assert.equal(secondProject.modules[id].sha256, edited.modules[id].sha256)
   }
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
+}
+
+async function layeredDependency(compiler, work) {
+  const app = join(work, "package-app")
+  const library = join(work, "package-library")
+  await mkdir(join(app, "src"), {recursive: true})
+  await mkdir(join(library, "src"), {recursive: true})
+  await writeFile(join(app, "keel.mod"), '.{name: "app", deps: .{library: .{path: "../package-library"}}}\n')
+  await writeFile(join(app, "src/main.keel"),
+    "package app\nimport library.{answer}\nfn main() -> i64 { return answer() }\n")
+  await writeFile(join(library, "keel.mod"), '.{name: "library"}\n')
+  await writeFile(join(library, "src/lib.keel"), "package library\npub fn answer() -> i64 { return 42 }\n")
+
+  const env = {KEEL_IO_PROFILE: ""}
+  cli(compiler, ["fetch", app], work, env)
+  const check = ["check", app, `--target=${browserTarget}`, "--wasm-chunks=layered"]
+  const plan = JSON.parse(cli(compiler, check, work, env).stdout)
+  const hosted = JSON.parse(cli(compiler, [...check, "--io-profile=auto"], work, env).stdout)
+  assert.deepEqual(plan, hosted)
+  assert.ok(plan.preload[plan.entry].some(name => name.startsWith("keel:library@")))
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -799,6 +819,7 @@ for (const compiler of compilers) {
         assert.ifError(version.error)
         const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
         await layered(compiler, work, t)
+        await t.test("layered check includes mounted dependency sources", () => layeredDependency(compiler, work))
         await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t, stage1))
         await nestedSuspension(compiler, work)
         if (stage1)

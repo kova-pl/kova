@@ -48,7 +48,7 @@ extern "c" fn keel_host_prepare_native_inputs(project: i64, index: i64, target: 
 extern "c" fn keel_host_set_io_profile(profile: String) -> i64
 extern "c" fn keel_host_build_wasm_package(project: i64, input: String, target: String, opt: i64,
     output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String,
-    snapshot: String, trace: i64, object: String, libraries: String) -> i64
+    snapshot: String, trace: i64, object: String, libraries: String, sources: i64) -> i64
 extern "c" fn keel_host_observed_build_ex(project: i64, input: String, kir: String, output: String, object: String,
     opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64,
     release: i64, linkage: String, linker: String, probe: String, probe_fields: i64) -> i64
@@ -796,14 +796,14 @@ fn with_compiler_project(command: String, opts: CliOptions, root: String, visit:
     // profile or workspace configuration still needs validation.
     let standalone_self_link = opts.self_link && prefer_verified_native_release(command, opts, location.root) &&
         !opts.emit_llvm && bridge_backend_response() != ""
-    if (command == "check" || standalone_self_link) && location.root == "" && opts.wasm_chunks == "single" &&
+    if (command == "check" || standalone_self_link) && location.root == "" &&
         !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" && build_env("KEEL_IO_PROFILE") == "" &&
         !build_path_has_kind(build_path(path_dirname(location.input), "zones.keel"), 1) {
         let inputs = svec_new()
         let error = if svec_push(inputs, location.input) < 0 { "cannot allocate project information" } else { "" }
         return visit(read_compiler_project(0, 0, inputs, 0, error))
     }
-    if command == "check" && location.root != "" && opts.wasm_chunks == "single" &&
+    if command == "check" && location.root != "" &&
         !opts.eject && !opts.timings && opts.global_cache_dir == "" && opts.io_profile == "" &&
         build_env("KEEL_IO_PROFILE") == "" && !build_path_has_kind(build_path(location.root, "zones.keel"), 1) &&
         (!location.directory || build_file_stat(build_path(location.root, "build.keel")).kind == 0) {
@@ -1207,6 +1207,32 @@ fn publish_project_artifact(publication: i64, output: String) -> i64 {
     return 0
 }
 
+fn compiler_wasm_package(source: SourceProject, paths: i64, input: String, opts: CliOptions, output: String,
+                         emit: bool, kir: String, snapshot: String, libraries: String) -> i64 {
+    let fields = svec_new()
+    if svec_push(fields, source.root) < 0 || svec_push(fields, i64_text(flag(source.x_dependency))) < 0 {
+        cli_error("cannot allocate Wasm source snapshot")
+        return 1
+    }
+    let mut i = 0
+    while i < svec_len(paths) {
+        let path = svec_get(paths, i)
+        let edit = project_overlay_slot(source, path)
+        let mounted = source_dependency_slot(source, path)
+        if edit >= 0 || mounted >= 0 {
+            let text = if edit >= 0 { svec_get(source.overlay_text, edit) } else { svec_get(source.dependency_sources, mounted) }
+            if svec_push(fields, path) < 0 || svec_push(fields, text) < 0 {
+                cli_error("cannot allocate Wasm source snapshot")
+                return 1
+            }
+        }
+        i += 1
+    }
+    return unsafe { keel_host_build_wasm_package(source.handle, input, opts.target, opts.opt_level, output,
+        flag(emit), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot,
+        flag(opts.wasm_trace), opts.object_path, libraries, fields) }
+}
+
 fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, index: i64, timings: i64, cache_stats: i64) -> i64 {
     let source = SourceProject { ..resolved.source, cache_stats: cache_stats, loaded_paths: build_int_buffer(1, 0) }
     let project = source.handle
@@ -1255,11 +1281,10 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
     let snapshot = if wasm_snapshot == 0 { "" } else { svec_get(wasm_snapshot, 0) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    let paths = ivec_get(source.loaded_paths, 0)
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let status: i64 = unsafe { keel_host_build_wasm_package(project, input, opts.target, opts.opt_level,
-            opts.output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url,
-            flag(opts.wasm_debug), kir, snapshot, 0, "", "") }
+        let status = compiler_wasm_package(source, paths, input, opts, opts.output, command == "build", kir, snapshot, "")
         if timings != 0 { backend_timing_span(timings, started) }
         return status
     }
@@ -1310,7 +1335,6 @@ fn compile_target(command: String, opts: CliOptions, resolved: CompilerProject, 
         if !opts.shared { return 0 }
     }
     if str_eq(command, "check") { return 0 }
-    let paths = ivec_get(source.loaded_paths, 0)
     if project == 0 && opts.self_link && (!stage1_link || compiler_loads_extension_package(paths)) {
         // Legacy lowering and native extensions require the host cache scope.
         let location = CompilerProjectLocation { input: input }
@@ -1379,8 +1403,7 @@ fn link_compiler_target(command: String, opts: CliOptions, resolved: CompilerPro
         } else if archive {
             compile_archive(kir, output, object_path, libraries, workspace, opts, project, index, paths)
         } else if opts.wasm_trace {
-            unsafe { keel_host_build_wasm_package(project, input, opts.target, opts.opt_level,
-                output, 1, "", "", flag(opts.wasm_debug), kir, snapshot, 1, object_path, libraries) }
+            compiler_wasm_package(source, paths, input, opts, output, true, kir, snapshot, libraries)
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
             unsafe { keel_host_observed_build_ex(project, input, kir, output, object_path, opts.opt_level, libraries,
                 flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")),

@@ -3883,7 +3883,7 @@ extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan
 extern "C" int64_t keel_host_build_wasm_package(int64_t handle, const char* input, const char* target,
     int64_t opt_level, const char* output, int64_t emit, const char* manifest, const char* base_url,
     int64_t wasm_debug, const char* kir, const char* snapshot, int64_t trace, const char* keep_object,
-    const char* libraries) {
+    const char* libraries, int64_t sources) {
     try {
         Options options;
         options.command = emit ? Options::Command::Build : Options::Command::Check;
@@ -3901,10 +3901,23 @@ extern "C" int64_t keel_host_build_wasm_package(int64_t handle, const char* inpu
         for (std::string library; std::getline(input_libraries, library);)
             if (!library.empty()) options.extra_libs.push_back(std::move(library));
 
-        const auto& project = host_project(handle);
         if (!kir || !*kir) throw std::runtime_error("missing Stage-1 KIR for WASM packaging");
-        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir,
-                                  !trace && project.wasm_split ? &*project.wasm_split : nullptr, snapshot);
+        const auto* project = handle ? &host_project(handle) : nullptr;
+        const auto* split = !trace && project && project->wasm_split ? &*project->wasm_split : nullptr;
+        if (sources) {
+            const auto count = keel_svec_len(sources);
+            if (count < 2 || count % 2 != 0) throw std::runtime_error("invalid Stage-1 WASM source snapshot");
+            SourceOverlay overlay;
+            for (int64_t i = 2; i < count; i += 2) {
+                auto path = fs::path(keel_svec_get(sources, i)).make_preferred().string();
+                overlay.emplace(std::move(path), keel_svec_get(sources, i + 1));
+            }
+            return execute_wasm_stage1(options, &overlay, {keel_svec_get(sources, 0),
+                std::string_view(keel_svec_get(sources, 1)) == "1"}, kir, split, snapshot);
+        }
+        return execute_wasm_stage1(options, project ? &project->overlay : nullptr,
+            project ? ProjectImportContext{project->root, project->x_dependency} : ProjectImportContext{},
+            kir, split, snapshot);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
@@ -3924,14 +3937,14 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
         return 2;
     }
     return keel_host_build_wasm_package(handle, input, target, opt_level, output, emit, manifest, base_url,
-                                       wasm_debug, kir, "", 0, "", "");
+                                       wasm_debug, kir, "", 0, "", "", 0);
 }
 
 extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,
     int64_t opt_level, const char* output, const char* keep_object, int64_t wasm_debug,
     const char* libraries, const char* kir) {
     return keel_host_build_wasm_package(handle, input, target, opt_level, output, 1, "", "",
-                                       wasm_debug, kir, "", 1, keep_object, libraries);
+                                       wasm_debug, kir, "", 1, keep_object, libraries, 0);
 }
 
 extern "C" int64_t keel_host_observed_build_ex(int64_t handle, const char* input, const char* kir,
