@@ -170,15 +170,62 @@ fn test_duplicates() {
         .subcommand(Command.new("run").opt(Opt.flag("force").short("f"))), "-f")
 }
 
+fn float_env(key: String) -> Option[String] {
+    return if key == "RATIO" { Some("-2.5") } else { None }
+}
+
+fn expect_float_error(spec: CliCommandSpec, args: []String, env: fn(String) -> Option[String],
+                      kind: CommandErrKind) {
+    match parse_table_test(spec, args, env) {
+        Err(error) => {
+            assert_eq(error.kind, kind)
+            assert_eq(error.arg, "--ratio")
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn test_float_range() {
+    let mut field = CliFieldSpec {
+        name: "ratio", kind: CliFieldKind.Option(OptKind.Float), env: Some("RATIO"),
+        default: Some("1.25"), range: Some(CliRange { min: -2, max: 2 }),
+    }
+    let spec = CliCommandSpec.new("tool").with_fields([field])
+    match parse_table_test(spec, [], empty_env) {
+        Ok(ParseResult.Matched(matches)) => { assert((matches.get_f64("ratio") orelse 0.0) == 1.25) },
+        _ => { assert(false) },
+    }
+    for bound in ["-2", "2"] {
+        match parse_table_test(spec, ["--ratio", bound], float_env) {
+            Ok(ParseResult.Matched(matches)) => { assert_eq(matches.get_str("ratio"), Some(bound)) },
+            _ => { assert(false) },
+        }
+    }
+    expect_float_error(spec, ["--ratio=-2.01"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(spec, ["--ratio=2.01"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(spec, ["--ratio=text"], empty_env, CommandErrKind.InvalidFloat)
+    expect_float_error(spec, [], float_env, CommandErrKind.OutOfRange)
+
+    field.default = Some("2.5")
+    let bad_default = CliCommandSpec.new("tool").with_fields([field])
+    expect_float_error(bad_default, [], empty_env, CommandErrKind.OutOfRange)
+
+    field.range = Some(CliRange { min: 9007199254740993, max: 9223372036854775807 })
+    let large = CliCommandSpec.new("tool").with_fields([field])
+    expect_float_error(large, ["--ratio=9007199254740992"], empty_env, CommandErrKind.OutOfRange)
+    expect_float_error(large, ["--ratio=9223372036854775808"], empty_env, CommandErrKind.OutOfRange)
+}
+
 fn main() {
     let arena = ArenaMgr.create(262144)
     defer arena.destroy()
     with (mem: arena) {
         test_groups()
         test_duplicates()
+        test_float_range()
     }
 }
 
-test "compiled field tables, flattened enum payloads, and duplicate flags" {
+test "compiled field tables, flattened enum payloads, duplicate flags, and numeric ranges" {
     main()
 }

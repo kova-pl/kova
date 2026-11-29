@@ -126,6 +126,21 @@ fn usage_error(kind: CommandErrKind, message: String, arg: String, usage: String
     return error
 }
 
+fn range_error(raw: String, name: String, range: CliRange, usage: String) -> CommandError {
+    return usage_error(CommandErrKind.OutOfRange,
+        "value " ++ raw ++ " for '" ++ name ++ "' must be between " ++
+            fmt_i64(range.min) ++ " and " ++ fmt_i64(range.max), name, usage)
+}
+
+fn float_in_range(number: f64, range: CliRange) -> bool {
+    if !(number >= range.min as f64 && number <= range.max as f64) { return false }
+    // Integer bounds can round in f64. Check the whole part against the exact bounds,
+    // guarding the cast because i64's maximum rounds up to 2^63.
+    if number >= 9223372036854775808.0 { return false }
+    let whole = number as i64
+    return whole >= range.min && whole <= range.max
+}
+
 fn apply_one(mut slots: MatchTable, index: i64, field: CliFieldSpec, raw: String,
              source: ValueSource, usage: String) -> Result[void, CommandError] {
     let kind = field.opt_kind()
@@ -169,21 +184,22 @@ fn apply_one(mut slots: MatchTable, index: i64, field: CliFieldSpec, raw: String
         match field.range {
             Some(range) => {
                 if number < range.min || number > range.max {
-                    return Err(usage_error(CommandErrKind.OutOfRange,
-                        "value " ++ raw ++ " for '" ++ name ++ "' must be between " ++
-                            fmt_i64(range.min) ++ " and " ++ fmt_i64(range.max), name, usage))
+                    return Err(range_error(raw, name, range, usage))
                 }
             },
             None => {},
         }
     }
     if kind == OptKind.Float {
-        match cli_parse_f64(raw) {
-            Some(_) => {},
-            None => {
-                return Err(usage_error(CommandErrKind.InvalidFloat,
-                    "invalid number '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        let number = cli_parse_f64(raw) orelse {
+            return Err(usage_error(CommandErrKind.InvalidFloat,
+                "invalid number '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        }
+        match field.range {
+            Some(range) => {
+                if !float_in_range(number, range) { return Err(range_error(raw, name, range, usage)) }
             },
+            None => {},
         }
     }
     slots.record(index, Some(raw), 1, source)
