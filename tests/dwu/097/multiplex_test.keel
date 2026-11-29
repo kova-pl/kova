@@ -5,7 +5,7 @@ import std.encoding.{u32_encode_be}
 import std.http.h2_connection.{
     H2_CANCEL, H2_DEFAULT_WINDOW, H2_FRAME_WINDOW_UPDATE, H2_PROTOCOL_ERROR,
     H2ConnectionConfig, H2Err, H2Error, H2Role, H2StreamState,
-    destroy_events, encode_frame, h2_out_of_memory,
+    append_frame_header, destroy_events, encode_frame, h2_out_of_memory,
 }
 import std.http.h2_stream.{H2BodyError, H2Multiplexer}
 import std.http.hpack.{HeaderField}
@@ -444,6 +444,58 @@ fn data_oom_keeps_cancel_scoped() -> Result[void, H2BodyError] {
     return Ok(void)
 }
 
+fn end_stream_before_fatal_frame() -> Result[void, H2BodyError] {
+    let client = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Client)))
+    defer client.destroy()
+    let server = try mux_http(H2Multiplexer.create(H2ConnectionConfig.defaults(H2Role.Server)))
+    defer server.destroy()
+    try mux_handshake(client, server)
+    let victim = try mux_open(client, true)
+    try mux_flush(client, server)
+    let payload = try mux_bytes(Bytes.from_str("body"))
+    defer payload.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    try server.send_headers(victim, [HeaderField.new(":status", "200")], false)
+    assert_eq(try server.write(victim, payload, 0, deadline), 4)
+    try server.finish(victim)
+    let wire = try mux_http(server.take_output())
+    defer wire.destroy()
+    append_frame_header(wire, 4, H2_FRAME_WINDOW_UPDATE, 0, 0) catch |error| {
+        return Err(H2BodyError.Connection(error))
+    }
+    let mut zeros = 0
+    while zeros < 4 {
+        wire.push_byte(0 as u8) catch |_| {
+            return Err(H2BodyError.Connection(h2_out_of_memory()))
+        }
+        zeros += 1
+    }
+    match client.feed(wire) {
+        Err(error) => {
+            assert_eq(error.code, H2_PROTOCOL_ERROR)
+            let status = try client.status(victim)
+            assert_msg(status.state == H2StreamState.Closed, "valid END_STREAM retires the stream")
+            assert_msg(
+                status.reset_code == None,
+                "fatal frame does not synthesize STREAM_CLOSED",
+            )
+            let dst = try mux_bytes(Bytes.create())
+            match client.read(victim, dst, 1, deadline) {
+                Err(H2BodyError.Connection(failure)) => {
+                    assert_eq(failure.code, H2_PROTOCOL_ERROR)
+                },
+                _ => assert_msg(false, "fatal frame surfaces as a connection error"),
+            }
+            dst.destroy()
+        },
+        Ok(events) => {
+            destroy_events(events)
+            assert_msg(false, "connection WINDOW_UPDATE with zero increment is fatal")
+        },
+    }
+    return Ok(void)
+}
+
 fn main() -> i32 {
     scoped_open() catch |_| {
         assert_msg(false, "stream opened inside temporary memory scope")
@@ -463,6 +515,10 @@ fn main() -> i32 {
     }
     data_oom_keeps_cancel() catch |_| {
         assert_msg(false, "DATA routing OOM preserves a later CANCEL")
+        return 1
+    }
+    end_stream_before_fatal_frame() catch |_| {
+        assert_msg(false, "valid END_STREAM before a fatal frame")
         return 1
     }
     println("DWU 097 multiplex PASS")
