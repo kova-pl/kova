@@ -52,14 +52,15 @@ working memory, streaming chunk size, and Deflate window:
 | `min_bytes` | Smallest body considered for compression |
 | `max_input_bytes` | Uncompressed body ceiling |
 | `max_output_bytes` | Encoded body ceiling, including gzip or zlib framing |
-| `max_memory_bytes` | Caller-owned source plus encoder input/output buffers |
+| `max_memory_bytes` | Caller-owned source plus encoder input/output buffers, chunk copies, framing, and encoder scratch |
 | `max_chunk_bytes` | Largest write chunk; `0` disables chunk splitting |
 | `max_window_bytes` | Deflate back-reference distance, `0..=32768` |
 
-The caller-owned source String is not part of the middleware allocation, but
-the encoder input copy and both output buffers are accounted for before work
-starts. Limit failures return a typed `CompressError`; they never publish a
-partial encoded body.
+The caller-owned source String is part of the working-memory budget together
+with the encoder input copy, both output buffers, the chunk copy, framing
+bytes, the drain scratch buffer, and the encoder's fixed 32 KiB hash table.
+Peak live allocations are accounted for before work starts. Limit failures
+return a typed `CompressError`; they never publish a partial encoded body.
 
 ## Binary output
 

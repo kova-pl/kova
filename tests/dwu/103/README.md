@@ -16,8 +16,9 @@ The suite covers:
   `Vary: *` preservation.
 - Skip decisions for HEAD, small bodies, 204, 304, compressed media types,
   event streams, and responses that already carry `Content-Encoding`.
-- Input, output, and working-memory quotas; invalid limits; not-acceptable
-  negotiation; and incompressible-body fallback.
+- Input, output, and working-memory quotas including a boundary case where the
+  source fits but peak compression memory does not; invalid limits;
+  not-acceptable negotiation; and incompressible-body fallback.
 - Single-byte and prime-size write chunks, repeated request processing, and
   regular plus `--sanitize=mem` execution.
 
