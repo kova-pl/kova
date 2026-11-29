@@ -17,7 +17,7 @@ import std.http.mw_concurrency.{
 }
 import std.http.{HttpErr, HttpRequest, HttpResponse}
 import std.io.{Reactor}
-import std.sync.{Channel, Completion, Mutex}
+import std.sync.{Channel, Mutex}
 import std.task.{
     TaskMgr,
     TaskScope,
@@ -196,34 +196,49 @@ fn test_returned_permit_during_teardown() -> void {
     }
     let copy = permit
     permit.release()
-    let manager = TaskMgr.isolated(2, 16)
+    let workers = 8
+    let manager = TaskMgr.isolated(workers, 16)
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
     defer scope.destroy()
-    let started = Completion.create()
+    let started = Channel.create(workers)
     defer started.destroy()
-    let destroyed = Completion.create()
+    let destroyed = Mutex[bool].create(false)
     defer destroyed.destroy()
 
-    match scope.spawn(move || {
-        require("copy starts released", copy.is_released())
-        started.complete()
-        let mut attempts = 0
-        while attempts < 256 {
+    let mut worker = 0
+    while worker < workers {
+        match scope.spawn(move || {
+            require("copy starts released", copy.is_released())
+            require("signal teardown worker ready", started.send(1) == Ok(void))
+            let deadline = monotonic_now_ns() + 5000000000
+            while !destroyed.get() {
+                let mut attempts = 0
+                while attempts < 32 {
+                    copy.release()
+                    require("copy stays released during teardown", copy.is_released())
+                    attempts += 1
+                }
+                require(
+                    "teardown completes under continuous permit calls",
+                    monotonic_now_ns() < deadline,
+                )
+            }
             copy.release()
-            require("copy stays released during teardown", copy.is_released())
-            attempts += 1
+            require("copy stays released after concurrent teardown", copy.is_released())
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("spawn permit teardown worker", false) },
         }
-        require("worker observes completed teardown", destroyed.wait() == Ok(void))
-        copy.release()
-        require("copy stays released after concurrent teardown", copy.is_released())
-    }) {
-        Ok(_) => {},
-        Err(_) => { require("spawn permit teardown worker", false) },
+        worker += 1
     }
-    require("permit teardown worker started", started.wait() == Ok(void))
+    let mut ready = 0
+    while ready < workers {
+        require("permit teardown worker started", started.recv() == Ok(1))
+        ready += 1
+    }
     limit.destroy()
-    destroyed.complete()
+    destroyed.set(true)
     require("permit teardown worker joined", scope.join() == 0)
 }
 

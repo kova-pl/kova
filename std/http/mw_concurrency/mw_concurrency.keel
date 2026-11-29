@@ -10,18 +10,28 @@ package std.http.mw_concurrency
 
 import std.collections.{Vec}
 import std.http.{HttpErr, HttpRequest, HttpResponse, HttpServeHandler}
-import std.internal.rt.{ManagedRef}
+import std.internal.rt.{
+    ManagedRef,
+    keel_chunk_mgr_alloc,
+    keel_chunk_mgr_create,
+    keel_chunk_validate,
+}
 import std.sync.{Channel, Mutex, SyncErr}
 
 extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
-extern "c" fn keel_pool_mgr_create(object_size: usize) -> usize
-extern "c" fn keel_pool_mgr_alloc_raw(pool: usize) -> ManagedRef
-extern "c" fn keel_pool_mgr_validate(pool: usize, slot: ManagedRef) -> bool
-extern "c" fn keel_pool_mgr_destroy(pool: usize) -> bool
+extern "c" fn keel_chunk_mgr_dispose(arena: usize) -> void
 extern "c" fn keel_borrow_read_begin_ref(reference: ManagedRef) -> bool
 extern "c" fn keel_borrow_read_end(address: usize) -> void
+@no_suspend extern "c" fn keel_atomic_i64_load(word: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_store(word: usize, value: i64, order: i32) -> void
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(word: usize, delta: i64, order: i32) -> i64
 extern "c" fn keel_coro_yield() -> void
+
+// Memory orders from keel_mem_order_t.
+const LIVENESS_RELAXED: i32 = 0
+const LIVENESS_ACQUIRE: i32 = 1
+const LIVENESS_RELEASE: i32 = 2
 
 pub enum ConcurrencyRejection {
     Saturated,
@@ -136,50 +146,81 @@ fn leave_internal_shield(previous_deadline_ns: u64) -> void {
     unsafe { keel_cancel_shield_leave(previous_deadline_ns) }
 }
 
-// The runtime checks the slot generation in its chunk registry before
-// borrowing. A successful borrow keeps teardown from reclaiming the limiter
-// state until the permit operation finishes.
+// The admission word stores the closed bit and an issued count in units of
+// two. Closing snapshots the issued count. Later attempts see the closed bit
+// and leave that snapshot and the completed count alone.
+// A generation-checked arena borrow protects the words during admission. The
+// owner keeps its own borrow until the completed count reaches the snapshot.
+const LIVENESS_CLOSED: i64 = 1
+const LIVENESS_PIN: i64 = 2
+
 struct LimiterLiveness {
-    pool: usize,
+    arena: usize,
     slot: ManagedRef,
 }
 
 impl LimiterLiveness {
     fn create() -> Result[LimiterLiveness, ConcurrencyInitError] {
-        let pool = unsafe { keel_pool_mgr_create(1) }
-        if pool == 0 {
+        let arena = unsafe { keel_chunk_mgr_create(0) }
+        if arena == 0 {
             return Err(ConcurrencyInitError.AllocationFailed)
         }
-        errdefer { let _ = unsafe { keel_pool_mgr_destroy(pool) } }
-        let slot = unsafe { keel_pool_mgr_alloc_raw(pool) }
-        if slot.address == 0 {
+        errdefer { unsafe { keel_chunk_mgr_dispose(arena) } }
+        let slot = unsafe { keel_chunk_mgr_alloc(arena, (2 * sizeof[i64]()) as usize) }
+        if !unsafe { keel_borrow_read_begin_ref(slot) } {
             return Err(ConcurrencyInitError.AllocationFailed)
         }
-        return Ok(LimiterLiveness { pool: pool, slot: slot })
+        let liveness = LimiterLiveness { arena: arena, slot: slot }
+        unsafe {
+            keel_atomic_i64_store(slot.address, 0, LIVENESS_RELAXED)
+            keel_atomic_i64_store(liveness.completed_word(), 0, LIVENESS_RELAXED)
+        }
+        return Ok(liveness)
+    }
+
+    @no_suspend fn completed_word(self) -> usize {
+        return self.slot.address + sizeof[i64]() as usize
     }
 
     fn try_pin(self) -> bool {
         while !unsafe { keel_borrow_read_begin_ref(self.slot) } {
-            // The registry treats the pool address as an identity and also
-            // checks the generation. A live slot may be at its reader limit.
-            if !unsafe { keel_pool_mgr_validate(self.pool, self.slot) } {
+            // The owner's borrow keeps the runtime's reader storage alive.
+            // A valid slot can still be at the runtime's reader limit.
+            if !unsafe { keel_chunk_validate(self.slot) } {
                 return false
             }
             unsafe { keel_coro_yield() }
         }
-        return true
+        defer { unsafe { keel_borrow_read_end(self.slot.address) } }
+        let previous = unsafe { keel_atomic_i64_fetch_add(
+            self.slot.address,
+            LIVENESS_PIN,
+            LIVENESS_RELAXED,
+        ) }
+        return (previous & LIVENESS_CLOSED) == 0
     }
 
     fn unpin(self) -> void {
-        unsafe { keel_borrow_read_end(self.slot.address) }
+        let _ = unsafe { keel_atomic_i64_fetch_add(
+            self.completed_word(),
+            LIVENESS_PIN,
+            LIVENESS_RELEASE,
+        ) }
     }
 
     fn destroy(self) -> void {
-        // Destruction invalidates the slot atomically with respect to new
-        // borrows and succeeds only once all existing borrows have ended.
-        while !unsafe { keel_pool_mgr_destroy(self.pool) } {
+        // Close the gate before retiring the arena so even a copy that
+        // already borrowed the word cannot extend the drain.
+        let issued = unsafe { keel_atomic_i64_fetch_add(
+            self.slot.address,
+            LIVENESS_CLOSED,
+            LIVENESS_RELAXED,
+        ) }
+        unsafe { keel_chunk_mgr_dispose(self.arena) }
+        while unsafe { keel_atomic_i64_load(self.completed_word(), LIVENESS_ACQUIRE) } != issued {
             unsafe { keel_coro_yield() }
         }
+        unsafe { keel_borrow_read_end(self.slot.address) }
     }
 }
 
