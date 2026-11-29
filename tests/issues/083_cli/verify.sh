@@ -54,13 +54,14 @@ app="$scratch/bin/issue83-cli"
 "$keelc" build "$fixtures/completion.keel" -Oz -o "$app"
 candidates=$'packages/api v2\npackages/api-tests\n'
 "$app" completion bash > "$scratch/completion.bash"
-expect_output "$candidates" bash --noprofile --norc -c '
+expect_output $'packages/api\\ v2\npackages/api-tests\n' bash --noprofile --norc -c '
     source "$1"
     COMP_WORDS=("$2" s --package packages/api)
     COMP_CWORD=3
-    _issue83_cli_completions
+    _issue83_cli_completions "$2" packages/api --package
     printf "%s\n" "${COMPREPLY[@]}"
 ' bash "$scratch/completion.bash" "$app"
+python3 "$fixtures/verify_bash.py" "$BASH" "$scratch/completion.bash" "$app"
 
 if command -v zsh > /dev/null; then
     "$app" completion zsh > "$scratch/completion.zsh"
