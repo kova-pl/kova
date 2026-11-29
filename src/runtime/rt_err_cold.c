@@ -350,6 +350,8 @@ static cold_err_branch_t* cold_err_copy_branch(cold_err_packet_t* packet, const 
         *copy = *frame;
     }
     branch->view.last_leaf = copy;
+    copy->next = NULL;
+    copy->step = 0;
     return branch;
 }
 
@@ -385,17 +387,20 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
         cold_err_view_t* child = cold_err_view(children[i]);
         cold_err_packet_t* source = child->packet;
         if (!source->blocks) continue;
-        if (source->aggregate_seen) {
-            cold_err_branch_t* copy = cold_err_copy_branch(packet, child);
-            if (!copy) break;
-            *next_copy = copy;
-            next_copy = &copy->next;
-        } else {
+        if (!source->aggregate_seen) {
             if (source->pins > INT64_MAX - pins) {
                 failure = "cold error pin count overflow";
                 break;
             }
             pins += source->pins;
+        }
+        // An existing successor may be inside another guarded view. Fork the
+        // frame links before attaching this branch to a different sibling.
+        if (source->aggregate_seen || child->last_leaf->next) {
+            cold_err_branch_t* copy = cold_err_copy_branch(packet, child);
+            if (!copy) break;
+            *next_copy = copy;
+            next_copy = &copy->next;
         }
         source->aggregate_seen = true;
     }
@@ -413,6 +418,7 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
         cold_err_view_t* child = cold_err_view(children[i]);
         cold_err_packet_t* source = child->packet;
         if (!source->aggregate_seen) continue;
+        bool use_copy = !source->blocks || child->last_leaf->next;
         if (source->blocks) {
             packet->tail->next = source->blocks;
             packet->tail = source->tail;
@@ -420,7 +426,8 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
             source->owner = packet;
             source->pins = 0;
             ++moved;
-        } else {
+        }
+        if (use_copy) {
             child = &copies->view;
             copies = copies->next;
         }
