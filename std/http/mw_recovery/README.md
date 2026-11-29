@@ -9,6 +9,8 @@
 - a panic or trap is isolated and converted into a fixed
   `500 Internal Server Error` response;
 - cancellation returns `Canceled(reason)` and never becomes a 500 response.
+  This includes cancellation raised by the reporter while handling an isolated
+  fault.
 
 The report carries the request method and path plus a flattened,
 `std.err`-independent view of the trap: `RecoveryFaultKind`, message, PC
@@ -41,4 +43,6 @@ match outcome {
 ```
 
 The reporter runs inside its own clean trap boundary. A reporter failure is
-discarded and does not replace the safe recovery response.
+discarded and does not replace the safe recovery response. Cancellation is
+sampled after the reporter returns, so a reporter that cancels the caller
+token still produces `Canceled(reason)` rather than a 500.
