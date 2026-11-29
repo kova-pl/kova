@@ -21,6 +21,7 @@ import std.task.{
     TaskMgr,
     TaskScope,
     cancel_current,
+    is_canceled,
     monotonic_now_ns,
     with_cancel_shield,
 }
@@ -305,6 +306,45 @@ fn test_expired_outer_shield_returns_permit() -> void {
             require("expired-shield capacity is reusable", false)
         },
     }
+}
+
+fn test_canceled_constructor() -> void {
+    let manager = TaskMgr.isolated(1, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 30000000000)
+    defer scope.destroy()
+
+    match scope.spawn(move || {
+        cancel_current()
+        require("constructor task is canceled before seeding", is_canceled())
+        let bytes = unsafe { keel_rt_audit_live_bytes() }
+        let handles = unsafe { keel_rt_audit_live_handles() }
+        let limit = ConcurrencyLimit.create(2)
+        require("constructor preserves task cancellation", is_canceled())
+        let first = limit.try_acquire()
+        let second = limit.try_acquire()
+        require("canceled constructor seeded every slot", limit.active_count() == 2)
+        match first {
+            Some(permit) => { permit.release() },
+            None => { require("first seeded permit", false) },
+        }
+        match second {
+            Some(permit) => { permit.release() },
+            None => { require("second seeded permit", false) },
+        }
+        limit.destroy()
+        require("canceled constructor frees bytes", unsafe { keel_rt_audit_live_bytes() } == bytes)
+        require(
+            "canceled constructor frees handles",
+            unsafe { keel_rt_audit_live_handles() } == handles,
+        )
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            require("spawn canceled constructor worker", false)
+        },
+    }
+    require("canceled constructor worker joined", scope.join() == 0)
 }
 
 fn test_concurrent_saturation() -> void {
@@ -701,6 +741,7 @@ fn main() -> i64 {
     test_http_success_error_and_rejection()
     test_repeated_admissions_do_not_leak_release_state()
     test_expired_outer_shield_returns_permit()
+    test_canceled_constructor()
     test_concurrent_saturation()
     test_backpressure_releases_capacity()
     test_http_waiting_policy()

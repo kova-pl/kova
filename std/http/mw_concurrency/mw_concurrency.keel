@@ -161,14 +161,12 @@ impl ConcurrencyLimit {
     // Non-positive limits are normalized to one, matching the existing task
     // limiter's admission behavior.
     pub fn create(max_concurrent: i64) -> ConcurrencyLimit {
+        // Seeding fills a private buffer without waiting for another task.
+        let previous = enter_internal_shield()
+        defer leave_internal_shield(previous)
         let limit = if max_concurrent > 0 { max_concurrent } else { 1 }
         let permits = Channel.create(limit)
-        let release_words = Vec[i64].with_capacity(limit * 2)
-        let mut release_word = 0
-        while release_word < limit * 2 {
-            release_words.push(0)
-            release_word += 1
-        }
+        errdefer permits.destroy()
         let mut slot = 0
         while slot < limit {
             match permits.send(slot) {
@@ -179,16 +177,25 @@ impl ConcurrencyLimit {
             }
             slot += 1
         }
+        let release_words = Vec[i64].with_capacity(limit * 2)
+        errdefer release_words.destroy()
+        let mut release_word = 0
+        while release_word < limit * 2 {
+            release_words.push(0)
+            release_word += 1
+        }
+        let stats = Mutex[ConcurrencyStats].create(ConcurrencyStats {
+            active: 0,
+            waiters: 0,
+            admitted: 0,
+            rejected: 0,
+            canceled: 0,
+        })
+        errdefer stats.destroy()
         return ConcurrencyLimit {
             limit: limit,
             permits: permits,
-            stats: Mutex[ConcurrencyStats].create(ConcurrencyStats {
-                active: 0,
-                waiters: 0,
-                admitted: 0,
-                rejected: 0,
-                canceled: 0,
-            }),
+            stats: stats,
             release_state: Mutex[Vec[i64]].create(release_words),
         }
     }
