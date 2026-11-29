@@ -2525,7 +2525,9 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
     write_state_cell(st.inline_mode, 1)
     let capture = begin_capture(st)
     let guard = if source == target { register_resource_cleanup(st, pos, target, original, "") } else { "" }
+    let previous_guards = track_cold_error_guard(st, guard, original)
     let mut enriched = parse_method_call_with_type_parameter(st, target, converted, true, -1, source != target)
+    write_state_cell(st.cold_error_guards, previous_guards)
     if guard != "" {
         // The enriched view owns the same packet after the call succeeds.
         enriched = temporary_value(st, target, enriched)
@@ -3620,7 +3622,9 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
             let input = if can_widen_error(st, target, err) { operand } else {
                 convert_try_result(st, pos, ty, target, operand)
             }
-            result = "(try " ++ cleanup_exit_value(st, 0, get_last_ty(st), input) ++ ")"
+            let input_ty = get_last_ty(st)
+            result = "(try " ++ cleanup_exit_value(st, 0, input_ty,
+                preserve_returning_cold_error(st, input_ty, input)) ++ ")"
         }
         set_last_ty(st, type_component(st, ty, 0))
         flow_value_use(st, operand_pos, operand, ty, 9)
@@ -5333,7 +5337,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 }
                 let result = if inferring { actual } else { ret_ty }
                 cleanup_reason = cleanup_result_reason(st, result, coerced)
-                emit_stmt(st, "RET", "ret", " " ++ cleanup_exit_value(st, 0, result, coerced))
+                emit_stmt(st, "RET", "ret", " " ++ cleanup_exit_value(st, 0, result,
+                    preserve_returning_cold_error(st, result, coerced)))
             } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
@@ -9181,7 +9186,7 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
     let reason = cleanup_result_reason(st, result.ty, value)
-    value = cleanup_exit_value(st, result.defers, result.ty, value)
+    value = cleanup_exit_value(st, result.defers, result.ty, preserve_returning_cold_error(st, result.ty, value))
     flow_activation_exit(st, state, result, pos, reason)
     if result.ty == TY_VOID && !empty {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
@@ -9241,6 +9246,7 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
         if !assignable(st, expected, err_ty) {
             input = convert_try_result(st, pos, ty, expected, operand)
         }
+        input = preserve_returning_cold_error(st, get_last_ty(st), input)
         let err = type_component(st, get_last_ty(st), 1)
         let name = if err == TY_VOID { "_" } else { new_temporary(st) }
         let value = if err == TY_VOID { "(void)" } else { "(var " ++ name ++ ")" }

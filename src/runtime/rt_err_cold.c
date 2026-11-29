@@ -154,6 +154,10 @@ static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
 }
 
+KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right) {
+    return left && right && cold_err_view(left)->packet == cold_err_view(right)->packet;
+}
+
 static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     cold_err_block_t* block = cold_err_alloc_block(size);
     if (!block) return NULL;

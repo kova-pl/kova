@@ -148,6 +148,54 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
     flow_defer_finish(st, flow_defer_start(st))
 }
 
+fn track_cold_error_guard(st: CompilerState, record: String, original: String) -> i64 {
+    let previous = read_state_cell(st.cold_error_guards)
+    if record == "" { return previous }
+    let names = svec_new()
+    let _record = svec_push(names, record)
+    let _original = svec_push(names, original)
+    let guard = ivec_new()
+    let _previous = ivec_push(guard, previous)
+    let _function = ivec_push(guard, read_state_cell(st.move_flow))
+    let _activation = ivec_push(guard, read_state_cell(st.island_return))
+    let _closure = ivec_push(guard, read_state_cell(st.closure_captures))
+    let _names = ivec_push(guard, names)
+    write_state_cell(st.cold_error_guards, guard)
+    return previous
+}
+
+// The error payload is evaluated before cleanup runs. An outgoing view of
+// the same packet takes ownership from the pending enrichment guard.
+fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> String {
+    let mut guard = read_state_cell(st.cold_error_guards)
+    if guard == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
+    let err = type_component(st, ty, 1)
+    if !declaration_in_package(st, err, "std.err", "AnyError") { return value }
+    let same_packet = lookup_fn(st, method_name(st, err, "__shares_packet"))
+    if same_packet < 0 { return value }
+    let returned = new_temporary(st)
+    let checks = buf_new()
+    while guard != 0 {
+        if ivec_get(guard, 1) == read_state_cell(st.move_flow) &&
+            ivec_get(guard, 2) == read_state_cell(st.island_return) &&
+            ivec_get(guard, 3) == read_state_cell(st.closure_captures) {
+            let names = ivec_get(guard, 4)
+            let same = container_call(st, same_packet, svec_get(names, 1), " (var " ++ returned ++ ")")
+            buf_push_str(checks, " (if " ++ same ++ " (block (expr (call keel_cleanup_disarm (var " ++
+                svec_get(names, 0) ++ ")))))")
+        }
+        guard = ivec_get(guard, 0)
+    }
+    let disarm = buf_as_str(checks)
+    if disarm == "" { return value }
+    let saved = new_temporary(st)
+    let kir = ty_to_kir(st, ty)
+    let local = "(var " ++ saved ++ ")"
+    return "(with_expr " ++ kir ++ " none (block (let " ++ saved ++ " " ++ kir ++ " " ++ value ++ ")" ++
+        " (expr (match_expr bool " ++ local ++ " (arm err:" ++ returned ++ ":" ++ ty_to_kir(st, err) ++
+        " (block" ++ disarm ++ " (tail (bool 1)))) (default (bool 0)))) (tail " ++ local ++ ")))"
+}
+
 fn cleanup_error_name(cleanup: i64) -> String {
     return "$cleanup.error." ++ i64_text(ivec_get(cleanup, 0))
 }

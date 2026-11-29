@@ -98,6 +98,7 @@ keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const
 keel_cold_err_t keel_cold_err_aggregate(const char* code, const char* msg, uint32_t site_id,
                                        const keel_cold_err_t* children, size_t count);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
+bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right);
 const char* keel_cold_err_code(keel_cold_err_t h);
 const char* keel_cold_err_message(keel_cold_err_t h);
 const char* keel_cold_err_root_code(keel_cold_err_t h);
