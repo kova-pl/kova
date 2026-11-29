@@ -1,0 +1,109 @@
+//! Atomic publication of immutable frozen-island snapshots.
+
+package std.mem
+
+import std.mem.{FrozenIsland, MutIsland, __alloc_state, __free_state}
+import std.sync.{CoMutex}
+
+// These C functions take pointers to naturally aligned native i64 words.
+// The state allocation ABI represents their addresses as machine words.
+@no_suspend extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+@no_suspend extern "c" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+@no_suspend extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+extern "c" fn keel_coro_yield() -> void
+
+const SWAP_SEQ_CST: i32 = 4
+const SWAP_ROOT_BUDGET: i64 = 65536
+
+// Copies share the cell. Destroy it once after all loads and swaps finish.
+// load() copies a root whose fields must be independently shareable.
+// Use load_frozen() to keep an island alive across a later swap.
+pub struct SwapBox[T] {
+    words: i64,
+    writers: CoMutex,
+}
+
+impl[T] SwapBox[T] {
+    pub fn create(initial: T) -> SwapBox[T] {
+        let island = MutIsland[T].create(SWAP_ROOT_BUDGET + sizeof[T](), initial)
+        return SwapBox[T].from_frozen(island.freeze())
+    }
+
+    pub fn from_frozen(move initial: FrozenIsland[T]) -> SwapBox[T] {
+        let words = __alloc_state(16)
+        assert_msg(words != 0, "could not allocate SwapBox")
+        let snapshot = swap_snapshot_allocate[T](move initial)
+        unsafe {
+            keel_atomic_i64_store(words as usize, snapshot, SWAP_SEQ_CST)
+            keel_atomic_i64_store((words + 8) as usize, 0, SWAP_SEQ_CST)
+        }
+        return SwapBox[T] { words: words, writers: CoMutex.create() }
+    }
+
+    @no_suspend fn pin(self) -> i64 {
+        // Participation is published before reading the pointer. A writer
+        // that sees zero after publishing cannot race a load of its old pointer.
+        unsafe { keel_atomic_i64_fetch_add((self.words + 8) as usize, 1, SWAP_SEQ_CST) }
+        return unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
+    }
+
+    @no_suspend fn unpin(self) -> void {
+        unsafe { keel_atomic_i64_fetch_add((self.words + 8) as usize, -1, SWAP_SEQ_CST) }
+    }
+
+    pub fn load(self) -> T {
+        let snapshot = self.pin()
+        defer self.unpin()
+        let island = unsafe { ptr_load[*mut void](snapshot, 0) }
+        let root = unsafe { keel_island_get_root(island) as *mut T }
+        return unsafe { *root }
+    }
+
+    // Owning read. Release the returned island when finished with it.
+    pub fn load_frozen(self) -> FrozenIsland[T] {
+        let snapshot = self.pin()
+        defer self.unpin()
+        let island = unsafe { ptr_load[*mut void](snapshot, 0) }
+        return FrozenIsland[T] { handle: unsafe { keel_island_retain_frozen(island) } }
+    }
+
+    pub fn swap(self, next: T) -> T {
+        let island = MutIsland[T].create(SWAP_ROOT_BUDGET + sizeof[T](), next)
+        let previous = self.swap_frozen(island.freeze())
+        defer previous.destroy()
+        return previous.root()
+    }
+
+    // Publish immediately, then wait for reader quiescence before transferring
+    // ownership of the retired island. Readers never wait on writers or peers.
+    pub fn swap_frozen(self, move next: FrozenIsland[T]) -> FrozenIsland[T] {
+        let snapshot = swap_snapshot_allocate[T](move next)
+        self.writers.lock()
+        defer self.writers.unlock()
+        let previous = unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
+        unsafe { keel_atomic_i64_store(self.words as usize, snapshot, SWAP_SEQ_CST) }
+        while unsafe { keel_atomic_i64_load((self.words + 8) as usize, SWAP_SEQ_CST) } != 0 {
+            unsafe { keel_coro_yield() }
+        }
+        let island = unsafe { ptr_load[*mut void](previous, 0) }
+        __free_state(previous)
+        return FrozenIsland[T] { handle: island }
+    }
+
+    pub fn destroy(self) -> void {
+        let previous = unsafe { keel_atomic_i64_load(self.words as usize, SWAP_SEQ_CST) }
+        let island = unsafe { ptr_load[*mut void](previous, 0) }
+        unsafe { keel_island_release_frozen(island) }
+        __free_state(previous)
+        __free_state(self.words)
+        self.writers.destroy()
+    }
+}
+
+fn swap_snapshot_allocate[T](move island: FrozenIsland[T]) -> i64 {
+    let snapshot = __alloc_state(sizeof[FrozenIsland[T]]())
+    assert_msg(snapshot != 0, "could not allocate a SwapBox snapshot")
+    let FrozenIsland { handle: handle } = move island
+    unsafe { ptr_store[*mut void](snapshot, 0, handle) }
+    return snapshot
+}
