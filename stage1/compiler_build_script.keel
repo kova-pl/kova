@@ -612,13 +612,66 @@ fn compiler_script_prerequisites(script: CompilerBuildScript, target: i64, skip:
     return ""
 }
 
+struct CompilerGeneratedInputs {
+    root: String = "",
+    error: String = "",
+}
+
+fn compiler_script_generated_inputs(script: CompilerBuildScript, cache: String) -> CompilerGeneratedInputs {
+    let files = svec_new()
+    let digests = svec_new()
+    let key = buf_new()
+    compiler_native_key_part(key, script.root)
+    let mut i = 0
+    while i < script.steps.len() {
+        let step = script.steps.get(i) orelse { return CompilerGeneratedInputs { error: "missing generated step" } }
+        i += 1
+        if ivec_get(step.done, 0) == 0 { continue }
+        let mut j = 0
+        while j < svec_len(step.generated) {
+            let relative = svec_get(step.generated, j)
+            let path = build_path(script.scratch, relative)
+            let data = build_read_file(path, BUILD_CACHE_MAX_FILE)
+            if data == 0 { return CompilerGeneratedInputs { error: "cannot read " ++ path } }
+            let digest = build_blake3(data)
+            build_bytes_drop(data)
+            let _file = svec_push(files, relative)
+            let _digest = svec_push(digests, digest)
+            compiler_native_key_part(key, relative)
+            compiler_native_key_part(key, digest)
+            j += 1
+        }
+    }
+    let root = build_path(cache, "generated/" ++ build_blake3_text(buf_as_str(key)))
+    i = 0
+    while i < svec_len(files) {
+        let relative = svec_get(files, i)
+        let from = build_path(script.scratch, relative)
+        let to = build_path(root, relative)
+        let data = build_read_file(from, BUILD_CACHE_MAX_FILE)
+        if data == 0 { return CompilerGeneratedInputs { error: "cannot read " ++ from } }
+        let digest = svec_get(digests, i)
+        let error = if build_blake3(data) == digest { build_publish_cas(to, data, digest) }
+            else { "generated input changed while staging " ++ from }
+        build_bytes_drop(data)
+        if error != "" { return CompilerGeneratedInputs { error: error } }
+        i += 1
+    }
+    return CompilerGeneratedInputs { root: root }
+}
+
 fn compiler_script_native(script: CompilerBuildScript, id: i64, cache: String, inputs: CompilerNativeInputs) -> String {
     let step = script.steps.get(id) orelse { return "missing native build step" }
     let includes = svec_new()
+    let mut generated = CompilerGeneratedInputs {}
     let mut i = 0
     while i < step.includes.len() {
         let path = step.includes.get(i) orelse { return "missing native include path" }
-        let _include = svec_push(includes, compiler_build_path(script, path))
+        if path.producer >= 0 && generated.root == "" {
+            generated = compiler_script_generated_inputs(script, cache)
+            if generated.error != "" { return generated.error }
+        }
+        let _include = svec_push(includes, build_path(if path.producer < 0 { script.root } else { generated.root }, path.path))
         i += 1
     }
     i = 0
@@ -637,19 +690,11 @@ fn compiler_script_native(script: CompilerBuildScript, id: i64, cache: String, i
     i = 0
     while i < step.native_sources.len() {
         let path = step.native_sources.get(i) orelse { return "missing native source path" }
-        let mut absolute = compiler_build_path(script, path)
-        if path.producer >= 0 {
-            // Preserve the preprocessor's source path when a generator
-            // produces the same file on a subsequent build.
-            let content = build_read_file(absolute, BUILD_CACHE_MAX_FILE)
-            if content == 0 { return "cannot read " ++ absolute }
-            let digest = build_blake3(content)
-            let stable = build_path(cache, "generated/" ++ digest ++ "/" ++ path.path)
-            let error = build_publish_cas(stable, content, digest)
-            build_bytes_drop(content)
-            if error != "" { return error }
-            absolute = stable
+        if path.producer >= 0 && generated.root == "" {
+            generated = compiler_script_generated_inputs(script, cache)
+            if generated.error != "" { return generated.error }
         }
+        let absolute = build_path(if path.producer < 0 { script.root } else { generated.root }, path.path)
         let flags = ivec_get(step.native_flags, i)
         let error = compiler_native_object(inputs, absolute, flags, includes, script.root, cache, scratch)
         if error != "" { return error }
