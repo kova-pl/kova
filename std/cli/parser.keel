@@ -129,7 +129,55 @@ fn parse_short(scope: CliScope, slots: MatchTable, args: Vec[String], index: i64
     return Ok(ShortResult.Consumed(1))
 }
 
-fn merge_child_options(scope: CliScope, mut slots: MatchTable, child: MatchTable,
+fn option_source_rank(source: Option[ValueSource]) -> i64 {
+    match source {
+        Some(ValueSource.CliArg) => { return 3 },
+        Some(ValueSource.Cli) => { return 3 },
+        Some(ValueSource.Env) => { return 2 },
+        Some(ValueSource.Default) => { return 1 },
+        _ => { return 0 },
+    }
+}
+
+fn best_descendant_option(matches: Matches, name: String) -> Option[MatchSlot] {
+    let mut best: Option[MatchSlot] = None
+    let mut index = 0
+    while index < matches.slots.len {
+        let slot = matches.slots.data[index]
+        if slot.kind == MatchKind.NamedOption && slot.name == name && slot.count > 0 {
+            match best {
+                Some(current) => {
+                    if option_source_rank(slot.source) > option_source_rank(current.source) {
+                        best = Some(slot)
+                    }
+                },
+                None => { best = Some(slot) },
+            }
+        }
+        index += 1
+    }
+    match matches.sub {
+        Some(node) => {
+            match best_descendant_option(node.value, name) {
+                Some(candidate) => {
+                    match best {
+                        Some(current) => {
+                            if option_source_rank(candidate.source) > option_source_rank(current.source) {
+                                best = Some(candidate)
+                            }
+                        },
+                        None => { best = Some(candidate) },
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return best
+}
+
+fn merge_child_options(scope: CliScope, mut slots: MatchTable, child: Matches,
                        child_fields: i64, usage: String) -> Result[MatchTable, CommandError] {
     // CliScope.child lays out this scope's globals in slot order after the child's own fields.
     let mut inherited = child_fields
@@ -137,7 +185,7 @@ fn merge_child_options(scope: CliScope, mut slots: MatchTable, child: MatchTable
     while index < scope.field_count() {
         let field = scope.field(index)
         if field.global {
-            let slot = child.data[inherited]
+            let slot = child.slots.data[inherited]
             if slot.count > 0 {
                 let mut current = slots.data[index]
                 try ensure_not_duplicate(current, field, usage)
@@ -149,15 +197,18 @@ fn merge_child_options(scope: CliScope, mut slots: MatchTable, child: MatchTable
     }
     // Preserve named lookups for descendant options with no populated slot in this scope.
     index = 0
-    while index < child.len {
+    while index < child.slots.len {
         if index == child_fields { index = inherited }
-        if index == child.len { break }
-        let slot = child.data[index]
+        if index == child.slots.len { break }
+        let slot = child.slots.data[index]
         if slot.kind == MatchKind.NamedOption && slot.count > 0 {
             let existing = slots.index_of(slot.name, MatchKind.NamedOption)
-            if existing < 0 || slots.data[existing].count == 0 {
-                slots = slots.push(slot)
+            if existing >= 0 && slots.data[existing].count > 0 {
+                index += 1
+                continue
             }
+            let winner = best_descendant_option(child, slot.name) orelse slot
+            slots = slots.push(winner)
         }
         index += 1
     }
@@ -222,7 +273,7 @@ fn parse_level(scope: CliScope, args: Vec[String], start: i64,
                 }
                 let mut slot = MatchSlot.empty(sub.name, MatchKind.Subcommand)
                 slots = slots.push(slot.record(Some(sub.name), 1, ValueSource.Subcommand))
-                slots = try merge_child_options(scope, slots, child.slots, sub.fields.len, usage)
+                slots = try merge_child_options(scope, slots, child, sub.fields.len, usage)
                 sub_index = Some(selected)
                 sub_name = sub.name
                 sub_path = if child.sub_path == "" { sub.name } else { sub.name ++ " " ++ child.sub_path }
