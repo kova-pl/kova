@@ -16,7 +16,7 @@ import std.internal.rt.{
     keel_chunk_mgr_create,
     keel_chunk_validate,
 }
-import std.sync.{Channel, Mutex, SyncErr}
+import std.sync.{CoMutex, SyncErr}
 
 extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
@@ -27,11 +27,134 @@ extern "c" fn keel_borrow_read_end(address: usize) -> void
 @no_suspend extern "c" fn keel_atomic_i64_store(word: usize, value: i64, order: i32) -> void
 @no_suspend extern "c" fn keel_atomic_i64_fetch_add(word: usize, delta: i64, order: i32) -> i64
 extern "c" fn keel_coro_yield() -> void
+extern "c" fn keel_vthread_chan_create(capacity: i64) -> i64
+extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_vthread_slot_create() -> i64
+extern "c" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "c" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "c" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "c" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_sync_chan_destroy(channel: i64) -> void
 
 // Memory orders from keel_mem_order_t.
 const LIVENESS_RELAXED: i32 = 0
 const LIVENESS_ACQUIRE: i32 = 1
 const LIVENESS_RELEASE: i32 = 2
+
+fn channel_wait_error(status: i64) -> SyncErr {
+    // KEEL_SYNC_WAIT_* in rt_sync.h.
+    return match status {
+        2 => SyncErr.Canceled,
+        3 => SyncErr.TimedOut,
+        4 => SyncErr.Closed,
+        _ => SyncErr.Other,
+    }
+}
+
+fn channel_send_result(status: i64) -> Result[void, SyncErr] {
+    if status == 1 {
+        return Ok(void)
+    }
+    return Err(channel_wait_error(status))
+}
+
+// `std.sync.Channel.create` traps when the runtime returns a null handle.
+// The limiter owns this channel for its whole lifetime, so a local wrapper can
+// report allocation failure without changing the shared channel API.
+struct PermitChannel {
+    handle: i64,
+}
+
+impl PermitChannel {
+    fn try_create(capacity: i64) -> Option[PermitChannel] {
+        let handle = unsafe { keel_vthread_chan_create(capacity) }
+        if handle == 0 {
+            return None
+        }
+        return Some(PermitChannel { handle: handle })
+    }
+
+    fn send(self, value: i64) -> Result[void, SyncErr] {
+        return channel_send_result(unsafe { keel_sync_chan_send(self.handle, value) })
+    }
+
+    fn recv(self) -> Result[i64, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        if slot == 0 {
+            return Err(SyncErr.Other)
+        }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
+        if status == 1 {
+            return Ok(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return Err(channel_wait_error(status))
+    }
+
+    fn try_recv(self) -> Option[i64] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        if slot == 0 {
+            return None
+        }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
+            return Some(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return None
+    }
+
+    fn destroy(self) -> void {
+        unsafe { keel_sync_chan_destroy(self.handle) }
+    }
+}
+
+// `std.sync.Mutex.create` traps when its gate or cell allocation fails. Keep
+// the same shared-cell contract with a fallible gate and owned vector.
+struct FallibleMutex[T] {
+    gate: CoMutex,
+    cell: Vec[T],
+}
+
+impl[T] FallibleMutex[T] {
+    fn try_create(initial: T) -> Option[FallibleMutex[T]] {
+        let gate = CoMutex.try_create() orelse {
+            return None
+        }
+        let cell = Vec[T].try_owned_with_capacity(1) orelse {
+            gate.destroy()
+            return None
+        }
+        cell.push(initial)
+        return Some(FallibleMutex[T] { gate: gate, cell: cell })
+    }
+
+    fn get(self) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.cell.index_get(0)
+    }
+
+    fn update(self, change: fn(T) -> T) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let next = change(self.cell.index_get(0))
+        let _ = self.cell.set(0, next)
+        return next
+    }
+
+    fn with_lock[R](self, action: fn(T) -> R) -> R {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return action(self.cell.index_get(0))
+    }
+
+    fn destroy(self) -> void {
+        let gate = self.gate
+        let cell = self.cell
+        gate.destroy()
+        cell.destroy()
+    }
+}
 
 pub enum ConcurrencyRejection {
     Saturated,
@@ -228,9 +351,9 @@ impl LimiterLiveness {
 // the limiter, finish all acquisitions and return every active permit.
 pub struct ConcurrencyLimit {
     limit: i64,
-    permits: Channel,
-    stats: Mutex[ConcurrencyStats],
-    release_state: Mutex[Vec[i64]],
+    permits: PermitChannel,
+    stats: FallibleMutex[ConcurrencyStats],
+    release_state: FallibleMutex[Vec[i64]],
     liveness: LimiterLiveness,
 }
 
@@ -281,12 +404,14 @@ impl ConcurrencyLimit {
         let word_count = limit.checked_mul(2) orelse {
             return Err(ConcurrencyInitError.CapacityOverflow)
         }
+        let permits = PermitChannel.try_create(limit) orelse {
+            return Err(ConcurrencyInitError.AllocationFailed)
+        }
+        errdefer permits.destroy()
         let release_words = Vec[i64].try_owned_with_capacity(word_count) orelse {
             return Err(ConcurrencyInitError.AllocationFailed)
         }
         errdefer release_words.destroy()
-        let permits = Channel.create(limit)
-        errdefer permits.destroy()
         let mut slot = 0
         while slot < limit {
             match permits.send(slot) {
@@ -300,21 +425,26 @@ impl ConcurrencyLimit {
             release_words.push(0)
             release_word += 1
         }
-        let stats = Mutex[ConcurrencyStats].create(ConcurrencyStats {
+        let stats = FallibleMutex[ConcurrencyStats].try_create(ConcurrencyStats {
             active: 0,
             waiters: 0,
             admitted: 0,
             rejected: 0,
             canceled: 0,
-        })
+        }) orelse {
+            return Err(ConcurrencyInitError.AllocationFailed)
+        }
         errdefer stats.destroy()
         let liveness = try LimiterLiveness.create()
         errdefer liveness.destroy()
+        let release_state = FallibleMutex[Vec[i64]].try_create(release_words) orelse {
+            return Err(ConcurrencyInitError.AllocationFailed)
+        }
         return Ok(ConcurrencyLimit {
             limit: limit,
             permits: permits,
             stats: stats,
-            release_state: Mutex[Vec[i64]].create(release_words),
+            release_state: release_state,
             liveness: liveness,
         })
     }
