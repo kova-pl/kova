@@ -92,3 +92,76 @@ KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_observed_build_ex)(
 }
 
 KEEL_ISOLATED_ALIAS(keel_host_observed_build_ex)
+
+KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_build_kir)(
+    const char* kir, const char* output, const char* object, int64_t opt, int64_t self_link,
+    const char* libraries, int64_t verify_llvm, int64_t retain_debug_obj, int64_t artifact_kind,
+    int64_t line_tables, int64_t release, const char* linkage, const char* linker, int64_t project,
+    int64_t index, const char* cache, int64_t paths, const char* wasm_target, int64_t wasm_debug,
+    int64_t fields, int64_t context, int64_t (*link_wasm)(int64_t, int64_t)) {
+    (void)kir;
+    (void)output;
+    (void)object;
+    (void)opt;
+    (void)self_link;
+    (void)libraries;
+    (void)verify_llvm;
+    (void)retain_debug_obj;
+    (void)artifact_kind;
+    (void)line_tables;
+    (void)release;
+    (void)linkage;
+    (void)linker;
+    (void)project;
+    (void)index;
+    (void)cache;
+    (void)paths;
+    (void)wasm_target;
+    (void)wasm_debug;
+    (void)fields;
+    (void)context;
+    (void)link_wasm;
+    return keel_isolated_host_unavailable("KIR build dispatch");
+}
+
+KEEL_ISOLATED_ALIAS(keel_host_build_kir)
+
+KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_host_build_wasm_package)(
+    int64_t project, const char* input, const char* target, int64_t opt, const char* output,
+    int64_t emit, const char* manifest, const char* base_url, int64_t wasm_debug, const char* kir,
+    const char* snapshot, int64_t trace, const char* object, const char* libraries, int64_t sources) {
+    (void)project;
+    (void)input;
+    (void)target;
+    (void)opt;
+    (void)output;
+    (void)emit;
+    (void)manifest;
+    (void)base_url;
+    (void)wasm_debug;
+    (void)kir;
+    (void)snapshot;
+    (void)trace;
+    (void)object;
+    (void)libraries;
+    (void)sources;
+    return keel_isolated_host_unavailable("Wasm package dispatch");
+}
+
+KEEL_ISOLATED_ALIAS(keel_host_build_wasm_package)
+
+KEEL_ISOLATED_WEAK int64_t KEEL_ISOLATED_FALLBACK(keel_backend_inspect_kir_target)(
+    const char* kir, int64_t opt_level, int64_t emit_llvm, const char* graph, const char* header,
+    int64_t dump_ir, const char* target, int64_t wasm_debug) {
+    (void)kir;
+    (void)opt_level;
+    (void)emit_llvm;
+    (void)graph;
+    (void)header;
+    (void)dump_ir;
+    (void)target;
+    (void)wasm_debug;
+    return keel_isolated_host_unavailable("KIR target inspection");
+}
+
+KEEL_ISOLATED_ALIAS(keel_backend_inspect_kir_target)
