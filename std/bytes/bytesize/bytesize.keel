@@ -2,8 +2,70 @@
 
 package std.bytes.bytesize
 
+pub enum ByteSizeErr {
+    InvalidFormat,
+    Overflow,
+    Inexact,
+}
+
+struct ByteSizeUnit {
+    factor: u64,
+    suffix_len: i64,
+}
+
+@pure @no_alloc
+extern "c" fn keel_str_byte_at(text: String, index: i64) -> i64
+
 pub struct ByteSize {
     bytes: u64,
+}
+
+@pure @no_alloc
+fn byte_at(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+@pure @no_alloc
+fn input_size(text: String) -> i64 {
+    let mut size = 0
+    while size < 66 {
+        if byte_at(text, size) < 0 {
+            return size
+        }
+        size += 1
+    }
+    if byte_at(text, 66) >= 0 {
+        return 67
+    }
+    return 66
+}
+
+@pure @no_alloc
+fn unit_for(text: String, size: i64) -> Option[ByteSizeUnit] {
+    if byte_at(text, size - 1) != 66 {
+        return None
+    }
+    if size >= 3 && byte_at(text, size - 2) == 105 {
+        let factor: u64 = match byte_at(text, size - 3) {
+            75 => 1024,
+            77 => 1048576,
+            71 => 1073741824,
+            84 => 1099511627776,
+            _ => 0,
+        }
+        if factor != 0 {
+            return Some(ByteSizeUnit { factor: factor, suffix_len: 3 })
+        }
+    }
+    let factor: u64 = match byte_at(text, size - 2) {
+        75 => 1000,
+        77 => 1000000,
+        71 => 1000000000,
+        84 => 1000000000000,
+        _ => 1,
+    }
+    let suffix_len = if factor == 1 { 1 } else { 2 }
+    return Some(ByteSizeUnit { factor: factor, suffix_len: suffix_len })
 }
 
 impl ByteSize {
@@ -126,5 +188,74 @@ impl ByteSize {
             return 1
         }
         return 0
+    }
+
+    @pure @no_alloc
+    pub fn parse(text: String) -> Result[ByteSize, ByteSizeErr] {
+        let size = input_size(text)
+        if size < 3 || size > 66 {
+            return Err(ByteSizeErr.InvalidFormat)
+        }
+        let unit = unit_for(text, size) orelse { return Err(ByteSizeErr.InvalidFormat) }
+        let space = size - unit.suffix_len - 1
+        if space <= 0 || byte_at(text, space) != 32 {
+            return Err(ByteSizeErr.InvalidFormat)
+        }
+
+        let max: u64 = 18446744073709551615
+        let mut whole: u64 = 0
+        let mut whole_digits = 0
+        let mut fraction_digits = 0
+        let mut dot = -1
+        let mut index = 0
+        while index < space {
+            let ch = byte_at(text, index)
+            if ch >= 48 && ch <= 57 {
+                let digit = (ch - 48) as u64
+                if dot < 0 {
+                    whole_digits += 1
+                    if whole_digits > 20 {
+                        return Err(ByteSizeErr.InvalidFormat)
+                    }
+                    if whole > (max - digit) / 10 {
+                        return Err(ByteSizeErr.Overflow)
+                    }
+                    whole = whole * 10 + digit
+                } else {
+                    fraction_digits += 1
+                    if fraction_digits > 40 {
+                        return Err(ByteSizeErr.InvalidFormat)
+                    }
+                }
+            } else if ch == 46 && dot < 0 && whole_digits > 0 {
+                dot = index
+            } else {
+                return Err(ByteSizeErr.InvalidFormat)
+            }
+            index += 1
+        }
+        if whole_digits == 0 || (dot >= 0 && fraction_digits == 0) {
+            return Err(ByteSizeErr.InvalidFormat)
+        }
+
+        let mut fractional: u64 = 0
+        if dot >= 0 {
+            let mut fraction_index = space - 1
+            while fraction_index > dot {
+                let digit = (byte_at(text, fraction_index) - 48) as u64
+                let scaled = digit * unit.factor + fractional
+                if scaled % 10 != 0 {
+                    return Err(ByteSizeErr.Inexact)
+                }
+                fractional = scaled / 10
+                fraction_index -= 1
+            }
+        }
+
+        let bytes = whole.checked_mul(unit.factor) orelse { return Err(ByteSizeErr.Overflow) }
+        if bytes > max - fractional {
+            return Err(ByteSizeErr.Overflow)
+        }
+        return Ok(ByteSize { bytes: bytes + fractional })
     }
 }
