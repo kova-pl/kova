@@ -229,8 +229,13 @@ verify() {
 
 verify_stage1() {
     local command=$1 source=$2 expected=$3 expected_stdout=${4:-} expected_code=${5:-}
-    local skip_status=${6:-}
+    local skip_status=${6:-} compiler_flag=${7:-}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
+    local command_line=("$stage1" "$command" "$source")
+    if [[ -n $compiler_flag ]]; then
+        label="$label ($compiler_flag)"
+        command_line+=("$compiler_flag")
+    fi
     if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
         expected_stdout="${source%.keel}.stdout"
     fi
@@ -242,7 +247,7 @@ verify_stage1() {
         return
     fi
 
-    "$stage1" "$command" "$source" >stage1.stdout 2>stage1.stderr || status=$?
+    "${command_line[@]}" >stage1.stdout 2>stage1.stderr || status=$?
     if [[ -n $skip_status && $status == "$skip_status" ]]; then
         total=$((total - 1))
         printf 'SKIP Stage-1 %s %s (exit %d)\n' "$command" "$label" "$status"
@@ -790,6 +795,11 @@ verify_runtime() {
 verify_stdlib_batteries() {
     verify_stage1 check "$root_dir/std/alloc/alloc.keel" 0
     verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
+    local civil_wire="$root_dir/tests/issues/085_civil_wire"
+    verify_stage1 test "$civil_wire/wire.keel" 0
+    verify_stage1 test "$civil_wire/wire.keel" 0 '' '' '' --sanitize=mem
+    verify_stage1 check "$civil_wire/compile_fail/copy_view.keel" 1 '' E0713
+    verify_stage1 check "$civil_wire/compile_fail/destroy_view_twice.keel" 1 '' E0208
     verify_stage1 check "$root_dir/std/collections/collections.keel" 0
     verify_stage1 check "$root_dir/std/http/http.keel" 0
     verify_stage1 check "$root_dir/std/process/process.keel" 0
