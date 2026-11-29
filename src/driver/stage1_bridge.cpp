@@ -1,10 +1,12 @@
 #include "keel/driver/stage1_bridge.hpp"
 
 #include "keel/common/json.hpp"
+#include "keel/runtime/rt_mem.h"
 
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -65,6 +67,34 @@ keel_stage1_analyze_fn linked_analyzer() {
 keel_stage1_analyze_fn effective_analyzer() {
     if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return registered;
     return linked_analyzer();
+}
+
+class AnalyzerArena {
+public:
+    AnalyzerArena()
+        : arena_(keel_chunk_mgr_create(std::numeric_limits<int64_t>::max())) {
+        if (!arena_) throw std::bad_alloc();
+        keel_mem_push(arena_);
+    }
+
+    ~AnalyzerArena() {
+        keel_mem_pop();
+        keel_chunk_mgr_dispose(arena_);
+    }
+
+    AnalyzerArena(const AnalyzerArena&) = delete;
+    AnalyzerArena& operator=(const AnalyzerArena&) = delete;
+
+private:
+    keel_chunk_mgr_t* arena_;
+};
+
+std::string analyzer_json(keel_stage1_analyze_fn analyzer, const char* entry_path,
+                          int64_t overlay_handle, int64_t flags) {
+    if (!analyzer) return {};
+    AnalyzerArena arena;
+    const auto* json = analyzer(entry_path, overlay_handle, flags);
+    return json ? std::string(json) : std::string{};
 }
 
 struct OverlayView {
@@ -522,8 +552,7 @@ extern "C" const char* keel_host_analyze_with_stage1_json(const char* entry_path
     result.clear();
     const auto analyzer = effective_analyzer();
     if (!analyzer || !entry_path) return "";
-    const auto* json = analyzer(entry_path, overlay_handle, include_lints);
-    if (json) result = json;
+    result = analyzer_json(analyzer, entry_path, overlay_handle, include_lints);
     return result.c_str();
 }
 
@@ -599,8 +628,8 @@ std::optional<Stage1CheckResult> check_with_stage1(const std::string& entry_path
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;
     const auto flags = (include_lints ? kStage1AnalyzeLints : 0) | kStage1AnalyzeCheckOnly;
-    const auto* json = analyzer(entry_path.c_str(), handle, flags);
-    if (!json || !*json) return std::nullopt;
+    const auto json = analyzer_json(analyzer, entry_path.c_str(), handle, flags);
+    if (json.empty()) return std::nullopt;
     return parse_check_result(json, include_lints, collect_dependencies);
 }
 
@@ -615,8 +644,8 @@ std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,
         view.emplace(*source);
         handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view));
     }
-    const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
-    return parse_snapshot(json ? json : "");
+    const auto json = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? 1 : 0);
+    return parse_snapshot(json);
 }
 
 std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverlay* source,
@@ -626,8 +655,7 @@ std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverl
     std::optional<OverlayView> view;
     if (source && !source->empty()) view.emplace(*source);
     const auto handle = view ? static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view)) : 0;
-    const auto* json = analyzer(entry_path.c_str(), handle, include_lints ? 1 : 0);
-    std::string result = json ? json : "";
+    auto result = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? 1 : 0);
     (void)parse_snapshot(result);
     return result;
 }
