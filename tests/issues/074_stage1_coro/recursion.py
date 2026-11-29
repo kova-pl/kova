@@ -30,8 +30,12 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([compiler, "run", finite, "--release", "--sanitize=mem", f"--emit-kir={output}"],
                    cwd=temp, env=env, check=True, timeout=60)
     assert '(call keel_trap_if_stack_budget_exceeded (str "sum"))' in output.read_text()
-    result = subprocess.run([compiler, "run", fixture, "--sanitize=mem", "--coro-mode=stackful"],
-                            cwd=temp, env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 101, result
-    assert "STACK_BUDGET_EXCEEDED in " in result.stderr, result
-    assert (temp / "failure.trap").read_bytes()[:4] == b"TRAP"
+    packet = temp / "failure.trap"
+    for mode in ("-O0", "--release"):
+        packet.unlink(missing_ok=True)
+        result = subprocess.run([compiler, "run", fixture, mode, "--sanitize=mem", "--coro-mode=stackful"],
+                                cwd=temp, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 101, result
+        assert any(f"STACK_BUDGET_EXCEEDED in {name} (" in result.stderr
+                   for name in ("odd", "even")), result
+        assert packet.read_bytes()[:4] == b"TRAP"
