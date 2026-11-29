@@ -6,7 +6,7 @@ import std.testing.snapshot.{JsonRedactions, SnapshotAction, SnapshotErrorKind,
     canonicalize_json, expect_json_snapshot_redacted, expect_json_snapshot_with_options,
     expect_snapshot_with_options, snapshot_options_in,
 }
-import std.text.{contains, repeat, starts_with}
+import std.text.{byte_slice, contains, ends_with, repeat, starts_with}
 
 const READ_LIMIT: i64 = 1048576
 
@@ -138,6 +138,35 @@ test "snapshot lifecycle preserves baseline and writes pending candidate" {
 
     options.destroy()
     cleanup_snapshot(directory, name)
+}
+
+test "snapshot diff shows a missing final newline in the baseline" {
+    let directory = make_temp_dir()
+    let name = "final-newline"
+    let baseline_path = directory ++ "/" ++ name ++ ".snap"
+    defer cleanup_snapshot(directory, name)
+    let options = snapshot_options_in(directory).with_environment_update(false)
+        .with_context_lines(9223372036854775807)
+    defer options.destroy()
+
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => require("snapshot is pending", value.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+    let candidate = read_text(baseline_path ++ ".new")
+    let baseline = byte_slice(candidate, 0, candidate.len - 1)
+    write_text(baseline_path, baseline)
+    match expect_snapshot_with_options(name, "body", options) {
+        Err(value) => {
+            require("line ending mismatch", value.kind == SnapshotErrorKind.Mismatch)
+            require("diff marks the missing newline", ends_with(
+                value.diff,
+                "\n-body\n\\ No newline at end of file\n+body\n",
+            ))
+        },
+        Ok(_) => assert(false),
+    }
+    require("manually edited baseline preserved", read_text(baseline_path) == baseline)
 }
 
 test "snapshot rejects invalid names and malformed JSON" {

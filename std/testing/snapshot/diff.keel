@@ -4,7 +4,7 @@ package std.testing.snapshot
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.text.{lines}
+import std.text.{byte_slice, ends_with, find_byte_offset}
 
 const MAX_DIFF_LINES: i64 = 2048
 const MAX_DIFF_CELLS: i64 = 1048576
@@ -23,6 +23,23 @@ struct DiffOp {
 struct DiffRange {
     start: i64,
     end: i64,
+}
+
+// Keep line terminators so the diff also detects a manually edited
+// baseline whose final line is missing its newline.
+fn diff_lines(text: String) -> Vec[String] {
+    let result = Vec[String].create()
+    let mut start = 0
+    while start < text.len {
+        let newline = find_byte_offset(text, "\n", start) orelse {
+            result.push(byte_slice(text, start, text.len))
+            break
+        }
+        let end = newline + 1
+        result.push(byte_slice(text, start, end))
+        start = end
+    }
+    return result
 }
 
 fn diff_ops_destroy(ops: Vec[DiffOp]) -> void {
@@ -191,7 +208,9 @@ fn diff_append_range(
         unsafe {
             keel_buf_push_str(output, prefix)
             keel_buf_push_str(output, op.text)
-            keel_buf_push_byte(output, 10)
+            if !ends_with(op.text, "\n") {
+                keel_buf_push_str(output, "\n\\ No newline at end of file\n")
+            }
         }
         index += 1
     }
@@ -205,9 +224,9 @@ pub fn unified_diff(
     candidate_label: String,
     context_lines: i64,
 ) -> String {
-    let before = lines(baseline)
+    let before = diff_lines(baseline)
     defer before.destroy()
-    let after = lines(candidate)
+    let after = diff_lines(candidate)
     defer after.destroy()
     let raw_ops = diff_lcs(before, after)
     defer diff_ops_destroy(raw_ops)
@@ -234,8 +253,9 @@ pub fn unified_diff(
     old_before.push(old_count)
     new_before.push(new_count)
 
-    let range_count = if context_lines < 0 { 3 } else { context_lines }
-    let ranges = diff_ranges(changed, range_count)
+    let requested_context = if context_lines < 0 { 3 } else { context_lines }
+    let hunk_context = if requested_context < raw_ops.len() { requested_context } else { raw_ops.len() }
+    let ranges = diff_ranges(changed, hunk_context)
     defer ranges.destroy()
     if ranges.len() == 0 { return "" }
 
@@ -259,7 +279,7 @@ pub fn unified_diff(
 }
 
 pub fn diff_line_count(text: String) -> i64 {
-    let values = lines(text)
+    let values = diff_lines(text)
     let count = values.len()
     values.destroy()
     return count
