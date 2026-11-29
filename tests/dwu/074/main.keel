@@ -681,6 +681,44 @@ fn test_cancel_during_cleanup() -> void {
     scope_ambient.destroy()
 }
 
+fn test_cleanup_reason_publication() -> void {
+    let manager = TaskMgr.isolated(1, 4)
+    let mut round = 0
+    while round < 32 {
+        let scope = RequestScope.create()
+        let token = CancelToken.create()
+        let ready = Completion.create()
+        let deadline = monotonic_now_ns() + 10000000000
+        let workers = TaskScope.create(manager, deadline)
+        let reason = if round % 2 == 0 { 1000 + round } else { 0 }
+        require("unpublished cleanup reason", scope.cleanup_cancel_reason() == None)
+        require("spawn cleanup observer", workers.spawn(move || {
+            ready.complete()
+            let mut observed = scope.cleanup_cancel_reason()
+            while observed == None && monotonic_now_ns() < deadline {
+                observed = scope.cleanup_cancel_reason()
+            }
+            require("concurrent cleanup reason", observed == Some(reason))
+        }).is_ok(),
+        )
+        require("cleanup observer ready", ready.wait_until(deadline) == Ok(void))
+        let outcome = request_isolate(scope, token, || -> IntResult {
+            require("publish cleanup cancellation", token.cancel(reason))
+            return Ok(1)
+        },
+        )
+        expect_canceled(outcome, reason)
+        require("cleanup observer joined", workers.join() == 0)
+        expect_zero_lifecycle(scope, token)
+        workers.destroy()
+        ready.destroy()
+        token.destroy()
+        scope.destroy()
+        round += 1
+    }
+    manager.destroy()
+}
+
 fn test_shielded_task_scope_cancel() -> void {
     let manager = TaskMgr.isolated(1, 4)
     let workers = TaskScope.create(manager, 0)
@@ -1236,6 +1274,7 @@ fn main() -> i64 {
     test_cancellation_precedence()
     test_mid_handler_cancel()
     test_cancel_during_cleanup()
+    test_cleanup_reason_publication()
     test_shielded_task_scope_cancel()
     test_nested_isolation_frames()
     test_method_spelling()

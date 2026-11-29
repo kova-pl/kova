@@ -22,6 +22,8 @@ extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 // Memory orders from keel_mem_order_t.
 const REQUEST_MEM_RELAXED: i32 = 0
+const REQUEST_MEM_ACQUIRE: i32 = 1
+const REQUEST_MEM_RELEASE: i32 = 2
 const REQUEST_MEM_SEQ_CST: i32 = 4
 
 // Ambient carrier cancellation carries no numeric caller reason. Explicit
@@ -383,7 +385,14 @@ impl RequestScope {
 
     @no_suspend fn note_cleanup_cancel(self, reason: i64) -> void {
         self.store(SCOPE_CLEANUP_REASON_WORD, reason)
-        let _ = self.add(SCOPE_CLEANUP_CANCELED_WORD, 1)
+        // A reader that sees the count can then load the published reason.
+        let _ = unsafe {
+            keel_atomic_i64_fetch_add(
+                self.word_address(SCOPE_CLEANUP_CANCELED_WORD),
+                1,
+                REQUEST_MEM_RELEASE,
+            )
+        }
     }
 
     @no_suspend fn note_after(self) -> void {
@@ -488,7 +497,12 @@ impl RequestScope {
     }
 
     pub fn cleanup_canceled_count(self) -> i64 {
-        return self.count(SCOPE_CLEANUP_CANCELED_WORD)
+        return unsafe {
+            keel_atomic_i64_load(
+                self.word_address(SCOPE_CLEANUP_CANCELED_WORD),
+                REQUEST_MEM_ACQUIRE,
+            )
+        }
     }
 
     pub fn cleanup_cancel_reason(self) -> Option[i64] {
