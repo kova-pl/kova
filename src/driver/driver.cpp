@@ -4040,6 +4040,8 @@ extern "C" int64_t keel_host_build_kir(const char* kir, const char* output, cons
     int64_t artifact_kind, int64_t line_tables, int64_t release, const char* linkage, const char* linker,
     int64_t project, int64_t index, const char* cache, int64_t paths, const char* wasm_target,
     int64_t wasm_debug, int64_t fields, int64_t context, int64_t (*link_wasm)(int64_t, int64_t)) {
+    if (artifact_kind == 3)
+        return codegen::compile_bridge_object(kir, output, opt, verify_llvm != 0, release != 0, line_tables != 0);
     if (*wasm_target)
         return codegen::link_wasm_kir(kir, output, object, opt, wasm_target, wasm_debug != 0,
                                      fields, context, link_wasm);

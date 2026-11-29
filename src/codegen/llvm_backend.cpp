@@ -9972,40 +9972,30 @@ extern "C" int64_t keel_backend_bridge_debug_crt() {
 #endif
 }
 
-extern "C" int64_t keel_backend_bridge_object(const char* kir_text, const char* object,
-                                              int64_t opt_level, int64_t verify_llvm,
-                                              int64_t release, int64_t line_tables) {
+int64_t compile_bridge_object(const char* kir_text, const char* object, int64_t opt_level,
+                              bool verify_llvm, bool release, bool line_tables) {
     kir::TypePool types;
     ir::IrModule module;
     KirModuleSource source;
     std::string error;
-    if (!kir_text || !object || !build::valid_opt_level(opt_level)) return -1;
+    if (!kir_text || !object || !build::valid_opt_level(opt_level)) return 1;
     if (!deserialize_kir_module_impl(kir_text, types, module, error, nullptr, &source)) {
         std::cerr << "kir deserialize error: " << error << '\n';
-        return -1;
+        return 1;
     }
-    const auto main = std::ranges::find(module.functions, "main", &ir::IrFunction::name);
-    if (main == module.functions.end() || main->is_extern || !main->params.empty() ||
-        (main->ret_type != types.i64_type() && main->ret_type != types.void_type())) {
-        std::cerr << "Bridge executables require a parameterless main returning i64 or void\n";
-        return -1;
-    }
-    const auto dispatch = std::ranges::find(module.functions, "keel_vthread_entry", &ir::IrFunction::name);
-    const int64_t entry = (main->ret_type == types.i64_type() ? 1 : 0) |
-                          (dispatch != module.functions.end() && !dispatch->is_extern ? 2 : 0);
     const CodegenOptions options{
-        .release_opt = release != 0,
+        .release_opt = release,
         .opt_level = static_cast<int>(opt_level),
-        .verify_llvm = verify_llvm != 0,
+        .verify_llvm = verify_llvm,
         .contracts = &source.contracts,
         .release_symbols = line_tables ? CodegenOptions::ReleaseSymbols::LineTables
                                       : CodegenOptions::ReleaseSymbols::None,
         .linkage = LinkageMode::Static,
         .bridge_entry = true,
     };
-    if (LlvmBackend().compile_object(module, object, error, options, &source.locations)) return entry;
+    if (LlvmBackend().compile_object(module, object, error, options, &source.locations)) return 0;
     std::cerr << "error[E0300]: " << error << '\n';
-    return -1;
+    return 1;
 }
 
 extern "C" int64_t keel_backend_layout_open(const char* declarations, const char* triple) {

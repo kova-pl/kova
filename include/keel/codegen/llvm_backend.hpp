@@ -139,6 +139,10 @@ struct CodegenOptions {
 int64_t link_native_kir(const char* kir, const char* output, const char* object, bool self_link,
                         const char* libraries, bool retain_debug_object, const CodegenOptions& options);
 
+// Legacy KIR lowering for an object whose C entry point is supplied by Stage-1.
+int64_t compile_bridge_object(const char* kir, const char* object, int64_t opt,
+                              bool verify_llvm, bool release, bool line_tables);
+
 // Compile and cache standalone Wasm objects, then lend their paths and the
 // staged output to the caller's linker. The caller owns the scratch vector.
 int64_t link_wasm_kir(const char* kir, const char* output, const char* object, int64_t opt,

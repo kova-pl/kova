@@ -6,8 +6,6 @@ import bridge_kir
 import bridge_paths
 import process
 
-extern "c" fn keel_backend_bridge_object(kir: String, object: String, opt: i64, verify: i64,
-    release: i64, line_tables: i64) -> i64
 extern "c" fn keel_llvm_write_archive(output: String, count: i64, objects: *u8, diagnostic: *mut u8,
     capacity: u64) -> i64
 
@@ -46,8 +44,29 @@ fn bridge_archive(ir: LlvmEmitResult, output: String, object_path: String, nativ
     return build_deliver_file(staged, output, 420).error
 }
 
+fn bridge_entry_flags(kir: String) -> i64 {
+    let mut entry = -1
+    let mut dispatch = 0
+    let mut start = 0
+    while start < str_len(kir) {
+        let end = build_find_byte(kir, 10, start)
+        let line = str_slice(kir, start, end)
+        if str_starts_with(line, "FN main ") {
+            let header = snapshot_form(line)
+            if !header.valid || svec_len(header.tokens) != 3 { return -1 }
+            let result = body_token(header, 2)
+            if result != "i64" && result != "void" { return -1 }
+            entry = if result == "i64" { 1 } else { 0 }
+        } else if str_starts_with(line, "FN keel_vthread_entry ") {
+            dispatch = 2
+        }
+        start = end + 1
+    }
+    return if entry < 0 { -1 } else { entry + dispatch }
+}
+
 fn bridge_native_link(kir: String, ir: Option[LlvmEmitResult], output: String, object_path: String, libraries: String,
-    opt: i64, release: bool, line_tables: bool, verify: bool, workspace: String) -> String {
+    opt: i64, release: bool, line_tables: bool, workspace: String, emit_object: fn(String) -> i64) -> String {
     let temporary = scratch_directory(workspace)
     if str_eq(temporary, "") { return "cannot create linker scratch directory" }
     defer { let _removed = build_remove_tree(temporary) }
@@ -58,11 +77,9 @@ fn bridge_native_link(kir: String, ir: Option[LlvmEmitResult], output: String, o
         let error = bridge_compile_ir(emitted, native.triple, object, opt)
         if error != "" { return error }
     } else {
-        let status = unsafe {
-            keel_backend_bridge_object(kir, object, opt, if verify { 1 } else { 0 },
-                if release { 1 } else { 0 }, if line_tables { 1 } else { 0 })
-        }
-        if status < 0 { return "Bridge object compilation failed" }
+        let status = bridge_entry_flags(kir)
+        if status < 0 { return "Bridge executables require a parameterless main returning i64 or void" }
+        if emit_object(object) != 0 { return "Bridge object compilation failed" }
         let entry = build_path(temporary, "entry.o")
         let error = bridge_compile_entry(native, status, entry)
         if error != "" { return error }
