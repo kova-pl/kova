@@ -7,23 +7,8 @@ set -euo pipefail
 #   of the same name, with bin/keelc, lib/libkeel_rt.a and std/ beneath it.
 #   Darwin/arm64 maps to macos-arm64; Linux/amd64 maps to linux-x86_64.
 #   SHA256SUMS.txt uses sha256sum/shasum text records: digest, two spaces,
-#   archive basename, newline. This script retains its existing behavior of
-#   listing all matching tarballs already in KEEL_DIST_DIR; release.yml expects
-#   the current platform record first, so release jobs must use a clean dist.
-#   With a valid build directory, a bad version exits 2; missing inputs, smoke
-#   failures and checksum errors fail the command. Output starts after smoke;
-#   a later checksum failure can leave the archive in the distribution directory.
-# The rolling-preview version/tag and distribution endpoint are not specified
-# by these interfaces; do not infer them from the stable-release convention.
-
-# macos-arm64-release uses the Homebrew LLVM_DIR and LLD_DIR cache defaults in
-# CMakePresets.json. CMakeLists.txt finds LLVM, requires LLVM 23+, then finds LLD.
-# A clean local ARM64 configure found LLVM 23.1.6 and LLD at those defaults.
-# The original failure remains undiagnosed until its first CMake error and the
-# LLVM_DIR and LLD_DIR entries from that run's CMakeCache.txt are available.
-# For a follow-up fix, check the preset defaults in CMakePresets.json and the
-# discovery hints and version check in CMakeLists.txt against the failing cache.
-# The local Homebrew LLDConfig.cmake also requests an exact LLVM version match.
+#   archive basename, newline. The current archive comes first, followed by
+#   other release tarballs already in KEEL_DIST_DIR.
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 os=$(uname -s)
@@ -144,30 +129,46 @@ pub fn main() -> i64 {
     return 0
 }
 KEEL
-    "$compiler" build smoke
-    "$compiler" run smoke
+    for mode in -O0 --release; do
+        "$compiler" build smoke "$mode"
+        "$compiler" run smoke "$mode"
+    done
     "$compiler" test smoke
     "$compiler" check smoke --emit-sema-json | python3 -c '
+from pathlib import Path
 import json, sys
+
 snapshot = json.load(sys.stdin)
-assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-for path in ("/std/sync/sync.keel",):
-    assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
-               for file in snapshot["files"]), f"expected bundled {path}"
-'
+if snapshot["schema_version"] != 1 or snapshot["diagnostics"]:
+    sys.exit("Package smoke semantic check failed.")
+expected = Path(sys.argv[1]).resolve()
+# Snapshot paths are relative to the parent directory of the entry file.
+source_dir = Path("smoke/src")
+if not any((source_dir / file["path"]).resolve() == expected for file in snapshot["files"]):
+    sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
+' "$work/unpacked/$name/std/sync/sync.keel"
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
 dist=${KEEL_DIST_DIR:-"$root/dist"}
 mkdir -p "$dist"
+if command -v sha256sum >/dev/null 2>&1; then
+    checksum=(sha256sum)
+else
+    checksum=(shasum -a 256)
+fi
+{
+    (cd "$work" && "${checksum[@]}" "$archive")
+    (
+        cd "$dist"
+        shopt -s nullglob
+        for existing in keel-v*.tar.gz; do
+            if [[ "$existing" != "$archive" ]]; then
+                "${checksum[@]}" "$existing"
+            fi
+        done
+    )
+} > "$work/SHA256SUMS.txt"
 mv -- "$work/$archive" "$dist/$archive"
-(
-    cd "$dist"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum keel-v*.tar.gz
-    else
-        shasum -a 256 keel-v*.tar.gz
-    fi
-) > "$work/SHA256SUMS.txt"
 mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
 printf '%s\n' "$dist/$archive" "$dist/SHA256SUMS.txt"
