@@ -25,6 +25,7 @@
 | **[RFC-0008](0008-split-view-backend-ssr-and-native-shell.md)** | 同构 `Typed HIR` 双轨分流、独立视图后端（流式 SSR HTML 与本机原生控件 `.kview`）及模态沙箱 | `stage1/view_backend` · `keel_rt` · `ui.host_*` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) P0 · RFC-0002 · RFC-0003 · RFC-0004 |
 | **[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)** | 面向 Agent 双向闭环的无头行为原语、编译期 `AgentSchema`、可寻址时钟验证与跨端语义桥规范 | `std/ui` · `stage1/view_backend` · `lint` · `ui.sim` · `ui.agent` | **Active Draft**（待实装） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) §一.3 · RFC-0003 · RFC-0004 · RFC-0005 · RFC-0006 · RFC-0008 |
 | **[RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md)** | 对齐 NSH 与 Expo Exact 的「原生优先 + 三级渐进自绘」全平台架构（Tier 0/Tier 1）规范 | `ui_host` · `std/ui` · `stage1` · `keel_driver` | **Active Draft**（待实装） | RFC-0003 · RFC-0004 · RFC-0005 · RFC-0008 · RFC-0010 |
+| **[RFC-0017](0017-kir-reduce-translation-validation-and-lldb-debug.md)** | 编译器可信验证（`keelc reduce` + 形式化翻译验证）与安全字节码 LLDB/MCP 原生调试架构 | `keel_driver` · `keel_codegen` · `tests` | **Active Draft**（待实装） | RFC-0001 · RFC-0006 · RFC-0012 · Issues #87 / #91 |
 
 ---
 
