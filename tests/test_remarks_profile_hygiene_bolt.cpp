@@ -148,7 +148,6 @@ void test_inspect_remarks_json_and_ratchet() {
     assert(x86_json.find("E_PERF_RATCHET_VECTORIZE:scalar_only") != std::string::npos);
     assert(x86_json.find("E_PERF_RATCHET_VECTORIZE:vec_ok") == std::string::npos);
 
-    // On `wasm32`, `arch = "x86_64 | aarch64"` predicate skips the SIMD ratchet without false positives!
     const std::string wasm_json = collector.render_agent_remarks_json("wasm32-unknown-unknown", ratchets);
     assert(wasm_json.find("E_PERF_RATCHET_VECTORIZE:scalar_only") == std::string::npos);
 }
@@ -184,10 +183,12 @@ void test_keel_inst_rewriter_zero_dropped_debugloc() {
 
     // Clear builder location to simulate a custom pass inserting without CurrentDebugLocation set:
     b.SetCurrentDebugLocation(llvm::DebugLoc());
-    auto* repl_mul = llvm::BinaryOperator::CreateNSWMul(fn->getArg(0), b.getInt32(2), "repl", orig_add->getIterator());
+    b.SetInsertPoint(orig_add);
+    auto* repl_mul = llvm::cast<llvm::Instruction>(b.CreateNSWMul(fn->getArg(0), b.getInt32(2), "repl"));
     KeelInstRewriter::replace_preserving_debugloc(*orig_add, *repl_mul);
 
-    auto* hoisted = llvm::BinaryOperator::CreateNSWAdd(repl_mul, b.getInt32(4), "hoist", entry);
+    b.SetInsertPoint(entry);
+    auto* hoisted = llvm::cast<llvm::Instruction>(b.CreateNSWAdd(repl_mul, b.getInt32(4), "hoist"));
     KeelInstRewriter::assign_hoisted_preheader_debugloc(*hoisted, loc55);
     assert(hoisted->getDebugLoc().getLine() == 55 && hoisted->getDebugLoc().getCol() == 0);
 
@@ -202,7 +203,9 @@ void test_keel_inst_rewriter_zero_dropped_debugloc() {
     assert(clean_audit.dropped_debugloc_count == 0);
 
     // Inject one unguarded instruction without DebugLoc -> auditor MUST flag `dropped_debugloc_count == 1`!
-    (void)llvm::BinaryOperator::CreateAdd(fn->getArg(0), b.getInt32(9), "unguarded_drop", ret_inst->getIterator());
+    b.SetCurrentDebugLocation(llvm::DebugLoc());
+    b.SetInsertPoint(ret_inst);
+    (void)b.CreateAdd(fn->getArg(0), b.getInt32(9), "unguarded_drop");
     const auto dirty_audit = audit_function_debugloc_preservation(*fn);
     assert(dirty_audit.dropped_debugloc_count == 1);
 }
@@ -222,7 +225,6 @@ void test_profile_hygiene_gate_chaos() {
         {{"FastJsonHandler::serve", 450}, {"XmlHandler::serve", 420}, {"Fallback::serve", 130}}
     }};
 
-    // 1. Exact CFG match + N=1000 >= 256, p1=45%, p1+p2=87% >= 85% -> Dual ICP guard + Hot/Cold allowed!
     const auto exact_dec = evaluate_function_profile_hygiene(prof, v1_cfg, {"Handler::serve(Req)->Resp"});
     assert(exact_dec.verdict == ProfileGateVerdict::ExactMatchApplyFull);
     assert(exact_dec.allow_hot_cold_splitting);
@@ -230,13 +232,11 @@ void test_profile_hygiene_gate_chaos() {
     assert(exact_dec.approved_icp_guards.size() == 1);
     assert(exact_dec.approved_icp_guards[0].kind == IcpGuardPlanKind::DualTargetGuard);
 
-    // 2. Mutated CFG (`v2_cfg`) fed stale `v1_cfg` profile -> MUST forbid Hot/Cold split & emit `W_STALE_PROFILE`!
     const auto stale_dec = evaluate_function_profile_hygiene(prof, v2_cfg, {"Handler::serve(Req)->Resp"});
     assert(!stale_dec.allow_hot_cold_splitting);
     assert(stale_dec.warning_code == "W_STALE_PROFILE");
     assert(stale_dec.verdict == ProfileGateVerdict::FuzzyAnchorNoColdSplit);
 
-    // 3. Sparse samples (N = 120 < 256) -> ICP guard strictly suppressed!
     prof.icall_sites[0].targets = {{"FastJsonHandler::serve", 110}, {"XmlHandler::serve", 10}};
     const auto sparse_dec = evaluate_function_profile_hygiene(prof, v1_cfg, {"Handler::serve(Req)->Resp"});
     assert(sparse_dec.approved_icp_guards.empty());
