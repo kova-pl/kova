@@ -7,7 +7,7 @@ name: Release
   workflow_dispatch:
     inputs:
       version:
-        description: Exact version to package, or leave blank on lane/v0.4 for a rolling preview
+        description: Exact version to package, or leave blank on lane/v0.4 for the workflow-assigned preview
         required: false
         type: string
 
@@ -39,28 +39,39 @@ jobs:
         shell: bash
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
-          PREVIEW_BASE_VERSION: ${{ vars.KEEL_PREVIEW_BASE_VERSION || 'v0.4.0' }}
+          # Keep the base version tied to the workflow revision so reruns keep the same tag.
+          PREVIEW_BASE_VERSION: v0.4.0
         run: |
           component='(0|[1-9][0-9]*)'
           stable="v$component\\.$component\\.$component"
           preview="$stable-preview\.[1-9][0-9]*"
           preview_prefix='^v[0-9]+\.[0-9]+\.[0-9]+-preview([.+-]|$)'
           legacy='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
+          assigned_preview="${PREVIEW_BASE_VERSION}-preview.${GITHUB_RUN_NUMBER}"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
             version=$GITHUB_REF_NAME
           elif [[ -n "$REQUESTED_VERSION" ]]; then
             version=v${REQUESTED_VERSION#v}
-          elif [[ "$GITHUB_REF" == refs/heads/lane/v0.4 && "$PREVIEW_BASE_VERSION" =~ ^$stable$ ]]; then
-            version="${PREVIEW_BASE_VERSION}-preview.${GITHUB_RUN_NUMBER}"
+          elif [[ "$GITHUB_REF" == refs/heads/lane/v0.4 ]]; then
+            version=$assigned_preview
           else
-            echo '::error::Supply a release version or select lane/v0.4 with a valid preview base version.'
+            echo '::error::Supply a release version or select lane/v0.4 for a rolling preview.'
             exit 1
           fi
 
+          source_commit=$(git rev-parse --verify HEAD)
           check_mode=--check
           if [[ "$version" =~ ^$stable$ ]]; then
             channel=stable
           elif [[ "$version" =~ ^$preview$ ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/lane/v0.4 || "$version" != "$assigned_preview" ]]; then
+              echo "::error::Preview must use the version assigned to this lane/v0.4 run ($assigned_preview)."
+              exit 1
+            fi
+            if [[ "$source_commit" != "$GITHUB_SHA" ]]; then
+              echo '::error::Preview checkout must match the commit that triggered this workflow run.'
+              exit 1
+            fi
             channel=preview
           elif [[ "$version" =~ ^$legacy$ && ! "$version" =~ $preview_prefix ]]; then
             channel=stable
@@ -69,7 +80,6 @@ jobs:
             echo '::error::Unsupported release version.'
             exit 1
           fi
-          source_commit=$(git rev-parse --verify HEAD)
           {
             printf 'version=%s\nchannel=%s\ncheck-mode=%s\n' "$version" "$channel" "$check_mode"
             printf 'source-commit=%s\n' "$source_commit"

@@ -10,8 +10,32 @@ option(KEEL_LEGACY_STAGE0 "Enable the legacy C++ source bootstrap and its compil
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
-if(KEEL_LLVM_RELEASE)
+
+get_property(_keel_llvm_targets_help CACHE KEEL_LLVM_TARGETS PROPERTY HELPSTRING)
+if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
+    # Drop the release helper's cache entry left by older configurations.
+    unset(KEEL_LLVM_TARGETS CACHE)
+    unset(_keel_llvm_targets_help)
+endif()
+
+if(KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    get_property(_keel_llvm_targets_type CACHE KEEL_LLVM_TARGETS PROPERTY TYPE)
+    set(_keel_llvm_targets_value "$CACHE{KEEL_LLVM_TARGETS}")
     include(cmake/llvm_release/targets.cmake)
+
+    # Keep the helper's normal variable for component mapping and preserve
+    # the ordinary cache across its immediate and deferred writes.
+    function(_keel_restore_llvm_targets_cache)
+        if(DEFINED _keel_llvm_targets_type)
+            set_property(CACHE KEEL_LLVM_TARGETS PROPERTY TYPE "${_keel_llvm_targets_type}")
+            set_property(CACHE KEEL_LLVM_TARGETS PROPERTY VALUE "${_keel_llvm_targets_value}")
+            set_property(CACHE KEEL_LLVM_TARGETS PROPERTY HELPSTRING "${_keel_llvm_targets_help}")
+        else()
+            unset(KEEL_LLVM_TARGETS CACHE)
+        endif()
+    endfunction()
+    _keel_restore_llvm_targets_cache()
+    cmake_language(DEFER CALL _keel_restore_llvm_targets_cache)
 endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir" CACHE FILEPATH
     "Path to the Stage-1 KIR bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
@@ -471,8 +495,10 @@ else()
         # Note: distro static liblldELF.a calls llvm::InitializeAllTargets() for LTO,
         # so default to ${LLVM_TARGETS_TO_BUILD}; custom single-arch LLVM/LLD builds
         # can override -DKEEL_LLVM_TARGETS=X86 (or AArch64).
-        set(KEEL_LLVM_TARGETS "${LLVM_TARGETS_TO_BUILD}" CACHE STRING
-            "LLVM target components linked into static keel_codegen")
+        if(NOT (KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release"))
+            set(KEEL_LLVM_TARGETS "${LLVM_TARGETS_TO_BUILD}" CACHE STRING
+                "LLVM target components linked into static keel_codegen")
+        endif()
         set(_keel_llvm_components
             core ${KEEL_LLVM_TARGETS} support target targetparser mc object bitwriter
             lto demangle option debuginfodwarf binaryformat remarks passes symbolize
