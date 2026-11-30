@@ -1,0 +1,20 @@
+# Called after gen_backend_rsp.py, whose output contains raw linker arguments.
+if(NOT EXISTS "${KEEL_RELEASE_RSP}")
+    message(FATAL_ERROR "Missing backend response file: ${KEEL_RELEASE_RSP}")
+endif()
+get_filename_component(directory "${KEEL_RELEASE_MAP}" DIRECTORY)
+file(MAKE_DIRECTORY "${directory}")
+# Match the backend response reader's std::quoted format, including paths with
+# spaces, quotes or backslashes. Do not pass compiler-driver -Wl options here.
+string(REPLACE "\\" "\\\\" path "${KEEL_RELEASE_MAP}")
+string(REPLACE "\"" "\\\"" path "${path}")
+if(KEEL_RELEASE_MAP_STYLE STREQUAL "MachO")
+    set(options "-map\n\"${path}\"\n")
+elseif(KEEL_RELEASE_MAP_STYLE STREQUAL "COFF")
+    set(options "\"/MAP:${path}\"\n")
+elseif(KEEL_RELEASE_MAP_STYLE STREQUAL "ELF")
+    set(options "-Map\n\"${path}\"\n")
+else()
+    message(FATAL_ERROR "Unknown Release link map style: ${KEEL_RELEASE_MAP_STYLE}")
+endif()
+file(APPEND "${KEEL_RELEASE_RSP}" "\n${options}")
