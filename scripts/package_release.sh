@@ -152,15 +152,15 @@ if not any((source_dir / file["path"]).resolve() == expected for file in snapsho
 
 dist=${KEEL_DIST_DIR:-"$root/dist"}
 mkdir -p "$dist"
-if command -v sha256sum >/dev/null 2>&1; then
-    checksum=(sha256sum)
-else
-    checksum=(shasum -a 256)
-fi
-(
-    # Keep the lock file in place so all publishers lock the same inode.
-    # Bash holds the lock on fd 9 after the Python helper exits.
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+publish_release() {
+    local work=$1 archive=$2 dist=$3
+    local destination existing
+    local -a checksum
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum=(sha256sum)
+    else
+        checksum=(shasum -a 256)
+    fi
     for destination in "$dist/$archive" "$dist/SHA256SUMS.txt"; do
         if [[ -d "$destination" ]]; then
             printf 'Cannot publish release file to a directory: %s\n' "$destination" >&2
@@ -181,5 +181,51 @@ fi
     } > "$work/SHA256SUMS.txt"
     mv -- "$work/$archive" "$dist/$archive"
     mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
-) 9>> "$dist/.keel-package.lock"
+}
+
+# Keep the lock file in place so all publishers lock the same file.
+lock_file="$dist/.keel-package.lock"
+if [[ "$os" == windows ]]; then
+    # Use the same Win32 sharing lock from Git Bash, MSYS and Cygwin.
+    # PowerShell keeps the file open until the Bash publisher exits.
+    {
+        printf 'set -euo pipefail\n'
+        declare -f publish_release
+        printf 'publish_release %q %q %q\n' "$work" "$archive" "$dist"
+    } > "$work/publish.sh"
+    lock_path=$(cygpath -aw "$lock_file")
+    bash_path=$(cygpath -aw "${BASH%.exe}.exe")
+    publish_path=$(cygpath -am "$work/publish.sh")
+    KEEL_PACKAGE_LOCK_PATH="$lock_path" KEEL_PACKAGE_BASH_PATH="$bash_path" \
+        KEEL_PACKAGE_PUBLISH_PATH="$publish_path" \
+        powershell.exe -NoProfile -NonInteractive -Command '
+            $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop
+            $lock = $null
+            while ($null -eq $lock) {
+                try {
+                    $lock = [IO.File]::Open(
+                        $env:KEEL_PACKAGE_LOCK_PATH,
+                        [IO.FileMode]::OpenOrCreate,
+                        [IO.FileAccess]::ReadWrite,
+                        [IO.FileShare]::None)
+                } catch [IO.IOException] {
+                    # ERROR_SHARING_VIOLATION
+                    if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32) { throw }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+            try {
+                & $env:KEEL_PACKAGE_BASH_PATH $env:KEEL_PACKAGE_PUBLISH_PATH
+                exit $LASTEXITCODE
+            } finally {
+                $lock.Dispose()
+            }
+        '
+else
+    (
+        # Bash holds the lock on fd 9 after the Python helper exits.
+        python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+        publish_release "$work" "$archive" "$dist"
+    ) 9>> "$lock_file"
+fi
 printf '%s\n' "$dist/$archive" "$dist/SHA256SUMS.txt"
