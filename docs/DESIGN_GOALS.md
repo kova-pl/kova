@@ -15,13 +15,14 @@
 - **世界分级模态 `MemManager` 内存治理模型**：默认坚持「栈上值语义 `let` + 世界分级模态 `MemManager` 孤岛（`MutIsland` / 请求级 `ArenaMgr` O(1) 整块复位、`FrozenIsland` O(1) 深度冻结共享、`SlotMap[Tag, T]` 复用池）」，配以 **0%-RC 24B German 布局 `String`/`Bytes`** 与纯 8B 受管引用 `ref mut T` / `ref frozen T` / `ref T`（无运行期代际检查、无隐式 `RefCell`），做到高频请求热路径零隐式堆分配、零 GC 扫描、P99 / P99.9 尾延迟稳定。
 - **可选单岛静默微 GC（`LocalGcMgr`）严格边界化**：针对带环长驻对象图（如 AST、复杂工作流或会话缓存），提供显式选择的单岛 `LocalGcMgr`。其精确非移动标记-清除回收**仅允许在退出 `with_mut` 后的静态静默点触发**——从 `island.root` 精确遍历，零 LLVM 栈图、零写屏障、零安全点，与 `ArenaMgr` 共享 100% 相同的无开销 `NoUnwind` 机器码，绝不污染默认无 GC 热路径。
 
-### 2. Go 级的便捷体验与亚秒级开发循环：好上手、编译快、低磁盘、全局缓存与多 Git Worktree 高复用
+### 2. Go 级的便捷体验与亚秒级开发循环：好上手、编译快、极低随机 IO、异构多盘四区缓存与多 Git Worktree / OverlayFS 高复用
 
 - **好上手、无心智过载**：保留 Go 式的直观语法、无染色结构化并发（无 `async/await` 生态分裂；`with_mut` 内原生允许协程 I/O 挂起）、开箱即用的生产标准库与统一工具链（`keelc build / run / test / fmt / doc / lint / tidy / check / cache / lsp`），日常业务代码无需手写 `<'a>` 生命周期参数或复杂借用注解。
 - **极速 Debug 增量编译与精准 Early Cutoff**：大型多包工程（50–150+ 个包、数十万行代码）中，日常局部修改的 Debug 增量编译与链接壁钟耗时以 **亚秒级（`< 1s`）** 为目标红线。跨包严格实行 **`.bmeta`（仅含头部显式签名/布局/能力契约，守护 Early Cutoff）与 `.sema.json`（函数体推导分析与 Agent 遥测）物理分离**；泛型采用**定义点受检（`[T: Trait]`）+ Typed HIR 单态化 + 按特化键 CAS 复用**（告别运行期字典开销），叠加包内 CGU 分片并发 `-O0`、无 DWARF 展开的纯用户态清理链与按需快链达成。
-- **极低磁盘占用 + 全局内容寻址缓存 + 多 Git Worktree 极高复用**：
-  - 采用「**用户级全局只读分桶 CAS（`~/.cache/keel`）+ 项目级 KB 级薄索引（`.keel-cache`）**」双层架构，彻底告别每个项目或每个分支重复堆积数 GB `target/` 目录的痛点。
-  - **多 Git Worktree 场景一等公民**：对外部依赖与工作区本地包统一实施**路径虚拟化**（`/keel-pkg/<name>@<ver>-<hash>/...` 与 `/keel-ws/<pkg>/...`），叠加跨进程单飞锁（Singleflight `flock`），确保开发者或 AI Agent 同时开启多个 Git Worktree 并行开发、评审、构建时，相同依赖与未改动包/分片实现 **100% 跨 Worktree / 跨项目复用、零重复编译**。
+- **极低随机磁盘 IO + 四区多盘自适应存储 + 多 Git Worktree / OverlayFS 零拷贝复用**（架构规范详见 **[RFC-0009 (`docs/rfcs/0009-multi-zone-low-io-storage.md`)](rfcs/0009-multi-zone-low-io-storage.md)** · Tracked by Issue #68）：
+  - **四区目录路由 × 四种物理存储形态解耦**：面向编译目录、`$HOME`、本机内存盘/NVMe 与共享慢盘（NFS / SMB / OS 挂载 WebDAV / 机械盘 HDD）分离挂载的真实环境，将目录解耦为 **`workspace`（源码与交付区 · `virtual_ro_tree`）**、**`scratch`（瞬态锁与热暂存区 · `tmpfs` `loose_mmap`）**、**`hot_exec`（本机热池与 `@rpath` 动态库执行区 · `loose_mmap` + 只读 `immutable_pack`）** 与 **`cold_shared`（多客户端共享归档区 · `stream_bundle`）** 四区，支持 `statfs`/`rotational` 自动分流与按盘显式绑定，彻底告别重复堆积数 GB `target/` 目录与慢盘随机小文件风暴。
+  - **Debug 源码盘纯只读与多客户端无锁安全**：编译期源码树零中间小文件写入（`lld` 在本机 `tmpfs` 完成随机重定位后仅以 `4 MiB` 顺序流或 CoW `reflink` 交付）；共享慢盘归档区严格实行**零跨机 `flock`、大颗粒顺序压缩封包、128 位随机临时名 + `fsync` 幂等发布与源码乐观双 `stat` 防撕裂读栅栏**。
+  - **多 Git Worktree 与 OverlayFS 沙箱一等公民**：对外部依赖与工作区本地包全链路贯通**路径虚拟化**（`/keel-pkg/<name>@<ver>-<hash>/...` 与 `/keel-ws/<pkg>/...`），叠加 64B 页对齐只读单包 `immutable_pack`（`O_RDONLY + mmap(MAP_SHARED)` 共享宿主机内核物理页缓存、**0 Copy-Up**）、Git Index 免读桥接与 OverlayFS `upperdir` 差集直扫，确保开发者或 AI Agent 同时开启数十个 Git Worktree 或隔离沙箱并行开发、评审、构建时实现 **100% 跨实例零拷贝复用、零重复编译**。
 
 ### 3. 面向 AI 时代：以 AI Agent 为默认第一代码作者，契约自足与人工逐条确认闭环
 
