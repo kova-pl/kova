@@ -122,7 +122,7 @@ bool json_string(std::string_view raw, std::string& value) {
     return true;
 }
 
-enum class DataSyntax { Keel, Json, Lock };
+enum class DataSyntax { Keel, Json, Lock, ModKova };
 
 // Keep this parser confined to data literals. No AST lowering or evaluation is involved.
 class DataReader {
@@ -133,7 +133,13 @@ public:
         err_.clear();
         auto scanned = BuildLexer(src_.text()).scan();
         toks_ = std::move(scanned.tokens);
-        if (scanned.invalid) fail("invalid token");
+        if (scanned.invalid) {
+            if (syntax == DataSyntax::ModKova) {
+                const auto invalid = std::ranges::find(toks_, TokenKind::Invalid, &Token::kind);
+                pos_ = invalid == toks_.end() ? toks_.size() - 1 : invalid - toks_.begin();
+            }
+            fail("invalid token");
+        }
         if (syntax == DataSyntax::Lock) {
             // Writers historically used JSON. Accept Keel literals with or
             // without a leading dot, including their normal comment syntax.
@@ -170,6 +176,13 @@ public:
         ++pos_;
         skip_trivia();
         return true;
+    }
+
+    bool take_tag(std::string_view tag) {
+        const auto start = pos_;
+        if (take(TokenKind::Dot) && word(tag)) return true;
+        pos_ = start;
+        return false;
     }
 
     bool expect(TokenKind kind) {
@@ -325,11 +338,26 @@ bool read_option_value(DataReader& reader, OptionValue& value) {
     }
 }
 
-bool read_dependencies(DataReader& reader, std::map<std::string, ManifestDependency>& deps) {
+enum class WorkspaceRefs { Legacy, Member, Pool };
+
+bool read_dependencies(DataReader& reader, std::map<std::string, ManifestDependency>& deps,
+                       WorkspaceRefs refs) {
     return reader.object([&](const std::string& alias) {
         ManifestDependency dep;
         dep.package = alias;
-        if (!reader.object([&](const std::string& key) {
+        bool has_concrete_fields = false;
+        if (refs != WorkspaceRefs::Legacy && reader.take_tag("workspace")) {
+            dep.workspace_alias = alias;
+            if (reader.take(TokenKind::LParen) &&
+                (!reader.string(*dep.workspace_alias) || !reader.expect(TokenKind::RParen))) return false;
+        } else if (!reader.object([&](const std::string& key) {
+            if (key == "workspace" && refs != WorkspaceRefs::Legacy) {
+                return reader.string(dep.workspace_alias.emplace());
+            }
+            if (key == "options") return reader.object([&](const std::string& option) {
+                return read_option_value(reader, dep.options[option]);
+            });
+            has_concrete_fields = true;
             if (key == "package") return reader.string(dep.package);
             if (key == "version") return read_version(reader, dep.version);
             if (key == "fingerprint") {
@@ -343,11 +371,20 @@ bool read_dependencies(DataReader& reader, std::map<std::string, ManifestDepende
             if (key == "rev") return reader.string(dep.rev) && (!dep.rev.empty() || reader.fail("empty Git revision"));
             if (key == "hash") return reader.string(dep.hash) && (!dep.hash.empty() || reader.fail("empty hash"));
             if (key == "lazy") return reader.boolean(dep.lazy);
-            if (key == "options") return reader.object([&](const std::string& option) {
-                return read_option_value(reader, dep.options[option]);
-            });
             return reader.fail("unknown dependency field `" + key + "`");
         })) return false;
+        if (dep.workspace_alias) {
+            if (refs == WorkspaceRefs::Pool) return reader.fail("workspace pool entries must be concrete");
+            if (!valid_package_name(alias) || !valid_package_name(*dep.workspace_alias)) {
+                return reader.fail("invalid workspace dependency alias for `" + alias + "`");
+            }
+            if (has_concrete_fields) {
+                return reader.fail("workspace reference `" + alias + "` may only specify options");
+            }
+            dep.package.clear();
+            deps.emplace(alias, std::move(dep));
+            return true;
+        }
         if (!valid_package_name(alias) || !valid_package_name(dep.package) ||
             (dep.fingerprint && !verify_fingerprint(dep.package, dep.fingerprint))) {
             return reader.fail("invalid dependency identity for `" + alias + "`");
@@ -404,48 +441,92 @@ std::string format_fingerprint_hex(uint64_t fp) {
     return ss.str();
 }
 
-bool parse_keel_mod(const std::string& content, Manifest& out, std::string& err) {
-    DataReader reader("keel.mod", content, err);
-    Manifest mod;
-    if (!reader.document([&] {
-        return reader.object([&](const std::string& key) {
-            if (key == "name") return reader.string(mod.name);
-            if (key == "version") return read_version(reader, mod.version);
-            if (key == "keel") return read_version(reader, mod.min_keel_version);
-            if (key == "links_native") {
-                if (reader.word("None")) return true;
-                if (reader.word("Some")) return reader.expect(TokenKind::LParen) &&
-                    reader.string(mod.links_native) && reader.expect(TokenKind::RParen);
-                return reader.string(mod.links_native);
-            }
-            if (key == "fingerprint") {
-                return reader.integer(mod.fingerprint) &&
-                       (mod.fingerprint != 0 || reader.fail("empty package fingerprint"));
-            }
-            if (key == "paths") return read_string_list(reader, mod.paths, true);
-            if (key == "dependencies") return read_string_list(reader, mod.dependencies);
-            if (key == "deps") return read_dependencies(reader, mod.deps);
-            if (key == "build_deps") return read_dependencies(reader, mod.build_deps);
-            if (key == "dev_deps") return read_dependencies(reader, mod.dev_deps);
-            if (key == "capabilities") {
-                std::unordered_set<std::string> seen;
-                return reader.array([&] {
-                    std::string cap;
-                    if (!reader.tag(cap)) return false;
-                    if (!valid_capability(cap) || !seen.insert(cap).second) {
-                        return reader.fail("invalid or duplicate capability `." + cap + "`");
-                    }
-                    mod.capabilities.push_back(std::move(cap));
-                    return true;
-                });
-            }
-            return reader.fail("unknown field `" + key + "`");
-        });
-    })) return false;
+namespace {
+
+bool read_mod(DataReader& reader, Manifest& mod, WorkspaceRefs refs) {
+    return reader.object([&](const std::string& key) {
+        if (key == "name") return reader.string(mod.name);
+        if (key == "version") return read_version(reader, mod.version);
+        if (key == "keel") return read_version(reader, mod.min_keel_version);
+        if (key == "links_native") {
+            if (reader.word("None")) return true;
+            if (reader.word("Some")) return reader.expect(TokenKind::LParen) &&
+                reader.string(mod.links_native) && reader.expect(TokenKind::RParen);
+            return reader.string(mod.links_native);
+        }
+        if (key == "fingerprint") {
+            return reader.integer(mod.fingerprint) &&
+                   (mod.fingerprint != 0 || reader.fail("empty package fingerprint"));
+        }
+        if (key == "paths") return read_string_list(reader, mod.paths, true);
+        if (key == "dependencies") return read_string_list(reader, mod.dependencies);
+        if (key == "deps") return read_dependencies(reader, mod.deps, refs);
+        if (key == "build_deps") return read_dependencies(reader, mod.build_deps, refs);
+        if (key == "dev_deps") return read_dependencies(reader, mod.dev_deps, refs);
+        if (key == "capabilities") {
+            std::unordered_set<std::string> seen;
+            return reader.array([&] {
+                std::string cap;
+                if (!reader.tag(cap)) return false;
+                if (!valid_capability(cap) || !seen.insert(cap).second) {
+                    return reader.fail("invalid or duplicate capability `." + cap + "`");
+                }
+                mod.capabilities.push_back(std::move(cap));
+                return true;
+            });
+        }
+        return reader.fail("unknown field `" + key + "`");
+    });
+}
+
+bool validate_mod(DataReader& reader, const Manifest& mod) {
     if (!valid_package_name(mod.name)) return reader.fail("missing or invalid package name");
     if (mod.fingerprint && !verify_fingerprint(mod.name, mod.fingerprint)) {
         return reader.fail("fingerprint checksum mismatch for package `" + mod.name + "`");
     }
+    return true;
+}
+
+bool read_workspace(DataReader& reader, WorkspaceManifest& work, bool& has_members, bool allow_pool) {
+    return reader.object([&](const std::string& key) {
+        if (key == "keel") return read_version(reader, work.min_keel_version);
+        if (key == "members") {
+            has_members = true;
+            return read_string_list(reader, work.members, true, true);
+        }
+        if (key == "overrides" || key == "registries") {
+            auto& target = key == "overrides" ? work.overrides : work.registries;
+            return reader.object([&](const std::string& alias) {
+                auto& value = target[alias];
+                std::string registry_error;
+                return reader.string(value) &&
+                    ((key == "overrides" ? valid_relative_path(value, true) :
+                      validate_sparse_index_url(value, registry_error)) ||
+                     reader.fail("invalid workspace " + key + " entry `" + alias + "`"));
+            });
+        }
+        if (key == "deps" && allow_pool) return read_dependencies(reader, work.deps, WorkspaceRefs::Pool);
+        if (key == "remote_cache") {
+            if (!reader.object([&](const std::string& property) {
+                if (property == "url") return reader.string(work.remote_cache_url);
+                if (property == "mode") return reader.tag(work.remote_cache_mode);
+                return reader.fail("unknown remote cache field `" + property + "`");
+            })) return false;
+            return (work.remote_cache_url.starts_with("grpcs://") &&
+                    work.remote_cache_url.size() > 8 && !work.remote_cache_mode.empty()) ||
+                   reader.fail("remote cache requires a grpcs:// URL and a mode");
+        }
+        return reader.fail("unknown field `" + key + "`");
+    });
+}
+
+}  // namespace
+
+bool parse_keel_mod(const std::string& content, Manifest& out, std::string& err) {
+    DataReader reader("keel.mod", content, err);
+    Manifest mod;
+    if (!reader.document([&] { return read_mod(reader, mod, WorkspaceRefs::Legacy); }) ||
+        !validate_mod(reader, mod)) return false;
     out = std::move(mod);
     return true;
 }
@@ -454,51 +535,90 @@ bool parse_keel_work(const std::string& content, WorkspaceManifest& out, std::st
     DataReader reader("keel.work", content, err);
     WorkspaceManifest work;
     bool has_members = false;
-    if (!reader.document([&] {
-        return reader.object([&](const std::string& key) {
-            if (key == "keel") return read_version(reader, work.min_keel_version);
-            if (key == "members") {
-                has_members = true;
-                return read_string_list(reader, work.members, true, true);
-            }
-            if (key == "overrides" || key == "registries") {
-                auto& target = key == "overrides" ? work.overrides : work.registries;
-                return reader.object([&](const std::string& alias) {
-                    auto& value = target[alias];
-                    std::string registry_error;
-                    return reader.string(value) &&
-                        ((key == "overrides" ? valid_relative_path(value, true) :
-                          validate_sparse_index_url(value, registry_error)) ||
-                         reader.fail("invalid workspace " + key + " entry `" + alias + "`"));
-                });
-            }
-            if (key == "remote_cache") {
-                if (!reader.object([&](const std::string& property) {
-                    if (property == "url") return reader.string(work.remote_cache_url);
-                    if (property == "mode") return reader.tag(work.remote_cache_mode);
-                    return reader.fail("unknown remote cache field `" + property + "`");
-                })) return false;
-                return (work.remote_cache_url.starts_with("grpcs://") &&
-                        work.remote_cache_url.size() > 8 && !work.remote_cache_mode.empty()) ||
-                       reader.fail("remote cache requires a grpcs:// URL and a mode");
-            }
-            return reader.fail("unknown field `" + key + "`");
-        });
-    })) return false;
+    if (!reader.document([&] { return read_workspace(reader, work, has_members, false); })) return false;
     if (!has_members) return reader.fail("missing members array");
     out = std::move(work);
     return true;
 }
 
-bool parse_mod_kova(const std::string&, ModKovaManifest&, std::string& err) {
-    err = "mod.kova: UNIMPLEMENTED";
-    return false;
+bool parse_mod_kova(const std::string& content, ModKovaManifest& out, std::string& err) {
+    DataReader reader("mod.kova", content, err, DataSyntax::ModKova);
+    ModKovaManifest manifest;
+    if (!reader.document([&] {
+        while (reader.kind() != TokenKind::Eof) {
+            const bool exported = reader.take(TokenKind::KwPub);
+            if (exported && reader.kind() != TokenKind::KwConst) return reader.fail("expected const declaration");
+            bool typed = false;
+            std::string_view binding;
+            if (reader.take(TokenKind::KwConst)) {
+                binding = reader.text();
+                if (binding != "mod" && binding != "workspace") {
+                    return reader.fail("expected mod or workspace declaration");
+                }
+                (void)reader.word(binding);
+                typed = reader.take(TokenKind::Colon);
+                if (!typed && !reader.expect(TokenKind::Eq)) return false;
+            }
+
+            const auto type = reader.text();
+            if (type != "Mod" && type != "Workspace") return reader.fail("expected Mod or Workspace literal");
+            const bool is_mod = type == "Mod";
+            if (!binding.empty() && binding != (is_mod ? "mod" : "workspace")) {
+                return reader.fail("manifest type does not match its declaration");
+            }
+            (void)reader.word(type);
+            if (typed) {
+                if (!reader.expect(TokenKind::Eq)) return false;
+                (void)reader.word(type);
+            }
+
+            if (is_mod) {
+                if (manifest.package) return reader.fail("duplicate Mod declaration");
+                auto& mod = manifest.package.emplace();
+                if (!read_mod(reader, mod, WorkspaceRefs::Member) || !validate_mod(reader, mod)) return false;
+            } else {
+                if (manifest.workspace) return reader.fail("duplicate Workspace declaration");
+                bool has_members = false;
+                if (!read_workspace(reader, manifest.workspace.emplace(), has_members, true)) return false;
+                if (!has_members) return reader.fail("missing members array");
+            }
+            (void)reader.take(TokenKind::Semi);
+        }
+        return manifest.package || manifest.workspace || reader.fail("expected at least one manifest declaration");
+    })) return false;
+    out = std::move(manifest);
+    return true;
 }
 
-bool inherit_workspace_dependency(const ManifestDependency&, const WorkspaceManifest&,
-                                  ManifestDependency&, std::string& err) {
-    err = "workspace dependency inheritance: UNIMPLEMENTED";
-    return false;
+bool inherit_workspace_dependency(const ManifestDependency& dependency, const WorkspaceManifest& workspace,
+                                  ManifestDependency& out, std::string& err) {
+    if (!dependency.workspace_alias || !valid_package_name(*dependency.workspace_alias)) {
+        err = "invalid or missing workspace dependency alias";
+        return false;
+    }
+    const auto& alias = *dependency.workspace_alias;
+    if (!dependency.package.empty() || !dependency.version.empty() || dependency.fingerprint != 0 ||
+        !dependency.path.empty() || !dependency.url.empty() || !dependency.git.empty() ||
+        !dependency.rev.empty() || !dependency.hash.empty() || dependency.lazy) {
+        err = "workspace reference `" + alias + "` may only specify options";
+        return false;
+    }
+    const auto entry = workspace.deps.find(alias);
+    if (entry == workspace.deps.end()) {
+        err = "missing workspace dependency `" + alias + "`";
+        return false;
+    }
+    if (entry->second.workspace_alias) {
+        err = "workspace pool entry `" + alias + "` must be concrete";
+        return false;
+    }
+    auto resolved = entry->second;
+    for (const auto& [key, value] : dependency.options) {
+        resolved.options.insert_or_assign(key, value);
+    }
+    out = std::move(resolved);
+    err.clear();
+    return true;
 }
 
 bool discover_workspace_members(const ManifestLocation&, std::vector<WorkspaceMember>&,

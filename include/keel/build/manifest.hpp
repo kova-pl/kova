@@ -22,7 +22,7 @@ struct ManifestDependency {
     std::string package;
     std::string version;
     uint64_t fingerprint = 0;
-    std::string path;
+    std::string path;  // Relative to the package root for direct package dependencies.
     std::string url;
     std::string git;
     std::string rev;
@@ -116,11 +116,14 @@ struct DefaultStepDag {
     return parse_keel_mod(content, out, err);
 }
 
-// The following mod.kova entry points currently report UNIMPLEMENTED.
 // Success replaces out and clears err. Failure preserves out and sets err.
 //
 // Parses static mod.kova data with no filesystem access or code evaluation.
+// Accepts Mod and Workspace record literals directly or in const declarations
+// named mod and workspace. A typed declaration can use an anonymous record.
 // Inherited references stay unresolved in all three package dependency scopes.
+// .workspace uses the local alias. .workspace("alias") names a pool entry.
+// A record with a workspace alias field can also supply an options record.
 // Invalid data reports a mod.kova diagnostic with the source position.
 [[nodiscard]] bool parse_mod_kova(const std::string& content, ModKovaManifest& out, std::string& err);
 
@@ -128,10 +131,13 @@ struct DefaultStepDag {
 // with the member value taking precedence. The result has no workspace alias
 // and its path, if present, is still relative to the workspace root.
 // Missing aliases, inherited pool entries and mixed source/reference fields are errors.
+// Success replaces out and clears err. Failure preserves out and sets err.
 [[nodiscard]] bool inherit_workspace_dependency(const ManifestDependency& dependency,
                                                 const WorkspaceManifest& workspace,
                                                 ManifestDependency& out, std::string& err);
 
+// Workspace member and project context discovery currently report UNIMPLEMENTED.
+//
 // Reads the selected workspace file and discovers its declared packages.
 // Member paths are root-relative and '*' matches one directory component.
 // Include a package declared at the combined root. Return each member once,
