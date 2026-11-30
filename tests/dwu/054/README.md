@@ -32,10 +32,15 @@ server CA/hostname/expiry verification, TLS 1.2 rejection, lease admission/repla
 token/build ID denial, malformed/fragmented frames, stalled peers, close_notify,
 restart and destruction with an active handshake. Fixtures are generated in a
 temporary directory with explicit expiration dates; no private keys are checked in.
+On Windows it also relocates the executable and OpenSSL DLL pair to a Unicode
+directory, verifies that both modules loaded from that directory, and repeats
+an authenticated exchange, credential rejection and shutdown there.
 
 On POSIX, `dwu054_socketpair` additionally exercises the same context and accepted
 socket implementation with real TLS over socket pairs. This verifies authentication,
 wire authorization, fragmentation, timeout and close_notify even in sandboxes
 that deny TCP binds. It does not replace execution of the Windows loopback gate.
+Its BIO regression checks that expired reads and writes fail even with queued
+input and a writable socket, while leaving that input and output untouched.
 The top-level acceptance presets remain owned by the host; no shared build files
 or existing tests are changed by this unit.

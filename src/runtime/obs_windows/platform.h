@@ -1,6 +1,7 @@
 /* Private to transport.inc. POSIX support runs the same TLS engine in tests. */
 #include <limits.h>
 #include <stdio.h>
+#include <wchar.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,6 +13,7 @@
 typedef SOCKET obs_socket_t;
 typedef HMODULE obs_module_t;
 typedef int obs_socklen_t;
+typedef wchar_t obs_path_char_t;
 #define OBS_INVALID_SOCKET INVALID_SOCKET
 #define OBS_NET(name) obs_net.name
 #define OBS_NET_SYMBOLS(X) \
@@ -34,8 +36,11 @@ static struct {
     OBS_NET_SYMBOLS(OBS_NET_FIELD)
 #undef OBS_NET_FIELD
 } obs_net;
-static obs_module_t obs_load(const char *path) {
-    return LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+static obs_module_t obs_load(const wchar_t *dir, const wchar_t *name) {
+    wchar_t path[1024];
+    int n = swprintf(path, sizeof(path) / sizeof(*path), L"%ls/%ls", dir, name);
+    return n > 0 && (size_t)n < sizeof(path) / sizeof(*path) ?
+        LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) : NULL;
 }
 static void obs_unload(obs_module_t module) { FreeLibrary(module); }
 static bool obs_symbol(obs_module_t module, const char *name, void *out, size_t size) {
@@ -64,9 +69,14 @@ static bool obs_retry(void) {
 typedef int obs_socket_t;
 typedef void *obs_module_t;
 typedef socklen_t obs_socklen_t;
+typedef char obs_path_char_t;
 #define OBS_INVALID_SOCKET (-1)
 #define OBS_NET(name) name
-static obs_module_t obs_load(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+static obs_module_t obs_load(const char *dir, const char *name) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return n > 0 && (size_t)n < sizeof(path) ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
+}
 static void obs_unload(obs_module_t module) { dlclose(module); }
 static bool obs_symbol(obs_module_t module, const char *name, void *out, size_t size) {
     void *address = dlsym(module, name);

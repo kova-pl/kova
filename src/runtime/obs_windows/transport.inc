@@ -76,22 +76,29 @@ struct obs_windows_transport {
 };
 
 /* Custom BIO preserves the full Winsock SOCKET width (SSL_set_fd takes int). */
+struct obs_bio_state {
+    obs_socket_t fd;
+    uint64_t end;
+};
 static int obs_bio_read(obs_bio_t *bio, char *data, int size) {
-    obs_socket_t fd = *(obs_socket_t *)obs_tls.BIO_get_data(bio);
+    const struct obs_bio_state *state = obs_tls.BIO_get_data(bio);
     obs_tls.BIO_clear_flags(bio, 15);
-    int result = OBS_NET(recv)(fd, data, size, 0);
+    /* OpenSSL may process multiple control records before returning to us. */
+    if (obs_transport_now() >= state->end) return -1;
+    int result = OBS_NET(recv)(state->fd, data, size, 0);
     if (result < 0 && obs_retry()) obs_tls.BIO_set_flags(bio, 1 | 8);
     return result;
 }
 static int obs_bio_write(obs_bio_t *bio, const char *data, int size) {
-    obs_socket_t fd = *(obs_socket_t *)obs_tls.BIO_get_data(bio);
+    const struct obs_bio_state *state = obs_tls.BIO_get_data(bio);
     obs_tls.BIO_clear_flags(bio, 15);
+    if (obs_transport_now() >= state->end) return -1;
 #if defined(MSG_NOSIGNAL)
     const int flags = MSG_NOSIGNAL;
 #else
     const int flags = 0;
 #endif
-    int result = OBS_NET(send)(fd, data, size, flags);
+    int result = OBS_NET(send)(state->fd, data, size, flags);
     if (result < 0 && obs_retry()) obs_tls.BIO_set_flags(bio, 2 | 8);
     return result;
 }
@@ -100,13 +107,11 @@ static long obs_bio_control(obs_bio_t *bio, int command, long arg, void *ptr) {
     return command == 11; /* BIO_CTRL_FLUSH */
 }
 
-static bool obs_tls_pair(const char *dir, const char *crypto_name, const char *ssl_name) {
-    char path[1024];
-    int n = snprintf(path, sizeof(path), "%s/%s", dir, crypto_name);
-    obs_module_t crypto = n > 0 && (size_t)n < sizeof(path) ? obs_load(path) : NULL;
+static bool obs_tls_pair(const obs_path_char_t *dir, const obs_path_char_t *crypto_name,
+                         const obs_path_char_t *ssl_name) {
+    obs_module_t crypto = obs_load(dir, crypto_name);
     if (!crypto) return false;
-    n = snprintf(path, sizeof(path), "%s/%s", dir, ssl_name);
-    obs_module_t ssl = n > 0 && (size_t)n < sizeof(path) ? obs_load(path) : NULL;
+    obs_module_t ssl = obs_load(dir, ssl_name);
     if (!ssl) goto fail;
 #define OBS_LOAD_SSL(result, name, args) \
     if (!obs_symbol(ssl, #name, &obs_tls.name, sizeof(obs_tls.name))) goto fail;
@@ -134,30 +139,30 @@ fail:
 static void obs_tls_initialize(void) {
 #if defined(_WIN32)
     /* Load Winsock dynamically so the standalone archive needs no new link edge. */
-    HMODULE net = LoadLibraryExA("ws2_32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE net = LoadLibraryExW(L"ws2_32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!net) return;
 #define OBS_LOAD_NET(result, name, args) \
     if (!obs_symbol(net, #name, &obs_net.name, sizeof(obs_net.name))) { FreeLibrary(net); return; }
     OBS_NET_SYMBOLS(OBS_LOAD_NET)
 #undef OBS_LOAD_NET
-    char app[MAX_PATH], system[MAX_PATH];
-    const char *dirs[] = {NULL, NULL, "C:/Program Files/OpenSSL-Win64/bin",
-                                      "C:/Program Files/OpenSSL-Win32/bin"};
-    DWORD n = GetModuleFileNameA(NULL, app, sizeof(app));
-    char *end = n && n < sizeof(app) ? strrchr(app, '\\') : NULL;
+    wchar_t app[MAX_PATH], system[MAX_PATH];
+    const wchar_t *dirs[] = {NULL, NULL, L"C:/Program Files/OpenSSL-Win64/bin",
+                                         L"C:/Program Files/OpenSSL-Win32/bin"};
+    DWORD n = GetModuleFileNameW(NULL, app, MAX_PATH);
+    wchar_t *end = n && n < MAX_PATH ? wcsrchr(app, L'\\') : NULL;
     if (end) { *end = 0; dirs[0] = app; }
-    UINT length = GetSystemDirectoryA(system, sizeof(system));
-    if (length && length < sizeof(system)) dirs[1] = system;
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    if (length && length < MAX_PATH) dirs[1] = system;
 #if defined(_M_ARM64) || defined(__aarch64__)
-#define OBS_ARCH "-arm64"
+#define OBS_ARCH L"-arm64"
 #elif defined(_WIN64)
-#define OBS_ARCH "-x64"
+#define OBS_ARCH L"-x64"
 #else
-#define OBS_ARCH ""
+#define OBS_ARCH L""
 #endif
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i)
-        if (dirs[i] && (obs_tls_pair(dirs[i], "libcrypto-3" OBS_ARCH ".dll", "libssl-3" OBS_ARCH ".dll") ||
-                        obs_tls_pair(dirs[i], "libcrypto-3.dll", "libssl-3.dll"))) return;
+        if (dirs[i] && (obs_tls_pair(dirs[i], L"libcrypto-3" OBS_ARCH L".dll", L"libssl-3" OBS_ARCH L".dll") ||
+                        obs_tls_pair(dirs[i], L"libcrypto-3.dll", L"libssl-3.dll"))) return;
 #undef OBS_ARCH
 #elif defined(__APPLE__)
     (void)obs_tls_pair("/opt/homebrew/opt/openssl@3/lib", "libcrypto.3.dylib", "libssl.3.dylib");
@@ -307,14 +312,15 @@ static int obs_windows_serve_peer(keel_obs_stub_t *stub, struct obs_windows_tran
                                  obs_socket_t fd) {
     int result = -1;
     obs_ssl_t *ssl = NULL;
+    uint64_t end = obs_transport_now() + transport->timeout_ms;
+    struct obs_bio_state state = {fd, end};
     if (!obs_socket_prepare(fd)) goto done;
     ssl = obs_tls.SSL_new(transport->context);
     obs_bio_t *bio = ssl ? obs_tls.BIO_new(obs_tls.method) : NULL;
     if (!bio) goto done;
-    obs_tls.BIO_set_data(bio, &fd);
+    obs_tls.BIO_set_data(bio, &state);
     obs_tls.BIO_set_init(bio, 1);
     obs_tls.SSL_set_bio(ssl, bio, bio);
-    uint64_t end = obs_transport_now() + transport->timeout_ms;
     for (;;) {
         if (obs_transport_now() >= end) goto done;
         obs_tls.ERR_clear_error();

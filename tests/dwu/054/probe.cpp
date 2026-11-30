@@ -7,10 +7,37 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using namespace std::chrono_literals;
 using namespace keel::obs;
 
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (false)
+
+#ifdef _WIN32
+static void libraries() {
+    // Report the actual modules so fallback installations cannot mask a broken
+    // executable-directory lookup in the Unicode deployment regression.
+    const wchar_t *names[] = {L"libcrypto-3.dll", L"libssl-3.dll",
+                             L"libcrypto-3-x64.dll", L"libssl-3-x64.dll",
+                             L"libcrypto-3-arm64.dll", L"libssl-3-arm64.dll"};
+    unsigned count = 0;
+    for (const auto *name : names) {
+        HMODULE module = GetModuleHandleW(name);
+        if (!module) continue;
+        wchar_t path[MAX_PATH];
+        DWORD size = GetModuleFileNameW(module, path, MAX_PATH);
+        CHECK(size && size < MAX_PATH);
+        const auto utf8 = std::filesystem::path(path).u8string();
+        std::cout.write(reinterpret_cast<const char *>(utf8.data()),
+                        static_cast<std::streamsize>(utf8.size())) << '\n';
+        ++count;
+    }
+    CHECK(count == 2);
+}
+#endif
 
 static keel_obs_config_t runtime_config() {
     keel_obs_config_t config{};
@@ -84,6 +111,12 @@ static int server(int argc, char **argv) {
     for (;;) {
         int port = keel_obs_windows_listen(stub.get(), &tls);
         CHECK(port > 0);
+#ifdef _WIN32
+        if (std::string_view(argv[1]) == "libraries") {
+            libraries();
+            return 0;
+        }
+#endif
         CHECK(keel_obs_windows_listen(stub.get(), &tls) == -1);
         CHECK(keel_obs_serve_once(stub.get()) == -1); // Nonblocking, idle listener.
         std::jthread worker([&](std::stop_token stop) {

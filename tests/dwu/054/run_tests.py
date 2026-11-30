@@ -1,6 +1,7 @@
 """Real TLS/wire integration; native POSIX runs the Windows TLS engine too."""
 import contextlib
 from pathlib import Path
+import shutil
 import socket
 import ssl
 import struct
@@ -58,8 +59,8 @@ def certificates(root):
 
 
 @contextlib.contextmanager
-def server(root, cert="server"):
-    process = subprocess.Popen([PROBE, "server", str(root / f"{cert}.pem"),
+def server(root, cert="server", probe=None):
+    process = subprocess.Popen([probe or PROBE, "server", str(root / f"{cert}.pem"),
                                 str(root / f"{cert}.key"), str(root / "ca.pem")],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True)
@@ -145,8 +146,40 @@ def shared_client(root, port, success=True, host="127.0.0.1", ca="ca"):
     require((result.returncode == 0) == success, result.stdout + result.stderr)
 
 
+def unicode_deployment(root):
+    if sys.platform != "win32":
+        return
+
+    def libraries(probe):
+        result = subprocess.run([str(probe), "libraries", str(root / "server.pem"),
+                                 str(root / "server.key"), str(root / "ca.pem")],
+                                capture_output=True, text=True, encoding="utf-8", timeout=8)
+        require(result.returncode == 0, result.stdout + result.stderr)
+        paths = [Path(line) for line in result.stdout.splitlines()]
+        require(len(paths) == 2, "expected the loaded OpenSSL pair")
+        return paths
+
+    source = Path(PROBE).resolve()
+    deployed = root / "deployment-\u6d4b\u8bd5-\U0001f9ed"
+    deployed.mkdir()
+    probe = deployed / source.name
+    shutil.copy2(source, probe)
+    # Preserve any compiler runtime dependencies shipped beside the probe.
+    for dependency in source.parent.glob("*.dll"):
+        shutil.copy2(dependency, deployed / dependency.name)
+    for dependency in libraries(source):
+        shutil.copy2(dependency, deployed / dependency.name)
+    require(all(path.parent.resolve() == deployed.resolve() for path in libraries(probe)),
+            "OpenSSL fell back instead of loading beside the Unicode executable")
+    with server(root, probe=str(probe)) as (_, port):
+        require(exchange(root, port)[0] == 0, "Unicode deployment mTLS exchange")
+        rejected(root, port, identity="wrong-name")
+        require(exchange(root, port)[0] == 0, "Unicode deployment credential rejection recovery")
+
+
 def run(root):
     certificates(root)
+    unicode_deployment(root)
     with server(root) as (process, port):
         require(exchange(root, port)[0] == 0, "trusted overview")
         shared_client(root, port)
