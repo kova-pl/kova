@@ -683,6 +683,53 @@ add_custom_command(
 )
 
 if(KEEL_BOOTSTRAP_FROM_SEED)
+    # The frozen pre-BC-04 seed cannot parse explicit conversions. Build one
+    # private compiler from a compatibility copy, then compile the real sources
+    # with its current parser. Never downgrade conversions in the source tree.
+    file(STRINGS "${KEEL_BOOTSTRAP_SEED}" _keel_seed_numeric_parser
+        REGEX "^FN parse_numeric_conversion ")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KEEL_BOOTSTRAP_SEED}")
+    if(NOT _keel_seed_numeric_parser)
+        set(_keel_bc04_compat_root "${CMAKE_CURRENT_BINARY_DIR}/bc04-bootstrap")
+        foreach(_source IN LISTS _keel_stage1_sources)
+            file(RELATIVE_PATH _relative "${CMAKE_CURRENT_SOURCE_DIR}" "${_source}")
+            if(NOT _relative STREQUAL "stage1/state.keel")
+                configure_file("${_source}" "${_keel_bc04_compat_root}/${_relative}" COPYONLY)
+            endif()
+        endforeach()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel" _keel_compat_state)
+        string(REGEX REPLACE "([A-Za-z_][A-Za-z_0-9]*)\\.bitcast\\[(u64|i64)\\]\\(\\)"
+            "(\\1 as \\2)" _keel_compat_state "${_keel_compat_state}")
+        string(REPLACE ").bitcast[i64]()" ") as i64"
+            _keel_compat_state "${_keel_compat_state}")
+        set(_keel_compat_state_file "${_keel_bc04_compat_root}/stage1/state.keel")
+        set(_keel_previous_compat_state "")
+        if(EXISTS "${_keel_compat_state_file}")
+            file(READ "${_keel_compat_state_file}" _keel_previous_compat_state)
+        endif()
+        if(NOT _keel_compat_state STREQUAL _keel_previous_compat_state)
+            file(WRITE "${_keel_compat_state_file}" "${_keel_compat_state}")
+        endif()
+        set(_keel_bc04_compat_exe "${_keel_bc04_compat_root}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+        add_custom_command(
+            OUTPUT "${_keel_bc04_compat_exe}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_bc04_compat_root}/std"
+            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_seed_exe}"
+                    build "${_keel_bc04_compat_root}/stage1/keelc_s1.keel"
+                    -o "${_keel_bc04_compat_exe}" --self-link
+                    "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            DEPENDS ${_keel_stage1_sources} "${_keel_compat_state_file}"
+                    "${_keel_seed_exe}" "${_keel_backend_rsp}"
+            VERBATIM
+            COMMENT "Bridging the pre-BC-04 seed to explicit numeric conversions"
+        )
+        set(_keel_stage1_bootstrap_command "${_keel_bc04_compat_exe}")
+        set(_keel_stage1_bootstrap_dep "${_keel_bc04_compat_exe}")
+    endif()
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
@@ -704,7 +751,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 ${_keel_stage1_bootstrap_flags}
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} "${_keel_seed_exe}" "${_keel_backend_rsp}"
+        DEPENDS ${_keel_stage1_sources} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Bootstrapping the self-hosted keelc from Stage-1 KIR seed"
     )
@@ -810,6 +857,12 @@ set_tests_properties(keelc_bc05_builtins_fmt PROPERTIES TIMEOUT 120)
 add_test(NAME keelc_bc04_numeric COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_numeric_test.keel")
 set_tests_properties(keelc_bc04_numeric PROPERTIES TIMEOUT 120)
+
+add_test(NAME keelc_bc04_migration COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_migrate_bc04_as.py"
+    --compiler "${_keel_public_exe}")
+set_tests_properties(keelc_bc04_migration PROPERTIES TIMEOUT 150
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
