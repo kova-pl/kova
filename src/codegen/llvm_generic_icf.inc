@@ -5,9 +5,11 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Function.h>
@@ -67,7 +69,6 @@ inline llvm::Function* emit_musttail_generic_thunk(
 }
 
 // Appends safe Identical Code Folding flags across all 4 Embedded LLD backends (RFC-0015 §6.2.2).
-// Never enables `--icf=all` so distinct function pointer comparisons remain standards-compliant.
 inline void append_safe_icf_lld_flags(
     LinkerFlavor flavor,
     bool is_release,
@@ -89,8 +90,7 @@ inline void append_safe_icf_lld_flags(
     }
 }
 
-// Guards against O(Module) debug-metadata cloning blowup during `CoroSplitPass` (RFC-0015 §6.3.2):
-// defaults unbreakpointed `-O0` coroutine helper clones to `DebugDirectivesOnly`/`LineTablesOnly`.
+// Guards against O(Module) debug-metadata cloning blowup during `CoroSplitPass` (RFC-0015 §6.3.2).
 [[nodiscard]] inline llvm::DICompileUnit::DebugEmissionKind select_coro_helper_debug_emission(
     bool may_suspend,
     int opt_level,

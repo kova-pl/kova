@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "keel/build/registry.hpp"
@@ -175,7 +176,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
     // Compute Level-2 body + SCC fixed-point hashes bottom-up along reverse topological SCC order.
     for (const auto& comp : sccs) {
         std::unordered_set<size_t> in_scc(comp.begin(), comp.end());
-        // Fixed-point refinement for mutually recursive generic SCCs (converges in <= |comp| + 1 rounds).
         const size_t rounds = comp.size() > 1 ? (comp.size() + 1) : 1;
         for (size_t iter = 0; iter < rounds; ++iter) {
             std::vector<std::string> next_fp;
@@ -183,7 +183,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
             for (const size_t idx : comp) {
                 const auto& fn = inputs[idx];
                 if (!fn.is_generic_instantiation) {
-                    // Hand-written user functions incorporate their own symbol so they stay distinct in GEC.
                     next_fp.push_back(blake3_128_hex("USER|" + fn.symbol + "|" + full_fp[idx]));
                     continue;
                 }
@@ -237,7 +236,7 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
         const size_t primary_idx = members.front();
         decisions[primary_idx].target_representative = coalesced_rep;
         decisions[primary_idx].action = CoalesceActionKind::EmitRepresentative;
-        decisions[primary_idx].mark_unnamed_addr = true;
+        decisions[primary_idx].mark_unnamed_addr = !inputs[primary_idx].address_taken;
 
         for (size_t m = 1; m < members.size(); ++m) {
             const size_t idx = members[m];
@@ -246,11 +245,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
                 ? CoalesceActionKind::EmitMustTailThunk
                 : CoalesceActionKind::RewriteDirectToRep;
             decisions[idx].mark_unnamed_addr = !inputs[idx].address_taken;
-        }
-        // If the primary instance itself had its address taken, keep a musttail thunk on its public symbol too
-        // while still emitting `__keel_coalesced_<hash>` as the shared implementation body.
-        if (inputs[primary_idx].address_taken) {
-            decisions[primary_idx].mark_unnamed_addr = false;
         }
     }
     return decisions;
@@ -318,7 +312,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
     for (const size_t idx : sorted_indices) {
         const auto& fn = deduplicated_fns[idx];
         std::optional<uint32_t> preferred;
-        // Prefer co-locating with an already-assigned direct callee that still has instruction budget.
         for (const auto& callee : fn.direct_callees) {
             const auto it = assigned_cgu.find(callee);
             if (it != assigned_cgu.end() &&
@@ -331,7 +324,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
         if (preferred.has_value()) {
             chosen = *preferred;
         } else {
-            // Deterministic min-load bin selection (ties broken by lowest cgu_index).
             for (uint32_t c = 1; c < num_cgus; ++c) {
                 if (plans[c].total_instructions < plans[chosen].total_instructions) {
                     chosen = c;
@@ -343,7 +335,6 @@ inline std::string compute_level1_layout_hash(const GenericKirFunctionInput& fn)
         assigned_cgu.emplace(fn.symbol, chosen);
     }
 
-    // Remove any empty trailing CGUs and compute content-addressed BLAKE3 CAS keys.
     plans.erase(
         std::remove_if(plans.begin(), plans.end(),
                        [](const CguSlicePlan& p) { return p.ordered_symbols.empty(); }),
