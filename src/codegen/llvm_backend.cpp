@@ -337,6 +337,14 @@ public:
             " " + std::to_string(layout.getABITypeAlign(type).value());
         if (auto* structure = llvm::dyn_cast<llvm::StructType>(type)) {
             const auto* record = std::get_if<sema::StructTypeSem>(&tp_.get(id).kind);
+            if (record && record->bitpack_mode != 0) {
+                std::string bp_res = std::to_string(record->bitpack_bytes) + " 1";
+                for (const auto& f : record->fields) {
+                    bp_res += " " + std::to_string(f.bit_offset / 8) +
+                        " " + std::to_string((f.bit_width + 7) / 8) + " 1";
+                }
+                return bp_res;
+            }
             const auto paths = field_paths_.find(type);
             const auto count = record ? record->fields.size() : structure->getNumElements();
             for (unsigned i = 0; i < count; ++i) {
@@ -797,6 +805,11 @@ private:
     }
 
     void define_struct_layout(llvm::StructType* type, const sema::StructTypeSem& st) {
+        if (st.bitpack_mode != 0) {
+            const uint64_t bytes = std::max<uint64_t>(1, st.bitpack_bytes);
+            type->setBody({llvm::ArrayType::get(i8_ty(), bytes)}, true);
+            return;
+        }
         const auto& layout = llvm_mod_->getDataLayout();
         // These two records mirror the runtime's keel_trap_info_t.
         const bool native_trap = st.is_repr_c && (st.name == "$isolate.native_trap" ||
@@ -851,6 +864,167 @@ private:
         auto* value = custom == field_paths_.end() ? builder_.CreateExtractValue(aggregate, index, name)
             : builder_.CreateExtractValue(aggregate, custom->second.at(index), name);
         return index == 1 && native_trap_layouts_.contains(aggregate->getType()) ? string_from_c(value) : value;
+    }
+
+    llvm::Value* emit_bitpack_raw_bits(llvm::Value* bytes_ptr, uint32_t total_bytes, bool is_be,
+                                       uint32_t bit_offset, uint32_t bit_width) {
+        const uint32_t first_byte = bit_offset / 8;
+        const uint32_t end_bit = bit_offset + bit_width;
+        const uint32_t last_byte_excl = (end_bit + 7) / 8;
+        for (uint32_t win : {1u, 2u, 4u, 8u}) {
+            if (win > total_bytes) continue;
+            uint32_t win_off = first_byte;
+            if (win_off + win > total_bytes) win_off = total_bytes - win;
+            if (win_off <= first_byte && (win_off + win) >= last_byte_excl) {
+                auto* int_ty = llvm::IntegerType::get(ctx_, win * 8);
+                auto* ptr = win_off == 0 ? bytes_ptr
+                    : builder_.CreateInBoundsGEP(i8_ty(), bytes_ptr, builder_.getInt64(win_off));
+                llvm::Value* word = builder_.CreateAlignedLoad(int_ty, ptr, llvm::Align(1));
+                const bool swap = (win > 1) && (is_be ? llvm_mod_->getDataLayout().isLittleEndian()
+                                                      : llvm_mod_->getDataLayout().isBigEndian());
+                if (swap) word = builder_.CreateIntrinsic(llvm::Intrinsic::bswap, {int_ty}, {word});
+                const uint32_t local_off = bit_offset - win_off * 8;
+                const uint32_t shift = is_be ? (win * 8 - (local_off + bit_width)) : local_off;
+                if (shift > 0) word = builder_.CreateLShr(word, llvm::ConstantInt::get(int_ty, shift));
+                if (bit_width < win * 8) {
+                    const uint64_t mask = (uint64_t{1} << bit_width) - 1;
+                    word = builder_.CreateAnd(word, llvm::ConstantInt::get(int_ty, mask));
+                }
+                return win < 8 ? builder_.CreateZExt(word, i64_ty()) : word;
+            }
+        }
+        const uint32_t span_bytes = last_byte_excl - first_byte;
+        auto* i128 = llvm::Type::getInt128Ty(ctx_);
+        llvm::Value* acc = llvm::ConstantInt::get(i128, 0);
+        for (uint32_t b = 0; b < span_bytes; ++b) {
+            auto* ptr = builder_.CreateInBoundsGEP(i8_ty(), bytes_ptr, builder_.getInt64(first_byte + b));
+            llvm::Value* byte_val = builder_.CreateZExt(builder_.CreateAlignedLoad(i8_ty(), ptr, llvm::Align(1)), i128);
+            const uint32_t b_shift = is_be ? ((span_bytes - 1 - b) * 8) : (b * 8);
+            if (b_shift > 0) byte_val = builder_.CreateShl(byte_val, llvm::ConstantInt::get(i128, b_shift));
+            acc = builder_.CreateOr(acc, byte_val);
+        }
+        const uint32_t local_off = bit_offset - first_byte * 8;
+        const uint32_t shift = is_be ? (span_bytes * 8 - (local_off + bit_width)) : local_off;
+        if (shift > 0) acc = builder_.CreateLShr(acc, llvm::ConstantInt::get(i128, shift));
+        llvm::Value* raw64 = builder_.CreateTrunc(acc, i64_ty());
+        if (bit_width < 64) {
+            const uint64_t mask = (uint64_t{1} << bit_width) - 1;
+            raw64 = builder_.CreateAnd(raw64, llvm::ConstantInt::get(i64_ty(), mask));
+        }
+        return raw64;
+    }
+
+    void emit_bitpack_write_bits(llvm::Value* bytes_ptr, bool is_be, uint32_t bit_offset,
+                                 uint32_t bit_width, llvm::Value* raw64) {
+        if (bit_width < 64) {
+            const uint64_t mask = (uint64_t{1} << bit_width) - 1;
+            raw64 = builder_.CreateAnd(raw64, llvm::ConstantInt::get(i64_ty(), mask));
+        }
+        const uint32_t first_byte = bit_offset / 8;
+        const uint32_t last_byte_excl = (bit_offset + bit_width + 7) / 8;
+        const uint32_t span_bytes = last_byte_excl - first_byte;
+        const uint32_t local_off = bit_offset - first_byte * 8;
+        const uint32_t shift = is_be ? (span_bytes * 8 - (local_off + bit_width)) : local_off;
+        auto* i128 = llvm::Type::getInt128Ty(ctx_);
+        llvm::Value* val128 = builder_.CreateZExt(raw64, i128);
+        if (shift > 0) val128 = builder_.CreateShl(val128, llvm::ConstantInt::get(i128, shift));
+        llvm::APInt mask128(128, 0);
+        mask128.setBits(shift, shift + bit_width);
+        for (uint32_t b = 0; b < span_bytes; ++b) {
+            const uint32_t b_shift = is_be ? ((span_bytes - 1 - b) * 8) : (b * 8);
+            const uint8_t b_mask = static_cast<uint8_t>(mask128.lshr(b_shift).trunc(8).getZExtValue());
+            if (b_mask == 0) continue;
+            llvm::Value* shifted = b_shift > 0
+                ? builder_.CreateLShr(val128, llvm::ConstantInt::get(i128, b_shift)) : val128;
+            llvm::Value* b_bits = builder_.CreateTrunc(shifted, i8_ty());
+            if (b_mask != 0xFF)
+                b_bits = builder_.CreateAnd(b_bits, llvm::ConstantInt::get(i8_ty(), b_mask));
+            auto* ptr = builder_.CreateInBoundsGEP(i8_ty(), bytes_ptr, builder_.getInt64(first_byte + b));
+            if (b_mask == 0xFF) {
+                builder_.CreateAlignedStore(b_bits, ptr, llvm::Align(1));
+            } else {
+                llvm::Value* old_b = builder_.CreateAlignedLoad(i8_ty(), ptr, llvm::Align(1));
+                llvm::Value* cleared = builder_.CreateAnd(old_b, llvm::ConstantInt::get(i8_ty(), static_cast<uint8_t>(~b_mask)));
+                builder_.CreateAlignedStore(builder_.CreateOr(cleared, b_bits), ptr, llvm::Align(1));
+            }
+        }
+    }
+
+    llvm::Value* emit_bitpack_field_from_ptr(llvm::Value* bytes_ptr, const sema::StructTypeSem& st, unsigned index) {
+        const auto& field = st.fields.at(index);
+        const bool is_be = st.bitpack_mode == 1;
+        if (const auto* nested = std::get_if<sema::StructTypeSem>(&tp_.get(field.type).kind);
+            nested && nested->bitpack_mode != 0) {
+            auto* nested_ty = llvm_type(field.type);
+            auto* dst = create_entry_alloca(nested_ty, "bitpack.nested.out");
+            for (uint32_t b = 0; b < nested->bitpack_bytes; ++b) {
+                llvm::Value* byte64 = emit_bitpack_raw_bits(bytes_ptr, st.bitpack_bytes, is_be,
+                                                            field.bit_offset + b * 8, 8);
+                auto* dst_b = builder_.CreateInBoundsGEP(i8_ty(), dst, builder_.getInt64(b));
+                builder_.CreateAlignedStore(builder_.CreateTrunc(byte64, i8_ty()), dst_b, llvm::Align(1));
+            }
+            return builder_.CreateLoad(nested_ty, dst);
+        }
+        llvm::Value* raw64 = emit_bitpack_raw_bits(bytes_ptr, st.bitpack_bytes, is_be,
+                                                   field.bit_offset, field.bit_width);
+        if (field.type == tp_.bool_type()) {
+            return builder_.CreateICmpNE(raw64, llvm::ConstantInt::get(i64_ty(), 0));
+        }
+        if (std::holds_alternative<sema::EnumTypeSem>(tp_.get(field.type).kind)) {
+            auto* et = llvm_type(field.type);
+            auto* tag_ty = llvm::cast<llvm::IntegerType>(llvm::cast<llvm::StructType>(et)->getElementType(0));
+            return builder_.CreateInsertValue(llvm::Constant::getNullValue(et),
+                                              builder_.CreateTruncOrBitCast(raw64, tag_ty), 0);
+        }
+        auto* int_ty = llvm::cast<llvm::IntegerType>(llvm_type(field.type));
+        const unsigned host_bits = int_ty->getIntegerBitWidth();
+        llvm::Value* val = host_bits < 64 ? builder_.CreateTrunc(raw64, int_ty)
+            : (host_bits > 64 ? builder_.CreateZExt(raw64, int_ty) : raw64);
+        if (tp_.is_signed_int(field.type) && field.bit_width < host_bits) {
+            auto* sh = llvm::ConstantInt::get(int_ty, host_bits - field.bit_width);
+            val = builder_.CreateAShr(builder_.CreateShl(val, sh), sh);
+        }
+        return val;
+    }
+
+    llvm::Value* emit_bitpack_field_value(llvm::Value* agg_val, sema::SemTypeId struct_id, unsigned index) {
+        const auto& st = std::get<sema::StructTypeSem>(tp_.get(struct_id).kind);
+        auto* st_ty = llvm_type(struct_id);
+        auto* slot = create_entry_alloca(st_ty, "bitpack.tmp");
+        builder_.CreateStore(agg_val, slot);
+        return emit_bitpack_field_from_ptr(slot, st, index);
+    }
+
+    void emit_bitpack_field_store(llvm::Value* bytes_ptr, const sema::StructTypeSem& st, unsigned index,
+                                  llvm::Value* fv, sema::SemTypeId fv_type) {
+        const auto& field = st.fields.at(index);
+        const bool is_be = st.bitpack_mode == 1;
+        llvm::Value* coerced = coerce_value(fv, fv_type, field.type);
+        if (const auto* nested = std::get_if<sema::StructTypeSem>(&tp_.get(field.type).kind);
+            nested && nested->bitpack_mode != 0) {
+            auto* nested_ty = llvm_type(field.type);
+            auto* src = create_entry_alloca(nested_ty, "bitpack.nested.in");
+            builder_.CreateStore(coerced, src);
+            for (uint32_t b = 0; b < nested->bitpack_bytes; ++b) {
+                auto* src_b = builder_.CreateInBoundsGEP(i8_ty(), src, builder_.getInt64(b));
+                llvm::Value* byte64 = builder_.CreateZExt(builder_.CreateAlignedLoad(i8_ty(), src_b, llvm::Align(1)), i64_ty());
+                emit_bitpack_write_bits(bytes_ptr, is_be, field.bit_offset + b * 8, 8, byte64);
+            }
+            return;
+        }
+        llvm::Value* raw64 = nullptr;
+        if (field.type == tp_.bool_type()) {
+            raw64 = builder_.CreateZExt(coerced, i64_ty());
+        } else if (std::holds_alternative<sema::EnumTypeSem>(tp_.get(field.type).kind)) {
+            llvm::Value* tag = builder_.CreateExtractValue(coerced, 0);
+            raw64 = tag->getType()->getIntegerBitWidth() < 64 ? builder_.CreateZExt(tag, i64_ty())
+                : builder_.CreateTruncOrBitCast(tag, i64_ty());
+        } else {
+            const unsigned w = llvm::cast<llvm::IntegerType>(coerced->getType())->getIntegerBitWidth();
+            raw64 = w < 64 ? builder_.CreateZExt(coerced, i64_ty())
+                : (w > 64 ? builder_.CreateTrunc(coerced, i64_ty()) : coerced);
+        }
+        emit_bitpack_write_bits(bytes_ptr, is_be, field.bit_offset, field.bit_width, raw64);
     }
 
     llvm::Value* field_address(llvm::Type* type, llvm::Value* aggregate, unsigned index, llvm::StringRef name = {}) {
@@ -2362,7 +2536,7 @@ private:
     }
 
     llvm::Value* tagged_equal(llvm::Value* lhs, llvm::Value* rhs,
-                              const std::vector<std::vector<sema::SemTypeId>>& variants) {
+                              const std::vector<std::pair<int64_t, std::vector<sema::SemTypeId>>>& variants) {
         auto* type = lhs->getType();
         auto* left = create_entry_alloca(type, "eq.left");
         auto* right = create_entry_alloca(type, "eq.right");
@@ -2379,13 +2553,15 @@ private:
 
         for (size_t i = 0; i < variants.size(); ++i) {
             auto* arm = llvm::BasicBlock::Create(ctx_, "eq.variant", cur_llvm_fn_);
-            dispatch->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(tag->getType()), i), arm);
+            dispatch->addCase(llvm::ConstantInt::get(
+                llvm::cast<llvm::IntegerType>(tag->getType()),
+                static_cast<uint64_t>(variants[i].first)), arm);
             builder_.SetInsertPoint(arm);
             auto* left_payload = builder_.CreateStructGEP(type, left, 1);
             auto* right_payload = builder_.CreateStructGEP(type, right, 1);
             llvm::Value* equal = builder_.getTrue();
             uint64_t offset = 0;
-            for (auto member : variants[i]) {
+            for (auto member : variants[i].second) {
                 auto* member_type = llvm_type(member);
                 if (member_type->isVoidTy()) continue;
                 auto* index = llvm::ConstantInt::get(i64_ty(), offset);
@@ -2440,6 +2616,18 @@ private:
             return equal_strings(lhs, rhs);
         }
         if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+            if (structure->bitpack_mode != 0) {
+                llvm::Value* equal = builder_.getTrue();
+                for (size_t i = 0; i < structure->fields.size(); ++i) {
+                    const auto field_type = structure->fields[i].type;
+                    if (field_type == tp_.void_type()) continue;
+                    const auto idx = static_cast<unsigned>(i);
+                    equal = builder_.CreateAnd(equal, emit_equal(
+                        emit_bitpack_field_value(lhs, type, idx),
+                        emit_bitpack_field_value(rhs, type, idx), field_type));
+                }
+                return equal;
+            }
             llvm::Value* equal = builder_.getTrue();
             for (size_t i = 0; i < structure->fields.size(); ++i) {
                 const auto field_type = structure->fields[i].type;
@@ -2451,13 +2639,20 @@ private:
             return equal;
         }
         if (const auto* en = std::get_if<sema::EnumTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
-            for (const auto& variant : en->variants) variants.push_back(variant.payload_types);
+            if (std::ranges::all_of(en->variants, [](const auto& v) { return v.payload_types.empty(); })) {
+                return builder_.CreateICmpEQ(
+                    builder_.CreateExtractValue(lhs, 0),
+                    builder_.CreateExtractValue(rhs, 0));
+            }
+            std::vector<std::pair<int64_t, std::vector<sema::SemTypeId>>> variants;
+            for (const auto& variant : en->variants) variants.emplace_back(variant.discriminant, variant.payload_types);
             return tagged_equal(lhs, rhs, variants);
         }
         if (const auto* error_union = std::get_if<sema::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
-            std::vector<std::vector<sema::SemTypeId>> variants;
-            for (auto member : error_union->members) variants.push_back({member});
+            std::vector<std::pair<int64_t, std::vector<sema::SemTypeId>>> variants;
+            for (size_t i = 0; i < error_union->members.size(); ++i) {
+                variants.emplace_back(static_cast<int64_t>(i), std::vector<sema::SemTypeId>{error_union->members[i]});
+            }
             return tagged_equal(lhs, rhs, variants);
         }
         if (const auto* option = std::get_if<sema::OptionTypeSem>(&tp_.get(type).kind);
@@ -2661,6 +2856,8 @@ private:
         const auto source = cast.expr->type;
         if (!v || source == cast.target) return v;
         auto* target = llvm_type(cast.target);
+        if (tp_.slice(cast.target) && tp_.slice(source))
+            return v;
         if (tp_.raw_pointer(cast.target) && v->getType()->isIntegerTy())
             return builder_.CreateIntToPtr(v, target);
         const bool signed_source = tp_.is_signed_int(source);
@@ -2677,6 +2874,10 @@ private:
         }
         if (tp_.is_int_type(cast.target)) {
             if (tp_.is_float_type(source)) return emit_float_to_int(v, target, tp_.is_signed_int(cast.target));
+            if (std::holds_alternative<sema::EnumTypeSem>(tp_.get(source).kind)) {
+                auto* tag = builder_.CreateExtractValue(v, 0);
+                return builder_.CreateIntCast(tag, target, false);
+            }
             if (v->getType()->isIntegerTy()) return builder_.CreateIntCast(v, target, signed_source);
         }
         if (tp_.is_float_type(cast.target)) {
@@ -3557,10 +3758,14 @@ private:
                     return emit_intop(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrEnumLit>) {
                     llvm::Type* et = llvm_type(expr.type);
+                    const auto& et_sem = std::get<sema::EnumTypeSem>(tp_.get(expr.type).kind);
+                    const int64_t disc = (e.tag >= 0 && static_cast<size_t>(e.tag) < et_sem.variants.size())
+                        ? et_sem.variants[static_cast<size_t>(e.tag)].discriminant
+                        : static_cast<int64_t>(e.tag);
                     auto* slot = create_entry_alloca(et, "enum_val");
                     builder_.CreateStore(llvm::Constant::getNullValue(et), slot);
                     auto* tag_type = llvm::cast<llvm::IntegerType>(llvm::cast<llvm::StructType>(et)->getElementType(0));
-                    builder_.CreateStore(llvm::ConstantInt::get(tag_type, e.tag),
+                    builder_.CreateStore(llvm::ConstantInt::get(tag_type, static_cast<uint64_t>(disc)),
                                          builder_.CreateStructGEP(et, slot, 0));
                     if (!e.payload.empty()) {
                         llvm::Value* payload_ptr = builder_.CreateStructGEP(et, slot, 1);
@@ -3631,6 +3836,31 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$kir.bitpack.load") {
+                        auto* base = emit_expr(*e.args[0]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        const auto slice = slice_value(base, e.args[0]->type);
+                        auto* idx = emit_expr(*e.args[1]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* ptr = builder_.CreateGEP(i8_ty(), slice.data, idx);
+                        return builder_.CreateAlignedLoad(llvm_type(expr.type), ptr, llvm::Align(1));
+                    }
+                    if (e.callee == "$kir.bitpack.chunk_be" || e.callee == "$kir.bitpack.chunk_le") {
+                        const bool is_be = e.callee == "$kir.bitpack.chunk_be";
+                        const uint64_t width = static_cast<uint64_t>(std::get<ir::IrIntLit>(e.args[0]->kind).value);
+                        auto* base = emit_expr(*e.args[1]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        const auto slice = slice_value(base, e.args[1]->type);
+                        auto* idx = emit_expr(*e.args[2]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* ptr = builder_.CreateGEP(i8_ty(), slice.data, idx);
+                        auto* int_ty = llvm::IntegerType::get(ctx_, static_cast<unsigned>(width * 8));
+                        llvm::Value* word = builder_.CreateAlignedLoad(int_ty, ptr, llvm::Align(1));
+                        const bool swap = (width > 1) && (is_be ? llvm_mod_->getDataLayout().isLittleEndian()
+                                                                : llvm_mod_->getDataLayout().isBigEndian());
+                        if (swap) word = builder_.CreateIntrinsic(llvm::Intrinsic::bswap, {int_ty}, {word});
+                        return width < 8 ? builder_.CreateZExt(word, i64_ty()) : word;
+                    }
                     if (e.callee == "$kir.array.lit") return emit_array_lit(e, expr.type);
                     if (e.callee == "$kir.array.repeat") return emit_array_repeat(e, expr.type);
                     if (e.callee == "$kir.array.get") return emit_array_get(e, expr.type);
@@ -3759,22 +3989,31 @@ private:
                     if (tp_.is_heap_ref(e.base->type)) {
                         sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
+                        if (const auto* bp = std::get_if<sema::StructTypeSem>(&tp_.get(inner).kind);
+                            bp && bp->bitpack_mode != 0) {
+                            return emit_bitpack_field_from_ptr(heap_ptr, *bp, e.field_index);
+                        }
                         llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
                         return managed_load(expr.type, gep, place_alignment(expr, llvm_type(expr.type)));
                     }
                     llvm::Value* bv = emit_expr(*e.base);
+                    if (const auto* bp = std::get_if<sema::StructTypeSem>(&tp_.get(e.base->type).kind);
+                        bp && bp->bitpack_mode != 0) {
+                        return emit_bitpack_field_value(bv, e.base->type, e.field_index);
+                    }
                     return extract_field(bv, e.field_index, e.field);
                 } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
                     if (tp_.fixed_array(expr.type) && e.fields.empty() && !e.spread_base)
                         return llvm::Constant::getNullValue(llvm_type(expr.type));
                     llvm::Type* st = llvm_type(expr.type);
-                    auto* slot = e.spread_base ? reusable_struct_slot(*e.spread_base, expr.type) : nullptr;
+                    const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
+                    auto* slot = (e.spread_base && st_sem.bitpack_mode == 0)
+                        ? reusable_struct_slot(*e.spread_base, expr.type) : nullptr;
                     if (!slot) {
                         slot = create_entry_alloca(st, e.struct_name);
                         builder_.CreateStore(e.spread_base ? emit_expr(*e.spread_base)
                                                            : llvm::Constant::getNullValue(st), slot);
                     }
-                    const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
                     for (const auto& f : e.fields) {
                         uint32_t fidx = 0;
                         sema::SemTypeId fty = tp_.i64_type();
@@ -3787,10 +4026,14 @@ private:
                         }
                         llvm::Value* fv = emit_expr(*f.second);
                         if (fv) {
-                            const auto alignment = st_sem.packed ? llvm::Align(1)
-                                                                 : natural_alignment(llvm_type(fty));
-                            builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
-                                field_address(st, slot, fidx), alignment);
+                            if (st_sem.bitpack_mode != 0) {
+                                emit_bitpack_field_store(slot, st_sem, fidx, fv, f.second->type);
+                            } else {
+                                const auto alignment = st_sem.packed ? llvm::Align(1)
+                                                                     : natural_alignment(llvm_type(fty));
+                                builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
+                                    field_address(st, slot, fidx), alignment);
+                            }
                         }
                     }
                     return builder_.CreateLoad(st, slot);
@@ -4021,12 +4264,20 @@ private:
                                     matched = builder_.CreateNot(option_present(scr_val));
                                     break;
                                 case ir::IrMatchArm::PatKind::EnumVariant: {
+                                    const auto& et_sem = std::get<sema::EnumTypeSem>(tp_.get(arm.enum_type).kind);
+                                    const int64_t disc = (arm.int_val >= 0 && static_cast<size_t>(arm.int_val) < et_sem.variants.size())
+                                        ? et_sem.variants[static_cast<size_t>(arm.int_val)].discriminant
+                                        : arm.int_val;
                                     llvm::Value* tag = builder_.CreateExtractValue(scr_val, 0);
                                     matched = builder_.CreateICmpEQ(
-                                        tag, llvm::ConstantInt::get(tag->getType(), static_cast<uint64_t>(arm.int_val)));
+                                        tag, llvm::ConstantInt::get(tag->getType(), static_cast<uint64_t>(disc)));
                                     break;
                                 }
                                 case ir::IrMatchArm::PatKind::ErrorUnionVariant: {
+                                    const auto& et_sem = std::get<sema::EnumTypeSem>(tp_.get(arm.enum_type).kind);
+                                    const int64_t disc = (arm.int_val >= 0 && static_cast<size_t>(arm.int_val) < et_sem.variants.size())
+                                        ? et_sem.variants[static_cast<size_t>(arm.int_val)].discriminant
+                                        : arm.int_val;
                                     llvm::Value* midx = builder_.CreateExtractValue(scr_val, 0);
                                     llvm::Value* m_ok = builder_.CreateICmpEQ(
                                         midx, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.union_member_idx)));
@@ -4035,7 +4286,7 @@ private:
                                         llvm_type(arm.enum_type), payload_ptr, llvm::Align(1));
                                     llvm::Value* etag = builder_.CreateExtractValue(inner_enum, 0);
                                     llvm::Value* t_ok = builder_.CreateICmpEQ(
-                                        etag, llvm::ConstantInt::get(etag->getType(), static_cast<uint64_t>(arm.int_val)));
+                                        etag, llvm::ConstantInt::get(etag->getType(), static_cast<uint64_t>(disc)));
                                     matched = builder_.CreateAnd(m_ok, t_ok);
                                     break;
                                 }
@@ -6528,6 +6779,11 @@ private:
 
     bool assignable(Type expected, Type actual) const {
         if (expected == actual || tp_.error_union_member_index(expected, actual) >= 0) return true;
+        if (const auto* ds = as<sema::SliceTypeSem>(expected)) {
+            if (const auto* ss = as<sema::SliceTypeSem>(actual)) {
+                if (!ds->is_mut && ss->is_mut && ds->element == ss->element) return true;
+            }
+        }
         if (tp_.is_error_union(expected) && tp_.is_error_union(actual)) return tp_.compatible(expected, actual);
         if (const auto* dst = as<sema::ResultTypeSem>(expected)) {
             if (const auto* src = as<sema::ResultTypeSem>(actual)) {
@@ -6603,13 +6859,19 @@ private:
         const auto name = line.word(":,");
         if (key == "ENUM") {
             std::vector<sema::EnumVariantSem> variants;
+            int64_t next_disc = 0;
             declaration_list(line, [&] {
-                auto variant = line.word();
+                auto variant = line.word("=");
                 if (std::ranges::any_of(variants, [&](const auto& v) { return v.name == variant; })) {
                     line.fail("duplicate variant " + variant);
                 }
+                int64_t disc = next_disc;
+                if (line.take('=')) {
+                    disc = static_cast<int64_t>(unsigned_int(line, line.word()));
+                }
+                next_disc = disc + 1;
                 auto payload = line.peek() == '(' ? parameter_types(line) : std::vector<Type>{};
-                variants.push_back({std::move(variant), std::move(payload)});
+                variants.push_back({std::move(variant), std::move(payload), disc});
             });
             std::get<sema::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
         } else if (key == "TRAIT") {
@@ -6729,11 +6991,21 @@ private:
         } else if (subject == "field") {
             auto& aggregate = std::get<sema::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
             const auto field = std::ranges::find(aggregate.fields, attribute, &sema::StructFieldSem::name);
-            if (field == aggregate.fields.end() || line.word() != "align") line.fail("invalid field attribute");
-            const auto alignment = unsigned_int(line, line.word());
-            if (!std::has_single_bit(alignment) || alignment > 4096 || field->alignment)
-                line.fail("invalid or duplicate field alignment");
-            field->alignment = static_cast<uint32_t>(alignment);
+            if (field == aggregate.fields.end()) line.fail("invalid field attribute");
+            const auto kind = line.word();
+            if (kind == "align") {
+                const auto alignment = unsigned_int(line, line.word());
+                if (!std::has_single_bit(alignment) || alignment > 4096 || field->alignment)
+                    line.fail("invalid or duplicate field alignment");
+                field->alignment = static_cast<uint32_t>(alignment);
+            } else if (kind == "bits") {
+                const auto bits = unsigned_int(line, line.word());
+                const auto bit_off = unsigned_int(line, line.word());
+                if (bits == 0 || bits > 64 || bit_off > (1u << 24) || field->bit_width)
+                    line.fail("invalid or duplicate field bit width");
+                field->bit_width = static_cast<uint32_t>(bits);
+                field->bit_offset = static_cast<uint32_t>(bit_off);
+            } else line.fail("invalid field attribute");
         } else if (subject == "struct" || subject == "enum") {
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");
@@ -6755,10 +7027,12 @@ private:
             } else if (attribute == "repr") {
                 const auto mode = line.word();
                 if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
-                    if (mode != "c" && mode != "packed" && mode != "transparent") line.fail("invalid representation");
+                    if (mode != "c" && mode != "packed" && mode != "transparent" &&
+                        mode != "bitpack_be" && mode != "bitpack_le") line.fail("invalid representation");
                     st->is_repr_c = mode == "c";
-                    st->packed = mode == "packed";
+                    st->packed = mode == "packed" || mode == "bitpack_be" || mode == "bitpack_le";
                     st->transparent = mode == "transparent";
+                    st->bitpack_mode = mode == "bitpack_be" ? 1 : (mode == "bitpack_le" ? 2 : 0);
                 } else {
                     auto& en = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
                     en.explicit_repr = true;
@@ -6794,12 +7068,53 @@ private:
             line.fail("invalid or duplicate C array layout");
     }
 
-    void validate_layout(Type id, std::vector<bool>& active, std::vector<bool>& done) const {
+    uint32_t natural_bitpack_bits(Type fty, uint8_t parent_mode) const {
+        if (fty == tp_.bool_type()) return 1;
+        if (tp_.is_int_type(fty)) {
+            if (const auto* p = std::get_if<sema::PrimType>(&tp_.get(fty).kind)) {
+                if (p->kind == sema::PrimType::Kind::ISize || p->kind == sema::PrimType::Kind::USize) return 0;
+            }
+            const auto w = tp_.int_bit_width(fty);
+            return (w >= 8 && w <= 64) ? w : 0;
+        }
+        if (const auto* en = as<sema::EnumTypeSem>(fty)) {
+            if (!en->explicit_repr) return 0;
+            for (const auto& v : en->variants) if (!v.payload_types.empty()) return 0;
+            return en->tag_width;
+        }
+        if (const auto* nested = as<sema::StructTypeSem>(fty)) {
+            if (nested->bitpack_mode == parent_mode && nested->bitpack_bytes > 0)
+                return nested->bitpack_bytes * 8;
+        }
+        return 0;
+    }
+
+    void validate_layout(Type id, std::vector<bool>& active, std::vector<bool>& done) {
         if (done[id]) return;
         if (active[id]) throw KirError{"recursive by-value type " + tp_.to_string(id)};
         active[id] = true;
         if (const auto* st = as<sema::StructTypeSem>(id)) {
             for (const auto& field : st->fields) validate_layout(field.type, active, done);
+            if (st->bitpack_mode != 0) {
+                auto& mut_st = std::get<sema::StructTypeSem>(tp_.get(id).kind);
+                uint32_t offset = 0;
+                for (auto& field : mut_st.fields) {
+                    const uint32_t nat = natural_bitpack_bits(field.type, mut_st.bitpack_mode);
+                    if (nat == 0) throw KirError{"invalid field type in bitpack struct " + mut_st.name};
+                    if (field.bit_width == 0) {
+                        field.bit_width = nat;
+                        field.bit_offset = offset;
+                    } else {
+                        if (field.bit_width > nat)
+                            throw KirError{"bitpack field width exceeds host type on " + mut_st.name + "." + field.name};
+                        field.bit_offset = offset;
+                    }
+                    offset += field.bit_width;
+                }
+                if (offset == 0 || (offset % 8) != 0)
+                    throw KirError{"bitpack struct " + mut_st.name + " total bits must be a positive multiple of 8"};
+                mut_st.bitpack_bytes = offset / 8;
+            }
         } else if (const auto* en = as<sema::EnumTypeSem>(id)) {
             for (const auto& variant : en->variants) {
                 for (const auto type : variant.payload_types) validate_layout(type, active, done);
@@ -6816,7 +7131,7 @@ private:
         done[id] = true;
     }
 
-    void validate_aggregate_layouts() const {
+    void validate_aggregate_layouts() {
         for (const auto& [type, _] : c_arrays_) {
             const auto& record = *as<sema::StructTypeSem>(type);
             if (record.alignment || record.is_repr_c || record.packed || record.transparent ||
@@ -7530,8 +7845,9 @@ private:
             check_type(tp_.string_type(), args[1]->type, line);
             return expr(tp_.void_type(), ir::IrCall{"$kir.assert", std::move(args)});
         }
-        if (!legacy_ && (head == "ARRAY_SUB" || head == "STRING_SUB")) {
+        if (!legacy_ && (head == "ARRAY_SUB" || head == "ARRAY_SUB_MUT" || head == "STRING_SUB")) {
             const bool string = head == "STRING_SUB";
+            const bool mut_slice = head == "ARRAY_SUB_MUT";
             auto base = parse_expr(line, scope);
             const auto array = c_arrays_.find(base->type);
             if (string) check_type(tp_.string_type(), base->type, line);
@@ -7547,7 +7863,40 @@ private:
             args.push_back(std::move(end));
             if (string) return expr(tp_.string_type(), ir::IrCall{"$kir.string.sub", std::move(args)});
             args.push_back(expr(i64, ir::IrIntLit{static_cast<int64_t>(array->second.length)}));
-            return expr(tp_.make_slice(array->second.element), ir::IrCall{"$kir.array.sub", std::move(args)});
+            return expr(tp_.make_slice(array->second.element, mut_slice), ir::IrCall{"$kir.array.sub", std::move(args)});
+        }
+        if (!legacy_ && head == "BITPACK_LOAD") {
+            const auto name = line.word();
+            const auto struct_ty = lookup(structs_, name, line, "struct");
+            const auto* st = as<sema::StructTypeSem>(struct_ty);
+            if (!st || st->bitpack_mode == 0) line.fail("BITPACK_LOAD requires a bitpack struct");
+            auto base = parse_expr(line, scope);
+            const auto* slice = tp_.slice(base->type);
+            if ((!slice || slice->element != tp_.u8_type()) && base->type != tp_.string_type())
+                line.fail("BITPACK_LOAD requires a byte slice or String");
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(base));
+            args.push_back(std::move(index));
+            return expr(struct_ty, ir::IrCall{"$kir.bitpack.load", std::move(args)});
+        }
+        if (!legacy_ && (head == "BITPACK_CHUNK_BE" || head == "BITPACK_CHUNK_LE")) {
+            const auto width = unsigned_int(line, line.word());
+            if (width != 1 && width != 2 && width != 4 && width != 8)
+                line.fail("BITPACK_CHUNK width must be 1, 2, 4, or 8");
+            auto base = parse_expr(line, scope);
+            const auto* slice = tp_.slice(base->type);
+            if ((!slice || slice->element != tp_.u8_type()) && base->type != tp_.string_type())
+                line.fail("BITPACK_CHUNK requires a byte slice or String");
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(expr(tp_.i64_type(), ir::IrIntLit{static_cast<int64_t>(width)}));
+            args.push_back(std::move(base));
+            args.push_back(std::move(index));
+            const std::string callee = head == "BITPACK_CHUNK_BE" ? "$kir.bitpack.chunk_be" : "$kir.bitpack.chunk_le";
+            return expr(tp_.u64_type(), ir::IrCall{callee, std::move(args)});
         }
         if (!legacy_ && (head == "SLICE_LEN" || head == "slice_len" || head == "SLICE_BYTE" ||
                          head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub" || head == "SLICE_RANGE")) {
@@ -7589,14 +7938,18 @@ private:
             const auto type = parse_ty(line);
             auto val = parse_expr(line, scope);
             const auto source = val->type;
-            const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) || source == tp_.bool_type();
+            const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) ||
+                                  source == tp_.bool_type() || as<sema::EnumTypeSem>(source);
             const bool numeric_target = tp_.is_int_type(type) || tp_.is_float_type(type);
             // Stage-1 materializes stack storage through the legacy i64 address ABI.
             const bool pointer_cast = tp_.raw_pointer(type) &&
                                       (tp_.raw_pointer(source) || source == tp_.i64_type());
             const bool ref_cast = tp_.is_heap_ref(type) && tp_.is_heap_ref(source);
+            const auto* dst_sl = as<sema::SliceTypeSem>(type);
+            const auto* src_sl = as<sema::SliceTypeSem>(source);
+            const bool slice_cast = dst_sl && src_sl && !dst_sl->is_mut && src_sl->is_mut && dst_sl->element == src_sl->element;
             if (type != source && !(numeric_target && (integral || tp_.is_float_type(source))) &&
-                !(tp_.is_char_type(type) && integral) && !pointer_cast && !ref_cast) {
+                !(tp_.is_char_type(type) && integral) && !pointer_cast && !ref_cast && !slice_cast) {
                 line.fail("unsupported cast from " + tp_.to_string(source) + " to " + tp_.to_string(type));
             }
             return expr(type, ir::IrCast{std::move(val), type});

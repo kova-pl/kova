@@ -240,6 +240,10 @@ std::string type_layout_metadata(std::string_view collection, const sema::Json& 
         if (i) layout.push_back(',');
         const auto name = variants[i].text();
         layout += name;
+        if (const auto disc = item.at("variant_discriminants").at(name).number<int64_t>()) {
+            layout.push_back('=');
+            layout += std::to_string(*disc);
+        }
         layout += ":[";
         const auto& payloads = item.at("variant_payloads").at(name).items();
         for (size_t j = 0; j < payloads.size(); ++j) {

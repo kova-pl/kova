@@ -487,15 +487,121 @@ fn zero_sized_field(st: CompilerState, ty: i64, depth: i64) -> bool {
     return true
 }
 
+fn struct_bitpack_mode(st: CompilerState, ty: i64) -> i64 {
+    if ty < first_aggregate_type() { return 0 }
+    let kind = aggregate_kind(st, ty)
+    if kind != AGG_STRUCT && kind != AGG_C_STRUCT { return 0 }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    if pos <= 0 { return 0 }
+    let repr = annotation_named(st, pos - 1, "repr")
+    if repr == 0 { return 0 }
+    let mode = annotation_mode(st, repr)
+    if str_eq(mode, "bitpack_be") { return 1 }
+    if str_eq(mode, "bitpack_le") { return 2 }
+    return 0
+}
+
+fn bitpack_unit_enum_bits(st: CompilerState, ty: i64) -> i64 {
+    if ty < first_aggregate_type() || aggregate_kind(st, ty) != AGG_ENUM { return 0 }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    if pos <= 0 { return 0 }
+    let payloads = member_types(st, ty)
+    let mut i = 0
+    while i < ivec_len(payloads) {
+        if ivec_len(ivec_get(payloads, i)) != 0 { return 0 }
+        i += 1
+    }
+    let repr = annotation_named(st, pos - 1, "repr")
+    if repr == 0 { return 0 }
+    let mode = annotation_mode(st, repr)
+    if str_eq(mode, "u8") { return 8 }
+    if str_eq(mode, "u16") { return 16 }
+    if str_eq(mode, "u32") { return 32 }
+    if str_eq(mode, "u64") { return 64 }
+    return 0
+}
+
+fn bitpack_host_bits(st: CompilerState, ty: i64, parent_mode: i64, depth: i64) -> i64 {
+    if depth > 16 { return 0 }
+    if ty == TY_BOOL { return 1 }
+    if ty == 6 || ty == 9 { return 8 }
+    if ty == 7 || ty == 10 { return 16 }
+    if ty == 8 || ty == 11 { return 32 }
+    if ty == 0 || ty == 12 { return 64 }
+    let enum_bits = bitpack_unit_enum_bits(st, ty)
+    if enum_bits > 0 { return enum_bits }
+    let nested_mode = struct_bitpack_mode(st, ty)
+    if nested_mode != 0 && nested_mode == parent_mode {
+        return bitpack_total_bits_depth(st, ty, depth + 1)
+    }
+    return 0
+}
+
+fn bitpack_field_width_depth(st: CompilerState, ty: i64, index: i64, depth: i64) -> i64 {
+    let bp_mode = struct_bitpack_mode(st, ty)
+    if bp_mode == 0 { return 0 }
+    let types = member_types(st, ty)
+    let fields = ivec_get(aggregate_entry(st, ty), 12)
+    if index < 0 || index >= ivec_len(types) { return 0 }
+    let field_ty = ivec_get(types, index)
+    let host_bits = bitpack_host_bits(st, field_ty, bp_mode, depth)
+    if host_bits <= 0 { return 0 }
+    if index < ivec_len(fields) {
+        let field_pos = ivec_get(ivec_get(fields, index), 0)
+        let bits_attr = annotation_named(st, field_pos, "bits")
+        if bits_attr != 0 {
+            let n = annotation_small_integer(st, ivec_get(bits_attr, 1))
+            if n >= 1 && n <= host_bits { return n }
+        }
+    }
+    return host_bits
+}
+
+fn bitpack_total_bits_depth(st: CompilerState, ty: i64, depth: i64) -> i64 {
+    if depth > 16 || struct_bitpack_mode(st, ty) == 0 { return 0 }
+    let count = ivec_len(member_types(st, ty))
+    let mut total = 0
+    let mut i = 0
+    while i < count {
+        let w = bitpack_field_width_depth(st, ty, i, depth)
+        if w <= 0 { return 0 }
+        total += w
+        i += 1
+    }
+    return total
+}
+
+fn bitpack_field_bits(st: CompilerState, ty: i64, index: i64) -> i64 {
+    return bitpack_field_width_depth(st, ty, index, 0)
+}
+
+fn bitpack_field_offset(st: CompilerState, ty: i64, index: i64) -> i64 {
+    let mut offset = 0
+    let mut i = 0
+    while i < index {
+        offset += bitpack_field_width_depth(st, ty, i, 0)
+        i += 1
+    }
+    return offset
+}
+
+fn bitpack_byte_size(st: CompilerState, ty: i64) -> i64 {
+    let total = bitpack_total_bits_depth(st, ty, 0)
+    if total <= 0 || (total % 8) != 0 { return 0 }
+    return total / 8
+}
+
 fn type_layout_attributes(st: CompilerState, ty: i64, validate: bool) -> String {
     let kind = aggregate_kind(st, ty)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
     let out = buf_new()
-    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    let entry = aggregate_entry(st, ty)
+    let pos = ivec_get(entry, 0)
     let name = aggregate_name(st, ty)
     let mut prefix = "ATTR struct " ++ name
     if kind == AGG_ENUM { prefix = "ATTR enum " ++ name }
     let repr = annotation_named(st, pos - 1, "repr")
+    let bp_mode = struct_bitpack_mode(st, ty)
     if repr != 0 {
         let mode = annotation_mode(st, repr)
         if validate && str_eq(mode, "transparent") {
@@ -511,10 +617,17 @@ fn type_layout_attributes(st: CompilerState, ty: i64, validate: bool) -> String 
             }
         }
         if validate && kind == AGG_ENUM {
-            let count = svec_len(member_names(st, ty))
-            if (str_eq(mode, "u8") && count > MAX_ENUM_U8_VARIANTS) ||
-                (str_eq(mode, "u16") && count > MAX_ENUM_U16_VARIANTS) {
+            let max_d = enum_max_discriminant(st, ty)
+            if (str_eq(mode, "u8") && max_d >= MAX_ENUM_U8_VARIANTS) ||
+                (str_eq(mode, "u16") && max_d >= MAX_ENUM_U16_VARIANTS) ||
+                (str_eq(mode, "u32") && max_d >= (1 << 32)) {
                 report_error_at(st, ivec_get(repr, 0), "E0815", "enum discriminant exceeds declared representation")
+            }
+        }
+        if validate && bp_mode != 0 {
+            let decl_flags = ivec_get(entry, 7)
+            if has_decl_flag(decl_flags, 4) || has_decl_flag(decl_flags, 8) {
+                report_error_at(st, ivec_get(repr, 0), "E0848", "bitpack struct cannot be `@unique` or `@view`")
             }
         }
         // The original STRUCT_C record already encodes repr(c).
@@ -522,19 +635,80 @@ fn type_layout_attributes(st: CompilerState, ty: i64, validate: bool) -> String 
     }
     let align = annotation_named(st, pos - 1, "align")
     if align != 0 {
-        buf_push_str(out, "\n" ++ prefix ++ " align " ++ i64_text(annotation_small_integer(st, ivec_get(align, 1))))
+        if validate && bp_mode != 0 {
+            report_error_at(st, ivec_get(align, 0), "E0848", "bitpack struct cannot override `@align`")
+        } else {
+            buf_push_str(out, "\n" ++ prefix ++ " align " ++ i64_text(annotation_small_integer(st, ivec_get(align, 1))))
+        }
     }
     if kind != AGG_ENUM {
-        let fields = ivec_get(aggregate_entry(st, ty), 12)
+        let fields = ivec_get(entry, 12)
+        let types = member_types(st, ty)
+        let mut bit_cursor = 0
+        let mut field_error = false
         let mut i = 0
         while i < ivec_len(fields) {
             let field = ivec_get(ivec_get(fields, i), 0)
+            let field_name = svec_get(member_names(st, ty), i)
+            let field_ty = ivec_get(types, i)
             let placement = annotation_named(st, field, "align")
-            if placement != 0 {
-                let alignment = annotation_small_integer(st, ivec_get(placement, 1))
-                buf_push_str(out, "\nATTR field " ++ name ++ " " ++ svec_get(member_names(st, ty), i) ++ " align " ++ i64_text(alignment))
+            let bits_attr = annotation_named(st, field, "bits")
+            if bp_mode == 0 {
+                if validate && bits_attr != 0 {
+                    report_error_at(st, ivec_get(bits_attr, 0), "E0848", "`@bits` requires an enclosing `@repr(.bitpack_be)` or `@repr(.bitpack_le)` struct")
+                }
+                if placement != 0 {
+                    let alignment = annotation_small_integer(st, ivec_get(placement, 1))
+                    buf_push_str(out, "\nATTR field " ++ name ++ " " ++ field_name ++ " align " ++ i64_text(alignment))
+                }
+            } else {
+                if validate && placement != 0 {
+                    report_error_at(st, ivec_get(placement, 0), "E0848", "bitpack struct field cannot use `@align`")
+                }
+                let host_bits = bitpack_host_bits(st, field_ty, bp_mode, 0)
+                if host_bits <= 0 {
+                    if validate {
+                        report_error_at(st, field, "E0848", "bitpack field `" ++ field_name ++ "` requires bool, fixed-width integer, unit `@repr` enum, or matching bitpack struct")
+                    }
+                    field_error = true
+                } else {
+                    let mut width = host_bits
+                    if bits_attr != 0 {
+                        let declared = annotation_small_integer(st, ivec_get(bits_attr, 1))
+                        if struct_bitpack_mode(st, field_ty) != 0 && declared != host_bits {
+                            if validate {
+                                report_error_at(st, ivec_get(bits_attr, 0), "E0848", "nested bitpack struct field width must match its " ++ i64_text(host_bits) ++ "-bit size")
+                            }
+                            field_error = true
+                        } else if declared < 1 || declared > host_bits {
+                            if validate {
+                                report_error_at(st, ivec_get(bits_attr, 0), "E0848", "`@bits(" ++ i64_text(declared) ++ ")` exceeds " ++ i64_text(host_bits) ++ "-bit host type on `" ++ field_name ++ "`")
+                            }
+                            field_error = true
+                        } else {
+                            width = declared
+                        }
+                    }
+                    if !field_error && aggregate_kind(st, field_ty) == AGG_ENUM && width < 64 {
+                        let max_d = enum_max_discriminant(st, field_ty)
+                        if max_d >= (1 << width) {
+                            if validate {
+                                report_error_at(st, field, "E0848", "enum `" ++ type_name(st, field_ty) ++ "` max discriminant " ++ i64_text(max_d) ++ " exceeds " ++ i64_text(width) ++ "-bit field `" ++ field_name ++ "`")
+                            }
+                            field_error = true
+                        }
+                    }
+                    if !field_error {
+                        buf_push_str(out, "\nATTR field " ++ name ++ " " ++ field_name ++ " bits " ++ i64_text(width) ++ " " ++ i64_text(bit_cursor))
+                        bit_cursor += width
+                    }
+                }
             }
             i += 1
+        }
+        if validate && bp_mode != 0 && !field_error && (bit_cursor <= 0 || (bit_cursor % 8) != 0) {
+            let pad = (8 - (bit_cursor % 8)) % 8
+            report_error_at(st, ivec_get(repr, 0), "E0848", "bitpack struct `" ++ name ++ "` has " ++ i64_text(bit_cursor) ++ " bits; add " ++ i64_text(pad) ++ " explicit bits so total width is a multiple of 8")
         }
     }
     return buf_as_str(out)

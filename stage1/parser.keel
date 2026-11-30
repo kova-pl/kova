@@ -1240,8 +1240,24 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
             }
             i += 1
         }
-        let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
-        let value: String = temporary_value(st, ty, "(ARRAY_SUB " ++ svec_get(values, 0) ++ " " ++
+        let base_kir: String = svec_get(values, 0)
+        let mut mut_arr_slice: bool = false
+        if slice_is_mutable(st, read_state_cell(st.expected_expr_ty)) &&
+            str_starts_with(base_kir, "(var ") && str_at(base_kir, str_len(base_kir) - 1) == 41 {
+            let vkir: String = str_slice(base_kir, 5, str_len(base_kir) - 1)
+            let mut vi: i64 = var_count(st) - 1
+            while vi >= 0 {
+                if str_eq(svec_get(st.var_kir_names, vi), vkir) {
+                    if ivec_get(st.var_is_mut, vi) != 0 { mut_arr_slice = true }
+                    break
+                }
+                vi -= 1
+            }
+        }
+        let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), mut_arr_slice)
+        let mut sub_op: String = "ARRAY_SUB"
+        if mut_arr_slice { sub_op = "ARRAY_SUB_MUT" }
+        let value: String = temporary_value(st, ty, "(" ++ sub_op ++ " " ++ base_kir ++ " " ++
             svec_get(values, 1) ++ " " ++ svec_get(values, 2) ++ ")")
         remember_placement(st, value, read_state_cell(st.scope_depth))
         set_last_ty(st, ty)
@@ -4716,6 +4732,9 @@ fn parse_assignment(st: CompilerState, op: i64) {
         let base_ty: i64 = get_last_ty(st)
         let qualifier = projection_capability(st, base_ty)
         if consume_kind(st, 46) {
+            if struct_bitpack_mode(st, pointee_type(st, base_ty)) != 0 {
+                report_error_at(st, cur_pos(st), "E0848", "cannot assign or mutably project through bitpack field `" ++ peek_text(st) ++ "`; construct an updated struct with `{ ..base }`")
+            }
             if qualifier != HIR_REF_NONE {
                 through_heap = true
                 if qualifier == HIR_REF_MUT && read_only_ref == HIR_REF_NONE { writable = true }
@@ -6430,7 +6449,8 @@ fn bootstrap_ffi_record(st: CompilerState, ty: i64, pkg: String, name: String, f
     let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
     if !str_eq(package_name(st, pos), pkg) || annotation_named(st, pos - 1, "align") != 0 { return false }
     let repr: i64 = annotation_named(st, pos - 1, "repr")
-    if str_eq(annotation_mode(st, repr), "packed") { return false }
+    let repr_mode: String = annotation_mode(st, repr)
+    if str_eq(repr_mode, "packed") || str_eq(repr_mode, "bitpack_be") || str_eq(repr_mode, "bitpack_le") { return false }
     let fields: i64 = member_types(st, ty)
     if ivec_get(fields, 0) != first { return false }
     if second < 0 { return ivec_len(fields) == 1 }

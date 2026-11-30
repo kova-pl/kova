@@ -371,8 +371,8 @@ fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
         let encoded = str_eq(name, "pure") || str_eq(name, "no_alloc") ||
             str_eq(name, "no_suspend") || str_eq(name, "effects_of") ||
             str_eq(name, "deprecated") || str_eq(name, "must_use") ||
-            str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "annotation") ||
-            str_eq(name, "unique") || str_eq(name, "view")
+            str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "bits") ||
+            str_eq(name, "annotation") || str_eq(name, "unique") || str_eq(name, "view")
         if !encoded {
             let args = svec_new()
             let mut pos = ivec_get(entry, 1)
@@ -444,10 +444,15 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
     let types = ivec_get(entry, 3)
     let variants = svec_new()
     let payloads = svec_new()
+    let discs = svec_new()
+    let mut non_default_disc = false
     let mut i = 0
     while i < svec_len(names) {
         let variant = bmeta_quote(svec_get(names, i))
         let _variant = svec_push(variants, variant)
+        let disc = enum_entry_variant_discriminant(entry, i)
+        if disc != i { non_default_disc = true }
+        let _disc = svec_push(discs, variant ++ ":" ++ i64_text(disc))
         let payload = svec_new()
         let payload_types = ivec_get(types, i)
         let spans = ivec_get(ivec_get(entry, 9), i)
@@ -459,11 +464,16 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         let _payload = svec_push(payloads, variant ++ ":[" ++ bmeta_join(payload, ",") ++ "]")
         i += 1
     }
+    let mut disc_ext = ""
+    if non_default_disc {
+        disc_ext = ",\"variant_discriminants\":{" ++ bmeta_join(discs, ",") ++ "}"
+    }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
         bmeta_nominal_fields(st, entry, parameters) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"variants\":[" ++ bmeta_join(variants, ",") ++
         "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}" ++
+        disc_ext ++
         bmeta_layout_annotations(st, entry) ++ bmeta_policy(st, ivec_get(entry, 0) - 1) ++
         bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) ++ "}"
 }
@@ -1741,6 +1751,8 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
         if !str_eq(ty, "") {
             let align = bmeta_number(meta, bmeta_field(meta, field, "align"))
             if align >= 0 { buf_push_str(out, "@align(" ++ i64_text(align) ++ ") ") }
+            let bits = bmeta_number(meta, bmeta_field(meta, field, "bits"))
+            if bits > 0 { buf_push_str(out, "@bits(" ++ i64_text(bits) ++ ") ") }
             if bmeta_identifier(field_name, false) {
                 let visibility = bmeta_field(meta, field, "public")
                 if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
@@ -1774,6 +1786,7 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
     buf_push_str(out, " { ")
     let variants = bmeta_array(bmeta_field(meta, node, "variants"))
     let payloads = bmeta_field(meta, node, "variant_payloads")
+    let discs = bmeta_field(meta, node, "variant_discriminants")
     let mut i = 0
     while i < ivec_len(variants) {
         let variant = bmeta_string(meta, ivec_get(variants, i))
@@ -1787,7 +1800,17 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
                 buf_push_str(out, ty)
                 j += 1
             }
-            if j > 0 { buf_push_byte(out, BYTE_RPAREN) }
+            if j > 0 {
+                buf_push_byte(out, BYTE_RPAREN)
+            } else if discs != 0 {
+                let disc_node = bmeta_field(meta, discs, variant)
+                if disc_node != 0 {
+                    let disc_val = bmeta_number(meta, disc_node)
+                    if disc_val >= 0 {
+                        buf_push_str(out, " = " ++ i64_text(disc_val))
+                    }
+                }
+            }
             buf_push_str(out, ", ")
         }
         i += 1
@@ -2212,7 +2235,8 @@ fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
         let fields = ivec_get(entry, 12)
         let mut i = 0
         while i < ivec_len(fields) {
-            if annotation_named(st, ivec_get(ivec_get(fields, i), 0), "align") != 0 { return true }
+            let f_subj = ivec_get(ivec_get(fields, i), 0)
+            if annotation_named(st, f_subj, "align") != 0 || annotation_named(st, f_subj, "bits") != 0 { return true }
             i += 1
         }
     }
@@ -2256,6 +2280,10 @@ fn bmeta_schema_extensions(st: CompilerState, entry: i64, parameters: i64) -> St
         let alignment = annotation_named(st, ivec_get(info, 0), "align")
         if alignment != 0 {
             buf_push_str(extra, ",\"align\":" ++ i64_text(annotation_small_integer(st, ivec_get(alignment, 1))))
+        }
+        let bits_attr = annotation_named(st, ivec_get(info, 0), "bits")
+        if bits_attr != 0 {
+            buf_push_str(extra, ",\"bits\":" ++ i64_text(annotation_small_integer(st, ivec_get(bits_attr, 1))))
         }
         if info != 0 && ivec_get(info, 1) >= 0 && (schema != 0 || public) {
             let value = bmeta_default_tokens(st, ivec_get(info, 1), ivec_get(info, 2))

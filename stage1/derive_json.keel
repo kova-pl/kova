@@ -36,6 +36,9 @@ fn json_recipe_support(st: CompilerState) {
         "    .MissingField => \"missing required field\",\n" ++
         "    .TrailingGarbage => \"trailing data after JSON value\",\n" ++
         "    .MaxDepthExceeded => \"JSON nesting depth exceeded\",\n" ++
+        "    .EscapedStringRequiresScratch => \"JSON string escape requires scratch buffer\",\n" ++
+        "    .ValidationFailed => \"JSON validation or invariant failed\",\n" ++
+        "    .DuplicateField => \"duplicate JSON field\",\n" ++
         "  }\n" ++
         "  return path ++ \": \" ++ reason\n" ++
         "}\n"
@@ -290,4 +293,250 @@ fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, body: i64, methods: 
     buf_push_str(body, "}\npub fn from_json(raw: String) -> Result[" ++ name ++ ", String] {\n" ++
         "let cursor = JsonCursor.create(raw)\nlet value = try " ++ name ++ ".__keel_json_read(cursor)\n" ++
         json_read_checked("cursor.expect_eof()", name) ++ "\nreturn Ok(value)\n}\n")
+}
+
+fn json_project_type_ok(st: CompilerState, ty: i64) -> bool {
+    if ty == 0 || ty == 2 || ty == 4 || (ty >= 6 && ty <= 15) { return true }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 18 && type_component(st, ty, 0) == 9 { return true }
+    if kind == 4 { return json_project_type_ok(st, type_component(st, ty, 0)) }
+    if (kind == 1 || kind == 2) && aggregate_arguments(st, ty) == 0 {
+        let entry: i64 = aggregate_entry(st, ty)
+        return !has_decl_flag(ivec_get(entry, 7), 8) &&
+            has_derive_recipe(st, ivec_get(entry, 0) - 1, "JsonProject")
+    }
+    return false
+}
+
+fn json_project_read_leaf(st: CompilerState, ty: i64, with_scratch: bool) -> String {
+    if ty == 0 { return "try cursor.read_i64()" }
+    if ty == 2 { return "try cursor.read_bool()" }
+    if ty == 4 { return "try cursor.read_f64()" }
+    if ty == 12 { return "try cursor.read_u64()" }
+    if ty == 6 { return "try cursor.read_i8()" }
+    if ty == 7 { return "try cursor.read_i16()" }
+    if ty == 8 { return "try cursor.read_i32()" }
+    if ty == 13 { return "(try cursor.read_i64()) as isize" }
+    if ty == 9 { return "try cursor.read_u8()" }
+    if ty == 10 { return "try cursor.read_u16()" }
+    if ty == 11 { return "try cursor.read_u32()" }
+    if ty == 14 { return "(try cursor.read_u64()) as usize" }
+    if ty == 15 { return "(try cursor.read_f64()) as f32" }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 18 && type_component(st, ty, 0) == 9 {
+        if with_scratch { return "try cursor.read_slice_into_scratch(scratch)" }
+        return "try cursor.read_slice_unescaped()"
+    }
+    if kind == 4 {
+        let inner: i64 = type_component(st, ty, 0)
+        return "(if try cursor.consume_if_null() { None } else { Some(" ++ json_project_read_leaf(st, inner, with_scratch) ++ ") })"
+    }
+    if with_scratch {
+        return "try " ++ aggregate_name(st, ty) ++ ".__keel_json_project_scratch(mut cursor, scratch)"
+    }
+    return "try " ++ aggregate_name(st, ty) ++ ".__keel_json_project(mut cursor)"
+}
+
+fn json_extract_ann_string(st: CompilerState, tok: i64) -> String {
+    if tok < 0 { return "" }
+    if ivec_get(st.tok_kinds, tok) == 3 {
+        return token_text(st, tok)
+    }
+    if str_eq(token_text(st, tok), "Some") && tok + 2 < ivec_len(st.tok_kinds) && ivec_get(st.tok_kinds, tok + 2) == 3 {
+        return token_text(st, tok + 2)
+    }
+    return ""
+}
+
+fn json_project_field_path(st: CompilerState, field_pos: i64, default_name: String) -> String {
+    let mut jf: i64 = annotation_named(st, field_pos, "json_field")
+    if jf == 0 { jf = annotation_named(st, field_pos, "json.json_field") }
+    if jf == 0 { jf = annotation_named(st, field_pos, "std.json.json_field") }
+    if jf == 0 { return default_name }
+    let p: String = json_extract_ann_string(st, annotation_arg(st, jf, "path"))
+    if !str_eq(p, "") { return p }
+    let r: String = json_extract_ann_string(st, annotation_arg(st, jf, "rename"))
+    if !str_eq(r, "") { return r }
+    return default_name
+}
+
+fn json_split_first_dot(path: String) -> i64 {
+    let mut i: i64 = 0
+    while i < str_len(path) {
+        if str_at(path, i) == 46 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn json_key_eq_expr(key_var: String, target: String) -> String {
+    let n: i64 = str_len(target)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(" ++ key_var ++ ".len() == " ++ i64_text(n))
+    let mut i: i64 = 0
+    while i < n {
+        buf_push_str(out, " && " ++ key_var ++ "[" ++ i64_text(i) ++ "] == (" ++ i64_text(str_at(target, i)) ++ " as u8)")
+        i += 1
+    }
+    buf_push_str(out, ")")
+    return buf_as_str(out)
+}
+
+fn emit_json_project_object(st: CompilerState, types: i64, indices: i64, paths: i64, depth: i64, with_scratch: bool, out: i64) {
+    let d_str: String = i64_text(depth)
+    buf_push_str(out, "try cursor.expect_object_start()\n")
+    buf_push_str(out, "while true {\n")
+    if with_scratch {
+        buf_push_str(out, "let __key" ++ d_str ++ " = (try cursor.next_object_key_into_scratch(scratch)) orelse { break }\n")
+    } else {
+        buf_push_str(out, "let __key" ++ d_str ++ " = (try cursor.next_object_key_slice()) orelse { break }\n")
+    }
+
+    let prefixes: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(indices) {
+        let f_idx: i64 = ivec_get(indices, i)
+        let rel_path: String = svec_get(paths, i)
+        let dot: i64 = json_split_first_dot(rel_path)
+        if dot < 0 {
+            let local: String = json_field_local(f_idx)
+            let f_ty: i64 = ivec_get(types, f_idx)
+            buf_push_str(out, "if " ++ json_key_eq_expr("__key" ++ d_str, rel_path) ++ " {\n")
+            buf_push_str(out, "if let Some(_) = " ++ local ++ " { return Err(JsonDecodeErr.DuplicateField) }\n")
+            buf_push_str(out, local ++ " = Some(" ++ json_project_read_leaf(st, f_ty, with_scratch) ++ ")\ncontinue\n}\n")
+        } else {
+            let head: String = str_slice(rel_path, 0, dot)
+            if !pattern_keys_have(prefixes, head) {
+                let _p: i64 = svec_push(prefixes, head)
+            }
+        }
+        i += 1
+    }
+
+    let mut p: i64 = 0
+    while p < svec_len(prefixes) {
+        let head: String = svec_get(prefixes, p)
+        let sub_indices: i64 = ivec_new()
+        let sub_paths: i64 = svec_new()
+        let mut k: i64 = 0
+        while k < ivec_len(indices) {
+            let rel: String = svec_get(paths, k)
+            let dot: i64 = json_split_first_dot(rel)
+            if dot > 0 && str_eq(str_slice(rel, 0, dot), head) {
+                let _si: i64 = ivec_push(sub_indices, ivec_get(indices, k))
+                let _sp: i64 = svec_push(sub_paths, str_slice(rel, dot + 1, str_len(rel)))
+            }
+            k += 1
+        }
+        buf_push_str(out, "if " ++ json_key_eq_expr("__key" ++ d_str, head) ++ " {\n")
+        emit_json_project_object(st, types, sub_indices, sub_paths, depth + 1, with_scratch, out)
+        buf_push_str(out, "continue\n}\n")
+        p += 1
+    }
+
+    buf_push_str(out, "try cursor.skip_value()\n}\n")
+}
+
+fn emit_json_project_construct(st: CompilerState, ty: i64, name: String, fields: i64, types: i64, all_indices: i64, all_paths: i64, with_scratch: bool, check_eof: bool, body: i64) {
+    let mut i: i64 = 0
+    while i < svec_len(fields) {
+        buf_push_str(body, "let mut " ++ json_field_local(i) ++ ": Option[" ++ bmeta_type(st, ivec_get(types, i)) ++ "] = None\n")
+        i += 1
+    }
+    emit_json_project_object(st, types, all_indices, all_paths, 0, with_scratch, body)
+    if check_eof {
+        buf_push_str(body, "try cursor.expect_eof()\n")
+    }
+    buf_push_str(body, "let __projected = " ++ name ++ " {")
+    i = 0
+    while i < svec_len(fields) {
+        let field: String = svec_get(fields, i)
+        let mut fallback: String = "{ return Err(JsonDecodeErr.MissingField) }"
+        if aggregate_kind(st, ivec_get(types, i)) == 4 { fallback = "None" }
+        buf_push_str(body, "\n" ++ field ++ ": " ++ json_field_local(i) ++ " orelse " ++ fallback ++ ",")
+        i += 1
+    }
+    buf_push_str(body, "\n}\n")
+    if struct_has_validation_recipe(st, ty) {
+        buf_push_str(body, "if !__projected.__keel_is_valid() { return Err(JsonDecodeErr.ValidationFailed) }\n")
+    }
+}
+
+fn append_json_project_recipe(st: CompilerState, ty: i64, pos: i64, body: i64, impls: i64, methods: i64) {
+    if aggregate_kind(st, ty) == 3 {
+        report_error_at(st, pos, "E0827", "`@derive(JsonProject)` requires a struct")
+        return
+    }
+    let entry: i64 = aggregate_entry(st, ty)
+    let is_view: bool = has_decl_flag(ivec_get(entry, 7), 8)
+    let fields: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    let infos: i64 = ivec_get(entry, 12)
+    let mut valid: bool = true
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let f_ty: i64 = ivec_get(types, i)
+        if !json_project_type_ok(st, f_ty) {
+            report_error_at(st, pos, "E0827", "JsonProject derive has no zero-alloc projector for " ++ bmeta_type(st, f_ty))
+            valid = false
+        }
+        i += 1
+    }
+    if !valid { return }
+    if !recipe_method(st, ty, pos, "with_projected_slice", methods) ||
+        !recipe_method(st, ty, pos, "with_projected_slice_scratch", methods) { return }
+    if !is_view {
+        if !recipe_method(st, ty, pos, "__keel_json_project", methods) ||
+            !recipe_method(st, ty, pos, "__keel_json_project_scratch", methods) ||
+            !recipe_method(st, ty, pos, "project_slice", methods) { return }
+    }
+
+    let name: String = aggregate_name(st, ty)
+    let all_indices: i64 = ivec_new()
+    let all_paths: i64 = svec_new()
+    i = 0
+    while i < svec_len(fields) {
+        let _idx: i64 = ivec_push(all_indices, i)
+        let f_pos: i64 = ivec_get(ivec_get(infos, i), 0)
+        let _path: i64 = svec_push(all_paths, json_project_field_path(st, f_pos, svec_get(fields, i)))
+        i += 1
+    }
+
+    buf_push_str(body, "@no_alloc @no_suspend @effects_of(f) pub fn with_projected_slice[R](input: []u8, f: fn(" ++ name ++ ") -> R) -> Result[R, JsonDecodeErr] {\n" ++
+        "let mut cursor = JsonSliceCursor.from_slice(input)\n")
+    emit_json_project_construct(st, ty, name, fields, types, all_indices, all_paths, false, true, body)
+    buf_push_str(body, "return Ok(f(__projected))\n}\n")
+
+    buf_push_str(body, "@no_alloc @no_suspend @effects_of(f) pub fn with_projected_slice_scratch[R](input: []u8, scratch: []mut u8, f: fn(" ++ name ++ ") -> R) -> Result[R, JsonDecodeErr] {\n" ++
+        "let mut cursor = JsonSliceCursor.from_slice(input)\n")
+    emit_json_project_construct(st, ty, name, fields, types, all_indices, all_paths, true, true, body)
+    buf_push_str(body, "return Ok(f(__projected))\n}\n")
+
+    if !is_view {
+        buf_push_str(body, "@no_alloc @no_suspend pub fn __keel_json_project(mut cursor: JsonSliceCursor) -> Result[" ++ name ++ ", JsonDecodeErr] {\n")
+        emit_json_project_construct(st, ty, name, fields, types, all_indices, all_paths, false, false, body)
+        buf_push_str(body, "return Ok(__projected)\n}\n")
+
+        buf_push_str(body, "@no_alloc @no_suspend pub fn __keel_json_project_scratch(mut cursor: JsonSliceCursor, scratch: []mut u8) -> Result[" ++ name ++ ", JsonDecodeErr] {\n")
+        emit_json_project_construct(st, ty, name, fields, types, all_indices, all_paths, true, false, body)
+        buf_push_str(body, "return Ok(__projected)\n}\n")
+
+        buf_push_str(body, "@no_alloc @no_suspend pub fn project_slice(input: []u8) -> Result[" ++ name ++ ", JsonDecodeErr] {\n" ++
+            "let mut cursor = JsonSliceCursor.from_slice(input)\n" ++
+            "let value = try " ++ name ++ ".__keel_json_project(mut cursor)\n" ++
+            "try cursor.expect_eof()\n" ++
+            "return Ok(value)\n}\n")
+        if lookup_trait(st, "JsonProjectOwned") >= 0 {
+            buf_push_str(impls, "impl JsonProjectOwned for " ++ name ++ " {\n" ++
+                "@no_alloc @no_suspend pub fn project_slice(input: []u8) -> Result[" ++ name ++ ", JsonDecodeErr] { return " ++ name ++ ".project_slice(input) }\n" ++
+                "}\n")
+        }
+    }
+
+    if lookup_trait(st, "JsonProject") >= 0 {
+        buf_push_str(impls, "impl JsonProject for " ++ name ++ " {\n" ++
+            "@no_alloc @no_suspend @effects_of(f) pub fn with_projected_slice[R](input: []u8, f: fn(" ++ name ++ ") -> R) -> Result[R, JsonDecodeErr] { return " ++ name ++ ".with_projected_slice[R](input, f) }\n" ++
+            "@no_alloc @no_suspend @effects_of(f) pub fn with_projected_slice_scratch[R](input: []u8, scratch: []mut u8, f: fn(" ++ name ++ ") -> R) -> Result[R, JsonDecodeErr] { return " ++ name ++ ".with_projected_slice_scratch[R](input, scratch, f) }\n" ++
+            "}\n")
+    }
 }

@@ -859,6 +859,10 @@ fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
         if annotation_named(st, pos - 1, "derive") != 0 {
             report_error_at(st, pos, "E0827", "@derive(...) is not yet supported on generic types")
         }
+        let gen_repr = annotation_named(st, pos - 1, "repr")
+        if gen_repr != 0 && (str_eq(annotation_mode(st, gen_repr), "bitpack_be") || str_eq(annotation_mode(st, gen_repr), "bitpack_le")) {
+            report_error_at(st, ivec_get(gen_repr, 0), "E0848", "`@repr(.bitpack_be)` and `@repr(.bitpack_le)` require a non-generic struct")
+        }
         let parameters = parse_type_parameters(st, false)
         let template = ivec_new()
         let _pos = ivec_push(template, pos)
@@ -1151,10 +1155,81 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     return true
 }
 
+fn parse_enum_disc_int(st: CompilerState, pos: i64) -> i64 {
+    let text = token_text(st, pos)
+    let mut base = 10
+    let mut i = 0
+    if str_at(text, 0) == 48 && str_len(text) > 1 {
+        base = integer_base(str_at(text, 1))
+        if base != 10 { i = 2 }
+    }
+    if i >= str_len(text) { return -1 }
+    let mut value = 0
+    let mut digits = 0
+    while i < str_len(text) {
+        let ch = str_at(text, i)
+        if ch == 95 {
+            i += 1
+            continue
+        }
+        let digit = digit_value(ch)
+        if digit < 0 || digit >= base { return -1 }
+        if value > (9223372036854775807 - digit) / base { return -1 }
+        value = value * base + digit
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return -1 }
+    return value
+}
+
+fn enum_entry_variant_discriminant(entry: i64, index: i64) -> i64 {
+    let infos = ivec_get(entry, 12)
+    if index < 0 || index >= ivec_len(infos) { return index }
+    let d = ivec_get(ivec_get(infos, index), 1)
+    if d < 0 { return index }
+    return d
+}
+
+fn enum_variant_discriminant(st: CompilerState, ty: i64, index: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_ENUM { return index }
+    return enum_entry_variant_discriminant(aggregate_entry(st, ty), index)
+}
+
+fn enum_max_discriminant(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_ENUM { return 0 }
+    let entry = aggregate_entry(st, ty)
+    let count = svec_len(ivec_get(entry, 2))
+    let mut max_d = 0
+    let mut i = 0
+    while i < count {
+        let d = enum_entry_variant_discriminant(entry, i)
+        if d > max_d { max_d = d }
+        i += 1
+    }
+    return max_d
+}
+
+fn enum_is_contiguous_zero(st: CompilerState, ty: i64) -> bool {
+    if aggregate_kind(st, ty) != AGG_ENUM { return true }
+    let entry = aggregate_entry(st, ty)
+    let count = svec_len(ivec_get(entry, 2))
+    let mut i = 0
+    while i < count {
+        if enum_entry_variant_discriminant(entry, i) != i { return false }
+        i += 1
+    }
+    return true
+}
+
 fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let pos = ivec_get(entry, 0)
     let name = svec_get(ivec_get(entry, 4), 0)
     let names = ivec_get(entry, 2)
+    let seen_discs = ivec_new()
+    let mut next_disc = 0
+    let mut any_payload = false
+    let mut any_explicit_disc = false
     let decl = buf_new()
     buf_push_str(decl, "ENUM " ++ name)
     while peek_kind(st) != TOK_RBRACE && peek_kind(st) != TOK_EOF {
@@ -1172,11 +1247,12 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         if find_member_name(names, variant) >= 0 {
             report_error_at(st, variant_pos, "E0200", "duplicate variant `" ++ variant ++ "`")
         }
+        let variant_idx = svec_len(names)
         let _name = svec_push(names, variant)
         let info = ivec_new()
         let _position = ivec_push(info, variant_pos)
-        let _reserved_start = ivec_push(info, -1)
-        let _reserved_end = ivec_push(info, -1)
+        let _disc_slot = ivec_push(info, next_disc)
+        let _explicit_slot = ivec_push(info, 0)
         let payload_names = svec_new()
         let _payload_names = ivec_push(info, payload_names)
         let payload_positions = ivec_new()
@@ -1192,6 +1268,10 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         buf_push_str(decl, " " ++ variant)
         let named_payload = consume_kind(st, TOK_LBRACE)
         if named_payload || consume_kind(st, TOK_LPAREN) {
+            any_payload = true
+            if any_explicit_disc {
+                report_error_at(st, variant_pos, "E0202", "explicit enum discriminants cannot mix with payload variants")
+            }
             let mut delimiter = TOK_RPAREN
             if named_payload { delimiter = TOK_RBRACE }
             buf_push_str(decl, "(")
@@ -1232,7 +1312,34 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
                 return false
             }
             buf_push_str(decl, ")")
+        } else if consume_kind(st, TOK_EQ) {
+            any_explicit_disc = true
+            if any_payload {
+                report_error_at(st, variant_pos, "E0202", "explicit enum discriminants cannot mix with payload variants")
+            }
+            let disc_pos = cur_pos(st)
+            if !expect_kind(st, TOK_INT, "a non-negative integer discriminant after `=`") {
+                return false
+            }
+            let parsed_disc = parse_enum_disc_int(st, disc_pos)
+            if parsed_disc < 0 {
+                report_error_at(st, disc_pos, "E0202", "enum discriminant out of non-negative i64 range")
+            } else {
+                next_disc = parsed_disc
+            }
+            ivec_set(info, 1, next_disc)
+            ivec_set(info, 2, 1)
         }
+        let assigned_disc = ivec_get(info, 1)
+        if contains_number(seen_discs, assigned_disc) {
+            report_error_at(st, variant_pos, "E0200", "duplicate enum discriminant `" ++ i64_text(assigned_disc) ++ "`")
+        } else {
+            let _sd = ivec_push(seen_discs, assigned_disc)
+        }
+        if assigned_disc != variant_idx && ivec_len(types) == 0 {
+            buf_push_str(decl, "=" ++ i64_text(assigned_disc))
+        }
+        next_disc = assigned_disc + 1
         if !consume_kind(st, TOK_COMMA) {
             break
         }
@@ -1279,7 +1386,7 @@ fn emit_aggregate_declarations(st: CompilerState) {
         if kind <= AGG_ENUM || kind == AGG_TRAIT {
             let declaration = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
             if !str_eq(declaration, "") {
-                emit_line(st, declaration ++ type_layout_attributes(st, ty, true))
+                emit_line(st, declaration ++ type_layout_attributes(st, ty, struct_bitpack_mode(st, ty) == 0))
                 if kind == AGG_STRUCT || kind == AGG_C_STRUCT {
                     let owner = ivec_get(aggregate_entry(st, ty), 0)
                     emit_line(st, "ATTR struct " ++ aggregate_name(st, ty) ++
@@ -1402,6 +1509,20 @@ fn validate_aggregate_layouts(st: CompilerState) {
         validate_layout(st, ty, marks)
         let kind = aggregate_kind(st, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+            if error_count(st) == 0 && struct_bitpack_mode(st, ty) != 0 {
+                let _attrs = type_layout_attributes(st, ty, true)
+            } else if kind != AGG_ENUM {
+                let fields = ivec_get(aggregate_entry(st, ty), 12)
+                let mut fi = 0
+                while fi < ivec_len(fields) {
+                    let fpos = ivec_get(ivec_get(fields, fi), 0)
+                    let b_attr = annotation_named(st, fpos, "bits")
+                    if b_attr != 0 {
+                        report_error_at(st, ivec_get(b_attr, 0), "E0848", "`@bits` requires an enclosing `@repr(.bitpack_be)` or `@repr(.bitpack_le)` struct")
+                    }
+                    fi += 1
+                }
+            }
             validate_view_members(st, aggregate_entry(st, ty))
         }
         i += 1

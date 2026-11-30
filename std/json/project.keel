@@ -1,0 +1,859 @@
+//! Zero-DOM single-pass streaming JSON slice projection (`@no_alloc @no_suspend`).
+//! Implements RFC-0018 Layer 2A (`@derive(JsonProject)`, `@json_field`, `project_slice`).
+
+package std.json
+
+import cursor
+
+@annotation(targets: [.field])
+pub struct json_field {
+    pub path: Option[String] = None,
+    pub rename: Option[String] = None,
+}
+
+pub trait JsonProject {
+    @no_alloc @no_suspend @effects_of(f)
+    pub fn with_projected_slice[R](input: []u8, f: fn(Self) -> R) -> Result[R, JsonDecodeErr]
+
+    @no_alloc @no_suspend @effects_of(f)
+    pub fn with_projected_slice_scratch[R](input: []u8, scratch: []mut u8, f: fn(Self) -> R) -> Result[R, JsonDecodeErr]
+}
+
+pub trait JsonProjectOwned {
+    @no_alloc @no_suspend
+    pub fn project_slice(input: []u8) -> Result[Self, JsonDecodeErr]
+}
+
+@no_alloc @no_suspend @effects_of(f)
+pub fn project_slice_with[T: JsonProject, R](input: []u8, f: fn(T) -> R) -> Result[R, JsonDecodeErr] {
+    return T::with_projected_slice[R](input, f)
+}
+
+@no_alloc @no_suspend @effects_of(f)
+pub fn project_slice_with_scratch[T: JsonProject, R](input: []u8, scratch: []mut u8, f: fn(T) -> R) -> Result[R, JsonDecodeErr] {
+    return T::with_projected_slice_scratch[R](input, scratch, f)
+}
+
+@no_alloc @no_suspend
+pub fn project_slice[T: JsonProjectOwned](input: []u8) -> Result[T, JsonDecodeErr] {
+    return T::project_slice(input)
+}
+
+@no_alloc @no_suspend @pure
+pub fn slice_eq_str(a: []u8, b: String) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let mut i: i64 = 0
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_alloc @no_suspend @pure
+pub fn slice_eq_bytes(a: []u8, b: []u8) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let mut i: i64 = 0
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_alloc @no_suspend @pure
+fn jp_is_ws(b: u8) -> bool {
+    return b == (32 as u8) || b == (9 as u8) || b == (10 as u8) || b == (13 as u8)
+}
+
+@no_alloc @no_suspend @pure
+fn jp_is_digit(b: u8) -> bool {
+    return b >= (48 as u8) && b <= (57 as u8)
+}
+
+@no_alloc @no_suspend @pure
+fn jp_is_delim(b: i64) -> bool {
+    if b < 0 { return true }
+    let u = b as u8
+    return jp_is_ws(u) || u == (44 as u8) || u == (93 as u8) || u == (125 as u8)
+}
+
+@no_alloc @no_suspend @pure
+fn jp_hex_val(b: u8) -> i64 {
+    if b >= (48 as u8) && b <= (57 as u8) { return (b - (48 as u8)) as i64 }
+    if b >= (65 as u8) && b <= (70 as u8) { return (b - (65 as u8)) as i64 + 10 }
+    if b >= (97 as u8) && b <= (102 as u8) { return (b - (97 as u8)) as i64 + 10 }
+    return -1
+}
+
+pub struct JsonSliceCursor {
+    pub input: []u8,
+    pub pos: i64,
+    pub depth: i64,
+    pub objects: u64,
+    pub nonempty: u64,
+    pub pending: u64,
+    pub scratch_used: i64,
+}
+
+impl JsonSliceCursor {
+    @no_alloc @no_suspend @pure
+    pub fn from_slice(input: []u8) -> JsonSliceCursor {
+        return JsonSliceCursor {
+            input: input,
+            pos: 0,
+            depth: 0,
+            objects: 0 as u64,
+            nonempty: 0 as u64,
+            pending: 0 as u64,
+            scratch_used: 0,
+        }
+    }
+
+    @no_alloc @no_suspend @pure
+    fn byte_at(self, idx: i64) -> i64 {
+        if idx < 0 || idx >= self.input.len() { return -1 }
+        return self.input[idx] as i64
+    }
+
+    @no_alloc @no_suspend
+    fn skip_ws(mut self) -> void {
+        let n = self.input.len()
+        while self.pos < n && jp_is_ws(self.input[self.pos]) {
+            self.pos += 1
+        }
+    }
+
+    @no_alloc @no_suspend @pure
+    fn container_bit(self) -> u64 {
+        return (1 as u64) << ((self.depth - 1) as u64)
+    }
+
+    @no_alloc @no_suspend
+    fn begin_value(mut self) -> Result[i64, JsonDecodeErr] {
+        if self.depth > 0 && (self.pending & self.container_bit()) == (0 as u64) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.skip_ws()
+        if self.pos >= self.input.len() {
+            return Err(JsonDecodeErr.UnexpectedEof)
+        }
+        return Ok(self.pos)
+    }
+
+    @no_alloc @no_suspend
+    fn finish_value(mut self, end_pos: i64) -> void {
+        self.pos = end_pos
+        if self.depth > 0 {
+            self.pending = self.pending & ~self.container_bit()
+        }
+    }
+
+    @no_alloc @no_suspend
+    pub fn expect_eof(mut self) -> Result[void, JsonDecodeErr] {
+        self.skip_ws()
+        if self.pos < self.input.len() {
+            return Err(JsonDecodeErr.TrailingGarbage)
+        }
+        if self.depth != 0 {
+            return Err(JsonDecodeErr.UnexpectedEof)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc @no_suspend
+    pub fn expect_object_start(mut self) -> Result[void, JsonDecodeErr] {
+        let start = try self.begin_value()
+        if self.input[start] != (123 as u8) {
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        if self.depth >= 64 {
+            return Err(JsonDecodeErr.MaxDepthExceeded)
+        }
+        let d = self.depth
+        self.finish_value(start + 1)
+        let bit = (1 as u64) << (d as u64)
+        self.objects = self.objects | bit
+        self.nonempty = self.nonempty & ~bit
+        self.pending = self.pending & ~bit
+        self.depth = d + 1
+        return Ok(void)
+    }
+
+    @no_alloc @no_suspend
+    pub fn next_object_key_slice(mut self) -> Result[Option[[]u8], JsonDecodeErr] {
+        if self.depth <= 0 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        let bit = self.container_bit()
+        if (self.objects & bit) == (0 as u64) || (self.pending & bit) != (0 as u64) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.skip_ws()
+        let first = self.byte_at(self.pos)
+        if first < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if first == 125 {
+            self.pos += 1
+            self.depth -= 1
+            return Ok(None)
+        }
+        if (self.nonempty & bit) != (0 as u64) {
+            if first != 44 { return Err(JsonDecodeErr.InvalidSyntax) }
+            self.pos += 1
+            self.skip_ws()
+            let after_comma = self.byte_at(self.pos)
+            if after_comma < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+            if after_comma == 125 { return Err(JsonDecodeErr.InvalidSyntax) }
+        }
+        if self.byte_at(self.pos) != 34 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.nonempty = self.nonempty | bit
+        self.pending = self.pending | bit
+        let key_start = self.pos + 1
+        let mut p = key_start
+        let n = self.input.len()
+        while p < n {
+            let b = self.input[p]
+            if b == (34 as u8) {
+                let key_slice = self.input[key_start..p]
+                self.pos = p + 1
+                self.skip_ws()
+                let colon = self.byte_at(self.pos)
+                if colon < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+                if colon != 58 { return Err(JsonDecodeErr.InvalidSyntax) }
+                self.pos += 1
+                return Ok(Some(key_slice))
+            }
+            if b == (92 as u8) {
+                return Err(JsonDecodeErr.EscapedStringRequiresScratch)
+            }
+            if b < (32 as u8) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            p += 1
+        }
+        return Err(JsonDecodeErr.UnexpectedEof)
+    }
+
+    @no_alloc @no_suspend
+    pub fn next_object_key_into_scratch(mut self, scratch: []mut u8) -> Result[Option[[]u8], JsonDecodeErr] {
+        if self.depth <= 0 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        let bit = self.container_bit()
+        if (self.objects & bit) == (0 as u64) || (self.pending & bit) != (0 as u64) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.skip_ws()
+        let first = self.byte_at(self.pos)
+        if first < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if first == 125 {
+            self.pos += 1
+            self.depth -= 1
+            return Ok(None)
+        }
+        if (self.nonempty & bit) != (0 as u64) {
+            if first != 44 { return Err(JsonDecodeErr.InvalidSyntax) }
+            self.pos += 1
+            self.skip_ws()
+            let after_comma = self.byte_at(self.pos)
+            if after_comma < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+            if after_comma == 125 { return Err(JsonDecodeErr.InvalidSyntax) }
+        }
+        if self.byte_at(self.pos) != 34 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.nonempty = self.nonempty | bit
+        self.pending = self.pending | bit
+        let key_slice = try self.decode_string_scratch(self.pos, scratch)
+        self.skip_ws()
+        let colon = self.byte_at(self.pos)
+        if colon < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if colon != 58 { return Err(JsonDecodeErr.InvalidSyntax) }
+        self.pos += 1
+        return Ok(Some(key_slice))
+    }
+
+    @no_alloc @no_suspend
+    fn parse_u16_hex(self, pos: i64) -> Result[i64, JsonDecodeErr] {
+        if pos + 4 > self.input.len() {
+            return Err(JsonDecodeErr.UnexpectedEof)
+        }
+        let d0 = jp_hex_val(self.input[pos])
+        let d1 = jp_hex_val(self.input[pos + 1])
+        let d2 = jp_hex_val(self.input[pos + 2])
+        let d3 = jp_hex_val(self.input[pos + 3])
+        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+            return Err(JsonDecodeErr.InvalidEscape)
+        }
+        return Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+    }
+
+    @no_alloc @no_suspend
+    fn decode_string_unescaped_at(mut self, quote_pos: i64) -> Result[[]u8, JsonDecodeErr] {
+        let start = quote_pos + 1
+        let n = self.input.len()
+        let mut p = start
+        while p < n {
+            let b = self.input[p]
+            if b == (34 as u8) {
+                self.pos = p + 1
+                return Ok(self.input[start..p])
+            }
+            if b == (92 as u8) {
+                return Err(JsonDecodeErr.EscapedStringRequiresScratch)
+            }
+            if b < (32 as u8) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            p += 1
+        }
+        return Err(JsonDecodeErr.UnexpectedEof)
+    }
+
+    @no_alloc @no_suspend
+    fn decode_string_scratch(mut self, quote_pos: i64, scratch: []mut u8) -> Result[[]u8, JsonDecodeErr] {
+        let start = quote_pos + 1
+        let n = self.input.len()
+        let mut p = start
+        while p < n {
+            let b = self.input[p]
+            if b == (34 as u8) {
+                self.pos = p + 1
+                return Ok(self.input[start..p])
+            }
+            if b == (92 as u8) {
+                break
+            }
+            if b < (32 as u8) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            p += 1
+        }
+        if p >= n {
+            return Err(JsonDecodeErr.UnexpectedEof)
+        }
+
+        // Unescape into caller-supplied scratch slice
+        let out_start = self.scratch_used
+        let cap = scratch.len()
+        let mut w = out_start
+        let mut i = start
+        while i < p {
+            if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+            scratch[w] = self.input[i]
+            w += 1
+            i += 1
+        }
+        while p < n {
+            let b = self.input[p]
+            if b == (34 as u8) {
+                self.pos = p + 1
+                self.scratch_used = w
+                let frozen: []u8 = scratch[out_start..w]
+                return Ok(frozen)
+            }
+            if b < (32 as u8) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            if b != (92 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = b
+                w += 1
+                p += 1
+                continue
+            }
+            p += 1
+            if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+            let esc = self.input[p]
+            p += 1
+            if esc == (34 as u8) || esc == (92 as u8) || esc == (47 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = esc
+                w += 1
+            } else if esc == (98 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = 8 as u8
+                w += 1
+            } else if esc == (102 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = 12 as u8
+                w += 1
+            } else if esc == (110 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = 10 as u8
+                w += 1
+            } else if esc == (114 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = 13 as u8
+                w += 1
+            } else if esc == (116 as u8) {
+                if w >= cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                scratch[w] = 9 as u8
+                w += 1
+            } else if esc == (117 as u8) {
+                let mut cp = try self.parse_u16_hex(p)
+                p += 4
+                if cp >= 55296 && cp <= 56319 {
+                    if p + 6 > n || self.input[p] != (92 as u8) || self.input[p + 1] != (117 as u8) {
+                        return Err(JsonDecodeErr.InvalidEscape)
+                    }
+                    let low = try self.parse_u16_hex(p + 2)
+                    if low < 56320 || low > 57343 {
+                        return Err(JsonDecodeErr.InvalidEscape)
+                    }
+                    p += 6
+                    cp = 65536 + ((cp - 55296) << 10) + (low - 56320)
+                } else if cp >= 56320 && cp <= 57343 {
+                    return Err(JsonDecodeErr.InvalidEscape)
+                }
+                if cp <= 127 {
+                    if w + 1 > cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                    scratch[w] = cp as u8
+                    w += 1
+                } else if cp <= 2047 {
+                    if w + 2 > cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                    scratch[w] = (192 | (cp >> 6)) as u8
+                    scratch[w + 1] = (128 | (cp & 63)) as u8
+                    w += 2
+                } else if cp <= 65535 {
+                    if w + 3 > cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                    scratch[w] = (224 | (cp >> 12)) as u8
+                    scratch[w + 1] = (128 | ((cp >> 6) & 63)) as u8
+                    scratch[w + 2] = (128 | (cp & 63)) as u8
+                    w += 3
+                } else {
+                    if w + 4 > cap { return Err(JsonDecodeErr.EscapedStringRequiresScratch) }
+                    scratch[w] = (240 | (cp >> 18)) as u8
+                    scratch[w + 1] = (128 | ((cp >> 12) & 63)) as u8
+                    scratch[w + 2] = (128 | ((cp >> 6) & 63)) as u8
+                    scratch[w + 3] = (128 | (cp & 63)) as u8
+                    w += 4
+                }
+            } else {
+                return Err(JsonDecodeErr.InvalidEscape)
+            }
+        }
+        return Err(JsonDecodeErr.UnexpectedEof)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_slice_unescaped(mut self) -> Result[[]u8, JsonDecodeErr] {
+        let start = try self.begin_value()
+        if self.input[start] != (34 as u8) {
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        let slice = try self.decode_string_unescaped_at(start)
+        let end_pos = self.pos
+        self.finish_value(end_pos)
+        return Ok(slice)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_slice_into_scratch(mut self, scratch: []mut u8) -> Result[[]u8, JsonDecodeErr] {
+        let start = try self.begin_value()
+        if self.input[start] != (34 as u8) {
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        let slice = try self.decode_string_scratch(start, scratch)
+        let end_pos = self.pos
+        self.finish_value(end_pos)
+        return Ok(slice)
+    }
+
+    @no_alloc @no_suspend
+    pub fn consume_if_null(mut self) -> Result[bool, JsonDecodeErr] {
+        let start = try self.begin_value()
+        if self.input[start] != (110 as u8) {
+            return Ok(false)
+        }
+        if start + 4 > self.input.len() {
+            return Err(JsonDecodeErr.UnexpectedEof)
+        }
+        if self.input[start + 1] != (117 as u8) ||
+            self.input[start + 2] != (108 as u8) ||
+            self.input[start + 3] != (108 as u8) ||
+            !jp_is_delim(self.byte_at(start + 4)) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        self.finish_value(start + 4)
+        return Ok(true)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_bool(mut self) -> Result[bool, JsonDecodeErr] {
+        let start = try self.begin_value()
+        let first = self.input[start]
+        if first == (116 as u8) {
+            if start + 4 > self.input.len() { return Err(JsonDecodeErr.UnexpectedEof) }
+            if self.input[start + 1] != (114 as u8) ||
+                self.input[start + 2] != (117 as u8) ||
+                self.input[start + 3] != (101 as u8) ||
+                !jp_is_delim(self.byte_at(start + 4)) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            self.finish_value(start + 4)
+            return Ok(true)
+        }
+        if first == (102 as u8) {
+            if start + 5 > self.input.len() { return Err(JsonDecodeErr.UnexpectedEof) }
+            if self.input[start + 1] != (97 as u8) ||
+                self.input[start + 2] != (108 as u8) ||
+                self.input[start + 3] != (115 as u8) ||
+                self.input[start + 4] != (101 as u8) ||
+                !jp_is_delim(self.byte_at(start + 5)) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            self.finish_value(start + 5)
+            return Ok(false)
+        }
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_u64(mut self) -> Result[u64, JsonDecodeErr] {
+        let start = try self.begin_value()
+        let first = self.input[start]
+        if !jp_is_digit(first) {
+            if first == (45 as u8) { return Err(JsonDecodeErr.InvalidNumber) }
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        let n = self.input.len()
+        if first == (48 as u8) && start + 1 < n && jp_is_digit(self.input[start + 1]) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        let mut acc: u64 = 0 as u64
+        let mut p = start
+        let max_div: u64 = (1844674407370955161 as u64)
+        while p < n && jp_is_digit(self.input[p]) {
+            let d: u64 = (self.input[p] - (48 as u8)) as u64
+            if acc > max_div || (acc == max_div && d > (5 as u64)) {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            acc = acc * (10 as u64) + d
+            p += 1
+        }
+        if !jp_is_delim(self.byte_at(p)) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        self.finish_value(p)
+        return Ok(acc)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_i64(mut self) -> Result[i64, JsonDecodeErr] {
+        let start = try self.begin_value()
+        let n = self.input.len()
+        let mut p = start
+        let mut neg = false
+        if self.input[p] == (45 as u8) {
+            neg = true
+            p += 1
+            if p >= n { return Err(JsonDecodeErr.InvalidNumber) }
+        }
+        let first = self.input[p]
+        if !jp_is_digit(first) {
+            if neg { return Err(JsonDecodeErr.InvalidNumber) }
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        if first == (48 as u8) && p + 1 < n && jp_is_digit(self.input[p + 1]) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        let limit: u64 = if neg { ((9223372036854775807 as u64) + (1 as u64)) } else { 9223372036854775807 as u64 }
+        let max_div: u64 = limit / (10 as u64)
+        let max_rem: u64 = limit % (10 as u64)
+        let mut acc: u64 = 0 as u64
+        while p < n && jp_is_digit(self.input[p]) {
+            let d: u64 = (self.input[p] - (48 as u8)) as u64
+            if acc > max_div || (acc == max_div && d > max_rem) {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            acc = acc * (10 as u64) + d
+            p += 1
+        }
+        if !jp_is_delim(self.byte_at(p)) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        self.finish_value(p)
+        if neg {
+            if acc == (((9223372036854775807 as u64) + (1 as u64))) {
+                return Ok(-9223372036854775807 - 1)
+            }
+            return Ok(-(acc as i64))
+        }
+        return Ok(acc as i64)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_u8(mut self) -> Result[u8, JsonDecodeErr] {
+        let v = try self.read_u64()
+        if v > (255 as u64) { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as u8)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_u16(mut self) -> Result[u16, JsonDecodeErr] {
+        let v = try self.read_u64()
+        if v > (65535 as u64) { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as u16)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_u32(mut self) -> Result[u32, JsonDecodeErr] {
+        let v = try self.read_u64()
+        if v > (4294967295 as u64) { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as u32)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_i8(mut self) -> Result[i8, JsonDecodeErr] {
+        let v = try self.read_i64()
+        if v < -128 || v > 127 { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as i8)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_i16(mut self) -> Result[i16, JsonDecodeErr] {
+        let v = try self.read_i64()
+        if v < -32768 || v > 32767 { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as i16)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_i32(mut self) -> Result[i32, JsonDecodeErr] {
+        let v = try self.read_i64()
+        if v < (-2147483647 - 1) || v > 2147483647 { return Err(JsonDecodeErr.InvalidNumber) }
+        return Ok(v as i32)
+    }
+
+    @no_alloc @no_suspend
+    pub fn read_f64(mut self) -> Result[f64, JsonDecodeErr] {
+        let start = try self.begin_value()
+        let n = self.input.len()
+        let mut p = start
+        let mut neg = false
+        if self.input[p] == (45 as u8) {
+            neg = true
+            p += 1
+            if p >= n { return Err(JsonDecodeErr.InvalidNumber) }
+        }
+        if !jp_is_digit(self.input[p]) {
+            if neg { return Err(JsonDecodeErr.InvalidNumber) }
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        if self.input[p] == (48 as u8) && p + 1 < n && jp_is_digit(self.input[p + 1]) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        let mut acc: f64 = 0.0
+        while p < n && jp_is_digit(self.input[p]) {
+            acc = acc * 10.0 + ((self.input[p] - (48 as u8)) as f64)
+            p += 1
+        }
+        if p < n && self.input[p] == (46 as u8) {
+            p += 1
+            if p >= n || !jp_is_digit(self.input[p]) {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            let mut scale: f64 = 0.1
+            while p < n && jp_is_digit(self.input[p]) {
+                acc = acc + ((self.input[p] - (48 as u8)) as f64) * scale
+                scale = scale * 0.1
+                p += 1
+            }
+        }
+        if p < n && (self.input[p] == (101 as u8) || self.input[p] == (69 as u8)) {
+            p += 1
+            let mut exp_neg = false
+            if p < n && (self.input[p] == (43 as u8) || self.input[p] == (45 as u8)) {
+                exp_neg = self.input[p] == (45 as u8)
+                p += 1
+            }
+            if p >= n || !jp_is_digit(self.input[p]) {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            let mut exp: i64 = 0
+            while p < n && jp_is_digit(self.input[p]) {
+                if exp < 10000 {
+                    exp = exp * 10 + ((self.input[p] - (48 as u8)) as i64)
+                }
+                p += 1
+            }
+            let mut k: i64 = 0
+            while k < exp && k < 309 {
+                if exp_neg { acc = acc * 0.1 } else { acc = acc * 10.0 }
+                k += 1
+            }
+        }
+        if !jp_is_delim(self.byte_at(p)) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        self.finish_value(p)
+        if neg { return Ok(-acc) }
+        return Ok(acc)
+    }
+
+    @no_alloc @no_suspend
+    fn skip_string_at(mut self, quote_pos: i64) -> Result[i64, JsonDecodeErr] {
+        let n = self.input.len()
+        let mut p = quote_pos + 1
+        while p < n {
+            let b = self.input[p]
+            if b == (34 as u8) { return Ok(p + 1) }
+            if b < (32 as u8) { return Err(JsonDecodeErr.InvalidSyntax) }
+            if b == (92 as u8) {
+                p += 1
+                if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+                let esc = self.input[p]
+                if esc == (34 as u8) || esc == (92 as u8) || esc == (47 as u8) ||
+                    esc == (98 as u8) || esc == (102 as u8) || esc == (110 as u8) ||
+                    esc == (114 as u8) || esc == (116 as u8) {
+                    p += 1
+                } else if esc == (117 as u8) {
+                    let _u = try self.parse_u16_hex(p + 1)
+                    p += 5
+                } else {
+                    return Err(JsonDecodeErr.InvalidEscape)
+                }
+                continue
+            }
+            p += 1
+        }
+        return Err(JsonDecodeErr.UnexpectedEof)
+    }
+
+    @no_alloc @no_suspend
+    fn skip_scalar_at(self, start: i64) -> Result[i64, JsonDecodeErr] {
+        let n = self.input.len()
+        let first = self.input[start]
+        if first == (116 as u8) || first == (110 as u8) {
+            if start + 4 > n { return Err(JsonDecodeErr.UnexpectedEof) }
+            if first == (116 as u8) {
+                if self.input[start + 1] != (114 as u8) || self.input[start + 2] != (117 as u8) || self.input[start + 3] != (101 as u8) {
+                    return Err(JsonDecodeErr.InvalidSyntax)
+                }
+            } else {
+                if self.input[start + 1] != (117 as u8) || self.input[start + 2] != (108 as u8) || self.input[start + 3] != (108 as u8) {
+                    return Err(JsonDecodeErr.InvalidSyntax)
+                }
+            }
+            if !jp_is_delim(self.byte_at(start + 4)) { return Err(JsonDecodeErr.InvalidSyntax) }
+            return Ok(start + 4)
+        }
+        if first == (102 as u8) {
+            if start + 5 > n { return Err(JsonDecodeErr.UnexpectedEof) }
+            if self.input[start + 1] != (97 as u8) || self.input[start + 2] != (108 as u8) ||
+                self.input[start + 3] != (115 as u8) || self.input[start + 4] != (101 as u8) ||
+                !jp_is_delim(self.byte_at(start + 5)) {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            return Ok(start + 5)
+        }
+        if first == (45 as u8) || jp_is_digit(first) {
+            let mut p = start
+            if first == (45 as u8) {
+                p += 1
+                if p >= n || !jp_is_digit(self.input[p]) { return Err(JsonDecodeErr.InvalidNumber) }
+            }
+            if self.input[p] == (48 as u8) && p + 1 < n && jp_is_digit(self.input[p + 1]) {
+                return Err(JsonDecodeErr.InvalidNumber)
+            }
+            while p < n && jp_is_digit(self.input[p]) { p += 1 }
+            if p < n && self.input[p] == (46 as u8) {
+                p += 1
+                if p >= n || !jp_is_digit(self.input[p]) { return Err(JsonDecodeErr.InvalidNumber) }
+                while p < n && jp_is_digit(self.input[p]) { p += 1 }
+            }
+            if p < n && (self.input[p] == (101 as u8) || self.input[p] == (69 as u8)) {
+                p += 1
+                if p < n && (self.input[p] == (43 as u8) || self.input[p] == (45 as u8)) { p += 1 }
+                if p >= n || !jp_is_digit(self.input[p]) { return Err(JsonDecodeErr.InvalidNumber) }
+                while p < n && jp_is_digit(self.input[p]) { p += 1 }
+            }
+            if !jp_is_delim(self.byte_at(p)) { return Err(JsonDecodeErr.InvalidNumber) }
+            return Ok(p)
+        }
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+
+    // Iterative, bounded-stack (64 levels via u64 bitsets) zero-allocation JSON value skipper.
+    @no_alloc @no_suspend
+    pub fn skip_value(mut self) -> Result[void, JsonDecodeErr] {
+        let start = try self.begin_value()
+        let first = self.input[start]
+        if first == (34 as u8) {
+            let end_pos = try self.skip_string_at(start)
+            self.finish_value(end_pos)
+            return Ok(void)
+        }
+        if first != (123 as u8) && first != (91 as u8) {
+            let end_pos = try self.skip_scalar_at(start)
+            self.finish_value(end_pos)
+            return Ok(void)
+        }
+
+        let base_depth = self.depth
+        if base_depth >= 64 {
+            return Err(JsonDecodeErr.MaxDepthExceeded)
+        }
+        let mut local_depth: i64 = 1
+        let mut obj_mask: u64 = if first == (123 as u8) { 1 as u64 } else { 0 as u64 }
+        let mut non_empty: u64 = 0 as u64
+        let n = self.input.len()
+        let mut p = start + 1
+
+        while local_depth > 0 {
+            while p < n && jp_is_ws(self.input[p]) { p += 1 }
+            if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+            let bit: u64 = (1 as u64) << ((local_depth - 1) as u64)
+            let is_obj = (obj_mask & bit) != (0 as u64)
+            let close_b: u8 = if is_obj { 125 as u8 } else { 93 as u8 }
+            if self.input[p] == close_b {
+                p += 1
+                local_depth -= 1
+                continue
+            }
+            if (non_empty & bit) != (0 as u64) {
+                if self.input[p] != (44 as u8) { return Err(JsonDecodeErr.InvalidSyntax) }
+                p += 1
+                while p < n && jp_is_ws(self.input[p]) { p += 1 }
+                if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+                if self.input[p] == close_b { return Err(JsonDecodeErr.InvalidSyntax) }
+            }
+            non_empty = non_empty | bit
+            if is_obj {
+                if self.input[p] != (34 as u8) { return Err(JsonDecodeErr.InvalidSyntax) }
+                p = try self.skip_string_at(p)
+                while p < n && jp_is_ws(self.input[p]) { p += 1 }
+                if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+                if self.input[p] != (58 as u8) { return Err(JsonDecodeErr.InvalidSyntax) }
+                p += 1
+                while p < n && jp_is_ws(self.input[p]) { p += 1 }
+                if p >= n { return Err(JsonDecodeErr.UnexpectedEof) }
+            }
+            let vb = self.input[p]
+            if vb == (123 as u8) || vb == (91 as u8) {
+                if base_depth + local_depth >= 64 {
+                    return Err(JsonDecodeErr.MaxDepthExceeded)
+                }
+                let next_bit: u64 = (1 as u64) << (local_depth as u64)
+                if vb == (123 as u8) {
+                    obj_mask = obj_mask | next_bit
+                } else {
+                    obj_mask = obj_mask & ~next_bit
+                }
+                non_empty = non_empty & ~next_bit
+                local_depth += 1
+                p += 1
+            } else if vb == (34 as u8) {
+                p = try self.skip_string_at(p)
+            } else {
+                p = try self.skip_scalar_at(p)
+            }
+        }
+        self.finish_value(p)
+        return Ok(void)
+    }
+}

@@ -1,8 +1,8 @@
-# RFC-0014：「一核两库」分层模式匹配与零分配解析架构——端序位域结构体（`@repr(.bitpack_be/.bitpack_le)`）、字节切片解构与受控 `comptime` 提取器规范
+# RFC-0018：「一核两库」分层模式匹配与零分配解析架构——端序位域结构体（`@repr(.bitpack_be/.bitpack_le)`）、字节切片解构与受控 `comptime` 提取器规范
 
 - **RFC 编号**：0014
 - **状态**：Active Draft（设计定稿 · 分两阶段实装）
-- **追踪 Issues**：[Issue #112（RFC-0014 全量追踪单）](https://github.com/jihuayu/keel/issues/112)
+- **追踪 Issues**：[Issue #112（RFC-0018 全量追踪单）](https://github.com/jihuayu/keel/issues/112)
 - **归属模块**：
   - **语言核（Step 1）**：`stage1/annotations.keel`、`stage1/annotation_effects.keel`、`stage1/aggregates.keel`、`stage1/patterns.keel`、`stage1/pattern_coverage.keel`、`stage1/bmeta.keel`、`src/comptime/annotation_pipeline.hpp`、`src/frontend/parser.cpp`、`src/sema/patterns.hpp`、`src/codegen/llvm_patterns.inc`
   - **标准库受控 `comptime` 双标杆（Step 2）**：`std/json/`（新增 `project.keel`，协同 `cursor.keel` 与 `stage1/derive_json.keel`）、`std/text/` 与 `std/regex/`（新增 `lexer.keel` 编译期确定性 DFA 扫描器，协同 `std/text/scan.keel` 与 `stage1/comptime_vm.keel`）
@@ -22,7 +22,7 @@
 
 ### 1.1 跨生态方案横向对标矩阵
 
-| 架构维度 | Erlang / MoonBit 1.0 | Rust（`nom` + `serde` + `regex`） | Zig（`packed struct` + 手写扫描） | **Keel RFC-0014（「一核两库」方案）** |
+| 架构维度 | Erlang / MoonBit 1.0 | Rust（`nom` + `serde` + `regex`） | Zig（`packed struct` + 手写扫描） | **Keel RFC-0018（「一核两库」方案）** |
 | :--- | :--- | :--- | :--- | :--- |
 | **二进制协议头表达** | 位置型位模式 `[u4be(4), ..]`，字段多时易错位 | 外部宏/组合子 `be_u16` 链式调用，非原生 `match` | `packed struct` 具名位域，但绑定宿主机端序且不能在切片 `switch` 中直接解构 | **进语言核**：`@repr(.bitpack_be/.bitpack_le)` 具名端序位域 + `[]u8` 切片前缀 `match` 解构 |
 | **二进制比较指令生成** | 编译器降级为移位掩码 | 依赖 LLVM 跨闭包内联优化 | 单次加载后需手写字段逐一判断 | **字级分块 + 跨字段单指令常量掩码合并** `((word & M) == V)` |

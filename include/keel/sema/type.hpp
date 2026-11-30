@@ -28,6 +28,8 @@ struct StructFieldSem {
     SemTypeId type = kInvalidType;
     bool is_pub = true;
     uint32_t alignment = 0;
+    uint32_t bit_width = 0;
+    uint32_t bit_offset = 0;
     ExprId default_value{};
 };
 
@@ -43,6 +45,8 @@ struct StructTypeSem {
     uint32_t alignment = 0;
     bool packed = false;
     bool transparent = false;
+    uint8_t bitpack_mode = 0;
+    uint32_t bitpack_bytes = 0;
     std::string package_fingerprint{};
 };
 
@@ -70,6 +74,7 @@ struct RawPointerSem { SemTypeId pointee; bool is_mut; };
 struct EnumVariantSem {
     std::string name;
     std::vector<SemTypeId> payload_types;
+    int64_t discriminant = 0;
 };
 
 struct EnumTypeSem {

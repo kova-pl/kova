@@ -132,11 +132,12 @@ fn constraint_order(ty: i64, lower: ComptimeValue, upper: ComptimeValue) -> bool
     return lower.bits <= upper.bits
 }
 
-fn append_validation(out: i64, condition: String, message: String) {
+fn append_validation(out: i64, fast_out: i64, condition: String, message: String) {
     buf_push_str(out, "if " ++ condition ++ " { failures = failures ++ " ++ kir_quote(message ++ "\n") ++ " }\n")
+    buf_push_str(fast_out, "if " ++ condition ++ " { return false }\n")
 }
 
-fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: String, entry: i64) {
+fn field_validation(st: CompilerState, body: i64, fast_body: i64, field: i64, ty: i64, name: String, entry: i64) {
     let args: i64 = annotation_arguments(st, entry)
     let position: i64 = ivec_get(entry, 0)
     let mut min_bound: i64 = 0
@@ -173,14 +174,14 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
                 if str_eq(rule, "min") {
                     min_bound = arg
                     lower = value
-                    append_validation(body, subject ++ " < (" ++ literal ++ ")", name ++ " violates min")
+                    append_validation(body, fast_body, subject ++ " < (" ++ literal ++ ")", name ++ " violates min")
                 } else {
                     max_bound = arg
                     upper = value
-                    append_validation(body, subject ++ " > (" ++ literal ++ ")", name ++ " violates max")
+                    append_validation(body, fast_body, subject ++ " > (" ++ literal ++ ")", name ++ " violates max")
                 }
             }
-        } else if (str_eq(rule, "min_len") || str_eq(rule, "max_len")) && label >= 0 && ty == 1 {
+        } else if (str_eq(rule, "min_len") || str_eq(rule, "max_len")) && label >= 0 && (ty == 1 || aggregate_kind(st, ty) == 18) {
             let saved: i64 = read_state_cell(st.diagnostic_context)
             write_state_cell(st.diagnostic_context, 1)
             let vm: ComptimeVM = comptime_vm(st)
@@ -190,22 +191,25 @@ fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: Str
                 if value.bits < 0 {
                     report_error_at(st, first, "E0820", "length bound must be nonnegative")
                 } else {
-                    let length: String = "unsafe { keel_str_byte_len(" ++ subject ++ ") }"
+                    let mut length: String = subject ++ ".len"
+                    if ty == 1 { length = "unsafe { keel_str_byte_len(" ++ subject ++ ") }" }
                     if str_eq(rule, "min_len") {
                         min_len = arg
                         min_size = value.bits
-                        append_validation(body, length ++ " < " ++ i64_text(value.bits), name ++ " violates min_len")
+                        append_validation(body, fast_body, length ++ " < " ++ i64_text(value.bits), name ++ " violates min_len")
                     } else {
                         max_len = arg
                         max_size = value.bits
-                        append_validation(body, length ++ " > " ++ i64_text(value.bits), name ++ " violates max_len")
+                        append_validation(body, fast_body, length ++ " > " ++ i64_text(value.bits), name ++ " violates max_len")
                     }
                 }
             }
-        } else if str_eq(rule, "non_empty") && ty == 1 &&
+        } else if str_eq(rule, "non_empty") && (ty == 1 || aggregate_kind(st, ty) == 18) &&
             (label < 0 || (first + 1 == last && (str_eq(token_text(st, first), "true") || str_eq(token_text(st, first), "false")))) {
             if label < 0 || str_eq(token_text(st, first), "true") {
-                append_validation(body, subject ++ " == \"\"", name ++ " violates non_empty")
+                let mut empty_cond: String = subject ++ ".len == 0"
+                if ty == 1 { empty_cond = subject ++ " == \"\"" }
+                append_validation(body, fast_body, empty_cond, name ++ " violates non_empty")
             }
         } else {
             report_error_at(st, position, "E0820", "invalid validation constraint `" ++ rule ++ "` for " ++ type_name(st, ty))
@@ -226,6 +230,7 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
     let pos: i64 = ivec_get(entry, 0)
     let records: i64 = annotations_at(st, pos - 1)
     let constraints: i64 = buf_new()
+    let fast_constraints: i64 = buf_new()
     let fields: i64 = ivec_get(entry, 12)
     let mut i: i64 = 0
     let mut validation_pos: i64 = -1
@@ -235,7 +240,7 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
         let field_ty: i64 = ivec_get(member_types(st, ty), i)
         let validation: i64 = annotation_named(st, field, "validate")
         if validation != 0 {
-            field_validation(st, constraints, field, field_ty, name, validation)
+            field_validation(st, constraints, fast_constraints, field, field_ty, name, validation)
             validation_pos = ivec_get(validation, 0)
         }
         i += 1
@@ -253,7 +258,7 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
             } else {
                 let condition: String = source_tokens(st, ivec_get(value, 1), ivec_get(value, 2))
                 let parameter: String = i64_text(validation_pos) ++ ", " ++ condition
-                append_validation(constraints, "!__keel_invariant_check(" ++ parameter ++ ")", "struct invariant failed")
+                append_validation(constraints, fast_constraints, "!__keel_invariant_check(" ++ parameter ++ ")", "struct invariant failed")
             }
         }
         i += 1
@@ -262,6 +267,11 @@ fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
         buf_push_str(body, "pub fn validate(self) -> Result[void, String] {\nlet mut failures = \"\"\n")
         buf_push_str(body, buf_as_str(constraints))
         buf_push_str(body, "if failures != \"\" { return Err(failures) }\nreturn Ok(void)\n}\n")
+        if recipe_method(st, ty, validation_pos, "__keel_is_valid", methods) {
+            buf_push_str(body, "@no_alloc @no_suspend pub fn __keel_is_valid(self) -> bool {\n")
+            buf_push_str(body, buf_as_str(fast_constraints))
+            buf_push_str(body, "return true\n}\n")
+        }
     }
 }
 
@@ -583,6 +593,8 @@ fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i6
                     }
                 } else if str_eq(recipe, "Json") {
                     append_json_recipe(st, ty, recipe_pos, body, methods)
+                } else if str_eq(recipe, "JsonProject") {
+                    append_json_project_recipe(st, ty, recipe_pos, body, impls, methods)
                 } else if str_eq(recipe, "Cli") {
                     report_error_at(st, recipe_pos, "E0827", "`@derive(Cli)` was removed in the v1.0 kernel")
                 } else {
@@ -684,6 +696,21 @@ fn source_mentions_length(source: String) -> bool {
     let mut i: i64 = 0
     while i + str_len(name) <= str_len(source) {
         if str_eq(str_slice(source, i, i + str_len(name)), name) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn struct_has_validation_recipe(st: CompilerState, ty: i64) -> bool {
+    if !is_struct_type(st, ty) { return false }
+    let entry: i64 = aggregate_entry(st, ty)
+    let pos: i64 = ivec_get(entry, 0)
+    if pos <= 0 { return false }
+    if annotation_named(st, pos - 1, "invariant") != 0 { return true }
+    let fields: i64 = ivec_get(entry, 12)
+    let mut i: i64 = 0
+    while i < ivec_len(fields) {
+        if annotation_named(st, ivec_get(ivec_get(fields, i), 0), "validate") != 0 { return true }
         i += 1
     }
     return false
