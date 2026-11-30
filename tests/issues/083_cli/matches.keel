@@ -1,4 +1,5 @@
 import std.cli
+import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 
 fn matches_ok(command: Command, args: []String) -> Matches {
@@ -134,8 +135,110 @@ fn exercise_leaf_option_over_intermediate_default() {
     assert_eq(leaf_matches.value_source("port"), Some(ValueSource.Cli))
 }
 
+fn relation_command(root_port: Opt, run_port: Opt) -> Command {
+    let leaf = Command.new("leaf").opt(Opt.int("port"))
+    let run = Command.new("run").opt(run_port).subcommand(leaf)
+    return Command.new("tool").opt(Opt.flag("force")).opt(root_port).subcommand(run)
+}
+
+fn exercise_root_option_relations() {
+    for root_port in [Opt.int("port"), Opt.int("port").default_val("70")] {
+        for run_port in [Opt.int("port"), Opt.int("port").default_val("80")] {
+            let conflict = relation_command(root_port, run_port).conflicts("force", "port")
+            expect_error(conflict, ["--force", "run", "leaf", "--port=81"], CommandErrKind.Conflict, "force")
+            expect_error(relation_command(root_port, run_port).conflicts("port", "force"),
+                ["--force", "run", "leaf", "--port=81"], CommandErrKind.Conflict, "port")
+            let requires = relation_command(root_port, run_port).requires("force", "port")
+            let matches = matches_ok(requires, ["--force", "run", "leaf", "--port=81"])
+            // Relations must not overwrite descriptor slots or command-local accessors.
+            let port = matches.slot(1) orelse { assert(false); return }
+            assert_eq(port.source, matches.value_source("port"))
+            assert_eq(port.raw(), matches.get_str("port"))
+            assert(matches.value_source("port") != Some(ValueSource.Cli))
+            let run_matches = matches.subcommand_matches() orelse { assert(false); return }
+            assert(run_matches.value_source("port") != Some(ValueSource.Cli))
+            let leaf_matches = run_matches.subcommand_matches() orelse { assert(false); return }
+            assert_eq(leaf_matches.get_i64("port"), Some(81))
+            assert_eq(leaf_matches.value_source("port"), Some(ValueSource.Cli))
+            expect_error(relation_command(root_port, run_port).requires("port", "force"), ["run", "leaf", "--port=81"],
+                CommandErrKind.MissingRequirement, "port")
+            // Defaults satisfy requires, but do not trigger conflicts.
+            let defaults = matches_ok(conflict, ["--force", "run", "leaf"])
+            if defaults.get_i64("port") == Some(70) || run_matches.get_i64("port") == Some(80) {
+                let satisfied = matches_ok(requires, ["--force", "run", "leaf"])
+                assert(satisfied.has_flag("force"))
+            } else {
+                expect_error(requires, ["--force", "run", "leaf"], CommandErrKind.MissingRequirement, "force")
+            }
+        }
+    }
+}
+
+fn exercise_relation_ties_and_selected_path() {
+    let leaf = Command.new("leaf").opt(Opt.int("port").default_val("82"))
+    let run = Command.new("run").opt(Opt.int("port").default_val("80")).subcommand(leaf)
+    let mut root = Command.new("tool").opt(Opt.flag("force")).subcommand(run)
+    let defaults = matches_ok(root.conflicts("force", "port"), ["--force", "run", "leaf"])
+    assert_eq(defaults.get_i64("port"), Some(80))
+    assert_eq(defaults.value_source("port"), Some(ValueSource.Default))
+    let explicit = matches_ok(root, ["run", "--port=83", "leaf", "--port=81"])
+    assert_eq(explicit.get_i64("port"), Some(83))
+    assert_eq(explicit.value_source("port"), Some(ValueSource.Cli))
+    expect_error(root.conflicts("force", "port"),
+        ["--force", "run", "--port=83", "leaf", "--port=81"], CommandErrKind.Conflict, "force")
+
+    let required = Command.new("tool").opt(Opt.flag("force"))
+        .opt(Opt.int("port").default_val("70")).subcommand(run).requires("force", "port")
+    let matches = matches_ok(required,
+        ["--force", "--port=84", "run", "--port=83", "leaf", "--port=81"])
+    assert_eq(matches.get_i64("port"), Some(84))
+    let port = matches.slot(1) orelse { assert(false); return }
+    assert_eq(port.i64_value(), Some(84))
+
+    let mut selected = Command.new("tool").opt(Opt.flag("force"))
+        .subcommand(Command.new("run").subcommand(Command.new("leaf").opt(Opt.int("port").default_val("80"))))
+        .subcommand(Command.new("other").opt(Opt.int("port").default_val("90")))
+    expect_error(selected.requires("force", "port"), ["--force", "run"], CommandErrKind.MissingRequirement, "force")
+}
+
+fn relation_env(key: String) -> Option[String] {
+    if key == "ISS83_ROOT_PORT" { return Some("70") }
+    if key == "ISS83_LEAF_PORT" { return Some("81") }
+    return None
+}
+
+fn exercise_relation_env_precedence() {
+    let leaf = Command.new("leaf").opt(Opt.int("port").env("ISS83_LEAF_PORT"))
+    let run = Command.new("run").opt(Opt.int("port").default_val("80")).subcommand(leaf)
+    let mut root = Command.new("tool").opt(Opt.flag("force"))
+        .opt(Opt.int("port").env("ISS83_ROOT_PORT")).subcommand(run)
+    let args = Vec[String].new()
+    defer args.destroy()
+    for arg in ["--force", "run", "leaf", "--port=82"] { args.push(arg) }
+    match root.conflicts("force", "port").parse_with_env(args, relation_env) {
+        Err(error) => { assert_eq(error.kind, CommandErrKind.Conflict) },
+        _ => { assert(false) },
+    }
+    let env_args = Vec[String].new()
+    defer env_args.destroy()
+    for arg in ["--force", "run", "leaf"] { env_args.push(arg) }
+    match root.conflicts("force", "port").parse_with_env(env_args, relation_env) {
+        Ok(ParseResult.Matched(matches)) => {
+            assert_eq(matches.get_i64("port"), Some(70))
+            assert_eq(matches.value_source("port"), Some(ValueSource.Env))
+        },
+        _ => { assert(false) },
+    }
+    // A descendant environment value alone must satisfy a root requirement.
+    let mut descendant = Command.new("tool").opt(Opt.flag("force")).opt(Opt.int("port")).subcommand(run)
+    match descendant.requires("force", "port").parse_with_env(env_args, relation_env) {
+        Ok(ParseResult.Matched(matches)) => { assert(matches.has_flag("force")) },
+        _ => { assert(false) },
+    }
+}
+
 fn main() {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(1048576)
     defer arena.destroy()
     with (mem: arena) {
         exercise_slots()
@@ -143,6 +246,9 @@ fn main() {
         exercise_global_scalar()
         exercise_leaf_option_relation()
         exercise_leaf_option_over_intermediate_default()
+        exercise_root_option_relations()
+        exercise_relation_ties_and_selected_path()
+        exercise_relation_env_precedence()
     }
 }
 

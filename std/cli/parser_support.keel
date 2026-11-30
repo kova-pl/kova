@@ -93,8 +93,59 @@ fn find_sub(command: CliCommandSpec, token: String) -> i64 {
     return -1
 }
 
-fn has_entry(entries: MatchTable, name: String, cli_only: bool) -> bool {
-    let slot = entries.find(name, MatchKind.NamedOption) orelse { return false }
+// Relations search populated options along the selected command chain. Strictly
+// greater source ranks preserve the first (nearest) candidate on ties. Named and
+// descriptor-indexed accessors continue to use their command-local slots.
+fn option_source_rank(source: Option[ValueSource]) -> i64 {
+    match source {
+        Some(ValueSource.CliArg) => { return 3 },
+        Some(ValueSource.Cli) => { return 3 },
+        Some(ValueSource.Env) => { return 2 },
+        Some(ValueSource.Default) => { return 1 },
+        _ => { return 0 },
+    }
+}
+
+fn best_descendant_option(matches: Matches, name: String) -> Option[MatchSlot] {
+    let mut best: Option[MatchSlot] = None
+    let mut index = 0
+    while index < matches.slots.len {
+        let slot = matches.slots.data[index]
+        if slot.kind == MatchKind.NamedOption && slot.name == name && slot.count > 0 {
+            match best {
+                Some(current) => {
+                    if option_source_rank(slot.source) > option_source_rank(current.source) {
+                        best = Some(slot)
+                    }
+                },
+                None => { best = Some(slot) },
+            }
+        }
+        index += 1
+    }
+    match matches.sub {
+        Some(node) => {
+            match best_descendant_option(node.value, name) {
+                Some(candidate) => {
+                    match best {
+                        Some(current) => {
+                            if option_source_rank(candidate.source) > option_source_rank(current.source) {
+                                best = Some(candidate)
+                            }
+                        },
+                        None => { best = Some(candidate) },
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    return best
+}
+
+fn has_entry(entries: Matches, name: String, cli_only: bool) -> bool {
+    let slot = best_descendant_option(entries, name) orelse { return false }
     return if cli_only { slot.saw_cli } else { slot.occurrences() > 0 }
 }
 
