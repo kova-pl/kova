@@ -1,0 +1,1321 @@
+//! Streaming Zstandard adapters with bounded frame parsing and finalization.
+
+package std.compress.zstd_stream
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+
+import entropy
+import xxh64
+
+const ZSTD_BLOCK_MAX: i64 = 128 * 1024
+const ZSTD_WINDOW_MIN: i64 = 1024
+
+const ZSTD_LL_BASE: [36]i64 = [
+    0, 1, 2, 3, 4, 5, 6, 7,
+    8, 9, 10, 11, 12, 13, 14, 15,
+    16, 18, 20, 22, 24, 28, 32, 40,
+    48, 64, 128, 256, 512, 1024, 2048, 4096,
+    8192, 16384, 32768, 65536,
+]
+
+const ZSTD_LL_BITS: [36]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3,
+    4, 6, 7, 8, 9, 10, 11, 12,
+    13, 14, 15, 16,
+]
+
+const ZSTD_ML_BASE: [53]i64 = [
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59,
+    67, 83, 99, 131, 259, 515, 1027, 2051,
+    4099, 8195, 16387, 32771, 65539,
+]
+
+const ZSTD_ML_BITS: [53]i64 = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3,
+    4, 4, 5, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+]
+
+const ZSTD_OF_BASE: [32]i64 = [
+    0, 1, 1, 5, 13, 29, 61, 125,
+    253, 509, 1021, 2045, 4093, 8189, 16381, 32765,
+    65533, 131069, 262141, 524285, 1048573, 2097149, 4194301, 8388605,
+    16777213, 33554429, 67108861, 134217725, 268435453, 536870909, 1073741821, 2147483645,
+]
+
+/// Errors that retire a streaming handle and remain sticky until `close`.
+pub enum ZstdErr {
+    InvalidLimit,
+    Malformed,
+    Unsupported,
+    Truncated,
+    ChecksumMismatch,
+    WindowLimitExceeded,
+    InputLimitExceeded,
+    OutputLimitExceeded,
+    RatioLimitExceeded,
+    TrailingGarbage,
+    FrameSizeMismatch,
+    Closed,
+    Finished,
+    OutOfMemory,
+}
+
+/// Reject bytes after one frame, or decode them as another frame.
+pub enum ZstdTrailingPolicy {
+    Reject,
+    Concatenated,
+}
+
+/// Explicit window and expansion budgets. A zero ratio disables that guard.
+pub struct ZstdLimits {
+    pub max_window_bytes: i64,
+    pub max_compressed_bytes: i64,
+    pub max_output_bytes: i64,
+    pub max_expansion_ratio: i64,
+}
+
+impl ZstdLimits {
+    pub fn create(max_window_bytes: i64, max_compressed_bytes: i64, max_output_bytes: i64,
+        max_expansion_ratio: i64,
+    ) -> Result[ZstdLimits, ZstdErr] {
+        if max_window_bytes < 1 || max_compressed_bytes < 0 || max_output_bytes < 0 ||
+        max_expansion_ratio < 0 {
+            return Err(ZstdErr.InvalidLimit)
+        }
+        return Ok(ZstdLimits {
+            max_window_bytes: max_window_bytes,
+            max_compressed_bytes: max_compressed_bytes,
+            max_output_bytes: max_output_bytes,
+            max_expansion_ratio: max_expansion_ratio,
+        })
+    }
+
+    pub fn defaults() -> ZstdLimits {
+        return ZstdLimits {
+            max_window_bytes: 8 * 1024 * 1024,
+            max_compressed_bytes: 256 * 1024 * 1024,
+            max_output_bytes: 256 * 1024 * 1024,
+            max_expansion_ratio: 0,
+        }
+    }
+}
+
+/// Wire options shared by the encoder and decoder.
+pub struct ZstdOptions {
+    pub content_checksum: bool,
+    pub block_size: i64,
+    pub trailing: ZstdTrailingPolicy,
+}
+
+impl ZstdOptions {
+    pub fn create(content_checksum: bool, block_size: i64,
+        trailing: ZstdTrailingPolicy,
+    ) -> Result[ZstdOptions, ZstdErr] {
+        if block_size < 1 || block_size > ZSTD_BLOCK_MAX {
+            return Err(ZstdErr.InvalidLimit)
+        }
+        return Ok(ZstdOptions {
+            content_checksum: content_checksum,
+            block_size: block_size,
+            trailing: trailing,
+        })
+    }
+
+    pub fn defaults() -> ZstdOptions {
+        return ZstdOptions {
+            content_checksum: true,
+            block_size: 64 * 1024,
+            trailing: ZstdTrailingPolicy.Reject,
+        }
+    }
+}
+
+fn zstd_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn zstd_buffer_byte(input: ByteBuffer, index: i64) -> Result[i64, ZstdErr] {
+    return match input.at(index) {
+        Some(value) => Ok(value as i64),
+        None => Err(ZstdErr.Truncated),
+    }
+}
+
+fn zstd_buffer_u32(input: ByteBuffer, index: i64) -> Result[i64, ZstdErr] {
+    let a = try zstd_buffer_byte(input, index)
+    let b = try zstd_buffer_byte(input, index + 1)
+    let c = try zstd_buffer_byte(input, index + 2)
+    let d = try zstd_buffer_byte(input, index + 3)
+    return Ok(a | (b << 8) | (c << 16) | (d << 24))
+}
+
+fn zstd_buffer_u64(input: ByteBuffer, index: i64, count: i64) -> Result[u64, ZstdErr] {
+    if count < 0 || count > 8 {
+        return Err(ZstdErr.Malformed)
+    }
+    let mut value: u64 = 0
+    let mut offset = 0
+    while offset < count {
+        value |= ((try zstd_buffer_byte(input, index + offset)) as u64) << ((offset * 8) as u64)
+        offset += 1
+    }
+    return Ok(value)
+}
+
+fn zstd_write_byte(output: ByteBuffer, value: i64) -> Result[void, ZstdErr] {
+    output.push_byte((value & 255) as u8) catch |_| { return Err(ZstdErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn zstd_write_u24le(output: ByteBuffer, value: i64) -> Result[void, ZstdErr] {
+    try zstd_write_byte(output, value)
+    try zstd_write_byte(output, value >> 8)
+    try zstd_write_byte(output, value >> 16)
+    return Ok(void)
+}
+
+fn zstd_write_u32le(output: ByteBuffer, value: u64) -> Result[void, ZstdErr] {
+    try zstd_write_byte(output, (value & 255) as i64)
+    try zstd_write_byte(output, ((value >> 8) & 255) as i64)
+    try zstd_write_byte(output, ((value >> 16) & 255) as i64)
+    try zstd_write_byte(output, ((value >> 24) & 255) as i64)
+    return Ok(void)
+}
+
+fn zstd_ratio_exceeded(produced: i64, consumed: i64, ratio: i64) -> bool {
+    if ratio <= 0 {
+        return false
+    }
+    let whole = produced / ratio
+    let remainder = produced % ratio
+    return whole > consumed || (whole == consumed && remainder > 0)
+}
+
+struct EncoderWindow {
+    descriptor: i64,
+    size: i64,
+}
+
+fn zstd_encoder_window(limit: i64) -> Result[EncoderWindow, ZstdErr] {
+    if limit < ZSTD_WINDOW_MIN {
+        return Err(ZstdErr.InvalidLimit)
+    }
+    let exponent = zstd_highbit(limit) - 10
+    if exponent < 0 || exponent > 31 {
+        return Err(ZstdErr.InvalidLimit)
+    }
+    let base = 1 << (10 + exponent)
+    let step = base / 8
+    let mantissa = zstd_min(7, (limit - base) / step)
+    return Ok(EncoderWindow {
+        descriptor: (exponent << 3) | mantissa,
+        size: base + step * mantissa,
+    })
+}
+
+/// Incremental writer. Drain before and after `finish`, then call `close`.
+pub struct ZstdEncoder {
+    output: ByteBuffer,
+    output_cursor: i64,
+    options: ZstdOptions,
+    window_descriptor: i64,
+    block_size: i64,
+    checksum: Xxh64,
+    started: bool,
+    finished: bool,
+    closed: bool,
+    failed: bool,
+    failure: Option[ZstdErr],
+}
+
+impl ZstdEncoder {
+    pub fn create(limits: ZstdLimits, options: ZstdOptions) -> Result[ZstdEncoder, ZstdErr] {
+        if limits.max_window_bytes < 1 || limits.max_compressed_bytes < 0 ||
+        limits.max_output_bytes < 0 || limits.max_expansion_ratio < 0 ||
+        options.block_size < 1 || options.block_size > ZSTD_BLOCK_MAX {
+            return Err(ZstdErr.InvalidLimit)
+        }
+        let window = try zstd_encoder_window(limits.max_window_bytes)
+        let output = Bytes.with_capacity(0) catch |_| { return Err(ZstdErr.OutOfMemory) }
+        return Ok(ZstdEncoder {
+            output: output,
+            output_cursor: 0,
+            options: options,
+            window_descriptor: window.descriptor,
+            block_size: zstd_min(zstd_min(options.block_size, window.size), ZSTD_BLOCK_MAX),
+            checksum: Xxh64.create(),
+            started: false,
+            finished: false,
+            closed: false,
+            failed: false,
+            failure: None,
+        })
+    }
+
+    fn sticky_error(self) -> Option[ZstdErr] {
+        if self.failed {
+            return self.failure
+        }
+        if self.closed {
+            return Some(ZstdErr.Closed)
+        }
+        return None
+    }
+
+    fn record_failure(mut self, error: ZstdErr) -> ZstdErr {
+        if !self.failed {
+            self.failed = true
+            self.failure = Some(error)
+        }
+        return self.failure orelse error
+    }
+
+    fn emit(mut self, value: i64) -> Result[void, ZstdErr] {
+        return zstd_write_byte(self.output, value)
+    }
+
+    fn start_frame(mut self) -> Result[void, ZstdErr] {
+        if self.started {
+            return Ok(void)
+        }
+        try self.emit(0x28)
+        try self.emit(0xb5)
+        try self.emit(0x2f)
+        try self.emit(0xfd)
+        try self.emit(if self.options.content_checksum { 0x04 } else { 0x00 })
+        try self.emit(self.window_descriptor)
+        self.started = true
+        return Ok(void)
+    }
+
+    fn plain_block(mut self, data: ByteString, start: i64, count: i64,
+        last: bool,
+    ) -> Result[void, ZstdErr] {
+        let mut repeated = count > 1
+        if repeated {
+            let first = data.at(start) orelse 0
+            let mut cursor = 1
+            while cursor < count {
+                if (data.at(start + cursor) orelse first) != first {
+                    repeated = false
+                    break
+                }
+                cursor += 1
+            }
+        }
+        let block_type = if repeated { 1 } else { 0 }
+        let header = (count << 3) | (block_type << 1) | (if last { 1 } else { 0 })
+        try zstd_write_u24le(self.output, header)
+        if repeated {
+            try zstd_write_byte(self.output, (data.at(start) orelse 0) as i64)
+        } else {
+            let mut cursor = 0
+            while cursor < count {
+                try zstd_write_byte(self.output, (data.at(start + cursor) orelse 0) as i64)
+                cursor += 1
+            }
+        }
+        return Ok(void)
+    }
+
+    fn write_inner(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        if data.len() == 0 {
+            return Ok(void)
+        }
+        try self.start_frame()
+        let mut offset = 0
+        while offset < data.len() {
+            let count = zstd_min(self.block_size, data.len() - offset)
+            try self.plain_block(data, offset, count, false)
+            offset += count
+        }
+        self.checksum.update(data)
+        return Ok(void)
+    }
+
+    pub fn write(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        if self.finished {
+            return Err(self.record_failure(ZstdErr.Finished))
+        }
+        return match self.write_inner(data) {
+            Ok(_) => Ok(void),
+            Err(error) => Err(self.record_failure(error)),
+        }
+    }
+
+    pub fn write_chunk(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        return self.write(data)
+    }
+
+    fn finish_inner(mut self) -> Result[void, ZstdErr] {
+        try self.start_frame()
+        try zstd_write_u24le(self.output, 1)
+        if self.options.content_checksum {
+            try zstd_write_u32le(self.output, self.checksum.digest() & 0xffffffff)
+        }
+        self.finished = true
+        return Ok(void)
+    }
+
+    pub fn finish(mut self) -> Result[void, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        if self.finished {
+            return Ok(void)
+        }
+        return match self.finish_inner() {
+            Ok(_) => Ok(void),
+            Err(error) => Err(self.record_failure(error)),
+        }
+    }
+
+    pub fn finalize(mut self) -> Result[void, ZstdErr] {
+        return self.finish()
+    }
+
+    pub fn available(self) -> i64 {
+        if self.closed {
+            return 0
+        }
+        return self.output.len() - self.output_cursor
+    }
+
+    pub fn read(mut self, max_bytes: i64) -> Result[ByteBuffer, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        let available = self.available()
+        let count = if max_bytes < 0 { 0 } else { zstd_min(max_bytes, available) }
+        let result = Bytes.with_capacity(count) catch |_| { return Err(self.record_failure(ZstdErr.OutOfMemory)) }
+        let mut index = 0
+        while index < count {
+            result.push_byte(self.output.at(self.output_cursor + index) orelse 0) catch |_| {
+                result.destroy()
+                return Err(self.record_failure(ZstdErr.OutOfMemory))
+            }
+            index += 1
+        }
+        self.output_cursor += count
+        if self.output_cursor == self.output.len() {
+            self.output.clear()
+            self.output_cursor = 0
+        }
+        return Ok(result)
+    }
+
+    pub fn read_chunk(mut self, max_bytes: i64) -> Result[ByteBuffer, ZstdErr] {
+        return self.read(max_bytes)
+    }
+
+    pub fn close(mut self) -> void {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        self.finished = true
+        self.output.destroy()
+    }
+}
+
+/// Encode one frame into a caller-owned buffer.
+pub fn encode_all(data: ByteString, limits: ZstdLimits,
+    options: ZstdOptions,
+) -> Result[ByteBuffer, ZstdErr] {
+    let mut encoder = try ZstdEncoder.create(limits, options)
+    defer encoder.close()
+    try encoder.write(data)
+    try encoder.finish()
+    return encoder.read(encoder.available())
+}
+
+fn zstd_blank_buffer(capacity: i64) -> Result[ByteBuffer, ZstdErr] {
+    let buffer = Bytes.with_capacity(capacity) catch |_| { return Err(ZstdErr.OutOfMemory) }
+    return Ok(buffer)
+}
+
+enum DecodePhase {
+    Magic,
+    FrameHeader,
+    BlockHeader,
+    BlockBody,
+    Checksum,
+    SkippableBody,
+    Done,
+}
+
+struct SeqTableStep {
+    next: i64,
+    valid: bool,
+    accuracy: i64,
+}
+
+fn zstd_apply_seq_table(mut table: FseTable, block: SliceBytes, offset: i64,
+    mode: i64, kind: i64, table_valid: bool,
+) -> Result[SeqTableStep, ZstdErr] {
+    let max_symbol = if kind == 0 { 35 } else if kind == 1 { 31 } else { 52 }
+    let max_log = if kind == 1 { 8 } else { 9 }
+    if mode == 3 {
+        if !table_valid {
+            return Err(ZstdErr.Malformed)
+        }
+        return Ok(SeqTableStep { next: offset, valid: true, accuracy: table.accuracy })
+    }
+    if mode == 1 {
+        if offset >= block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let symbol = block.at(offset)
+        if symbol < 0 || symbol > max_symbol {
+            return Err(ZstdErr.Malformed)
+        }
+        table.reset()
+        table.entries.push(FseEntry { symbol: symbol, nb_bits: 0, baseline: 0 })
+        return Ok(SeqTableStep { next: offset + 1, valid: true, accuracy: 0 })
+    }
+    if mode == 0 {
+        let normalized = if kind == 0 {
+            zstd_default_ll()
+        } else if kind == 1 {
+            zstd_default_of()
+        } else {
+            zstd_default_ml()
+        }
+        let accuracy = if kind == 1 { 5 } else { 6 }
+        try zstd_build_fse(table, normalized, max_symbol, accuracy)
+        return Ok(SeqTableStep { next: offset, valid: true, accuracy: accuracy })
+    }
+    if mode == 2 {
+        if offset >= block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let data = try block.sub(offset, block.size - offset)
+        let counts = try zstd_read_ncount(data, max_symbol)
+        if counts.accuracy > max_log {
+            return Err(ZstdErr.Malformed)
+        }
+        try zstd_build_fse(table, counts.normalized, counts.max_symbol, counts.accuracy)
+        return Ok(SeqTableStep {
+            next: offset + counts.consumed,
+            valid: true,
+            accuracy: counts.accuracy,
+        })
+    }
+    return Err(ZstdErr.Malformed)
+}
+
+/// Incremental reader with explicit history, window, and output budgets.
+pub struct ZstdDecoder {
+    input: ByteBuffer,
+    cursor: i64,
+    output: ByteBuffer,
+    output_cursor: i64,
+    limits: ZstdLimits,
+    options: ZstdOptions,
+    phase: DecodePhase,
+    block_type: i64,
+    block_size: i64,
+    block_last: bool,
+    frame_start: i64,
+    frame_hash: Xxh64,
+    frame_checksum: bool,
+    frame_produced: i64,
+    frame_fcs: Option[i64],
+    window_size: i64,
+    block_max: i64,
+    frames_completed: i64,
+    total_input: i64,
+    ll_table: FseTable,
+    ll_valid: bool,
+    of_table: FseTable,
+    of_valid: bool,
+    ml_table: FseTable,
+    ml_valid: bool,
+    huf_table: HufTable,
+    huf_valid: bool,
+    reps: [3]i64,
+    finished: bool,
+    closed: bool,
+    failed: bool,
+    failure: Option[ZstdErr],
+}
+
+impl ZstdDecoder {
+    pub fn create(limits: ZstdLimits, options: ZstdOptions) -> Result[ZstdDecoder, ZstdErr] {
+        if limits.max_window_bytes < 1 || limits.max_compressed_bytes < 0 ||
+        limits.max_output_bytes < 0 || limits.max_expansion_ratio < 0 ||
+        options.block_size < 1 || options.block_size > ZSTD_BLOCK_MAX {
+            return Err(ZstdErr.InvalidLimit)
+        }
+        let input = try zstd_blank_buffer(0)
+        let output = zstd_blank_buffer(0) catch |_| {
+            input.destroy()
+            return Err(ZstdErr.OutOfMemory)
+        }
+        return Ok(ZstdDecoder {
+            input: input,
+            cursor: 0,
+            output: output,
+            output_cursor: 0,
+            limits: limits,
+            options: options,
+            phase: DecodePhase.Magic,
+            block_type: 0,
+            block_size: 0,
+            block_last: false,
+            frame_start: 0,
+            frame_hash: Xxh64.create(),
+            frame_checksum: false,
+            frame_produced: 0,
+            frame_fcs: None,
+            window_size: 0,
+            block_max: 0,
+            frames_completed: 0,
+            total_input: 0,
+            ll_table: FseTable.create(),
+            ll_valid: false,
+            of_table: FseTable.create(),
+            of_valid: false,
+            ml_table: FseTable.create(),
+            ml_valid: false,
+            huf_table: HufTable.create(),
+            huf_valid: false,
+            reps: [1, 4, 8],
+            finished: false,
+            closed: false,
+            failed: false,
+            failure: None,
+        })
+    }
+
+    fn sticky_error(self) -> Option[ZstdErr] {
+        if self.failed {
+            return self.failure
+        }
+        if self.closed {
+            return Some(ZstdErr.Closed)
+        }
+        return None
+    }
+
+    fn record_failure(mut self, error: ZstdErr) -> ZstdErr {
+        if !self.failed {
+            self.failed = true
+            self.failure = Some(error)
+        }
+        return self.failure orelse error
+    }
+
+    fn append_byte(mut self, value: u8) -> Result[void, ZstdErr] {
+        if self.output.len() >= self.limits.max_output_bytes {
+            return Err(ZstdErr.OutputLimitExceeded)
+        }
+        self.output.push_byte(value) catch |_| { return Err(ZstdErr.OutOfMemory) }
+        self.frame_produced += 1
+        if self.frame_checksum {
+            self.frame_hash.update_byte(value)
+        }
+        return Ok(void)
+    }
+
+    fn check_ratio(self) -> Result[void, ZstdErr] {
+        let consumed = self.cursor - self.frame_start
+        if zstd_ratio_exceeded(self.frame_produced, consumed, self.limits.max_expansion_ratio) {
+            return Err(ZstdErr.RatioLimitExceeded)
+        }
+        return Ok(void)
+    }
+
+    fn complete_frame(mut self) -> Result[void, ZstdErr] {
+        if let Some(expected) = self.frame_fcs {
+            if self.frame_produced != expected {
+                return Err(ZstdErr.FrameSizeMismatch)
+            }
+        }
+        self.frames_completed += 1
+        if self.options.trailing == ZstdTrailingPolicy.Reject {
+            if self.cursor < self.input.len() {
+                return Err(ZstdErr.TrailingGarbage)
+            }
+            self.phase = DecodePhase.Done
+        } else {
+            self.phase = DecodePhase.Magic
+        }
+        return Ok(void)
+    }
+
+    fn step_magic(mut self) -> Result[bool, ZstdErr] {
+        let remaining = self.input.len() - self.cursor
+        if remaining < 4 {
+            return Ok(false)
+        }
+        let magic = try zstd_buffer_u32(self.input, self.cursor)
+        if magic == 0xfd2fb528 {
+            self.frame_start = self.cursor
+            self.cursor += 4
+            self.phase = DecodePhase.FrameHeader
+            return Ok(true)
+        }
+        let skippable = (magic & 0xfffffff0) == 0x184d2a50
+        if skippable {
+            if self.options.trailing != ZstdTrailingPolicy.Concatenated {
+                return Err(ZstdErr.TrailingGarbage)
+            }
+            if remaining < 8 {
+                return Ok(false)
+            }
+            self.block_size = (try zstd_buffer_u32(self.input, self.cursor + 4)) as i64
+            self.cursor += 8
+            self.phase = DecodePhase.SkippableBody
+            return Ok(true)
+        }
+        if self.frames_completed > 0 {
+            return Err(ZstdErr.TrailingGarbage)
+        }
+        return Err(ZstdErr.Malformed)
+    }
+
+    fn step_skippable(mut self) -> Result[bool, ZstdErr] {
+        if self.input.len() - self.cursor < self.block_size {
+            return Ok(false)
+        }
+        self.cursor += self.block_size
+        self.phase = DecodePhase.Magic
+        return Ok(true)
+    }
+
+    fn step_header(mut self) -> Result[bool, ZstdErr] {
+        let remaining = self.input.len() - self.cursor
+        if remaining < 1 {
+            return Ok(false)
+        }
+        let header_start = self.cursor
+        let descriptor = try zstd_buffer_byte(self.input, self.cursor)
+        if (descriptor & 8) != 0 {
+            return Err(ZstdErr.Malformed)
+        }
+        let fcs_flag = (descriptor >> 6) & 3
+        let single = (descriptor & 32) != 0
+        let checksum = (descriptor & 4) != 0
+        let dict_flag = descriptor & 3
+        let dict_size = if dict_flag == 0 { 0 } else if dict_flag == 1 { 1 } else if dict_flag == 2 { 2 } else { 4 }
+        let fcs_size = if fcs_flag == 0 {
+            if single { 1 } else { 0 }
+        } else if fcs_flag == 1 {
+            2
+        } else if fcs_flag == 2 {
+            4
+        } else {
+            8
+        }
+        let header_size = 1 + (if single { 0 } else { 1 }) + dict_size + fcs_size
+        if remaining < header_size {
+            return Ok(false)
+        }
+        let mut position = header_start + 1
+        let mut window = 0
+        if !single {
+            let window_descriptor = try zstd_buffer_byte(self.input, position)
+            position += 1
+            let exponent = window_descriptor >> 3
+            let mantissa = window_descriptor & 7
+            let base = 1 << (10 + exponent)
+            window = base + (base / 8) * mantissa
+        }
+        if dict_size > 0 {
+            let dictionary = try zstd_buffer_u64(self.input, position, dict_size)
+            position += dict_size
+            if dictionary != 0 {
+                return Err(ZstdErr.Unsupported)
+            }
+        }
+        let mut fcs = 0
+        let has_fcs = fcs_size > 0
+        if fcs_size > 0 {
+            let encoded = try zstd_buffer_u64(self.input, position, fcs_size)
+            let adjusted = encoded + (if fcs_size == 2 { 256 } else { 0 })
+            if adjusted > (self.limits.max_output_bytes as u64) {
+                return Err(ZstdErr.OutputLimitExceeded)
+            }
+            fcs = adjusted as i64
+            position += fcs_size
+        }
+        if single {
+            window = fcs
+        }
+        if window > self.limits.max_window_bytes {
+            return Err(ZstdErr.WindowLimitExceeded)
+        }
+        self.window_size = window
+        self.block_max = zstd_min(window, ZSTD_BLOCK_MAX)
+        self.frame_fcs = if has_fcs { Some(fcs) } else { None }
+        self.frame_hash = Xxh64.create()
+        self.frame_checksum = checksum
+        self.frame_produced = 0
+        self.reps[0] = 1
+        self.reps[1] = 4
+        self.reps[2] = 8
+        self.ll_valid = false
+        self.of_valid = false
+        self.ml_valid = false
+        self.huf_valid = false
+        self.cursor = header_start + header_size
+        if position != self.cursor {
+            return Err(ZstdErr.Malformed)
+        }
+        self.phase = DecodePhase.BlockHeader
+        return Ok(true)
+    }
+
+    fn step_block_header(mut self) -> Result[bool, ZstdErr] {
+        if self.input.len() - self.cursor < 3 {
+            return Ok(false)
+        }
+        let a = try zstd_buffer_byte(self.input, self.cursor)
+        let b = try zstd_buffer_byte(self.input, self.cursor + 1)
+        let c = try zstd_buffer_byte(self.input, self.cursor + 2)
+        let header = a | (b << 8) | (c << 16)
+        self.block_last = (header & 1) != 0
+        self.block_type = (header >> 1) & 3
+        self.block_size = header >> 3
+        if self.block_type == 3 {
+            return Err(ZstdErr.Malformed)
+        }
+        if self.block_size > self.block_max {
+            return Err(ZstdErr.Malformed)
+        }
+        self.cursor += 3
+        self.phase = DecodePhase.BlockBody
+        return Ok(true)
+    }
+
+    fn step_block_body(mut self) -> Result[bool, ZstdErr] {
+        let payload = if self.block_type == 1 { 1 } else { self.block_size }
+        if self.input.len() - self.cursor < payload {
+            return Ok(false)
+        }
+        if self.block_type == 0 {
+            let mut index = 0
+            while index < self.block_size {
+                try self.append_byte((try zstd_buffer_byte(self.input, self.cursor + index)) as u8)
+                index += 1
+            }
+        } else if self.block_type == 1 {
+            let value = (try zstd_buffer_byte(self.input, self.cursor)) as u8
+            let mut index = 0
+            while index < self.block_size {
+                try self.append_byte(value)
+                index += 1
+            }
+        } else {
+            let framed = ByteString.from_bytes(self.input)
+            let block = SliceBytes { data: framed, base: self.cursor, size: self.block_size }
+            try self.decode_compressed(block)
+        }
+        self.cursor += payload
+        try self.check_ratio()
+        if self.block_last {
+            if self.frame_checksum {
+                self.phase = DecodePhase.Checksum
+            } else {
+                try self.complete_frame()
+            }
+        } else {
+            self.phase = DecodePhase.BlockHeader
+        }
+        return Ok(true)
+    }
+
+    fn step_checksum(mut self) -> Result[bool, ZstdErr] {
+        if self.input.len() - self.cursor < 4 {
+            return Ok(false)
+        }
+        let stored = try zstd_buffer_u32(self.input, self.cursor)
+        let digest = (self.frame_hash.digest() & 0xffffffff) as i64
+        if stored != digest {
+            return Err(ZstdErr.ChecksumMismatch)
+        }
+        self.cursor += 4
+        try self.complete_frame()
+        return Ok(true)
+    }
+
+    fn drive(mut self) -> Result[void, ZstdErr] {
+        while true {
+            let progressed = match self.phase {
+                DecodePhase.Magic => try self.step_magic(),
+                DecodePhase.FrameHeader => try self.step_header(),
+                DecodePhase.BlockHeader => try self.step_block_header(),
+                DecodePhase.BlockBody => try self.step_block_body(),
+                DecodePhase.Checksum => try self.step_checksum(),
+                DecodePhase.SkippableBody => try self.step_skippable(),
+                DecodePhase.Done => false,
+            }
+            if !progressed {
+                return Ok(void)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn decode_literals(mut self, block: SliceBytes, literals: Vec[u8]) -> Result[i64, ZstdErr] {
+        if block.size < 1 {
+            return Err(ZstdErr.Truncated)
+        }
+        let block_type = block.at(0) & 3
+        let size_format = (block.at(0) >> 2) & 3
+        let mut lit_size = 0
+        let mut header_size = 0
+        let mut compressed_size = 0
+        let mut single_stream = false
+        if block_type == 0 || block_type == 1 {
+            if size_format == 0 || size_format == 2 {
+                header_size = 1
+                lit_size = block.at(0) >> 3
+            } else if size_format == 1 {
+                header_size = 2
+                if block.size < 2 {
+                    return Err(ZstdErr.Truncated)
+                }
+                lit_size = (block.at(0) | (block.at(1) << 8)) >> 4
+            } else {
+                header_size = 3
+                if block.size < 3 {
+                    return Err(ZstdErr.Truncated)
+                }
+                lit_size = (block.at(0) | (block.at(1) << 8) | (block.at(2) << 16)) >> 4
+            }
+        } else {
+            if size_format == 0 || size_format == 1 {
+                header_size = 3
+                if block.size < 3 {
+                    return Err(ZstdErr.Truncated)
+                }
+                let raw = block.at(0) | (block.at(1) << 8) | (block.at(2) << 16)
+                lit_size = (raw >> 4) & 0x3ff
+                compressed_size = (raw >> 14) & 0x3ff
+                single_stream = size_format == 0
+            } else if size_format == 2 {
+                header_size = 4
+                if block.size < 4 {
+                    return Err(ZstdErr.Truncated)
+                }
+                let raw = block.at(0) | (block.at(1) << 8) | (block.at(2) << 16) |
+                (block.at(3) << 24)
+                lit_size = (raw >> 4) & 0x3fff
+                compressed_size = raw >> 18
+            } else {
+                header_size = 5
+                if block.size < 5 {
+                    return Err(ZstdErr.Truncated)
+                }
+                let raw = block.at(0) | (block.at(1) << 8) | (block.at(2) << 16) |
+                (block.at(3) << 24)
+                lit_size = (raw >> 4) & 0x3ffff
+                compressed_size = (raw >> 22) + (block.at(4) << 10)
+            }
+        }
+        if lit_size > self.block_max {
+            return Err(ZstdErr.Malformed)
+        }
+        if block_type == 0 {
+            if header_size + lit_size > block.size {
+                return Err(ZstdErr.Truncated)
+            }
+            let mut index = 0
+            while index < lit_size {
+                literals.push((block.at(header_size + index) & 255) as u8)
+                index += 1
+            }
+            return Ok(header_size + lit_size)
+        }
+        if block_type == 1 {
+            if header_size + 1 > block.size {
+                return Err(ZstdErr.Truncated)
+            }
+            let value = (block.at(header_size) & 255) as u8
+            let mut index = 0
+            while index < lit_size {
+                literals.push(value)
+                index += 1
+            }
+            return Ok(header_size + 1)
+        }
+        if compressed_size == 0 || header_size + compressed_size > block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let body = try block.sub(header_size, compressed_size)
+        let mut tree_size = 0
+        if block_type == 2 {
+            let header = try zstd_read_huf_header(body)
+            try zstd_build_huf(self.huf_table, header.weights, header.weight_count,
+                header.max_bits, header.implied_weight,
+            )
+            self.huf_table.max_bits = header.max_bits
+            self.huf_valid = true
+            tree_size = header.consumed
+        } else if !self.huf_valid {
+            return Err(ZstdErr.Malformed)
+        }
+        if tree_size > compressed_size {
+            return Err(ZstdErr.Malformed)
+        }
+        let streams = try body.sub(tree_size, compressed_size - tree_size)
+        if single_stream {
+            try zstd_decode_huf_stream(streams, self.huf_table, literals, lit_size)
+        } else {
+            if streams.size < 10 || lit_size < 6 {
+                return Err(ZstdErr.Malformed)
+            }
+            let first = streams.at(0) | (streams.at(1) << 8)
+            let second = streams.at(2) | (streams.at(3) << 8)
+            let third = streams.at(4) | (streams.at(5) << 8)
+            let rest = streams.size - 6
+            let fourth = rest - first - second - third
+            if first < 1 || second < 1 || third < 1 || fourth < 1 {
+                return Err(ZstdErr.Malformed)
+            }
+            let chunk = (lit_size + 3) / 4
+            let mut offset = 6
+            let sizes: [4]i64 = [first, second, third, fourth]
+            let mut stream_index = 0
+            while stream_index < 4 {
+                let count = if stream_index < 3 { chunk } else { lit_size - 3 * chunk }
+                let stream = try streams.sub(offset, sizes[stream_index])
+                try zstd_decode_huf_stream(stream, self.huf_table, literals, count)
+                offset += sizes[stream_index]
+                stream_index += 1
+            }
+        }
+        return Ok(header_size + compressed_size)
+    }
+
+    fn append_literals(mut self, literals: Vec[u8], start: i64,
+        count: i64, block_remaining: i64,
+    ) -> Result[void, ZstdErr] {
+        if start < 0 || count < 0 || count > block_remaining || start + count > literals.len() {
+            return Err(ZstdErr.Malformed)
+        }
+        let mut index = 0
+        while index < count {
+            try self.append_byte(literals.get(start + index) orelse 0)
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    fn decode_compressed(mut self, block: SliceBytes) -> Result[void, ZstdErr] {
+        if block.size < 2 {
+            return Err(ZstdErr.Truncated)
+        }
+        let literals = Vec[u8].create()
+        defer literals.destroy()
+        let mut offset = try self.decode_literals(block, literals)
+        if offset >= block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let first = block.at(offset)
+        offset += 1
+        let mut sequence_count = 0
+        if first < 128 {
+            sequence_count = first
+        } else if first < 255 {
+            if offset >= block.size {
+                return Err(ZstdErr.Truncated)
+            }
+            sequence_count = ((first - 0x80) << 8) + block.at(offset)
+            offset += 1
+        } else {
+            if offset + 1 >= block.size {
+                return Err(ZstdErr.Truncated)
+            }
+            sequence_count = block.at(offset) + (block.at(offset + 1) << 8) + 0x7f00
+            offset += 2
+        }
+        if sequence_count == 0 {
+            if offset != block.size {
+                return Err(ZstdErr.Malformed)
+            }
+            try self.append_literals(literals, 0, literals.len(), self.block_max)
+            return Ok(void)
+        }
+        if offset >= block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let modes = block.at(offset)
+        offset += 1
+        if (modes & 3) != 0 {
+            return Err(ZstdErr.Malformed)
+        }
+        let ll_step = try zstd_apply_seq_table(self.ll_table, block, offset,
+            (modes >> 6) & 3, 0, self.ll_valid,
+        )
+        self.ll_table.accuracy = ll_step.accuracy
+        self.ll_valid = ll_step.valid
+        offset = ll_step.next
+        let of_step = try zstd_apply_seq_table(self.of_table, block, offset,
+            (modes >> 4) & 3, 1, self.of_valid,
+        )
+        self.of_table.accuracy = of_step.accuracy
+        self.of_valid = of_step.valid
+        offset = of_step.next
+        let ml_step = try zstd_apply_seq_table(self.ml_table, block, offset,
+            (modes >> 2) & 3, 2, self.ml_valid,
+        )
+        self.ml_table.accuracy = ml_step.accuracy
+        self.ml_valid = ml_step.valid
+        offset = ml_step.next
+        if offset >= block.size {
+            return Err(ZstdErr.Truncated)
+        }
+        let sequence_data = try block.sub(offset, block.size - offset)
+        let mut bits = try ReverseBits.create(sequence_data)
+        let mut ll_state = bits.read(self.ll_table.accuracy)
+        let mut of_state = bits.read(self.of_table.accuracy)
+        let mut ml_state = bits.read(self.ml_table.accuracy)
+        if bits.overrun {
+            return Err(ZstdErr.Truncated)
+        }
+        let mut reps: [3]i64 = [self.reps[0], self.reps[1], self.reps[2]]
+        let mut literal_offset = 0
+        let mut block_remaining = self.block_max
+        let mut sequence = 0
+        while sequence < sequence_count {
+            let ll_entry = try zstd_fse_entry(self.ll_table, ll_state)
+            let of_entry = try zstd_fse_entry(self.of_table, of_state)
+            let ml_entry = try zstd_fse_entry(self.ml_table, ml_state)
+            let ll_code = ll_entry.symbol
+            let of_code = of_entry.symbol
+            let ml_code = ml_entry.symbol
+            if ll_code < 0 || ll_code > 35 || of_code < 0 || of_code > 31 ||
+            ml_code < 0 || ml_code > 52 {
+                return Err(ZstdErr.Malformed)
+            }
+            let offset_value = if of_code > 1 {
+                let decoded = ZSTD_OF_BASE[of_code]+bits.read(of_code)
+                reps[2] = reps[1]
+                reps[1] = reps[0]
+                reps[0] = decoded
+                decoded
+            } else {
+                let ll_zero = ZSTD_LL_BASE[ll_code] == 0
+                if of_code == 0 {
+                    let selected = reps[if ll_zero { 1 } else { 0 }]
+                    reps[1] = reps[if ll_zero { 0 } else { 1 }]
+                    reps[0] = selected
+                    selected
+                } else {
+                    let selected_index = ZSTD_OF_BASE[of_code]+ (if ll_zero { 1 } else { 0 }) +
+                    bits.read(1)
+                    let selected = if selected_index == 3 {
+                        reps[0]-1
+                    } else {
+                        reps[selected_index]
+                    }
+                    if selected <= 0 {
+                        return Err(ZstdErr.Malformed)
+                    }
+                    if selected_index != 1 {
+                        reps[2] = reps[1]
+                    }
+                    reps[1] = reps[0]
+                    reps[0] = selected
+                    selected
+                }
+            }
+            let match_length = ZSTD_ML_BASE[ml_code]+bits.read(ZSTD_ML_BITS[ml_code])
+            let literal_length = ZSTD_LL_BASE[ll_code]+bits.read(ZSTD_LL_BITS[ll_code])
+            if bits.overrun {
+                return Err(ZstdErr.Truncated)
+            }
+            try self.append_literals(literals, literal_offset, literal_length, block_remaining)
+            literal_offset += literal_length
+            block_remaining -= literal_length
+            if match_length > block_remaining || offset_value <= 0 ||
+            offset_value > self.frame_produced || offset_value > self.window_size {
+                return Err(ZstdErr.Malformed)
+            }
+            let mut copied = 0
+            while copied < match_length {
+                let source = self.output.len() - offset_value
+                let value = self.output.at(source) orelse { return Err(ZstdErr.Malformed) }
+                try self.append_byte(value)
+                copied += 1
+            }
+            block_remaining -= match_length
+            if sequence + 1 < sequence_count {
+                ll_state = ll_entry.baseline + bits.read(ll_entry.nb_bits)
+                ml_state = ml_entry.baseline + bits.read(ml_entry.nb_bits)
+                of_state = of_entry.baseline + bits.read(of_entry.nb_bits)
+                if bits.overrun {
+                    return Err(ZstdErr.Truncated)
+                }
+            }
+            sequence += 1
+        }
+        if !bits.done() {
+            return Err(ZstdErr.Malformed)
+        }
+        try self.append_literals(
+            literals,
+            literal_offset,
+            literals.len() - literal_offset,
+            block_remaining,
+        )
+        self.reps[0] = reps[0]
+        self.reps[1] = reps[1]
+        self.reps[2] = reps[2]
+        return Ok(void)
+    }
+
+    fn write_inner(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        if data.len() > self.limits.max_compressed_bytes - self.total_input {
+            return Err(ZstdErr.InputLimitExceeded)
+        }
+        let mut index = 0
+        while index < data.len() {
+            self.input.push_byte(data.at(index) orelse 0) catch |_| {
+                return Err(ZstdErr.OutOfMemory)
+            }
+            index += 1
+        }
+        self.total_input += data.len()
+        try self.drive()
+        return Ok(void)
+    }
+
+    pub fn write(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        if self.phase == DecodePhase.Done && data.len() > 0 {
+            return Err(self.record_failure(ZstdErr.TrailingGarbage))
+        }
+        if self.finished {
+            return Err(self.record_failure(ZstdErr.Finished))
+        }
+        return match self.write_inner(data) {
+            Ok(_) => Ok(void),
+            Err(error) => Err(self.record_failure(error)),
+        }
+    }
+
+    pub fn write_chunk(mut self, data: ByteString) -> Result[void, ZstdErr] {
+        return self.write(data)
+    }
+
+    fn finish_inner(mut self) -> Result[void, ZstdErr] {
+        try self.drive()
+        if self.phase == DecodePhase.Done {
+            self.finished = true
+            return Ok(void)
+        }
+        if self.phase == DecodePhase.Magic {
+            if self.frames_completed > 0 {
+                if self.cursor == self.input.len() {
+                    self.finished = true
+                    return Ok(void)
+                }
+                if self.input.len() - self.cursor < 4 {
+                    return Err(ZstdErr.TrailingGarbage)
+                }
+            }
+        }
+        return Err(ZstdErr.Truncated)
+    }
+
+    pub fn finish(mut self) -> Result[void, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        if self.finished {
+            return Ok(void)
+        }
+        return match self.finish_inner() {
+            Ok(_) => Ok(void),
+            Err(error) => Err(self.record_failure(error)),
+        }
+    }
+
+    pub fn finalize(mut self) -> Result[void, ZstdErr] {
+        return self.finish()
+    }
+
+    pub fn available(self) -> i64 {
+        if self.closed {
+            return 0
+        }
+        return self.output.len() - self.output_cursor
+    }
+
+    pub fn read(mut self, max_bytes: i64) -> Result[ByteBuffer, ZstdErr] {
+        if let Some(error) = self.sticky_error() {
+            return Err(error)
+        }
+        let count = if max_bytes < 0 { 0 } else { zstd_min(max_bytes, self.available()) }
+        let result = Bytes.with_capacity(count) catch |_| {
+            return Err(self.record_failure(ZstdErr.OutOfMemory))
+        }
+        let mut index = 0
+        while index < count {
+            result.push_byte(self.output.at(self.output_cursor + index) orelse 0) catch |_| {
+                result.destroy()
+                return Err(self.record_failure(ZstdErr.OutOfMemory))
+            }
+            index += 1
+        }
+        self.output_cursor += count
+        return Ok(result)
+    }
+
+    pub fn read_chunk(mut self, max_bytes: i64) -> Result[ByteBuffer, ZstdErr] {
+        return self.read(max_bytes)
+    }
+
+    pub fn close(mut self) -> void {
+        if self.closed {
+            return
+        }
+        self.closed = true
+        self.finished = true
+        let input = self.input
+        let output = self.output
+        let ll_table = self.ll_table
+        let of_table = self.of_table
+        let ml_table = self.ml_table
+        let huf_table = self.huf_table
+        input.destroy()
+        output.destroy()
+        ll_table.destroy()
+        of_table.destroy()
+        ml_table.destroy()
+        huf_table.destroy()
+    }
+}
+
+/// Decode one complete stream into a caller-owned buffer.
+pub fn decode_all(data: ByteString, limits: ZstdLimits,
+    options: ZstdOptions,
+) -> Result[ByteBuffer, ZstdErr] {
+    let mut decoder = try ZstdDecoder.create(limits, options)
+    defer decoder.close()
+    try decoder.write(data)
+    try decoder.finish()
+    return decoder.read(decoder.available())
+}

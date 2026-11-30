@@ -1,0 +1,601 @@
+package dwu.w3_036
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.compress.zstd_stream
+import std.encoding.{ByteString, hex_decode}
+import std.fs.{OsFs}
+import std.text.{trim}
+
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+fn fail(label: String) -> i64 {
+    println("FAIL: " ++ label)
+    return 1
+}
+
+fn expect_err(label: String, actual: ZstdErr, expected: ZstdErr) -> i64 {
+    if actual == expected {
+        return 0
+    }
+    return fail(label)
+}
+
+fn fixture_text(name: String) -> Result[String, i64] {
+    let fs = OsFs.open(".") catch |_| { return Err(1) }
+    defer fs.destroy()
+    let raw = fs.read_to_string("tests/dwu/036/fixtures/" ++ name, 1024 * 1024) catch |_| {
+        return Err(2)
+    }
+    return Ok(trim(raw))
+}
+
+fn fixture_bytes(name: String) -> Result[ByteString, i64] {
+    let text = try fixture_text(name)
+    let encoded = hex_decode(text) catch |_| { return Err(3) }
+    return Ok(encoded)
+}
+
+fn fixture_buffer(name: String) -> Result[ByteBuffer, i64] {
+    let encoded = try fixture_bytes(name)
+    let buffer = encoded.to_bytes() catch |_| { return Err(4) }
+    return Ok(buffer)
+}
+
+fn text_buffer(text: String) -> Result[ByteBuffer, i64] {
+    let buffer = Bytes.from_str(text) catch |_| { return Err(5) }
+    return Ok(buffer)
+}
+
+fn append_buffer(mut target: ByteBuffer, source: ByteBuffer) -> i64 {
+    target.append_bytes(source) catch |_| { return 1 }
+    return 0
+}
+
+fn expect_text(label: String, actual: ByteBuffer, expected: String) -> i64 {
+    let expected_buffer = text_buffer(expected) catch |_| { return fail(label) }
+    defer expected_buffer.destroy()
+    if !actual.eq(expected_buffer) {
+        return fail(label)
+    }
+    return 0
+}
+
+fn expect_buffer(label: String, actual: ByteBuffer, expected: ByteBuffer) -> i64 {
+    return if actual.eq(expected) { 0 } else { fail(label) }
+}
+
+fn decode_frame(frame: ByteString, limits: ZstdLimits,
+    options: ZstdOptions,
+) -> Result[ByteBuffer, ZstdErr] {
+    return decode_all(frame, limits, options)
+}
+
+fn test_vectors() -> i64 {
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.defaults()
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch |_| { return 10 }
+    let hello_check = fixture_bytes("hello_checksum.zst.hex") catch |_| { return 11 }
+    let raw = fixture_bytes("raw_checksum.zst.hex") catch |_| { return 12 }
+    let raw_expected = fixture_buffer("raw_checksum.expected.hex") catch |_| { return 13 }
+    defer raw_expected.destroy()
+    let huf = fixture_bytes("huf512.zst.hex") catch |_| { return 14 }
+    let huf_expected = fixture_buffer("huf512.expected.hex") catch |_| { return 15 }
+    defer huf_expected.destroy()
+    let rle = fixture_bytes("rle_block.zst.hex") catch |_| { return 16 }
+
+    let decoded_hello = decode_frame(hello, limits, options) catch |_| { return 20 }
+    defer decoded_hello.destroy()
+    if expect_text("compressed-block hello", decoded_hello, "hello hello hello hello\n") != 0 {
+        return 21
+    }
+    let decoded_check = decode_frame(hello_check, limits, options) catch |_| { return 22 }
+    defer decoded_check.destroy()
+    if expect_text("checksummed hello", decoded_check, "hello hello hello hello\n") != 0 {
+        return 23
+    }
+    let decoded_raw = decode_frame(raw, limits, options) catch |_| { return 24 }
+    defer decoded_raw.destroy()
+    if expect_buffer("raw block", decoded_raw, raw_expected) != 0 {
+        return 25
+    }
+    let decoded_huf = decode_frame(huf, limits, options) catch |_| { return 26 }
+    defer decoded_huf.destroy()
+    if expect_buffer("huffman literals", decoded_huf, huf_expected) != 0 {
+        return 27
+    }
+    let decoded_rle = decode_frame(rle, limits, options) catch |_| { return 28 }
+    defer decoded_rle.destroy()
+    if expect_text("rle block", decoded_rle, "AAAAA") != 0 {
+        return 29
+    }
+    return 0
+}
+
+fn decoder_chunked(frame: ByteString, limits: ZstdLimits,
+    options: ZstdOptions,
+) -> Result[ByteBuffer, ZstdErr] {
+    let mut decoder = try ZstdDecoder.create(limits, options)
+    defer decoder.close()
+    let output = Bytes.with_capacity(0) catch |_| { return Err(ZstdErr.OutOfMemory) }
+    defer output.destroy()
+    let mut offset = 0
+    let sizes: [4]i64 = [1, 3, 5, 7]
+    let mut turn = 0
+    while offset < frame.len() {
+        let count = zstd_test_min(sizes[turn % 4], frame.len() - offset)
+        let start = offset
+        let end = offset + count
+        let chunk = Bytes.with_capacity(count) catch |_| { return Err(ZstdErr.OutOfMemory) }
+        let mut index = start
+        while index < end {
+            chunk.push_byte(frame.at(index) orelse 0) catch |_| {
+                chunk.destroy()
+                return Err(ZstdErr.OutOfMemory)
+            }
+            index += 1
+        }
+        let result = decoder.write(ByteString.from_bytes(chunk))
+        chunk.destroy()
+        try result
+        while decoder.available() > 0 {
+            let piece = try decoder.read(zstd_test_min(3, decoder.available()))
+            output.append_bytes(piece) catch |_| {
+                piece.destroy()
+                return Err(ZstdErr.OutOfMemory)
+            }
+            piece.destroy()
+        }
+        offset = end
+        turn += 1
+    }
+    try decoder.finish()
+    while decoder.available() > 0 {
+        let piece = try decoder.read(decoder.available())
+        output.append_bytes(piece) catch |_| {
+            piece.destroy()
+            return Err(ZstdErr.OutOfMemory)
+        }
+        piece.destroy()
+    }
+    let result = output.evacuate() catch |_| { return Err(ZstdErr.OutOfMemory) }
+    return Ok(result)
+}
+
+fn zstd_test_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn test_chunk_boundaries() -> i64 {
+    let frame = fixture_bytes("hello_checksum.zst.hex") catch |_| { return 10 }
+    let decoded = decoder_chunked(frame, ZstdLimits.defaults(), ZstdOptions.defaults()) catch |_| {
+        return 11
+    }
+    defer decoded.destroy()
+    if expect_text("chunked decoder", decoded, "hello hello hello hello\n") != 0 {
+        return 12
+    }
+
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.create(true, 3, ZstdTrailingPolicy.Reject) catch |_| { return 13 }
+    let payload = "abracadabra abracadabra abracadabra"
+    let mut encoder = ZstdEncoder.create(limits, options) catch |_| { return 14 }
+    defer encoder.close()
+    let input = ByteString.from_str(payload)
+    let mut index = 0
+    while index < input.len() {
+        let chunk = Bytes.with_capacity(1) catch |_| { return 15 }
+        chunk.push_byte(input.at(index) orelse 0) catch |_| { return 16 }
+        let result = encoder.write(ByteString.from_bytes(chunk))
+        chunk.destroy()
+        result catch |_| { return 17 }
+        index += 1
+    }
+    encoder.finish() catch |_| { return 18 }
+    let encoded = encoder.read(encoder.available()) catch |_| { return 19 }
+    defer encoded.destroy()
+    let roundtrip = decode_all(
+        ByteString.from_bytes(encoded),
+        limits,
+        options,
+    ) catch |_| { return 20 }
+    defer roundtrip.destroy()
+    return expect_text("chunked encoder", roundtrip, payload)
+}
+
+fn mutate(frame: ByteString, index: i64, mask: i64) -> Result[ByteString, i64] {
+    let buffer = frame.to_bytes() catch |_| { return Err(1) }
+    defer buffer.destroy()
+    let original = buffer.at(index) orelse { return Err(2) }
+    buffer.set(index, ((original as i64) ^ mask) as u8) catch |_| { return Err(3) }
+    return Ok(ByteString.from_bytes(buffer.evacuate() catch |_| { return Err(4) }))
+}
+
+fn expect_decode_error(frame: ByteString, limits: ZstdLimits, options: ZstdOptions,
+    expected: ZstdErr, label: String,
+) -> i64 {
+    return match decode_all(frame, limits, options) {
+        Ok(output) => {
+            output.destroy()
+            fail(label)
+        },
+        Err(error) => expect_err(label, error, expected),
+    }
+}
+
+fn test_limits_and_corruption() -> i64 {
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch |_| { return 10 }
+    let hello_check = fixture_bytes("hello_checksum.zst.hex") catch |_| { return 11 }
+    let options = ZstdOptions.defaults()
+
+    let narrow_window = ZstdLimits.create(8, 1024, 1024, 0) catch |_| { return 12 }
+    if expect_decode_error(hello, narrow_window, options, ZstdErr.WindowLimitExceeded,
+        "window limit",
+    ) != 0 {
+        return 13
+    }
+    let short_input = ZstdLimits.create(1024, 5, 1024, 0) catch |_| { return 14 }
+    if expect_decode_error(hello, short_input, options, ZstdErr.InputLimitExceeded,
+        "compressed input limit",
+    ) != 0 {
+        return 15
+    }
+    let short_output = ZstdLimits.create(1024, 1024, 10, 0) catch |_| { return 16 }
+    if expect_decode_error(hello, short_output, options, ZstdErr.OutputLimitExceeded,
+        "expanded output limit",
+    ) != 0 {
+        return 17
+    }
+    let bomb = fixture_bytes("rle_bomb.zst.hex") catch |_| { return 18 }
+    let bomb_limits = ZstdLimits.create(8 * 1024 * 1024, 1024, 20000, 2) catch |_| { return 19 }
+    if expect_decode_error(bomb, bomb_limits, options, ZstdErr.RatioLimitExceeded,
+        "expansion ratio",
+    ) != 0 {
+        return 20
+    }
+
+    let bad_checksum = mutate(hello_check, hello_check.len() - 1, 1) catch |_| { return 21 }
+    if expect_decode_error(bad_checksum, ZstdLimits.defaults(), options,
+        ZstdErr.ChecksumMismatch, "checksum corruption",
+    ) != 0 {
+        return 22
+    }
+    let bad_header = mutate(hello, 4, 8) catch |_| { return 23 }
+    if expect_decode_error(bad_header, ZstdLimits.defaults(), options,
+        ZstdErr.Malformed, "reserved frame bit",
+    ) != 0 {
+        return 24
+    }
+    let bad_magic = mutate(hello, 0, 1) catch |_| { return 25 }
+    if expect_decode_error(bad_magic, ZstdLimits.defaults(), options,
+        ZstdErr.Malformed, "bad magic",
+    ) != 0 {
+        return 26
+    }
+    let bad_size = mutate(hello, 5, 1) catch |_| { return 27 }
+    if expect_decode_error(bad_size, ZstdLimits.defaults(), options,
+        ZstdErr.FrameSizeMismatch, "frame content size mismatch",
+    ) != 0 {
+        return 28
+    }
+    let reserved_block = hex_decode("28b52ffd2005070000") catch |_| { return 29 }
+    if expect_decode_error(reserved_block, ZstdLimits.defaults(), options,
+        ZstdErr.Malformed, "reserved block type",
+    ) != 0 {
+        return 30
+    }
+
+    let trailing = Bytes.with_capacity(hello.len() + 4) catch |_| { return 31 }
+    defer trailing.destroy()
+    let mut index = 0
+    while index < hello.len() {
+        trailing.push_byte(hello.at(index) orelse 0) catch |_| { return 32 }
+        index += 1
+    }
+    trailing.append_str("JUNK") catch |_| { return 33 }
+    if expect_decode_error(ByteString.from_bytes(trailing), ZstdLimits.defaults(), options,
+        ZstdErr.TrailingGarbage, "trailing garbage",
+    ) != 0 {
+        return 34
+    }
+
+    let cut_points: [5]i64 = [1, 3, 5, 10, 21]
+    let mut cut = 0
+    while cut < cut_points.len {
+        let mut decoder = ZstdDecoder.create(ZstdLimits.defaults(), options) catch |_| { return 35 }
+        let mut cursor = 0
+        while cursor < cut_points[cut] {
+            let chunk = Bytes.with_capacity(1) catch |_| { return 36 }
+            chunk.push_byte(hello.at(cursor) orelse 0) catch |_| { return 37 }
+            let result = decoder.write(ByteString.from_bytes(chunk))
+            chunk.destroy()
+            match result {
+                Ok(_) => {},
+                Err(_) => {
+                    decoder.close()
+                    return 38
+                },
+            }
+            cursor += 1
+        }
+        let truncated = match decoder.finish() {
+            Ok(_) => fail("truncated frame accepted"),
+            Err(error) => expect_err("truncation detection", error, ZstdErr.Truncated),
+        }
+        let sticky = match decoder.write(ByteString.from_str("x")) {
+            Ok(_) => fail("sticky error cleared"),
+            Err(error) => expect_err("sticky truncation", error, ZstdErr.Truncated),
+        }
+        decoder.close()
+        if truncated != 0 || sticky != 0 {
+            return 39 + cut
+        }
+        cut += 1
+    }
+    return 0
+}
+
+fn test_compressed_block_bounds() -> i64 {
+    let options = ZstdOptions.defaults()
+    let truncated_literals = hex_decode("28b52ffd20181500003868") catch |_| { return 1 }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    if expect_decode_error(truncated_literals, ZstdLimits.defaults(), options,
+        ZstdErr.Truncated, "truncated raw literals in a compressed block",
+    ) != 0 {
+        return 2
+    }
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail("truncated literal decoding leaked a heap handle")
+    }
+
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch |_| { return 3 }
+    // The compressed block produces six literals, a seventeen-byte match, then one literal.
+    let match_overflow = mutate(hello, 5, 24 ^ 22) catch |_| { return 4 }
+    let match_limits = ZstdLimits.create(1024, 1024, 22, 0) catch |_| { return 5 }
+    if expect_decode_error(match_overflow, match_limits, options,
+        ZstdErr.Malformed, "match exceeds remaining block budget",
+    ) != 0 {
+        return 6
+    }
+    let tail_overflow = mutate(hello, 5, 24 ^ 23) catch |_| { return 7 }
+    let tail_limits = ZstdLimits.create(1024, 1024, 23, 0) catch |_| { return 8 }
+    return expect_decode_error(tail_overflow, tail_limits, options,
+        ZstdErr.Malformed, "trailing literals exceed remaining block budget",
+    )
+}
+
+fn test_trailing_write() -> i64 {
+    let frame = fixture_bytes("hello_checksum.zst.hex") catch |_| { return 1 }
+    let limits = ZstdLimits.create(1024, frame.len(), 1024, 0) catch |_| { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, ZstdOptions.defaults()) catch |_| { return 3 }
+    defer decoder.close()
+    decoder.write(frame) catch |_| { return 4 }
+    decoder.write(ByteString.from_str("")) catch |_| { return 5 }
+    match decoder.write(ByteString.from_str("JUNK")) {
+        Ok(_) => { return fail("accepted trailing bytes in a later write") },
+        Err(error) => {
+            if expect_err("trailing bytes in a later write", error, ZstdErr.TrailingGarbage) != 0 {
+                return 6
+            }
+        },
+    }
+    return match decoder.finish() {
+        Ok(_) => fail("finish cleared trailing write error"),
+        Err(error) => expect_err("sticky trailing write error", error, ZstdErr.TrailingGarbage),
+    }
+}
+
+fn test_frames_and_lifecycle() -> i64 {
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.create(
+        true,
+        4,
+        ZstdTrailingPolicy.Concatenated,
+    ) catch |_| { return 10 }
+    let first = encode_all(
+        ByteString.from_str("first-frame"),
+        limits,
+        options,
+    ) catch |_| { return 11 }
+    defer first.destroy()
+    let second = encode_all(
+        ByteString.from_str("-second-frame"),
+        limits,
+        options,
+    ) catch |_| { return 12 }
+    defer second.destroy()
+    let combined = Bytes.with_capacity(first.len() + second.len()) catch |_| { return 13 }
+    defer combined.destroy()
+    if append_buffer(combined, first) != 0 || append_buffer(combined, second) != 0 {
+        return 14
+    }
+    let decoded = decode_all(
+        ByteString.from_bytes(combined),
+        limits,
+        options,
+    ) catch |_| { return 15 }
+    defer decoded.destroy()
+    if expect_text("concatenated frames", decoded, "first-frame-second-frame") != 0 {
+        return 16
+    }
+    let reject = ZstdOptions.create(true, 4, ZstdTrailingPolicy.Reject) catch |_| { return 17 }
+    if expect_decode_error(ByteString.from_bytes(combined), limits, reject,
+        ZstdErr.TrailingGarbage, "reject concatenated frames",
+    ) != 0 {
+        return 18
+    }
+
+    let skipped = Bytes.with_capacity(combined.len() + 12) catch |_| { return 19 }
+    defer skipped.destroy()
+    if append_buffer(skipped, first) != 0 {
+        return 20
+    }
+    let skippable = [0x50 as u8, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0x4b, 0x45, 0x45, 0x4c]
+    let mut index = 0
+    while index < skippable.len {
+        skipped.push_byte(skippable[index]) catch |_| { return 21 }
+        index += 1
+    }
+    if append_buffer(skipped, second) != 0 {
+        return 22
+    }
+    let skipped_decoded = decode_all(
+        ByteString.from_bytes(skipped),
+        limits,
+        options,
+    ) catch |_| { return 23 }
+    defer skipped_decoded.destroy()
+    if expect_text("skippable frame", skipped_decoded, "first-frame-second-frame") != 0 {
+        return 24
+    }
+
+    let mut encoder = ZstdEncoder.create(limits, reject) catch |_| { return 25 }
+    encoder.write(ByteString.from_str("lifecycle")) catch |_| { return 26 }
+    encoder.finish() catch |_| { return 27 }
+    encoder.finish() catch |_| { return 28 }
+    let frame = encoder.read(encoder.available()) catch |_| { return 29 }
+    defer frame.destroy()
+    match encoder.write(ByteString.from_str("late")) {
+        Ok(_) => {
+            return fail("write after finish")
+        },
+        Err(error) => {
+            if expect_err("encoder finished state", error, ZstdErr.Finished) != 0 {
+                return 30
+            }
+        },
+    }
+    encoder.close()
+    let mut abandoned = ZstdEncoder.create(limits, reject) catch |_| { return 31 }
+    abandoned.write(ByteString.from_str("pending")) catch |_| { return 43 }
+    abandoned.close()
+    abandoned.close()
+    if abandoned.available() != 0 {
+        return fail("encoder exposes pending bytes after close")
+    }
+    let after_close = match abandoned.read(abandoned.available()) {
+        Ok(value) => {
+            value.destroy()
+            fail("encoder read after close")
+        },
+        Err(error) => expect_err("encoder read after close", error, ZstdErr.Closed),
+    }
+    if after_close != 0 {
+        return 31
+    }
+
+    let mut decoder = ZstdDecoder.create(limits, reject) catch |_| { return 32 }
+    decoder.write(ByteString.from_bytes(frame)) catch |_| { return 33 }
+    decoder.finish() catch |_| { return 34 }
+    decoder.finish() catch |_| { return 35 }
+    let output = decoder.read(4) catch |_| { return 36 }
+    defer output.destroy()
+    if expect_text("decoder lifecycle", output, "life") != 0 {
+        return 37
+    }
+    decoder.close()
+    decoder.close()
+    if decoder.available() != 0 {
+        return fail("decoder exposes pending bytes after close")
+    }
+    match decoder.read(decoder.available()) {
+        Ok(value) => {
+            value.destroy()
+            return fail("read after close")
+        },
+        Err(error) => {
+            if expect_err("decoder closed state", error, ZstdErr.Closed) != 0 {
+                return 38
+            }
+        },
+    }
+
+    let mut empty_encoder = ZstdEncoder.create(limits, reject) catch |_| { return 39 }
+    empty_encoder.finish() catch |_| { return 40 }
+    let empty_frame = empty_encoder.read(empty_encoder.available()) catch |_| { return 41 }
+    defer empty_frame.destroy()
+    empty_encoder.close()
+    let empty = decode_all(
+        ByteString.from_bytes(empty_frame),
+        limits,
+        reject,
+    ) catch |_| { return 42 }
+    defer empty.destroy()
+    if empty.len() != 0 {
+        return fail("empty frame roundtrip")
+    }
+    return 0
+}
+
+fn test_block_shapes() -> i64 {
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.create(true, 10, ZstdTrailingPolicy.Reject) catch |_| { return 10 }
+    let repeated_text = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let repeated = encode_all(
+        ByteString.from_str(repeated_text),
+        limits,
+        options,
+    ) catch |_| { return 11 }
+    defer repeated.destroy()
+    let decoded = decode_all(
+        ByteString.from_bytes(repeated),
+        limits,
+        options,
+    ) catch |_| { return 12 }
+    defer decoded.destroy()
+    if expect_text("rle multi-block roundtrip", decoded, repeated_text) != 0 {
+        return 13
+    }
+
+    let prime_options = ZstdOptions.create(
+        false,
+        7,
+        ZstdTrailingPolicy.Reject,
+    ) catch |_| { return 14 }
+    let payload = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog."
+    let frame = encode_all(
+        ByteString.from_str(payload),
+        limits,
+        prime_options,
+    ) catch |_| { return 15 }
+    defer frame.destroy()
+    let roundtrip = decode_all(
+        ByteString.from_bytes(frame),
+        limits,
+        prime_options,
+    ) catch |_| { return 16 }
+    defer roundtrip.destroy()
+    return expect_text("prime-size multi-block roundtrip", roundtrip, payload)
+}
+
+fn main() -> i64 {
+    let vectors = test_vectors()
+    if vectors != 0 {
+        return 10 + vectors
+    }
+    let chunks = test_chunk_boundaries()
+    if chunks != 0 {
+        return 20 + chunks
+    }
+    let limits = test_limits_and_corruption()
+    if limits != 0 {
+        return 40 + limits
+    }
+    let frames = test_frames_and_lifecycle()
+    if frames != 0 {
+        return 70 + frames
+    }
+    let shapes = test_block_shapes()
+    if shapes != 0 {
+        return 100 + shapes
+    }
+    let blocks = test_compressed_block_bounds()
+    if blocks != 0 {
+        return 120 + blocks
+    }
+    let trailing = test_trailing_write()
+    if trailing != 0 {
+        return 130 + trailing
+    }
+    println("zstd_stream DWU 036 PASS")
+    return 0
+}
