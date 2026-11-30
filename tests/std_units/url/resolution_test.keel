@@ -1,0 +1,96 @@
+package tests.std_units.url.resolution
+
+import std.url.{Url, UrlErr}
+
+fn check_join(base: Url, reference: String, expected: String) {
+    match base.join(reference) {
+        Ok(joined) => {
+            let actual = joined.to_string()
+            assert_msg(
+                actual == expected,
+                "join [" ++ reference ++ "] expected " ++ expected ++ ", got " ++ actual,
+            )
+        },
+        Err(_) => { assert_msg(false, "could not join [" ++ reference ++ "]") },
+    }
+}
+
+fn check_join_error(base: Url, reference: String, expected: UrlErr) {
+    match base.join(reference) {
+        Ok(_) => { assert_msg(false, "unexpectedly joined [" ++ reference ++ "]") },
+        Err(error) => { assert_msg(
+            error == expected,
+            "wrong join error for [" ++ reference ++ "]",
+        ) },
+    }
+}
+
+test "join merges relative paths and removes literal dot segments" {
+    let base = Url.parse("http://example.test/a/b/c?old=1#old") catch |_| {
+        assert_msg(false, "could not parse base URL")
+        return
+    }
+    check_join(base, "d", "http://example.test/a/b/d")
+    check_join(base, "./d/./e", "http://example.test/a/b/d/e")
+    check_join(base, "../d?new=1#new", "http://example.test/a/d?new=1#new")
+    check_join(base, ".", "http://example.test/a/b/")
+    check_join(base, "..", "http://example.test/a/")
+    check_join(base, "../../../../d", "http://example.test/d")
+    check_join(base, "/root/next/..", "http://example.test/root/")
+    check_join(base, "/../root/.", "http://example.test/root/")
+    check_join(base, "/a//b/../c/", "http://example.test/a//c/")
+    check_join(base, "/a/%2e/%2E%2E/.../b", "http://example.test/a/%2e/%2E%2E/.../b")
+    check_join(base, "d?next=/../x#./frag", "http://example.test/a/b/d?next=/../x#./frag")
+    assert_eq(base.to_string(), "http://example.test/a/b/c?old=1#old")
+}
+
+test "join inherits or replaces query and fragment for pathless references" {
+    let base = Url.parse("http://example.test/a/b?old=1#old") catch |_| {
+        assert_msg(false, "could not parse base URL")
+        return
+    }
+    check_join(base, "", "http://example.test/a/b?old=1")
+    check_join(base, "#new", "http://example.test/a/b?old=1#new")
+    check_join(base, "#", "http://example.test/a/b?old=1#")
+    check_join(base, "?", "http://example.test/a/b?")
+    check_join(base, "?new=1#part", "http://example.test/a/b?new=1#part")
+    check_join(base, "c?", "http://example.test/a/c?")
+}
+
+test "join handles empty base paths, directory paths, and replacement authorities" {
+    let base = Url.parse("https://user:pass@old.test:8443?old=1") catch |_| {
+        assert_msg(false, "could not parse base URL")
+        return
+    }
+    check_join(base, "child", "https://user:pass@old.test:8443/child")
+    check_join(base, "//[::1]:81/a/./b/../c?new=1", "https://[::1]:81/a/c?new=1")
+    check_join(base, "HTTP://new.test/a/../b#new", "http://new.test/b#new")
+    check_join(base, "mailto:alice@example.test", "mailto:alice@example.test")
+
+    let directory = Url.parse("https://old.test/a/b/") catch |_| {
+        assert_msg(false, "could not parse directory base URL")
+        return
+    }
+    check_join(directory, "child", "https://old.test/a/b/child")
+}
+
+test "join reports invalid references and limitations of authority-free bases" {
+    let base = Url.parse("https://example.test/") catch |_| {
+        assert_msg(false, "could not parse base URL")
+        return
+    }
+    check_join_error(base, "a b", UrlErr.ControlCharacter)
+    check_join_error(base, "?q=%g1", UrlErr.InvalidPercentEncoding)
+    check_join_error(base, "///path", UrlErr.InvalidHost)
+    check_join_error(base, "//[::g]/path", UrlErr.InvalidHost)
+    check_join_error(base, "http://elsewhere.test:65536/path", UrlErr.InvalidPort)
+
+    let opaque = Url.parse("mailto:alice@example.test#old") catch |_| {
+        assert_msg(false, "could not parse authority-free base URL")
+        return
+    }
+    check_join_error(opaque, "child", UrlErr.InvalidRelativeUrl)
+    check_join_error(opaque, "//elsewhere.test/path", UrlErr.InvalidRelativeUrl)
+    check_join(opaque, "", "mailto:alice@example.test")
+    check_join(opaque, "https://elsewhere.test/path", "https://elsewhere.test/path")
+}
