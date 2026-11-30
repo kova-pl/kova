@@ -320,12 +320,16 @@ class LiveReplPrimitivesTest(unittest.TestCase):
         report = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
         self.assertTrue(report["verification"]["t4_all_holdout_oracles_passed"])
         self.assertTrue(report["verification"]["t4_zero_broken_disk_states"])
+        self.assertTrue(report["verification"]["t5_all_holdout_oracles_passed"])
+        self.assertTrue(report["verification"]["t5_zero_broken_disk_states"])
         # Verify holdout W3 and W4 caught semantic bugs in T0/T1 while T4 passed.
         matrix = {(m["workflow"], m["arm"]): m for m in report["metrics"]["workflow_matrix"]}
         self.assertFalse(matrix[("W3_enum_wildcard_evolution", "T1_serena_classic")]["holdout_oracle_ok"])
         self.assertTrue(matrix[("W3_enum_wildcard_evolution", "T4_keel_repl")]["holdout_oracle_ok"])
         self.assertFalse(matrix[("W4_implicit_context_cron", "T1_serena_classic")]["holdout_oracle_ok"])
         self.assertTrue(matrix[("W4_implicit_context_cron", "T4_keel_repl")]["holdout_oracle_ok"])
+        self.assertTrue(matrix[("W3_enum_wildcard_evolution", "T5_keelc_mcp_native")]["holdout_oracle_ok"])
+        self.assertTrue(matrix[("W5_trait_sig_multi_pkg", "T5_keelc_mcp_native")]["holdout_oracle_ok"])
 
 
 if __name__ == "__main__":

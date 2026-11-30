@@ -1322,3 +1322,104 @@ class KeelReplSession:
                 sort_keys=True,
             )
         return rendered[: max_chars - 32] + "...[truncated; refine query]"
+
+
+class NativeMcpReplSession:
+    """Persistent JSON-RPC client driving `keelc mcp --line-json` in-process engine."""
+
+    def __init__(self, keelc: Path, workspace: Path, entry_rel: str = "src/main.keel") -> None:
+        self.keelc = keelc.resolve()
+        self.workspace = workspace.resolve()
+        self.entry_rel = entry_rel
+        self._next_id = 1
+        env = dict(os.environ)
+        env["TMPDIR"] = str(ensure_exec_tmpdir(self.workspace))
+        self._proc = subprocess.Popen(
+            [
+                str(self.keelc),
+                "mcp",
+                "--workspace",
+                str(self.workspace),
+                "--entry",
+                self.entry_rel,
+                "--line-json",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(self.workspace),
+            env=env,
+            bufsize=1,
+        )
+        init_resp = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "b14-ablation", "version": "1.0.0"},
+            },
+        )
+        if "error" in init_resp:
+            self.close()
+            raise ReplTransactionError(f"keelc mcp initialize failed: {init_resp['error']}")
+
+    def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        req_id = self._next_id
+        self._next_id += 1
+        payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        self._proc.stdin.write(payload + "\n")
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
+            raise ReplTransactionError(f"keelc mcp closed stream unexpectedly: {stderr_out}")
+        return json.loads(line)
+
+    def eval_cell(
+        self, code: str, *, fuel: int = 20_000, max_chars: int = 8_000
+    ) -> str:
+        resp = self._rpc(
+            "tools/call",
+            {
+                "name": "keel_repl",
+                "arguments": {
+                    "code": code,
+                    "fuel": fuel,
+                    "max_chars": max_chars,
+                },
+            },
+        )
+        if "error" in resp:
+            raise ReplTransactionError(str(resp["error"]))
+        result = resp.get("result", {})
+        content = result.get("content", [])
+        text = content[0].get("text", "") if content else ""
+        if result.get("isError"):
+            if "fuel" in text.lower() or "forbidden" in text.lower() or "sandbox" in text.lower():
+                raise ReplSandboxError(text)
+            raise ReplTransactionError(text)
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+        return text
+
+    def close(self) -> None:
+        if getattr(self, "_proc", None) is not None and self._proc.poll() is None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=2)
+
+    def __enter__(self) -> "NativeMcpReplSession":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

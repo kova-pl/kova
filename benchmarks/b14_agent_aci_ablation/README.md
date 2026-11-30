@@ -49,8 +49,11 @@ four arms:
     full-body `replace_symbol_body`, full workspace test sweep
   - `T2_enriched_tools` — Stage-1 semantic queries and snippet patch exposed as
     individual JSON tool turns
-  - `T4_keel_repl` — metered persistent REPL session composing the 12
+  - `T4_keel_repl` — metered Python REPL prototype composing the P0 12
     primitives inside multi-file `OverlayTx` transactions
+  - `T5_keelc_mcp_native` — built-in `keelc mcp --line-json` daemon executing
+    metered TypeScript cells over the 7-facade / 34-primitive Stage-1 HIR
+    `AnalyzerArena` overlay and single-link multi-file `keelc test`
 - Workflows (each scored by both public package tests and a hidden holdout
   `.keel` test oracle):
   - `W1_local_fee_tweak` — boundary condition patch inside a 50+ line tiered

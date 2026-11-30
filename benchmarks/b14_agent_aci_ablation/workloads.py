@@ -1,4 +1,4 @@
-"""Deterministic multi-package enterprise workload & 4-arm ACI ablation runner for Suite B14."""
+"""Deterministic multi-package enterprise workload & 5-arm ACI ablation runner for Suite B14."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from typing import Any, Callable
 from repl_engine import (
     KeelReplEngine,
     KeelReplSession,
+    NativeMcpReplSession,
     TIER0_OVERVIEW,
     ensure_exec_tmpdir,
 )
@@ -36,6 +37,7 @@ SCHEMA_TOKENS_PER_TURN = {
     "T1_serena_classic": 980,
     "T2_enriched_tools": 1080,
     "T4_keel_repl": max(110, math.ceil(len(TIER0_OVERVIEW.encode("utf-8")) / 4) + 45),
+    "T5_keelc_mcp_native": max(110, math.ceil(len(TIER0_OVERVIEW.encode("utf-8")) / 4) + 45),
 }
 
 
@@ -687,7 +689,7 @@ def _run_w1(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_skipped_files = res["tests"]["skippedFiles"]
         rec.public_tests_ok = res["tests"]["ok"]
         rec.record_turn("patch_symbol(compute_platform_fee, '> 50000', '>= 50000')", json.dumps(res))
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         c1 = 'k.sym.slice("compute_platform_fee")["body"]'
@@ -704,6 +706,22 @@ def _run_w1(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
         rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
         rec.public_tests_ok = parsed["tests"]["ok"]
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            c1 = 'return k.sym.slice("compute_platform_fee").body;'
+            r1 = sess.eval_cell(c1)
+            rec.record_turn(c1, r1)
+            c2 = (
+                'const tx = k.tx.begin("w1_native");\n'
+                'tx.patch("compute_platform_fee", "else if cents > 50000 {", "else if cents >= 50000 {");\n'
+                'return tx.commit({ runAffectedTests: true });'
+            )
+            r2 = sess.eval_cell(c2)
+            rec.record_turn(c2, r2)
+            parsed = json.loads(r2)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W1
 
 
@@ -753,7 +771,7 @@ def _run_w2(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_skipped_files = res["tests"]["skippedFiles"]
         rec.public_tests_ok = res["tests"]["ok"]
         rec.record_turn("patch_symbol(quote_merchant_payout)", json.dumps(res))
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         c1 = 'k.sym.slice("quote_merchant_payout")'
@@ -769,6 +787,21 @@ def _run_w2(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
         rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
         rec.public_tests_ok = parsed["tests"]["ok"]
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            c1 = 'return k.sym.slice("quote_merchant_payout");'
+            rec.record_turn(c1, sess.eval_cell(c1))
+            c2 = (
+                'const tx = k.tx.begin("w2_native");\n'
+                'tx.patch("quote_merchant_payout", "- fee - rebate - rebate", "- fee - rebate");\n'
+                'return tx.commit({ runAffectedTests: true });'
+            )
+            r2 = sess.eval_cell(c2)
+            rec.record_turn(c2, r2)
+            parsed = json.loads(r2)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W2
 
 
@@ -868,12 +901,44 @@ def _run_w3(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_skipped_files = tests_res["skippedFiles"]
         rec.public_tests_ok = tests_res["ok"]
         rec.record_turn("test_affected([OrderStatus, ...])", json.dumps(tests_res))
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         c1 = 'k.hir.refs("OrderStatus", {"access": ["mutate", "wildcard_match"]})'
         rec.record_turn(c1, sess.eval_cell(c1))
         _apply_w3_edits_via_repl(sess, rec)
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            c1 = (
+                'const tx = k.tx.begin("w3_native");\n'
+                'const plan = k.refactor.addEnumVariant(tx, "OrderStatus", "Disputed");\n'
+                'return { mutateRefs: k.hir.refs("OrderStatus", { access: ["mutate"] }), plan: plan };'
+            )
+            rec.record_turn(c1, sess.eval_cell(c1, max_chars=16_000))
+            c2 = """
+tx.patch("transition_order_state", "else {\n        ord.status = OrderStatus.Failed", "else if outcome_code == 2 {\n        ord.status = OrderStatus.Disputed\n    } else {\n        ord.status = OrderStatus.Failed");
+tx.patch("should_issue_invoice", "OrderStatus.Failed => false,", "OrderStatus.Failed => false,\n        OrderStatus.Disputed => false,");
+tx.patch("reserve_hold_bps", "OrderStatus.Pending => 500,", "OrderStatus.Pending => 500,\n        OrderStatus.Disputed => 5000,");
+const chk = tx.check();
+for (const d of chk.newDiagnostics) {
+  for (const s of k.sym.outline(d.file)) {
+    if (s.line <= d.line && d.line <= s.endLine) {
+      if (s.qualifiedName.includes("_is_terminal")) {
+        tx.patch(s.qualifiedName, "OrderStatus.Paid => false,", "OrderStatus.Paid => false,\n        OrderStatus.Disputed => false,");
+      } else if (s.qualifiedName.includes("_weight")) {
+        tx.patch(s.qualifiedName, "OrderStatus.Failed => 0,", "OrderStatus.Failed => 0,\n        OrderStatus.Disputed => 1,");
+      }
+    }
+  }
+}
+return tx.commit({ runAffectedTests: true });
+""".strip()
+            r2 = sess.eval_cell(c2, max_chars=16_000)
+            rec.record_turn(c2, r2)
+            parsed = json.loads(r2)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W3
 
 
@@ -910,7 +975,7 @@ def _run_w4(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_skipped_files = res["tests"]["skippedFiles"]
         rec.public_tests_ok = res["tests"]["ok"]
         rec.record_turn("patch_symbol(run_nightly_reconcile)", json.dumps(res))
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         c1 = '[s for s in k.sym.outline("ledger_repo") if s["name"] == "book_net_settlement"]'
@@ -927,6 +992,22 @@ def _run_w4(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
         rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
         rec.public_tests_ok = parsed["tests"]["ok"]
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            c1 = 'return k.hir.contextChain("TENANT");'
+            rec.record_turn(c1, sess.eval_cell(c1))
+            c2 = (
+                'const tx = k.tx.begin("w4_native");\n'
+                'tx.patch("run_nightly_reconcile", "let _unused = tenant_id\n    let _id = ord.id\n    return 0", '
+                '"return with (TENANT: TenantCtx { tenant_id: tenant_id, region: 1 }) {\n        book_net_settlement(ord)\n    }");\n'
+                'return tx.commit({ runAffectedTests: true });'
+            )
+            r2 = sess.eval_cell(c2)
+            rec.record_turn(c2, r2)
+            parsed = json.loads(r2)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W4
 
 
@@ -964,7 +1045,7 @@ def _run_w5(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
                 call_expr[:-1] + ", order_id * 10 + 1)",
             )
         rec.run_all_workspace_tests()
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         cell1 = """
@@ -989,6 +1070,36 @@ tx.commit({"runAffectedTests": True})
         rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
         rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
         rec.public_tests_ok = parsed["tests"]["ok"]
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            cell = """
+const tx = k.tx.begin("w5_native");
+k.refactor.updateSignature(
+  tx,
+  "PaymentChannel.refund",
+  { addParam: { name: "idem_key", type: "i64", defaultArg: "1" } }
+);
+for (const imp of k.hir.impls("PaymentChannel")) {
+  const mSym = imp.methods[0].qualifiedName;
+  tx.patch(
+    mSym,
+    "if order_id <= 0 || cents <= 0 {",
+    "if idem_key <= 0 {\n            return Err(409)\n        }\n        if order_id <= 0 || cents <= 0 {"
+  );
+}
+tx.patch(
+  "dispatch_all_channel_refunds",
+  "let r1 = try s.refund(order_id, cents, 1)\n    let r2 = try a.refund(order_id, cents, 1)\n    let r3 = try w.refund(order_id, cents, 1)\n    let r4 = try p.refund(order_id, cents, 1)",
+  "let r1 = try s.refund(order_id, cents, order_id * 10 + 1)\n    let r2 = try a.refund(order_id, cents, order_id * 10 + 1)\n    let r3 = try w.refund(order_id, cents, order_id * 10 + 1)\n    let r4 = try p.refund(order_id, cents, order_id * 10 + 1)"
+);
+return tx.commit({ runAffectedTests: true });
+""".strip()
+            r = sess.eval_cell(cell, max_chars=8_000)
+            rec.record_turn(cell, r)
+            parsed = json.loads(r)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W5
 
 
@@ -1016,7 +1127,7 @@ def _run_w6(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
             rec.tests_executed_files = len(res["tests"]["selectedFiles"])
             rec.tests_skipped_files = res["tests"]["skippedFiles"]
             rec.public_tests_ok = res["tests"]["ok"]
-    else:
+    elif arm == "T4_keel_repl":
         eng = KeelReplEngine(keelc, ws)
         sess = KeelReplSession(eng)
         cell = (
@@ -1030,6 +1141,19 @@ def _run_w6(arm: str, keelc: Path, ws: Path) -> tuple[TranscriptRecorder, str]:
         rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
         rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
         rec.public_tests_ok = parsed["tests"]["ok"]
+    else:
+        with NativeMcpReplSession(keelc, ws) as sess:
+            cell = (
+                'const tx = k.tx.begin("w6_native");\n'
+                'k.refactor.rename(tx, "calc_vip_rebate", "compute_tier_rebate");\n'
+                'return tx.commit({ runAffectedTests: true });'
+            )
+            r = sess.eval_cell(cell, max_chars=8_000)
+            rec.record_turn(cell, r)
+            parsed = json.loads(r)
+            rec.tests_executed_files = len(parsed["tests"]["selectedFiles"])
+            rec.tests_skipped_files = parsed["tests"]["skippedFiles"]
+            rec.public_tests_ok = parsed["tests"]["ok"]
     return rec, ORACLE_W6
 
 
@@ -1047,6 +1171,7 @@ ARMS: tuple[str, ...] = (
     "T1_serena_classic",
     "T2_enriched_tools",
     "T4_keel_repl",
+    "T5_keelc_mcp_native",
 )
 
 

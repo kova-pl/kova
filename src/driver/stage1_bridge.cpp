@@ -243,6 +243,8 @@ keel::driver::Stage1Reference reference(const Json& value) {
     result.target_name = value.at("target_name").text();
     result.target_kind = value.at("target_kind").text();
     result.type = value.at("type").text();
+    result.access_kind = value.at("access_kind").text();
+    result.enclosing_symbol = value.at("enclosing_symbol").text();
     return result;
 }
 
@@ -341,6 +343,43 @@ void parse_body_facts(const Json& root, keel::driver::Stage1Snapshot& snapshot, 
                 body_field<bool>(site, "in_loop"), body_field<bool>(site, "managed")});
         }
         snapshot.inferred_effects.push_back(std::move(facts));
+    }
+    if (!snapshot.has_body_facts) {
+        const auto& partial = root.at("partial_body_facts");
+        if (std::holds_alternative<Json::Object>(partial.value)) {
+            snapshot.has_partial_body_facts = true;
+            for (const auto& item : partial.at("call_graph").items()) {
+                snapshot.partial_call_graph.push_back({item.at("caller").text(), item.at("callee").text(),
+                    item.at("kind").text(), item.at("line").number<int>().value_or(0)});
+            }
+            for (const auto& item : partial.at("context_uses").items()) {
+                snapshot.partial_context_uses.push_back({item.at("function").text(), item.at("slot").text(),
+                    item.at("operation").text(), item.at("manager").text()});
+            }
+            const auto& pmgr = partial.at("mgr_graph");
+            for (const auto& item : pmgr.at("nodes").items()) {
+                snapshot.partial_mgr_graph.nodes.push_back({item.at("id").text(), item.at("function").text(),
+                    item.at("kind").text(), item.at("name").text()});
+            }
+            for (const auto& item : pmgr.at("edges").items()) {
+                snapshot.partial_mgr_graph.edges.push_back({item.at("from").text(), item.at("to").text(),
+                    item.at("function").text(), item.at("kind").text(), item.at("field").text()});
+            }
+            for (const auto& item : partial.at("inferred_effects").items()) {
+                keel::driver::Stage1Effects facts;
+                facts.function = item.at("function").text();
+                facts.may_allocate = item.at("may_allocate").flag();
+                facts.may_suspend = item.at("may_suspend").flag();
+                facts.has_side_effects = item.at("has_side_effects").flag();
+                facts.evacuates = item.at("may_evacuate").flag();
+                facts.may_cold_err = item.at("may_cold_err").flag();
+                for (const auto& site : item.at("allocations").items()) {
+                    facts.allocations.push_back({site.at("line").number<int>().value_or(0), site.at("kind").text(),
+                        site.at("in_loop").flag(), site.at("managed").flag()});
+                }
+                snapshot.partial_inferred_effects.push_back(std::move(facts));
+            }
+        }
     }
     for (const auto key : {"call_graph", "context_uses", "mgr_graph", "inferred_effects"})
         snapshot.body_json_fields += ",\"" + std::string(key) + "\":" + std::string(root.at(key).source);

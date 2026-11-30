@@ -84,6 +84,8 @@ struct Stage1Reference {
     std::string target_name;
     std::string target_kind;
     std::string type;
+    std::string access_kind;
+    std::string enclosing_symbol;
 };
 
 struct Stage1Diagnostic {
@@ -183,10 +185,15 @@ struct Stage1Snapshot {
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
     bool has_body_facts = false;
+    bool has_partial_body_facts = false;
     std::vector<Stage1Call> call_graph;
     std::vector<Stage1ContextUse> context_uses;
     Stage1ManagerGraph mgr_graph;
     std::vector<Stage1Effects> inferred_effects;
+    std::vector<Stage1Call> partial_call_graph;
+    std::vector<Stage1ContextUse> partial_context_uses;
+    Stage1ManagerGraph partial_mgr_graph;
+    std::vector<Stage1Effects> partial_inferred_effects;
     // Retain the complete sidecar records for consumers that forward JSON.
     std::string body_json_fields;
 };

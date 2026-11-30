@@ -10,6 +10,7 @@
 #include "fmt_tool.hpp"
 #include "lint_tool.hpp"
 #include "lsp.hpp"
+#include "mcp_tool.hpp"
 #include "native_build.hpp"
 #include "tool_dispatch.hpp"
 
@@ -410,6 +411,8 @@ bool validate_obs_anchors(std::string_view mode) {
 }
 int run_bench(const Options& opts, const std::string& compiler);
 int run_profile(const Options& opts, const std::string& compiler);
+int run_mcp_cli(int argc, char** argv);
+int run_multi_file_test_plain(int argc, char** argv);
 int run_test_json(int argc, char** argv);
 bool set_process_env(const char* key, const char* value);
 #if !KEEL_HOST_ONLY
@@ -985,6 +988,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
     if (sub == "wasm") return run_wasm_cli(argc, argv);
     if (sub == "obs") return run_obs_cli(argc, argv);
+    if (sub == "mcp") return run_mcp_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
 #if !KEEL_HOST_ONLY
     if ((sub == "run" || sub == "test") && has_probe_option(argc, argv)) {
@@ -1016,14 +1020,21 @@ int run_cli(int argc, char** argv) {
 #endif
     if (sub == "test") {
         bool doc_test = false;
+        std::size_t pos_inputs = 0;
         for (int i = 2; i < argc; ++i) {
             const std::string_view argument = argv[i] ? argv[i] : "";
             if (argument == "--") break;
             if (argument == "--json") return run_test_json(argc, argv);
             if (argument == "--doc") doc_test = true;
+            if (argument == "-o" || argument == "--format" || argument == "--global-cache-dir" || argument == "--probe") {
+                ++i;
+            } else if (!argument.empty() && argument.front() != '-') {
+                ++pos_inputs;
+            }
         }
         if (doc_test)
             return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
+        if (pos_inputs > 1) return run_multi_file_test_plain(argc, argv);
     }
     if (sub == "check" && has_cli_option(argc, argv, "--ci-governance"))
         return run_ci_governance_cli(argc, argv, has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : wasm_stage1_compiler());
@@ -2695,6 +2706,8 @@ public:
 private:
     void restore() {
         if (saved_ < 0) return;
+        std::cout.flush();
+        std::fflush(stdout);
 #if defined(_WIN32)
         _dup2(saved_, _fileno(stdout));
         SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
@@ -2783,6 +2796,185 @@ void write_json_strings(std::ostream& out, const auto& values) {
     out << ']';
 }
 
+struct BatchTestHarnessGuard {
+    fs::path path;
+    ~BatchTestHarnessGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    }
+};
+
+std::optional<fs::path> try_create_batch_test_harness(const std::vector<std::string>& inputs) {
+    if (inputs.size() < 2) return std::nullopt;
+    fs::path common_dir;
+    std::vector<std::string> stems;
+    std::set<std::string> seen_stems;
+    for (const auto& raw : inputs) {
+        std::error_code ec;
+        const auto resolved = fs::weakly_canonical(fs::absolute(raw, ec), ec);
+        if (ec || !fs::is_regular_file(resolved, ec) || resolved.extension() != ".keel")
+            return std::nullopt;
+        if (common_dir.empty()) common_dir = resolved.parent_path();
+        else if (resolved.parent_path() != common_dir) return std::nullopt;
+        const auto stem = resolved.stem().string();
+        if (stem.empty()) return std::nullopt;
+        if (seen_stems.insert(stem).second) stems.push_back(stem);
+    }
+    static std::atomic<uint64_t> seq{0};
+    const auto nonce = std::to_string(static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count())) + "_" + std::to_string(++seq);
+    const auto harness = common_dir / ("_keel_batch_test_" + nonce + ".keel");
+    std::ofstream out(harness, std::ios::binary);
+    if (!out) return std::nullopt;
+    out << "package keel_batch_test_harness\n";
+    for (const auto& stem : stems) out << "import " << stem << "\n";
+    out.close();
+    if (!out) {
+        std::error_code ec;
+        fs::remove(harness, ec);
+        return std::nullopt;
+    }
+    return harness;
+}
+
+int run_mcp_cli(int argc, char** argv) {
+    fs::path workspace = fs::current_path();
+    std::string entry_rel = "src/main.keel";
+    bool line_json = false;
+    std::optional<std::string> one_shot_eval;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i] ? argv[i] : "";
+        if (arg == "--line-json") {
+            line_json = true;
+        } else if (arg == "--workspace" && i + 1 < argc) {
+            workspace = argv[++i];
+        } else if (arg.starts_with("--workspace=")) {
+            workspace = arg.substr(12);
+        } else if (arg == "--entry" && i + 1 < argc) {
+            entry_rel = argv[++i];
+        } else if (arg.starts_with("--entry=")) {
+            entry_rel = std::string(arg.substr(8));
+        } else if (arg == "--eval" && i + 1 < argc) {
+            one_shot_eval = std::string(argv[++i]);
+        } else if (arg.starts_with("--eval=")) {
+            one_shot_eval = std::string(arg.substr(7));
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: keelc mcp [--workspace <dir>] [--entry <rel_path>] [--line-json] [--eval '<ts_code>']\n";
+            return 0;
+        } else {
+            std::cerr << "keelc mcp: unknown option '" << arg << "'\n";
+            return 2;
+        }
+    }
+
+    const auto exe = dispatch_executable_path(argc, argv);
+    repl::BatchTestRunnerFn runner{[exe](const std::vector<std::string>& files,
+                                         const std::vector<std::string>& extra_flags,
+                                         std::string& json_stdout) -> int {
+        ScratchDirectory scratch(fs::temp_directory_path(), "keel-mcp-test-");
+        const auto out_path = (scratch.path / "test_json.out").string();
+        std::vector<std::string> args{"mcp_dummy", "test"};
+        args.insert(args.end(), files.begin(), files.end());
+        args.insert(args.end(), extra_flags.begin(), extra_flags.end());
+        args.emplace_back("--json");
+        std::vector<char*> c_argv;
+        c_argv.push_back(const_cast<char*>(exe.c_str()));
+        for (std::size_t k = 1; k < args.size(); ++k) c_argv.push_back(args[k].data());
+        const auto err_path = (scratch.path / "test_stderr.out").string();
+        int rc = 1;
+        {
+            RedirectStdout redir(out_path.c_str());
+            std::cerr.flush();
+            std::fflush(stderr);
+#if !defined(_WIN32)
+            const int saved_err = ::dup(STDERR_FILENO);
+            if (FILE* ef = std::fopen(err_path.c_str(), "wb")) {
+                (void)::dup2(fileno(ef), STDERR_FILENO);
+                std::fclose(ef);
+            }
+#endif
+            rc = run_test_json(static_cast<int>(c_argv.size()), c_argv.data());
+            std::cerr.flush();
+            std::fflush(stderr);
+#if !defined(_WIN32)
+            if (saved_err >= 0) {
+                (void)::dup2(saved_err, STDERR_FILENO);
+                ::close(saved_err);
+            }
+#endif
+        }
+        std::ifstream in(out_path, std::ios::binary);
+        json_stdout.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return rc;
+    }};
+
+    try {
+        repl::McpReplServer server(std::cin, std::cout, std::move(workspace), std::move(entry_rel),
+                                   std::move(runner), line_json);
+        if (one_shot_eval) {
+            std::cout << server.eval_once(*one_shot_eval, 50000, 65536) << '\n';
+            return 0;
+        }
+        return server.run();
+    } catch (const std::exception& err) {
+        std::cerr << "keelc mcp failed: " << err.what() << '\n';
+        return 1;
+    }
+}
+
+
+int run_multi_file_test_plain(int argc, char** argv) {
+    std::vector<std::string> inputs;
+    std::vector<std::string> flags;
+    bool after_sep = false;
+    std::vector<std::string> passthrough;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i] ? argv[i] : "";
+        if (after_sep) {
+            passthrough.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--") {
+            after_sep = true;
+            continue;
+        }
+        if (arg == "-o" || arg == "--format" || arg == "--global-cache-dir" || arg == "--probe") {
+            flags.emplace_back(arg);
+            if (i + 1 < argc) flags.emplace_back(argv[++i]);
+        } else if (!arg.empty() && arg.front() == '-') {
+            flags.emplace_back(arg);
+        } else if (!arg.empty()) {
+            inputs.emplace_back(arg);
+        }
+    }
+    const auto exe = dispatch_executable_path(argc, argv);
+    if (auto harness = try_create_batch_test_harness(inputs)) {
+        BatchTestHarnessGuard guard{*harness};
+        std::vector<std::string> forwarded{"test", harness->string()};
+        forwarded.insert(forwarded.end(), flags.begin(), flags.end());
+        if (after_sep) {
+            forwarded.emplace_back("--");
+            forwarded.insert(forwarded.end(), passthrough.begin(), passthrough.end());
+        }
+        return run_child(exe, forwarded);
+    }
+    int overall = 0;
+    for (const auto& input : inputs) {
+        std::vector<std::string> forwarded{"test", input};
+        forwarded.insert(forwarded.end(), flags.begin(), flags.end());
+        if (after_sep) {
+            forwarded.emplace_back("--");
+            forwarded.insert(forwarded.end(), passthrough.begin(), passthrough.end());
+        }
+        const int rc = run_child(exe, forwarded);
+        if (rc != 0 && overall == 0) overall = rc;
+    }
+    return overall;
+}
+
 int run_test_json(int argc, char** argv) {
     using doc_detail::json_quote;
     const auto now_ns = [] {
@@ -2802,20 +2994,57 @@ int run_test_json(int argc, char** argv) {
         const auto stdout_path = (scratch.path / "stdout").string();
         const auto ids_path = (scratch.path / "build-ids").string();
         const auto evidence_path = (scratch.path / "evidence.jsonl").string();
-        std::vector<std::string> forwarded{"test"};
+        std::vector<std::string> inputs;
+        std::vector<std::string> other_flags;
+        std::vector<std::string> passthrough;
         bool options = true;
         for (int i = 2; i < argc; ++i) {
-            const std::string_view arg = argv[i];
-            if (arg == "--") options = false;
-            if (!options || arg != "--json") forwarded.emplace_back(arg);
+            const std::string_view arg = argv[i] ? argv[i] : "";
+            if (!options) {
+                passthrough.emplace_back(arg);
+                continue;
+            }
+            if (arg == "--") {
+                options = false;
+                continue;
+            }
+            if (arg == "--json") continue;
+            if (arg == "-o" || arg == "--format" || arg == "--global-cache-dir" || arg == "--probe") {
+                other_flags.emplace_back(arg);
+                if (i + 1 < argc) other_flags.emplace_back(argv[++i]);
+            } else if (!arg.empty() && arg.front() == '-') {
+                other_flags.emplace_back(arg);
+            } else if (!arg.empty()) {
+                inputs.emplace_back(arg);
+            }
         }
+        BatchTestHarnessGuard batch_guard;
+        std::vector<std::string> targets_to_run = inputs;
+        if (inputs.size() >= 2) {
+            if (auto harness = try_create_batch_test_harness(inputs)) {
+                batch_guard.path = *harness;
+                targets_to_run = {harness->string()};
+            }
+        }
+        if (targets_to_run.empty()) targets_to_run.emplace_back("");
         ScopedEnvironment env;
         env.set("KEEL_TEST_CAPTURE_IDS", ids_path.c_str());
         env.set("KEEL_TEST_JSON", "1");
         env.set("KEEL_TEST_EVIDENCE_OUT", evidence_path.c_str());
         {
             RedirectStdout redirect(stdout_path.c_str());
-            status = run_child(dispatch_executable_path(argc, argv), forwarded);
+            status = 0;
+            for (const auto& target_item : targets_to_run) {
+                std::vector<std::string> forwarded{"test"};
+                if (!target_item.empty()) forwarded.push_back(target_item);
+                forwarded.insert(forwarded.end(), other_flags.begin(), other_flags.end());
+                if (!options) {
+                    forwarded.emplace_back("--");
+                    forwarded.insert(forwarded.end(), passthrough.begin(), passthrough.end());
+                }
+                const int sub_rc = run_child(dispatch_executable_path(argc, argv), forwarded);
+                if (sub_rc != 0 && status == 0) status = sub_rc;
+            }
         }
         std::ifstream ids(ids_path);
         for (std::string id; std::getline(ids, id);) build_ids.insert(std::move(id));

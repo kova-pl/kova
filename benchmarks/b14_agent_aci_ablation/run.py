@@ -250,6 +250,7 @@ def execution_report(
     t1 = by_arm["T1_serena_classic"]
     t2 = by_arm["T2_enriched_tools"]
     t4 = by_arm["T4_keel_repl"]
+    t5 = by_arm.get("T5_keelc_mcp_native")
 
     # Sanity & semantic assertions verified by the suite.
     require(
@@ -268,6 +269,15 @@ def execution_report(
         t1["holdout_oracle_pass_count"] < t4["holdout_oracle_pass_count"],
         "expected classic LSP arm T1 to miss hidden semantic hazards caught by T4",
     )
+    if t5 is not None:
+        require(
+            t5["holdout_oracle_pass_count"] == len(WORKFLOWS),
+            f"T5_keelc_mcp_native failed holdout oracle: {t5['holdout_oracle_pass_count']}/{len(WORKFLOWS)}",
+        )
+        require(
+            t5["total_broken_disk_states"] == 0,
+            f"T5_keelc_mcp_native leaked broken disk states: {t5['total_broken_disk_states']}",
+        )
 
     provenance = {
         "git_head_sha": git_value("rev-parse", "HEAD"),
@@ -308,6 +318,28 @@ def execution_report(
             * 100.0,
             2,
         ),
+        **(
+            {
+                "t5_vs_t0_token_reduction_pct": round(
+                    (1.0 - t5["total_tokens"] / max(1, t0["total_tokens"])) * 100.0, 2
+                ),
+                "t5_vs_t0_turn_reduction_pct": round(
+                    (1.0 - t5["total_turns"] / max(1, t0["total_turns"])) * 100.0, 2
+                ),
+                "t5_vs_t0_wall_speedup_x": round(
+                    float(t0["total_wall_ms"]["median"])
+                    / max(0.01, float(t5["total_wall_ms"]["median"])),
+                    2,
+                ),
+                "t5_vs_t4_wall_speedup_x": round(
+                    float(t4["total_wall_ms"]["median"])
+                    / max(0.01, float(t5["total_wall_ms"]["median"])),
+                    2,
+                ),
+            }
+            if t5 is not None
+            else {}
+        ),
     }
 
     return {
@@ -341,6 +373,8 @@ def execution_report(
         "verification": {
             "t4_all_holdout_oracles_passed": t4["holdout_oracle_pass_count"] == len(WORKFLOWS),
             "t4_zero_broken_disk_states": t4["total_broken_disk_states"] == 0,
+            "t5_all_holdout_oracles_passed": (t5["holdout_oracle_pass_count"] == len(WORKFLOWS)) if t5 is not None else True,
+            "t5_zero_broken_disk_states": (t5["total_broken_disk_states"] == 0) if t5 is not None else True,
             "token_counts_deterministic": True,
         },
     }
@@ -397,6 +431,15 @@ def render_markdown(report: dict[str, Any], json_sha256: str) -> str:
         f"- Turn reduction vs `T0_cli_grep_edit`: `{comp['t4_vs_t0_turn_reduction_pct']}%`",
         f"- Wall-clock speedup vs `T0_cli_grep_edit`: `{comp['t4_vs_t0_wall_speedup_x']}x`",
         f"- Selective test file skip rate (`k.verify.testAffected`): `{comp['t4_selective_test_skip_pct']}%`",
+        *(
+            [
+                f"- Native `T5_keelc_mcp_native` token reduction vs `T0_cli_grep_edit`: `{comp['t5_vs_t0_token_reduction_pct']}%`",
+                f"- Native `T5_keelc_mcp_native` wall-clock speedup vs `T0_cli_grep_edit`: `{comp['t5_vs_t0_wall_speedup_x']}x`",
+                f"- Native `T5_keelc_mcp_native` wall-clock speedup vs `T4_keel_repl`: `{comp['t5_vs_t4_wall_speedup_x']}x`",
+            ]
+            if "t5_vs_t0_wall_speedup_x" in comp
+            else []
+        ),
         "",
         "## Provenance",
         "",

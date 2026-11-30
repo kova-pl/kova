@@ -1049,3 +1049,7 @@ add_test(NAME keelc_stackless_coro_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
 set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
+
+add_test(NAME keelc_mcp_repl_tests
+         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mcp_repl.py" "${_keel_public_exe}")
+set_tests_properties(keelc_mcp_repl_tests PROPERTIES TIMEOUT 180)
