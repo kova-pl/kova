@@ -1,0 +1,391 @@
+package tests.std_units.regex
+
+import std.regex.{Match, RegexErr, RxRegex}
+import std.text.{repeat}
+
+fn compile_expected(pattern: String) -> Option[RxRegex] {
+    match RxRegex.compile(pattern) {
+        Ok(rx) => { return Some(rx) },
+        Err(_) => {
+            assert_msg(false, "failed to compile regex " ++ pattern)
+            return None
+        },
+    }
+}
+
+fn assert_span(found: Option[Match], start: i64, end: i64, text: String) {
+    match found {
+        Some(value) => {
+            assert_msg(value.start == start, f"expected start {start}, got {value.start}")
+            assert_msg(value.end == end, f"expected end {end}, got {value.end}")
+            assert_msg(value.text == text, f"expected match [{text}], got [{value.text}]")
+        },
+        None => assert_msg(false, f"expected match [{text}] at {start}..{end}"),
+    }
+}
+
+fn assert_absent(found: Option[Match]) {
+    match found {
+        Some(value) => assert_msg(
+            false,
+            f"unexpected match [{value.text}] at {value.start}..{value.end}",
+        ),
+        None => {},
+    }
+}
+
+fn assert_rejected(pattern: String, expected: RegexErr) {
+    match RxRegex.compile(pattern) {
+        Ok(rx) => {
+            rx.destroy()
+            assert_msg(false, "unexpectedly compiled " ++ pattern)
+        },
+        Err(error) => assert_msg(error == expected, "wrong regex error for " ++ pattern),
+    }
+}
+
+test "literal search reports the first match and handles misses" {
+    let rx = compile_expected("keel") orelse { return }
+    defer rx.destroy()
+
+    assert(rx.is_match("a keel and a keel"))
+    assert(!rx.is_match("KEEL"))
+    assert(!rx.is_match(""))
+    assert_span(rx.find("a keel and a keel"), 2, 6, "keel")
+    assert_absent(rx.find("no match"))
+    assert_absent(rx.find(""))
+}
+
+test "find_all skips overlaps while find_at can start inside an earlier match" {
+    let rx = compile_expected("aba") orelse { return }
+    defer rx.destroy()
+
+    let hits = rx.find_all("ababa aba")
+    defer hits.destroy()
+    assert_eq(hits.len(), 2)
+    assert_span(hits.get(0), 0, 3, "aba")
+    assert_span(hits.get(1), 6, 9, "aba")
+    assert_span(rx.find_at("ababa aba", 1), 2, 5, "aba")
+    assert_span(rx.find_at("ababa aba", 3), 6, 9, "aba")
+    assert_span(rx.find_at("ababa aba", -4), 0, 3, "aba")
+    assert_absent(rx.find_at("ababa aba", 9))
+    assert_absent(rx.find_at("ababa aba", 20))
+}
+
+test "anchors use absolute input boundaries during offset searches" {
+    let rx = compile_expected("^ab|ab$") orelse { return }
+    defer rx.destroy()
+
+    let hits = rx.find_all("ab ab ab")
+    defer hits.destroy()
+    assert_eq(hits.len(), 2)
+    assert_span(hits.get(0), 0, 2, "ab")
+    assert_span(hits.get(1), 6, 8, "ab")
+    assert_span(rx.find_at("ab ab ab", 1), 6, 8, "ab")
+    assert_absent(rx.find_at("xxabxx", 2))
+    assert_absent(rx.find("x\nab\nx"))
+    assert_absent(rx.find("xab\n"))
+}
+
+test "end anchors can match once at a clamped offset and on empty input" {
+    let rx = compile_expected("$") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find_at("é", 99), 2, 2, "")
+    assert_span(rx.find(""), 0, 0, "")
+    let hits = rx.find_all("é")
+    defer hits.destroy()
+    assert_eq(hits.len(), 1)
+    assert_span(hits.get(0), 2, 2, "")
+}
+
+test "alternatives prefer the left branch at the same start" {
+    let rx = compile_expected("a|ab|cd") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("zab"), 1, 2, "a")
+    assert_span(rx.find("zcd"), 1, 3, "cd")
+}
+
+test "an earlier start can win after a later candidate has matched" {
+    let rx = compile_expected("a.*c|b") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("axxbxxc!"), 0, 7, "axxbxxc")
+    assert_span(rx.find("axxbxx!"), 3, 4, "b")
+}
+
+test "greedy repeated groups leave enough input for a required suffix" {
+    let rx = compile_expected("(?:ab|a)+ab") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("!ababab?"), 1, 7, "ababab")
+    assert_span(rx.find("!aab?"), 1, 4, "aab")
+    assert_absent(rx.find("!ab?"))
+}
+
+test "star plus and question mark admit their minimum lengths" {
+    let rx = compile_expected("^a*b+c?$") orelse { return }
+    defer rx.destroy()
+
+    assert(rx.is_match("b"))
+    assert(rx.is_match("aabbb"))
+    assert(rx.is_match("aabbbc"))
+    assert(!rx.is_match(""))
+    assert(!rx.is_match("aac"))
+    assert(!rx.is_match("bbcc"))
+}
+
+test "counted quantifiers enforce exact ranged and open bounds" {
+    let rx = compile_expected("^a{2}b{1,3}c{2,}d{0}$") orelse { return }
+    defer rx.destroy()
+
+    assert(rx.is_match("aabcc"))
+    assert(rx.is_match("aabbbcccc"))
+    assert(!rx.is_match("abcc"))
+    assert(!rx.is_match("aaabcc"))
+    assert(!rx.is_match("aacc"))
+    assert(!rx.is_match("aabbbbcc"))
+    assert(!rx.is_match("aabc"))
+    assert(!rx.is_match("aabccd"))
+}
+
+test "class ranges negation and escaped delimiters match whole input" {
+    let rx = compile_expected("^[A-Cx-z\\d_-]+[^0-9]\\]$") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("ACxz09_--!]"), 0, 11, "ACxz09_--!]")
+    assert(rx.is_match("Aé]"))
+    assert(!rx.is_match("D!]"))
+    assert(!rx.is_match("A0]"))
+    assert(!rx.is_match("A!"))
+
+    let punctuation = compile_expected("^[\\-\\]]+$") orelse { return }
+    defer punctuation.destroy()
+    assert(punctuation.is_match("-]]-"))
+    assert(!punctuation.is_match("["))
+}
+
+test "shorthand escapes use ASCII classes and their complements" {
+    let rx = compile_expected("^\\d\\w\\s\\D\\W\\S$") orelse { return }
+    defer rx.destroy()
+
+    assert(rx.is_match("0_ é💡x"))
+    let nonbreaking_space = " " // U+00A0
+    assert(rx.is_match("9Z\t٣é" ++ nonbreaking_space))
+    assert(!rx.is_match("٣_ é💡x"))
+    assert(!rx.is_match("0é é💡x"))
+    assert(!rx.is_match("0_" ++ nonbreaking_space ++ "é💡x"))
+    assert(!rx.is_match("0_ 1💡x"))
+    assert(!rx.is_match("0_ é_x"))
+    assert(!rx.is_match("0_ é💡 "))
+}
+
+test "escaped metacharacters and control characters match literally" {
+    let rx = compile_expected("^\\^\\.\\*\\+\\?\\|\\(\\)\\[\\]\\{\\}\\$\\-\\\\\\n\\r\\t$") orelse { return }
+    defer rx.destroy()
+
+    assert(rx.is_match("^.*+?|()[]{}$-\\\n\r\t"))
+    assert(!rx.is_match("^x*+?|()[]{}$-\\\n\r\t"))
+    assert(!rx.is_match("^.*+?|()[]{}$-\\\r\n\t"))
+}
+
+test "dot consumes a Unicode scalar and find_at rounds up byte offsets" {
+    let rx = compile_expected(".") orelse { return }
+    defer rx.destroy()
+
+    let text = "é猫💡\nx"
+    let hits = rx.find_all(text)
+    defer hits.destroy()
+    assert_eq(hits.len(), 4)
+    assert_span(hits.get(0), 0, 2, "é")
+    assert_span(hits.get(1), 2, 5, "猫")
+    assert_span(hits.get(2), 5, 9, "💡")
+    assert_span(hits.get(3), 10, 11, "x")
+    assert_span(rx.find_at(text, 1), 2, 5, "猫")
+    assert_span(rx.find_at(text, 4), 5, 9, "💡")
+    assert_span(rx.find_at(text, 6), 10, 11, "x")
+    assert_absent(rx.find_at("💡", 3))
+    assert_absent(rx.find("\n"))
+}
+
+test "Unicode literals and range endpoints are decoded as scalars" {
+    let rx = compile_expected("é[α-γ]💡") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("猫éβ💡!"), 3, 11, "éβ💡")
+    assert(rx.is_match("éα💡"))
+    assert(rx.is_match("éγ💡"))
+    assert(!rx.is_match("éδ💡"))
+    assert(!rx.is_match("éβ💡")) // e followed by U+0301
+}
+
+test "nullable matches advance by one scalar and stop at the end" {
+    let rx = compile_expected("a*") orelse { return }
+    defer rx.destroy()
+
+    let hits = rx.find_all("éaa猫")
+    defer hits.destroy()
+    assert_eq(hits.len(), 4)
+    assert_span(hits.get(0), 0, 0, "")
+    assert_span(hits.get(1), 2, 4, "aa")
+    assert_span(hits.get(2), 4, 4, "")
+    assert_span(hits.get(3), 7, 7, "")
+    let empty_hits = rx.find_all("")
+    defer empty_hits.destroy()
+    assert_eq(empty_hits.len(), 1)
+    assert_span(empty_hits.get(0), 0, 0, "")
+    assert_eq(rx.replace("éaa猫", "|"), "|éaa猫")
+    assert_eq(rx.replace_all("éaa猫", "|"), "|é||猫|")
+    assert_eq(rx.replace_all("", "|"), "|")
+}
+
+test "empty groups and alternatives can fall through to a suffix" {
+    let rx = compile_expected("^(|a)()b$") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find("b"), 0, 1, "b")
+    assert_span(rx.find("ab"), 0, 2, "ab")
+    assert_absent(rx.find("a"))
+    assert_absent(rx.find(""))
+}
+
+test "replace substitutes the first or all matches with literal text" {
+    let rx = compile_expected("\\d+") orelse { return }
+    defer rx.destroy()
+
+    assert_eq(rx.replace("猫12é34💡", "$1"), "猫$1é34💡")
+    assert_eq(rx.replace_all("猫12é34💡", "$1"), "猫$1é$1💡")
+    assert_eq(rx.replace_all("猫12é34💡", ""), "猫é💡")
+    assert_eq(rx.replace("猫", "x"), "猫")
+    assert_eq(rx.replace_all("猫", "x"), "猫")
+    assert_eq(rx.replace_all("", "x"), "")
+    let misses = rx.find_all("猫")
+    defer misses.destroy()
+    assert_eq(misses.len(), 0)
+}
+
+test "split preserves leading adjacent and trailing empty fields" {
+    let rx = compile_expected("[,;]") orelse { return }
+    defer rx.destroy()
+
+    let fields = rx.split(",猫;;é,")
+    defer fields.destroy()
+    assert_eq(fields.len(), 5)
+    assert_eq(fields.get(0), Some(""))
+    assert_eq(fields.get(1), Some("猫"))
+    assert_eq(fields.get(2), Some(""))
+    assert_eq(fields.get(3), Some("é"))
+    assert_eq(fields.get(4), Some(""))
+
+    let unsplit = rx.split("猫💡")
+    defer unsplit.destroy()
+    assert_eq(unsplit.len(), 1)
+    assert_eq(unsplit.get(0), Some("猫💡"))
+    let empty = rx.split("")
+    defer empty.destroy()
+    assert_eq(empty.len(), 1)
+    assert_eq(empty.get(0), Some(""))
+}
+
+test "zero-width splitting keeps Unicode scalars intact" {
+    let rx = compile_expected("()") orelse { return }
+    defer rx.destroy()
+
+    let fields = rx.split("é💡")
+    defer fields.destroy()
+    assert_eq(fields.len(), 4)
+    assert_eq(fields.get(0), Some(""))
+    assert_eq(fields.get(1), Some("é"))
+    assert_eq(fields.get(2), Some("💡"))
+    assert_eq(fields.get(3), Some(""))
+
+    let empty = rx.split("")
+    defer empty.destroy()
+    assert_eq(empty.len(), 2)
+    assert_eq(empty.get(0), Some(""))
+    assert_eq(empty.get(1), Some(""))
+}
+
+test "malformed groups and classes return their specific errors" {
+    assert_rejected("", RegexErr.EmptyPattern)
+    assert_rejected("(a", RegexErr.UnclosedGroup)
+    assert_rejected("(?:(a)", RegexErr.UnclosedGroup)
+    assert_rejected("(a))", RegexErr.UnmatchedParen)
+    assert_rejected(")", RegexErr.UnmatchedParen)
+    assert_rejected("[abc", RegexErr.UnclosedClass)
+    assert_rejected("[]", RegexErr.UnclosedClass)
+    assert_rejected("[^]", RegexErr.UnclosedClass)
+    assert_rejected("[z-a]", RegexErr.InvalidRange)
+    assert_rejected("[γ-α]", RegexErr.InvalidRange)
+    assert_rejected("[a-\\d]", RegexErr.InvalidRange)
+}
+
+test "unsupported and truncated escapes are rejected in and out of classes" {
+    assert_rejected("a\\", RegexErr.InvalidEscape)
+    assert_rejected("a\\q", RegexErr.InvalidEscape)
+    assert_rejected("[a\\q]", RegexErr.InvalidEscape)
+    assert_rejected("[a\\", RegexErr.InvalidEscape)
+    assert_rejected("\\é", RegexErr.InvalidEscape)
+    assert_rejected("(a)\\1", RegexErr.InvalidEscape)
+}
+
+test "malformed quantifiers and unsupported group prefixes are rejected" {
+    assert_rejected("*a", RegexErr.InvalidQuantifier)
+    assert_rejected("a++", RegexErr.InvalidQuantifier)
+    assert_rejected("a*?", RegexErr.InvalidQuantifier)
+    assert_rejected("^+", RegexErr.InvalidQuantifier)
+    assert_rejected("a{2", RegexErr.InvalidQuantifier)
+    assert_rejected("a{4,2}", RegexErr.InvalidQuantifier)
+    assert_rejected("(?=a)", RegexErr.InvalidQuantifier)
+}
+
+test "pattern byte and group depth limits accept their boundaries" {
+    let full_pattern = repeat("é", 2048)
+    let full = compile_expected(full_pattern) orelse { return }
+    defer full.destroy()
+    assert_absent(full.find(""))
+    assert_rejected(full_pattern ++ "a", RegexErr.PatternTooComplex)
+
+    let nested_pattern = repeat("(", 64) ++ "x" ++ repeat(")", 64)
+    let nested = compile_expected(nested_pattern) orelse { return }
+    defer nested.destroy()
+    assert_span(nested.find("!x"), 1, 2, "x")
+    assert_rejected("(" ++ nested_pattern ++ ")", RegexErr.PatternTooComplex)
+}
+
+test "repeat count and compiled instruction limits reject overflow" {
+    let rx = compile_expected("^a{1000}$") orelse { return }
+    defer rx.destroy()
+    assert(rx.is_match(repeat("a", 1000)))
+    assert(!rx.is_match(repeat("a", 999)))
+    assert(!rx.is_match(repeat("a", 1001)))
+    assert_rejected("a{1001}", RegexErr.PatternTooComplex)
+
+    // 16383 literal instructions plus the accepting instruction.
+    let full_pattern = "(a{1000}){16}a{383}"
+    let full = compile_expected(full_pattern) orelse { return }
+    defer full.destroy()
+    assert_absent(full.find(""))
+    assert_rejected(full_pattern ++ "a", RegexErr.PatternTooComplex)
+    assert_rejected("(a{1000}){17}", RegexErr.PatternTooComplex)
+}
+
+test "ambiguous repetition handles long failure and success paths" {
+    let rx = compile_expected("(a|aa)+b$") orelse { return }
+    defer rx.destroy()
+
+    let prefix = repeat("a", 4096)
+    assert_absent(rx.find(prefix ++ "!"))
+    assert_span(rx.find("!" ++ prefix ++ "b"), 1, 4098, prefix ++ "b")
+}
+
+test "wide epsilon closure with a nullable loop terminates" {
+    let rx = compile_expected("^(?:a{0}){0,1000}(?:b?)*$") orelse { return }
+    defer rx.destroy()
+
+    assert_span(rx.find(""), 0, 0, "")
+    let input = repeat("b", 512)
+    assert_span(rx.find(input), 0, 512, input)
+    assert_absent(rx.find(input ++ "!"))
+}
