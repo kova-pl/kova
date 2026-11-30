@@ -37,7 +37,11 @@ target_link_libraries(my_app PRIVATE KeelRuntime::Runtime)
 
 Supply the installed prefix through `CMAKE_PREFIX_PATH`. The package supplies
 system link dependencies and checks SHA-256 digests for the archive and each
-public header before importing the target. Move the entire installation to
+public header before importing the target. Headers and digests are captured
+when the archive is built; installation uses that snapshot even if source
+headers have since changed. Rebuild the SDK to publish header changes. With a
+custom library directory, set `KeelRuntime_DIR` to
+`<prefix>/<libdir>/cmake/KeelRuntime`. Move the entire installation to
 relocate it. Copying an archive or header from another installation without its
 matching package files is rejected. These digests detect accidental mixing;
 they are not a signature or an authenticity guarantee. Install include and

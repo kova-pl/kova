@@ -1,0 +1,148 @@
+"""Exercise SDK packaging across stale builds, postfixes and custom directories."""
+
+import argparse
+from pathlib import Path
+import shutil
+import tempfile
+
+from run_tests import run
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def exercise(args, root, generator):
+    repository = Path(__file__).resolve().parents[3]
+    source = root / "source"
+    shutil.copytree(repository / "sdk/runtime", source / "sdk/runtime")
+    headers = [Path("sdk/runtime/include/keel/runtime_sdk.h")]
+    for name in ("rt_alloc.h", "rt_mem.h", "rt_types.h", "rt_collections.h"):
+        relative = Path("include/keel/runtime") / name
+        destination = source / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repository / relative, destination)
+        headers.append(relative)
+    # Only package generation is under test here. The installed C probe tests
+    # the real runtime objects separately, including layouts and ownership.
+    (source / "empty.c").write_text("typedef int packaging_fixture;\n")
+    (source / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.23)
+project(pairing_regression LANGUAGES C)
+enable_testing()
+add_library(keel_rt_core_objects OBJECT empty.c)
+add_library(keel_rt_sys_objects OBJECT empty.c)
+add_subdirectory(sdk/runtime)
+""")
+    build = root / "build"
+    configure = [args.cmake, "-S", str(source), "-B", str(build), "-G", generator,
+                 f"-DCMAKE_C_COMPILER={args.cc}", "-DCMAKE_BUILD_TYPE=Release",
+                 "-DCMAKE_RELEASE_POSTFIX=_sdk", "-DCMAKE_DEBUG_POSTFIX=_debug",
+                 "-DCMAKE_INSTALL_LIBDIR=sdk-artifacts",
+                 "-DCMAKE_INSTALL_INCLUDEDIR=sdk-headers"]
+    if args.arch:
+        configure.append(f"-DCMAKE_OSX_ARCHITECTURES={args.arch}")
+    if args.sysroot:
+        configure.append(f"-DCMAKE_OSX_SYSROOT={args.sysroot}")
+    run(configure)
+
+    def rebuild(config):
+        run([args.cmake, "--build", str(build), "--config", config,
+             "--target", "keel_runtime_sdk"])
+
+    def install(name, config="Release"):
+        staging = root / f"{name}-staging"
+        prefix = root / f"{name} relocated SDK"
+        run([args.cmake, "--install", str(build), "--config", config,
+             "--component", "RuntimeSDK", "--prefix", str(staging)])
+        shutil.move(staging, prefix)
+        return prefix
+
+    consumer = root / "consumer"
+    consumer.mkdir()
+    (consumer / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.23)
+project(pairing_consumer LANGUAGES C)
+find_package(KeelRuntime 1 REQUIRED CONFIG NO_DEFAULT_PATH)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
+    CONTENT "$<TARGET_FILE:KeelRuntime::Runtime>")
+""")
+
+    def consume(prefix, *, reject=False):
+        consumer_build = prefix / "consumer-build"
+        run([args.cmake, "-S", str(consumer), "-B", str(consumer_build),
+             f"-DKeelRuntime_DIR={prefix}/sdk-artifacts/cmake/KeelRuntime",
+             f"-DCMAKE_C_COMPILER={args.cc}", "-DCMAKE_BUILD_TYPE=Release"],
+            expect_pairing_failure=reject)
+        if not reject:
+            return Path((consumer_build / "archive.txt").read_text())
+
+    rebuild("Release")
+    originals = {relative: (source / relative).read_bytes() for relative in headers}
+    # Edit both the SDK and core public headers without rebuilding the archive.
+    for relative in (headers[0], headers[3]):
+        with (source / relative).open("ab") as header:
+            header.write(b"\n/* source edit after archive build */\n")
+    prefix = install("stale-source")
+    for relative, original in originals.items():
+        installed = prefix / "sdk-headers/keel" / relative.name
+        if relative != headers[0]:
+            installed = installed.parent / "runtime" / installed.name
+        check(installed.read_bytes() == original, f"Installed unbuilt source header: {relative}")
+    archive = consume(prefix)
+    check("_sdk" in archive.name, f"Wrong Release archive: {archive}")
+    manifest = prefix / "sdk-artifacts/cmake/KeelRuntime/KeelRuntimePairing.cmake"
+    check(archive.name in manifest.read_text(), "Manifest missed the target's actual filename")
+
+    # An old unsuffixed archive must not hide corruption in the exported one.
+    shutil.copyfile(archive, archive.with_name(archive.name.replace("_sdk", "")))
+    with archive.open("ab") as output:
+        output.write(b"corrupted installed archive")
+    consume(prefix, reject=True)
+
+    # Installing must preserve the expected digests even if build outputs were
+    # replaced after linking; hashing the installed copies would bless them.
+    build_archive = next(path for path in (build / "sdk/runtime").rglob("*keel_runtime_sdk.*")
+                         if path.suffix in (".a", ".lib"))
+    for artifact in (build_archive, build / "sdk/runtime/Release/include/keel/runtime_sdk.h"):
+        original = artifact.read_bytes()
+        try:
+            artifact.write_bytes(original + b"\n/* changed build artifact */\n")
+            consume(install(f"modified-{artifact.suffix[1:]}"), reject=True)
+        finally:
+            artifact.write_bytes(original)
+
+    if generator == "Ninja Multi-Config":
+        rebuild("Debug")
+        debug_prefix = install("debug", "Debug")
+        check("_debug" in consume(debug_prefix).name, "Wrong Debug archive")
+        check((debug_prefix / "sdk-headers/keel/runtime_sdk.h").read_bytes()
+              == (source / headers[0]).read_bytes(), "Debug did not snapshot its headers")
+        release_prefix = install("release-again")
+        consume(release_prefix)
+        check((release_prefix / "sdk-headers/keel/runtime_sdk.h").read_bytes()
+              == originals[headers[0]], "Debug overwrote the Release snapshot")
+
+    rebuild("Release")
+    rebuilt = install("rebuilt")
+    consume(rebuilt)
+    check((rebuilt / "sdk-headers/keel/runtime_sdk.h").read_bytes()
+          == (source / headers[0]).read_bytes(), "Rebuild did not refresh staged headers")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cmake", default="cmake")
+    parser.add_argument("--cc", required=True)
+    parser.add_argument("--arch", default="")
+    parser.add_argument("--sysroot", default="")
+    args = parser.parse_args()
+    for generator in ("Ninja", "Ninja Multi-Config"):
+        with tempfile.TemporaryDirectory(prefix="keel-pairing-021-") as temporary:
+            exercise(args, Path(temporary), generator)
+    print("build-time pairing, configuration postfixes and custom install directories OK")
+
+
+if __name__ == "__main__":
+    main()

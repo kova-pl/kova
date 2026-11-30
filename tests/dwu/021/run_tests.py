@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--arch", default="")
     parser.add_argument("--sysroot", default="")
     parser.add_argument("--include-dir", default="include")
+    parser.add_argument("--package-dir", default="lib/cmake/KeelRuntime")
+    parser.add_argument("--archive-path")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="keel-sdk-021-") as temporary:
         root = Path(temporary)
@@ -45,7 +47,8 @@ def main():
         consumer.mkdir()
         for name in ("CMakeLists.txt", "probe.c"):
             shutil.copyfile(Path(__file__).with_name(name), consumer / name)
-        configure = [args.cmake, "-S", str(consumer), f"-DSDK_PREFIX={prefix}",
+        configure = [args.cmake, "-S", str(consumer),
+                     f"-DKeelRuntime_DIR={prefix / args.package_dir}",
                      f"-DCMAKE_C_COMPILER={args.cc}", "-DCMAKE_BUILD_TYPE=Release"]
         if args.arch:
             configure.append(f"-DCMAKE_OSX_ARCHITECTURES={args.arch}")
@@ -59,7 +62,11 @@ def main():
              "--output-on-failure", "--no-tests=error"])
 
         header = prefix / args.include_dir / "keel/runtime_sdk.h"
-        archive, = prefix.rglob("*keel_runtime.*")
+        if args.archive_path:
+            archive = prefix / args.archive_path
+        else:
+            archive, = (path for path in prefix.rglob("*keel_runtime*")
+                        if path.suffix in (".a", ".lib"))
         for index, artifact in enumerate((header, archive)):
             original = artifact.read_bytes()
             try:

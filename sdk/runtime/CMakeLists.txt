@@ -45,11 +45,19 @@ endif()
 
 install(TARGETS keel_runtime_sdk EXPORT KeelRuntimeTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT RuntimeSDK)
-install(FILES "${_keel_sdk_source}/include/keel/runtime_sdk.h"
+if(APPLE)
+    # CMake's install-time ranlib can rewrite the archive index timestamp.
+    # Preserve the exact built bytes covered by the pairing digest.
+    install(CODE "file(COPY_FILE \"$<TARGET_FILE:keel_runtime_sdk>\"
+        \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/$<TARGET_FILE_NAME:keel_runtime_sdk>\"
+        ONLY_IF_DIFFERENT)" COMPONENT RuntimeSDK)
+endif()
+set(_keel_sdk_stage "${_keel_sdk_binary}/$<CONFIG>/include")
+install(FILES "${_keel_sdk_stage}/keel/runtime_sdk.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/keel" COMPONENT RuntimeSDK)
 set(_keel_sdk_headers rt_alloc.h rt_mem.h rt_types.h rt_collections.h)
 foreach(_header IN LISTS _keel_sdk_headers)
-    install(FILES "${_keel_sdk_root}/include/keel/runtime/${_header}"
+    install(FILES "${_keel_sdk_stage}/keel/runtime/${_header}"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/keel/runtime" COMPONENT RuntimeSDK)
 endforeach()
 install(EXPORT KeelRuntimeTargets NAMESPACE KeelRuntime::
@@ -63,10 +71,27 @@ install(FILES "${_keel_sdk_binary}/KeelRuntimeConfig.cmake"
     "${_keel_sdk_binary}/KeelRuntimeConfigVersion.cmake"
     DESTINATION "${_keel_sdk_cmake_dir}" COMPONENT RuntimeSDK)
 
-# Record the delivered archive and headers together at install time. Config
-# validates every digest before exposing an imported runtime target.
+# Snapshot the public headers and their pairing with this archive when it is
+# built. Installation must neither read current source headers nor bless changed
+# build artifacts by recalculating their digests.
 configure_file("${_keel_sdk_source}/pairing.cmake.in" "${_keel_sdk_binary}/pairing.cmake" @ONLY)
-install(SCRIPT "${_keel_sdk_binary}/pairing.cmake" COMPONENT RuntimeSDK)
+set_property(TARGET keel_runtime_sdk APPEND PROPERTY LINK_DEPENDS
+    "${_keel_sdk_binary}/pairing.cmake")
+set(_keel_sdk_pairing "${_keel_sdk_binary}/$<CONFIG>/KeelRuntimePairing.cmake")
+set(_keel_sdk_byproducts "${_keel_sdk_stage}/keel/runtime_sdk.h")
+foreach(_header IN LISTS _keel_sdk_headers)
+    list(APPEND _keel_sdk_byproducts "${_keel_sdk_stage}/keel/runtime/${_header}")
+endforeach()
+add_custom_command(TARGET keel_runtime_sdk POST_BUILD
+    COMMAND "${CMAKE_COMMAND}"
+        "-Darchive=$<TARGET_FILE:keel_runtime_sdk>"
+        "-Darchive_name=$<TARGET_FILE_NAME:keel_runtime_sdk>"
+        "-Dstage=${_keel_sdk_stage}" "-Dmanifest=${_keel_sdk_pairing}"
+        -P "${_keel_sdk_binary}/pairing.cmake"
+    BYPRODUCTS "${_keel_sdk_pairing}" ${_keel_sdk_byproducts}
+    VERBATIM)
+install(FILES "${_keel_sdk_pairing}"
+    DESTINATION "${_keel_sdk_cmake_dir}" COMPONENT RuntimeSDK)
 
 if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -76,7 +101,15 @@ if(NOT CMAKE_CROSSCOMPILING)
             --cmake "${CMAKE_COMMAND}" --cc "${CMAKE_C_COMPILER}"
             --arch "${CMAKE_OSX_ARCHITECTURES}"
             --sysroot "${CMAKE_OSX_SYSROOT}"
-            --include-dir "${CMAKE_INSTALL_INCLUDEDIR}")
+            --include-dir "${CMAKE_INSTALL_INCLUDEDIR}"
+            --package-dir "${_keel_sdk_cmake_dir}"
+            --archive-path "${CMAKE_INSTALL_LIBDIR}/$<TARGET_FILE_NAME:keel_runtime_sdk>")
     set_tests_properties(keelc_runtime_sdk_installed PROPERTIES
+        LABELS "runtime;sdk;dwu-021" TIMEOUT 120)
+    add_test(NAME keelc_runtime_sdk_pairing
+        COMMAND "${Python3_EXECUTABLE}" -B "${_keel_sdk_root}/tests/dwu/021/test_pairing.py"
+            --cmake "${CMAKE_COMMAND}" --cc "${CMAKE_C_COMPILER}"
+            --arch "${CMAKE_OSX_ARCHITECTURES}" --sysroot "${CMAKE_OSX_SYSROOT}")
+    set_tests_properties(keelc_runtime_sdk_pairing PROPERTIES
         LABELS "runtime;sdk;dwu-021" TIMEOUT 120)
 endif()
