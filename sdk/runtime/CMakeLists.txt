@@ -91,7 +91,8 @@ add_custom_command(TARGET keel_runtime_sdk POST_BUILD
     BYPRODUCTS "${_keel_sdk_pairing}" ${_keel_sdk_byproducts}
     VERBATIM)
 install(FILES "${_keel_sdk_pairing}"
-    DESTINATION "${_keel_sdk_cmake_dir}" COMPONENT RuntimeSDK)
+    DESTINATION "${_keel_sdk_cmake_dir}" COMPONENT RuntimeSDK
+    RENAME "KeelRuntimePairing-$<IF:$<BOOL:$<CONFIG>>,$<LOWER_CASE:$<CONFIG>>,noconfig>.cmake")
 
 if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

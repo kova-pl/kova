@@ -47,6 +47,12 @@ matching package files is rejected. These digests detect accidental mixing;
 they are not a signature or an authenticity guarantee. Install include and
 library directories must be relative to the prefix.
 
+Configuration exports retained in one prefix each keep their build-time pairing
+manifest. Package configuration verifies every exported archive against the
+shared installed headers, regardless of which configuration the consumer selects.
+Release and Debug can share a prefix only when their header snapshots match;
+otherwise install them into separate prefixes or rebuild with matching headers.
+
 `keel_runtime_sdk_abi()` returns borrowed immutable process-lifetime metadata.
 First compare `abi_version` with `KEEL_RUNTIME_SDK_ABI_VERSION` (currently 1)
 and `descriptor_size` with `sizeof(keel_runtime_sdk_abi_t)`. Only then inspect

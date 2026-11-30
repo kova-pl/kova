@@ -51,11 +51,14 @@ add_subdirectory(sdk/runtime)
         run([args.cmake, "--build", str(build), "--config", config,
              "--target", "keel_runtime_sdk"])
 
+    def install_into(prefix, config):
+        run([args.cmake, "--install", str(build), "--config", config,
+             "--component", "RuntimeSDK", "--prefix", str(prefix)])
+
     def install(name, config="Release"):
         staging = root / f"{name}-staging"
         prefix = root / f"{name} relocated SDK"
-        run([args.cmake, "--install", str(build), "--config", config,
-             "--component", "RuntimeSDK", "--prefix", str(staging)])
+        install_into(staging, config)
         shutil.move(staging, prefix)
         return prefix
 
@@ -69,11 +72,11 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
     CONTENT "$<TARGET_FILE:KeelRuntime::Runtime>")
 """)
 
-    def consume(prefix, *, reject=False):
-        consumer_build = prefix / "consumer-build"
+    def consume(prefix, *, reject=False, config="Release"):
+        consumer_build = prefix / f"consumer-build-{config}"
         run([args.cmake, "-S", str(consumer), "-B", str(consumer_build),
              f"-DKeelRuntime_DIR={prefix}/sdk-artifacts/cmake/KeelRuntime",
-             f"-DCMAKE_C_COMPILER={args.cc}", "-DCMAKE_BUILD_TYPE=Release"],
+             f"-DCMAKE_C_COMPILER={args.cc}", f"-DCMAKE_BUILD_TYPE={config}"],
             expect_pairing_failure=reject)
         if not reject:
             return Path((consumer_build / "archive.txt").read_text())
@@ -92,7 +95,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
         check(installed.read_bytes() == original, f"Installed unbuilt source header: {relative}")
     archive = consume(prefix)
     check("_sdk" in archive.name, f"Wrong Release archive: {archive}")
-    manifest = prefix / "sdk-artifacts/cmake/KeelRuntime/KeelRuntimePairing.cmake"
+    manifest = prefix / "sdk-artifacts/cmake/KeelRuntime/KeelRuntimePairing-release.cmake"
     check(archive.name in manifest.read_text(), "Manifest missed the target's actual filename")
 
     # An old unsuffixed archive must not hide corruption in the exported one.
@@ -123,6 +126,49 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
         consume(release_prefix)
         check((release_prefix / "sdk-headers/keel/runtime_sdk.h").read_bytes()
               == originals[headers[0]], "Debug overwrote the Release snapshot")
+
+        # CMake retains the Release export when Debug is installed into the
+        # same prefix. Both archives must match the now-shared header snapshot.
+        shared_prefix = install("shared")
+        # Ensure replacement even if the snapshots have coinciding mtimes.
+        shutil.rmtree(shared_prefix / "sdk-headers")
+        install_into(shared_prefix, "Debug")
+        check((shared_prefix / "sdk-headers/keel/runtime_sdk.h").read_bytes()
+              == (source / headers[0]).read_bytes(), "Shared prefix missed Debug headers")
+        consume(shared_prefix, reject=True)
+        consume(shared_prefix, reject=True, config="Debug")
+
+        # Matching snapshots allow both exports, but corruption of the retained
+        # Release archive must be rejected even by a Debug consumer.
+        changed = {relative: (source / relative).read_bytes() for relative in headers}
+        try:
+            for relative, original in originals.items():
+                (source / relative).write_bytes(original)
+            rebuild("Debug")
+            install_into(shared_prefix, "Debug")
+            release_archive = consume(shared_prefix)
+            check("_sdk" in release_archive.name, "Shared prefix lost Release export")
+            check("_debug" in consume(shared_prefix, config="Debug").name,
+                  "Shared prefix lost Debug export")
+            original_archive = release_archive.read_bytes()
+            try:
+                release_archive.write_bytes(original_archive + b"corrupted retained Release archive")
+                consume(shared_prefix, reject=True)
+                consume(shared_prefix, reject=True, config="Debug")
+            finally:
+                release_archive.write_bytes(original_archive)
+            release_manifest = (shared_prefix / "sdk-artifacts/cmake/KeelRuntime"
+                                / "KeelRuntimePairing-release.cmake")
+            manifest_content = release_manifest.read_bytes()
+            try:
+                release_manifest.unlink()
+                consume(shared_prefix, reject=True)
+                consume(shared_prefix, reject=True, config="Debug")
+            finally:
+                release_manifest.write_bytes(manifest_content)
+        finally:
+            for relative, content in changed.items():
+                (source / relative).write_bytes(content)
 
     rebuild("Release")
     rebuilt = install("rebuilt")

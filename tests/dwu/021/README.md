@@ -20,6 +20,10 @@ The harness removes its temporary installation and consumer builds on exit.
 artifacts, configuration-specific archive postfixes, custom include/library
 directories, and relocation with Ninja and Ninja Multi-Config. Its small object
 fixtures test packaging; the installed C probe above tests the real runtime.
+Installing Release and then Debug into one prefix must preserve both usable
+exports when their headers match. Both consumer configurations reject a
+corrupted retained Release archive, differing header snapshots, or a missing
+configuration pairing manifest.
 
 The root build owner must register `sdk/runtime` (see its README). Within the
 DWU write set, the hook provides an isolated verification command:
