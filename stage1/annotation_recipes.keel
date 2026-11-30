@@ -440,14 +440,14 @@ fn install_format_traits(st: CompilerState, starts: i64) {
         let kind: i64 = aggregate_kind(st, ty)
         if kind >= 1 && kind <= 3 {
             let pos: i64 = ivec_get(aggregate_entry(st, ty), 0) - 1
-            if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_str") }
+            if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_string") }
             if has_derive_recipe(st, pos, "Debug") { install_format_trait(st, starts, pos, "Debug", "debug_str") }
         }
         ty += 1
     }
 }
 
-fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool, depth: i64) -> String {
+fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool) -> String {
     let mut spec: String = ""
     if debug { spec = "?" }
     if template_accepts(ty, spec) {
@@ -455,18 +455,13 @@ fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool, d
         if debug { suffix = ":?" }
         return "f\"{" ++ value ++ suffix ++ "}\""
     }
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 4 {
-        let binding: String = "__optional" ++ i64_text(depth)
-        let item: String = format_recipe_value(st, type_component(st, ty, 0), binding, debug, depth + 1)
-        return "(match " ++ value ++ " { Some(" ++ binding ++ ") => \"Some(\" ++ " ++ item ++
-            " ++ \")\", None => \"None\", })"
-    }
     let owner: i64 = pointee_type(st, ty)
     let owner_kind: i64 = aggregate_kind(st, owner)
     if owner_kind >= 1 && owner_kind <= 3 {
         let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
-        if debug && has_derive_recipe(st, subject, "Debug") { return value ++ ".debug_str()" }
+        if debug && (has_derive_recipe(st, subject, "Debug") || lookup_fn(st, method_name(st, owner, "debug_str")) >= 0) {
+            return value ++ ".debug_str()"
+        }
         if !debug && (has_derive_recipe(st, subject, "Display") || lookup_fn(st, method_name(st, owner, "to_string")) >= 0) {
             return value ++ ".to_string()"
         }
@@ -474,11 +469,72 @@ fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool, d
     return kir_quote("<" ++ type_name(st, ty) ++ ">")
 }
 
+// Use the same buffer contract as std.fmt.StringWriter, including copying the
+// borrowed view before closing it. Derives also work without a std.fmt import.
+fn install_format_buffer(st: CompilerState) {
+    let names: i64 = svec_new()
+    let signatures: i64 = svec_new()
+    let _new: i64 = svec_push(names, "keel_buf_new")
+    let _new_sig: i64 = svec_push(signatures, "() -> i64")
+    let _push: i64 = svec_push(names, "keel_buf_push_str")
+    let _push_sig: i64 = svec_push(signatures, "(buffer: i64, text: String) -> void")
+    let _view: i64 = svec_push(names, "keel_buf_as_str")
+    let _view_sig: i64 = svec_push(signatures, "(buffer: i64) -> String")
+    let _free: i64 = svec_push(names, "keel_buf_free")
+    let _free_sig: i64 = svec_push(signatures, "(buffer: i64) -> void")
+    let out: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let name: String = svec_get(names, i)
+        if lookup_fn(st, name) < 0 {
+            buf_push_str(out, "@pure pub extern \"c\" fn " ++ name ++ svec_get(signatures, i) ++ "\n")
+        }
+        i += 1
+    }
+    if str_len(buf_as_str(out)) > 0 {
+        let start: i64 = recipe_module(st, buf_as_str(out), "<format derive buffer>", "std.internal.rt")
+        collect_signatures(st, start, ivec_new())
+    }
+}
+
+fn append_format_write(out: i64, value: String) {
+    buf_push_str(out, "unsafe { keel_buf_push_str(__format_buffer, " ++ value ++ ") }\n")
+}
+
+fn append_format_value(st: CompilerState, out: i64, ty: i64, value: String, debug: bool, depth: i64) {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 4 || kind == 5 {
+        let binding: String = "__format_value" ++ i64_text(depth)
+        let first: String = if kind == 4 { "Some" } else { "Ok" }
+        buf_push_str(out, "match " ++ value ++ " { " ++ first ++ "(" ++ binding ++ ") => {\n")
+        append_format_write(out, kir_quote(first ++ "("))
+        append_format_value(st, out, type_component(st, ty, 0), binding, debug, depth + 1)
+        append_format_write(out, "\")\"")
+        buf_push_str(out, "},\n")
+        if kind == 4 {
+            buf_push_str(out, "None => {\n")
+            append_format_write(out, "\"None\"")
+        } else {
+            buf_push_str(out, "Err(" ++ binding ++ ") => {\n")
+            append_format_write(out, "\"Err(\"")
+            append_format_value(st, out, type_component(st, ty, 1), binding, debug, depth + 1)
+            append_format_write(out, "\")\"")
+        }
+        buf_push_str(out, "}, }\n")
+    } else if ty == 1 && !debug {
+        append_format_write(out, value)
+    } else {
+        append_format_write(out, format_recipe_value(st, ty, value, debug))
+    }
+}
+
 fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
     let name: String = aggregate_name(st, ty)
     let fields: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)
     let out: i64 = buf_new()
+    buf_push_str(out, "let __format_buffer = unsafe { keel_buf_new() }\n")
+    buf_push_str(out, "defer { unsafe { keel_buf_free(__format_buffer) } }\n")
     if aggregate_kind(st, ty) == 3 {
         buf_push_str(out, "match self {\n")
         let mut tag: i64 = 0
@@ -487,33 +543,35 @@ fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
             let payload: i64 = ivec_get(types, tag)
             buf_push_str(out, "." ++ variant)
             append_recipe_payload_bindings(out, payload)
-            buf_push_str(out, " => " ++ kir_quote(name ++ "." ++ variant))
+            buf_push_str(out, " => {\n")
+            append_format_write(out, kir_quote(name ++ "." ++ variant))
             let mut i: i64 = 0
             while i < ivec_len(payload) {
                 let mut separator: String = ", "
                 if i == 0 { separator = "(" }
-                let value: String = format_recipe_value(st, ivec_get(payload, i), recipe_payload_name(i), debug, 0)
-                buf_push_str(out, " ++ " ++ kir_quote(separator) ++ " ++ " ++ value)
+                append_format_write(out, kir_quote(separator))
+                append_format_value(st, out, ivec_get(payload, i), recipe_payload_name(i), debug, 0)
                 i += 1
             }
-            if i > 0 { buf_push_str(out, " ++ \")\"") }
-            buf_push_str(out, ",\n")
+            if i > 0 { append_format_write(out, "\")\"") }
+            buf_push_str(out, "},\n")
             tag += 1
         }
-        buf_push_str(out, "}")
+        buf_push_str(out, "}\nreturn unsafe { keel_buf_as_str(__format_buffer) } ++ \"\"\n")
         return buf_as_str(out)
     }
-    buf_push_str(out, kir_quote(name ++ " {"))
+    append_format_write(out, kir_quote(name ++ " {"))
     let mut i: i64 = 0
     while i < svec_len(fields) {
         let field: String = svec_get(fields, i)
         let mut separator: String = ", "
         if i == 0 { separator = " " }
-        let value: String = format_recipe_value(st, ivec_get(types, i), "self." ++ field, debug, 0)
-        buf_push_str(out, " ++ " ++ kir_quote(separator ++ field ++ ": ") ++ " ++ " ++ value)
+        append_format_write(out, kir_quote(separator ++ field ++ ": "))
+        append_format_value(st, out, ivec_get(types, i), "self." ++ field, debug, 0)
         i += 1
     }
-    buf_push_str(out, " ++ \" }\"")
+    append_format_write(out, "\" }\"")
+    buf_push_str(out, "return unsafe { keel_buf_as_str(__format_buffer) } ++ \"\"\n")
     return buf_as_str(out)
 }
 
@@ -540,7 +598,7 @@ fn append_format_impl(st: CompilerState, ty: i64, pos: i64, name: String, method
         return
     }
     buf_push_str(impls, "impl " ++ name ++ " for " ++ aggregate_name(st, ty) ++ " { pub fn " ++ method ++
-        "(self) -> String { return " ++ value ++ " } }\n")
+        "(self) -> String {\n" ++ value ++ " } }\n")
 }
 
 fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i64) {
@@ -570,19 +628,16 @@ fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i6
                 } else if str_eq(recipe, "Debug") {
                     if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
                         report_error_at(st, recipe_pos, "E0826", "recursive Debug derive")
-                    } else if recipe_method(st, ty, recipe_pos, "debug", methods) {
-                        buf_push_str(body, "pub fn debug(self) -> String { return " ++ debug_recipe(st, ty) ++ " }\n")
-                        if recipe_method(st, ty, recipe_pos, "debug_str", methods) {
-                            append_format_impl(st, ty, recipe_pos, "Debug", "debug_str", format_recipe(st, ty, true), impls)
-                        }
+                    } else if recipe_method(st, ty, recipe_pos, "debug_str", methods) {
+                        install_format_buffer(st)
+                        append_format_impl(st, ty, recipe_pos, "Debug", "debug_str", format_recipe(st, ty, true), impls)
                     }
                 } else if str_eq(recipe, "Display") {
                     if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
                         report_error_at(st, recipe_pos, "E0826", "recursive Display derive")
-                    } else if recipe_method(st, ty, recipe_pos, "to_string", methods) &&
-                        recipe_method(st, ty, recipe_pos, "to_str", methods) {
-                        buf_push_str(body, "pub fn to_string(self) -> String { return " ++ format_recipe(st, ty, false) ++ " }\n")
-                        append_format_impl(st, ty, recipe_pos, "Display", "to_str", "self.to_string()", impls)
+                    } else if recipe_method(st, ty, recipe_pos, "to_string", methods) {
+                        install_format_buffer(st)
+                        append_format_impl(st, ty, recipe_pos, "Display", "to_string", format_recipe(st, ty, false), impls)
                     }
                 } else if str_eq(recipe, "Json") {
                     append_json_recipe(st, ty, recipe_pos, body, methods)
@@ -596,46 +651,6 @@ fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i6
         }
         i += 1
     }
-}
-
-fn debug_recipe(st: CompilerState, ty: i64) -> String {
-    let name: String = aggregate_name(st, ty)
-    let fields: i64 = member_names(st, ty)
-    let out: i64 = buf_new()
-    if aggregate_kind(st, ty) == 3 {
-        buf_push_str(out, "match self {\n")
-        let mut tag: i64 = 0
-        while tag < svec_len(fields) {
-            let variant: String = svec_get(fields, tag)
-            buf_push_str(out, "." ++ variant)
-            let arity: i64 = ivec_len(ivec_get(member_types(st, ty), tag))
-            let mut i: i64 = 0
-            while i < arity {
-                if i == 0 { buf_push_str(out, "(_") } else { buf_push_str(out, ",_") }
-                i += 1
-            }
-            if arity > 0 { buf_push_str(out, ")") }
-            buf_push_str(out, " => " ++ kir_quote(name ++ "." ++ variant) ++ ",\n")
-            tag += 1
-        }
-        buf_push_str(out, "}")
-        return buf_as_str(out)
-    }
-    buf_push_str(out, "f\"" ++ name ++ " {{ ")
-    let mut i: i64 = 0
-    while i < svec_len(fields) {
-        let field: String = svec_get(fields, i)
-        if i > 0 { buf_push_str(out, ", ") }
-        buf_push_str(out, field ++ ": ")
-        if template_accepts(ivec_get(member_types(st, ty), i), "?") {
-            buf_push_str(out, "{self." ++ field ++ ":?}")
-        } else {
-            buf_push_str(out, "<" ++ type_name(st, ivec_get(member_types(st, ty), i)) ++ ">")
-        }
-        i += 1
-    }
-    buf_push_str(out, " }}\"")
-    return buf_as_str(out)
 }
 
 fn generate_recipes(st: CompilerState) {
