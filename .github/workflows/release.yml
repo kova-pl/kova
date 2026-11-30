@@ -2,13 +2,13 @@ name: Release
 
 'on':
   push:
+    branches: ['lane/v0.4']
     tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
-        description: Release version to package
-        required: true
-        default: v0.2.0
+        description: Exact version to package, or leave blank on lane/v0.4 for a rolling preview
+        required: false
         type: string
 
 permissions:
@@ -18,15 +18,69 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 env:
-  RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
   BUILD_DIR: build/wave-eco-release
   KEEL_DIST_DIR: ${{ github.workspace }}/build/wave-eco-release/dist
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      channel: ${{ steps.release.outputs.channel }}
+      check-mode: ${{ steps.release.outputs.check-mode }}
+      source-commit: ${{ steps.release.outputs.source-commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve the release version and source commit
+        id: release
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PREVIEW_BASE_VERSION: ${{ vars.KEEL_PREVIEW_BASE_VERSION || 'v0.4.0' }}
+        run: |
+          component='(0|[1-9][0-9]*)'
+          stable="v$component\\.$component\\.$component"
+          preview="$stable-preview\.[1-9][0-9]*"
+          preview_prefix='^v[0-9]+\.[0-9]+\.[0-9]+-preview([.+-]|$)'
+          legacy='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$GITHUB_REF_NAME
+          elif [[ -n "$REQUESTED_VERSION" ]]; then
+            version=v${REQUESTED_VERSION#v}
+          elif [[ "$GITHUB_REF" == refs/heads/lane/v0.4 && "$PREVIEW_BASE_VERSION" =~ ^$stable$ ]]; then
+            version="${PREVIEW_BASE_VERSION}-preview.${GITHUB_RUN_NUMBER}"
+          else
+            echo '::error::Supply a release version or select lane/v0.4 with a valid preview base version.'
+            exit 1
+          fi
+
+          check_mode=--check
+          if [[ "$version" =~ ^$stable$ ]]; then
+            channel=stable
+          elif [[ "$version" =~ ^$preview$ ]]; then
+            channel=preview
+          elif [[ "$version" =~ ^$legacy$ && ! "$version" =~ $preview_prefix ]]; then
+            channel=stable
+            check_mode=--check-legacy
+          else
+            echo '::error::Unsupported release version.'
+            exit 1
+          fi
+          source_commit=$(git rev-parse --verify HEAD)
+          {
+            printf 'version=%s\nchannel=%s\ncheck-mode=%s\n' "$version" "$channel" "$check_mode"
+            printf 'source-commit=%s\n' "$source_commit"
+          } >> "$GITHUB_OUTPUT"
+
   linux-x64:
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       CC: clang-23
       CXX: clang++-23
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -36,6 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
       - name: Install build tools and LLVM 23
@@ -95,9 +150,11 @@ jobs:
             ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
 
   macos-arm64:
+    needs: plan
     runs-on: macos-15
     timeout-minutes: 30
     env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
     defaults:
       run:
@@ -105,6 +162,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
       - name: Install build tools and LLVM
@@ -120,7 +178,9 @@ jobs:
 
       - name: Configure and build
         run: |
-          cmake --preset macos-arm64-release -B "$BUILD_DIR"
+          cmake --preset macos-arm64-release -B "$BUILD_DIR" \
+            -DLLVM_DIR="$(brew --prefix llvm)/lib/cmake/llvm" \
+            -DLLD_DIR="$(brew --prefix lld)/lib/cmake/lld"
           cmake --build "$BUILD_DIR"
 
       - name: Test the public Stage-1 compiler and native libraries
@@ -158,9 +218,11 @@ jobs:
             ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
 
   windows-x64:
+    needs: plan
     runs-on: windows-2022
     timeout-minutes: 120
     env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       LLVM_VERSION: '23.1.6'
       LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -170,6 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
       - uses: ilammy/msvc-dev-cmd@v1
@@ -307,14 +370,16 @@ jobs:
             ${{ env.KEEL_DIST_DIR }}/keel-v*-windows-x86_64.zip
             ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
 
-  publish:
+  verify-bundle:
     runs-on: ubuntu-24.04
-    needs: [linux-x64, macos-arm64, windows-x64]
-    permissions:
-      contents: write
+    needs: [plan, linux-x64, macos-arm64, windows-x64]
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
       - name: Download platform packages
@@ -326,13 +391,11 @@ jobs:
       - name: Assemble and verify the local release bundle
         shell: bash
         env:
-          SOURCE_COMMIT: ${{ github.sha }}
-          DIST_REPO: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.source-commit }}
+          CHECK_MODE: ${{ needs.plan.outputs.check-mode }}
+          DIST_REPO: ${{ vars.KEEL_DIST_REPO || github.repository }}
         run: |
-          set -euo pipefail
-          tag=$RELEASE_VERSION
-          [[ "$tag" == v* ]] || tag=v$tag
-          version=${tag#v}
+          export LC_ALL=C
           mkdir release
           for platform in linux-x64 macos-arm64 windows-x64; do
             case "$platform" in
@@ -340,7 +403,7 @@ jobs:
               macos-arm64) suffix=macos-arm64.tar.gz ;;
               windows-x64) suffix=windows-x86_64.zip ;;
             esac
-            archive="keel-v$version-$suffix"
+            archive="keel-$RELEASE_VERSION-$suffix"
             directory="release-artifacts/release-$platform"
             read -r hash filename extra < "$directory/SHA256SUMS.txt"
             if [[ ! "$hash" =~ ^[a-f0-9]{64}$ || "$filename" != "$archive" || -n "$extra" ]]; then
@@ -350,31 +413,28 @@ jobs:
             cp -- "$directory/$archive" "release/$archive"
             printf '%s  %s\n' "$hash" "$archive" >> release/SHA256SUMS.txt
           done
-          cd release
-          sort -o SHA256SUMS.txt SHA256SUMS.txt
-          sha256sum --check --strict SHA256SUMS.txt
-          cd ..
+          sort -k 2,2 -o release/SHA256SUMS.txt release/SHA256SUMS.txt
+          KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE" scripts/publish_dist.sh "$CHECK_MODE" \
+            "$DIST_REPO" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$SOURCE_COMMIT" release
 
-          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-          component='(0|[1-9][0-9]*)'
-          stable_pattern="^v$component\\.$component\\.$component$"
-          preview_pattern="^v$component\\.$component\\.$component-preview\\.[1-9][0-9]*$"
-          legacy_pattern='^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$'
-          if [[ "$tag" =~ $stable_pattern ]]; then
-            channel=stable
-            publish_mode=--check
-          elif [[ "$tag" =~ $preview_pattern ]]; then
-            channel=preview
-            publish_mode=--check
-          elif [[ "$tag" =~ $legacy_pattern ]]; then
-            channel=stable
-            publish_mode=--check-legacy
-          else
-            echo "::error::Unsupported release version: $tag"
-            exit 1
+      - name: Smoke test installation from the verified bundle
+        if: needs.plan.outputs.check-mode == '--check'
+        shell: bash
+        run: |
+          target=$RELEASE_VERSION
+          assets="$PWD/release"
+          if [[ "$RELEASE_CHANNEL" == preview ]]; then
+            # Exercise rolling resolution from a private index for this build.
+            assets=$(mktemp -d "$RUNNER_TEMP/keel-preview.XXXXXXXX")
+            mkdir "$assets/preview"
+            ln -s "$PWD/release" "$assets/$RELEASE_VERSION"
+            printf '{"schema_version":1,"latest":"%s","versions":["%s"]}\n' \
+              "$RELEASE_VERSION" "$RELEASE_VERSION" > "$assets/preview/index.json"
+            target=rolling
           fi
-          KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE" scripts/publish_dist.sh "$publish_mode" \
-            "$DIST_REPO" "$channel" "$tag" "$SOURCE_COMMIT" release
+          prefix=$(mktemp -d "$RUNNER_TEMP/keel-install.XXXXXXXX")
+          sh scripts/install.sh --asset-dir "$assets" --version "$target" --prefix "$prefix"
+          "$prefix/bin/keelc" --version
 
       - name: Upload verified release metadata
         uses: actions/upload-artifact@v4
@@ -385,8 +445,27 @@ jobs:
             release/SHA256SUMS.txt
             release/manifest.json
 
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+      - name: Upload the verified distribution bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ env.RELEASE_VERSION }}
+          if-no-files-found: error
+          path: release/
+
+  publish-source-release:
+    runs-on: ubuntu-24.04
+    needs: [plan, verify-bundle]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.channel == 'stable'
+    permissions:
+      contents: write
+    steps:
+      - name: Download the verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.plan.outputs.version }}
+          path: release
+
+      - name: Publish the legacy source-repository release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

@@ -7,6 +7,12 @@ option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.kir via C-ABI backend without building the C++ Stage-0 frontend binary"
     ON)
 option(KEEL_LEGACY_STAGE0 "Enable the legacy C++ source bootstrap and its compiler comparisons" OFF)
+option(KEEL_LLVM_RELEASE
+    "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
+    OFF)
+if(KEEL_LLVM_RELEASE)
+    include(cmake/llvm_release/targets.cmake)
+endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir" CACHE FILEPATH
     "Path to the Stage-1 KIR bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
 
@@ -28,12 +34,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Cross-platform LLVM 23 & LLD 23 discovery (Linux x86_64 / macOS arm64 / Windows x86_64)
 set(_keel_llvm_hints "")
 set(_keel_lld_hints "")
+if(DEFINED ENV{LLD_ROOT} AND NOT "$ENV{LLD_ROOT}" STREQUAL "")
+    list(APPEND _keel_lld_hints "$ENV{LLD_ROOT}/lib/cmake/lld")
+endif()
 if(DEFINED ENV{LLVM_ROOT} AND NOT "$ENV{LLVM_ROOT}" STREQUAL "")
     list(APPEND _keel_llvm_hints "$ENV{LLVM_ROOT}/lib/cmake/llvm")
     list(APPEND _keel_lld_hints  "$ENV{LLVM_ROOT}/lib/cmake/lld")
-endif()
-if(DEFINED ENV{LLD_ROOT} AND NOT "$ENV{LLD_ROOT}" STREQUAL "")
-    list(APPEND _keel_lld_hints "$ENV{LLD_ROOT}/lib/cmake/lld")
 endif()
 
 if(APPLE)
@@ -75,7 +81,8 @@ find_package(LLVM REQUIRED CONFIG HINTS ${_keel_llvm_hints})
 if(LLVM_VERSION_MAJOR LESS 23)
     message(FATAL_ERROR "LLVM 23+ is required, found ${LLVM_PACKAGE_VERSION}")
 endif()
-find_package(LLD REQUIRED CONFIG HINTS ${_keel_lld_hints})
+# Prefer LLD from the selected LLVM SDK before looking at platform defaults.
+find_package(LLD REQUIRED CONFIG HINTS "${LLVM_CMAKE_DIR}/../lld" ${_keel_lld_hints})
 
 # Decide static vs shared LLVM/LLD linkage automatically based on installed LLD targets
 # (static on Ubuntu llvm-23-dev / static Windows builds; shared on Homebrew macOS)
