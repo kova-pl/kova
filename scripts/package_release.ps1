@@ -92,18 +92,28 @@ pub fn main() -> i64 {
 }
 '@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
 
-        foreach ($command in @('build', 'run', 'test')) {
-            & $compiler $command smoke
-            if ($LASTEXITCODE -ne 0) { throw "Package smoke $command failed ($LASTEXITCODE)." }
+        foreach ($mode in @('-O0', '--release')) {
+            foreach ($command in @('build', 'run')) {
+                & $compiler $command smoke $mode
+                if ($LASTEXITCODE -ne 0) { throw "Package smoke $command $mode failed ($LASTEXITCODE)." }
+            }
         }
+        & $compiler test smoke
+        if ($LASTEXITCODE -ne 0) { throw "Package smoke test failed ($LASTEXITCODE)." }
         $snapshot = & $compiler check smoke --emit-sema-json | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        foreach ($path in @('/std/sync/sync.keel')) {
-            if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
-                throw "Package smoke expected bundled $path in the semantic snapshot."
-            }
+        $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.keel"))
+        # Snapshot paths are relative to the entry file's directory.
+        $sourceDir = Join-Path $clean 'smoke/src'
+        $bundledFile = $snapshot.files | Where-Object {
+            $path = $_.path
+            if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
+            [IO.Path]::GetFullPath($path) -eq $bundledSync
+        }
+        if (-not $bundledFile) {
+            throw "Package smoke expected bundled $bundledSync in the semantic snapshot."
         }
         & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
         if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }
