@@ -46,6 +46,33 @@ fn cleanup_snapshot(directory: String, name: String) -> void {
     remove_path(directory)
 }
 
+fn assert_pending_snapshot(directory: String, name: String, label: String) -> void {
+    let options = snapshot_options_in(directory).with_environment_update(false)
+    defer options.destroy()
+    match expect_snapshot_with_options(name, name, options) {
+        Err(failure) => require(label, failure.kind == SnapshotErrorKind.Missing),
+        Ok(_) => assert(false),
+    }
+}
+
+fn assert_invalid_snapshot(directory: String, name: String, label: String) -> void {
+    let options = snapshot_options_in(directory).with_environment_update(false)
+    defer options.destroy()
+    match expect_snapshot_with_options(name, name, options) {
+        Err(failure) => require(label, failure.kind == SnapshotErrorKind.InvalidName),
+        Ok(_) => assert(false),
+    }
+}
+
+fn assert_created_snapshot(directory: String, name: String, label: String) -> void {
+    let options = snapshot_options_in(directory)
+    defer options.destroy()
+    match expect_snapshot_with_options(name, name, options) {
+        Ok(outcome) => require(label, outcome.action == SnapshotAction.Created),
+        Err(_) => assert(false),
+    }
+}
+
 fn read_text(path: String) -> String {
     let fs = OsFs.open(".") catch |_| {
         assert(false)
@@ -336,6 +363,52 @@ fn check_nested_lock_names(first: String, second: String) -> void {
 test "snapshot sidecars leave nested names available in either order" {
     check_nested_lock_names("foo", "foo.lock/bar")
     check_nested_lock_names("foo.lock/bar", "foo")
+}
+
+test "snapshot candidate suffixes are reserved for directories in either order" {
+    let candidate_first = make_temp_dir()
+    defer cleanup_snapshot(candidate_first, "alpha")
+    assert_pending_snapshot(candidate_first, "alpha", "flat candidate is written before nested name")
+    assert_invalid_snapshot(candidate_first, "alpha.snap.new/child", "candidate suffix is rejected as a directory")
+    require("flat candidate survives rejected nested name",
+        ends_with(read_text(candidate_first ++ "/alpha.snap.new"), "alpha\n"))
+
+    let nested_first = make_temp_dir()
+    defer cleanup_snapshot(nested_first, "alpha")
+    assert_invalid_snapshot(nested_first, "alpha.snap.new/child", "candidate suffix is rejected before flat name")
+    assert_pending_snapshot(nested_first, "alpha", "flat candidate is written after nested name")
+    require("flat candidate is written after rejection",
+        ends_with(read_text(nested_first ++ "/alpha.snap.new"), "alpha\n"))
+}
+
+test "snapshot baseline suffixes are reserved for directories in either order" {
+    let previous = env_get("KEEL_UPDATE_SNAPSHOTS")
+    defer restore_update_env(previous)
+    assert_eq(unsafe { setenv("KEEL_UPDATE_SNAPSHOTS", "1", 1) }, 0)
+
+    let baseline_first = make_temp_dir()
+    defer cleanup_snapshot(baseline_first, "alpha")
+    assert_created_snapshot(baseline_first, "alpha", "flat baseline is written before nested name")
+    assert_invalid_snapshot(baseline_first, "alpha.snap/child", "baseline suffix is rejected as a directory")
+    require("flat baseline survives rejected nested name",
+        ends_with(read_text(baseline_first ++ "/alpha.snap"), "alpha\n"))
+
+    let nested_first = make_temp_dir()
+    defer cleanup_snapshot(nested_first, "alpha")
+    assert_invalid_snapshot(nested_first, "alpha.snap/child", "baseline suffix is rejected before flat name")
+    assert_created_snapshot(nested_first, "alpha", "flat baseline is written after nested name")
+    require("flat baseline is written after rejection",
+        ends_with(read_text(nested_first ++ "/alpha.snap"), "alpha\n"))
+}
+
+test "snapshot directories reject generated suffixes" {
+    let directory = make_temp_dir()
+    defer remove_path(directory)
+    for suffix in [".snap", ".snap.new"] {
+        let nested = directory ++ "/nested" ++ suffix
+        assert_invalid_snapshot(nested, "child", "generated suffix is rejected in options.directory")
+        require("invalid snapshot directory is not created", !path_exists(nested))
+    }
 }
 
 test "JSON snapshots sort keys, preserve ordered arrays, and redact fields" {
