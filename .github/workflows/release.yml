@@ -77,12 +77,13 @@ jobs:
 
       - name: Verify the Linux release archive contents
         run: |
-          archive=$(find "$KEEL_DIST_DIR" -maxdepth 1 -name 'keel-v*-linux-x86_64.tar.gz' | head -n 1)
-          test -n "$archive"
+          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-linux-x86_64.tar.gz"
+          test -f "$archive"
           tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/[^/]+$'
-          (cd "$KEEL_DIST_DIR" && sha256sum --check --strict SHA256SUMS.txt)
+          scripts/verify_bootstrap_release.sh \
+            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -139,12 +140,13 @@ jobs:
 
       - name: Verify the macOS release archive contents
         run: |
-          archive=$(find "$KEEL_DIST_DIR" -maxdepth 1 -name 'keel-v*-macos-arm64.tar.gz' | head -n 1)
-          test -n "$archive"
+          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-macos-arm64.tar.gz"
+          test -f "$archive"
           tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/[^/]+$'
-          (cd "$KEEL_DIST_DIR" && shasum -a 256 --check --strict SHA256SUMS.txt)
+          scripts/verify_bootstrap_release.sh \
+            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -289,6 +291,13 @@ jobs:
           $actual = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($expected -ne $actual) { throw 'Windows checksum mismatch.' }
 
+      - name: Verify the Windows release archive layout and compiler alias
+        shell: bash
+        run: |
+          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-windows-x86_64.zip"
+          scripts/verify_bootstrap_release.sh \
+            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
+
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
         with:
@@ -304,16 +313,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Download platform packages
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: release-artifacts
 
-      - name: Merge and verify checksums
+      - name: Assemble and verify the local release bundle
         shell: bash
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          DIST_REPO: ${{ github.repository }}
         run: |
-          version=${RELEASE_VERSION#v}
+          set -euo pipefail
+          tag=$RELEASE_VERSION
+          [[ "$tag" == v* ]] || tag=v$tag
+          version=${tag#v}
           mkdir release
           for platform in linux-x64 macos-arm64 windows-x64; do
             case "$platform" in
@@ -324,7 +343,7 @@ jobs:
             archive="keel-v$version-$suffix"
             directory="release-artifacts/release-$platform"
             read -r hash filename extra < "$directory/SHA256SUMS.txt"
-            if [[ ! "$hash" =~ ^[a-fA-F0-9]{64}$ || "$filename" != "$archive" || -n "$extra" ]]; then
+            if [[ ! "$hash" =~ ^[a-f0-9]{64}$ || "$filename" != "$archive" || -n "$extra" ]]; then
               echo "::error::Invalid checksum record for $platform"
               exit 1
             fi
@@ -332,14 +351,39 @@ jobs:
             printf '%s  %s\n' "$hash" "$archive" >> release/SHA256SUMS.txt
           done
           cd release
+          sort -o SHA256SUMS.txt SHA256SUMS.txt
           sha256sum --check --strict SHA256SUMS.txt
+          cd ..
 
-      - name: Upload unified checksums
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          component='(0|[1-9][0-9]*)'
+          stable_pattern="^v$component\\.$component\\.$component$"
+          preview_pattern="^v$component\\.$component\\.$component-preview\\.[1-9][0-9]*$"
+          legacy_pattern='^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$'
+          if [[ "$tag" =~ $stable_pattern ]]; then
+            channel=stable
+            publish_mode=--check
+          elif [[ "$tag" =~ $preview_pattern ]]; then
+            channel=preview
+            publish_mode=--check
+          elif [[ "$tag" =~ $legacy_pattern ]]; then
+            channel=stable
+            publish_mode=--check-legacy
+          else
+            echo "::error::Unsupported release version: $tag"
+            exit 1
+          fi
+          KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE" scripts/publish_dist.sh "$publish_mode" \
+            "$DIST_REPO" "$channel" "$tag" "$SOURCE_COMMIT" release
+
+      - name: Upload verified release metadata
         uses: actions/upload-artifact@v4
         with:
-          name: release-checksums
+          name: release-metadata
           if-no-files-found: error
-          path: release/SHA256SUMS.txt
+          path: |
+            release/SHA256SUMS.txt
+            release/manifest.json
 
       - name: Publish GitHub Release
         if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -349,7 +393,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          assets=(release/keel-v*.tar.gz release/keel-v*.zip release/SHA256SUMS.txt)
+          assets=(release/keel-v*.tar.gz release/keel-v*.zip release/SHA256SUMS.txt release/manifest.json)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
