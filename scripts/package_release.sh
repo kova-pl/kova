@@ -157,18 +157,29 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     checksum=(shasum -a 256)
 fi
-{
-    (cd "$work" && "${checksum[@]}" "$archive")
-    (
-        cd "$dist"
-        shopt -s nullglob
-        for existing in keel-v*.tar.gz; do
-            if [[ "$existing" != "$archive" ]]; then
-                "${checksum[@]}" "$existing"
-            fi
-        done
-    )
-} > "$work/SHA256SUMS.txt"
-mv -- "$work/$archive" "$dist/$archive"
-mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
+(
+    # Keep the lock file in place so all publishers lock the same inode.
+    # Bash holds the lock on fd 9 after the Python helper exits.
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+    for destination in "$dist/$archive" "$dist/SHA256SUMS.txt"; do
+        if [[ -d "$destination" ]]; then
+            printf 'Cannot publish release file to a directory: %s\n' "$destination" >&2
+            exit 1
+        fi
+    done
+    {
+        (cd "$work" && "${checksum[@]}" "$archive")
+        (
+            cd "$dist"
+            shopt -s nullglob
+            for existing in keel-v*.tar.gz; do
+                if [[ "$existing" != "$archive" ]]; then
+                    "${checksum[@]}" "$existing"
+                fi
+            done
+        )
+    } > "$work/SHA256SUMS.txt"
+    mv -- "$work/$archive" "$dist/$archive"
+    mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
+) 9>> "$dist/.keel-package.lock"
 printf '%s\n' "$dist/$archive" "$dist/SHA256SUMS.txt"
