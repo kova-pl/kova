@@ -219,7 +219,10 @@ class Migration:
                     while last < len(self.words):
                         if self.words[last] in (';', '}'):
                             break
-                        if last > end + 1 and '\n' in self.source[self.tokens[last - 1].end:self.tokens[last].start]:
+                        # A binary operator still consumes its right operand
+                        # across newlines (including those inside comments).
+                        if (last > end + 1 and self.words[last - 1] not in BINARY and
+                                '\n' in self.source[self.tokens[last - 1].end:self.tokens[last].start]):
                             break
                         if self.words[last] in ('(', '[', '{'):
                             last = self.pairs[last]

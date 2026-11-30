@@ -92,6 +92,20 @@ class MigrationTests(unittest.TestCase):
         expected = expected.replace('x as u8', 'builtin.truncate[u8](x  )')
         self.rewrite(source, expected)
 
+    def test_continued_initializer_does_not_activate_shadowing_annotation(self):
+        for operator in ('+', '-', '*', '/', '%', '&', '^', '<<', '>>'):
+            for continuation in ('\n ', ' // continued\r\n ', ' /* continued\n */ '):
+                with self.subTest(operator=operator, continuation=continuation):
+                    source = (f'fn f(x: i64) {{\n let x: u32 = 1 {operator}'
+                              f'{continuation}2 {operator}{continuation}x as u32\n'
+                              ' return x as i64\n}\n')
+                    output, issues = MIGRATION.migrate(source)
+                    self.assertEqual(output, source.replace('x as i64', 'builtin.to[i64](x  )'))
+                    self.assertEqual([issue['status'] for issue in issues], ['ambiguous', 'rewrite'])
+                    self.assertIsNone(issues[0]['source_type'])
+                    self.assertTrue(issues[0]['reason'])
+                    self.assertEqual(issues[1]['source_type'], 'u32')
+
     def test_unknown_types_and_shadowing_are_not_guessed(self):
         for source in (
             'fn f(x: i64) { let x = unknown()\n return x as u8 }',
@@ -192,6 +206,27 @@ class MigrationTests(unittest.TestCase):
             malformed.write_text('fn f() { let x = "unterminated')
             self.assertEqual(self.cli('apply', root).returncode, 2)
             self.assertIn('x as u8', safe.read_text())
+
+    def test_cli_continued_initializer_requires_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'input.keel'
+            original = (b'fn f(x: i64) {\r\n let x: u32 = 1 + // continued\r\n'
+                        b' x as u32\r\n return x as i64\r\n}\r\n')
+            path.write_bytes(original)
+            self.assertEqual(self.cli('check', path).returncode, 1)
+            report = self.cli('report', path)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            initializer, later = json.loads(report.stdout)[0]['casts']
+            self.assertEqual(initializer['status'], 'ambiguous')
+            self.assertIsNone(initializer['source_type'])
+            self.assertEqual(later['source_type'], 'u32')
+            self.assertEqual(path.read_bytes(), original)
+            expected = original.replace(b'x as i64', b'builtin.to[i64](x  )')
+            for _ in range(2):
+                applied = self.cli('apply', path)
+                self.assertEqual(applied.returncode, 1, applied.stderr)
+                self.assertIn('ambiguous', applied.stdout)
+                self.assertEqual(path.read_bytes(), expected)
 
     def test_owned_state_has_no_legacy_casts(self):
         source = (ROOT / 'stage1/state.keel').read_text()
