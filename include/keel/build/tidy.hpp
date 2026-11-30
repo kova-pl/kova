@@ -47,12 +47,6 @@ struct TidyReport {
     }
 };
 
-// The build layer historically names this codec `parse_keel_mod`. Keep the
-// concise public spelling available to tools that consume the tidy API.
-[[nodiscard]] inline bool parse_manifest(const std::string& content, Manifest& out, std::string& error) {
-    return parse_keel_mod(content, out, error);
-}
-
 namespace tidy_detail {
 
 namespace fs = std::filesystem;

@@ -490,6 +490,28 @@ bool parse_keel_work(const std::string& content, WorkspaceManifest& out, std::st
     return true;
 }
 
+bool parse_mod_kova(const std::string&, ModKovaManifest&, std::string& err) {
+    err = "mod.kova: UNIMPLEMENTED";
+    return false;
+}
+
+bool inherit_workspace_dependency(const ManifestDependency&, const WorkspaceManifest&,
+                                  ManifestDependency&, std::string& err) {
+    err = "workspace dependency inheritance: UNIMPLEMENTED";
+    return false;
+}
+
+bool discover_workspace_members(const ManifestLocation&, std::vector<WorkspaceMember>&,
+                                std::string& err) {
+    err = "workspace member discovery: UNIMPLEMENTED";
+    return false;
+}
+
+bool locate_project_context(const std::filesystem::path&, ProjectContext&, std::string& err) {
+    err = "project context discovery: UNIMPLEMENTED";
+    return false;
+}
+
 bool init_package(const std::string& dir, const std::string& name,
                   const std::string& mode, std::string& err) {
     namespace fs = std::filesystem;

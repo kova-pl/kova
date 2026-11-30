@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -27,6 +29,10 @@ struct ManifestDependency {
     std::string hash;
     bool lazy = false;
     std::map<std::string, OptionValue> options;
+
+    // An inherited dependency names a workspace pool entry. Only options may
+    // accompany this reference, and the enclosing map still supplies the local alias.
+    std::optional<std::string> workspace_alias;
 };
 
 struct Manifest {
@@ -54,6 +60,31 @@ struct WorkspaceManifest {
     std::map<std::string, std::string> registries;
     std::string remote_cache_url;
     std::string remote_cache_mode;
+    // Concrete dependencies keyed by pool alias. Paths are relative to the workspace root.
+    std::map<std::string, ManifestDependency> deps;
+};
+
+struct ModKovaManifest {
+    // A valid document declares a package, a workspace, or both.
+    std::optional<Manifest> package;
+    std::optional<WorkspaceManifest> workspace;
+};
+
+struct ManifestLocation {
+    std::filesystem::path root;
+    std::filesystem::path manifest_path;  // Absolute path to the selected file in root.
+};
+
+struct WorkspaceMember {
+    ManifestLocation location;
+    Manifest manifest;
+};
+
+struct ProjectContext {
+    // A standalone package has no workspace. A workspace invocation can have
+    // no selected package. A combined root can use the same file for both.
+    std::optional<ManifestLocation> package;
+    std::optional<ManifestLocation> workspace;
 };
 
 struct DefaultStepDag {
@@ -74,9 +105,51 @@ struct DefaultStepDag {
 [[nodiscard]] bool valid_package_name(std::string_view name) noexcept;
 [[nodiscard]] bool valid_capability(std::string_view capability) noexcept;
 
-// Pure-data isomorphic parser for `keel.mod` and `keel.work` (zero code execution).
+// Legacy pure-data codecs retain their grammar and filename diagnostics.
+// They produce concrete dependencies and an empty workspace dependency pool.
+// Success replaces out and clears err. Failure preserves out and sets err.
 [[nodiscard]] bool parse_keel_mod(const std::string& content, Manifest& out, std::string& err);
 [[nodiscard]] bool parse_keel_work(const std::string& content, WorkspaceManifest& out, std::string& err);
+
+// Compatibility spelling for the keel.mod codec, also available through tidy.hpp.
+[[nodiscard]] inline bool parse_manifest(const std::string& content, Manifest& out, std::string& err) {
+    return parse_keel_mod(content, out, err);
+}
+
+// The following mod.kova entry points currently report UNIMPLEMENTED.
+// Success replaces out and clears err. Failure preserves out and sets err.
+//
+// Parses static mod.kova data with no filesystem access or code evaluation.
+// Inherited references stay unresolved in all three package dependency scopes.
+// Invalid data reports a mod.kova diagnostic with the source position.
+[[nodiscard]] bool parse_mod_kova(const std::string& content, ModKovaManifest& out, std::string& err);
+
+// Copies the referenced concrete pool entry and applies member options by key,
+// with the member value taking precedence. The result has no workspace alias
+// and its path, if present, is still relative to the workspace root.
+// Missing aliases, inherited pool entries and mixed source/reference fields are errors.
+[[nodiscard]] bool inherit_workspace_dependency(const ManifestDependency& dependency,
+                                                const WorkspaceManifest& workspace,
+                                                ManifestDependency& out, std::string& err);
+
+// Reads the selected workspace file and discovers its declared packages.
+// Member paths are root-relative and '*' matches one directory component.
+// Include a package declared at the combined root. Return each member once,
+// in normalized path order. A wildcard may match no packages.
+// Explicit missing packages, paths escaping the root, duplicate package names
+// and unreadable or invalid manifests are errors.
+[[nodiscard]] bool discover_workspace_members(const ManifestLocation& workspace,
+                                              std::vector<WorkspaceMember>& out, std::string& err);
+
+// Accepts a directory or a file within a project. An empty start uses the
+// current directory. Returns absolute, normalized roots and manifest paths.
+// Discovery selects mod.kova in a directory when present and otherwise selects
+// the applicable legacy files keel.mod and keel.work. A selected file that
+// cannot be read or parsed is an error, as is finding no project.
+// The nearest package joins the nearest enclosing workspace only if it is
+// a declared member or the workspace's own root package.
+[[nodiscard]] bool locate_project_context(const std::filesystem::path& start,
+                                          ProjectContext& out, std::string& err);
 
 // Initializes a new Keel package directory (`keel init [--bin | --lib | --work]`).
 [[nodiscard]] bool init_package(const std::string& dir, const std::string& name,
