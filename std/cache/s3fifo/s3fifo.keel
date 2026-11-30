@@ -75,6 +75,55 @@ impl[K: HashKey, V] CacheShard[K, V] {
         reserve_cache_inserts(self.entries, 1, self.entries.len() + 1)
     }
 
+    // Both gates are held. The admission lookup established that the key is
+    // absent, and the policy gate has prevented any other insert since then.
+    fn insert_absent_resident(self, key: K, hash: i64, resident: Resident[V]) -> void {
+        let header = self.entries.header.raw()
+        let mut state = map_load_header(header)
+        if state.used >= state.capacity - state.capacity / 4 {
+            let capacity = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
+            state = self.entries.rehash(state, capacity)
+        }
+        let mask = state.capacity - 1
+        let mut bucket = hash & mask
+        while map_read_slot(state.slots, bucket) >= 0 {
+            bucket = (bucket + 1) & mask
+        }
+        if map_read_slot(state.slots, bucket) == map_empty_slot() { state.used += 1 }
+        let dense = state.length
+        map_store_entry[K, Resident[V]](state.entries, dense, MapEntry[K, Resident[V]] {
+            hash: hash, key: key, value: resident,
+        })
+        state.length += 1
+        unsafe { keel_typed_buf_set_len(state.entries, state.length) }
+        map_write_slot(state.slots, bucket, dense)
+        map_store_header(header, state)
+    }
+
+    // Remove a probed resident while holding the shard gate. The slot for
+    // the moved dense entry can be found by index using its stored hash.
+    fn remove_resident_at(self, mut state: MapHeader, bucket: i64, dense: i64) -> void {
+        let last = state.length - 1
+        if dense != last {
+            let moved = map_entry_at[K, Resident[V]](state.entries, last)
+            let mask = state.capacity - 1
+            let mut moved_bucket = moved.hash & mask
+            while map_read_slot(state.slots, moved_bucket) != last {
+                moved_bucket = (moved_bucket + 1) & mask
+            }
+            map_store_entry[K, Resident[V]](state.entries, dense, moved)
+            map_write_slot(state.slots, moved_bucket, dense)
+        }
+        unsafe { keel_typed_buf_set_len(state.entries, last) }
+        map_write_slot(state.slots, bucket, map_tombstone_slot())
+        state.length = last
+        if last == 0 {
+            map_fill_slots(state.slots, state.capacity, map_empty_slot())
+            state.used = 0
+        }
+        map_store_header(self.entries.header.raw(), state)
+    }
+
     // Caller holds the shard gate. Hits change only the capped frequency.
     fn hit(self, key: K) -> Option[V] {
         let mut entry = self.entries.get(key) orelse { return None }
@@ -307,9 +356,9 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
         shard.gate.lock()
         defer shard.gate.unlock()
-        if cancelable && is_canceled() { return None }
         let slot = policy.free.peek_front() orelse policy.keys.len()
-        let _ = shard.entries.insert(key, Resident[V] { value: value, weight: weight, hits: 0, slot: slot })
+        if cancelable && is_canceled() { return None }
+        shard.insert_absent_resident(key, hash, Resident[V] { value: value, weight: weight, hits: 0, slot: slot })
         policy.enqueue(slot, ResidentKey[K] { key: key, hash: hash }, to_main)
         if !to_main { counts.small += weight }
         counts.total += weight
@@ -380,14 +429,21 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let mut entry = shard.entries.index_get(key)
         assert_msg(entry.slot == slot, "S3-FIFO queue slot does not match its resident")
         let keep = !force && (if small { entry.hits > 1 } else { entry.hits > 0 })
-        // The first eviction step commits admission. Check under the shard
-        // gate before changing any resident, including its hit count.
+        let hash = self.hash(key)
+        let state = map_load_header(shard.entries.header.raw())
+        let bucket = shard.entries.probe(state, key, hash)
+        let dense = map_read_slot(state.slots, bucket)
+        assert_msg(dense >= 0, "missing S3-FIFO resident")
+        // The first eviction step commits admission. Check after probing so
+        // the resident update or removal can commit without key callbacks.
         if cancelable && is_canceled() { return None }
         if keep {
             entry.hits = if small { 0 } else { entry.hits - 1 }
-            let _ = shard.entries.insert(key, entry)
+            let mut stored = map_entry_at[K, Resident[V]](state.entries, dense)
+            stored.value = entry
+            map_store_entry[K, Resident[V]](state.entries, dense, stored)
         } else {
-            let _ = shard.entries.remove(key)
+            shard.remove_resident_at(state, bucket, dense)
         }
         return Some(EvictionStep { weight: entry.weight, evicted: !keep })
     }

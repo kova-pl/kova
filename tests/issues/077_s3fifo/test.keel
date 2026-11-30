@@ -165,15 +165,12 @@ impl HashKey for CancelKey {
     pub fn equal(self, other: CancelKey) -> bool { return self.id == other.id }
 }
 
-fn assert_admission_result(result: Result[i64, CacheLoadErr], cancel_on_lookup: bool) -> void {
-    assert_msg(match result {
-        Ok(value) => !cancel_on_lookup && value == 3,
-        Err(CacheLoadErr.Canceled) => cancel_on_lookup,
-        _ => false,
-    }, "flight result must match the admission decision")
+fn assert_admission_canceled(result: Result[i64, CacheLoadErr]) -> void {
+    assert_msg(match result { Err(CacheLoadErr.Canceled) => true, _ => false },
+               "flight must report cancellation before admission")
 }
 
-fn check_admission_cancellation(cancel_on_lookup: bool) -> void {
+fn check_admission_cancellation(hash_calls: i64) -> void {
     let remaining = Vec[i64].with_capacity(1)
     defer remaining.destroy()
     remaining.push(0)
@@ -192,20 +189,21 @@ fn check_admission_cancellation(cancel_on_lookup: bool) -> void {
     let tasks = TaskMgr.isolated(4, 8)
     defer tasks.destroy()
     let leader = tasks.spawn(move || {
-        assert_admission_result(cache.get_or_try_init(incoming, move || -> Result[i64, CacheLoadErr] {
+        assert_admission_canceled(cache.get_or_try_init(incoming, move || -> Result[i64, CacheLoadErr] {
             started.complete()
             await_signal(release)
-            // Eviction hashes the resident for lookup and again for removal.
+            // Eviction hashes the resident for lookup and again to find the
+            // bucket for removal. Both calls precede the eviction commit.
             // Only the leader touches the resident while the hook is armed.
-            let _ = remaining.set(0, if cancel_on_lookup { 1 } else { 2 })
+            let _ = remaining.set(0, hash_calls)
             return Ok(3)
-        }), cancel_on_lookup)
+        }))
         assert_msg(is_canceled(), "eviction did not trigger cancellation")
     })
     assert(match leader { Ok(_) => true, Err(_) => false })
     await_signal(started)
     let follower = tasks.spawn(move || {
-        assert_admission_result(cache.get_or_try_init(incoming, unexpected_loader), cancel_on_lookup)
+        assert_admission_canceled(cache.get_or_try_init(incoming, unexpected_loader))
     })
     assert(match follower { Ok(_) => true, Err(_) => false })
     let until = deadline()
@@ -215,17 +213,17 @@ fn check_admission_cancellation(cancel_on_lookup: bool) -> void {
     release.complete()
     assert_msg(tasks.join(deadline()), "flight did not wake its follower")
 
-    assert_eq(cache.get(resident) orelse -1, if cancel_on_lookup { 2 } else { -1 })
-    assert_eq(cache.get(incoming) orelse -1, if cancel_on_lookup { -1 } else { 3 })
+    assert_eq(cache.get(resident) orelse -1, 2)
+    assert(cache.get(incoming).is_none())
     let usage = cache.usage()
     assert_eq(usage.entries, 1)
-    assert_eq(usage.bytes, if cancel_on_lookup { 2 } else { 3 })
+    assert_eq(usage.bytes, 2)
 }
 
 test "cancellation before eviction preserves the resident and wakes the follower" {
-    check_admission_cancellation(true)
+    check_admission_cancellation(1)
 }
 
-test "cancellation during committed eviction still admits the shared value" {
-    check_admission_cancellation(false)
+test "cancellation in the removal probe preserves the resident and wakes the follower" {
+    check_admission_cancellation(2)
 }
