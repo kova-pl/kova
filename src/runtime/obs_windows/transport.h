@@ -20,7 +20,8 @@ typedef struct {
  * (1..65535), or -1 without retaining resources. Config strings are borrowed
  * only for this call. OpenSSL 3 DLLs must be beside the executable or in a
  * trusted system/installation directory, as for the shared mTLS client.
- * Serve using keel_obs_serve_once; its idle return is -1. Serialize all calls
+ * Serve using keel_obs_serve_once; it returns 0 only after the reply and both
+ * TLS close_notify phases complete, or -1 on idle/error/timeout. Serialize all calls
  * with the stub's other control operations. The POSIX pathname API remains
  * unsupported on Windows: credentials must be supplied explicitly here. */
 int keel_obs_windows_listen(keel_obs_stub_t *stub, const keel_obs_windows_tls_config_t *config);

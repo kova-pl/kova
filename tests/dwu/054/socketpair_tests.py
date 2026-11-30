@@ -62,6 +62,9 @@ def run(root):
             stream.suppress_ragged_eofs = False
             tls.require(stream.recv(1) == b"", "missing TLS close_notify")
             stream.unwrap().close()
+    for stall in (False, True):
+        with connection(root, False) as stream:
+            tls.unacknowledged_shutdown(stream, stall)
     for options in ({"identity": None}, {"identity": "rogue"}, {"identity": "expired"},
                     {"identity": "wrong-name"}, {"identity": "duplicate-name"},
                     {"identity": "wrong-purpose"}, {"cert": "expired-server"},

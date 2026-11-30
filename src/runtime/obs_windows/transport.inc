@@ -343,13 +343,16 @@ static int obs_windows_serve_peer(keel_obs_stub_t *stub, struct obs_windows_tran
     hdr->flags = hdr->flags ? admission : 0;
     hdr->crc32 = keel_obs_wire_crc32(hdr, &frame.body);
     if (!obs_tls_transfer(ssl, fd, &frame, sizeof(*hdr) + hdr->payload_len, true, end)) goto done;
-    result = 0;
     /* Complete both close_notify phases within the same connection budget.
      * Closing immediately after the first phase races the peer's TLS shutdown. */
     while (obs_transport_now() < end) {
         obs_tls.ERR_clear_error();
         int status = obs_tls.SSL_shutdown(ssl);
-        if (status == 1 || (status < 0 && !obs_tls_wait(ssl, fd, status, end))) break;
+        if (status == 1) {
+            result = 0;
+            break;
+        }
+        if (status < 0 && !obs_tls_wait(ssl, fd, status, end)) break;
     }
 done:
     if (ssl) obs_tls.SSL_free(ssl);

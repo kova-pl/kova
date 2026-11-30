@@ -119,9 +119,10 @@ static int server(int argc, char **argv) {
 #endif
         CHECK(keel_obs_windows_listen(stub.get(), &tls) == -1);
         CHECK(keel_obs_serve_once(stub.get()) == -1); // Nonblocking, idle listener.
+        std::atomic<unsigned> served{0};
         std::jthread worker([&](std::stop_token stop) {
             while (!stop.stop_requested()) {
-                keel_obs_serve_once(stub.get());
+                if (keel_obs_serve_once(stub.get()) == 0) ++served;
                 std::this_thread::sleep_for(1ms);
             }
         });
@@ -130,6 +131,9 @@ static int server(int argc, char **argv) {
         std::cin >> command;
         worker.request_stop();
         worker.join();
+        if (std::string_view(argv[1]) == "shutdown") {
+            std::cout << "served " << served.load() << std::endl;
+        }
         if (command == 'd') break; // Exercise destroy while the listener is live.
         keel_obs_windows_stop(stub.get());
         keel_obs_windows_stop(stub.get());

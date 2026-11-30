@@ -572,7 +572,7 @@ static keel_obs_status_t poll_ring(keel_obs_stub_t *stub, keel_obs_payload_t *bo
     atomic_store_explicit(&w->tail, tail + count, memory_order_release);
     body->page.count = count;
     body->page.dropped = atomic_load_explicit(&w->dropped, memory_order_relaxed);
-    *out = offsetof(keel_obs_page_t, records) + count * sizeof(body->page.records[0]);
+    *out = (uint32_t)(offsetof(keel_obs_page_t, records) + count * sizeof(body->page.records[0]));
     return body->page.dropped || count < head - tail ? KEEL_OBS_PARTIAL : KEEL_OBS_OK;
 }
 

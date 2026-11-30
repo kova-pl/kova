@@ -59,8 +59,9 @@ def certificates(root):
 
 
 @contextlib.contextmanager
-def server(root, cert="server", probe=None):
-    process = subprocess.Popen([probe or PROBE, "server", str(root / f"{cert}.pem"),
+def server(root, cert="server", probe=None, expected_served=None):
+    mode = "server" if expected_served is None else "shutdown"
+    process = subprocess.Popen([probe or PROBE, mode, str(root / f"{cert}.pem"),
                                 str(root / f"{cert}.key"), str(root / "ca.pem")],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True)
@@ -80,6 +81,9 @@ def server(root, cert="server", probe=None):
             process.communicate()
             raise AssertionError("server did not shut down within its I/O budget")
         require(process.returncode == 0, out + err)
+        if expected_served is not None:
+            require(out.splitlines() == [f"served {expected_served}", "stopped"],
+                    f"unexpected successful serve count: {out!r}")
 
 
 def connect(root, port, identity="trusted", ca="ca", hostname="127.0.0.1", tls12=False):
@@ -128,6 +132,36 @@ def exchange(root, port, request=None):
         require(stream.recv(1) == b"", "missing TLS close_notify")
         stream.unwrap().close()
         return status, flags, body
+
+
+def unacknowledged_shutdown(stream, stall):
+    stream.sendall(frame())
+    header = exact(stream, HEADER.size)
+    fields = HEADER.unpack(header)
+    require(fields[6] == 0, "trusted request failed before shutdown")
+    body = exact(stream, fields[3])
+    require(zlib.crc32(header[:28] + b"\0" * 4 + body) == fields[7], "wire CRC")
+    stream.suppress_ragged_eofs = False
+    require(stream.recv(1) == b"", "missing server close_notify")
+    # Reading close_notify does not send the acknowledgement; only unwrap does.
+    # Either close TCP now, or keep it open until the server's deadline expires.
+    if stall:
+        with socket.socket(fileno=stream.detach()) as raw:
+            raw.settimeout(2)
+            require(raw.recv(1) == b"", "shutdown timeout left TCP open")
+
+
+def shutdown_results(root):
+    with server(root, expected_served=1) as (_, port):
+        require(exchange(root, port)[0] == 0, "acknowledged shutdown")
+    for stall in (False, True):
+        with server(root, expected_served=0) as (_, port):
+            with connect(root, port) as stream:
+                unacknowledged_shutdown(stream, stall)
+    # The shared client returns its reply and destroys its stream without a
+    # close_notify acknowledgement. Its valid replies must not imply serve success.
+    with server(root, expected_served=0) as (_, port):
+        shared_client(root, port)
 
 
 def rejected(root, port, **options):
@@ -180,6 +214,7 @@ def unicode_deployment(root):
 def run(root):
     certificates(root)
     unicode_deployment(root)
+    shutdown_results(root)
     with server(root) as (process, port):
         require(exchange(root, port)[0] == 0, "trusted overview")
         shared_client(root, port)
