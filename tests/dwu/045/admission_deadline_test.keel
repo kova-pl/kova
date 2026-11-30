@@ -1,0 +1,83 @@
+//! Scope and shield deadlines apply even when the lock can grant immediately.
+
+package dwu.w3_045
+
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
+
+fn expect_timeout[T](result: Result[T, RwLockErr]) -> void {
+    match result {
+        Err(RwLockErr.TimedOut) => {},
+        _ => assert_msg(false, "admission must honor the effective deadline"),
+    }
+}
+
+fn expired_admissions(lock: RwLock[i64]) -> void {
+    match lock.try_upgradable_read() {
+        Some(move guard) => expect_timeout(guard.upgrade()),
+        None => assert_msg(false, "upgrade fixture could not reserve the lock"),
+    }
+    expect_timeout(lock.read())
+    expect_timeout(lock.write_until(monotonic_now_ns() + 5_000_000_000))
+    expect_timeout(lock.upgradable_read())
+}
+
+fn after_scope_deadline(lock: RwLock[i64], deadline: i64) -> void {
+    while monotonic_now_ns() < deadline {}
+    expired_admissions(lock)
+}
+
+fn check_deadlines() -> Result[void, RwLockErr] {
+    let manager = TaskMgr.isolated(2, 0)
+    let fast = RwLock[i64].create(0)
+    let queued = RwLock[i64].create(0)
+    using let reader = try queued.read()
+    let deadline = monotonic_now_ns() + 250_000_000
+    let scope = TaskScope.create(manager, deadline)
+
+    scope.spawn(move || { after_scope_deadline(fast, deadline) }) catch |_| {
+        return Err(RwLockErr.Other)
+    }
+    scope.spawn(move || {
+        match queued.upgradable_read() {
+            Ok(move guard) => expect_timeout(guard.upgrade()),
+            Err(_) => assert_msg(false, "queued upgrade did not obtain its initial reservation"),
+        }
+    }) catch |_| { return Err(RwLockErr.Other) }
+
+    // Keep the reader until the upgrade times out, then verify its reservation
+    // and queue entry were both detached.
+    assert_msg(manager.join(deadline + 2_000_000_000), "scope deadline fixtures did not finish")
+    let scope_status = scope.join()
+    assert_msg(scope_status == 0 || scope_status == -1, "unexpected scope outcome")
+    scope.destroy()
+    reader.destroy()
+    let state = queued.snapshot()
+    assert_msg(!state.upgrader && !state.writer && state.waiting == 0,
+        "scope timeout must clean up a queued upgrade",
+    )
+    queued.destroy()
+
+    manager.spawn(move || {
+        with_cancel_shield[void](0, || { expired_admissions(fast) })
+    }) catch |_| { return Err(RwLockErr.Other) }
+    assert_msg(manager.join(monotonic_now_ns() + 2_000_000_000), "shield fixture did not finish")
+
+    let empty = fast.snapshot()
+    assert_msg(empty.readers == 0 && !empty.writer && !empty.upgrader && empty.waiting == 0,
+        "expired immediate attempts must leave the lock idle",
+    )
+    fast.destroy()
+    manager.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match check_deadlines() {
+        Ok(_) => {
+            println("DWU 045 effective admission deadlines PASS")
+            return 0
+        },
+        Err(_) => { return 1 },
+    }
+}

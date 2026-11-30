@@ -1,0 +1,56 @@
+//! Inject a failed completion allocation while constructing an RwLock.
+
+package std.sync.rwlock
+
+import std.err.{TrapKind, isolate}
+
+const LIVE_STATE: Key[i64] = Key[i64] {}
+
+fn adjust_live_state(delta: i64) -> void {
+    let counter = context.get(LIVE_STATE) orelse 0
+    unsafe {
+        let live = ptr_load[i64](counter, 0)
+        ptr_store[i64](counter, 0, live + delta)
+    }
+}
+
+fn track_state_alloc(bytes: i64) -> i64 {
+    let address = __alloc_state(bytes)
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    adjust_live_state(1)
+    return address
+}
+
+fn track_state_free(address: i64) -> void {
+    __free_state(address)
+    adjust_live_state(-1)
+}
+
+fn construct_lock() -> void {
+    let lock = RwLock[i64].create(0)
+    lock.destroy()
+}
+
+fn main() -> i64 {
+    let counter = __alloc_state(sizeof[i64]())
+    assert_eq(if counter != 0 { 1 } else { 0 }, 1)
+    defer __free_state(counter)
+    unsafe { ptr_store[i64](counter, 0, 0) }
+
+    let result = with (LIVE_STATE: counter) {
+        isolate[void](construct_lock)
+    }
+    match result {
+        Ok(_) => assert_msg(false, "completion allocation failure must trap"),
+        Err(info) => {
+            assert_msg(info.kind == TrapKind.ExplicitPanic && info.message == "std.sync.rwlock: out of memory",
+                "isolation must catch the constructor's out-of-memory trap",
+            )
+        },
+    }
+    assert_msg(unsafe { ptr_load[i64](counter, 0) } == 0,
+        "constructor must free the probe buffer, gate, and lock state on failure",
+    )
+    println("DWU 045 constructor rollback PASS")
+    return 0
+}

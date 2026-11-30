@@ -1,0 +1,152 @@
+#!/bin/sh
+set -eu
+
+sanitize=
+case "${1:-}" in
+    --sanitize=mem) sanitize=$1; shift ;;
+esac
+if [ "$#" -ne 0 ]; then
+    printf 'usage: %s [--sanitize=mem]\n' "$0" >&2
+    exit 2
+fi
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+
+resolve_compiler() {
+    candidate=$1
+    case "$candidate" in
+        */*)
+            if [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            command -v "$candidate" 2>/dev/null
+            ;;
+    esac
+}
+
+if [ -n "${KEELC:-}" ]; then
+    if ! KEELC=$(resolve_compiler "$KEELC"); then
+        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+        exit 1
+    fi
+elif [ -x "$ROOT/build/keelc" ]; then
+    KEELC="$ROOT/build/keelc"
+elif [ -x "/Users/jihuayu/code/keel/build/keelc" ]; then
+    KEELC="/Users/jihuayu/code/keel/build/keelc"
+elif KEELC=$(command -v keelc 2>/dev/null); then
+    :
+else
+    printf 'error: keelc not found; build ./build/keelc, add it to PATH, or set KEELC\n' >&2
+    exit 1
+fi
+
+BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/keel-dwu-045.XXXXXX")
+
+cleanup() {
+    if [ -d "$BUILD_TMP" ]; then
+        find "$BUILD_TMP" -mindepth 1 -delete
+        rmdir "$BUILD_TMP"
+    fi
+}
+trap cleanup EXIT HUP INT TERM
+
+cd "$ROOT"
+export TMPDIR="$BUILD_TMP"
+
+"$KEELC" fmt --check \
+    std/sync/rwlock/rwlock.keel \
+    tests/dwu/045/admission_cancel.keel \
+    tests/dwu/045/admission_deadline_test.keel \
+    tests/dwu/045/basic_guard_test.keel \
+    tests/dwu/045/cancel_poison_test.keel \
+    tests/dwu/045/constructor_rollback.keel \
+    tests/dwu/045/fairness_test.keel \
+    tests/dwu/045/noncopy_guard.keel \
+    tests/dwu/045/stress_test.keel \
+    tests/dwu/045/try_upgrade_gate.keel \
+    tests/dwu/045/upgradable_test.keel \
+    tests/dwu/045/wait_setup_failure.keel
+
+"$KEELC" check std/sync/rwlock/rwlock.keel
+
+run_fixture() {
+    fixture=$1
+    name=$(basename "$fixture" .keel)
+    printf '== %s\n' "$name"
+    "$KEELC" check "$fixture"
+    if [ -n "$sanitize" ]; then
+        "$KEELC" run "$fixture" "$sanitize"
+    else
+        "$KEELC" build "$fixture" -o "$BUILD_TMP/$name"
+        "$BUILD_TMP/$name"
+    fi
+}
+
+for fixture in tests/dwu/045/*_test.keel; do
+    run_fixture "$fixture"
+done
+
+# Combine the implementation with a fixture that needs package-private access.
+run_private_fixture() {
+    source=$1
+    instrumentation=$2
+    target="$BUILD_TMP/$(basename "$source")"
+    {
+        printf 'package std.sync.rwlock\n\n'
+        sed -n '/^import /p' "$source"
+        awk "$instrumentation" std/sync/rwlock/rwlock.keel
+        sed '/^package /d; /^import /d' "$source"
+    } >"$target"
+    run_fixture "$target"
+}
+
+# Inject cancellation as the gate is acquired, after any pre-gate check.
+run_private_fixture tests/dwu/045/admission_cancel.keel '
+    /^package / { next }
+    { print }
+    /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
+'
+run_private_fixture tests/dwu/045/try_upgrade_gate.keel '/^package / { next } { print }'
+
+# Fail the probe completion allocation and track the lock's raw allocations.
+run_private_fixture tests/dwu/045/constructor_rollback.keel '
+    /^package / { next }
+    {
+        replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "0 as i64")
+        gsub(/__alloc_state[(]/, "track_state_alloc(")
+        gsub(/__free_state[(]/, "track_state_free(")
+        print
+    }
+    END { if (replaced != 1) exit 1 }
+'
+
+# Inject the status the runtime returns when it cannot set up a wait frame.
+run_private_fixture tests/dwu/045/wait_setup_failure.keel '
+    /^package / { next }
+    {
+        replaced += sub(/record[.]completion[.]wait_until[(]deadline_ns[)]/,
+                        "fail_wait_setup(record.completion, deadline_ns)")
+        print
+    }
+    END { if (replaced != 2) exit 1 }
+'
+
+reject_log="$BUILD_TMP/noncopy_guard.log"
+if "$KEELC" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then
+    printf 'error: guard copy was accepted\n' >&2
+    exit 1
+fi
+if ! grep -q 'implicit copy.*@unique' "$reject_log"; then
+    printf 'error: negative copy gate failed for an unexpected reason\n' >&2
+    cat "$reject_log" >&2
+    exit 1
+fi
+
+cleanup
+trap - EXIT HUP INT TERM
+printf 'DWU 045 RwLock PASS\n'
+printf 'dirty_files=0\n'

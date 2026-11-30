@@ -1,0 +1,226 @@
+//! DWU 045: linear guard lifecycle, timeout cleanup, and poisoning.
+
+package dwu.w3_045
+
+import std.mem.{ArenaMgr}
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.task.{monotonic_now_ns}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let lock = RwLock[i64].create(7)
+
+    {
+        using let first = try lock.read()
+        using let second = try lock.read()
+        require("two readers share the value", first.get() == 7 && second.get() == 7)
+        let shared = lock.snapshot()
+        require("reader count", shared.readers == 2 && !shared.writer && !shared.upgrader)
+
+        match lock.try_write() {
+            Some(move writer) => {
+                writer.destroy()
+                require("try_write must fail beside readers", false)
+            },
+            None => require("try_write fails beside readers", true),
+        }
+
+        let upgradable = lock.try_upgradable_read() orelse { return Err(RwLockErr.Other) }
+        require("upgrader coexists with readers", upgradable.get() == 7)
+        match lock.try_upgradable_read() {
+            Some(move extra) => {
+                extra.destroy()
+                require("second upgrader must be rejected", false)
+            },
+            None => require("single upgrader invariant", true),
+        }
+        upgradable.destroy()
+    }
+    require("all shared counts drained", lock.snapshot().readers == 0 &&
+        !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
+    )
+
+    let writer = lock.try_write() orelse { return Err(RwLockErr.Other) }
+    require("try_write succeeds alone", writer.get() == 7)
+    writer.set(9)
+    require("replace returns the previous value", writer.replace(11) == 9)
+    require("update returns the new value", writer.update(|value| value + 3) == 14)
+    require("write excludes readers", match lock.try_read() {
+        Some(move guard) => {
+            guard.destroy()
+            false
+        },
+        None => true,
+    },
+    )
+    require("write excludes a second writer", match lock.try_write() {
+        Some(move guard) => {
+            guard.destroy()
+            false
+        },
+        None => true,
+    },
+    )
+
+    let downgraded = writer.downgrade()
+    require("write-to-read downgrade", downgraded.get() == 14)
+    let downgraded_state = lock.snapshot()
+    require(
+        "downgrade releases exclusivity",
+        !downgraded_state.writer && downgraded_state.readers == 1,
+    )
+    let extra_seen = match lock.try_read() {
+        Some(move guard) => {
+            let value = guard.get()
+            guard.destroy()
+            value == 14
+        },
+        None => false,
+    }
+    if !extra_seen {
+        downgraded.destroy()
+        return Err(RwLockErr.Other)
+    }
+    require("readers coexist after downgrade", true)
+    downgraded.destroy()
+
+    {
+        let granted = try lock.write()
+        using let automatic = move granted
+        automatic.set(21)
+    }
+    require("using releases a write guard", lock.snapshot().writer == false &&
+        lock.snapshot().readers == 0,
+    )
+
+    let expired_deadline = monotonic_now_ns() - 1
+    let read_expired = match lock.read_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    let write_expired = match lock.write_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    let upgradable_expired = match lock.upgradable_read_until(expired_deadline) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    require("expired read deadline is rejected", read_expired)
+    require("expired write deadline is rejected", write_expired)
+    require("expired upgradable-read deadline is rejected", upgradable_expired)
+    require("expired fast paths leave no counts", lock.snapshot().readers == 0 &&
+        !lock.snapshot().writer && !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
+    )
+
+    let held = try lock.read()
+    let expired = match lock.write_until(monotonic_now_ns() + 1_000_000) {
+        Err(RwLockErr.TimedOut) => true,
+        Ok(move guard) => {
+            guard.destroy()
+            false
+        },
+        Err(_) => false,
+    }
+    require("write deadline times out", expired)
+    require("timed-out waiter leaves no queue", lock.snapshot().waiting == 0 &&
+        lock.snapshot().readers == 1,
+    )
+    held.destroy()
+    require("timeout did not steal the reader", lock.snapshot().readers == 0)
+    lock.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    let arena_lock = with (mem: arena) {
+        RwLock[i64].create(31)
+    }
+    arena.destroy()
+    let arena_reader = arena_lock.read() catch |error| { return Err(error) }
+    require("arena-created lock retains its cell", arena_reader.get() == 31)
+    arena_reader.destroy()
+    let arena_writer = arena_lock.write() catch |error| { return Err(error) }
+    arena_writer.set(32)
+    arena_writer.destroy()
+    let arena_upgradable = arena_lock.upgradable_read() catch |error| { return Err(error) }
+    let arena_after = arena_lock.snapshot()
+    require("arena-created lock retains its queue", arena_after.upgrader &&
+        arena_after.readers == 0 && arena_after.waiting == 0,
+    )
+    arena_upgradable.destroy()
+    arena_lock.destroy()
+
+    let poisoned = RwLock[i64].create(1)
+    let read = try poisoned.read()
+    poisoned.poison()
+    require("poison is visible", poisoned.is_poisoned())
+    match poisoned.read() {
+        Ok(move guard) => {
+            guard.destroy()
+            require("poisoned read must fail", false)
+        },
+        Err(RwLockErr.Poisoned) => require("poisoned read reports poison", true),
+        Err(_) => require("poisoned read error kind", false),
+    }
+    require("poison does not erase the existing guard", read.get() == 1)
+    read.destroy()
+    require("poisoned lock counts drain", poisoned.snapshot().readers == 0 &&
+        poisoned.snapshot().waiting == 0,
+    )
+    poisoned.destroy()
+
+    let writer_poisoned = RwLock[i64].create(2)
+    let poison_writer = try writer_poisoned.write()
+    poison_writer.poison()
+    let writer_poison_state = writer_poisoned.snapshot()
+    require("write guard poisoning releases the writer", writer_poison_state.poisoned &&
+        !writer_poison_state.writer && writer_poison_state.waiting == 0,
+    )
+    writer_poisoned.destroy()
+
+    let points = RwLock[Point].create(Point { x: 3, y: 4 })
+    let point_writer = try points.write()
+    point_writer.set(Point { x: 5, y: 12 })
+    point_writer.destroy()
+    let point_reader = try points.read()
+    let point = point_reader.get()
+    require("generic struct value", point.x == 5 && point.y == 12)
+    point_reader.destroy()
+    points.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise() {
+        Ok(_) => {
+            println("DWU 045 basic guards PASS")
+            return 0
+        },
+        Err(_) => {
+            println("DWU 045 basic guards FAIL")
+            return 1
+        },
+    }
+}

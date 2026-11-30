@@ -1,0 +1,174 @@
+//! DWU 045: FIFO writer progress and writer-to-reader handoff.
+
+package dwu.w3_045
+
+import std.sync.rwlock.{RwLock, RwLockErr}
+import std.sync.{Channel, Completion, Mutex}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn pause(nanoseconds: i64) -> void {
+    let timer = Completion.create()
+    match timer.wait_until(monotonic_now_ns() + nanoseconds) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    timer.destroy()
+}
+
+fn wait_for_waiters(lock: RwLock[i64], expected: i64) -> bool {
+    let deadline = monotonic_now_ns() + 2_000_000_000
+    while monotonic_now_ns() < deadline {
+        if lock.snapshot().waiting >= expected {
+            return true
+        }
+        pause(1_000_000)
+    }
+    return false
+}
+
+fn writer_task(lock: RwLock[i64], done: Completion, value: i64) -> void {
+    let granted = lock.write()
+    match granted {
+        Ok(move guard) => {
+            guard.set(value)
+            guard.destroy()
+        },
+        Err(_) => {},
+    }
+    done.complete()
+}
+
+fn reader_task(lock: RwLock[i64], values: Channel) -> void {
+    let granted = lock.read()
+    match granted {
+        Ok(move guard) => {
+            let value = guard.get()
+            guard.destroy()
+            match values.send(value) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        },
+        Err(_) => {
+            match values.send(-1) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        },
+    }
+}
+
+fn exercise() -> Result[void, RwLockErr] {
+    let lock = RwLock[i64].create(0)
+    let manager = TaskMgr.isolated(4, 0)
+    let writer_done = Completion.create()
+    let values = Channel.create(8)
+    let failures = Mutex[i64].create(0)
+
+    {
+        using let initial_reader = try lock.read()
+
+        match manager.spawn(move || { writer_task(lock, writer_done, 10) }) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.Other) },
+        }
+        if !wait_for_waiters(lock, 1) {
+            return Err(RwLockErr.TimedOut)
+        }
+        require("queued writer blocks a new reader", match lock.try_read() {
+            Some(move guard) => {
+                guard.destroy()
+                false
+            },
+            None => true,
+        },
+        )
+        require("queued writer blocks a new upgrader", match lock.try_upgradable_read() {
+            Some(move guard) => {
+                guard.destroy()
+                false
+            },
+            None => true,
+        },
+        )
+
+        let mut spawned = 0
+        while spawned < 3 {
+            match manager.spawn(move || { reader_task(lock, values) }) {
+                Ok(_) => {},
+                Err(_) => {
+                    let _ = failures.update(|count| count + 1)
+                },
+            }
+            spawned += 1
+        }
+        if !wait_for_waiters(lock, 4) {
+            return Err(RwLockErr.TimedOut)
+        }
+
+        initial_reader.destroy()
+        match writer_done.wait_until(monotonic_now_ns() + 2_000_000_000) {
+            Ok(_) => {},
+            Err(_) => { return Err(RwLockErr.TimedOut) },
+        }
+
+        let mut index = 0
+        while index < 3 {
+            let value = match values.recv() {
+                Ok(value) => value,
+                Err(_) => -1,
+            }
+            if value != 10 {
+                let _ = failures.update(|count| count + 1)
+            }
+            index += 1
+        }
+    }
+
+    let drained = manager.join(monotonic_now_ns() + 3_000_000_000)
+    require("fairness tasks drain", drained)
+    require("no fairness task failed", failures.get() == 0)
+    let final_state = lock.snapshot()
+    require("fairness lock counts drain", final_state.readers == 0 && !final_state.writer &&
+        !final_state.upgrader && final_state.waiting == 0,
+    )
+    require("writer handed the new value to every reader", match lock.try_read() {
+        Some(move guard) => {
+            let value = guard.get()
+            guard.destroy()
+            value == 10
+        },
+        None => false,
+    },
+    )
+
+    failures.destroy()
+    values.destroy()
+    writer_done.destroy()
+    manager.destroy()
+    lock.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    match exercise() {
+        Ok(_) => {
+            println("DWU 045 fairness PASS")
+            return 0
+        },
+        Err(error) => {
+            match error {
+                RwLockErr.TimedOut => println("DWU 045 fairness TIMEOUT"),
+                _ => println("DWU 045 fairness FAIL"),
+            }
+            return 1
+        },
+    }
+}
