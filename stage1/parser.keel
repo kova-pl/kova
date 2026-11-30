@@ -461,6 +461,9 @@ fn parse_primary(st: CompilerState) -> String {
         }
         return var_kir_value(st, var_id)
     }
+    if k == 63 && read_state_cell(st.template_depth) == 0 {
+        return parse_hole_expr(st)
+    }
     if read_state_cell(st.template_depth) > 0 {
         report_error_at(st, cur_pos(st), "E0831", "malformed interpolation hole")
     } else {
@@ -469,6 +472,52 @@ fn parse_primary(st: CompilerState) -> String {
     advance(st)
     set_last_ty(st, -1)
     return "(int 0)"
+}
+
+fn parse_hole_expr(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let mut hole_name: String = "?"
+    let mut hole_len: i64 = 1
+    let next_pos: i64 = cur_pos(st)
+    if peek_kind(st) == 1 && token_line(st, next_pos) == token_line(st, pos) &&
+        ivec_get(st.tok_offsets, next_pos) == ivec_get(st.tok_offsets, pos) + 1 {
+        let ident: String = peek_text(st)
+        hole_name = "?" ++ ident
+        hole_len = 1 + str_len(ident)
+        advance(st)
+    }
+    let scope_vec: i64 = ivec_new()
+    let seen_names: i64 = svec_new()
+    let mut v: i64 = var_count(st) - 1
+    while v >= 0 {
+        let vname: String = svec_get(st.var_names, v)
+        let vty: i64 = var_type(st, v)
+        if !str_eq(vname, "") && !str_eq(vname, "_") && vty >= 0 && find_member_name(seen_names, vname) < 0 {
+            let _seen: i64 = svec_push(seen_names, vname)
+            let name_id: i64 = svec_push(st.hole_scope_names, vname)
+            let _n: i64 = ivec_push(scope_vec, name_id)
+            let _t: i64 = ivec_push(scope_vec, vty)
+            let _m: i64 = ivec_push(scope_vec, ivec_get(st.var_is_mut, v))
+        }
+        v -= 1
+    }
+    let hole_idx: i64 = ivec_len(st.hole_positions)
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let mut owner_test: String = ""
+    if svec_len(st.active_test_name) > 0 {
+        owner_test = svec_get(st.active_test_name, svec_len(st.active_test_name) - 1)
+    }
+    let _p: i64 = ivec_push(st.hole_positions, pos)
+    let _l: i64 = ivec_push(st.hole_lengths, hole_len)
+    let _nm: i64 = svec_push(st.hole_names, hole_name)
+    let _et: i64 = ivec_push(st.hole_expected_tys, expected)
+    let _fn: i64 = ivec_push(st.hole_fn_ids, read_state_cell(st.current_fn_id))
+    let _ow: i64 = svec_push(st.hole_owners, owner_test)
+    let _ef: i64 = ivec_push(st.hole_effect_flags, read_state_cell(st.current_fn_flags))
+    let _sc: i64 = ivec_push(st.hole_scope_snapshots, scope_vec)
+    if expected >= 0 { set_last_ty(st, expected) } else { set_last_ty(st, -1) }
+    return "(hole " ++ i64_text(hole_idx) ++ ")"
 }
 
 fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> String {
@@ -1608,7 +1657,8 @@ extern "c" fn keel_host_frontend_builtin_fallback(name: String)
 
 fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
     return str_eq(name, "assert") || str_eq(name, "assert_msg") || is_integer_operation(name) ||
-        (type_args == 0 && (str_eq(name, "assert_eq") || str_eq(name, "eprintln")))
+        (type_args == 0 && (str_eq(name, "assert_eq") || str_eq(name, "inspect") ||
+            str_eq(name, "__keel_inspect_fmt") || str_eq(name, "eprintln")))
 }
 
 fn frontend_shadowed_builtins(st: CompilerState) -> String {
@@ -1680,6 +1730,8 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
             return parse_assertion(st, pos, name, operands)
         }
         if str_eq(name, "assert_eq") { return parse_builtin_assert_eq(st, pos) }
+        if str_eq(name, "inspect") { return parse_builtin_inspect(st, pos) }
+        if str_eq(name, "__keel_inspect_fmt") { return parse_builtin_inspect_fmt(st, pos) }
         if str_eq(name, "eprintln") { return parse_builtin_eprintln(st, pos) }
         return parse_integer_operation(st, pos, name, operands)
     }
@@ -2345,6 +2397,80 @@ fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     let equal: String = value_equality_expr(st, left_ty, left, right)
     set_last_ty(st, 3)
     return "(ASSERT " ++ equal ++ " (str \"assertion failed\"))"
+}
+
+fn parse_builtin_inspect_fmt(st: CompilerState, pos: i64) -> String {
+    let operands: i64 = operand_list()
+    capture_operand(st, operands, -1, true)
+    let _close: bool = expect_kind(st, 41, "`)` after `__keel_inspect_fmt(`")
+    let argc: i64 = svec_len(ivec_get(operands, 0))
+    check_call_arity(st, pos, "__keel_inspect_fmt", 1, argc)
+    set_last_ty(st, 1)
+    if argc != 1 { return "(str \"\")" }
+    let mut val_ty: i64 = ivec_get(ivec_get(operands, 2), 0)
+    if deferred_numeric(val_ty) { val_ty = numeric_fallback(st, val_ty) }
+    if val_ty < 0 { return "(str \"\")" }
+    coerce_operand(st, operands, 0, pos, val_ty, "__keel_inspect_fmt")
+    flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), val_ty, 8)
+    emit_operand_preludes(st, operands, -1)
+    let actual_val: String = temporary_value(st, val_ty, svec_get(ivec_get(operands, 0), 0))
+    if val_ty == 1 {
+        set_last_ty(st, 1)
+        return actual_val
+    }
+    let rendered: String = debug_string_expr(st, pos, val_ty, actual_val)
+    if str_eq(rendered, "") {
+        report_error_at(st, pos, "E0833", "`__keel_inspect_fmt` requires `Debug` on `" ++
+            type_name(st, val_ty) ++ "`; add `@derive(Debug)`")
+        set_last_ty(st, 1)
+        return "(str \"\")"
+    }
+    set_last_ty(st, 1)
+    return rendered
+}
+
+fn parse_builtin_inspect(st: CompilerState, pos: i64) -> String {
+    let operands: i64 = operand_list()
+    capture_operand(st, operands, -1, true)
+    if consume_kind(st, 44) {
+        if peek_kind(st) == 1 && str_eq(peek_text(st), "content") && peek_kind_at(st, 1) == 58 {
+            advance(st)
+            advance(st)
+        }
+        capture_operand(st, operands, 1, true)
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after `inspect(`")
+    let argc: i64 = svec_len(ivec_get(operands, 0))
+    check_call_arity(st, pos, "inspect", 2, argc)
+    set_last_ty(st, 3)
+    if argc != 2 { return "(void)" }
+    let types: i64 = ivec_get(operands, 2)
+    let mut val_ty: i64 = ivec_get(types, 0)
+    if deferred_numeric(val_ty) { val_ty = numeric_fallback(st, val_ty) }
+    let exp_ty: i64 = ivec_get(types, 1)
+    if val_ty < 0 || exp_ty < 0 { return "(void)" }
+    if !require_type(st, pos, 1, exp_ty, "argument 2 of `inspect`") { return "(void)" }
+    coerce_operand(st, operands, 0, pos, val_ty, "inspect")
+    coerce_operand(st, operands, 1, pos, 1, "inspect")
+    flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), val_ty, 8)
+    flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 1), 1, 8)
+    emit_operand_preludes(st, operands, -1)
+    let actual_val: String = temporary_value(st, val_ty, svec_get(ivec_get(operands, 0), 0))
+    let expected_str: String = svec_get(ivec_get(operands, 0), 1)
+    let mut rendered: String = ""
+    if val_ty == 1 {
+        rendered = actual_val
+    } else {
+        rendered = debug_string_expr(st, pos, val_ty, actual_val)
+    }
+    if str_eq(rendered, "") {
+        report_error_at(st, pos, "E0833", "`inspect` requires `Debug` on `" ++
+            type_name(st, val_ty) ++ "`; add `@derive(Debug)`")
+        return "(void)"
+    }
+    let equal: String = value_equality_expr(st, 1, rendered, expected_str)
+    set_last_ty(st, 3)
+    return "(ASSERT " ++ equal ++ " (str \"snapshot inspect mismatch\"))"
 }
 
 fn parse_builtin_eprintln(st: CompilerState, pos: i64) -> String {
@@ -3882,7 +4008,9 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         } else {
             let previous: i64 = begin_capture(st)
             let expected: i64 = read_state_cell(st.expected_expr_ty)
-            if left_ty >= 0 && !str_eq(lhs, "(wrap none opt:i64)") {
+            if kind == 15 || kind == 16 {
+                write_state_cell(st.expected_expr_ty, 2)
+            } else if left_ty >= 0 && !str_eq(lhs, "(wrap none opt:i64)") {
                 write_state_cell(st.expected_expr_ty, left_ty)
             }
             let short_circuit: bool = kind == 15 || kind == 16
@@ -3913,6 +4041,24 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     set_last_ty(st, left_ty)
     let mut left: String = resolve_numeric(st, lhs, right_type)
     let mut left_type: i64 = get_last_ty(st)
+    let l_hole: i64 = hole_kir_index(lhs)
+    let r_hole: i64 = hole_kir_index(rhs)
+    if l_hole >= 0 && ivec_get(st.hole_expected_tys, l_hole) < 0 {
+        if kind == 15 || kind == 16 {
+            ivec_set(st.hole_expected_tys, l_hole, 2)
+            left_type = 2
+        } else if right_type >= 0 {
+            ivec_set(st.hole_expected_tys, l_hole, right_type)
+            left_type = right_type
+        }
+    }
+    if r_hole >= 0 && ivec_get(st.hole_expected_tys, r_hole) < 0 {
+        if kind == 15 || kind == 16 {
+            ivec_set(st.hole_expected_tys, r_hole, 2)
+        } else if left_type >= 0 {
+            ivec_set(st.hole_expected_tys, r_hole, left_type)
+        }
+    }
     if (kind == 11 || kind == 12) && left_type == 5 && aggregate_kind(st, right_type) == 4 &&
         str_eq(left, "(wrap none opt:i64)") {
         left = "(wrap none " ++ ty_to_kir(st, right_type) ++ ")"
@@ -8028,6 +8174,22 @@ fn debug_string_expr(st: CompilerState, pos: i64, ty: i64, value: String) -> Str
             " (bin ++ (str \"Ok(\") (bin ++ " ++ ok_inner ++ " (str \")\")))) (arm err:" ++ err_name ++ ":" ++
             ty_to_kir(st, err) ++ " (bin ++ (str \"Err(\") (bin ++ " ++ err_inner ++ " (str \")\")))))"
     }
+    if aggregate_kind(st, ty) == 22 {
+        let members: i64 = member_types(st, ty)
+        let mut acc: String = "(str \"(\")"
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            let m_ty: i64 = ivec_get(members, i)
+            let idx_str: String = i64_text(i)
+            let field_val: String = temporary_value(st, m_ty, "(field " ++ value ++ " _" ++ idx_str ++ " " ++ idx_str ++ ")")
+            let piece: String = debug_string_expr(st, pos, m_ty, field_val)
+            if str_eq(piece, "") { return "" }
+            if i > 0 { acc = "(bin ++ " ++ acc ++ " (str \", \"))" }
+            acc = "(bin ++ " ++ acc ++ " " ++ piece ++ ")"
+            i += 1
+        }
+        return "(bin ++ " ++ acc ++ " (str \")\"))"
+    }
     let owner: i64 = pointee_type(st, ty)
     let kind: i64 = aggregate_kind(st, owner)
     if kind < 1 || kind > 3 { return "" }
@@ -8112,7 +8274,7 @@ fn parse_template(st: CompilerState) -> String {
                         let _ok: bool = validate_container_method(st, hole, method, "debug_str", owner, 1)
                         rendered = container_call(st, method, original, "")
                     }
-                } else if ty == 5 || kind == 4 || kind == 5 {
+                } else if ty == 5 || kind == 4 || kind == 5 || kind == 22 {
                     rendered = debug_string_expr(st, hole, ty, temporary_value(st, ty, original))
                 }
                 if str_eq(rendered, "") {

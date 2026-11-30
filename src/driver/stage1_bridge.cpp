@@ -6,11 +6,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iterator>
 #include <limits>
+#include <list>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unistd.h>
 
 namespace {
 
@@ -248,6 +256,28 @@ keel::driver::Stage1Reference reference(const Json& value) {
     return result;
 }
 
+keel::driver::Stage1TypedHole typed_hole(const Json& value) {
+    keel::driver::Stage1TypedHole result;
+    result.name = value.at("name").text();
+    result.file = value.at("file").text();
+    result.offset = integer(value, "offset");
+    result.length = integer(value, "length");
+    result.line = static_cast<int>(integer(value, "line"));
+    result.col = static_cast<int>(integer(value, "col"));
+    result.expected_type = value.at("expected_type").text();
+    result.enclosing_symbol = value.at("enclosing_symbol").text();
+    result.required_effects = strings(value, "required_effects");
+    for (const auto& b : value.at("in_scope").items()) {
+        result.in_scope.push_back({
+            b.at("expr").text(),
+            b.at("type").text(),
+            boolean(b, "is_mut"),
+            boolean(b, "compatible"),
+        });
+    }
+    return result;
+}
+
 keel::driver::Stage1Diagnostic diagnostic(const Json& value) {
     keel::driver::Stage1Diagnostic result;
     result.code = value.at("code").text();
@@ -398,6 +428,7 @@ keel::driver::Stage1Snapshot parse_snapshot(std::string_view text, bool allow_sy
     for (const auto& item : root.at("files").items()) snapshot.files.push_back(file(item));
     for (const auto& item : root.at("symbols").items()) snapshot.symbols.push_back(symbol(item));
     for (const auto& item : root.at("references").items()) snapshot.references.push_back(reference(item));
+    for (const auto& item : root.at("typed_holes").items()) snapshot.typed_holes.push_back(typed_hole(item));
     for (const auto& item : root.at("diagnostics").items()) snapshot.diagnostics.push_back(diagnostic(item));
     for (const auto& item : root.at("lints").items()) snapshot.lints.push_back(lint(item));
     parse_body_facts(root, snapshot, allow_syntax_only);
@@ -576,6 +607,15 @@ std::optional<keel::driver::Stage1CheckResult> parse_check_result(std::string_vi
                 value.array([&](CheckJsonReader& item) {
                     result.lints.push_back(lint(item.read()));
                 });
+            } else if (key == "typed_holes") {
+                if (!value.is_array()) {
+                    valid_types = false;
+                    value.skip();
+                    return;
+                }
+                value.array([&](CheckJsonReader& item) {
+                    result.typed_holes.push_back(typed_hole(item.read()));
+                });
             } else if (key == "files") {
                 if (!value.is_array()) {
                     valid_types = false;
@@ -736,6 +776,269 @@ std::string raw_stage1_snapshot(const std::string& entry_path, const SourceOverl
     auto result = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? 1 : 0);
     (void)parse_snapshot(result);
     return result;
+}
+
+namespace {
+
+uint64_t fnv1a_extend(uint64_t h, std::string_view bytes) {
+    for (unsigned char c : bytes) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string hex64(uint64_t v) {
+    std::ostringstream os;
+    os << std::hex << std::setw(16) << std::setfill('0') << v;
+    return os.str();
+}
+
+std::string compiler_binary_stamp() {
+    std::error_code ec;
+    const auto exe = fs::read_symlink("/proc/self/exe", ec);
+    if (ec || exe.empty()) return "keelc-v2";
+    const auto sz = fs::file_size(exe, ec);
+    const auto mt = fs::last_write_time(exe, ec).time_since_epoch().count();
+    return exe.generic_string() + ":" + std::to_string(ec ? 0 : sz) + ":" + std::to_string(mt);
+}
+
+fs::path locate_workspace_root_for_entry(const fs::path& entry_abs) {
+    std::error_code ec;
+    fs::path cur = fs::is_directory(entry_abs, ec) ? entry_abs : entry_abs.parent_path();
+    while (!cur.empty()) {
+        if (fs::is_regular_file(cur / "keel.mod", ec)) return cur;
+        const auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return fs::is_directory(entry_abs, ec) ? entry_abs : entry_abs.parent_path();
+}
+
+std::string compute_shared_workspace_key(const std::string& entry_path,
+                                         const OverlayView* view,
+                                         bool include_lints) {
+    const std::string norm_entry = OverlayView::normalize(entry_path);
+    const fs::path ws_root = locate_workspace_root_for_entry(fs::path(norm_entry));
+    uint64_t h = 14695981039346656037ULL;
+    static const std::string bin_stamp = compiler_binary_stamp();
+    h = fnv1a_extend(h, bin_stamp);
+    h = fnv1a_extend(h, norm_entry);
+    h = fnv1a_extend(h, include_lints ? ":lints=1|" : ":lints=0|");
+
+    std::vector<fs::path> files;
+    std::error_code ec;
+    if (fs::is_regular_file(ws_root / "keel.mod", ec)) files.push_back(ws_root / "keel.mod");
+    for (const auto& entry : fs::recursive_directory_iterator(
+             ws_root, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const auto& p = entry.path();
+        const auto generic = p.generic_string();
+        if (generic.find("/.keel-cache/") != std::string::npos ||
+            generic.find("/.git/") != std::string::npos) {
+            continue;
+        }
+        const auto fname = p.filename().string();
+        if (fname.starts_with("_keel_batch_test_") || fname.starts_with("_holdout_oracle")) continue;
+        if (p.extension() == ".keel") files.push_back(p);
+    }
+    if (files.empty() && fs::is_regular_file(norm_entry, ec)) {
+        files.push_back(fs::path(norm_entry));
+    }
+    std::ranges::sort(files);
+
+    std::unordered_map<std::string, bool> hashed_norm_paths;
+    for (const auto& p : files) {
+        const std::string norm_p = OverlayView::normalize(p.generic_string());
+        hashed_norm_paths.emplace(norm_p, true);
+        h = fnv1a_extend(h, norm_p);
+        h = fnv1a_extend(h, "\0");
+        if (view) {
+            if (const auto* ov_txt = view->find(norm_p)) {
+                h = fnv1a_extend(h, *ov_txt);
+                h = fnv1a_extend(h, "\0");
+                continue;
+            }
+        }
+        std::ifstream in(p, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        h = fnv1a_extend(h, content);
+        h = fnv1a_extend(h, "\0");
+    }
+    if (view) {
+        std::vector<std::pair<std::string, std::string>> extra;
+        for (const auto& [op, otxt] : view->files) {
+            if (!hashed_norm_paths.contains(op)) extra.emplace_back(op, otxt);
+        }
+        std::ranges::sort(extra);
+        for (const auto& [op, otxt] : extra) {
+            h = fnv1a_extend(h, "+ov:");
+            h = fnv1a_extend(h, op);
+            h = fnv1a_extend(h, "\0");
+            h = fnv1a_extend(h, otxt);
+            h = fnv1a_extend(h, "\0");
+        }
+    }
+    return hex64(h);
+}
+
+fs::path shared_sema_cache_dir() {
+    if (const char* env_d = std::getenv("KEEL_SHARED_SEMA_CACHE_DIR"); env_d && *env_d) {
+        return fs::path(env_d);
+    }
+    std::error_code ec;
+    auto base = fs::temp_directory_path(ec);
+    if (ec || base.empty()) base = "/tmp";
+    return base / "keel-shared-sema-v2";
+}
+
+bool shared_disk_cache_enabled() {
+    const char* dis = std::getenv("KEEL_DISABLE_SHARED_SEMA_CACHE");
+    return !(dis && std::string_view(dis) == "1");
+}
+
+struct SharedWorkspaceCacheState {
+    static constexpr std::size_t kMaxMemoryEntries = 32;
+    std::mutex mu;
+    std::list<std::pair<std::string, std::shared_ptr<const keel::driver::Stage1Snapshot>>> lru;
+    std::unordered_map<
+        std::string,
+        std::list<std::pair<std::string, std::shared_ptr<const keel::driver::Stage1Snapshot>>>::iterator>
+        index;
+    uint64_t memory_hits = 0;
+    uint64_t shared_disk_hits = 0;
+    uint64_t misses = 0;
+    std::string last_fingerprint;
+};
+
+SharedWorkspaceCacheState& shared_workspace_cache() {
+    static SharedWorkspaceCacheState state;
+    return state;
+}
+
+}  // namespace
+
+std::shared_ptr<const Stage1Snapshot> analyze_with_stage1_shared(
+    const std::string& entry_path,
+    const SourceOverlay* source,
+    bool include_lints) {
+    const auto analyzer = effective_analyzer();
+    if (!analyzer.fn || !has_stage1_analyzer() || entry_path.empty()) return nullptr;
+
+    std::optional<OverlayView> view;
+    int64_t handle = 0;
+    if (source && !source->empty()) {
+        view.emplace(*source);
+        handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(&*view));
+    }
+
+    const std::string fp = compute_shared_workspace_key(entry_path, view ? &*view : nullptr, include_lints);
+    auto& cache = shared_workspace_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.last_fingerprint = fp;
+        if (const auto it = cache.index.find(fp); it != cache.index.end()) {
+            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+            ++cache.memory_hits;
+            return it->second->second;
+        }
+    }
+
+    const bool use_disk = shared_disk_cache_enabled();
+    fs::path disk_file;
+    if (use_disk) {
+        std::error_code ec;
+        const auto dir = shared_sema_cache_dir();
+        fs::create_directories(dir, ec);
+        disk_file = dir / (fp + ".sema.json");
+        if (fs::is_regular_file(disk_file, ec)) {
+            std::ifstream in(disk_file, std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!raw.empty()) {
+                try {
+                    auto parsed = std::make_shared<const Stage1Snapshot>(parse_snapshot(raw));
+                    std::lock_guard<std::mutex> lk(cache.mu);
+                    ++cache.shared_disk_hits;
+                    cache.last_fingerprint = fp;
+                    if (!cache.index.contains(fp)) {
+                        if (cache.lru.size() >= SharedWorkspaceCacheState::kMaxMemoryEntries) {
+                            cache.index.erase(cache.lru.back().first);
+                            cache.lru.pop_back();
+                        }
+                        cache.lru.emplace_front(fp, parsed);
+                        cache.index[fp] = cache.lru.begin();
+                    }
+                    return parsed;
+                } catch (...) {
+                    fs::remove(disk_file, ec);
+                }
+            }
+        }
+    }
+
+    const std::string json = analyzer_json(analyzer, entry_path.c_str(), handle, include_lints ? 1 : 0);
+    if (json.empty()) return nullptr;
+    std::shared_ptr<const Stage1Snapshot> parsed;
+    try {
+        parsed = std::make_shared<const Stage1Snapshot>(parse_snapshot(json));
+    } catch (...) {
+        return nullptr;
+    }
+
+    if (use_disk && !disk_file.empty()) {
+        std::error_code ec;
+        const auto tmp = disk_file.string() + ".tmp." + std::to_string(::getpid());
+        {
+            std::ofstream out(tmp, std::ios::binary);
+            out << json;
+        }
+        fs::rename(tmp, disk_file, ec);
+        if (ec) fs::remove(tmp, ec);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        ++cache.misses;
+        cache.last_fingerprint = fp;
+        if (const auto it = cache.index.find(fp); it != cache.index.end()) {
+            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+        } else {
+            if (cache.lru.size() >= SharedWorkspaceCacheState::kMaxMemoryEntries) {
+                cache.index.erase(cache.lru.back().first);
+                cache.lru.pop_back();
+            }
+            cache.lru.emplace_front(fp, parsed);
+            cache.index[fp] = cache.lru.begin();
+        }
+    }
+    return parsed;
+}
+
+Stage1WorkspaceCacheStats stage1_workspace_cache_stats() {
+    auto& cache = shared_workspace_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    return {cache.memory_hits, cache.shared_disk_hits, cache.misses, cache.last_fingerprint};
+}
+
+void clear_stage1_workspace_cache() {
+    auto& cache = shared_workspace_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    cache.lru.clear();
+    cache.index.clear();
+    cache.memory_hits = 0;
+    cache.shared_disk_hits = 0;
+    cache.misses = 0;
+    cache.last_fingerprint.clear();
+    if (shared_disk_cache_enabled()) {
+        std::error_code ec;
+        const auto dir = shared_sema_cache_dir();
+        if (fs::is_directory(dir, ec)) {
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                if (entry.path().extension() == ".json") fs::remove(entry.path(), ec);
+            }
+        }
+    }
 }
 
 }  // namespace keel::driver

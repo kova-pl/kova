@@ -732,6 +732,278 @@ class KeelcMcpReplTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["count"], 7)
 
 
+    def test_native_expr_hole_multi_hole_solver_and_formatter(self) -> None:
+        client = ContentLengthMcpClient(self.ws, self.env, line_json=True)
+        try:
+            client.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+            res = client.repl(r"""
+                const tx = k.tx.begin("multi_hole");
+                tx.insertAfter(
+                    "ent.settlement_svc.transition_order_state",
+                    "@pure\npub fn sketch_discounted_order(ord: OrderRecord, rebate: i64) -> Result[OrderRecord, i64] {\n" +
+                    "    let drafted = OrderRecord {\n" +
+                    "        id: ord.id,\n" +
+                    "        amount: ?discounted_amount,\n" +
+                    "        status: ?next_status,\n" +
+                    "        vip_level: ord.vip_level,\n" +
+                    "    }\n" +
+                    "    return Ok(?final_order)\n" +
+                    "}"
+                );
+                const diffTxt = tx.diff();
+                const multi = k.diag.hole(tx, "sketch_discounted_order", "*");
+                const third = k.diag.hole(tx, "sketch_discounted_order", "?final_order");
+                const chk = tx.check();
+                const commitAttempt = tx.commit();
+                tx.rollback();
+                ({
+                    diffHasFormattedHoles:
+                        diffTxt.includes("amount: ?discounted_amount") &&
+                        diffTxt.includes("status: ?next_status") &&
+                        diffTxt.includes("Ok(?final_order)"),
+                    holeCount: multi.allHoles.length,
+                    h0Name: multi.allHoles[0].holeName,
+                    h0Type: multi.allHoles[0].expectedType,
+                    h0Effects: multi.allHoles[0].requiredEffects,
+                    h0HasAmountProj: multi.allHoles[0].localsInScope.some(
+                        b => b.expr === "ord.amount" && b.compatible === true
+                    ),
+                    h1Name: multi.allHoles[1].holeName,
+                    h1Type: multi.allHoles[1].expectedType,
+                    h1HasStatusProj: multi.allHoles[1].localsInScope.some(
+                        b => b.expr === "ord.status" && b.compatible === true
+                    ),
+                    h2Name: third.holeName,
+                    h2Type: third.expectedType,
+                    h2HasDrafted: third.localsInScope.some(
+                        b => b.expr === "drafted" && b.compatible === true
+                    ),
+                    chkOk: chk.ok,
+                    e0900Count: chk.newDiagnostics.filter(d => d.code === "E0900").length,
+                    committed: commitAttempt.committed
+                })
+            """)
+            self.assertTrue(res["diffHasFormattedHoles"], res)
+            self.assertEqual(res["holeCount"], 3)
+            self.assertEqual(res["h0Name"], "?discounted_amount")
+            self.assertEqual(res["h0Type"], "Money")
+            self.assertIn("pure", res["h0Effects"])
+            self.assertTrue(res["h0HasAmountProj"])
+            self.assertEqual(res["h1Name"], "?next_status")
+            self.assertEqual(res["h1Type"], "OrderStatus")
+            self.assertTrue(res["h1HasStatusProj"])
+            self.assertEqual(res["h2Name"], "?final_order")
+            self.assertEqual(res["h2Type"], "OrderRecord")
+            self.assertTrue(res["h2HasDrafted"])
+            self.assertFalse(res["chkOk"])
+            self.assertEqual(res["e0900Count"], 3)
+            self.assertFalse(res["committed"])
+        finally:
+            stderr_txt = client.close()
+            self.assertEqual(stderr_txt.strip(), "")
+
+    def test_structured_debug_adt_inspect_and_update_snapshots(self) -> None:
+        client = ContentLengthMcpClient(self.ws, self.env, line_json=True)
+        try:
+            client.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+            res = client.repl(r"""
+                const tx = k.tx.begin("adt_snap");
+                tx.insertAfter(
+                    "ent.pricing_rules.audit_formula_tag",
+                    "@derive(Debug)\npub struct CentsBox {\n    pub cents: i64,\n}\n\n" +
+                    "@derive(Debug)\npub enum RebateOutcome {\n    Applied(CentsBox),\n    Rejected(String),\n}\n\n" +
+                    "@pure\npub fn eval_rebate_box(v: i64) -> Result[RebateOutcome, i64] {\n" +
+                    "    if v < 0 {\n        return Err(422)\n    }\n" +
+                    "    if v == 0 {\n        return Ok(RebateOutcome.Rejected(\"zero\"))\n    }\n" +
+                    "    return Ok(RebateOutcome.Applied(CentsBox { cents: v }))\n}\n\n" +
+                    "test \"adt inspect snapshot suite\" {\n" +
+                    "    inspect(eval_rebate_box(60), content: \"STALE_1\")\n" +
+                    "    inspect(eval_rebate_box(0), \"STALE_2\")\n" +
+                    "    inspect((7, Some(CentsBox { cents: 9 })), \"STALE_3\")\n" +
+                    "}"
+                );
+                const c = tx.commit();
+                const snap = k.verify.updateSnapshots(["src/pricing_rules.keel"]);
+                ({
+                    committed: c.committed,
+                    updatedCount: snap.updatedCount,
+                    testsOk: snap.testsOk,
+                    diff: snap.diff
+                })
+            """)
+            self.assertTrue(res["committed"], res)
+            self.assertEqual(res["updatedCount"], 3, res)
+            self.assertTrue(res["testsOk"], res)
+            updated_src = (self.ws / "src/pricing_rules.keel").read_text(encoding="utf-8")
+            self.assertIn(
+                'inspect(eval_rebate_box(60), content: "Ok(RebateOutcome.Applied(CentsBox { cents: 60 }))")',
+                updated_src,
+            )
+            self.assertIn(
+                'inspect(eval_rebate_box(0), "Ok(RebateOutcome.Rejected(\\"zero\\"))")',
+                updated_src,
+            )
+            self.assertIn(
+                'inspect((7, Some(CentsBox { cents: 9 })), "(7, Some(CentsBox { cents: 9 }))")',
+                updated_src,
+            )
+        finally:
+            stderr_txt = client.close()
+            self.assertEqual(stderr_txt.strip(), "")
+
+    def test_lsp_and_mcp_share_workspace_incremental_cache(self) -> None:
+        shared_dir = self.ws.parent / "shared_sema_cache"
+        env = dict(self.env)
+        env["KEEL_SHARED_SEMA_CACHE_DIR"] = str(shared_dir)
+
+        # 1. Start `keelc lsp` and open `src/main.keel` so LSP populates the shared Stage-1 semantic graph.
+        lsp_proc = subprocess.Popen(
+            [KEELC_BIN, "lsp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+
+        def lsp_send(msg: dict) -> None:
+            raw = json.dumps(msg).encode("utf-8")
+            header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+            assert lsp_proc.stdin is not None
+            lsp_proc.stdin.write(header + raw)
+            lsp_proc.stdin.flush()
+
+        def lsp_recv_until_id(want_id: int) -> dict:
+            assert lsp_proc.stdout is not None
+            while True:
+                clen = None
+                while True:
+                    line = lsp_proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("LSP EOF")
+                    s = line.decode("ascii", errors="replace").strip()
+                    if not s:
+                        break
+                    if s.lower().startswith("content-length:"):
+                        clen = int(s.split(":", 1)[1].strip())
+                assert clen is not None
+                body = json.loads(lsp_proc.stdout.read(clen).decode("utf-8"))
+                if body.get("id") == want_id:
+                    return body
+
+        try:
+            root_uri = self.ws.resolve().as_uri()
+            main_path = (self.ws / "src/main.keel").resolve()
+            main_uri = main_path.as_uri()
+            lsp_send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"processId": None, "rootUri": root_uri, "capabilities": {}},
+                }
+            )
+            _ = lsp_recv_until_id(1)
+            lsp_send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            lsp_send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": main_uri,
+                            "languageId": "keel",
+                            "version": 1,
+                            "text": main_path.read_text(encoding="utf-8"),
+                        }
+                    },
+                }
+            )
+            lsp_send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": main_uri}},
+                }
+            )
+            sym_resp = lsp_recv_until_id(2)
+            self.assertIn("result", sym_resp)
+
+            # 2. Start `keelc mcp` pointing at the exact same workspace and verify it hits the LSP-populated shared semantic graph!
+            mcp_client = ContentLengthMcpClient(self.ws, env, line_json=True)
+            try:
+                mcp_client.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+                stats_initial = mcp_client.repl("return k.stats();")
+                self.assertGreaterEqual(stats_initial["sharedCache"]["sharedDiskHits"], 1, stats_initial)
+                self.assertEqual(stats_initial["sharedCache"]["misses"], 0, stats_initial)
+
+                # 3. Mutate via MCP OverlayTx commit -> MCP publishes updated fingerprint to shared cache,
+                #    and repeated in-process hole/overlay queries hit Layer-1 memory cache!
+                after_commit = mcp_client.repl(r"""
+                    const tx = k.tx.begin("shared_sync");
+                    tx.insertAfter(
+                        "ent.pricing_rules.audit_formula_tag",
+                        "@pure\npub fn lsp_mcp_shared_fn() -> i64 {\n    return 2026\n}"
+                    );
+                    const c = tx.commit();
+                    return { committed: c.committed, stats: k.stats() };
+                """)
+                self.assertTrue(after_commit["committed"])
+            finally:
+                mcp_client.close()
+
+            # 4. Notify LSP of the saved change and start a second MCP client to confirm zero-miss shared hit on the new revision!
+            pricing_path = (self.ws / "src/pricing_rules.keel").resolve()
+            lsp_send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": pricing_path.as_uri(),
+                            "languageId": "keel",
+                            "version": 2,
+                            "text": pricing_path.read_text(encoding="utf-8"),
+                        }
+                    },
+                }
+            )
+            lsp_send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": pricing_path.as_uri()}},
+                }
+            )
+            pricing_syms = lsp_recv_until_id(3)
+            self.assertTrue(any("lsp_mcp_shared_fn" in json.dumps(s) for s in pricing_syms["result"]))
+
+            mcp_client2 = ContentLengthMcpClient(self.ws, env, line_json=True)
+            try:
+                mcp_client2.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+                st2 = mcp_client2.repl("return { hasFn: k.sym.outline('ent.pricing_rules').some(s => s.name === 'lsp_mcp_shared_fn'), stats: k.stats() };")
+                self.assertTrue(st2["hasFn"])
+                self.assertGreaterEqual(st2["stats"]["sharedCache"]["sharedDiskHits"], 1, st2)
+                self.assertEqual(st2["stats"]["sharedCache"]["misses"], 0, st2)
+            finally:
+                mcp_client2.close()
+        finally:
+            try:
+                lsp_send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})
+                _ = lsp_recv_until_id(99)
+                lsp_send({"jsonrpc": "2.0", "method": "exit", "params": None})
+            except Exception:
+                pass
+            if lsp_proc.stdin:
+                lsp_proc.stdin.close()
+            lsp_proc.wait(timeout=5)
+            if lsp_proc.stdout:
+                lsp_proc.stdout.close()
+            if lsp_proc.stderr:
+                lsp_proc.stderr.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
         sys.argv.pop(1)

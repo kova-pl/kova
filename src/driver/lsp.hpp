@@ -362,9 +362,9 @@ private:
     std::optional<Analysis> analyze(const std::string& path) {
         if (const auto it = cache_.find(path); it != cache_.end() && it->second.revision == revision_)
             return Analysis{it->second.root, it->second.snapshot};
-        auto snapshot = analyze_with_stage1(path, &overlay_, true);
-        if (!snapshot) return std::nullopt;
-        auto shared = std::make_shared<Stage1Snapshot>(std::move(*snapshot));
+        auto shared_const = analyze_with_stage1_shared(path, &overlay_, true);
+        if (!shared_const) return std::nullopt;
+        auto shared = std::make_shared<Stage1Snapshot>(*shared_const);
         auto root = compute_root(path, *shared);
         cache_[path] = CachedSnapshot{revision_, root, shared};
         return Analysis{root, shared};

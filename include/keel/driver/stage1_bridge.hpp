@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -120,8 +121,29 @@ struct Stage1Lint {
     std::string fix_replacement;
 };
 
+struct Stage1HoleBinding {
+    std::string expr;
+    std::string type;
+    bool is_mut = false;
+    bool compatible = false;
+};
+
+struct Stage1TypedHole {
+    std::string name;
+    std::string file;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+    std::string expected_type;
+    std::string enclosing_symbol;
+    std::vector<std::string> required_effects;
+    std::vector<Stage1HoleBinding> in_scope;
+};
+
 struct Stage1CheckResult {
     std::vector<std::string> dependency_files;
+    std::vector<Stage1TypedHole> typed_holes;
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
 };
@@ -182,6 +204,7 @@ struct Stage1Snapshot {
     std::vector<Stage1File> files;
     std::vector<Stage1Symbol> symbols;
     std::vector<Stage1Reference> references;
+    std::vector<Stage1TypedHole> typed_holes;
     std::vector<Stage1Diagnostic> diagnostics;
     std::vector<Stage1Lint> lints;
     bool has_body_facts = false;
@@ -226,5 +249,20 @@ struct Stage1FormatResult {
     bool include_lints = true);
 [[nodiscard]] std::string raw_stage1_snapshot(const std::string& entry_path,
     const SourceOverlay* source = nullptr, bool include_lints = false);
+
+struct Stage1WorkspaceCacheStats {
+    uint64_t memory_hits = 0;
+    uint64_t shared_disk_hits = 0;
+    uint64_t misses = 0;
+    std::string last_fingerprint;
+};
+
+[[nodiscard]] std::shared_ptr<const Stage1Snapshot> analyze_with_stage1_shared(
+    const std::string& entry_path,
+    const SourceOverlay* overlay = nullptr,
+    bool include_lints = true);
+
+[[nodiscard]] Stage1WorkspaceCacheStats stage1_workspace_cache_stats();
+void clear_stage1_workspace_cache();
 
 }  // namespace keel::driver

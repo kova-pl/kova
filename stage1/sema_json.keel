@@ -1509,16 +1509,94 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     }
 }
 
+fn snapshot_hole_enclosing(st: CompilerState, idx: i64, file: String) -> String {
+    let fn_id: i64 = ivec_get(st.hole_fn_ids, idx)
+    if fn_id >= 0 && fn_id < ivec_len(st.fn_positions) {
+        let fn_pos: i64 = ivec_get(st.fn_positions, fn_id)
+        if fn_pos >= 0 {
+            let owner: String = snapshot_impl_owner(st, fn_pos)
+            return qualified_name(package_name(st, fn_pos), qualified_name(owner, token_text(st, fn_pos)))
+        }
+    }
+    let test_owner: String = svec_get(st.hole_owners, idx)
+    if !str_eq(test_owner, "") { return test_owner }
+    return file
+}
+
+fn snapshot_hole_scope_json(st: CompilerState, scope_vec: i64, exp_ty: i64) -> String {
+    let items: i64 = svec_new()
+    let mut j: i64 = ivec_len(scope_vec) - 3
+    while j >= 0 {
+        let vname: String = svec_get(st.hole_scope_names, ivec_get(scope_vec, j))
+        let vty: i64 = ivec_get(scope_vec, j + 1)
+        let is_mut: bool = ivec_get(scope_vec, j + 2) != 0
+        let compat: bool = exp_ty >= 0 && assignable(st, exp_ty, vty)
+        let _entry: i64 = svec_push(items, "{\"expr\":" ++ bmeta_quote(vname) ++
+            ",\"type\":" ++ bmeta_quote(bmeta_type(st, vty)) ++
+            ",\"is_mut\":" ++ (if is_mut { "true" } else { "false" }) ++
+            ",\"compatible\":" ++ (if compat { "true" } else { "false" }) ++ "}")
+        let owner_ty: i64 = pointee_type(st, vty)
+        if exp_ty >= 0 && is_struct_type(st, owner_ty) {
+            let fnames: i64 = member_names(st, owner_ty)
+            let ftypes: i64 = member_types(st, owner_ty)
+            let mut fk: i64 = 0
+            while fk < svec_len(fnames) {
+                let fty: i64 = ivec_get(ftypes, fk)
+                if assignable(st, exp_ty, fty) {
+                    let proj: String = vname ++ "." ++ svec_get(fnames, fk)
+                    let _fentry: i64 = svec_push(items, "{\"expr\":" ++ bmeta_quote(proj) ++
+                        ",\"type\":" ++ bmeta_quote(bmeta_type(st, fty)) ++
+                        ",\"is_mut\":" ++ (if is_mut { "true" } else { "false" }) ++
+                        ",\"compatible\":true}")
+                }
+                fk += 1
+            }
+        }
+        j -= 3
+    }
+    return "[" ++ bmeta_join(items, ",") ++ "]"
+}
+
+fn snapshot_typed_holes_json(st: CompilerState) -> String {
+    let out: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(st.hole_positions) {
+        let pos: i64 = ivec_get(st.hole_positions, i)
+        let length: i64 = ivec_get(st.hole_lengths, i)
+        let name: String = svec_get(st.hole_names, i)
+        let file: String = svec_get(st.tok_files, pos)
+        let line: i64 = token_line(st, pos)
+        let col: i64 = ivec_get(st.tok_cols, pos)
+        let exp_ty: i64 = ivec_get(st.hole_expected_tys, i)
+        let mut exp_str: String = ""
+        if exp_ty >= 0 { exp_str = bmeta_type(st, exp_ty) }
+        let enclosing: String = snapshot_hole_enclosing(st, i, file)
+        let flags: i64 = ivec_get(st.hole_effect_flags, i)
+        let scope_json: String = snapshot_hole_scope_json(st, ivec_get(st.hole_scope_snapshots, i), exp_ty)
+        let _item: i64 = svec_push(out, "{\"name\":" ++ bmeta_quote(name) ++
+            snapshot_location(st, file, line, col, length) ++
+            ",\"expected_type\":" ++ bmeta_quote(exp_str) ++
+            ",\"enclosing_symbol\":" ++ bmeta_quote(enclosing) ++
+            ",\"required_effects\":" ++ snapshot_effects(flags) ++
+            ",\"in_scope\":" ++ scope_json ++ "}")
+        i += 1
+    }
+    return "[" ++ bmeta_join(out, ",") ++ "]"
+}
+
 fn semantic_check_snapshot(st: CompilerState, include_lints: bool) -> String {
+    finalize_typed_holes(st)
     hir_modal_check_trap_decisions(st)
     return "{\"schema_version\":" ++ i64_text(read_state_cell(st.snapshot_schema)) ++
         ",\"check_only\":true,\"files\":" ++ snapshot_files_json(st) ++
         ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"references\":[]" ++
+        ",\"typed_holes\":" ++ snapshot_typed_holes_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
         ",\"lints\":" ++ (if include_lints { snapshot_lints(st) } else { "[]" }) ++ "}"
 }
 
 fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
+    finalize_typed_holes(st)
     hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
@@ -1531,11 +1609,13 @@ fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
         ",\"sensitive_types\":[" ++ bmeta_join(sensitive, ",") ++ "]" ++
         ",\"evacuate_sites\":" ++ snapshot_evacuate_sites(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
+        ",\"typed_holes\":" ++ snapshot_typed_holes_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
         ",\"lints\":" ++ snapshot_lints(st) ++ body_facts ++ "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {
+    finalize_typed_holes(st)
     hir_modal_check_trap_decisions(st)
     let mut file: String = path
     if svec_len(st.snapshot_files) > 0 { file = svec_get(st.snapshot_files, 0) }

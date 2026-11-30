@@ -105,6 +105,16 @@ struct CompilerState {
     snapshot_ref_fn_ids: i64,
     snapshot_ref_owners: i64,
     active_test_name: i64,
+    hole_positions: i64,
+    hole_lengths: i64,
+    hole_names: i64,
+    hole_expected_tys: i64,
+    hole_fn_ids: i64,
+    hole_owners: i64,
+    hole_effect_flags: i64,
+    hole_scope_snapshots: i64,
+    hole_scope_names: i64,
+    holes_finalized: StateCell,
     snapshot_ref_seen: i64,
     snapshot_ref_target_counts: i64,
     snapshot_ref_target_hits: i64,
@@ -560,6 +570,16 @@ fn st_new(running_tests: bool) -> CompilerState {
         snapshot_ref_fn_ids: ivec_new(),
         snapshot_ref_owners: svec_new(),
         active_test_name: svec_new(),
+        hole_positions: ivec_new(),
+        hole_lengths: ivec_new(),
+        hole_names: svec_new(),
+        hole_expected_tys: ivec_new(),
+        hole_fn_ids: ivec_new(),
+        hole_owners: svec_new(),
+        hole_effect_flags: ivec_new(),
+        hole_scope_snapshots: ivec_new(),
+        hole_scope_names: svec_new(),
+        holes_finalized: new_state_cell(0),
         snapshot_ref_seen: sym_index_new(),
         snapshot_ref_target_counts: sym_index_new(),
         snapshot_ref_target_hits: ivec_new(),
@@ -2086,7 +2106,51 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
         can_widen_error(st, type_component(st, expected, 1), type_component(st, actual, 1))
 }
 
+fn hole_kir_index(value: String) -> i64 {
+    let n: i64 = str_len(value)
+    if n < 8 { return -1 }
+    if !str_eq(str_slice(value, 0, 6), "(hole ") || str_at(value, n - 1) != 41 {
+        return -1
+    }
+    let mut idx: i64 = 0
+    let mut i: i64 = 6
+    if i >= n - 1 { return -1 }
+    while i < n - 1 {
+        let ch: i64 = str_at(value, i)
+        if ch < 48 || ch > 57 { return -1 }
+        idx = idx * 10 + (ch - 48)
+        i += 1
+    }
+    return idx
+}
+
+fn finalize_typed_holes(st: CompilerState) {
+    if read_state_cell(st.holes_finalized) != 0 { return }
+    write_state_cell(st.holes_finalized, 1)
+    let mut i: i64 = 0
+    while i < ivec_len(st.hole_positions) {
+        let pos: i64 = ivec_get(st.hole_positions, i)
+        let length: i64 = ivec_get(st.hole_lengths, i)
+        let name: String = svec_get(st.hole_names, i)
+        let exp_ty: i64 = ivec_get(st.hole_expected_tys, i)
+        let mut exp_str: String = "<inferred>"
+        if exp_ty >= 0 { exp_str = type_name(st, exp_ty) }
+        save_error(st, "E0900", svec_get(st.tok_files, pos), token_line(st, pos),
+            ivec_get(st.tok_cols, pos), length,
+            "typed hole `" ++ name ++ "` expects `" ++ exp_str ++ "`")
+        i += 1
+    }
+}
+
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
+    let hole_idx: i64 = hole_kir_index(value)
+    if hole_idx >= 0 {
+        if expected >= 0 && ivec_get(st.hole_expected_tys, hole_idx) < 0 {
+            ivec_set(st.hole_expected_tys, hole_idx, expected)
+        }
+        if expected >= 0 { set_last_ty(st, expected) } else { set_last_ty(st, -1) }
+        return value
+    }
     let actual: i64 = get_last_ty(st)
     if expected != actual && managed_ref_compatible(st, expected, actual) {
         set_last_ty(st, expected)

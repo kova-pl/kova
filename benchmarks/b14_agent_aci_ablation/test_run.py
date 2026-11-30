@@ -227,7 +227,7 @@ class LiveReplPrimitivesTest(unittest.TestCase):
 
         tier1 = self.session.eval_cell('k.info("hir", "OverlayTx")')
         self.assertIn("wildcard_match", tier1)
-        self.assertIn("patch(symbol: string", tier1)
+        self.assertIn("patch(symbolOrTest: string", tier1)
 
         self.session.eval_cell("x = 41 + 1")
         self.assertEqual(json.loads(self.session.eval_cell("k.vars()")), ["x"])

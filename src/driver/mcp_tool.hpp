@@ -290,11 +290,11 @@ public:
         snapshot_id_ = mcp_detail::fnv1a_hex(concat);
 
         const auto entry_abs = (workspace_ / entry_rel_).generic_string();
-        auto analyzed = analyze_with_stage1(entry_abs, nullptr, true);
+        auto analyzed = analyze_with_stage1_shared(entry_abs, nullptr, true);
         if (!analyzed) {
             throw std::runtime_error("Stage-1 in-process analyzer unavailable for `" + entry_abs + "`");
         }
-        snapshot_ = std::move(*analyzed);
+        snapshot_ = *analyzed;
         rebuild_lookup_tables();
     }
 
@@ -327,7 +327,7 @@ public:
     }
 
     std::string format_code(const std::string& rel_file, const std::string& code) const {
-        if (!contains_typed_hole(code) && has_stage1_formatter()) {
+        if (has_stage1_formatter()) {
             auto res = format_with_stage1(rel_file, code + "\n");
             if (res.ok && !res.output.empty()) {
                 auto out = std::move(res.output);
@@ -338,6 +338,21 @@ public:
         auto out = code;
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
         return out;
+    }
+
+    KsValue stats_ks() const {
+        const auto cs = stage1_workspace_cache_stats();
+        return KsValue::object({
+            {"snapshotId", KsValue::string(snapshot_id_)},
+            {"fileCount", KsValue::integer(static_cast<int64_t>(files_content_.size()))},
+            {"symbolCount", KsValue::integer(static_cast<int64_t>(top_symbols_.size()))},
+            {"sharedCache", KsValue::object({
+                {"memoryHits", KsValue::integer(static_cast<int64_t>(cs.memory_hits))},
+                {"sharedDiskHits", KsValue::integer(static_cast<int64_t>(cs.shared_disk_hits))},
+                {"misses", KsValue::integer(static_cast<int64_t>(cs.misses))},
+                {"lastFingerprint", KsValue::string(cs.last_fingerprint)},
+            })},
+        });
     }
 
     const Stage1Symbol& resolve_symbol(std::string_view query) const {
@@ -490,8 +505,10 @@ public:
         std::vector<Stage1Diagnostic> raw_diags;
         std::optional<Stage1Snapshot> full_snap;
         if (full_snapshot) {
-            full_snap = analyze_with_stage1(entry_abs, &abs_overlay, false);
-            if (full_snap) raw_diags = full_snap->diagnostics;
+            if (auto shared_snap = analyze_with_stage1_shared(entry_abs, &abs_overlay, false)) {
+                full_snap = *shared_snap;
+                raw_diags = full_snap->diagnostics;
+            }
         } else {
             auto chk = check_with_stage1(entry_abs, &abs_overlay, false, false);
             if (chk) raw_diags = std::move(chk->diagnostics);
@@ -1261,75 +1278,33 @@ public:
         return KsValue::array(std::move(out));
     }
 
-    KsValue diag_hole(const std::map<std::string, std::string, std::less<>>* tx_overlays,
-                      std::string_view symbol_q,
-                      std::string_view hole_marker) const {
-        const auto& sym = resolve_symbol(symbol_q);
-        const std::string marker = hole_marker.empty() ? "?hole" : std::string(hole_marker);
-        std::map<std::string, std::string, std::less<>> overlays = tx_overlays ? *tx_overlays : std::map<std::string, std::string, std::less<>>{};
-        std::string cur_file = overlays.contains(sym.file) ? overlays.at(sym.file) : files_content_.at(sym.file);
-
-        const auto pos = cur_file.find(marker);
-        if (pos == std::string::npos) {
-            throw ReplTransactionError("typed hole marker `" + marker + "` not found in `" + sym.file + "`");
-        }
-        int hole_line = 1;
-        for (std::size_t i = 0; i < pos; ++i)
-            if (cur_file[i] == '\n') ++hole_line;
-
-        // Replace `?hole` with unit-incompatible probe `"__keel_typed_hole_probe__"` and run in-memory Stage-1!
-        std::string probed = cur_file;
-        probed.replace(pos, marker.size(), "\"__keel_typed_hole_probe__\"");
-        overlays[sym.file] = probed;
-
-        auto [chk, snap_opt] = check_overlay_in_memory(overlays, {sym.qualified_name}, true);
-        std::string expected_type;
-        for (const auto& d : chk.prop("newDiagnostics").as_array()) {
-            if (d.prop("file").as_string() == sym.file) {
-                const auto exp = d.prop("expectedType").as_string();
-                if (!exp.empty() && exp != "String") {
-                    expected_type = exp;
-                    break;
-                }
-                const auto msg = d.prop("message").as_string();
-                if (msg.find("__keel_typed_hole_probe__") != std::string::npos || !exp.empty()) {
-                    expected_type = exp;
-                }
-            }
-        }
-        // If probe happened to expect `String`, re-probe with boolean `false` to disambiguate!
-        if (expected_type.empty()) {
-            probed = cur_file;
-            probed.replace(pos, marker.size(), "false");
-            overlays[sym.file] = probed;
-            auto [chk2, _] = check_overlay_in_memory(overlays, {sym.qualified_name}, false);
-            for (const auto& d : chk2.prop("newDiagnostics").as_array()) {
-                if (d.prop("file").as_string() == sym.file && !d.prop("expectedType").as_string().empty()) {
-                    expected_type = d.prop("expectedType").as_string();
-                    break;
-                }
-            }
-            if (expected_type.empty()) expected_type = "bool";
-        }
-
-        const Stage1Snapshot& active_snap = snap_opt ? *snap_opt : snapshot_;
+    KsValue build_hole_report(const Stage1Symbol& sym, const Stage1TypedHole& h) const {
         KsArray locals;
-        std::set<std::string> seen_locals;
-        for (const auto& s : active_snap.symbols) {
-            if (normalize_rel_file(s.file) != sym.file) continue;
-            if ((s.kind == "local" || s.kind == "param") &&
-                (s.owner == sym.name || s.owner.ends_with("." + sym.name)) &&
-                s.line <= hole_line && seen_locals.insert(s.name).second) {
-                locals.push_back(KsValue::object({
-                    {"name", KsValue::string(s.name)},
-                    {"type", KsValue::string(s.type)},
-                }));
-            }
+        for (const auto& b : h.in_scope) {
+            locals.push_back(KsValue::object({
+                {"name", KsValue::string(b.expr)},
+                {"expr", KsValue::string(b.expr)},
+                {"type", KsValue::string(b.type)},
+                {"isMut", KsValue::boolean(b.is_mut)},
+                {"compatible", KsValue::boolean(b.compatible)},
+            }));
+        }
+        KsArray req_eff;
+        bool need_pure = false;
+        bool need_no_alloc = false;
+        bool need_no_suspend = false;
+        for (const auto& eff : h.required_effects) {
+            req_eff.push_back(KsValue::string(eff));
+            if (eff == "pure") need_pure = true;
+            if (eff == "no_alloc") need_no_alloc = true;
+            if (eff == "no_suspend") need_no_suspend = true;
         }
 
         KsArray candidates;
-        if (!expected_type.empty()) {
-            const auto bare_exp = expected_type.substr(0, expected_type.find('['));
+        if (!h.expected_type.empty()) {
+            auto bare_exp = h.expected_type.substr(0, h.expected_type.find('['));
+            const auto last_dot = bare_exp.rfind('.');
+            if (last_dot != std::string::npos) bare_exp = bare_exp.substr(last_dot + 1);
             for (const auto* cand : top_symbols_) {
                 if (cand->kind == "struct" || cand->kind == "enum") {
                     if (cand->name == bare_exp) {
@@ -1340,6 +1315,25 @@ public:
                         }));
                     }
                 } else if (cand->kind == "fn") {
+                    if (need_pure && std::ranges::find(cand->effects, "pure") == cand->effects.end()) {
+                        if (const auto eit = effects_by_fn_.find(cand->qualified_name);
+                            eit != effects_by_fn_.end() &&
+                            (eit->second.has_side_effects || eit->second.may_allocate || eit->second.may_suspend)) {
+                            continue;
+                        }
+                    }
+                    if (need_no_alloc) {
+                        if (const auto eit = effects_by_fn_.find(cand->qualified_name);
+                            eit != effects_by_fn_.end() && eit->second.may_allocate) {
+                            continue;
+                        }
+                    }
+                    if (need_no_suspend) {
+                        if (const auto eit = effects_by_fn_.find(cand->qualified_name);
+                            eit != effects_by_fn_.end() && eit->second.may_suspend) {
+                            continue;
+                        }
+                    }
                     const auto arrow = cand->signature.find("->");
                     if (arrow != std::string::npos &&
                         cand->signature.substr(arrow + 2).find(bare_exp) != std::string::npos) {
@@ -1355,12 +1349,83 @@ public:
 
         return KsValue::object({
             {"symbol", KsValue::string(sym.qualified_name)},
-            {"holeName", KsValue::string(marker)},
-            {"line", KsValue::integer(hole_line)},
-            {"expectedType", KsValue::string(expected_type)},
+            {"holeName", KsValue::string(h.name)},
+            {"line", KsValue::integer(h.line)},
+            {"col", KsValue::integer(h.col)},
+            {"expectedType", KsValue::string(h.expected_type)},
+            {"requiredEffects", KsValue::array(std::move(req_eff))},
             {"localsInScope", KsValue::array(std::move(locals))},
             {"matchingCandidates", KsValue::array(std::move(candidates))},
         });
+    }
+
+    KsValue diag_hole(const std::map<std::string, std::string, std::less<>>* tx_overlays,
+                      std::string_view symbol_q,
+                      std::string_view hole_marker) const {
+        const std::map<std::string, std::string, std::less<>> overlays =
+            tx_overlays ? *tx_overlays : std::map<std::string, std::string, std::less<>>{};
+
+        // Run single-pass native Stage-1 `Expr::Hole` analysis first so newly inserted symbols in `tx` resolve too!
+        auto [_, snap_opt] = check_overlay_in_memory(overlays, {std::string(symbol_q)}, true);
+        const Stage1Snapshot& active_snap = snap_opt ? *snap_opt : snapshot_;
+
+        Stage1Symbol resolved_sym;
+        bool found_sym = false;
+        const std::string q(symbol_q);
+        std::string norm_q = q;
+        std::ranges::replace(norm_q, '/', '.');
+        for (const auto& s : active_snap.symbols) {
+            if (s.kind == "local" || s.kind == "param") continue;
+            if (s.qualified_name == norm_q || s.name == q || s.qualified_name.ends_with("." + norm_q)) {
+                resolved_sym = s;
+                const auto rel_f = normalize_rel_file(s.file);
+                if (!rel_f.empty()) resolved_sym.file = rel_f;
+                found_sym = true;
+                if (s.qualified_name == norm_q) break;
+            }
+        }
+        if (!found_sym) {
+            resolved_sym = resolve_symbol(symbol_q);
+        }
+        const auto& sym = resolved_sym;
+
+        std::vector<const Stage1TypedHole*> symbol_holes;
+        for (const auto& h : active_snap.typed_holes) {
+            const auto rel = normalize_rel_file(h.file);
+            if (h.enclosing_symbol == sym.qualified_name ||
+                h.enclosing_symbol.ends_with("." + sym.name) ||
+                (rel == sym.file && h.line >= sym.line && (sym.end_line == 0 || h.line <= sym.end_line + 10))) {
+                symbol_holes.push_back(&h);
+            }
+        }
+        if (symbol_holes.empty()) {
+            const std::string want = hole_marker.empty() ? "?hole" : std::string(hole_marker);
+            throw ReplTransactionError("typed hole `" + want + "` not found in `" + sym.qualified_name + "`");
+        }
+
+        const Stage1TypedHole* chosen = nullptr;
+        if (hole_marker.empty() || hole_marker == "*") {
+            chosen = symbol_holes.front();
+        } else {
+            for (const auto* h : symbol_holes) {
+                if (h->name == hole_marker) {
+                    chosen = h;
+                    break;
+                }
+            }
+            if (!chosen) {
+                throw ReplTransactionError(
+                    "typed hole `" + std::string(hole_marker) + "` not found in `" + sym.qualified_name + "`");
+            }
+        }
+
+        KsArray all_holes_ks;
+        for (const auto* h : symbol_holes) {
+            all_holes_ks.push_back(build_hole_report(sym, *h));
+        }
+        auto primary = build_hole_report(sym, *chosen).as_object();
+        primary["allHoles"] = KsValue::array(std::move(all_holes_ks));
+        return KsValue::object(std::move(primary));
     }
 
     KsValue diag_suggest_fix(std::string_view code_or_rule, std::string_view file_filter, int line_filter) const {
@@ -1531,9 +1596,150 @@ public:
         });
     }
 
+    struct SnapshotCallSite {
+        std::size_t pos;
+        std::size_t len;
+        std::string prefix;
+        std::string expr;
+        std::string suffix;
+    };
+
+    static std::vector<SnapshotCallSite> scan_snapshot_call_sites(std::string_view src) {
+        std::vector<SnapshotCallSite> sites;
+        const auto is_id_char = [](char ch) {
+            return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+        };
+        std::size_t i = 0;
+        while (i < src.size()) {
+            // Skip line comments and string literals outside calls.
+            if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
+                while (i < src.size() && src[i] != '\n') ++i;
+                continue;
+            }
+            if (src[i] == '"') {
+                ++i;
+                while (i < src.size() && src[i] != '"') {
+                    if (src[i] == '\\' && i + 1 < src.size()) ++i;
+                    ++i;
+                }
+                if (i < src.size()) ++i;
+                continue;
+            }
+            bool is_inspect = false;
+            bool is_assert_eq = false;
+            std::size_t kw_len = 0;
+            if ((i == 0 || !is_id_char(src[i - 1])) && src.substr(i).starts_with("inspect") &&
+                (i + 7 >= src.size() || !is_id_char(src[i + 7]))) {
+                is_inspect = true;
+                kw_len = 7;
+            } else if ((i == 0 || !is_id_char(src[i - 1])) && src.substr(i).starts_with("assert_eq") &&
+                       (i + 9 >= src.size() || !is_id_char(src[i + 9]))) {
+                is_assert_eq = true;
+                kw_len = 9;
+            }
+            if (!is_inspect && !is_assert_eq) {
+                ++i;
+                continue;
+            }
+            std::size_t p = i + kw_len;
+            while (p < src.size() && (src[p] == ' ' || src[p] == '\t')) ++p;
+            if (p >= src.size() || src[p] != '(') {
+                i += kw_len;
+                continue;
+            }
+            const std::size_t lparen = p;
+            ++p;
+            // Scan first argument expression with balanced (), [], {}, and string literals.
+            const std::size_t arg1_start = p;
+            int depth = 0;
+            std::size_t comma_pos = std::string_view::npos;
+            while (p < src.size()) {
+                const char c = src[p];
+                if (c == '"') {
+                    ++p;
+                    while (p < src.size() && src[p] != '"') {
+                        if (src[p] == '\\' && p + 1 < src.size()) ++p;
+                        ++p;
+                    }
+                    if (p < src.size()) ++p;
+                    continue;
+                }
+                if (c == '(' || c == '[' || c == '{') ++depth;
+                else if (c == ')' || c == ']' || c == '}') {
+                    if (depth == 0) break;
+                    --depth;
+                } else if (c == ',' && depth == 0) {
+                    comma_pos = p;
+                    break;
+                }
+                ++p;
+            }
+            if (comma_pos == std::string_view::npos) {
+                i = lparen + 1;
+                continue;
+            }
+            const std::string expr_str = mcp_detail::trim_str(src.substr(arg1_start, comma_pos - arg1_start));
+            std::size_t q_search = comma_pos + 1;
+            while (q_search < src.size() && (src[q_search] == ' ' || src[q_search] == '\t' || src[q_search] == '\n' || src[q_search] == '\r')) ++q_search;
+            // Optional `content:` label on `inspect(val, content: "...")`
+            if (is_inspect && src.substr(q_search).starts_with("content")) {
+                std::size_t after_lbl = q_search + 7;
+                while (after_lbl < src.size() && (src[after_lbl] == ' ' || src[after_lbl] == '\t')) ++after_lbl;
+                if (after_lbl < src.size() && src[after_lbl] == ':') {
+                    q_search = after_lbl + 1;
+                    while (q_search < src.size() && (src[q_search] == ' ' || src[q_search] == '\t' || src[q_search] == '\n' || src[q_search] == '\r')) ++q_search;
+                }
+            }
+            if (q_search >= src.size() || src[q_search] != '"') {
+                i = comma_pos + 1;
+                continue;
+            }
+            const std::size_t str_open = q_search;
+            std::size_t str_close = str_open + 1;
+            while (str_close < src.size() && src[str_close] != '"') {
+                if (src[str_close] == '\\' && str_close + 1 < src.size()) ++str_close;
+                ++str_close;
+            }
+            if (str_close >= src.size()) break;
+            std::size_t rparen = str_close + 1;
+            while (rparen < src.size() && (src[rparen] == ' ' || src[rparen] == '\t' || src[rparen] == '\n' || src[rparen] == '\r')) ++rparen;
+            if (rparen < src.size() && src[rparen] == ',') {
+                ++rparen;
+                while (rparen < src.size() && (src[rparen] == ' ' || src[rparen] == '\t' || src[rparen] == '\n' || src[rparen] == '\r')) ++rparen;
+            }
+            if (rparen >= src.size() || src[rparen] != ')') {
+                i = str_close + 1;
+                continue;
+            }
+            std::size_t site_end = rparen + 1;
+            if (is_assert_eq) {
+                std::size_t cmt = site_end;
+                while (cmt < src.size() && (src[cmt] == ' ' || src[cmt] == '\t')) ++cmt;
+                if (cmt + 2 > src.size() || src.substr(cmt, 2) != "//") {
+                    i = site_end;
+                    continue;
+                }
+                std::size_t eol = cmt;
+                while (eol < src.size() && src[eol] != '\n' && src[eol] != '\r') ++eol;
+                if (src.substr(cmt, eol - cmt).find("@snapshot") == std::string_view::npos) {
+                    i = eol;
+                    continue;
+                }
+                site_end = eol;
+            }
+            sites.push_back({
+                i,
+                site_end - i,
+                std::string(src.substr(i, str_open - i)),
+                expr_str,
+                std::string(src.substr(str_close + 1, site_end - (str_close + 1))),
+            });
+            i = site_end;
+        }
+        return sites;
+    }
+
     KsValue verify_update_snapshots(const std::vector<std::string>& symbols) {
-        // Scan inline test blocks for `assert_eq(<expr>, "__SNAP__...")` or `assert_eq(<expr>, "<expected>")`
-        // annotated with `// @snapshot` or `inspect(<expr>, content: "...")`, evaluate actual value via probe test, and update literal!
         std::vector<std::string> target_files;
         if (symbols.empty()) {
             for (const auto& [rel, blocks] : tests_by_file_)
@@ -1547,29 +1753,27 @@ public:
                 }
             }
         }
+        std::ranges::sort(target_files);
+        target_files.erase(std::unique(target_files.begin(), target_files.end()), target_files.end());
 
         int64_t updated_count = 0;
         KsArray updated_files_ks;
         std::string combined_diff;
-        std::regex snap_re(R"RE((assert_eq\s*\(\s*([^,]+),\s*)"([^"]*)"(\s*\)\s*//\s*@snapshot))RE");
 
         for (const auto& rel : target_files) {
             if (!files_content_.contains(rel)) continue;
             const std::string orig = files_content_.at(rel);
             std::string modified = orig;
-            std::vector<std::tuple<std::size_t, std::size_t, std::string, std::string, std::string>> sites;
-            for (std::sregex_iterator it(orig.begin(), orig.end(), snap_re), end_it; it != end_it; ++it) {
-                sites.emplace_back((*it).position(0), (*it).length(0), (*it)[1].str(), (*it)[2].str(), (*it)[4].str());
-            }
+            const auto sites = scan_snapshot_call_sites(orig);
             if (sites.empty()) continue;
 
-            // Emit temporary print probes inside a copy, run `keelc test` once to capture exact runtime strings!
+            // Emit temporary `__keel_inspect_fmt` probes so ANY `Debug` ADT, Result/Option/Tuple, scalar, or String is captured identically!
             std::string probe_src = orig;
             for (std::size_t idx = sites.size(); idx > 0; --idx) {
-                const auto& [pos, len, prefix, expr, suffix] = sites[idx - 1];
+                const auto& site = sites[idx - 1];
                 const std::string marker = "__KEEL_SNAP_" + std::to_string(idx - 1) + "__:";
-                const std::string probe_stmt = "println(\"" + marker + "\" ++ (" + expr + "))";
-                probe_src.replace(pos, len, probe_stmt);
+                const std::string probe_stmt = "println(\"" + marker + "\" ++ __keel_inspect_fmt(" + site.expr + "))";
+                probe_src.replace(site.pos, site.len, probe_stmt);
             }
             const auto abs_file = workspace_ / rel;
             {
@@ -1609,10 +1813,10 @@ public:
             for (std::size_t idx = sites.size(); idx > 0; --idx) {
                 const auto it = actual_by_idx.find(idx - 1);
                 if (it == actual_by_idx.end()) continue;
-                const auto& [pos, len, prefix, expr, suffix] = sites[idx - 1];
-                const std::string replacement = prefix + json_string(it->second) + suffix;
-                if (modified.substr(pos, len) != replacement) {
-                    modified.replace(pos, len, replacement);
+                const auto& site = sites[idx - 1];
+                const std::string replacement = site.prefix + json_string(it->second) + site.suffix;
+                if (modified.substr(site.pos, site.len) != replacement) {
+                    modified.replace(site.pos, site.len, replacement);
                     ++updated_count;
                 }
             }
@@ -2701,6 +2905,9 @@ public:
         if (method == "clear") {
             if (session_) session_->clear_variable(args.empty() ? "" : args[0].as_string());
             return KsValue::undefined();
+        }
+        if (method == "stats") {
+            return engine_.stats_ks();
         }
         if (method == "help") {
             return KsValue::string(help_recipe(args.empty() ? "" : args[0].as_string()));

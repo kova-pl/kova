@@ -161,9 +161,24 @@ export interface HoleContext {
   symbol: string;
   holeName: string;
   line: number;
+  col: number;
   expectedType: string;
-  localsInScope: { name: string; type: string }[];
+  requiredEffects: string[];
+  localsInScope: { name: string; expr: string; type: string; isMut: boolean; compatible: boolean }[];
   matchingCandidates: { qualifiedName: string; kind: string; signature: string }[];
+  allHoles?: HoleContext[];
+}
+
+export interface WorkspaceStats {
+  snapshotId: string;
+  fileCount: number;
+  symbolCount: number;
+  sharedCache: {
+    memoryHits: number;
+    sharedDiskHits: number;
+    misses: number;
+    lastFingerprint: string;
+  };
 }
 
 export interface QuickFixCandidate {
@@ -246,6 +261,7 @@ export declare const k: {
   info(...targets: string[]): string;
   vars(): string[];
   clear(name?: string): void;
+  stats(): WorkspaceStats;
   help(topic?: string): string;
   readonly sym: {
     outline(scope?: string, opts?: { pubOnly?: boolean }): SymbolSummary[];
