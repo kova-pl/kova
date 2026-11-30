@@ -807,6 +807,62 @@ add_test(NAME keelc_bc05_builtins_fmt COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc05_builtins_fmt_test.keel")
 set_tests_properties(keelc_bc05_builtins_fmt PROPERTIES TIMEOUT 120)
 
+add_test(NAME keelc_bc04_numeric COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_numeric_test.keel")
+set_tests_properties(keelc_bc04_numeric PROPERTIES TIMEOUT 120)
+
+# Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
+# Check the diagnostic as well as the exit code so unrelated failures cannot pass.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+cases = [
+    ("lossy_integer_to", "let n: i16 = 128; let x = n.to[i8]()", "is not lossless"),
+    ("signed_to_unsigned", "let n: i8 = 1; let x = n.to[u16]()", "is not lossless"),
+    ("unsigned_to_signed", "let n: u8 = 1; let x = n.to[i8]()", "is not lossless"),
+    ("integer_float_precision", "let n: i32 = 1; let x = n.to[f32]()", "is not lossless"),
+    ("float_to_integer", "let x = 1.0.to[i64]()", "is not lossless"),
+    ("float_narrowing", "let x = 1.0.to[f32]()", "is not lossless"),
+    ("truncate_widening", "let n: u8 = 1; let x = n.truncate[u16]()", "narrower"),
+    ("truncate_same_width", "let x = 1.truncate[u64]()", "narrower"),
+    ("truncate_float", "let x = 1.0.truncate[u8]()", "integer target"),
+    ("bitcast_width", "let x = 1.bitcast[u8]()", "same width"),
+    ("bitcast_float", "let x = 1.0.bitcast[u64]()", "integer source"),
+    ("nonnumeric", 'let x = "hello".try_to[u64]()', "numeric source"),
+    ("pointer_target", "let x = 1.to[*u8]()", "pointer conversions"),
+    ("missing_target", "let x = 1.to()", "one target type"),
+    ("extra_target", "let x = 1.to[u8, u16]()", "one target type"),
+    ("extra_value", "let x = 1.to[i64](2)", "one source value"),
+    ("argument_overflow", "fn byte(n: u8) {} fn bad() { byte(256) }", "out of range for u8"),
+    ("argument_negative", "fn byte(n: u8) {} fn bad() { byte(-1) }", "out of range for u8"),
+    ("signed_argument", "fn byte(n: i8) {} fn bad() { byte(-129) }", "out of range for i8"),
+    ("generic_argument", "fn byte[T](n: T) {} fn bad() { byte[u8](256) }", "out of range for u8"),
+    ("inferred_argument", "fn same[T](a: T, b: T) {} fn bad() { let b: u8 = 1; same(256, b) }", "out of range for u8"),
+    ("u128_overflow", "let x: u128 = 340282366920938463463374607431768211456", "out of range for u128"),
+    ("i128_overflow", "let x: i128 = 170141183460469231731687303715884105728", "out of range for i128"),
+    ("i128_underflow", "let x: i128 = -170141183460469231731687303715884105729", "out of range for i128"),
+]
+with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
+    for name, body, diagnostic in cases:
+        source = pathlib.Path(directory) / (name + ".keel")
+        declarations = body.startswith("fn ")
+        source.write_text("package bc04.reject\n" + (body if declarations else "fn bad() { " + body + " }") + "\n")
+        result = subprocess.run([sys.argv[1], "check", str(source)], text=True, capture_output=True)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1 and "E0202" in output and diagnostic in output, (name, result.returncode, output)
+    source = pathlib.Path(directory) / "target_width.keel"
+    source.write_text("fn byte(n: usize) {} fn bad() { byte(4294967296) }\n")
+    result = subprocess.run([sys.argv[1], "check", str(source), "--target=wasm32-unknown-unknown"], text=True, capture_output=True)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and "out of range for usize" in output, output
+]=])
+add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
+set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
+
 option(KEEL_NATIVE_SANITIZER_TESTS "Verify generated error guards and runtime with ASan/UBSan/LSan" OFF)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     if(NOT UNIX OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")

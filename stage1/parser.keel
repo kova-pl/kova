@@ -1414,6 +1414,20 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         if !consume_kind(st, 46) {
             break
         }
+        if is_numeric_conversion(peek_text(st)) && (peek_kind_at(st, 1) == 91 || peek_kind_at(st, 1) == 40) {
+            value = resolve_numeric(st, value, -1)
+            let source: i64 = get_last_ty(st)
+            let pos: i64 = cur_pos(st)
+            let name: String = peek_text(st)
+            advance(st)
+            let mut types: i64 = 0
+            if peek_kind(st) == 91 { types = parse_type_arguments(st) }
+            let _open: bool = expect_kind(st, 40, "`(` before conversion arguments")
+            let operands: i64 = operand_list()
+            add_operand(operands, value, "", source)
+            value = parse_numeric_conversion(st, pos, name, types, operands)
+            continue
+        }
         let receiver_ty: i64 = get_last_ty(st)
         if receiver_ty == 1 && str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
             advance(st)
@@ -1476,6 +1490,147 @@ fn parse_cast(st: CompilerState, value: String) -> String {
         return value
     }
     return "(cast " ++ ty_to_kir(st, target) ++ " " ++ value ++ ")"
+}
+
+// Phase 1a numeric conversions use existing KIR casts and guarded branches.
+// `as` remains a separate compatibility path for the bootstrap compiler.
+fn is_numeric_conversion(name: String) -> bool {
+    return name == "to" || name == "lossy_to" || name == "try_to" ||
+        name == "narrow" || name == "truncate" || name == "bitcast"
+}
+
+fn lossless_numeric_conversion(st: CompilerState, source: i64, target: i64) -> bool {
+    if source == target { return true }
+    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
+    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    if is_integer_type(source) && is_integer_type(target) {
+        if is_unsigned_type(source) == is_unsigned_type(target) { return tw >= sw }
+        return is_unsigned_type(source) && !is_unsigned_type(target) && tw > sw
+    }
+    if source == 15 && target == 4 { return true }
+    if is_integer_type(source) && is_float_type(target) {
+        let precision: i64 = if target == 15 { 24 } else { 53 }
+        // A signed N-bit integer also includes -2^(N-1), so N-1 bits suffice.
+        return sw - (if is_unsigned_type(source) { 0 } else { 1 }) <= precision
+    }
+    return false
+}
+
+fn numeric_cast(st: CompilerState, ty: i64, value: String) -> String {
+    return "(cast " ++ ty_to_kir(st, ty) ++ " " ++ value ++ ")"
+}
+
+fn integer_bound(st: CompilerState, ty: i64, minimum: bool) -> String {
+    let kir: String = ty_to_kir(st, ty)
+    let zero: String = "(scalar " ++ kir ++ " 0)"
+    if is_unsigned_type(ty) {
+        return if minimum { zero } else { "(un ~ " ++ zero ++ ")" }
+    }
+    let shift: String = "(scalar " ++ kir ++ " " ++
+        i64_text(integer_bit_width_for_target(ty, configured_pointer_width(st)) - 1) ++ ")"
+    let low: String = "(bin << (scalar " ++ kir ++ " 1) " ++ shift ++ ")"
+    return if minimum { low } else { "(un ~ " ++ low ++ ")" }
+}
+
+fn numeric_range_condition(st: CompilerState, source: i64, target: i64, value: String) -> String {
+    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
+    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    if is_integer_type(source) && is_integer_type(target) {
+        let su: bool = is_unsigned_type(source)
+        let tu: bool = is_unsigned_type(target)
+        let mut lower: String = "(bool 1)"
+        let mut upper: String = "(bool 1)"
+        if !su && (tu || tw < sw) {
+            lower = "(bin >= " ++ value ++ " " ++ numeric_cast(st, source, integer_bound(st, target, true)) ++ ")"
+        }
+        if (su && !tu && tw <= sw) || (su == tu && tw < sw) || (!su && tu && tw < sw) {
+            upper = "(bin <= " ++ value ++ " " ++ numeric_cast(st, source, integer_bound(st, target, false)) ++ ")"
+        }
+        return "(bin && " ++ lower ++ " " ++ upper ++ ")"
+    }
+    if is_float_type(source) && is_integer_type(target) {
+        // Check in f64 so f32 bounds never round outwards. Match the existing
+        // KIR float cast's truncation toward zero, without evaluating it on failure.
+        let operand: String = numeric_cast(st, 4, value)
+        let exponent: i64 = tw - (if is_unsigned_type(target) { 0 } else { 1 })
+        let mut power: String = numeric_cast(st, 4, "(bin << (scalar u128 1) (scalar u128 " ++
+            i64_text(if exponent == 128 { 127 } else { exponent }) ++ "))")
+        if exponent == 128 { power = "(bin * " ++ power ++ " (scalar f64 2.0))" }
+        let mut lower: String = "(bin > " ++ operand ++ " (scalar f64 -1.0))"
+        if !is_unsigned_type(target) {
+            if tw <= 53 {
+                lower = "(bin > " ++ operand ++ " (bin - (un - " ++ power ++ ") (scalar f64 1.0)))"
+            } else {
+                lower = "(bin >= " ++ operand ++ " (un - " ++ power ++ "))"
+            }
+        }
+        return "(bin && " ++ lower ++ " (bin < " ++ operand ++ " " ++ power ++ "))"
+    }
+    if source == 4 && target == 15 {
+        let max: String = "(scalar f64 3.4028234663852886e38)"
+        return "(bin && (bin >= " ++ value ++ " (un - " ++ max ++ ")) (bin <= " ++ value ++ " " ++ max ++ "))"
+    }
+    if source == 18 && target == 15 {
+        // f32::MAX = (2^24 - 1) * 2^104, exactly representable in u128.
+        return "(bin <= " ++ value ++ " (bin << (scalar u128 16777215) (scalar u128 104)))"
+    }
+    return "(bool 1)"
+}
+
+fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64) -> String {
+    let argc: i64 = collect_arguments(st, name, 0, 0, operands, false)
+    check_call_arity(st, pos, name, 1, argc)
+    if ivec_len(types) != 1 || argc != 1 {
+        report_error_at(st, pos, "E0202", "`" ++ name ++ "` requires one target type and one source value")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let source: i64 = ivec_get(ivec_get(operands, 2), 0)
+    let target: i64 = ivec_get(types, 0)
+    let integers: bool = is_integer_type(source) && is_integer_type(target)
+    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
+    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    let mut reason: String = ""
+    if !is_numeric_type(source) || !is_numeric_type(target) {
+        reason = "requires numeric source and target types; pointer conversions are not supported"
+    } else if name == "to" && !lossless_numeric_conversion(st, source, target) {
+        reason = "is not lossless; use `lossy_to`, `try_to`, or `narrow`"
+    } else if name == "truncate" && (!integers || tw >= sw) {
+        reason = "requires an integer target narrower than the integer source"
+    } else if name == "bitcast" && (!integers || sw != tw) {
+        reason = "requires integer source and target types of the same width"
+    }
+    if reason != "" {
+        report_error_at(st, pos, "E0202", "`" ++ name ++ "` from " ++ type_name(st, source) ++
+            " to " ++ type_name(st, target) ++ " " ++ reason)
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    // Keep argument preludes and the source expression inside this expression.
+    // This preserves short circuiting, branch selection and evaluation exactly once.
+    let prelude: String = svec_get(ivec_get(operands, 1), 0)
+    let original: String = svec_get(ivec_get(operands, 0), 0)
+    let checked: bool = name == "try_to" || name == "narrow"
+    if !checked {
+        set_last_ty(st, target)
+        return "(with_expr " ++ ty_to_kir(st, target) ++ " none " ++
+            kir_block(prelude, numeric_cast(st, target, original)) ++ ")"
+    }
+    let temporary: String = new_temporary(st)
+    let value: String = "(var " ++ temporary ++ ")"
+    let init: String = prelude ++ " (let " ++ temporary ++ " " ++ ty_to_kir(st, source) ++ " " ++ original ++ ")"
+    let condition: String = numeric_range_condition(st, source, target, value)
+    let cast: String = numeric_cast(st, target, value)
+    if name == "try_to" {
+        let result: i64 = option_type(st, pos, target)
+        let kir: String = ty_to_kir(st, result)
+        set_last_ty(st, result)
+        return "(with_expr " ++ kir ++ " none " ++ kir_block(init,
+            "(ifexpr " ++ kir ++ " " ++ condition ++ " (wrap some " ++ kir ++ " " ++ cast ++ ") (wrap none " ++ kir ++ "))") ++ ")"
+    }
+    set_last_ty(st, target)
+    return "(with_expr " ++ ty_to_kir(st, target) ++ " none " ++
+        kir_block(init ++ " (expr (ASSERT " ++ condition ++ " (str \"numeric narrow out of range\")))", cast) ++ ")"
 }
 
 fn is_integer_operation(name: String) -> bool {
@@ -1762,7 +1917,7 @@ fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
 }
 
 fn is_compiler_builtin(name: String) -> bool {
-    return has_builtin_call_fallback(name, 0) || str_eq(name, "freeze") ||
+    return has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || str_eq(name, "freeze") ||
         str_eq(name, "sizeof") || str_eq(name, "__keel_invariant_check") ||
         !str_eq(storage_operation(name), "")
 }
@@ -1778,7 +1933,7 @@ fn collect_shadowed_builtins(table: i64, names: i64) {
     let mut i = 0
     while i < svec_len(table) {
         let name = svec_get(table, i)
-        if (has_builtin_call_fallback(name, 0) || str_eq(name, "freeze")) &&
+        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || str_eq(name, "freeze")) &&
             find_member_name(names, name) < 0 {
             let _name = svec_push(names, name)
         }
@@ -1814,6 +1969,11 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
+    }
+    if is_numeric_conversion(name) && (compiler_builtin ||
+        (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
+        if !compiler_builtin { note_builtin_call_fallback(st, name) }
+        return parse_numeric_conversion(st, pos, name, type_args, operand_list())
     }
     let storage: String = storage_operation(name)
     if !str_eq(storage, "") {

@@ -1,0 +1,147 @@
+package tests.issues.bc04
+
+import std.err.{isolate}
+
+fn byte_argument(value: u8) -> u8 { return value }
+fn signed_argument(value: i8) -> i8 { return value }
+fn wide_argument(value: u128) -> u128 { return value }
+fn inferred[T](left: T, right: T) -> T { return left }
+fn explicit[T](value: T) -> T { return value }
+fn lossy_to[T](value: T) -> i64 { return 77 }
+fn tick(mut count: i64) -> i64 { count += 1; return 256 }
+
+test "lossless conversions preserve complete source domains" {
+    let byte: u8 = 255
+    let signed: i8 = -128
+    assert_eq(byte.to[u16](), 255)
+    assert_eq(byte.to[i16](), 255)
+    assert_eq(signed.to[i64](), -128)
+    assert_eq(byte.to[f32](), 255.0)
+    let medium: i32 = 2147483647
+    assert_eq(medium.to[f64](), 2147483647.0)
+    let single: f32 = 1.5
+    assert_eq(single.to[f64](), 1.5)
+    assert_eq(to[i64](byte), 255)
+    assert_eq(builtin.to[i64](byte), 255)
+    let size: usize = 42
+    assert_eq(size.to[u64](), 42)
+    // The compatibility spelling remains available during self hosting.
+    assert_eq((256 as u8), 0)
+}
+
+test "lossy casts truncation and integer bitcasts are explicit" {
+    let rounded: i64 = 16777217
+    assert_eq(rounded.lossy_to[f32](), 16777216.0)
+    assert_eq(lossy_to[u8](1), 77)
+    assert_eq(builtin.lossy_to[u8](257), 1)
+    let fraction: f64 = -3.75
+    assert_eq(fraction.lossy_to[i32](), -3)
+    let bits: u16 = 511
+    assert_eq(bits.truncate[u8](), 255)
+    assert_eq(bits.truncate[i8](), -1)
+    let negative: i16 = -257
+    assert_eq(negative.truncate[u8](), 255)
+    let signed: i32 = -1
+    assert_eq(signed.bitcast[u32](), 4294967295)
+    assert_eq(signed.bitcast[u32]().bitcast[i32](), signed)
+}
+
+test "checked integer conversions handle signedness and endpoints" {
+    assert(255.try_to[u8]() == Some(255))
+    assert(256.try_to[u8]() == None)
+    assert((-1).try_to[u8]() == None)
+    assert((-128).try_to[i8]() == Some(-128))
+    assert((-129).try_to[i8]() == None)
+    assert(127.try_to[i8]() == Some(127))
+    assert(128.try_to[i8]() == None)
+    assert_eq(255.narrow[u8](), 255)
+    let all: u64 = 18446744073709551615
+    assert(all.try_to[i64]() == None)
+    assert(all.try_to[u64]() == Some(all))
+    let maximum: i64 = 9223372036854775807
+    assert(maximum.try_to[u64]() == Some(9223372036854775807))
+    let small: u8 = 255
+    assert(small.try_to[i8]() == None)
+    assert(small.try_to[i16]() == Some(255))
+}
+
+test "checked floats guard NaN infinity and exclusive integer upper bounds" {
+    assert(255.75.try_to[u8]() == Some(255))
+    assert((-0.5).try_to[u8]() == Some(0))
+    assert(256.0.try_to[u8]() == None)
+    assert((-1.0).try_to[u8]() == None)
+    assert((-128.75).try_to[i8]() == Some(-128))
+    assert((-129.0).try_to[i8]() == None)
+    assert(9223372036854775808.0.try_to[i64]() == None)
+    assert((-9223372036854775808.0).try_to[i64]() == Some(-9223372036854775808))
+    assert(18446744073709551616.0.try_to[u64]() == None)
+    let nan: f64 = 0.0 / 0.0
+    let infinity: f64 = 1.0 / 0.0
+    assert(nan.try_to[i64]().is_none())
+    assert(infinity.try_to[u64]().is_none())
+    assert(nan.try_to[f32]().is_none())
+    assert(infinity.try_to[f32]().is_none())
+    assert_eq(3.4028234663852886e38.try_to[f32]().unwrap_or(0.0), 3.4028234663852886e38)
+    assert(3.402823466385289e38.try_to[f32]().is_none())
+    assert_eq(1.5.narrow[f32](), 1.5)
+}
+
+test "128 bit literals and conversions use existing KIR operations" {
+    let maximum: u128 = 340282366920938463463374607431768211455
+    let signed_max: i128 = 170141183460469231731687303715884105727
+    let signed_min: i128 = -170141183460469231731687303715884105728
+    assert_eq(maximum.bitcast[i128](), -1)
+    assert_eq(signed_min.bitcast[u128](), 170141183460469231731687303715884105728)
+    assert(signed_max.try_to[u128]() == Some(170141183460469231731687303715884105727))
+    assert(signed_min.try_to[u128]() == None)
+    assert(maximum.try_to[i128]() == None)
+    assert_eq(maximum.truncate[u64](), 18446744073709551615)
+    assert(maximum.try_to[f32]().is_none())
+    let float_max: u128 = 340282346638528859811704183484516925440
+    assert(float_max.try_to[f32]().is_some())
+    assert((float_max + 1).try_to[f32]().is_none())
+    assert_eq(wide_argument(0xffffffffffffffffffffffffffffffff), maximum)
+    assert_eq(wide_argument(18446744073709551616), 18446744073709551616)
+}
+
+test "integer arguments infer literals before compile time range checking" {
+    assert_eq(byte_argument(255), 255)
+    assert_eq(byte_argument(0xff), 255)
+    assert_eq(signed_argument(-128), -128)
+    assert_eq(explicit[u8](255), 255)
+    let byte: u8 = 1
+    assert_eq(inferred(255, byte), 255)
+    assert_eq(inferred(byte, 255), 1)
+    assert_eq(byte_argument(250 + 5), 255)
+    let callback: fn(u8) -> u8 = byte_argument
+    assert_eq(callback(255), 255)
+}
+
+test "checked conversions evaluate once and preserve short circuiting" {
+    let mut count = 0
+    assert(tick(mut count).try_to[u8]() == None)
+    assert_eq(count, 1)
+    assert(!(false && tick(mut count).try_to[u8]().is_some()))
+    assert_eq(count, 1)
+    let selected = if true { 1 } else { tick(mut count).narrow[u8]().to[i64]() }
+    assert_eq(selected, 1)
+    assert_eq(count, 1)
+}
+
+test "narrow traps before returning an out of range value" {
+    let caught = isolate(|| -> i64 { return 256.narrow[u8]().to[i64]() })
+    match caught {
+        Ok(_) => assert_msg(false, "narrow must trap"),
+        Err(trap) => assert_eq(trap.message, "numeric narrow out of range"),
+    }
+    let negative = isolate(|| -> i64 { return (-1).narrow[u64]().bitcast[i64]() })
+    match negative {
+        Ok(_) => assert_msg(false, "negative narrow must trap"),
+        Err(trap) => assert_eq(trap.message, "numeric narrow out of range"),
+    }
+    let floating = isolate(|| -> i64 { return 256.0.narrow[u8]().to[i64]() })
+    match floating {
+        Ok(_) => assert_msg(false, "float narrow must trap"),
+        Err(trap) => assert_eq(trap.message, "numeric narrow out of range"),
+    }
+}

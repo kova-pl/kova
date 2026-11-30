@@ -50,7 +50,7 @@ fn integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool) ->
 fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> String {
     let text: String = token_text(st, pos)
     let len: i64 = str_len(text)
-    let base: u64 = integer_base(str_at(text, 1)) as u64
+    let base: u128 = integer_base(str_at(text, 1)) as u128
     let mut i: i64 = 0
     if base != 10 { i = 2 }
     let start: i64 = i
@@ -58,18 +58,23 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
         report_error_at(st, pos, "E0001", "expected digits after the integer base prefix")
         return "0"
     }
-    let limit: u64 = integer_magnitude_limit(ty, negative)
-    let quotient: u64 = limit / base
-    let remainder: u64 = limit % base
-    let mut value: u64 = 0
+    // Literal validation uses the selected target, including wasm32 usize/isize.
+    let width: i64 = integer_bit_width_for_target(ty, configured_pointer_width(st))
+    let mut limit: u128 = (-1) as u128
+    if !is_unsigned_type(ty) { limit = limit >> 1 }
+    limit = limit >> ((128 - width) as u128)
+    if negative && !is_unsigned_type(ty) { limit += 1 }
+    let quotient: u128 = limit / base
+    let remainder: u128 = limit % base
+    let mut value: u128 = 0
     let mut too_large: bool = negative && is_unsigned_type(ty)
     while i < len {
         let digit: i64 = digit_value(str_at(text, i))
-        if digit < 0 || (digit as u64) >= base {
+        if digit < 0 || (digit as u128) >= base {
             report_error_at(st, pos, "E0001", "invalid digit in integer literal")
             return "0"
         }
-        let part: u64 = digit as u64
+        let part: u128 = digit as u128
         if value > quotient || (value == quotient && part > remainder) {
             too_large = true
         }
@@ -86,10 +91,46 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
         while first + 1 < len && str_at(text, first) == 48 { first += 1 }
         digits = str_slice(text, first, len)
     } else {
-        digits = unsigned_text(value)
+        digits = unsigned_literal_text(value)
     }
     if negative && value != 0 { return "-" ++ digits }
     return digits
+}
+
+fn unsigned_literal_text(value: u128) -> String {
+    let mut remaining: u128 = value
+    let bytes: i64 = ivec_new()
+    let mut more: bool = true
+    while more {
+        let _push: i64 = ivec_push(bytes, 48 + ((remaining % 10) as i64))
+        remaining = remaining / 10
+        more = remaining != 0
+    }
+    let out: i64 = buf_new()
+    let mut i: i64 = ivec_len(bytes)
+    while i > 0 {
+        i -= 1
+        buf_push_byte(out, ivec_get(bytes, i))
+    }
+    return buf_as_str(out)
+}
+
+// KIR scalar literals carry at most 64 bits. Build wider source literals from
+// two unsigned limbs so the backend and its literal representation stay intact.
+fn wide_integer_literal(ty: i64, text: String) -> String {
+    let negative: bool = str_at(text, 0) == 45
+    let mut i: i64 = if negative { 1 } else { 0 }
+    let mut magnitude: u128 = 0
+    while i < str_len(text) {
+        magnitude = magnitude * 10 + ((str_at(text, i) - 48) as u128)
+        i += 1
+    }
+    let low: String = "(cast u128 (scalar u64 " ++ unsigned_text(magnitude as u64) ++ "))"
+    let high: String = "(cast u128 (scalar u64 " ++ unsigned_text((magnitude >> 64) as u64) ++ "))"
+    let mut bits: String = "(bin | (bin << " ++ high ++ " (scalar u128 64)) " ++ low ++ ")"
+    if negative { bits = "(intop wrapping_sub (scalar u128 0) " ++ bits ++ ")" }
+    if ty == 17 { return "(cast i128 " ++ bits ++ ")" }
+    return bits
 }
 
 fn f32_literal_in_range(text: String) -> bool {
@@ -151,6 +192,7 @@ fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
         let mut value: String = token_text(st, pos)
         if is_integer_type(ty) {
             value = integer_literal_text(st, pos, ty, left != 0)
+            if ty == 17 || ty == 18 { return wide_integer_literal(ty, value) }
         } else if ty == 15 && !f32_literal_in_range(value) {
             report_error_at(st, pos, "E0202", "float literal is out of range for f32")
         }
