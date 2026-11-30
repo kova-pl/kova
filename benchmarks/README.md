@@ -11,11 +11,14 @@ write build products outside the repository.
 | `cross_lang/` | `run_all.py` | B1-B6: pinned Keel, Go, Rust, and C baseline across concurrency, allocation/GC, HTTP, CPU/crypto, dispatch, and cold builds. `run_all.sh` is a convenience wrapper. |
 | `b7_json_string_cow/` | `run.py` | B7: JSON string copy-on-write and parse/format behavior. |
 | `b8_c10k_io/` | `run.py` | B8: high-connection-count network I/O. |
-| `b9_ui_ssr_web/` | `run.py` | B9: server-side rendering, UI resume, and DOM mutation costs. |
 | `b10_monorepo_incremental/` | `run.py` | B10: incremental monorepo build behavior. |
 | `b11_wasm_runtime/` | `run.py` | B11: WASM instantiation and runtime execution. |
 | `b12_err_obs_overhead/` | `run.py` | B12: error-path and observability overhead. |
 | `b13_compiler_lsp/` | `run.py` | B13: compiler and language-server latency. |
+
+B9 (UI SSR and resume) is retired with the UI/View stack; its benchmarks moved
+to `jihuayu/keel-ui`. The archived `b9_ui_ssr_web/` sources remain for history
+but the suite is intentionally absent from the runnable index.
 
 ## Running benchmarks
 
@@ -41,10 +44,22 @@ wall time, and exit status, continues through the selected list, and exits
 non-zero if any suite fails. `--list` always exits zero and reports whether each
 registered folder and runner exists.
 
-`--smoke` is forwarded to B7-B13. `cross_lang` has no smoke mode, so it is
-skipped in a smoke run unless named explicitly with `--suites cross_lang`.
+`--smoke` is forwarded to the registered B7, B8, and B10-B13 suites.
+`cross_lang` has no smoke mode, so it is skipped in a smoke run unless named
+explicitly with `--suites cross_lang`.
 Missing suite folders or runners are fatal by default; `--allow-missing` is
 only for intentionally partial checkouts or CI bootstrap runs.
+
+## Result ownership and ignore policy
+
+Generated `b*/results.json` and `b*/results.md` reports are runner-owned
+artifacts. Keep them untracked and do not commit smoke or otherwise loaded runs;
+canonical B-series reports are published by a coordinated reference run. This
+repository deliberately has no `benchmarks/**/results.*` Git ignore rule: a
+broad rule could hide future canonical baselines, and the post-flight commit
+gate already excludes untracked result artifacts from auto-commit. The
+`cross_lang/results.json` and `cross_lang/results.md` baselines are tracked and
+must remain tracked.
 
 To check published reports without measuring:
 
