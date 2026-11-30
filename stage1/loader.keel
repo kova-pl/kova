@@ -172,6 +172,11 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
+    return load_module_exports(st, loader, root, file, logical_name, false)
+}
+
+fn load_module_exports(st: CompilerState, loader: i64, root: String, file: String,
+                       logical_name: String, eprintln_only: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -217,6 +222,10 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
             }
             return false
         }
+    }
+    if eprintln_only {
+        source = eprintln_prelude_source(st, source, display, from_metadata != 0)
+        if str_eq(source, "") { return false }
     }
     let origin = if from_overlay != 0 { 0 } else { unsafe { keel_host_source_origin(project, file) } }
     let snapshot = snapshot_source(st, display, source, logical_name, origin)
@@ -434,9 +443,24 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
         !load_module(st, loader, root, file, logical_name) {
         return false
     }
+    let eprintln_call: i64 = unqualified_call_token(st, "eprintln")
+    if eprintln_call >= 0 && !load_implicit_module(st, loader, root, "std/io", "io", "std.io") {
+        report_error_at(st, eprintln_call, "E0151", "`eprintln` requires the bundled std.io module")
+        return false
+    }
     let json_derive: i64 = derive_recipe_token(st, "Json")
     if json_derive >= 0 &&
         !load_derive_module(st, loader, root, json_derive, "Json", "std/json", "json", "std.json") {
+        return false
+    }
+    let debug_derive: i64 = derive_recipe_token(st, "Debug")
+    if debug_derive >= 0 &&
+        !load_derive_module(st, loader, root, debug_derive, "Debug", "std/fmt", "fmt", "std.fmt") {
+        return false
+    }
+    let display_derive: i64 = derive_recipe_token(st, "Display")
+    if display_derive >= 0 &&
+        !load_derive_module(st, loader, root, display_derive, "Display", "std/fmt", "fmt", "std.fmt") {
         return false
     }
     return true
@@ -449,8 +473,127 @@ fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, 
         report_error_at(st, token, "E0151", recipe ++ " derive requires the bundled " ++ logical ++ " module")
         return false
     }
+    return load_implicit_path(st, loader, root, path, logical)
+}
+
+fn load_implicit_module(st: CompilerState, loader: i64, root: String, relative: String,
+                        leaf: String, logical: String) -> bool {
+    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel", "")
+    if str_eq(path, "") { return false }
+    if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
+    return load_module_exports(st, loader, root, path, logical, true)
+}
+
+fn load_implicit_path(st: CompilerState, loader: i64, root: String, path: String, logical: String) -> bool {
     if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
     return load_module(st, loader, root, path, logical)
+}
+
+// The compatibility prelude needs only this export and its native dependency.
+// Read their real declarations from std.io, retaining annotations and bodies,
+// without importing the stream types, helpers, or their dependency closure.
+fn eprintln_prelude_source(st: CompilerState, source: String, file: String, metadata: bool) -> String {
+    let mut tokens = st
+    tokens.tok_kinds = ivec_new()
+    tokens.tok_texts = svec_new()
+    tokens.tok_files = svec_new()
+    tokens.tok_lines = ivec_new()
+    tokens.tok_cols = ivec_new()
+    tokens.tok_offsets = ivec_new()
+    tokens.lazy_import_positions = ivec_new()
+    lex_source(tokens, source, file)
+    if error_count(st) != 0 { return "" }
+    let mut result = "package std.io\n"
+    let mut found = 0
+    let mut depth = 0
+    let mut i = 0
+    while i + 1 < ivec_len(tokens.tok_kinds) {
+        let kind = ivec_get(tokens.tok_kinds, i)
+        if kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RBRACE { depth -= 1 }
+        if depth == 0 && kind == TOK_IDENT && str_eq(token_text(tokens, i), "fn") &&
+            (str_eq(token_text(tokens, i + 1), "eprintln") ||
+             str_eq(token_text(tokens, i + 1), "keel_eprintln")) {
+            let mut first = i
+            // Include visibility/ABI tokens and preceding no_suspend annotation.
+            while first > 0 && token_line(tokens, first - 1) == token_line(tokens, i) { first -= 1 }
+            while first >= 2 && ivec_get(tokens.tok_kinds, first - 2) == TOK_AT &&
+                str_eq(token_text(tokens, first - 1), "no_suspend") { first -= 2 }
+            let mut external = false
+            let mut at = first
+            while at < i {
+                if str_eq(token_text(tokens, at), "extern") { external = true }
+                at += 1
+            }
+            at = i + 2
+            let mut nested = 0
+            while at + 1 < ivec_len(tokens.tok_kinds) {
+                let current = ivec_get(tokens.tok_kinds, at)
+                if current == TOK_LPAREN || current == TOK_LBRACKET || current == TOK_LBRACE { nested += 1 }
+                if current == TOK_RPAREN || current == TOK_RBRACKET || current == TOK_RBRACE { nested -= 1 }
+                at += 1
+                if nested == 0 && ((!external && current == TOK_RBRACE) ||
+                    (external && token_line(tokens, at) > token_line(tokens, at - 1))) { break }
+            }
+            result = result ++ str_slice(source, ivec_get(tokens.tok_offsets, first),
+                ivec_get(tokens.tok_offsets, at)) ++ "\n"
+            found += 1
+            i = at
+            continue
+        }
+        i += 1
+    }
+    // Cached Keel declarations reuse the compiled wrapper, so they do not need
+    // its private native dependency or a new body in the changed package.
+    if found == 2 || (metadata && found == 1) { return result }
+    report_error(st, "E0151", file, 1, 1, "std.io compatibility prelude requires eprintln and keel_eprintln")
+    return ""
+}
+
+// eprintln used to be a compiler builtin. Keep the bare call source-compatible
+// by treating std.io as an implicit prelude when a module calls it without a
+// local top-level definition. Calls through an explicit import or alias resolve
+// through the ordinary package export path.
+fn unqualified_call_token(st: CompilerState, name: String) -> i64 {
+    let end = ivec_len(st.tok_kinds)
+    let mut i = 0
+    while i + 1 < end {
+        if ivec_get(st.tok_kinds, i) == TOK_IDENT && str_eq(token_text(st, i), name) &&
+            ivec_get(st.tok_kinds, i + 1) == TOK_LPAREN {
+            let previous = if i > 0 { ivec_get(st.tok_kinds, i - 1) } else { 0 }
+            if previous != TOK_DOT &&
+                !(i > 0 && previous == TOK_IDENT && str_eq(token_text(st, i - 1), "fn")) {
+                let module = token_package(st, i)
+                if !module_declares_top_level_fn(st, module, name) { return i }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn module_declares_top_level_fn(st: CompilerState, module: i64, name: String) -> bool {
+    if module < 0 || module >= ivec_len(st.module_starts) { return false }
+    let mut end = ivec_len(st.tok_kinds)
+    if module + 1 < ivec_len(st.module_starts) {
+        end = ivec_get(st.module_starts, module + 1)
+    }
+    let mut depth = 0
+    let mut i = ivec_get(st.module_starts, module)
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if kind == TOK_LBRACE {
+            depth += 1
+        } else if kind == TOK_RBRACE {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && kind == TOK_IDENT && str_eq(token_text(st, i), name) &&
+            i > 0 && ivec_get(st.tok_kinds, i - 1) == TOK_IDENT &&
+            str_eq(token_text(st, i - 1), "fn") {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 fn derive_recipe_token(st: CompilerState, recipe: String) -> i64 {

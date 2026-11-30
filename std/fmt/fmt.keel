@@ -13,6 +13,54 @@ pub trait FormatWriter {
     fn write_str(mut self, s: String) -> Result[void, FmtErr]
 }
 
+// Buf is the shared growable formatting sink used by string writers and
+// derived Debug/Display implementations. finish copies the current bytes so
+// the returned String remains valid after close.
+pub struct Buf {
+    buffer: i64,
+}
+
+impl Buf {
+    pub fn create() -> Buf {
+        return Buf { buffer: unsafe { keel_buf_new() } }
+    }
+
+    pub fn new() -> Buf {
+        return Buf.create()
+    }
+
+    pub fn push_str(mut self, s: String) -> void {
+        unsafe { keel_buf_push_str(self.buffer, s) }
+    }
+
+    pub fn append(mut self, s: String) -> void {
+        self.push_str(s)
+    }
+
+    pub fn len(self) -> i64 {
+        return unsafe { keel_str_byte_len(keel_buf_as_str(self.buffer)) }
+    }
+
+    pub fn as_str(self) -> String {
+        return fmt_writer_snapshot(self.buffer)
+    }
+
+    pub fn finish(self) -> String {
+        return fmt_writer_snapshot(self.buffer)
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_buf_free(self.buffer) }
+    }
+}
+
+impl FormatWriter for Buf {
+    pub fn write_str(mut self, s: String) -> Result[void, FmtErr] {
+        self.push_str(s)
+        return Ok(void)
+    }
+}
+
 // Writers own runtime buffers on the baseline compiler. Close the buffer once,
 // after all writes and reads. finish returns an independent string snapshot.
 pub struct StringWriter {
@@ -25,7 +73,7 @@ impl StringWriter {
     }
 
     pub fn finish(self) -> String {
-        return writer_snapshot(self.buffer)
+        return fmt_writer_snapshot(self.buffer)
     }
 
     pub fn close(self) -> void {
@@ -54,7 +102,7 @@ impl BoundedWriter {
     }
 
     pub fn finish(self) -> String {
-        return writer_snapshot(self.buffer)
+        return fmt_writer_snapshot(self.buffer)
     }
 
     pub fn close(self) -> void {
@@ -77,7 +125,7 @@ impl FormatWriter for BoundedWriter {
 }
 
 @pure
-fn writer_snapshot(buffer: i64) -> String {
+fn fmt_writer_snapshot(buffer: i64) -> String {
     let s = unsafe { keel_buf_as_str(buffer) }
     // Concatenation copies the borrowed runtime buffer into a Keel string.
     return s ++ ""
@@ -88,7 +136,7 @@ pub fn format_to(mut w: BoundedWriter, s: String) -> Result[void, FmtErr] {
 }
 
 @pure @no_alloc
-fn digit(v: i64, upper: bool) -> String {
+fn fmt_digit(v: i64, upper: bool) -> String {
     if upper {
         return match v {
             10 => "A",
@@ -97,7 +145,7 @@ fn digit(v: i64, upper: bool) -> String {
             13 => "D",
             14 => "E",
             15 => "F",
-            _ => digit(v, false),
+            _ => fmt_digit(v, false),
         }
     }
     return match v {
@@ -126,11 +174,11 @@ fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
     defer { unsafe { keel_buf_free(buffer) } }
     if n == 0 {
         unsafe { keel_buf_push_byte(buffer, 48) }
-        return writer_snapshot(buffer)
+        return fmt_writer_snapshot(buffer)
     }
     if radix == 10 && n <= 9223372036854775807 {
         unsafe { keel_buf_push_i64(buffer, n as i64) }
-        return writer_snapshot(buffer)
+        return fmt_writer_snapshot(buffer)
     }
 
     // Emit least-significant digits into a scratch buffer, then copy them
@@ -139,7 +187,7 @@ fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
     let scratch = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(scratch) } }
     while n != 0 {
-        unsafe { keel_buf_push_byte(scratch, digit_byte((n % radix) as i64, upper)) }
+        unsafe { keel_buf_push_byte(scratch, fmt_digit_byte((n % radix) as i64, upper)) }
         n /= radix
     }
     let digits = unsafe { keel_buf_as_str(scratch) }
@@ -148,11 +196,11 @@ fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
         index -= 1
         unsafe { keel_buf_push_byte(buffer, keel_str_byte_at(digits, index)) }
     }
-    return writer_snapshot(buffer)
+    return fmt_writer_snapshot(buffer)
 }
 
 @pure @no_alloc
-fn digit_byte(value: i64, upper: bool) -> i64 {
+fn fmt_digit_byte(value: i64, upper: bool) -> i64 {
     if value < 10 {
         return 48 + value
     }
@@ -160,12 +208,12 @@ fn digit_byte(value: i64, upper: bool) -> i64 {
 }
 
 @pure
-fn push_u64_decimal(buffer: i64, n: u64) -> void {
+fn fmt_push_u64_decimal(buffer: i64, n: u64) -> void {
     if n <= 9223372036854775807 {
         unsafe { keel_buf_push_i64(buffer, n as i64) }
         return
     }
-    push_u64_decimal(buffer, n / 10)
+    fmt_push_u64_decimal(buffer, n / 10)
     unsafe { keel_buf_push_byte(buffer, 48 + (n % 10) as i64) }
 }
 
@@ -177,19 +225,19 @@ pub fn fmt_i64(v: i64) -> String {
         // Compute the magnitude without negating i64's minimum value.
         let magnitude = (-(v + 1)) as u64
         unsafe { keel_buf_push_byte(buffer, 45) }
-        push_u64_decimal(buffer, magnitude + 1)
-        return writer_snapshot(buffer)
+        fmt_push_u64_decimal(buffer, magnitude + 1)
+        return fmt_writer_snapshot(buffer)
     }
-    push_u64_decimal(buffer, v as u64)
-    return writer_snapshot(buffer)
+    fmt_push_u64_decimal(buffer, v as u64)
+    return fmt_writer_snapshot(buffer)
 }
 
 @pure
 pub fn fmt_u64(v: u64) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
-    push_u64_decimal(buffer, v)
-    return writer_snapshot(buffer)
+    fmt_push_u64_decimal(buffer, v)
+    return fmt_writer_snapshot(buffer)
 }
 
 // Hex formats the full two's-complement bit pattern for negative integers.
@@ -209,7 +257,7 @@ pub fn fmt_bool(v: bool) -> String {
 }
 
 @pure @no_alloc
-fn debug_escape(ch: i64) -> String {
+fn fmt_debug_escape(ch: i64) -> String {
     return match ch {
         9 => "\\t",
         10 => "\\n",
@@ -228,12 +276,12 @@ pub fn fmt_debug_str(s: String) -> String {
     let mut i = 0
     while i < len {
         let ch = unsafe { keel_str_byte_at(s, i) }
-        let escape = debug_escape(ch)
+        let escape = fmt_debug_escape(ch)
         if escape != "" {
             unsafe { keel_buf_push_str(buffer, escape) }
         } else if ch < 32 || ch == 127 {
-            let high = digit(ch / 16, false)
-            let low = digit(ch % 16, false)
+            let high = fmt_digit(ch / 16, false)
+            let low = fmt_digit(ch % 16, false)
             unsafe {
                 keel_buf_push_str(buffer, "\\x")
                 keel_buf_push_str(buffer, high)
@@ -245,5 +293,5 @@ pub fn fmt_debug_str(s: String) -> String {
         i += 1
     }
     unsafe { keel_buf_push_byte(buffer, 34) }
-    return writer_snapshot(buffer)
+    return fmt_writer_snapshot(buffer)
 }
