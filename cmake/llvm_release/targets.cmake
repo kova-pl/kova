@@ -1,5 +1,5 @@
-# Include directly from the root project, or via CMAKE_PROJECT_keelc_INCLUDE.
-# Apply after the project's ordinary dependency discovery and target creation.
+# Include before LLVM component mapping, or via CMAKE_PROJECT_keelc_INCLUDE.
+# Link changes wait for ordinary dependency discovery and target creation.
 include_guard(GLOBAL)
 
 function(keel_llvm_release_families output)
@@ -21,6 +21,16 @@ function(keel_llvm_release_families output)
     endif()
     set(${output} "${host};WebAssembly" PARENT_SCOPE)
 endfunction()
+
+# The root maps this cache entry before deferred target configuration. Replace
+# it now, including when an existing build switches to a reduced LLVM install.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    keel_llvm_release_families(_keel_release_families)
+    set(KEEL_LLVM_TARGETS "${_keel_release_families}" CACHE STRING
+        "Release LLVM target families" FORCE)
+    set(KEEL_LLVM_TARGETS "${_keel_release_families}")
+    unset(_keel_release_families)
+endif()
 
 function(keel_llvm_release_check_dependencies families)
     # LTO and distro LLD archives may call InitializeAllTargets. Selecting fewer
@@ -132,23 +142,30 @@ function(keel_configure_llvm_release)
     endforeach()
     target_link_libraries(keel_codegen PRIVATE ${driver} lldWasm lldCommon ${libraries})
 
-    # Same entry point and library closure as keelc-seed-boot, with a private map
-    # flag that cannot leak into keel_backend_libs.rsp and overwrite its outputs.
+    # Add the map option after extracting the backend response file. The seed
+    # materialization and Stage-1 self-link both consume it; freeze the map only
+    # after the Stage-1 command that produces the published compiler succeeds.
+    # Later self-links may overwrite self-link.map, but never compiler.map.
     set(test_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../tests/dwu/022")
     set(map "${CMAKE_CURRENT_BINARY_DIR}/llvm-release/$<CONFIG>/compiler.map")
+    set(link_map "${CMAKE_CURRENT_BINARY_DIR}/llvm-release/$<CONFIG>/self-link.map")
+    set(map_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/append_link_map.cmake")
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/llvm-release/Release")
-    add_executable(keelc_llvm_release_link_probe "${CMAKE_SOURCE_DIR}/bootstrap/boot_from_kir.c")
-    target_link_libraries(keelc_llvm_release_link_probe PRIVATE keel_host_driver)
-    if(COMMAND keel_apply_rpath)
-        keel_apply_rpath(keelc_llvm_release_link_probe)
-    endif()
     if(APPLE)
-        target_link_options(keelc_llvm_release_link_probe PRIVATE "LINKER:-map,${map}")
-    elseif(MSVC)
-        target_link_options(keelc_llvm_release_link_probe PRIVATE "/MAP:${map}")
+        set(map_style MachO)
+    elseif(WIN32)
+        set(map_style COFF)
     else()
-        target_link_options(keelc_llvm_release_link_probe PRIVATE "LINKER:-Map,${map}")
+        set(map_style ELF)
     endif()
+    add_custom_command(OUTPUT "${_keel_backend_rsp}" APPEND
+        COMMAND "${CMAKE_COMMAND}" "-DKEEL_RELEASE_RSP=${_keel_backend_rsp}"
+            "-DKEEL_RELEASE_MAP=${link_map}" "-DKEEL_RELEASE_MAP_STYLE=${map_style}"
+            -P "${map_script}"
+        DEPENDS "${map_script}")
+    add_custom_command(OUTPUT "${_keel_stage1_exe}" APPEND
+        COMMAND "${CMAKE_COMMAND}" -E copy "${link_map}" "${map}"
+        DEPENDS "${map_script}")
     find_program(KEEL_LLVM_RELEASE_NODE NAMES node REQUIRED)
     list(JOIN families "," allowed)
     list(JOIN LLVM_ALL_TARGETS "," known)

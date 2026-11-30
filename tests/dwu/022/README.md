@@ -8,19 +8,22 @@ precedence over the detected processor; universal builds are rejected.
 ## Root integration contract: E(llvm-target-selection)
 
 The root CMake files and presets are outside this work unit's write set. The
-integration owner must include the module from the root `CMakeLists.txt`, or add
-the following cache variable to the Release presets:
+integration owner must include the module from the root `CMakeLists.txt` after
+`project()` and before the first LLVM component mapping, or add the following
+cache variable to the Release presets:
 
 ```json
 "CMAKE_PROJECT_keelc_INCLUDE": "${sourceDir}/cmake/llvm_release/targets.cmake"
 ```
 
-The module defers configuration until the root project has discovered LLVM/LLD,
-created `keel_codegen`, `keel_host_driver`, and `_keel_public_exe`, found Python3,
-and enabled CTest. It replaces LLVM/LLD entries in both the private and propagated
-static link lists, preserving other dependencies. Stale `KEEL_LLVM_TARGETS` cache
-values are replaced. No compiler source changes are required: the backend already
-initializes only native and WebAssembly targets.
+The module immediately replaces stale `KEEL_LLVM_TARGETS` cache values, before
+the root maps components from a newly selected LLVM installation. It defers link
+configuration until the root has discovered LLVM/LLD, created `keel_codegen` and
+`keel_host_driver`, defined `_keel_backend_rsp`, `_keel_stage1_exe` and
+`_keel_public_exe` with their bootstrap commands, found Python3, and enabled CTest.
+It replaces LLVM/LLD entries in both the private and propagated static link
+lists, preserving other dependencies. No compiler source changes are required:
+the backend already initializes only native and WebAssembly targets.
 
 ## Required toolchain
 
@@ -45,17 +48,21 @@ It also checks transitive LLVM/LLD targets for shared or monolithic libraries.
 
 ## Verification
 
-Fast dependency-policy and link-map regression tests, including a real native
-link against small test archives:
+Fast dependency-policy and link-map regression tests, including real native
+links with distinct seed and Stage-1 entries, a foreign archive referenced only
+by Stage-1, and migration of an existing Release cache to reduced LLVM targets:
 
 ```sh
 python3 -B -m unittest discover -s tests/dwu/022 -p 'test_*.py' -v
 ```
 
-The integrated Release build adds `keelc_llvm_release_link_probe`, using the same
-entry point and backend closure as `keelc-seed-boot`. Its private linker map stays
-out of `keel_backend_libs.rsp`. CTest checks this map for foreign target archives,
-monolithic/shared LLVM, and missing host/Wasm code generators. A second test uses
+The integrated Release build appends raw linker map options to the generated
+`keel_backend_libs.rsp`. Self-links write `llvm-release/Release/self-link.map`;
+the successful Stage-1 bootstrap command copies its map to `compiler.map` before
+the compiler is published. Subsequent self-links cannot overwrite that snapshot.
+CTest checks this Stage-1 map for foreign target archives, monolithic/shared LLVM,
+and missing host/Wasm code generators. The nested regression fixtures explicitly
+build and test Release, including with multi-config generators. A second test uses
 the public Release compiler to emit a native executable and a freestanding
 `wasm32-unknown-unknown` module from `smoke.keel`, runs both, and checks the result
 21 (native exit status and `keel_fn_main` export). Node is required; the Wasm test
