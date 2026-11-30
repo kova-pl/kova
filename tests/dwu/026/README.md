@@ -24,8 +24,15 @@ The module registers `keel_dwu_<id>` and `keel_dwu_manifest`. The latter
 compares the manifest with real CTest JSON discovery, rejecting missing,
 unexpected, duplicate, or disabled DWU entries and an empty inventory.
 Duplicate names anywhere in the CTest tree also fail the comparison.
+Each command must invoke this gate with the matching source, manifest, and
+suite ID (or build directory for the manifest audit).
 Runner exit failures and output reporting zero discovered tests fail the
-suite. Each suite gets its own temporary directory and a 600-second timeout.
+suite. Every shell runner must also report a positive execution count or a
+completion line: `Ran N tests`, `N tests passed`, `[PASS] name`, `PASS name`,
+a line ending in `PASS`, a `fixtures passed` or `checks passed` summary, or
+`Passed N transcripts` (with N greater than zero). Silent success and progress
+output alone fail. Each suite gets its own temporary directory and a
+600-second timeout.
 
 Run the regression suite without LLVM or a compiler build:
 

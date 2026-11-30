@@ -27,7 +27,8 @@ class RegistrationTests(unittest.TestCase):
             base.mkdir(parents=True)
             (base / "run.sh").write_text(
                 'set -eu\ntest "$KEELC" = "$KOVAR_BIN"\n'
-                'test -d "$TMPDIR"\nprintf "%s\\n" "$KEELC" "$PWD"\n', encoding="utf-8")
+                'test -d "$TMPDIR"\nprintf "%s\\n" "$KEELC" "$PWD"\n'
+                f'echo "DWU {name} checks passed"\n', encoding="utf-8")
             self.suites[name] = {"kind": "shell", "files": ["run.sh"]}
         self.write_manifest()
 
@@ -56,6 +57,17 @@ class RegistrationTests(unittest.TestCase):
     def audit(self, ok=True):
         return self.run_command(sys.executable, "-B", GATE, "--source-dir", self.source,
                                 "--manifest", self.manifest, "--build-dir", self.build, ok=ok)
+
+    def rewrite_test_command(self, name, old, new):
+        inventory = self.build / "CTestTestfile.cmake"
+        lines = inventory.read_text(encoding="utf-8").splitlines(keepends=True)
+        matches = [i for i, line in enumerate(lines) if line.startswith(
+            (f"add_test({name} ", f"add_test([=[{name}]=] "))]
+        self.assertEqual(len(matches), 1)
+        index = matches[0]
+        self.assertIn(old, lines[index])
+        lines[index] = lines[index].replace(old, new)
+        inventory.write_text("".join(lines), encoding="utf-8")
 
     def test_checked_in_manifest_covers_all_suite_directories(self):
         output = self.run_command(sys.executable, "-B", GATE, "--source-dir", ROOT, "--list")
@@ -107,6 +119,31 @@ class RegistrationTests(unittest.TestCase):
         output = self.configure(suffix=f'include("{MODULE.as_posix()}")', ok=False)
         self.assertIn("already exists", output)
 
+    def test_registration_cannot_run_another_suite(self):
+        self.configure()
+        self.rewrite_test_command("keel_dwu_102", '"--suite" "102"', '"--suite" "101"')
+        self.assertIn("commands=['keel_dwu_102']", self.audit(ok=False))
+        output = self.run_command("ctest", "--test-dir", self.build, "--output-on-failure",
+                                  "-R", "^keel_dwu_manifest$", ok=False)
+        self.assertIn("commands=['keel_dwu_102']", output)
+
+    def test_registration_cannot_replace_gate(self):
+        self.configure()
+        other = self.source / "other_gate.py"
+        other.write_text("raise SystemExit(0)\n", encoding="utf-8")
+        for name in ("keel_dwu_101", "keel_dwu_manifest"):
+            with self.subTest(name=name):
+                self.rewrite_test_command(name, str(GATE), str(other))
+                self.assertIn(name, self.audit(ok=False))
+                self.rewrite_test_command(name, str(other), str(GATE))
+
+    def test_registration_cannot_replace_manifest(self):
+        self.configure()
+        other = self.source / "other_manifest.json"
+        other.write_text(self.manifest.read_text(encoding="utf-8"), encoding="utf-8")
+        self.rewrite_test_command("keel_dwu_102", str(self.manifest), str(other))
+        self.assertIn("commands=['keel_dwu_102']", self.audit(ok=False))
+
     def test_zero_ctest_inventory(self):
         self.configure("")
         self.assertIn("zero tests", self.audit(ok=False))
@@ -137,14 +174,43 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("missing or unsafe suite file", self.configure(ok=False))
 
     def test_runner_failure_and_zero_test_pass_fail_ctest(self):
-        for script, diagnostic in (("exit 7\n", ""), ('echo "Ran 0 tests in 0.000s"\n', "zero-test pass")):
+        self.configure()
+        for script, diagnostic in (
+                ("exit 7\n", ""),
+                ('echo "Ran 0 tests in 0.000s"\n', "zero-test pass"),
+                ('echo "DWU checks passed"\necho "Ran 0 tests"\n', "zero-test pass"),
+                ("exit 0\n", "no shell test completion"),
+                ('printf " \\n"\n', "no shell test completion"),
+                ('echo "starting tests"\n', "no shell test completion"),
+                ('echo "DWU checks passed"\nexit 7\n', "")):
             with self.subTest(script=script):
                 (self.source / "tests/dwu/101/run.sh").write_text(script, encoding="utf-8")
-                self.configure()
                 output = self.run_command("ctest", "--test-dir", self.build, "--output-on-failure",
                                           "-R", "^keel_dwu_101$", ok=False)
                 self.assertIn("0% tests passed", output)
                 self.assertIn(diagnostic, output)
+
+    def test_shell_completion_formats(self):
+        self.configure()
+        for signal in ("Ran 2 tests in 0.001s", "2 tests passed", "[PASS] test_case",
+                       "PASS transcript (JSON lines)", "dwu-003 path components PASS",
+                       "dwu/004: all fixtures passed", "DWU 080 doctest checks passed",
+                       "Passed 2 transcripts on both transports and framing error checks."):
+            with self.subTest(signal=signal):
+                (self.source / "tests/dwu/101/run.sh").write_text(
+                    f"echo '{signal}'\n", encoding="utf-8")
+                self.run_command("ctest", "--test-dir", self.build, "--output-on-failure",
+                                 "-R", "^keel_dwu_101$")
+
+    def test_each_shell_runner_must_complete_tests(self):
+        base = self.source / "tests/dwu/101"
+        (base / "silent.sh").write_text("exit 0\n", encoding="utf-8")
+        self.suites["101"]["files"].append("silent.sh")
+        self.write_manifest()
+        self.configure()
+        output = self.run_command("ctest", "--test-dir", self.build, "--output-on-failure",
+                                  "-R", "^keel_dwu_101$", ok=False)
+        self.assertIn("no shell test completion", output)
 
     def test_empty_unittest_discovery_fails(self):
         base = self.source / "tests/dwu/101"

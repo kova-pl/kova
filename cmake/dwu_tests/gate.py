@@ -48,7 +48,24 @@ def load_manifest(path, root):
     return suites
 
 
-def audit(suites, build, ctest, config):
+def registration_matches(test, root, manifest, build):
+    command = test.get("command", [])
+    if (len(command) < 3 or command[1] != "-B" or
+            Path(command[0]).resolve() != Path(sys.executable).resolve() or
+            Path(command[2]).resolve() != Path(__file__).resolve()):
+        return False
+    try:
+        args = argument_parser().parse_args(command[3:])
+    except (SystemExit, argparse.ArgumentError):
+        return False
+    if args.source_dir.resolve() != root or args.manifest.resolve() != manifest.resolve():
+        return False
+    if test["name"] == "keel_dwu_manifest":
+        return args.build_dir is not None and args.build_dir.resolve() == build.resolve()
+    return args.suite == test["name"].removeprefix("keel_dwu_")
+
+
+def audit(suites, build, ctest, config, root, manifest):
     if not (build / "CTestTestfile.cmake").is_file():
         raise ValueError(f"missing CTest inventory: {build}/CTestTestfile.cmake")
     command = [ctest, "--test-dir", str(build), "--show-only=json-v1", "--no-tests=error"]
@@ -68,10 +85,12 @@ def audit(suites, build, ctest, config):
     disabled = sorted(test["name"] for test in tests if test["name"] in expected and
                       any(p["name"] == "DISABLED" and p["value"]
                           for p in test.get("properties", [])))
-    if duplicates or expected != actual or disabled:
+    commands = sorted(test["name"] for test in tests if test["name"] in expected and
+                      not registration_matches(test, root, manifest, build))
+    if duplicates or expected != actual or disabled or commands:
         raise ValueError(f"CTest manifest mismatch: missing={sorted(expected - actual)}, "
                          f"unexpected={sorted(actual - expected)}, duplicates={duplicates}, "
-                         f"disabled={disabled}")
+                         f"disabled={disabled}, commands={commands}")
     print(f"DWU manifest matches {len(expected)} CTest entries")
 
 
@@ -107,10 +126,17 @@ def run_suite(name, suite, root, compiler, bash):
                 raise ValueError(f"zero-test pass in suite {name}")
             if result.returncode:
                 return result.returncode if result.returncode > 0 else 1
+            # A shell exit status alone cannot distinguish a completed suite from
+            # a no-op. Recognize counts and completion lines used by our runners.
+            if kind == "shell" and not re.search(
+                    r"^(?:Ran [1-9][0-9]* tests?\b.*|[1-9][0-9]* tests? (?:passed|ran)\b.*|"
+                    r"\[PASS\] .+|PASS .+|.+\bPASS|.+\b(?:fixtures|checks) passed(?:[ .(].*)?|"
+                    r"Passed [1-9][0-9]* transcripts\b.*)\s*$", transcript, re.MULTILINE):
+                raise ValueError(f"no shell test completion in suite {name}: {command[-1]}")
     return 0
 
 
-def main():
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=Path(__file__).with_name("suites.json"))
@@ -122,7 +148,11 @@ def main():
     parser.add_argument("--bash", default="bash")
     parser.add_argument("--ctest", default="ctest")
     parser.add_argument("--config", default="")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = argument_parser().parse_args()
     try:
         root = args.source_dir.resolve()
         suites = load_manifest(args.manifest, root)
@@ -131,7 +161,7 @@ def main():
         elif args.suite:
             return run_suite(args.suite, suites[args.suite], root, args.compiler, args.bash)
         else:
-            audit(suites, args.build_dir, args.ctest, args.config)
+            audit(suites, args.build_dir, args.ctest, args.config, root, args.manifest)
     except (ValueError, OSError, KeyError, TypeError) as error:
         print(f"DWU gate: {error}", file=sys.stderr)
         return 1
