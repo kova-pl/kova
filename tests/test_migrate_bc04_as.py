@@ -106,6 +106,38 @@ class MigrationTests(unittest.TestCase):
                     self.assertTrue(issues[0]['reason'])
                     self.assertEqual(issues[1]['source_type'], 'u32')
 
+    def test_multiline_branches_and_postfix_keep_initializer_binding_unknown(self):
+        for gap in ('\n ', ' // continued\r\n ', ' /* continued\n */ '):
+            initializers = (
+                f'if flag {{ 0 as u32 }}{gap}else {{ x as u32 }}',
+                f'if flag{gap}{{ 0 as u32 }}{gap}else{gap}if flag{gap}'
+                f'{{ 1 as u32 }}{gap}else{gap}{{ x as u32 }}',
+                f'produce{gap}(x as u32)',
+                f'values{gap}[x as u32]',
+                f'producer{gap}.{gap}convert{gap}(x as u32)',
+                f'maybe{gap}?{gap}.{gap}convert{gap}(x as u32)',
+                f'x{gap}as{gap}u32',
+                f'(x as u32){gap}.{gap}combine{gap}(x as u32)',
+            )
+            for initializer in initializers:
+                with self.subTest(initializer=initializer):
+                    source = ('fn f(x: i64, flag: bool) {\n let x: u32 = '
+                              + initializer + '\n return x as i64\n}\n')
+                    output, issues = MIGRATION.migrate(source)
+                    expected = source.replace('0 as u32', 'builtin.truncate[u32](0  )')
+                    expected = expected.replace('1 as u32', 'builtin.truncate[u32](1  )')
+                    expected = expected.replace('x as i64', 'builtin.to[i64](x  )')
+                    self.assertEqual(output, expected)
+                    for issue in issues[:-1]:
+                        if issue['source_type'] is None:
+                            self.assertEqual(issue['status'], 'ambiguous')
+                            self.assertTrue(issue['reason'])
+                        else:
+                            self.assertEqual(issue['status'], 'rewrite')
+                    self.assertTrue(any(issue['status'] == 'ambiguous' for issue in issues))
+                    self.assertEqual(issues[-1]['source_type'], 'u32')
+                    self.assertEqual(issues[-1]['status'], 'rewrite')
+
     def test_unknown_types_and_shadowing_are_not_guessed(self):
         for source in (
             'fn f(x: i64) { let x = unknown()\n return x as u8 }',
@@ -222,6 +254,31 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(later['source_type'], 'u32')
             self.assertEqual(path.read_bytes(), original)
             expected = original.replace(b'x as i64', b'builtin.to[i64](x  )')
+            for _ in range(2):
+                applied = self.cli('apply', path)
+                self.assertEqual(applied.returncode, 1, applied.stderr)
+                self.assertIn('ambiguous', applied.stdout)
+                self.assertEqual(path.read_bytes(), expected)
+
+    def test_cli_multiline_else_initializer_requires_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'input.keel'
+            original = (b'fn f(x: i64, flag: bool) {\r\n'
+                        b' let x: u32 = if flag { 0 as u32 } // continued\r\n'
+                        b' else { x as u32 }\r\n return x as i64\r\n}\r\n')
+            path.write_bytes(original)
+            self.assertEqual(self.cli('check', path).returncode, 1)
+            report = self.cli('report', path)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            literal, shadowed, later = json.loads(report.stdout)[0]['casts']
+            self.assertEqual(literal['status'], 'rewrite')
+            self.assertEqual(shadowed['status'], 'ambiguous')
+            self.assertIsNone(shadowed['source_type'])
+            self.assertTrue(shadowed['reason'])
+            self.assertEqual(later['source_type'], 'u32')
+            self.assertEqual(path.read_bytes(), original)
+            expected = original.replace(b'0 as u32', b'builtin.truncate[u32](0  )')
+            expected = expected.replace(b'x as i64', b'builtin.to[i64](x  )')
             for _ in range(2):
                 applied = self.cli('apply', path)
                 self.assertEqual(applied.returncode, 1, applied.stderr)

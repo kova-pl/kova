@@ -219,9 +219,12 @@ class Migration:
                     while last < len(self.words):
                         if self.words[last] in (';', '}'):
                             break
-                        # A binary operator still consumes its right operand
-                        # across newlines (including those inside comments).
+                        # Branches and postfix operations continue across
+                        # newlines, including those inside comments. Keep the
+                        # binding unknown through their operands as well.
                         if (last > end + 1 and self.words[last - 1] not in BINARY and
+                                self.words[last - 1] not in ('if', 'else', 'unsafe', 'as', '.') and
+                                self.words[last] not in ('else', '{', '(', '[', '.', '?', 'as') and
                                 '\n' in self.source[self.tokens[last - 1].end:self.tokens[last].start]):
                             break
                         if self.words[last] in ('(', '[', '{'):
