@@ -34,7 +34,6 @@ SUITES: tuple[Suite, ...] = (
     Suite("cross_lang", "cross_lang", "run_all.py", accepts_keelc=False, supports_smoke=False),
     Suite("b7_json_string_cow", "b7_json_string_cow", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b8_c10k_io", "b8_c10k_io", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b9_ui_ssr_web", "b9_ui_ssr_web", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b10_monorepo_incremental", "b10_monorepo_incremental", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b11_wasm_runtime", "b11_wasm_runtime", "run.py", accepts_keelc=True, supports_smoke=True),
     Suite("b12_err_obs_overhead", "b12_err_obs_overhead", "run.py", accepts_keelc=True, supports_smoke=True),
@@ -269,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="forward --smoke to B7-B13; skip cross_lang unless explicitly selected",
+        help="forward --smoke to suites that support it; skip cross_lang unless explicitly selected",
     )
     parser.add_argument(
         "--verify-sync",
