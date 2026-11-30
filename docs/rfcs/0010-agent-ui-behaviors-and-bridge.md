@@ -1,8 +1,8 @@
 # RFC-0010：面向 Agent 双向闭环的无头行为原语、编译期 `AgentSchema`、可寻址时钟验证与跨端语义桥规范
 
 - **RFC 编号**：0010
-- **状态**：Active Draft（设计定稿 · 待实装 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
-- **归属模块**：`std/ui`（`reactive.keel`, `rx.keel`, `base.keel`, 新增 `controller.keel`, `action.keel`, `clock.keel`, `command_reg.keel`, `behaviors/*.keel`, `agent.keel`, `history.keel`）、`stage1/`（`ui_view_hir.keel`, `sema_json.keel`）、`keel_driver`（`src/driver/lint_tool.hpp` 新增 `W1225`–`W1227`，新增 `keelc ui vocab / ui-agent / verify`）、`view_backend/`（`include/keel/view_backend/view_hir.hpp`, `kview_wire.hpp`, `kview_verifier.cpp`）、`ui/`（`include/keel/ui/sim_window.hpp`）、`ui_host/`（Tier 0 `macos`/`win32`/`web` 与 Tier 1 `gtk4`/`android`/`ios` 语义桥适配）与 `std/wasm/loader/keel-ui-resume.src.mjs`（WebMCP 适配）
+- **状态**：Historical（设计记录 · 依赖的可选 UI 栈及其 CMake switches 已在 `43380b1c` 移除）
+- **归属模块**：历史 `std/ui`（`reactive.keel`, `rx.keel`, `base.keel`, 新增 `controller.keel`, `action.keel`, `clock.keel`, `command_reg.keel`, `behaviors/*.keel`, `agent.keel`, `history.keel`）、`stage1/`（`ui_view_hir.keel`, `sema_json.keel`）、`keel_driver`（`src/driver/lint_tool.hpp` 新增 `W1225`–`W1227`，历史 `keel-ui` 工具链）、`view_backend/`（`include/keel/view_backend/view_hir.hpp`, `kview_wire.hpp`, `kview_verifier.cpp`）、`ui/`（`include/keel/ui/sim_window.hpp`）、`ui_host/`（Tier 0 `macos`/`win32`/`web` 与 Tier 1 `gtk4`/`android`/`ios` 语义桥适配）与 `std/wasm/loader/keel-ui-resume.src.mjs`（WebMCP 适配）；上述可选 UI 栈已在 `43380b1c` 移除
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)（§一.3 AI Agent 一等机器契约与 §一.4 库作者高上限/业务防呆）、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（公理 1 局部上下文可判定性与 R1–R7 七条黄金法则）、[RFC-0003（零新语法显式视图模型与 5 项 UI Lint）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0004（无闭包 Solid 2.0 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0005（三路径保状态快速刷新）](0005-stateful-fast-refresh.md)、[RFC-0006（`@sensitive` 双盲隐私与 mTLS `keel-obsd`）](0006-agent-first-debug-perf-observability.md)、[RFC-0008（`ViewHIR v1`、`.kview` `KVW1` 流式 SSR 与原生宿主/沙箱）](0008-split-view-backend-ssr-and-native-shell.md)
 - **协同演进提案**：[RFC-0011（对齐 NSH 与 Expo Exact 的原生优先全平台宿主与三级渐进自绘架构）](0011-native-first-all-platform-hosts-and-self-drawing.md)
 
@@ -40,7 +40,7 @@
 1. **严守零新语法与非 UI 工程零负担红线**：`stage1/lexer.keel`、`stage1/parser.keel` 与 `include/keel/ir/ir.hpp` **0 新增语法产生式、0 新增中端 IR 节点**；未启用 UI 模块的服务端、CLI 与基础 WASM 产物保持 **0 字节体积增量与 0 毫秒编译损耗**（守护 B6 `69.95 KiB` 与 WASM L0 `7,544 B` gz 基线）。
 2. **守护 `.bmeta` Early Cutoff 与 Path 0 亚毫秒热刷**：组件内部拓扑、标签路径与安全策略描述符仅编码进 `ViewHIR`、`.kview` 可选 `AGNT` 段与 `.sema.json`，**绝不写入跨包 `.bmeta`**；修改 `@view` 内部文案、`AgentPolicy` 或行上下文时，100% 命中 [RFC-0005](0005-stateful-fast-refresh.md) Path 0 免 LLVM 快速刷新（50 包工程 P50 `<= 2.5 ms`）。
 3. **无闭包 $O(1)$ 键值窄扇出、虚拟化数据透视与正交行为原语库**：在 `MutIsland` `SlotMap` 中提供零堆分配的 `SelectorHandle` 键值倒排选择器与 `Live` 瞬态直写槽位；构建纯 Keel 编写的五大无头行为引擎（`focus`、`popup`、`listbox`、`disclosure`、`form`）、统一命令注册表 `CommandRegistry`、受控时钟 `UiClock` 与强类型 `Controller` 契约，消除 `std/ui/base.keel` 的静态 `.peek_once()` 局限。
-4. **协程自动穿透因果溯源、双焦点零抢占、双盲隐私防猜解与全端同构语义桥**：利用模态协程上下文自动传递 `ChangeSource`，隔离人类物理焦点（`HumanFocus`）与 Agent 虚拟操作通道（`AgentFocus`），结合 [RFC-0006](0006-agent-first-debug-perf-observability.md) `@sensitive` 静态强制联动四态 `AgentPolicy`，交付跨 `SimWindow`、Tier 0（Web WebMCP / macOS / Windows）与 Tier 1（Linux / Android / iOS）行为 100% 一致的 `snapshot` / `query` / `act` 三工具协议、`History.undo_source` 选择性回滚及 `keelc ui verify` 确定性验证闭环。
+4. **协程自动穿透因果溯源、双焦点零抢占、双盲隐私防猜解与全端同构语义桥**：利用模态协程上下文自动传递 `ChangeSource`，隔离人类物理焦点（`HumanFocus`）与 Agent 虚拟操作通道（`AgentFocus`），结合 [RFC-0006](0006-agent-first-debug-perf-observability.md) `@sensitive` 静态强制联动四态 `AgentPolicy`，交付跨 `SimWindow`、Tier 0（Web WebMCP / macOS / Windows）与 Tier 1（Linux / Android / iOS）行为 100% 一致的 `snapshot` / `query` / `act` 三工具协议、`History.undo_source` 选择性回滚及提案中的 `keelc ui verify` 确定性验证闭环（从未实装；依赖栈已移除）。
 
 ### 2.2 明确非目标（克制边界）
 
@@ -182,7 +182,7 @@ pub type ValidateFn[T] = @pure @no_alloc @no_suspend fn(T, ChangeMeta) -> Result
 3. **可寻址确定性虚拟时钟（`std/ui/clock.keel` · 对齐 `std.testing.ManualClock` 与 Expo Exact）**：
    - 所有 UI 定时行为（防抖输入、浮层开闭过渡、`UiAction` 延迟播报、弹簧物理步进与审批超时）严禁直接读取物理系统挂钟，统一消费模态槽位 `context.ui_clock`：
      - **生产交互模式（`SystemFrameClock`）**：对齐平台 VSync（`CADisplayLink` / `DirectComposition` / `Choreographer` / `requestAnimationFrame`）；
-     - **受驱验证模式（`SeekableClock`）**：时间仅在测试或 `keelc ui-agent` 显式推进时前进（支持 `advance(Duration)`、快进至所有活跃弹簧与防抖定时器收敛的 `settle(max_budget)`，以及按固定步长采样的 `film(duration, step)`），使跨平台动画、防抖与延迟播报测试实现 **`0` `sleep()` 等待、100% 比特级可复现**。
+     - **受驱验证模式（`SeekableClock`）**：时间仅在测试或提案中的 `keelc ui-agent` 显式推进时前进（支持 `advance(Duration)`、快进至所有活跃弹簧与防抖定时器收敛的 `settle(max_budget)`，以及按固定步长采样的 `film(duration, step)`），使跨平台动画、防抖与延迟播报测试实现 **`0` `sleep()` 等待、100% 比特级可复现**（该命令从未实装；依赖栈已移除）。
 4. **一等异步动作封装（`UiAction`）与焦点作用域命令注册表（`CommandRegistry`）**：
    - 针对 `Button`、`MenuItem`、`CommandItem`、`DialogClose` 等触发异步副作用的部位，提供绑定组件 `OwnerHandle` 生命周期的 `UiAction`：
      - 激活后立即置位组件内部 `pending` 信号（自动赋予无障碍 `busy` 语义并屏蔽重复点击），动作在组件卸载时随子 `TaskScope` 遵循 R7 粘滞电平 `0ns` 自动取消；
@@ -200,7 +200,7 @@ pub type ValidateFn[T] = @pure @no_alloc @no_suspend fn(T, ChangeMeta) -> Result
 | **`behaviors.popup`** | `PopupLayer` · `OpenSteps` · `PopupPreset` · `ModalMode` | 统一驱动 `Popover`、`Menu`、`Select`、`Combobox`、`Dialog`、`AlertDialog`、`Drawer`、`Tooltip`。内置模态四态（`None` / `Pointer` / `TrapFocus` / `FullModal`）、IME 组字期屏蔽 `Escape` 误关、指针按下阶段判定外部点击、`dismissible: Rx[bool]` 未保存拦截、四级确定性焦点归还链（`final_focus -> trigger -> 父浮层 trigger -> 最近存活锚点`）、退场动画结束前保留 `payload` 防内容闪空，以及与 [RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md) `Idiom` 联动的桌面浮层/移动端底部 `Sheet` 自适应形态。 |
 | **`behaviors.listbox`** | `ListboxEngine[T, K]` · `Typeahead` · `AsyncOptions[T]` · `VirtualDataSource[T, K]` | 统一支撑 `Select`、`Combobox`、`Autocomplete`、`Command`、`DataTable`、`Tree`。内置 Unicode 大小写与变音符号折叠匹配、闭合态按键快速跳选（Typeahead）、多选/区间选择（`SelectionModel`）、基于 `AsyncSignal` 的远程分页搜索（新输入自动取消前序代际），以及借鉴 Qt `QAbstractItemModel` 的 **`VirtualDataSource` 离屏数据分页协议**（支撑 `agent.query(within: ...)` 免滚动视口直接以 $O(\text{page})$ 检索十万行虚拟列表）。 |
 | **`behaviors.disclosure`** | `DisclosureGroup[K]` | 统一支撑 `Tabs`、`Accordion`、`Collapsible`。除单开/多开切换与离场动画保活外，原生内置 **`agent_kept_keys` 人类现场保护集**：当 `ChangeSource.Agent` 切换标签页或折叠面板时，人类原本停留的面板保持隐藏挂载而不销毁，确保用户未提交的输入草稿与滚动位置零丢失。 |
-| **`behaviors.form`** | `FormScope` · `FieldControl` · `ToggleControl` | 统一管理 `name`、`required`、`read_only`、`disabled`（自动继承外层 `FieldSet` 禁用/只读状态）、表单 `reset` 恢复至 `default_*` 初始值、关联 `FieldLabel` / `FieldDescription` / `FieldError` 无障碍引用，并在 `--view-target=html` 下自动输出支持免脚本提交的隐藏原生表单域。 |
+| **`behaviors.form`** | `FormScope` · `FieldControl` · `ToggleControl` | 统一管理 `name`、`required`、`read_only`、`disabled`（自动继承外层 `FieldSet` 禁用/只读状态）、表单 `reset` 恢复至 `default_*` 初始值、关联 `FieldLabel` / `FieldDescription` / `FieldError` 无障碍引用，并在历史 `keel-ui build --target=web` 的 HTML 后端下自动输出支持免脚本提交的隐藏原生表单域。 |
 
 每个有状态组件均导出强类型 **`Controller` 句柄**（如 `TabsController[K]`、`SelectController[K]`、`DialogController[Payload, Out]`），支持从组件树外部、快捷键管理器、测试代码或 `ui.agent` 以完全一致的方法集驱动：
 
@@ -281,7 +281,7 @@ pub enum AgentPolicy {
 | **`W1226`** | `ui-agent-ambiguous-label` | 同一 `@view` 静态容器作用域（相同 `section_chain` 且不在带 `key` 的 `Each`/`VirtualList` 行模板内）出现两个及以上折叠归一化后词根完全重合的交互标签（如并排两个 `"名称"`，或 `"删除"` 按钮与紧邻同级无前缀修饰的 `"删除"` 菜单触发器）。引导补充动词/对象限定词或外包具名 `FieldSet`/`Section`。 |
 | **`W1227`** | `ui-agent-invalid-spec` | 自定义无头原语声明的 `AgentSpec` 引用了关联 `Controller` 上不存在的动作方法，或声明 `closed: true` 却既未绑定静态枚举域也未提供 `items` 读取器。 |
 
-同时扩展 `stage1/sema_json.keel` 的 `snapshot_ui_views`（`--emit-sema-json`）：为每个 `@view` 导出完整的 `agent_schema` 摘要（含支持动作、参数类型与静态 `section` 树），并提供 **`keelc ui vocab`** 单命令导出不超过 `3,500` Tokens 的全量标准组件、行为状态机与样式令牌紧凑速查卡，使 AI Coding Agent 无需通读标准库源码即可零幻觉编写页面与联调脚本。
+同时扩展 `stage1/sema_json.keel` 的 `snapshot_ui_views`（`--emit-sema-json`）：为每个 `@view` 导出完整的 `agent_schema` 摘要（含支持动作、参数类型与静态 `section` 树），并提案提供不超过 `3,500` Tokens 的全量标准组件、行为状态机与样式令牌紧凑速查卡（`keelc ui vocab` 从未实装；依赖栈已移除），使 AI Coding Agent 无需通读标准库源码即可零幻觉编写页面与联调脚本。
 
 ---
 
@@ -367,13 +367,13 @@ pub struct HistoryEntry {
 | **Tier 0 · macOS / Windows** | 复用 [RFC-0006](0006-agent-first-debug-perf-observability.md) 本地受鉴权 UDS / Named Pipe（`LOCAL_PEERCRED` / `SIO_AF_UNIX_GETPEERPID`），经 `keelc obs ui-mcp` 暴露标准 **MCP Server**；macOS 可选桥接系统 **`AppIntents`** | 免申请 OS 全局录屏或全局辅助功能高危权限；连接受单调时钟租约与强制 `allow` 门禁保护，全程写入 `keel-obsd` 审计流。 |
 | **Tier 1 · Linux / Android / iOS** | Linux 走 `SO_PEERCRED` UDS `ui-mcp`；开发态 Android 经 `adb forward localabstract:`、iOS 经 Simulator/USB 隧道直连同一套 `ui-mcp`；生产态可选导出 Android **`AppFunctions`** 与 iOS **`AppIntents`** | 六端共享同一份 `KVW1` `AGNT` 校验器与双盲 `AgentPolicy` 状态机，移动端锁屏或后台挂起时自动冻结外部 `act` 通道。 |
 
-### 5.5 面向 Coding Agent 的确定性开发验证闭环（`keelc ui-agent` & `keelc ui verify`）
+### 5.5 面向 Coding Agent 的确定性开发验证闭环（提案中的 `keelc ui-agent` & `keelc ui verify`；从未实装，依赖栈已移除）
 
 为使 AI Coding Agent 在编写或修改界面后能够像在单一终端驱动真机一样完成视觉、几何与交互自检，工具链在 `keel.ui.agent.v1` 之上封装统一开发驱动子命令（跨 `sim`、`web`、`macos`、`windows`、`linux`、`android`、`ios` 七种目标参数完全同构）：
 
-1. **防陈旧构建守卫（No Stale-Build Trap）**：`keelc ui-agent <target>` 启动时校验运行中宿主的源码/`.kview` 内容哈希与工作区是否一致；若源码已变更尚未刷入，立即拒绝执行并输出精确重编/热刷命令，杜绝 Agent 对着旧产物反复误判。
+1. **防陈旧构建守卫（No Stale-Build Trap）**：提案中的 `keelc ui-agent <target>` 启动时校验运行中宿主的源码/`.kview` 内容哈希与工作区是否一致；若源码已变更尚未刷入，立即拒绝执行并输出精确重编/热刷命令，杜绝 Agent 对着旧产物反复误判（该命令从未实装）。
 2. **十项统一开发探针操作**：除运行态 `snapshot`、`query`、`act` 外，开发模式额外开放 `tree`（含归一化源码行号 `/keel-ws/<pkg>/<file>:<line>` 与计算后 `Bounds`）、`clock`（`+ms` / `settle`）、`prefer`（动态切换 `light`/`dark`、`font_scale: 2.0`、视口宽高与 `Idiom`）、`perf`（输出最近提交的 `MountBatch` 各脏等级指令计数与重排耗时）、`screenshot`（可选叠加 `ref` 边框标注）与 `film`（按受控时钟步进生成过渡动画序列图）。
-3. **一键全矩阵质量门禁（`keelc ui verify`）**：单条命令自动在 `SimWindow`（及指定的已连接真机/浏览器宿主）跑完组件测试，并在 `light`/`dark` 双主题、桌面/移动多视口宽度与 `200%` 动态字号缩放矩阵下静态+动态扫描：**文本裁剪溢出、交互热区重叠、移动端触控热区小于 `44×44pt`、`W1220`–`W1229` 告警及 `0` 预期外全树重排**，汇总输出结构化 JSON 报告。
+3. **一键全矩阵质量门禁（提案中的 `keelc ui verify`；从未实装，依赖栈已移除）**：单条命令自动在 `SimWindow`（及指定的已连接真机/浏览器宿主）跑完组件测试，并在 `light`/`dark` 双主题、桌面/移动多视口宽度与 `200%` 动态字号缩放矩阵下静态+动态扫描：**文本裁剪溢出、交互热区重叠、移动端触控热区小于 `44×44pt`、`W1220`–`W1229` 告警及 `0` 预期外全树重排**，汇总输出结构化 JSON 报告。
 
 ---
 
@@ -388,16 +388,16 @@ pub struct HistoryEntry {
 2. **Wave 2（编译期 `AgentSchema`、`KVW1` `AGNT` 段与静态门禁）**：
    - 在 `std/ui/props.keel` 落地 `AgentPolicy` 并在 `stage1/` 实装与 `@sensitive` 的强制联动校验（`E_UI_SENSITIVE_EXPOSED`）；
    - 在 `stage1/ui_view_hir.keel`、`view_hir.hpp`、`kview_wire.hpp` 与 `kview_verifier.cpp` 实装 `AgentNodeDescriptor` 提取、`SectionTag::AGNT` 编解码与失败关闭校验；
-   - 在 `src/driver/lint_tool.hpp` 实装 `W1225`–`W1227` 三项静态门禁，同步扩展 `--emit-sema-json` 与 `keelc ui vocab`。
-3. **Wave 3（全端 `ui.agent`、`ui.history`、MCP/WebMCP 适配与 `keelc ui verify`）**：
+   - 在 `src/driver/lint_tool.hpp` 实装 `W1225`–`W1227` 三项静态门禁，同步扩展 `--emit-sema-json` 与提案中的 `keelc ui vocab` 组件词汇导出（从未实装；依赖栈已移除）。
+3. **Wave 3（全端 `ui.agent`、`ui.history`、MCP/WebMCP 适配与提案中的 `keelc ui verify`；从未实装，依赖栈已移除）**：
    - 实装 `std/ui/observe.keel`、`std/ui/agent.keel`、`std/ui/history.keel` 及 `SimWindow` 原生绑定；
-   - 接入 `keelc obs ui-mcp` 桌面/移动宿主桥、`std/wasm/loader/keel-ui-resume.src.mjs` WebMCP 适配器，以及 `keelc ui-agent` / `keelc ui verify` 确定性自检闭环（Tier 0 先行，Tier 1 随 [RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md) 宿主同步激活）。
+   - 接入 `keelc obs ui-mcp` 桌面/移动宿主桥、`std/wasm/loader/keel-ui-resume.src.mjs` WebMCP 适配器，以及提案中的 `keelc ui-agent` / `keelc ui verify` 确定性自检闭环（Tier 0 先行，Tier 1 随 [RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md) 宿主同步激活；上述命令从未实装，依赖栈已移除）。
 
 ### 6.2 验收门禁（Acceptance Gates）
 
 1. **零语法侵入、Early Cutoff 与非 UI 零体积税门禁**：
    - `stage1/lexer.keel`、`stage1/parser.keel` 与 `include/keel/ir/ir.hpp` 语法及中端 IR 节点零新增，完整通过 `stage2 == stage3` 三阶段自举固定点验证；
-   - 非 UI 目标（B6 后端服务与 WASM L0 微核）二进制字节数变化严格为 **`0 B`**；修改 `@view` 内 `AgentPolicy` 或 `label` 时，上游包 `.bmeta` 哈希 100% 不变，`keelc dev` Path 0 热刷新 P50 耗时保持 **`<= 2.5 ms`**。
+   - 非 UI 目标（B6 后端服务与 WASM L0 微核）二进制字节数变化严格为 **`0 B`**；修改 `@view` 内 `AgentPolicy` 或 `label` 时，上游包 `.bmeta` 哈希 100% 不变，历史 `keel-ui dev` Path 0 热刷新 P50 耗时保持 **`<= 2.5 ms`**。
 2. **$O(1)$ 键值窄扇出、确定性时钟与行为原语零泄漏门禁**：
    - 在挂载 10,000 行项目的 `Listbox` / `Tree` / `DataTable` 基准中，切换当前选中项或移动键盘高亮项，单帧 `SimWindow` 提交 `last_commit_mount_ops() <= 2`、`last_commit_relayout_nodes() == 0`、`frame_heap_allocs() == 0`；
    - 在 `SeekableClock` 模式下验证 `UiAction` `1000ms` 延迟播报、防抖输入与退场动画测试全程 `0` 物理阻塞睡眠（单测耗时 `< 1 ms`）；连续执行 10,000 次 `PopupLayer` 开闭、`Tabs` 跨面板切换（含 Agent `kept` 保活与释放）及 `AsyncOptions` 并发取消后，`ReactiveGraph` 活跃节点、订阅边与 `OwnerScope` 计数与初始态 100% 一致。

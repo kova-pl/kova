@@ -1,11 +1,11 @@
 # RFC-0005：三路径亚百毫秒级保状态快速刷新（含免 LLVM 亚毫秒视图热刷）与 `isolate` 崩溃自愈协议
 
 - **RFC 编号**：0005（修订版：整合独立视图后端免 LLVM 热刷与 `SlotMap` 信号状态迁移）
-- **状态**：Implemented（已实装并通过 v1.0 门禁）
-- **归属模块**：`keel_driver` (`keelc dev` 守护模式)、`stage1/view_backend`、`std.meta` (`comptime` 状态与信号图迁移器)、`keel_rt` (`dlopen` / `.kview` 热替换 + `std.err.isolate`)
+- **状态**：Historical（内容记录曾以可选 UI 栈实装并通过 v1.0 门禁；该可选栈及其 CMake switches 已在 `43380b1c` 移除）
+- **归属模块**：`keel_driver`（历史 `keel-ui dev` 守护模式）、`stage1/view_backend`（历史）、`std.meta` (`comptime` 状态与信号图迁移器)、`keel_rt` (`dlopen` / `.kview` 热替换 + `std.err.isolate`)
 - **前置与关联文档**：[RFC-0002（确定性 WASM 分块）](0002-deterministic-wasm-chunking.md)、[RFC-0004（无闭包信号与防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1 闭世界定理与 R7 `isolate`）、GitHub Issue #63（三层动态快链）
 
-> **交付说明**：本提案已随 Keel v1.0 完整落地：`@state` `StateLayoutFingerprint`、`keelc dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**）、Path A/B 状态迁移与回滚，以及 Redbox `--agent-stream` JSONL 结构化诊断流。
+> **历史说明**：本提案曾随可选 UI 栈落地：`@state` `StateLayoutFingerprint`、`keel-ui dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**）、Path A/B 状态迁移与回滚，以及 Redbox 的 `--agent-stream` JSONL 结构化诊断流。该可选 UI 栈及其 CMake switches 已在 `43380b1c` 移除；下文命令与 API 均保留为历史设计记录。
 
 ---
 
@@ -25,11 +25,11 @@
 
 ### 2.1 常驻薄宿主 +「视图字节码 / 逻辑动态库」双通道热插拔
 
-在 `keelc dev` 守护模式下，桌面原生宿主与 Web/SSR 开发宿主均将常驻底座与可热替换业务层物理分离：
+在历史 `keel-ui dev` 守护模式下，桌面原生宿主与 Web/SSR 开发宿主均将常驻底座与可热替换业务层物理分离：
 
 ```mermaid
 flowchart LR
-    Watch["keelc dev 增量守护<br/>(Stage-1 QuerySession)"] -->|"仅改 @view / Style (1-2ms 免 LLVM)"| VPatch["增量 .kview 视图包 / HTML+CSS 补丁"]
+    Watch["keel-ui dev 增量守护<br/>(Stage-1 QuerySession；已移除)"] -->|"仅改 @view / Style (1-2ms 免 LLVM)"| VPatch["增量 .kview 视图包 / HTML+CSS 补丁"]
     Watch -->|"改普通业务 fn / 状态结构 (50-80ms)"| LPatch["单 CGU 编译 + 内嵌 LLD 快链<br/>(libapp_gen_N.dylib / chunk_gen_N.wasm)"]
 
     subgraph Host["常驻不重启薄宿主 (Dev Host Shell)"]
@@ -60,15 +60,15 @@ flowchart LR
 
 ### 2.3 基于 R7 `std.err.isolate` 的崩溃不闪退与 Agent 自动修复闭环
 
-在 `keelc dev` 宿主中，每次执行业务事件回调、信号 Pull 重算与 `.kview` 帧提交均包裹在 `std.err.isolate` 净洁故障边界内：
+在历史 `keel-ui dev` 宿主中，每次执行业务事件回调、信号 Pull 重算与 `.kview` 帧提交均包裹在 `std.err.isolate` 净洁故障边界内：
 
 1. **宿主窗口零闪退与状态回滚**：若新刷入的代码触发数组越界（`BoundsCheck`）、除零、整数溢出或显式 `panic`，`ErrorManager` 立即拦截故障并沿 `cleanup_top` 完成局部资源清理，自动回滚至上一帧完好的 `AppStore` 快照；原生桌面窗口保持存活并在顶层 `Overlay` 渲染内置诊断覆盖层（Redbox）。
-2. **面向 AI Agent 的实时遥测流（`keelc dev --agent-stream`）**：宿主同步将捕获的 `TrapInfo`（经 DWARF 5 与 `.kview` 源映射还原后的精确源码路径、行号、触发事件序列及当前组件层级栈）以单行结构化 JSON 推送至标准流 / MCP 套接字，使 AI Coding Agent 在百毫秒内读取真实崩溃现场并保存补丁自动自愈恢复。
+2. **面向 AI Agent 的实时遥测流（历史 `keel-ui dev --agent-stream`；当前无等价命令）**：宿主同步将捕获的 `TrapInfo`（经 DWARF 5 与 `.kview` 源映射还原后的精确源码路径、行号、触发事件序列及当前组件层级栈）以单行结构化 JSON 推送至标准流 / MCP 套接字，使 AI Coding Agent 在百毫秒内读取真实崩溃现场并保存补丁自动自愈恢复。
 
 ---
 
 ## 3. 验收门禁（Acceptance Gates）
 
-1. **免 LLVM 亚十毫秒视图热刷门禁**：在含 50 个包的中型桌面工程中修改某 `@view` 组件的 `Style` 间距、颜色与静态文本，验证 `keelc dev` 未触发任何 LLVM IR 代码生成与 LLD 链接，从文件保存到窗口完成 `MountBatch` 局部刷新的端到端耗时 **P95 `<= 10ms`**，且同页输入框焦点与信号计数值不丢失。
+1. **免 LLVM 亚十毫秒视图热刷门禁**：在含 50 个包的中型桌面工程中修改某 `@view` 组件的 `Style` 间距、颜色与静态文本，验证历史 `keel-ui dev` 未触发任何 LLVM IR 代码生成与 LLD 链接，从文件保存到窗口完成 `MountBatch` 局部刷新的端到端耗时 **P95 `<= 10ms`**，且同页输入框焦点与信号计数值不丢失。
 2. **状态与信号结构演进零崩溃门禁**：在应用运行且多个 `Signal` 处于非初始值、输入框持有文本时，向状态结构体插入带默认值的新 `Signal` 字段并删除旧字段，触发路径 B 热刷新后进程无崩溃（ASan 零告警），原有信号值与新增默认值均正确渲染。
 3. **故障隔离自愈门禁**：向 `memo` 派生函数注入越界访问触发 `TrapInfo`，验证原生桌面窗口不退出并展示诊断 `Overlay`；修复代码保存后窗口自动消除红框并恢复故障前交互状态。

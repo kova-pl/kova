@@ -1,12 +1,12 @@
 # RFC-0008：同构 Typed HIR 双轨分流、独立视图后端（流式 SSR HTML 与本机原生控件 `.kview`）及模态沙箱规范
 
 - **RFC 编号**：0008（合入 PR #67 时由 `0007` 顺延编号，避免与 [RFC-0007（AI 辅助 WASM 分块）](0007-ai-guided-wasm-code-splitting.md) 冲突）
-- **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_VIEW_BACKEND=ON`）
+- **状态**：Historical（内容记录曾以可选 view backend 实装并通过 v1.0 门禁；该可选栈及其 CMake switches 已在 `43380b1c` 移除）
 - **归属模块**：`stage1/`（`@view` 子集校验器与 `view_backend/`）、`keel_rt`（轻量 `.kview` 帧执行器与 SSR 流式运行时）、桌面原生宿主桥接层（`ui.host_macos` / `ui.host_win32` / `ui.host_gtk4`）
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（P0 `Stage-1 Typed HIR` 与 `BudgetLedger`）、[RFC-0001](0001-wasm-backend-and-core-runtime.md)、[RFC-0002](0002-deterministic-wasm-chunking.md)、[RFC-0003（零新语法显式视图模型）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0004（无闭包信号与四级防重排管线）](0004-agent-first-ui-architecture.md)
 - **后续依赖提案**：[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)、[RFC-0011（原生优先全平台宿主与 Canvas/Shader/GpuView 三级渐进自绘）](0011-native-first-all-platform-hosts-and-self-drawing.md)
 
-> **交付说明**：本提案已随 Keel v1.0 完整落地：`ViewHIR v1`、`.kview` `KVW1` 失败关闭校验器、流式 SSR（1,000 节点 `31.17 µs` 无键 / `45.83 µs` 有键、0 堆分配）、`keel-ui-resume.mjs`（`3,463 B` gz）、RFC-8032 Ed25519 `.kviewpkg` 沙箱与 VM，以及 macOS AppKit/CoreText/CA、Win32 DWM Mica/Direct2D/DirectComposition 与 Linux GTK4/Pango/GSK 原生宿主，作为独立可选后端不污染非 UI 工程构建路径。
+> **历史说明**：本提案曾随可选 view backend 落地：`ViewHIR v1`、`.kview` `KVW1` 失败关闭校验器、流式 SSR（1,000 节点 `31.17 µs` 无键 / `45.83 µs` 有键、0 堆分配）、`keel-ui-resume.mjs`（`3,463 B` gz）、RFC-8032 Ed25519 `.kviewpkg` 沙箱与 VM，以及 macOS AppKit/CoreText/CA、Win32 DWM Mica/Direct2D/DirectComposition 与 Linux GTK4/Pango/GSK 原生宿主，作为独立可选后端不污染非 UI 工程构建路径。该可选栈及其 CMake switches 已在 `43380b1c` 移除；下文命令与 API 均保留为历史设计记录。
 
 ---
 
@@ -60,7 +60,7 @@ flowchart LR
 
 ## 3. 产物轨 A：`View HTML Backend`（流式 SSR / SSG 与零闭包按需恢复）
 
-当目标指定输出 Web / 服务端视图（`--view-target=html`）时，`keel_view_backend` 将显式 `UiNode` 结构体 HIR 编译为极致吞吐的 HTML 流模板与静态样式资产：
+当目标指定输出 Web / 服务端视图时（历史入口为 `keel-ui build --target=web`；当前无等价命令），`keel_view_backend` 将显式 `UiNode` 结构体 HIR 编译为极致吞吐的 HTML 流模板与静态样式资产：
 
 ### 3.1 跨层静态子树吞并（Static Subtree Coalescing）与零运行时原子 CSS
 
