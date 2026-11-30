@@ -16,6 +16,15 @@ set -euo pipefail
 # The rolling-preview version/tag and distribution endpoint are not specified
 # by these interfaces; do not infer them from the stable-release convention.
 
+# macos-arm64-release uses the Homebrew LLVM_DIR and LLD_DIR cache defaults in
+# CMakePresets.json. CMakeLists.txt finds LLVM, requires LLVM 23+, then finds LLD.
+# A clean local ARM64 configure found LLVM 23.1.6 and LLD at those defaults.
+# The original failure remains undiagnosed until its first CMake error and the
+# LLVM_DIR and LLD_DIR entries from that run's CMakeCache.txt are available.
+# For a follow-up fix, check the preset defaults in CMakePresets.json and the
+# discovery hints and version check in CMakeLists.txt against the failing cache.
+# The local Homebrew LLDConfig.cmake also requests an exact LLVM version match.
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 os=$(uname -s)
 arch=$(uname -m)
