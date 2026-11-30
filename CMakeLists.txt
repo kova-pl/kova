@@ -803,6 +803,10 @@ add_test(NAME keelc_issue071_err_guard_fault COMMAND "${_keel_public_exe}" run
 add_test(NAME keelc_issue071_err_guard_fault_sanitize COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/guard_fault.keel" --sanitize=mem)
 
+add_test(NAME keelc_bc05_builtins_fmt COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc05_builtins_fmt_test.keel")
+set_tests_properties(keelc_bc05_builtins_fmt PROPERTIES TIMEOUT 120)
+
 option(KEEL_NATIVE_SANITIZER_TESTS "Verify generated error guards and runtime with ASan/UBSan/LSan" OFF)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     if(NOT UNIX OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")

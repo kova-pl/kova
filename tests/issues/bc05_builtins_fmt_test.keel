@@ -1,0 +1,142 @@
+package tests.issues.bc05
+
+import std.io.{IoErr, eprintln as stderr_line}
+lazy import std.io
+import std.fmt.{Buf}
+
+// Importing IoErr also loads std.io.eprintln. Bare calls must still resolve to
+// this user function, while explicit imports retain the standard export.
+fn eprintln(message: String) -> String { return "user:" ++ message }
+
+fn assert(value: bool) -> bool { return !value }
+fn wrapping_add(left: i64, right: i64) -> i64 { return left - right }
+fn checked_add(left: i64, right: i64) -> i64 { return left - right }
+fn saturating_add(left: i64, right: i64) -> i64 { return left - right }
+
+@derive(Debug, Display)
+struct Leaf {
+    label: String,
+    count: i64,
+}
+
+@derive(Debug, Display)
+enum Event {
+    Empty,
+    Item(Leaf, String, bool),
+    Maybe(Option[Leaf]),
+    Outcome(Result[Leaf, String]),
+}
+
+@derive(Debug, Display)
+struct Envelope {
+    event: Event,
+    optional: Option[Option[Leaf]],
+}
+
+@derive(Debug)
+struct DebugOnly { value: i64 }
+
+impl DebugOnly {
+    fn to_string(self) -> String { return "user display" }
+}
+
+@derive(Display)
+struct DisplayOnly { value: i64 }
+
+impl DisplayOnly {
+    fn debug_str(self) -> String { return "user debug" }
+}
+
+fn show_debug[T: Debug](value: T) -> String { return value.debug_str() }
+fn show_display[T: Display](value: T) -> String { return value.to_string() }
+
+test "user eprintln coexists with IoErr and explicit std.io exports" {
+    let error = IoErr.InvalidInput
+    builtin.assert(error == IoErr.InvalidInput)
+    builtin.assert(eprintln("local") == "user:local")
+    std.io.eprintln("bc05 explicit std.io.eprintln")
+    stderr_line("bc05 aliased std.io.eprintln")
+    builtin.assert(eprintln("after std.io") == "user:after std.io")
+}
+
+test "builtin calls bypass same-named user functions and local bindings" {
+    let assert_msg = |value: bool, message: String| -> String {
+        return if value { message } else { "" }
+    }
+    let assert_eq = |left: i64, right: i64| -> i64 { return left - right }
+    builtin.assert(assert(false))
+    builtin.assert(!assert(true))
+    builtin.assert(assert_msg(true, "user message") == "user message")
+    builtin.assert_msg(true, "builtin message")
+    builtin.assert(assert_eq(20, 3) == 17)
+    builtin.assert_eq("builtin equality", "builtin equality")
+    builtin.assert(wrapping_add(20, 3) == 17)
+    builtin.assert(checked_add(20, 3) == 17)
+    builtin.assert(saturating_add(20, 3) == 17)
+    let maximum: i64 = 9223372036854775807
+    builtin.assert(builtin.wrapping_add(maximum, 1) == (-9223372036854775807 - 1))
+    builtin.assert(builtin.checked_add(maximum, 1) == None)
+    builtin.assert(builtin.checked_add(20, 3) == Some(23))
+    builtin.assert(builtin.saturating_add(maximum, 1) == maximum)
+    builtin.assert(builtin.sizeof[i64]() == 8)
+
+    let assert = |value: bool| -> bool { return !value }
+    let wrapping_add = |left: i64, right: i64| -> i64 { return left - right }
+    builtin.assert(assert(false))
+    builtin.assert(wrapping_add(10, 3) == 7)
+    builtin.assert(builtin.wrapping_add(10, 3) == 13)
+}
+
+test "Debug and Display buffer nested structs, enums, options and results" {
+    let leaf = Leaf { label: "line\n\"雪\\", count: 7 }
+    let debug_leaf = "Leaf { label: \"line\\n\\\"雪\\\\\", count: 7 }"
+    let display_leaf = "Leaf { label: line\n\"雪\\, count: 7 }"
+    builtin.assert(show_debug(leaf) == debug_leaf)
+    builtin.assert(show_display(leaf) == display_leaf)
+    builtin.assert(f"{leaf:?}" == debug_leaf)
+    builtin.assert(Event.Empty.debug_str() == "Event.Empty")
+    builtin.assert(Event.Empty.to_string() == "Event.Empty")
+
+    let event = Event.Item(leaf, "ok", true)
+    let envelope = Envelope { event: event, optional: Some(Some(leaf)) }
+    builtin.assert(envelope.debug_str() == "Envelope { event: Event.Item(" ++ debug_leaf ++
+        ", \"ok\", true), optional: Some(Some(" ++ debug_leaf ++ ")) }")
+    builtin.assert(envelope.to_string() == "Envelope { event: Event.Item(" ++ display_leaf ++
+        ", ok, true), optional: Some(Some(" ++ display_leaf ++ ")) }")
+    builtin.assert(Event.Maybe(Some(leaf)).debug_str() == "Event.Maybe(Some(" ++ debug_leaf ++ "))")
+    builtin.assert(Event.Maybe(Some(leaf)).to_string() == "Event.Maybe(Some(" ++ display_leaf ++ "))")
+    builtin.assert(Event.Maybe(None).debug_str() == "Event.Maybe(None)")
+    builtin.assert(Event.Maybe(None).to_string() == "Event.Maybe(None)")
+    builtin.assert(Event.Outcome(Ok(leaf)).debug_str() == "Event.Outcome(Ok(" ++ debug_leaf ++ "))")
+    builtin.assert(Event.Outcome(Ok(leaf)).to_string() == "Event.Outcome(Ok(" ++ display_leaf ++ "))")
+    builtin.assert(Event.Outcome(Err("bad\n")).debug_str() == "Event.Outcome(Err(\"bad\\n\"))")
+    builtin.assert(Event.Outcome(Err("bad\n")).to_string() == "Event.Outcome(Err(bad\n))")
+}
+
+test "fmt.Buf and compatibility methods return independent snapshots" {
+    let debug_only = DebugOnly { value: 3 }
+    let display_only = DisplayOnly { value: 4 }
+    builtin.assert(show_debug(debug_only) == "DebugOnly { value: 3 }")
+    builtin.assert(show_display(display_only) == "DisplayOnly { value: 4 }")
+    builtin.assert(debug_only.to_string() == "user display")
+    builtin.assert(display_only.debug_str() == "user debug")
+
+    let mut buffer = Buf.create()
+    buffer.push_str(debug_only.debug_str())
+    let saved = buffer.finish()
+    buffer.append(" | ")
+    buffer.push_str(display_only.to_string())
+    let combined = buffer.finish()
+    buffer.close()
+    builtin.assert(saved == "DebugOnly { value: 3 }")
+    builtin.assert(combined == "DebugOnly { value: 3 } | DisplayOnly { value: 4 }")
+
+    let derived = debug_only.debug_str()
+    let mut i = 0
+    while i < 64 {
+        builtin.assert(DisplayOnly { value: i }.to_string() != "")
+        i += 1
+    }
+    builtin.assert(derived == "DebugOnly { value: 3 }")
+    builtin.assert(saved == "DebugOnly { value: 3 }")
+}

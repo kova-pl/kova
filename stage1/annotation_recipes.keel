@@ -469,36 +469,8 @@ fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool) -
     return kir_quote("<" ++ type_name(st, ty) ++ ">")
 }
 
-// Use the same buffer contract as std.fmt.StringWriter, including copying the
-// borrowed view before closing it. Derives also work without a std.fmt import.
-fn install_format_buffer(st: CompilerState) {
-    let names: i64 = svec_new()
-    let signatures: i64 = svec_new()
-    let _new: i64 = svec_push(names, "keel_buf_new")
-    let _new_sig: i64 = svec_push(signatures, "() -> i64")
-    let _push: i64 = svec_push(names, "keel_buf_push_str")
-    let _push_sig: i64 = svec_push(signatures, "(buffer: i64, text: String) -> void")
-    let _view: i64 = svec_push(names, "keel_buf_as_str")
-    let _view_sig: i64 = svec_push(signatures, "(buffer: i64) -> String")
-    let _free: i64 = svec_push(names, "keel_buf_free")
-    let _free_sig: i64 = svec_push(signatures, "(buffer: i64) -> void")
-    let out: i64 = buf_new()
-    let mut i: i64 = 0
-    while i < svec_len(names) {
-        let name: String = svec_get(names, i)
-        if lookup_fn(st, name) < 0 {
-            buf_push_str(out, "@pure pub extern \"c\" fn " ++ name ++ svec_get(signatures, i) ++ "\n")
-        }
-        i += 1
-    }
-    if str_len(buf_as_str(out)) > 0 {
-        let start: i64 = recipe_module(st, buf_as_str(out), "<format derive buffer>", "std.internal.rt")
-        collect_signatures(st, start, ivec_new())
-    }
-}
-
 fn append_format_write(out: i64, value: String) {
-    buf_push_str(out, "unsafe { keel_buf_push_str(__format_buffer, " ++ value ++ ") }\n")
+    buf_push_str(out, "__format_buffer.push_str(" ++ value ++ ")\n")
 }
 
 fn append_format_value(st: CompilerState, out: i64, ty: i64, value: String, debug: bool, depth: i64) {
@@ -533,8 +505,10 @@ fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
     let fields: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)
     let out: i64 = buf_new()
-    buf_push_str(out, "let __format_buffer = unsafe { keel_buf_new() }\n")
-    buf_push_str(out, "defer { unsafe { keel_buf_free(__format_buffer) } }\n")
+    // The loader makes std.fmt available even without an explicit import.
+    // Buf.finish owns its snapshot, so deferred close cannot invalidate it.
+    buf_push_str(out, "let mut __format_buffer = Buf.create()\n")
+    buf_push_str(out, "defer { __format_buffer.close() }\n")
     if aggregate_kind(st, ty) == 3 {
         buf_push_str(out, "match self {\n")
         let mut tag: i64 = 0
@@ -557,7 +531,7 @@ fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
             buf_push_str(out, "},\n")
             tag += 1
         }
-        buf_push_str(out, "}\nreturn unsafe { keel_buf_as_str(__format_buffer) } ++ \"\"\n")
+        buf_push_str(out, "}\nreturn __format_buffer.finish()\n")
         return buf_as_str(out)
     }
     append_format_write(out, kir_quote(name ++ " {"))
@@ -571,7 +545,7 @@ fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
         i += 1
     }
     append_format_write(out, "\" }\"")
-    buf_push_str(out, "return unsafe { keel_buf_as_str(__format_buffer) } ++ \"\"\n")
+    buf_push_str(out, "return __format_buffer.finish()\n")
     return buf_as_str(out)
 }
 
@@ -629,14 +603,12 @@ fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i6
                     if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
                         report_error_at(st, recipe_pos, "E0826", "recursive Debug derive")
                     } else if recipe_method(st, ty, recipe_pos, "debug_str", methods) {
-                        install_format_buffer(st)
                         append_format_impl(st, ty, recipe_pos, "Debug", "debug_str", format_recipe(st, ty, true), impls)
                     }
                 } else if str_eq(recipe, "Display") {
                     if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
                         report_error_at(st, recipe_pos, "E0826", "recursive Display derive")
                     } else if recipe_method(st, ty, recipe_pos, "to_string", methods) {
-                        install_format_buffer(st)
                         append_format_impl(st, ty, recipe_pos, "Display", "to_string", format_recipe(st, ty, false), impls)
                     }
                 } else if str_eq(recipe, "Json") {
