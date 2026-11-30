@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo 'Usage: publish_dist.sh <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
+    echo 'Usage: publish_dist.sh [--check|--check-legacy] <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
 }
 
 if [[ ${1-} == -h || ${1-} == --help ]]; then
@@ -74,8 +74,11 @@ The immutability and index rules apply to the public distribution repo.
 Pass --check before the positional arguments for local-only verification.
 It validates the exact asset set, merged checksums and source commit, then
 atomically writes manifest.json beside the assets and exits 0 without network
-access. A plain publish request performs the same local preflight but exits 1
-because remote distribution publishing is not implemented in this round.
+access. Pass --check-legacy for the legacy source-repository workflow, which
+also accepts the packager version grammar with -rc.N or build metadata; the
+distribution channels retain their stricter tag forms. A plain publish request
+performs the same local preflight but exits 1 because remote distribution
+publishing is not implemented in this round.
 Invalid arguments exit 2. Invalid artifacts, conflicts and publication or
 index update failures exit 1.
 EOF
@@ -83,10 +86,11 @@ EOF
 fi
 
 check_only=0
-if [[ ${1-} == --check ]]; then
-    check_only=1
-    shift
-fi
+legacy_version=0
+case "${1-}" in
+    --check) check_only=1; shift ;;
+    --check-legacy) check_only=1; legacy_version=1; shift ;;
+esac
 
 if [[ $# -ne 5 ]]; then
     usage >&2
@@ -97,9 +101,13 @@ component='(0|[1-9][0-9]*)'
 version_pattern="v$component\\.$component\\.$component"
 case "$2" in
     stable) ;;
-    preview) version_pattern+='-preview\\.[1-9][0-9]*' ;;
+    preview) version_pattern+='-preview\.[1-9][0-9]*' ;;
     *) usage >&2; exit 2 ;;
 esac
+if (( legacy_version )); then
+    [[ "$2" == stable ]] || { usage >&2; exit 2; }
+    version_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
+fi
 if [[ ! "$1" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ||
       ! "$3" =~ ^$version_pattern$ || ! "$4" =~ ^[a-f0-9]{40}$ ]]; then
     echo 'error: invalid distribution repository, channel version or source commit' >&2
@@ -258,6 +266,16 @@ if (( ! check_only )); then
     exit 1
 fi
 
-mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
+"${python[@]}" - "$manifest_tmp" "$artifact_dir/manifest.json" <<'PY'
+import os
+import sys
+
+
+temporary, destination = sys.argv[1:]
+try:
+    os.replace(temporary, destination)
+except OSError as error:
+    sys.exit(f"error: could not install manifest: {error}")
+PY
 trap - EXIT
 printf 'Verified local release bundle: %s\n' "$artifact_dir/manifest.json"

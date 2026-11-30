@@ -41,6 +41,7 @@ else
 fi
 
 "${python[@]}" - "$2" "$3" <<'PY'
+import gzip
 import hashlib
 from pathlib import Path
 import re
@@ -58,6 +59,38 @@ def sha256(stream):
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def verify_tar_headers(archive, encoding, errors):
+    try:
+        with gzip.open(archive, "rb") as stream:
+            zero_blocks = 0
+            while zero_blocks < 2:
+                header = stream.read(512)
+                if len(header) != 512:
+                    raise ValueError("truncated tar header")
+                if header == b"\0" * 512:
+                    zero_blocks += 1
+                    continue
+                if zero_blocks:
+                    raise ValueError("tar member follows end-of-archive marker")
+                try:
+                    member = tarfile.TarInfo.frombuf(header, encoding, errors)
+                except tarfile.TarError as error:
+                    raise ValueError(f"invalid tar header: {error}") from error
+                remaining = (member.size + 511) // 512 * 512
+                while remaining:
+                    chunk = stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError(
+                            f"truncated tar member data: {member.name!r}"
+                        )
+                    remaining -= len(chunk)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if chunk.strip(b"\0"):
+                    raise ValueError("non-zero data follows tar end-of-archive marker")
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+        raise ValueError(f"could not validate tar structure: {error}") from error
 
 
 def verify_package():
@@ -101,6 +134,7 @@ def verify_package():
             )
             open_member = package.open
         else:
+            verify_tar_headers(archive, package.encoding, package.errors)
             entries = (
                 (item.name, item.isdir(), item.isdir() or item.isfile(), item.mode)
                 for item in package
