@@ -32,7 +32,7 @@ class GateTests(unittest.TestCase):
 
     def test_real_standalone_registration(self):
         self.command("cmake", "-S", Path(__file__).parent, "-B", self.build)
-        listing = self.command("ctest", "--test-dir", self.build, "--show-only=json-v1")
+        listing = self.command("ctest", "--test-dir", self.build, "-C", "Release", "--show-only=json-v1")
         tests = json.loads(listing)["tests"]
         gate.check_inventory(tests, require_windows=sys.platform == "win32")
         self.assertEqual([test["name"] for test in tests], [gate.NAME])
@@ -63,7 +63,7 @@ class GateTests(unittest.TestCase):
             'project(parent LANGUAGES C CXX)\nenable_testing()\n'
             f'include("{module}")\n', encoding="utf-8")
         self.command("cmake", "-S", self.root, "-B", self.build)
-        listing = self.command("ctest", "--test-dir", self.build, "--show-only=json-v1")
+        listing = self.command("ctest", "--test-dir", self.build, "-C", "Release", "--show-only=json-v1")
         gate.check_inventory(json.loads(listing)["tests"])
 
     def test_real_ctest_execution_reports(self):
