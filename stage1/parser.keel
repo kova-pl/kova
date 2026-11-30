@@ -244,10 +244,25 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_enum_literal(st, ty)
     }
     if k == 1 {
-        let pos: i64 = cur_pos(st)
+        let root_pos: i64 = cur_pos(st)
+        let mut pos: i64 = root_pos
         let mut name: String = peek_text(st)
         advance(st)
-        let imported = lazy_call_binding(st, pos, name)
+        let mut compiler_builtin: bool = false
+        if str_eq(name, "builtin") && peek_kind(st) == 46 {
+            advance(st)
+            pos = cur_pos(st)
+            if !expect_kind(st, 1, "a compiler builtin name") {
+                set_last_ty(st, -1)
+                return "(void)"
+            }
+            name = token_text(st, pos)
+            compiler_builtin = true
+        }
+        let mut imported = if compiler_builtin { "" } else { lazy_call_binding(st, root_pos, name) }
+        if !compiler_builtin && str_eq(imported, "") {
+            imported = explicit_import_binding(st, root_pos, name)
+        }
         if !str_eq(imported, "") { name = imported }
         let isolate = resolve_isolate_symbol(st, pos, name)
         if isolate > 0 {
@@ -305,13 +320,20 @@ fn parse_primary(st: CompilerState) -> String {
                 lookup_function_template(st, name) != 0
         }
         if peek_kind(st) == 91 && generic_suffix {
-            type_args = parse_parameter_arguments(st, named_generic_parameters(st, name), 0)
+            let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(st, name) }
+            type_args = parse_parameter_arguments(st, parameters, 0)
+        }
+        if !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
+            lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0 &&
+            lookup_fn(st, std_io_eprintln_name()) >= 0 {
+            name = std_io_eprintln_name()
         }
         if consume_kind(st, 40) {
             if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
                 return parse_constructor(st, pos, name)
             }
-            return track_scoped_allocation(st, parse_call(st, pos, name, type_args, !str_eq(imported, "")))
+            return track_scoped_allocation(st, parse_call(st, pos, name, type_args,
+                !str_eq(imported, ""), compiler_builtin))
         }
         let template: i64 = lookup_function_template(st, name)
         if type_args != 0 && template != 0 {
@@ -1547,6 +1569,82 @@ fn collect_lazy_imports(st: CompilerState) {
     }
 }
 
+fn lazy_import_call_name(path: String, item: String) -> String {
+    if str_eq(path, "std.io") && str_eq(item, "eprintln") {
+        return "$export.std.io.eprintln"
+    }
+    return item
+}
+
+fn std_io_eprintln_name() -> String {
+    return lazy_import_call_name("std.io", "eprintln")
+}
+
+// Ordinary imports are loaded eagerly, so the loader does not retain their item
+// bindings. Recover an explicit item alias from the importing module's import
+// tokens when the unqualified name has no local declaration. This keeps a
+// package-qualified stdlib export, such as std.io.eprintln, distinct from a
+// user-defined function while still honouring `import ... {item as alias}`.
+fn explicit_import_binding(st: CompilerState, pos: i64, root: String) -> String {
+    if lookup_var(st, root) >= 0 || lookup_fn(st, root) >= 0 ||
+        lookup_function_template(st, root) != 0 || lookup_aggregate(st, root) >= 0 ||
+        lookup_type_alias(st, root) != 0 {
+        return ""
+    }
+    let module = token_package(st, pos)
+    if module < 0 || module >= ivec_len(st.module_starts) { return "" }
+    let mut end = ivec_len(st.tok_kinds)
+    if module + 1 < ivec_len(st.module_starts) {
+        end = ivec_get(st.module_starts, module + 1)
+    }
+    let mut at = ivec_get(st.module_starts, module)
+    let mut depth = 0
+    while at < end {
+        let kind = ivec_get(st.tok_kinds, at)
+        if kind == TOK_LBRACE {
+            depth += 1
+        } else if kind == TOK_RBRACE {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && kind == TOK_IDENT && str_eq(token_text(st, at), "import") {
+            let imported = import_item_binding(st, at + 1, end, root)
+            if !str_eq(imported, "") { return imported }
+        }
+        at += 1
+    }
+    return ""
+}
+
+fn import_item_binding(st: CompilerState, at: i64, end: i64, root: String) -> String {
+    if at >= end || ivec_get(st.tok_kinds, at) != TOK_IDENT { return "" }
+    let mut at = at
+    let mut path = token_text(st, at)
+    at += 1
+    while at + 1 < end && ivec_get(st.tok_kinds, at) == TOK_DOT &&
+        ivec_get(st.tok_kinds, at + 1) == TOK_IDENT {
+        path = path ++ "." ++ token_text(st, at + 1)
+        at += 2
+    }
+    if at + 1 >= end || ivec_get(st.tok_kinds, at) != TOK_DOT ||
+        ivec_get(st.tok_kinds, at + 1) != TOK_LBRACE {
+        return ""
+    }
+    at += 2
+    while at < end && ivec_get(st.tok_kinds, at) == TOK_IDENT {
+        let item = token_text(st, at)
+        at += 1
+        let mut binding = item
+        if at < end && str_eq(token_text(st, at), "as") {
+            if at + 1 >= end { return "" }
+            binding = token_text(st, at + 1)
+            at += 2
+        }
+        if str_eq(binding, root) { return lazy_import_call_name(path, item) }
+        if at >= end || ivec_get(st.tok_kinds, at) != TOK_COMMA { break }
+        at += 1
+    }
+    return ""
+}
+
 // Match a lazy package qualifier or an explicitly aliased imported item.
 // Ordinary unqualified names still follow the existing local lookup rules.
 fn lazy_call_binding(st: CompilerState, pos: i64, root: String) -> String {
@@ -1561,7 +1659,16 @@ fn lazy_call_binding(st: CompilerState, pos: i64, root: String) -> String {
             if str_eq(record.binding, root) && !str_eq(root, record.item) {
                 let local = lookup_fn(st, root)
                 if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
-                    return record.item
+                    return lazy_import_call_name(record.path, record.item)
+                }
+            }
+            if str_eq(record.binding, root) && str_eq(root, record.item) {
+                let imported = lazy_import_call_name(record.path, record.item)
+                if !str_eq(imported, root) {
+                    let local = lookup_fn(st, root)
+                    if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
+                        return imported
+                    }
                 }
             }
             continue
@@ -1574,7 +1681,7 @@ fn lazy_call_binding(st: CompilerState, pos: i64, root: String) -> String {
             if suffix == 40 || suffix == 91 {
                 if str_eq(path, record.path) || str_eq(path, record.binding) {
                     set_pos(st, end + 2)
-                    return name
+                    return lazy_import_call_name(record.path, name)
                 }
                 break
             }
@@ -1626,7 +1733,13 @@ extern "c" fn keel_host_frontend_builtin_fallback(name: String)
 
 fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
     return str_eq(name, "assert") || str_eq(name, "assert_msg") || is_integer_operation(name) ||
-        (type_args == 0 && (str_eq(name, "assert_eq") || str_eq(name, "eprintln")))
+        (type_args == 0 && str_eq(name, "assert_eq"))
+}
+
+fn is_compiler_builtin(name: String) -> bool {
+    return has_builtin_call_fallback(name, 0) || str_eq(name, "freeze") ||
+        str_eq(name, "sizeof") || str_eq(name, "__keel_invariant_check") ||
+        !str_eq(storage_operation(name), "")
 }
 
 fn frontend_shadowed_builtins(st: CompilerState) -> String {
@@ -1654,12 +1767,20 @@ fn note_builtin_call_fallback(st: CompilerState, name: String) {
     }
 }
 
-fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool) -> String {
+fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool,
+              compiler_builtin: bool) -> String {
+    if compiler_builtin && !is_compiler_builtin(name) {
+        let operands: i64 = operand_list()
+        let _discard: i64 = collect_arguments(st, name, 0, 0, operands, false)
+        report_error_at(st, pos, "E0201", "undefined compiler builtin `builtin." ++ name ++ "`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
     if str_eq(package_name(st, pos), "std.sync") && str_starts_with(name, "__keel_channel_") {
         return parse_channel_slot_call(st, pos, name, type_args)
     }
     let binding: i64 = lookup_var(st, name)
-    if !imported && binding >= 0 && type_args == 0 {
+    if !compiler_builtin && !imported && binding >= 0 && type_args == 0 {
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, binding), name, "local", var_type(st, binding))
@@ -1679,8 +1800,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         set_last_ty(st, -1)
         return "(void)"
     }
-    let template: i64 = lookup_function_template(st, name)
-    if str_eq(name, "freeze") && template == 0 && type_args == 0 && lookup_fn(st, name) < 0 &&
+    let template: i64 = if compiler_builtin { 0 } else { lookup_function_template(st, name) }
+    if str_eq(name, "freeze") && template == 0 && type_args == 0 &&
+        (compiler_builtin || lookup_fn(st, name) < 0) &&
         lookup_aggregate_template(st, "MutIsland") != 0 {
         note_builtin_call_fallback(st, name)
         return parse_island_freeze(st, pos)
@@ -1688,17 +1810,16 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if template != 0 {
         return parse_specialized_call(st, pos, name, template, type_args, -1, operands, false)
     }
-    let id: i64 = lookup_fn(st, name)
+    let id: i64 = if compiler_builtin { -1 } else { lookup_fn(st, name) }
     if type_args != 0 {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     }
     if id < 0 && has_builtin_call_fallback(name, type_args) {
-        note_builtin_call_fallback(st, name)
+        if !compiler_builtin { note_builtin_call_fallback(st, name) }
         if str_eq(name, "assert") || str_eq(name, "assert_msg") {
             return parse_assertion(st, pos, name, operands)
         }
         if str_eq(name, "assert_eq") { return parse_builtin_assert_eq(st, pos) }
-        if str_eq(name, "eprintln") { return parse_builtin_eprintln(st, pos) }
         return parse_integer_operation(st, pos, name, operands)
     }
     let mut params: i64 = 0
@@ -2366,23 +2487,9 @@ fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     return "(ASSERT " ++ equal ++ " (str \"assertion failed\"))"
 }
 
-fn parse_builtin_eprintln(st: CompilerState, pos: i64) -> String {
-    request_builtin_support(st, 2)
-    let operands: i64 = operand_list()
-    parse_typed_operand(st, operands, 1)
-    let _close: bool = expect_kind(st, 41, "`)` after `eprintln(`")
-    let argc: i64 = svec_len(ivec_get(operands, 0))
-    check_call_arity(st, pos, "eprintln", 1, argc)
-    coerce_operand(st, operands, 0, pos, 1, "`eprintln` argument")
-    let args: String = emit_arguments(st, operands)
-    set_last_ty(st, 3)
-    return "(call keel_eprintln" ++ args ++ ")"
-}
-
 fn request_builtin_support(st: CompilerState, flag: i64) {
     let mask: i64 = read_state_cell(st.builtin_methods)
     if flag == 1 && mask % 2 == 0 { write_state_cell(st.builtin_methods, mask + 1) }
-    if flag == 2 && (mask / 2) % 2 == 0 { write_state_cell(st.builtin_methods, mask + 2) }
 }
 
 fn install_builtin_support(st: CompilerState) {
@@ -2390,7 +2497,6 @@ fn install_builtin_support(st: CompilerState) {
     if mask == 0 { return }
     let saved: i64 = read_state_cell(st.pos)
     if mask % 2 == 1 { install_string_method_support(st) }
-    if (mask / 2) % 2 == 1 { install_eprintln_support(st) }
     write_state_cell(st.pos, saved)
 }
 
@@ -2439,13 +2545,6 @@ fn install_string_method_support(st: CompilerState) {
         "  return __keel_str_matches(s, n, suffix, m, n - m)\n" ++
         "}\n"
     let start: i64 = recipe_module(st, source, "<built-in String methods>", "std.string")
-    collect_signatures(st, start, ivec_new())
-}
-
-fn install_eprintln_support(st: CompilerState) {
-    if lookup_fn(st, "keel_eprintln") >= 0 { return }
-    let source: String = "extern \"c\" fn keel_eprintln(s: String)\n"
-    let start: i64 = recipe_module(st, source, "<built-in eprintln>", "std.io")
     collect_signatures(st, start, ivec_new())
 }
 
@@ -6668,6 +6767,8 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
         }
     } else if owner >= 0 {
         name = method_name(st, owner, name)
+    } else if !external && str_eq(package_name(st, name_pos), "std.io") && str_eq(name, "eprintln") {
+        name = std_io_eprintln_name()
     }
     if peek_kind(st) == 91 {
         let parameters: i64 = parse_type_parameters(st, true)

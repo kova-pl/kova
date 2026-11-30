@@ -6,11 +6,19 @@ import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, ByteBuffer}
 
+@no_suspend
+extern "c" fn keel_eprintln(message: String) -> void
 extern "c" fn keel_io_reactor_create() -> i64
 extern "c" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
 extern "c" fn keel_io_reactor_destroy(reactor: i64) -> void
 extern "c" fn keel_io_offload_create(workers: i64, capacity: i64) -> i64
 extern "c" fn keel_io_offload_destroy(pool: i64) -> void
+
+/// Write a message followed by a newline to standard error.
+@no_suspend
+pub fn eprintln(message: String) -> void {
+    unsafe { keel_eprintln(message) }
+}
 
 pub enum IoErr {
     Closed,
@@ -74,12 +82,12 @@ impl OffloadPool {
     }
 }
 
-fn allocate_buffer(capacity: i64) -> ByteBuffer {
+fn io_allocate_buffer(capacity: i64) -> ByteBuffer {
     return match Bytes.with_capacity(capacity) {
         Ok(buffer) => buffer,
         Err(_) => {
             assert_msg(false, "std.io: out of memory")
-            allocate_buffer(0)
+            io_allocate_buffer(0)
         },
     }
 }
@@ -152,7 +160,7 @@ pub struct MemoryWriter {
 
 impl MemoryWriter {
     pub fn create() -> MemoryWriter {
-        return MemoryWriter { data: allocate_buffer(0) }
+        return MemoryWriter { data: io_allocate_buffer(0) }
     }
 
     pub fn len(self) -> i64 {
@@ -164,7 +172,7 @@ impl MemoryWriter {
     }
 
     pub fn bytes(self) -> ByteBuffer {
-        return self.data.slice(0, self.data.len()) catch |_| { allocate_buffer(0) }
+        return self.data.slice(0, self.data.len()) catch |_| { io_allocate_buffer(0) }
     }
 
     pub fn clear(self) -> void {
@@ -236,7 +244,7 @@ impl[R: Reader] BufReader[R] {
         let capacity = if cap <= 0 { 1 } else { cap }
         return BufReader[R] {
             inner: inner,
-            buffer: allocate_buffer(capacity),
+            buffer: io_allocate_buffer(capacity),
             position: 0,
             filled: 0,
             capacity: capacity,
@@ -270,7 +278,7 @@ impl[R: Reader] BufReader[R] {
         if max_len < 0 {
             return Err(IoErr.InvalidInput)
         }
-        let out = allocate_buffer(if max_len < 128 { max_len } else { 128 })
+        let out = io_allocate_buffer(if max_len < 128 { max_len } else { 128 })
         let mut saw_data = false
         while true {
             match self.read_byte() {
@@ -332,7 +340,7 @@ impl[R: Reader] BufReader[R] {
         if n < 0 {
             return Err(IoErr.InvalidInput)
         }
-        let out = allocate_buffer(n)
+        let out = io_allocate_buffer(n)
         let mut index = 0
         while index < n {
             match self.read_byte() {
@@ -360,7 +368,7 @@ impl[R: Reader] BufReader[R] {
         if max_bytes < 0 {
             return Err(IoErr.InvalidInput)
         }
-        let out = allocate_buffer(if max_bytes < 1024 { max_bytes } else { 1024 })
+        let out = io_allocate_buffer(if max_bytes < 1024 { max_bytes } else { 1024 })
         while out.len() < max_bytes {
             match self.read_byte() {
                 Ok(Some(byte)) => {
@@ -424,7 +432,7 @@ impl[W: Writer] BufWriter[W] {
         let capacity = if cap <= 0 { 1 } else { cap }
         return BufWriter[W] {
             inner: inner,
-            buffer: allocate_buffer(capacity),
+            buffer: io_allocate_buffer(capacity),
             capacity: capacity,
         }
     }
@@ -537,9 +545,9 @@ impl[W: Writer] Writer for BufWriter[W] {
         // handle may be shared by copies of this writer, so mutate it in place.
         if offset > 0 {
             let unwritten = if offset < total {
-                self.buffer.slice(offset, total) catch |_| { allocate_buffer(0) }
+                self.buffer.slice(offset, total) catch |_| { io_allocate_buffer(0) }
             } else {
-                allocate_buffer(0)
+                io_allocate_buffer(0)
             }
             self.buffer.clear()
             if unwritten.len() > 0 {
@@ -565,7 +573,7 @@ pub fn io_copy[
     if chunk_size <= 0 {
         return Err(IoErr.InvalidInput)
     }
-    let buffer = allocate_buffer(chunk_size)
+    let buffer = io_allocate_buffer(chunk_size)
     defer buffer.destroy()
     let mut total = 0
     while true {
@@ -588,7 +596,7 @@ pub fn io_copy_n[
     if limit < 0 {
         return Err(IoErr.InvalidInput)
     }
-    let buffer = allocate_buffer(if limit < 8192 { limit } else { 8192 })
+    let buffer = io_allocate_buffer(if limit < 8192 { limit } else { 8192 })
     defer buffer.destroy()
     let mut total = 0
     let mut remaining = limit
