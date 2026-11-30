@@ -863,6 +863,73 @@ add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
 
+add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")
+set_tests_properties(keelc_bc04_provenance PROPERTIES TIMEOUT 120)
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_provenance_rejections.py" [=[
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+cases = [
+    ("cast_unsafe", "fn bad(p: *u8) { let x = p.ptr_cast[*u32]() }", "E0223", "requires an unsafe block"),
+    ("builtin_cast_unsafe", "fn bad(p: *u8) { let x = builtin.ptr_cast[*u32](p) }", "E0223", "requires an unsafe block"),
+    ("from_addr_unsafe", "fn bad(a: usize) { let x = ptr.from_addr[*u8](a) }", "E0223", "requires an unsafe block"),
+    ("read_unsafe", "fn bad(p: *u8) -> u8 { return *p }", "E0223", "dereference requires an unsafe block"),
+    ("write_unsafe", "fn bad(p: *mut u8) { *p = 1 }", "E0223", "dereference requires an unsafe block"),
+    ("write_readonly", "fn bad(p: *u8) { unsafe { *p = 1 } }", "E0203", "read-only raw pointer"),
+    ("bitcast_pointer_source", "fn bad(p: *u8) { let x = unsafe { p.bitcast[usize]() } }", "E0202", "integer source and target"),
+    ("bitcast_pointer_target", "fn bad(a: usize) { let x = unsafe { a.bitcast[*u8]() } }", "E0202", "integer source and target"),
+    ("bitcast_pointers", "fn bad(p: *u8) { let x = unsafe { p.bitcast[*u32]() } }", "E0202", "integer source and target"),
+    ("cast_integer_source", "fn bad(a: usize) { let x = unsafe { a.ptr_cast[*u8]() } }", "E0202", "raw pointer source and target"),
+    ("cast_integer_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[usize]() } }", "E0202", "raw pointer source and target"),
+    ("cast_missing_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast() } }", "E0202", "one raw pointer target type"),
+    ("cast_extra_target", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[*u8, *u32]() } }", "E0202", "one raw pointer target type"),
+    ("cast_extra_source", "fn bad(p: *u8) { let x = unsafe { p.ptr_cast[*u8](p) } }", "E0202", "one source value"),
+    ("addr_integer", "fn bad(a: usize) { let x = a.addr() }", "E0202", "raw pointer source"),
+    ("addr_target", "fn bad(p: *u8) { let x = p.addr[usize]() }", "E0202", "no target types"),
+    ("addr_extra_source", "fn bad(p: *u8) { let x = p.addr(p) }", "E0202", "one source value"),
+    ("from_addr_signed", "fn bad(a: isize) { let x = unsafe { ptr.from_addr[*u8](a) } }", "E0202", "usize"),
+    ("from_addr_float", "fn bad(a: f64) { let x = unsafe { ptr.from_addr[*u8](a) } }", "E0202", "usize"),
+    ("from_addr_pointer", "fn bad(p: *u8) { let x = unsafe { ptr.from_addr[*u8](p) } }", "E0202", "usize"),
+    ("from_addr_integer_target", "fn bad(a: usize) { let x = unsafe { ptr.from_addr[usize](a) } }", "E0202", "raw pointer target"),
+    ("from_addr_missing_target", "fn bad(a: usize) { let x = unsafe { ptr.from_addr(a) } }", "E0202", "one raw pointer target type"),
+    ("from_addr_missing_source", "fn bad() { let x = unsafe { ptr.from_addr[*u8]() } }", "E0202", "one source value"),
+]
+with tempfile.TemporaryDirectory(prefix="keel-bc04-provenance-") as directory:
+    for name, body, code, diagnostic in cases:
+        source = pathlib.Path(directory) / (name + ".keel")
+        source.write_text("package bc04.provenance.reject\n" + body + "\n")
+        result = subprocess.run([sys.argv[1], "check", str(source)], text=True, capture_output=True)
+        output = result.stdout + result.stderr
+        assert result.returncode == 1 and code in output and diagnostic in output, (name, result.returncode, output)
+    source = pathlib.Path(directory) / "lowering.keel"
+    source.write_text("""
+@export @no_suspend @no_alloc
+fn pointer_address(p: *u8) -> usize { return addr(p) }
+@export @no_suspend @no_alloc
+fn pointer_from_address(a: usize) -> *mut u8 { return unsafe { ptr.from_addr[*mut u8](a) } }
+@export @no_suspend @no_alloc
+fn pointer_retype(p: *mut u8) -> *mut u32 { return unsafe { ptr_cast[*mut u32](p) } }
+""")
+    for target, width in [(None, 64), ("wasm32-unknown-unknown", 32), ("wasm64-unknown-unknown", 64)]:
+        command = [sys.argv[1], "check", str(source), "--emit-llvm", "--opt=0"]
+        if target:
+            command.append("--target=" + target)
+        result = subprocess.run(command, text=True, capture_output=True)
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, (target, result.returncode, output)
+        # usize follows the selected target, including both Wasm pointer widths.
+        assert re.search(r"ptrtoint ptr [^\n]+ to i" + str(width) + r"\b", output), (target, output)
+        assert re.search(r"inttoptr i" + str(width) + r" [^\n]+ to ptr", output), (target, output)
+]=])
+add_test(NAME keelc_bc04_provenance_rejections COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_BINARY_DIR}/bc04_provenance_rejections.py" "${_keel_public_exe}")
+set_tests_properties(keelc_bc04_provenance_rejections PROPERTIES TIMEOUT 120)
+
 option(KEEL_NATIVE_SANITIZER_TESTS "Verify generated error guards and runtime with ASan/UBSan/LSan" OFF)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     if(NOT UNIX OR NOT CMAKE_C_COMPILER_ID MATCHES "Clang")

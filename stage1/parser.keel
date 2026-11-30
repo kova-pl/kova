@@ -264,6 +264,19 @@ fn parse_primary(st: CompilerState) -> String {
             imported = explicit_import_binding(st, root_pos, name)
         }
         if !str_eq(imported, "") { name = imported }
+        if !compiler_builtin && str_eq(imported, "") && str_eq(name, "ptr") &&
+            lookup_var(st, name) < 0 && lookup_aggregate(st, name) < 0 && lookup_type_alias(st, name) == 0 &&
+            peek_kind(st) == 46 && str_eq(token_text(st, cur_pos(st) + 1), "from_addr") {
+            advance(st)
+            advance(st)
+            let mut types: i64 = 0
+            if peek_kind(st) == 91 { types = parse_parameter_arguments(st, 0, 0) }
+            if !expect_kind(st, 40, "`(` before ptr.from_addr arguments") {
+                set_last_ty(st, -1)
+                return "(void)"
+            }
+            return parse_pointer_conversion(st, pos, "ptr.from_addr", types, operand_list())
+        }
         if !compiler_builtin && str_eq(imported, "") && lookup_var(st, name) < 0 &&
             str_eq(package_name(st, pos), "std.fmt") {
             let private_name = std_fmt_private_name(name)
@@ -1506,6 +1519,47 @@ fn numeric_cast(st: CompilerState, ty: i64, value: String) -> String {
     return "(cast " ++ ty_to_kir(st, ty) ++ " " ++ value ++ ")"
 }
 
+fn is_pointer_conversion(name: String) -> bool {
+    return name == "ptr_cast" || name == "addr"
+}
+
+// Pointer casts retain the pointer; an address is only a usize, with no
+// provenance carried through integers or synthesized by ptr.from_addr.
+fn parse_pointer_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64) -> String {
+    let from_address: bool = name == "ptr.from_addr"
+    let address: bool = name == "addr"
+    let params: i64 = ivec_new()
+    if from_address { let _source: i64 = ivec_push(params, 14) }
+    let argc: i64 = collect_arguments(st, name, if from_address { params } else { 0 }, 0, operands, false)
+    check_call_arity(st, pos, name, 1, argc)
+    let type_count: i64 = if address { 0 } else { 1 }
+    if argc != 1 || ivec_len(types) != type_count {
+        let required: String = if address { "no target types" } else { "one raw pointer target type" }
+        report_error_at(st, pos, "E0202", "`" ++ name ++ "` requires " ++ required ++ " and one source value")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let source: i64 = ivec_get(ivec_get(operands, 2), 0)
+    let target: i64 = if address { 14 } else { ivec_get(types, 0) }
+    if (from_address && source != 14) || (!from_address && aggregate_kind(st, source) != 21) ||
+        (!address && aggregate_kind(st, target) != 21) {
+        let required: String = if from_address { "a usize source and a raw pointer target" } else {
+            if address { "a raw pointer source" } else { "raw pointer source and target types" }
+        }
+        report_error_at(st, pos, "E0202", "`" ++ name ++ "` requires " ++ required)
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if !address && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0223", "`" ++ name ++ "` requires an unsafe block")
+    }
+    let prelude: String = svec_get(ivec_get(operands, 1), 0)
+    let value: String = svec_get(ivec_get(operands, 0), 0)
+    set_last_ty(st, target)
+    return "(with_expr " ++ ty_to_kir(st, target) ++ " none " ++
+        kir_block(prelude, numeric_cast(st, target, value)) ++ ")"
+}
+
 fn integer_bound(st: CompilerState, ty: i64, minimum: bool) -> String {
     let kir: String = ty_to_kir(st, ty)
     let zero: String = "(scalar " ++ kir ++ " 0)"
@@ -1577,14 +1631,14 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
     let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
     let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
     let mut reason: String = ""
-    if !is_numeric_type(source) || !is_numeric_type(target) {
+    if name == "bitcast" && (!integers || sw != tw) {
+        reason = "requires integer source and target types of the same width"
+    } else if !is_numeric_type(source) || !is_numeric_type(target) {
         reason = "requires numeric source and target types; pointer conversions are not supported"
     } else if name == "to" && !lossless_numeric_conversion(st, source, target) {
         reason = "is not lossless; use `lossy_to`, `try_to`, or `narrow`"
     } else if name == "truncate" && (!integers || tw >= sw) {
         reason = "requires an integer target narrower than the integer source"
-    } else if name == "bitcast" && (!integers || sw != tw) {
-        reason = "requires integer source and target types of the same width"
     }
     if reason != "" {
         report_error_at(st, pos, "E0202", "`" ++ name ++ "` from " ++ type_name(st, source) ++
@@ -1903,7 +1957,7 @@ fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
 }
 
 fn is_compiler_builtin(name: String) -> bool {
-    return has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || str_eq(name, "freeze") ||
+    return has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze") ||
         str_eq(name, "sizeof") || str_eq(name, "__keel_invariant_check") ||
         !str_eq(storage_operation(name), "")
 }
@@ -1919,7 +1973,7 @@ fn collect_shadowed_builtins(table: i64, names: i64) {
     let mut i = 0
     while i < svec_len(table) {
         let name = svec_get(table, i)
-        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || str_eq(name, "freeze")) &&
+        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze")) &&
             find_member_name(names, name) < 0 {
             let _name = svec_push(names, name)
         }
@@ -1955,6 +2009,11 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
+    }
+    if is_pointer_conversion(name) && (compiler_builtin ||
+        (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
+        if !compiler_builtin { note_builtin_call_fallback(st, name) }
+        return parse_pointer_conversion(st, pos, name, type_args, operand_list())
     }
     if is_numeric_conversion(name) && (compiler_builtin ||
         (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
@@ -3124,6 +3183,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     // Callable fields have already been handled by parse_postfix_tail.
     if instance && id < 0 && !bound_error && is_numeric_conversion(name) {
         return parse_numeric_conversion(st, pos, name, explicit, operands)
+    }
+    if instance && id < 0 && !bound_error && is_pointer_conversion(name) {
+        return parse_pointer_conversion(st, pos, name, explicit, operands)
     }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1

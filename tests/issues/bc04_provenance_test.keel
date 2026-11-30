@@ -1,0 +1,88 @@
+package tests.issues.bc04.provenance
+
+extern "c" fn malloc(size: usize) -> *mut u8
+extern "c" fn free(pointer: *mut u8)
+
+fn tick_pointer(mut count: i64, pointer: *mut u8) -> *mut u8 {
+    count += 1
+    return pointer
+}
+
+fn tick_address(mut count: i64, address: usize) -> usize {
+    count += 1
+    return address
+}
+
+struct PointerMethods {}
+impl PointerMethods {
+    fn addr(self) -> i64 { return 42 }
+    fn ptr_cast[T](self, value: T) -> T { return value }
+}
+
+fn addr(value: i64) -> i64 { return value + 1 }
+fn ptr_cast[T](value: T) -> T { return value }
+
+test "pointer casts preserve addresses and permit unsafe reads and writes" {
+    let memory = unsafe { malloc(8) }
+    defer unsafe { free(memory) }
+    assert(builtin.addr(memory) != 0)
+    let words = unsafe { memory.ptr_cast[*mut u32]() }
+    unsafe { *words = 305419896 }
+    let readonly = unsafe { builtin.ptr_cast[*const u32](words) }
+    assert_eq(unsafe { *readonly }, 305419896)
+    assert_eq(words.addr(), memory.addr())
+    assert_eq(readonly.addr(), memory.addr())
+    let erased = unsafe { words.ptr_cast[*mut void]() }
+    let restored = unsafe { erased.ptr_cast[*mut u32]() }
+    unsafe { *restored = 42 }
+    assert_eq(unsafe { *words }, 42)
+    // The bootstrap compatibility spelling is still accepted.
+    let legacy = unsafe { words as *const u32 }
+    assert_eq(unsafe { *legacy }, 42)
+}
+
+test "from_addr creates address-only pointers without granting access" {
+    let zero: usize = 0
+    let one: usize = 1
+    let maximum: usize = ~zero
+    let null = unsafe { ptr.from_addr[*const void](0) }
+    assert_eq(null.addr(), zero)
+    assert_eq(unsafe { ptr.from_addr[*mut u8](one) }.addr(), one)
+    assert_eq(unsafe { ptr.from_addr[*const u8](maximum) }.addr(), maximum)
+    // Even an address obtained from a live allocation does not carry its
+    // provenance through usize. Only compare the reconstructed address.
+    let memory = unsafe { malloc(1) }
+    defer unsafe { free(memory) }
+    let address: usize = memory.addr()
+    let reconstructed = unsafe { ptr.from_addr[*mut u8](address) }
+    assert_eq(reconstructed.addr(), address)
+}
+
+test "pointer conversions evaluate once and retain branch-local preludes" {
+    let memory = unsafe { malloc(1) }
+    defer unsafe { free(memory) }
+    let mut count = 0
+    let converted = unsafe { tick_pointer(mut count, memory).ptr_cast[*const u8]() }
+    assert_eq(count, 1)
+    assert_eq(converted.addr(), memory.addr())
+    assert_eq(tick_pointer(mut count, memory).addr(), memory.addr())
+    assert_eq(count, 2)
+    let reconstructed = unsafe { ptr.from_addr[*const u8](tick_address(mut count, memory.addr())) }
+    assert_eq(count, 3)
+    assert_eq(reconstructed.addr(), memory.addr())
+    assert(!(false && unsafe { tick_pointer(mut count, memory).ptr_cast[*const u8]() }.addr() != 0))
+    assert(!(false && tick_pointer(mut count, memory).addr() != 0))
+    assert(!(false && unsafe { ptr.from_addr[*const u8](tick_address(mut count, 1)) }.addr() != 0))
+    assert_eq(count, 3)
+    let selected = if true { memory.addr() } else { tick_pointer(mut count, memory).addr() }
+    assert_eq(selected, memory.addr())
+    assert_eq(count, 3)
+}
+
+test "declared functions and methods precede pointer conversion fallback" {
+    assert_eq(addr(41), 42)
+    assert_eq(ptr_cast[i64](42), 42)
+    let methods = PointerMethods {}
+    assert_eq(methods.addr(), 42)
+    assert_eq(methods.ptr_cast[i64](42), 42)
+}
