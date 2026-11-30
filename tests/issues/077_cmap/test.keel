@@ -1,0 +1,106 @@
+package issue_077_cmap
+
+import std.collections.{HashKey}
+import std.collections.cmap.{ConcurrentMap}
+import std.sync.{Completion}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+pub struct CollisionKey {
+    id: i64,
+    on_match: Option[fn() -> void],
+}
+
+impl HashKey for CollisionKey {
+    pub fn hash(self) -> i64 { return 0 }
+
+    pub fn equal(self, other: CollisionKey) -> bool {
+        if self.id != other.id { return false }
+        if let Some(on_match) = other.on_match { on_match() }
+        return true
+    }
+}
+
+test "upsert follows a record moved by reentrant equality" {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    let head = CollisionKey { id: 1, on_match: None }
+    let target = CollisionKey { id: 2, on_match: None }
+    let neighbor = CollisionKey { id: 3, on_match: None }
+    let _ = map.insert(head, 10)
+    let _ = map.insert(target, 20)
+
+    let probe = CollisionKey { id: 2, on_match: Some(move || {
+        // Removing the head promotes the target. The new neighbor fills
+        // the target's former slot in the collision list.
+        let removed = map.remove(head)
+        assert_msg((removed orelse -1) == 10, "equality ran again after moving the target")
+        let _ = map.insert(neighbor, 30)
+    }) }
+    let updated = map.upsert_with(probe, |old: Option[i64]| -> i64 {
+        assert_eq(old orelse -1, 20)
+        return 21
+    })
+    assert_eq(updated, 21)
+    assert_eq(map.get_cloned(target) orelse -1, 21)
+    assert_eq(map.get_cloned(neighbor) orelse -1, 30)
+}
+
+test "upsert retries after another worker removes and reinserts the key" {
+    let map = ConcurrentMap[i64, i64].with_shards(1)
+    defer map.destroy()
+    let observed = Completion.create()
+    defer observed.destroy()
+    let resume = Completion.create()
+    defer resume.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let _ = map.insert(1, 10)
+
+    let until = monotonic_now_ns() + 10000000000
+    let spawned = tasks.spawn(move || {
+        let value = map.upsert_with(1, |old: Option[i64]| -> i64 {
+            let previous = old orelse -1
+            if previous == 10 {
+                observed.complete()
+                assert(match resume.wait_until(until) { Ok(_) => true, Err(_) => false })
+            } else {
+                assert_eq(previous, 20)
+            }
+            return previous + 1
+        })
+        assert_eq(value, 21)
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(match observed.wait_until(until) { Ok(_) => true, Err(_) => false })
+    assert_eq(map.remove(1) orelse -1, 10)
+    assert(map.insert(1, 20).is_none())
+    resume.complete()
+    assert(tasks.join(until))
+    assert_eq(map.get_cloned(1) orelse -1, 21)
+}
+
+struct Payload {
+    first: i64,
+    second: i64,
+}
+
+test "retain preserves a reinserted record and copy-out values survive destruction" {
+    let copied = {
+        let map = ConcurrentMap[i64, Payload].with_shards(1)
+        defer map.destroy()
+        let _ = map.insert(1, Payload { first: 10, second: 20 })
+        let read = map.get_cloned(1)
+        map.retain(move |key: i64, value: Payload| -> bool {
+            assert(!map.remove(key).is_none())
+            assert(map.insert(key, value).is_none())
+            return false
+        })
+        let live = map.get_cloned(1) orelse Payload { first: -1, second: -1 }
+        assert_eq(live.first, 10)
+        assert_eq(live.second, 20)
+        let _ = map.insert(1, Payload { first: 30, second: 40 })
+        read
+    } orelse Payload { first: -1, second: -1 }
+    assert_eq(copied.first, 10)
+    assert_eq(copied.second, 20)
+}
