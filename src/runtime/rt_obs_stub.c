@@ -15,6 +15,19 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+#if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
+struct obs_windows_transport;
+static int obs_windows_serve(keel_obs_stub_t *stub);
+void keel_obs_windows_stop(keel_obs_stub_t *stub);
+#endif
+
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -190,6 +203,9 @@ struct keel_obs_stub {
     bool rings_live;
     keel_obs_event_rec_t *rings;
     obs_worker_t *workers;
+#if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
+    struct obs_windows_transport *windows_transport;
+#endif
 #if !defined(_WIN32)
     int listener;
     uid_t peer_uid;
@@ -204,6 +220,19 @@ static uint64_t obs_now(const keel_obs_stub_t *stub) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
         return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#else
+    /* Match the native runtime's QPC epoch and the Windows client clock. The
+     * standalone stub must not pull in the carrier/scheduler archive. */
+    LARGE_INTEGER counter, frequency;
+    if (QueryPerformanceCounter(&counter) && QueryPerformanceFrequency(&frequency) &&
+        counter.QuadPart >= 0 && frequency.QuadPart > 0) {
+        const uint64_t ticks = (uint64_t)counter.QuadPart;
+        const uint64_t hz = (uint64_t)frequency.QuadPart;
+        const uint64_t seconds = ticks / hz;
+        const uint64_t ns = (uint64_t)((long double)(ticks % hz) * 1000000000 / hz);
+        if (seconds <= (UINT64_MAX - ns) / UINT64_C(1000000000))
+            return seconds * UINT64_C(1000000000) + ns;
+    }
 #endif
     return UINT64_MAX;
 }
@@ -230,10 +259,6 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
         memcmp(config->auth.build_id, zero_auth.build_id, KEEL_OBS_BUILD_ID_BYTES) == 0 ||
         pool > KEEL_OBS_MAX_POOL_BYTES || pool < sizeof(keel_obs_stub_t))
         return NULL;
-#if defined(_WIN32)
-    if (!config->clock)
-        return NULL;
-#endif
     const size_t overhead = sizeof(keel_obs_stub_t) + _Alignof(obs_worker_t) - 1;
     if (pool < overhead || cap > pool / sizeof(keel_obs_event_rec_t))
         return NULL;
@@ -280,6 +305,9 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
 }
 
 void keel_obs_destroy(keel_obs_stub_t *stub) {
+#if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
+    keel_obs_windows_stop(stub);
+#endif
 #if !defined(_WIN32)
     if (stub && stub->listener >= 0) {
         close(stub->listener);
@@ -747,6 +775,9 @@ static int serve_peer(keel_obs_stub_t *stub, int fd) {
 }
 
 int keel_obs_serve_once(keel_obs_stub_t *stub) {
+#if defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
+    if (stub && stub->windows_transport) return obs_windows_serve(stub);
+#endif
 #if defined(__linux__)
     int fd = accept4(stub->listener, NULL, NULL, SOCK_CLOEXEC);
 #else
@@ -770,7 +801,10 @@ int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
 }
 
 int keel_obs_serve_once(keel_obs_stub_t *stub) {
-    (void)stub;
-    return -1;
+    return obs_windows_serve(stub);
 }
+#endif
+
+#if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
+#include "obs_windows/transport.inc"
 #endif
