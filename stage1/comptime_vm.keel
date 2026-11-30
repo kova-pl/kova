@@ -321,7 +321,7 @@ fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
     let mut base: u64 = 10
     let mut i: i64 = 0
     if str_at(word, 0) == 48 {
-        base = integer_base(str_at(word, 1)) as u64
+        base = builtin.bitcast[u64](integer_base(str_at(word, 1)))
         if base != 10 { i = 2 }
     }
     let mut limit: u64 = 9223372036854775807
@@ -329,21 +329,21 @@ fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
     let mut amount: u64 = 0
     while i < str_len(word) {
         let digit: i64 = digit_value(str_at(word, i))
-        if digit < 0 || (digit as u64) >= base {
+        if digit < 0 || builtin.bitcast[u64](digit) >= base {
             comptime_fail(vm, pos, "E0813", "invalid comptime integer literal")
             return comptime_void()
         }
-        if amount > (limit - (digit as u64)) / base {
+        if amount > (limit - builtin.bitcast[u64](digit)) / base {
             comptime_fail(vm, pos, "E0813", "comptime integer literal overflow")
             return comptime_void()
         }
-        amount = amount * base + (digit as u64)
+        amount = amount * base + builtin.bitcast[u64](digit)
         i += 1
     }
     if negative && amount == 9223372036854775808 {
         return comptime_value(0, -9223372036854775808, "")
     }
-    let mut value: i64 = amount as i64
+    let mut value: i64 = builtin.bitcast[i64](amount)
     if negative { value = -value }
     return comptime_value(0, value, "")
 }
@@ -432,9 +432,9 @@ fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right:
     let value: i64 = comptime_mask_integer(left.bits, ty)
     let mut bits: i64 = 0
     if op == 256 {
-        bits = ((value as u64) << (count as u64)) as i64
+        bits = builtin.bitcast[i64](builtin.bitcast[u64](value) << builtin.bitcast[u64](count))
     } else if is_unsigned_type(ty) {
-        bits = ((value as u64) >> (count as u64)) as i64
+        bits = builtin.bitcast[i64](builtin.bitcast[u64](value) >> builtin.bitcast[u64](count))
     } else {
         bits = value >> count
     }
@@ -478,17 +478,17 @@ fn comptime_float(vm: ComptimeVM, pos: i64, ty: i64, value: f64) -> ComptimeValu
         comptime_fail(vm, pos, "E0813", "comptime floating-point overflow")
         return comptime_void()
     }
-    let exponent: i64 = unsafe { ilogb(magnitude) } as i64
-    let shift: i32 = (52 - exponent) as i32
-    let mantissa: i64 = unsafe { scalbn(magnitude, shift) } as i64
+    let exponent: i64 = builtin.to[i64](unsafe { ilogb(magnitude) })
+    let shift: i32 = builtin.truncate[i32](52 - exponent)
+    let mantissa: i64 = builtin.lossy_to[i64](unsafe { scalbn(magnitude, shift) })
     let exact: String = prefix ++ "0x" ++ comptime_hex_mantissa(mantissa) ++ "p" ++ i64_text(exponent - 52)
     return comptime_value(ty, 0, exact)
 }
 
 fn comptime_float_operand(value: ComptimeValue) -> f64 {
     if is_float_type(value.ty) { return unsafe { strtod(value.text, 0) } }
-    if is_unsigned_type(value.ty) { return (value.bits as u64) as f64 }
-    return value.bits as f64
+    if is_unsigned_type(value.ty) { return builtin.lossy_to[f64](builtin.bitcast[u64](value.bits)) }
+    return builtin.lossy_to[f64](value.bits)
 }
 
 fn comptime_float_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
@@ -517,7 +517,7 @@ fn comptime_float_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue,
         return comptime_not_allowed(vm, pos, "apply this floating-point operator")
     }
     if left.ty == 15 && right.ty == 15 {
-        return comptime_float(vm, pos, 15, (value as f32) as f64)
+        return comptime_float(vm, pos, 15, builtin.to[f64](builtin.lossy_to[f32](value)))
     }
     return comptime_float(vm, pos, 4, value)
 }
@@ -530,10 +530,10 @@ fn comptime_integer_equal(left: ComptimeValue, right: ComptimeValue) -> bool {
     if left_unsigned != right_unsigned {
         if left_unsigned {
             if right.bits < 0 { return false }
-            return (left.bits as u64) == (right.bits as u64)
+            return builtin.bitcast[u64](left.bits) == builtin.bitcast[u64](right.bits)
         }
         if left.bits < 0 { return false }
-        return (left.bits as u64) == (right.bits as u64)
+        return builtin.bitcast[u64](left.bits) == builtin.bitcast[u64](right.bits)
     }
     return left.bits == right.bits
 }
@@ -795,14 +795,14 @@ fn comptime_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> C
     }
     if is_numeric_type(value.ty) && is_float_type(ty) {
         let number: f64 = comptime_float_operand(value)
-        if ty == 15 { return comptime_float(vm, pos, ty, (number as f32) as f64) }
+        if ty == 15 { return comptime_float(vm, pos, ty, builtin.to[f64](builtin.lossy_to[f32](number))) }
         return comptime_float(vm, pos, ty, number)
     }
     if is_integer_type(ty) && (is_integer_type(value.ty) || value.ty == 16) {
         let number: i64 = value.bits
         let negative: bool = number < 0
-        let mut magnitude: u64 = number as u64
-        if negative { magnitude = (-(number + 1)) as u64 + 1 }
+        let mut magnitude: u64 = builtin.bitcast[u64](number)
+        if negative { magnitude = builtin.bitcast[u64](-(number + 1)) + 1 }
         if (negative && is_unsigned_type(ty)) || magnitude > integer_magnitude_limit(ty, negative) {
             comptime_fail(vm, pos, "E0813", "comptime value exceeds " ++ type_name(vm.st, ty))
             return comptime_void()
@@ -2335,7 +2335,7 @@ fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: Comptim
     if ty == 2 { return "(bool " ++ i64_text(bits) ++ ")" }
     if is_integer_type(ty) || ty == 16 {
         let mut digits: String = i64_text(bits)
-        if is_unsigned_type(ty) { digits = unsigned_text(bits as u64) }
+        if is_unsigned_type(ty) { digits = unsigned_text(builtin.bitcast[u64](bits)) }
         return "(scalar " ++ ty_to_kir(st, ty) ++ " " ++ digits ++ ")"
     }
     if is_float_type(ty) {
