@@ -24,6 +24,20 @@ struct MapBucket[K, V] {
     revision: i64,
 }
 
+impl[K, V] MapBucket[K, V] {
+    fn index_of_revision(self, revision: i64) -> i64 {
+        if self.first.revision == revision { return 0 }
+        if let Some(collisions) = self.collisions {
+            let mut i = 0
+            while i < collisions.len() {
+                if collisions.index_get(i).revision == revision { return i + 1 }
+                i += 1
+            }
+        }
+        return -1
+    }
+}
+
 enum MapUpsertStep[K, V] {
     Finished,
     Retry(Option[MapBucket[K, V]]),
@@ -124,9 +138,18 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn commit_locked(self, hash: i64, key: K, seen: MapObservation[K, V], next: Option[V]) -> bool {
         let current = self.buckets.get(hash)
         let revision = match current { Some(bucket) => bucket.revision, None => 0 }
-        if revision != seen.bucket_revision { return false }
+        let mut index = seen.index
+        if revision != seen.bucket_revision {
+            // A miss needs an unchanged bucket to prove the key is still absent.
+            if index < 0 { return false }
+            // A collision can move a live record to another slot. Its shard-wide
+            // revision identifies it without calling user equality again.
+            let bucket = current orelse { return false }
+            index = bucket.index_of_revision(seen.revision())
+            if index < 0 { return false }
+        }
 
-        if seen.index < 0 && next.is_none() { return true }
+        if index < 0 && next.is_none() { return true }
         let stamp = self.sequence.index_get(0).checked_add(1) orelse {
             assert_msg(false, "ConcurrentMap revision overflow")
             return false
@@ -141,7 +164,7 @@ impl[K: HashKey, V] MapShard[K, V] {
                 })
                 return true
             }
-            if seen.index == 0 {
+            if index == 0 {
                 bucket.first = record
             } else {
                 let collisions = bucket.collisions orelse {
@@ -152,24 +175,24 @@ impl[K: HashKey, V] MapShard[K, V] {
                     bucket.collisions = Some(owned)
                     owned
                 }
-                if seen.index < 0 {
+                if index < 0 {
                     collisions.push(record)
                 } else {
-                    let _ = collisions.set(seen.index - 1, record)
+                    let _ = collisions.set(index - 1, record)
                 }
             }
             bucket.revision = stamp
             let _ = self.buckets.insert(hash, bucket)
-        } else if seen.index >= 0 {
+        } else if index >= 0 {
             let mut bucket = current orelse { return false }
             let collisions = bucket.collisions orelse {
                 let _ = self.buckets.remove(hash)
                 return true
             }
-            if seen.index == 0 {
+            if index == 0 {
                 bucket.first = collisions.pop() orelse { return false }
             } else {
-                let _ = collisions.swap_remove(seen.index - 1)
+                let _ = collisions.swap_remove(index - 1)
             }
             if collisions.is_empty() {
                 collisions.destroy()
@@ -221,8 +244,8 @@ impl[K: HashKey, V] MapShard[K, V] {
 }
 
 // Create outside an arena scope. Copies share storage. Destroy once, after
-// all users have joined. Keys and values follow Keel's shallow-copy
-// lifetimes and must be shareable.
+// all users have joined. Keys and values are shallow copies. Callers keep
+// their referents alive and synchronize any shared mutable referents.
 // Hash and equality must be stable for keys stored in the map.
 pub struct ConcurrentMap[K, V] {
     shards: Vec[MapShard[K, V]],
@@ -256,6 +279,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
         return self.shards.index_get((hash & 9223372036854775807) % self.shards.len())
     }
 
+    // Return a value copy that can outlive its slot in the map.
     pub fn get_cloned(self, key: K) -> Option[V] {
         let hash = self.hash(key)
         let record = self.shard(hash).observe(hash, key).record orelse { return None }
