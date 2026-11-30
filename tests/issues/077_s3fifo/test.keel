@@ -1,0 +1,229 @@
+package issue_077_s3fifo_regression
+
+import std.cache.s3fifo.{CacheLoadErr, S3FifoCache}
+import std.collections.{HashKey, Vec}
+import std.sync.{Completion}
+import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
+
+fn byte_weight(_key: i64, value: i64) -> u32 { return value as u32 }
+
+fn assert_usage(cache: S3FifoCache[i64, i64], entries: i64, bytes: i64) -> void {
+    let usage = cache.usage()
+    assert_eq(usage.entries, entries)
+    assert_eq(usage.bytes, bytes)
+}
+
+test "Small promotion and ghost readmission keep hot keys during weighted eviction" {
+    let cache = S3FifoCache[i64, i64].create(5, 3, byte_weight)
+    defer cache.destroy()
+
+    assert_eq(cache.get_or_insert(1, 2), 2)
+    assert_eq(cache.get_or_insert(2, 2), 2)
+    assert_eq(cache.get(1) orelse -1, 2)
+    assert_eq(cache.get(1) orelse -1, 2)
+    assert_eq(cache.get_or_insert(3, 2), 2)
+    assert(cache.get(2).is_none())
+    assert_eq(cache.get(1) orelse -1, 2)
+    assert_usage(cache, 2, 4)
+
+    assert_eq(cache.get_or_insert(2, 2), 2)
+    assert(cache.get(3).is_none())
+    let oversized = cache.get_or_try_init(4, || -> Result[i64, CacheLoadErr] { return Ok(6) })
+    assert_eq(oversized catch |_| { -1 }, 6)
+    assert(cache.get(4).is_none())
+    assert_usage(cache, 2, 4)
+
+    assert_eq(cache.get_or_insert(5, 1), 1)
+    assert_eq(cache.get_or_insert(6, 1), 1)
+    assert(cache.get(5).is_none())
+    assert_eq(cache.get(2) orelse -1, 2)
+    assert_usage(cache, 3, 5)
+
+    assert_eq(cache.get_or_insert(7, 5), 5)
+    assert(cache.get(1).is_none())
+    assert(cache.get(2).is_none())
+    assert(cache.get(6).is_none())
+    assert_usage(cache, 1, 5)
+}
+
+fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
+
+fn await_signal(signal: Completion) -> void {
+    assert(match signal.wait_until(deadline()) { Ok(_) => true, Err(_) => false })
+}
+
+fn unexpected_loader() -> Result[i64, CacheLoadErr] {
+    assert_msg(false, "follower executed its loader")
+    return Err(CacheLoadErr.Aborted)
+}
+
+fn assert_load(result: Result[i64, CacheLoadErr], failed: bool) -> void {
+    let expected = match result {
+        Ok(value) => !failed && value == 1,
+        Err(CacheLoadErr.Failed(message)) => failed && message == "load failed",
+        _ => false,
+    }
+    assert_msg(expected, "unexpected flight result")
+}
+
+fn shared_load(cache: S3FifoCache[i64, i64], fail: bool, while_loading: fn() -> void) -> void {
+    let started = Completion.create()
+    defer started.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+
+    let leader = tasks.spawn(move || {
+        assert_load(cache.get_or_try_init(1, move || -> Result[i64, CacheLoadErr] {
+            started.complete()
+            await_signal(release)
+            if fail { return Err(CacheLoadErr.Failed("load failed")) }
+            return Ok(1)
+        }), fail)
+    })
+    assert(match leader { Ok(_) => true, Err(_) => false })
+    await_signal(started)
+
+    let follower = tasks.spawn(move || {
+        assert_load(cache.get_or_try_init(1, unexpected_loader), fail)
+    })
+    assert(match follower { Ok(_) => true, Err(_) => false })
+    let until = deadline()
+    while cache.waiter_count(1) != 1 {
+        assert_msg(monotonic_now_ns() < until, "follower did not join")
+    }
+
+    while_loading()
+    release.complete()
+    assert_msg(tasks.join(deadline()), "flight did not wake its follower")
+    assert_eq(cache.waiter_count(1), 0)
+}
+
+test "a slow flight cannot restore a superseded candidate after slot reuse" {
+    let cache = S3FifoCache[i64, i64].create(4, 1, byte_weight)
+    defer cache.destroy()
+    shared_load(cache, false, || {
+        assert_eq(cache.get_or_insert(1, 2), 2)
+        assert_eq(cache.get_or_insert(2, 3), 3)
+        assert(cache.get(1).is_none())
+    })
+
+    assert_msg(cache.get(1).is_none(), "superseded flight restored its candidate")
+    assert_eq(cache.get(2) orelse -1, 3)
+    assert_usage(cache, 1, 3)
+    let fresh = cache.get_or_try_init(1, || -> Result[i64, CacheLoadErr] { return Ok(4) })
+    assert_eq(fresh catch |_| { -1 }, 4)
+    assert_eq(cache.get(1) orelse -1, 4)
+}
+
+test "a failed flight wakes its follower and leaves the key available for retry" {
+    let cache = S3FifoCache[i64, i64].create(4, 1, byte_weight)
+    defer cache.destroy()
+    shared_load(cache, true, || { assert_usage(cache, 0, 0) })
+
+    assert(cache.get(1).is_none())
+    assert_usage(cache, 0, 0)
+    let retried = cache.get_or_try_init(1, || -> Result[i64, CacheLoadErr] { return Ok(2) })
+    assert_eq(retried catch |_| { -1 }, 2)
+    assert_usage(cache, 1, 2)
+}
+
+test "an insertion weigher can inspect usage and rejects a nested flight wait" {
+    let cache = S3FifoCache[i64, i64].create(4, 1, byte_weight)
+    defer cache.destroy()
+    shared_load(cache, false, || {
+        let observer = S3FifoCache[i64, i64].create(1, 1, move |_key: i64, _value: i64| -> u32 {
+            assert_usage(cache, 0, 0)
+            let nested = cache.get_or_try_init(1, unexpected_loader)
+            assert(match nested { Err(CacheLoadErr.Aborted) => true, _ => false })
+            return 1
+        })
+        defer observer.destroy()
+        assert_eq(observer.get_or_insert(2, 2), 2)
+    })
+    assert_eq(cache.get(1) orelse -1, 1)
+}
+
+pub struct CancelKey {
+    id: i64,
+    cancel_after: Option[Vec[i64]],
+}
+
+impl HashKey for CancelKey {
+    pub fn hash(self) -> i64 {
+        if let Some(remaining) = self.cancel_after {
+            let calls = remaining.index_get(0)
+            if calls > 0 {
+                let _ = remaining.set(0, calls - 1)
+                if calls == 1 { cancel_current() }
+            }
+        }
+        return self.id
+    }
+
+    pub fn equal(self, other: CancelKey) -> bool { return self.id == other.id }
+}
+
+fn assert_admission_canceled(result: Result[i64, CacheLoadErr]) -> void {
+    assert_msg(match result { Err(CacheLoadErr.Canceled) => true, _ => false },
+               "flight must report cancellation before admission")
+}
+
+fn check_admission_cancellation(hash_calls: i64) -> void {
+    let remaining = Vec[i64].with_capacity(1)
+    defer remaining.destroy()
+    remaining.push(0)
+    let cache = S3FifoCache[CancelKey, i64].create(4, 1, |_key: CancelKey, value: i64| -> u32 {
+        return value as u32
+    })
+    defer cache.destroy()
+    let resident = CancelKey { id: 1, cancel_after: Some(remaining) }
+    let incoming = CancelKey { id: 2, cancel_after: None }
+    assert_eq(cache.get_or_insert(resident, 2), 2)
+
+    let started = Completion.create()
+    defer started.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let leader = tasks.spawn(move || {
+        assert_admission_canceled(cache.get_or_try_init(incoming, move || -> Result[i64, CacheLoadErr] {
+            started.complete()
+            await_signal(release)
+            // Eviction hashes the resident for lookup and again to find the
+            // bucket for removal. Both calls precede the eviction commit.
+            // Only the leader touches the resident while the hook is armed.
+            let _ = remaining.set(0, hash_calls)
+            return Ok(3)
+        }))
+        assert_msg(is_canceled(), "eviction did not trigger cancellation")
+    })
+    assert(match leader { Ok(_) => true, Err(_) => false })
+    await_signal(started)
+    let follower = tasks.spawn(move || {
+        assert_admission_canceled(cache.get_or_try_init(incoming, unexpected_loader))
+    })
+    assert(match follower { Ok(_) => true, Err(_) => false })
+    let until = deadline()
+    while cache.waiter_count(incoming) != 1 {
+        assert_msg(monotonic_now_ns() < until, "follower did not join")
+    }
+    release.complete()
+    assert_msg(tasks.join(deadline()), "flight did not wake its follower")
+
+    assert_eq(cache.get(resident) orelse -1, 2)
+    assert(cache.get(incoming).is_none())
+    let usage = cache.usage()
+    assert_eq(usage.entries, 1)
+    assert_eq(usage.bytes, 2)
+}
+
+test "cancellation before eviction preserves the resident and wakes the follower" {
+    check_admission_cancellation(1)
+}
+
+test "cancellation in the removal probe preserves the resident and wakes the follower" {
+    check_admission_cancellation(2)
+}
