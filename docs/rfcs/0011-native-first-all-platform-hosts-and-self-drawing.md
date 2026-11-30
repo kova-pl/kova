@@ -1,8 +1,8 @@
 # RFC-0011：对齐 NSH 与 Expo Exact 的「原生优先 + 三级渐进自绘」全平台架构（Tier 0 Web/macOS/Win · Tier 1 Linux/Android/iOS）规范
 
 - **RFC 编号**：0011
-- **状态**：Active Draft（设计定稿 · 待实装 · CMake Opt-in `-DKEEL_ENABLE_VIEW_BACKEND=ON -DKEEL_ENABLE_UI_GPU=ON`）
-- **归属模块**：`std/ui`（`ui.keel`, `style.keel`, `platform.keel`, 新增 `idiom.keel`, `canvas.keel`, `shader.keel`, `gpu_view.keel`, `hatch.keel`）、`stage1/`（`ui_view_hir.keel` WGSL 静态校验与首帧常量烘焙）、`ui/`（`include/keel/ui/mount_batch.hpp`, `layout_pipeline.hpp`, 新增 `prepared_text.hpp`, `canvas_ops.hpp`, `gpu_surface.hpp`）、`ui_host/`（Tier 0 `web` / `macos_host` / `win32_host` 演进；Tier 1 `gtk4_host` / `android_host` / `ios_host` 及可选嵌入目标 `gpui_embed` / `tui_host`）与 `keel_driver`（`keelc ui verify / evidence / package`, `src/driver/lint_tool.hpp` 新增 `W1228`–`W1229`）
+- **状态**：Historical（设计记录 · 依赖的可选 UI 栈及其 CMake switches 已在 `43380b1c` 移除）
+- **归属模块**：历史 `std/ui`（`ui.keel`, `style.keel`, `platform.keel`, 新增 `idiom.keel`, `canvas.keel`, `shader.keel`, `gpu_view.keel`, `hatch.keel`）、`stage1/`（`ui_view_hir.keel` WGSL 静态校验与首帧常量烘焙）、`ui/`（`include/keel/ui/mount_batch.hpp`, `layout_pipeline.hpp`, 新增 `prepared_text.hpp`, `canvas_ops.hpp`, `gpu_surface.hpp`）、`ui_host/`（Tier 0 `web` / `macos_host` / `win32_host` 演进；Tier 1 `gtk4_host` / `android_host` / `ios_host` 及可选嵌入目标 `gpui_embed` / `tui_host`）与 `keel_driver`（历史 `keelc ui verify / evidence / package`、`src/driver/lint_tool.hpp` 新增 `W1228`–`W1229`）；上述可选 UI 栈已在 `43380b1c` 移除
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 模态孤岛）、[RFC-0003（显式视图模型）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0004（`SlotMap` 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0005（三路径保状态热刷）](0005-stateful-fast-refresh.md)、[RFC-0008（`ViewHIR` / `.kview` 双轨后端与桌面原生宿主）](0008-split-view-backend-ssr-and-native-shell.md)、[RFC-0010（无头行为原语、编译期 `AgentSchema` 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)
 
 ---
@@ -46,7 +46,7 @@
 | **Tier 1（扩展）** | **Linux**（GTK 4.14+） | `GTK 4`（轻量 `KeelGtkView` 按核心 `Bounds` 布局 + `GskRenderNode` 硬件绘制） | `Pango`（引擎线程排版纯数据字形串，主线程提交 `GskTextNode`） | 原生 `GtkScrolledWindow` + `GtkIMContext`（Wayland `text-input-v3`）+ D-Bus XDG Portals | Flatpak / AppImage 或 `KeelGtkWidget` |
 | **Tier 1（扩展）** | **Android**（API 28+） | 硬件加速 `RenderNode` / 原生 `ViewGroup` 混合挂载 + Material 3 波纹与原生弹窗 | `StaticLayout`（引擎线程经批量缓存预排版，单次 `ByteBuffer` 跨 JNI 提交） | 原生滚动视图（像素粘性区间自动重同步）+ 原生 `EditText` + Compose 日期选择器 | `.apk` / `.aab` 或嵌入 `KeelView`（`.aar`） |
 | **Tier 1（扩展）** | **iOS / iPadOS**（16+） | `UIKit`（`UIView` + `CALayer` 连续圆角 + 原生 `UINavigationBar` / `UITabBar` / `UISheet`） | `CoreText`（与 macOS 共享 `keel_apple_common` 排版、图像解码与无障碍切分） | 原生 `UIScrollView` + 原生 `UITextField`/`UITextView`（放大镜/通行密钥/触感）；**严守公开 SDK API** | `.ipa` 或嵌入 `KeelUIView`（`.xcframework`） |
-| *可选嵌入轨* | *GPUI / Terminal* | *Zed GPUI `SurfaceElement` 或终端 `Cell` 字符网格（遵循终端配色带约定）* | *GPUI `WindowTextSystem` / 字符格* | *同一份 `@view` 嵌入现有 GPUI 桌面软件或在 SSH/CLI 终端直接交互运行* | *`KeelGpuiView` / `keelc run --target=tui`* |
+| *可选嵌入轨（历史设计，从未实装）* | *GPUI / Terminal* | *Zed GPUI `SurfaceElement` 或终端 `Cell` 字符网格（遵循终端配色带约定）* | *GPUI `WindowTextSystem` / 字符格* | *同一份 `@view` 嵌入现有 GPUI 桌面软件或在 SSH/CLI 终端直接交互运行* | *`KeelGpuiView` / 提案设想的历史 `keelc run --target=tui`（当前无等价目标）* |
 
 ### 2.2 四条跨端一致性与零破绽硬规则
 
@@ -109,8 +109,8 @@ flowchart TD
 
 1. **托管原生输入框事件旁路监听**：在 macOS（`NSTextField`/`NSTextView`）、iOS 与 Android 表面安装根级非拦截指针监听，确保点击原生输入框内部时，外部打开的浮层仍能立即触发 [RFC-0010](0010-agent-ui-behaviors-and-bridge.md) `OutsidePress` 收起，并精准区分“单击获焦全选”与“拖拽划词保留选区”。
 2. **触控板 `< 64ms` 轻点视觉脉冲与弹窗退场毛玻璃保活**：macOS 触控板同帧按下抬起自动保持 `64 ms` `:active` 态（受 `UiClock` 管控，测试驱动模式零等待立即释放）；带系统毛玻璃的模态框关闭时立即移出焦点链但保留原生层级至淡出结束，杜绝材质闪黑。
-3. **后台免抢焦点 Agent 驱动模式（Non-Activating Accessory Drive）**：对齐 Expo Exact 的开发体验——当 Coding Agent 在本机后台运行 `keelc ui-agent macos/windows` 执行自动化验证或截图时，被测原生宿主默认以 **Accessory 非激活模式**（macOS `NSApplicationActivationPolicyAccessory` / Windows `WS_EX_NOACTIVATE` 离屏合成）运行，**绝不弹窗抢走人类开发者正在敲代码的编辑器窗口焦点**（仅在专门测量系统激活态强调色 ΔE00 时显式开启激活标志）。
-4. **可追溯多端验证证据账本（`keelc ui evidence`）与颜色保真度矩阵**：每次在 `sim`、`web`、`macos`、`windows`、`linux`、`ios`、`android` 上运行驱动或 `keelc ui verify`，自动在 `.keel-cache/ui-evidence.jsonl` 记录构建内容指纹与通过凭证；源码改动后旧凭证自动标为 `stale`，PR 检查清晰列出尚未被当前构建验证覆盖的目标宿主，并通过自动化像素对比审计主题强调色在各端原生控件上的 ΔE00 保真等级（`exact` / `best-effort`）。
+3. **后台免抢焦点 Agent 驱动模式（Non-Activating Accessory Drive）**：对齐 Expo Exact 的开发体验——当 Coding Agent 在本机后台运行提案中的 `keelc ui-agent macos/windows` 执行自动化验证或截图时，被测原生宿主默认以 **Accessory 非激活模式**（macOS `NSApplicationActivationPolicyAccessory` / Windows `WS_EX_NOACTIVATE` 离屏合成）运行，**绝不弹窗抢走人类开发者正在敲代码的编辑器窗口焦点**（仅在专门测量系统激活态强调色 ΔE00 时显式开启激活标志；该命令从未实装，依赖栈已移除）。
+4. **可追溯多端验证证据账本（提案中的 `keelc ui evidence`；从未实装，依赖栈已移除）与颜色保真度矩阵**：每次在 `sim`、`web`、`macos`、`windows`、`linux`、`ios`、`android` 上运行驱动或提案中的 `keelc ui verify`，自动在 `.keel-cache/ui-evidence.jsonl` 记录构建内容指纹与通过凭证；源码改动后旧凭证自动标为 `stale`，PR 检查清晰列出尚未被当前构建验证覆盖的目标宿主，并通过自动化像素对比审计主题强调色在各端原生控件上的 ΔE00 保真等级（`exact` / `best-effort`）。
 
 ---
 
@@ -124,18 +124,18 @@ flowchart TD
    - 落地跨三端 `std.ui.canvas`（`DamageScan` + 同步 `is_point_in_path` + `OffscreenCanvas`）、编译期受检 `std.ui.shader` 与 `Hatch` 访问舱口。
 2. **Phase 2（`GpuView` 零拷贝管线、工作台重组件与 Tier 0 `verify`/`evidence` 门禁）**：
    - 落地独立渲染线程 `std.ui.gpu_view`（macOS `IOSurface`、Windows `DirectComposition` 共享交换链、Web `WebGPU`），交付按需加载的 `DockArea`、`DataTable`、`CodeEditor` 与 `DiffView`；
-   - 打通 [RFC-0010](0010-agent-ui-behaviors-and-bridge.md) 跨 Web/macOS/Windows 的 `snapshot`/`query`/`act`、`keelc ui verify` 与 `keelc ui evidence` 账本。
+   - 打通 [RFC-0010](0010-agent-ui-behaviors-and-bridge.md) 跨 Web/macOS/Windows 的 `snapshot`/`query`/`act`、提案中的 `keelc ui verify` 与 `keelc ui evidence` 账本（从未实装，依赖栈已移除）。
 3. **Phase 3（Tier 1 全平台扩展：Linux `GTK 4` + Android + iOS `UIKit` + 统一打包 CLI）**：
    - 完善 `gtk4_host`（`Pango` 预排版 + `GskTextNode` + `GdkDmabufTexture` `GpuView` + XDG Portals）；
    - 共享 `keel_apple_common` 交付 `ios_host`（`UIKit` 原生栏/底部 `Sheet`/触感/通行密钥 + `.xcframework`）；
-   - 交付 `android_host`（`StaticLayout` 预排版 + 单次 `ByteBuffer` JNI `Mounter` + 原生 `EditText`/粘性滚动恢复 + `.aar`），上线 `keelc ui package` 全平台构建与可选 `gpui`/`tui` 嵌入目标。
+   - 交付 `android_host`（`StaticLayout` 预排版 + 单次 `ByteBuffer` JNI `Mounter` + 原生 `EditText`/粘性滚动恢复 + `.aar`），上线提案中的 `keelc ui package` 全平台构建与可选 `gpui`/`tui` 嵌入目标（从未实装，依赖栈已移除）。
 
 ### 5.2 持续集成硬预算门禁（对标 Exact `RULES.md` 与 NSH `performance.md`）
 
 | 预算项 | 硬性门禁目标 |
 | :--- | :--- |
 | **冷启动至首帧可交互（Cold Start）** | Tier 0 桌面原生 **P50 `<= 60 ms`**；Tier 1 移动原生 **P50 `<= 100 ms`**；首帧前业务脚本执行量 **`0 B`**。 |
-| **保存至界面呈现热刷（Save-to-Present）** | `keelc dev` Path 0 视图/样式/着色器修改 **P50 `<= 5 ms` / P95 `<= 15 ms`**；Path A 逻辑快链 **`<= 80 ms`**。 |
+| **保存至界面呈现热刷（Save-to-Present）** | 历史 `keel-ui dev` Path 0 视图/样式/着色器修改 **P50 `<= 5 ms` / P95 `<= 15 ms`**；Path A 逻辑快链 **`<= 80 ms`**（当前无等价命令）。 |
 | **Web 运行时与首包体积** | 流式 SSR 首屏阻塞 JS/WASM **`0 B`**；`keel-ui-resume` 核心运行时 **`<= 5.5 KB` gz**（远低于 Exact `~20 KB` 与 React 19 `~81 KB`）。 |
 | **单帧挂载开销（`--trace` 门禁）** | 10,000 节点页面修改单行选中态或等宽数字文本，`MountBatch` 操作条数 **`<= 2`**，文本重排次数 **`0`**，UI 主线程等待引擎线程时间 **`0 ms`**。 |
 | **快速门禁壁钟耗时（Warm Gate）** | 单包单行修改后的增量 `keelc check + lint + 受影响 UI 单元门禁` 热缓存总耗时 **`<= 5 s`**（严守 Exact `<= 30s` 铁律并留出 6 倍余量），且一次运行报全所有独立错误。 |

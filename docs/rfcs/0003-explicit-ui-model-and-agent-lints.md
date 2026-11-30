@@ -1,12 +1,12 @@
 # RFC-0003：面向 AI Agent 编写与人类审阅的零新语法显式视图模型、跨平台属性契约与静态整洁度门禁规范
 
 - **RFC 编号**：0003（修订版：正式取代早期声明式语法糖脱糖草案）
-- **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
+- **状态**：Historical（内容记录曾以可选 UI 栈实装并通过 v1.0 门禁；该可选栈及其 CMake switches 已在 `43380b1c` 移除）
 - **归属模块**：`std/ui`（`Props` 契约与 `Rx[T]` 类型）、`stage1/`（`fmt.keel`, `sema_json.keel`, `lint` 静态门禁）
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（公理 1 局部上下文可判定性）、[`docs/keel_v0.1_grammar.md`](../keel_v0.1_grammar.md)、`include/keel/ir/ir.hpp`
 - **后续依赖提案**：[RFC-0004（无闭包 Solid 2.0 信号与四级防重排管线）](0004-agent-first-ui-architecture.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)、[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)、[RFC-0011（原生优先全平台宿主与 Canvas/Shader/GpuView 三级渐进自绘）](0011-native-first-all-platform-hosts-and-self-drawing.md)
 
-> **交付说明**：本提案已随 Keel v1.0 完整落地（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁、Stage-1 `@view fn` 派发与 `--emit-sema-json ui_views`），严格保持对 Keel 冻结文法的**零扩容边界**与对非 UI 工程的零编译/零体积开销。
+> **历史说明**：本提案曾随可选 UI 栈落地（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁、Stage-1 `@view fn` 派发与 `--emit-sema-json ui_views`），并严格保持对 Keel 冻结文法的**零扩容边界**与对非 UI 工程的零编译/零体积开销。该可选 UI 栈及其 CMake switches 已在 `43380b1c` 移除；下文命令与 API 均保留为历史设计记录。
 
 ---
 

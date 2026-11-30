@@ -1,12 +1,12 @@
 # RFC-0004：基于模态 `MemManager` 的无闭包 Solid 2.0 信号内核、四级防重排重绘管线与 Headless Trace 仿真规范
 
 - **RFC 编号**：0004（修订版：融合无闭包惰性信号与分级防重排重绘渲染管线）
-- **状态**：Implemented（已实装并通过 v1.0 门禁 · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）
+- **状态**：Historical（内容记录曾以可选 UI 套件实装并通过 v1.0 门禁；该可选栈及其 CMake switches 已在 `43380b1c` 移除）
 - **归属模块**：标准/官方 UI 套件 `ui.reactive`、`ui.layout`、`ui.pipeline`、`ui.base`、`ui.sim`
 - **前置与关联文档**：[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 七条黄金法则）、[RFC-0001（WASM 后端）](0001-wasm-backend-and-core-runtime.md)、[RFC-0003（零新语法显式视图模型）](0003-explicit-ui-model-and-agent-lints.md)、[RFC-0008（同构 HIR 双轨分流与独立视图后端）](0008-split-view-backend-ssr-and-native-shell.md)
 - **后续依赖提案**：[RFC-0005（三路径亚百毫秒级保状态快速刷新）](0005-stateful-fast-refresh.md)、[RFC-0010（无头行为原语、编译期 AgentSchema 与跨端语义桥）](0010-agent-ui-behaviors-and-bridge.md)、[RFC-0011（原生优先全平台宿主与 Canvas/Shader/GpuView 三级渐进自绘）](0011-native-first-all-platform-hosts-and-self-drawing.md)
 
-> **交付说明**：本提案已随 Keel v1.0 作为可选模块化 UI 套件（`ui.*`）完整落地（无闭包 Solid 2.0 `SlotMap` 信号、7 个 `std/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`：10k 节点绘制 `0.042 µs`、布局 `0.875 µs`、0 堆分配），非 UI 服务端/CLI/WASM 工程零构建与零体积成本。
+> **历史说明**：本提案曾随 Keel v1.0 作为可选模块化 UI 套件（`ui.*`）落地（无闭包 Solid 2.0 `SlotMap` 信号、7 个 `std/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`：10k 节点绘制 `0.042 µs`、布局 `0.875 µs`、0 堆分配），非 UI 服务端/CLI/WASM 工程零构建与零体积成本。该可选 UI 套件及其 CMake switches 已在 `43380b1c` 移除；下文命令与 API 均保留为历史设计记录。
 
 ---
 
@@ -110,7 +110,7 @@ flowchart TD
 
 ---
 
-## 4. 一等公民 Headless 确定性仿真与 `--trace` 操作计量（`ui.sim`）
+## 4. 一等公民 Headless 确定性仿真与 `--trace` 操作计量（`ui.sim`；历史 `keel-ui sim --trace`）
 
 内置无需显示器、无需窗口服务器（X11/Wayland/Quartz）与无需浏览器的纯内存测试引擎 `SimWindow`，在 Linux CI 或本地毫秒级运行与真机 100% 相同的信号图、增量布局与 `MountBatch` 管线：
 
@@ -121,7 +121,7 @@ test "order_row_toggle_is_paint_only_with_single_op" {
 
     try sim.click_by_role(Role.Option, name: "订单 #1005")
 
-    // 1. 精确性能退化门禁（对标 NSH --trace）：勾选单行仅产生 1 条背景色更新指令，且 0 节点重排！
+    // 1. 精确性能退化门禁（对标 NSH 的 `--trace` 指令计量）：勾选单行仅产生 1 条背景色更新指令，且 0 节点重排！
     assert_eq(sim.last_commit_mount_ops(), 1)
     assert_eq(sim.last_commit_relayout_nodes(), 0)
     assert_eq(sim.frame_heap_allocs(), 0)
