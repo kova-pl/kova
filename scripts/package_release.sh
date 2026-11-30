@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Existing release interface, shared with scripts/install.sh and release.yml:
+#   [build_dir] [version], with an optional leading v (default 0.2.0).
+#   keel-v<version>-<os>-<arch>.tar.gz contains one top-level directory
+#   of the same name, with bin/keelc, lib/libkeel_rt.a and std/ beneath it.
+#   Darwin/arm64 maps to macos-arm64; Linux/amd64 maps to linux-x86_64.
+#   SHA256SUMS.txt uses sha256sum/shasum text records: digest, two spaces,
+#   archive basename, newline. This script retains its existing behavior of
+#   listing all matching tarballs already in KEEL_DIST_DIR; release.yml expects
+#   the current platform record first, so release jobs must use a clean dist.
+#   With a valid build directory, a bad version exits 2; missing inputs, smoke
+#   failures and checksum errors fail the command. Output starts after smoke;
+#   a later checksum failure can leave the archive in the distribution directory.
+# The rolling-preview version/tag and distribution endpoint are not specified
+# by these interfaces; do not infer them from the stable-release convention.
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 os=$(uname -s)
 arch=$(uname -m)
