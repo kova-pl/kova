@@ -47,10 +47,24 @@ function Read-ReleaseJson([string]$Path) {
     if (-not $options.InputObject -or -not $options.InputObject.TrimStart().StartsWith('{')) {
         throw "Expected a JSON object in '$Path'."
     }
-    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+    $hasDateKind = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
+    if ($hasDateKind) {
         $options.DateKind = 'String'
     }
     $data = ConvertFrom-Json @options
+    if (-not $hasDateKind -and $data.published_at -is [datetime]) {
+        $jsonDocument = 'System.Text.Json.JsonDocument' -as [type]
+        if ($null -eq $jsonDocument) {
+            throw "The installed PowerShell cannot preserve release timestamps as strings in '$Path'."
+        }
+        $document = $jsonDocument::Parse($options.InputObject)
+        try {
+            $data.published_at = $document.RootElement.GetProperty('published_at').GetString()
+        }
+        finally {
+            $document.Dispose()
+        }
+    }
     if (($data.schema_version -isnot [int] -and $data.schema_version -isnot [long]) -or
         $data.schema_version -ne 1) {
         throw "Unsupported release metadata schema in '$Path'."
@@ -110,9 +124,14 @@ try {
 
     $channel = if ($Version -cmatch $previewPattern) { 'preview' } else { 'stable' }
     $manifestDigest = $null
-    # Historical stable releases in the source repository only publish checksums.
-    if ($channel -eq 'preview' -or $repo -ine 'jihuayu/keel' -or
-        ($AssetDir -and (Test-Path -LiteralPath (Join-Path $AssetDir 'manifest.json') -PathType Leaf))) {
+    # Local assets and current remote releases must provide a manifest. Only the
+    # source repository's pre-manifest stable tags may use checksum-only installs.
+    $manifestRequired = $true
+    if (-not $AssetDir -and -not $rolling -and $repo -ieq 'jihuayu/keel' -and
+        @('v0.1.0', 'v0.2.0') -ccontains $Version) {
+        $manifestRequired = $false
+    }
+    if ($manifestRequired) {
         Receive-Asset 'manifest.json'
         $manifest = Read-ReleaseJson (Join-Path $work 'manifest.json')
         if ($manifest.version -isnot [string] -or $manifest.version -cne $Version -or

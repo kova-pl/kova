@@ -181,10 +181,16 @@ get_asset() {
 }
 
 manifest_digest=
-# Historical stable releases in the source repository only publish checksums.
+# Local assets and current remote releases must provide a manifest. Only the
+# source repository's pre-manifest stable tags may use checksum-only installs.
 repo_key=$(printf '%s' "$repo" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-if [ "${version%-preview.*}" != "$version" ] || [ "$repo_key" != jihuayu/keel ] ||
-   { [ -n "$asset_dir" ] && [ -f "$asset_dir/manifest.json" ]; }; then
+manifest_required=true
+if [ -z "$asset_dir" ] && [ "$rolling" = false ] && [ "$repo_key" = jihuayu/keel ]; then
+    case "$version" in
+        v0.1.0|v0.2.0) manifest_required=false ;;
+    esac
+fi
+if [ "$manifest_required" = true ]; then
     get_asset manifest.json
     manifest_digest=$(read_release_json "$tmp/manifest.json")
 fi
