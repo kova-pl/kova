@@ -1,0 +1,320 @@
+package std_units.iter_tests
+
+import std.iter.{IntIter, IntRange, IterErr, chunk_sum, kmerge_sorted, skip, take, try_collect}
+
+fn expect_next(source: IntIter, expected: i64) {
+    match source.next() {
+        Ok(Some(value)) => assert_eq(value, expected),
+        _ => assert(false),
+    }
+}
+
+fn expect_end(source: IntIter) {
+    assert(match source.next() {
+        Ok(None) => true,
+        _ => false,
+    })
+}
+
+fn expect_error[T](result: Result[T, IterErr], expected: IterErr) {
+    match result {
+        Err(error) => assert_eq(error, expected),
+        Ok(_) => assert(false),
+    }
+}
+
+fn expect_values(source: IntIter, expected: []i64) {
+    for value in expected {
+        expect_next(source, value)
+    }
+    expect_end(source)
+    expect_end(source)
+}
+
+fn chunks(source: IntIter, size: i64) -> IntIter {
+    return chunk_sum(source, size) catch |_| {
+        assert(false)
+        return source
+    }
+}
+
+test "range is half-open and range copies and iterators share a cursor" {
+    let range = IntRange.create(-2, 2)
+    let copy = range
+    let source = range.iter()
+    assert_eq(range.next().unwrap_or(0), -2)
+    assert_eq(copy.next().unwrap_or(0), -1)
+    expect_next(source, 0)
+    assert_eq(range.next().unwrap_or(0), 1)
+    assert(copy.next().is_none())
+    expect_end(source)
+    assert(range.next().is_none())
+}
+
+test "equal and descending ranges are empty" {
+    let equal = IntRange.create(4, 4)
+    let descending = IntRange.create(4, -4)
+    assert(equal.next().is_none())
+    assert(descending.next().is_none())
+    expect_values(equal.iter(), [])
+    expect_values(descending.iter(), [])
+}
+
+test "ranges handle both signed limits and an exclusive maximum" {
+    let minimum = -9223372036854775808
+    let maximum = 9223372036854775807
+    expect_values(IntRange.create(minimum, minimum + 2).iter(), [minimum, minimum + 1])
+    expect_values(IntRange.create(maximum - 1, maximum).iter(), [maximum - 1])
+    expect_values(IntRange.create(maximum, maximum).iter(), [])
+}
+
+test "value iterators support empty and singleton slices and preserve order" {
+    expect_values(IntIter.from_values([]), [])
+    expect_values(IntIter.from_values([0]), [0])
+    let source = IntIter.from_values([7, -2, 7, 0])
+    let copy = source
+    expect_next(copy, 7)
+    expect_values(source, [-2, 7, 0])
+    expect_end(copy)
+}
+
+test "result iterators consume errors and can resume at the next entry" {
+    expect_values(IntIter.from_results([]), [])
+    expect_values(IntIter.from_results([Ok(0)]), [0])
+    let source = IntIter.from_results([
+        Err(IterErr.InvalidChunkSize),
+        Ok(-3),
+        Err(IterErr.Overflow),
+        Err(IterErr.OutputFull),
+        Ok(4),
+    ])
+    expect_error(source.next(), IterErr.InvalidChunkSize)
+    expect_next(source, -3)
+    expect_error(source.next(), IterErr.Overflow)
+    expect_error(source.next(), IterErr.OutputFull)
+    expect_values(source, [4])
+}
+
+test "take is lazy and leaves the source at the limit" {
+    let source = IntIter.from_results([Ok(3), Ok(4), Err(IterErr.OutputFull), Ok(5)])
+    let limited = take(source, 1)
+    expect_next(source, 3)
+    expect_values(limited, [4])
+    expect_error(source.next(), IterErr.OutputFull)
+    expect_values(source, [5])
+}
+
+test "take with a nonpositive count never reads the source" {
+    let source = IntIter.from_results([Err(IterErr.Overflow), Ok(9)])
+    expect_values(take(source, 0), [])
+    expect_values(take(source, -9223372036854775808), [])
+    expect_error(source.next(), IterErr.Overflow)
+    expect_values(source, [9])
+}
+
+test "take ends with the input even when its limit is much larger" {
+    expect_values(take(IntIter.from_values([]), 1), [])
+    expect_values(take(IntIter.from_values([9]), 9223372036854775807), [9])
+}
+
+test "take propagates an error without using up its quota" {
+    let source = IntIter.from_results([Err(IterErr.InvalidChunkSize), Ok(4), Ok(5)])
+    let limited = take(source, 1)
+    expect_error(limited.next(), IterErr.InvalidChunkSize)
+    expect_values(limited, [4])
+    expect_values(source, [5])
+}
+
+test "skip is lazy and drops only the requested prefix" {
+    let source = IntIter.from_values([1, 2, 3, 4, 5])
+    let suffix = skip(source, 2)
+    expect_next(source, 1)
+    expect_values(suffix, [4, 5])
+    expect_end(source)
+}
+
+test "skip supports nonpositive and oversized counts" {
+    expect_values(skip(IntIter.from_values([1, 2]), 0), [1, 2])
+    expect_values(skip(IntIter.from_values([1, 2]), -9223372036854775808), [1, 2])
+    expect_values(skip(IntIter.from_values([1, 2]), 2), [])
+    expect_values(skip(IntIter.from_values([1, 2]), 9223372036854775807), [])
+    expect_values(skip(IntIter.from_values([]), 1), [])
+}
+
+test "skip propagates errors while dropping and while yielding items" {
+    let source = IntIter.from_results([
+        Ok(1), Err(IterErr.Overflow), Ok(2), Ok(3), Err(IterErr.OutputFull), Ok(4),
+    ])
+    let suffix = skip(source, 2)
+    expect_error(suffix.next(), IterErr.Overflow)
+    expect_next(suffix, 3)
+    expect_error(suffix.next(), IterErr.OutputFull)
+    expect_values(suffix, [4])
+}
+
+test "chunk_sum emits full and partial chunks, including a zero sum" {
+    let source = IntIter.from_values([8, -8, 2, 3, -7])
+    let sums = chunks(source, 2)
+    expect_next(sums, 0)
+    let copy = sums
+    expect_next(copy, 5)
+    expect_values(sums, [-7])
+    expect_end(copy)
+    expect_end(source)
+}
+
+test "chunk_sum handles empty, singleton, and oversized chunks" {
+    expect_values(chunks(IntIter.from_values([]), 3), [])
+    expect_values(chunks(IntIter.from_values([-4]), 1), [-4])
+    expect_values(chunks(IntIter.from_values([1, 2, 3]), 9223372036854775807), [6])
+}
+
+test "chunk_sum rejects nonpositive sizes without advancing the input" {
+    let source = IntIter.from_values([4])
+    expect_error(chunk_sum(source, 0), IterErr.InvalidChunkSize)
+    expect_error(chunk_sum(source, -9223372036854775808), IterErr.InvalidChunkSize)
+    expect_values(source, [4])
+}
+
+test "chunk_sum accepts sums exactly at both signed limits" {
+    let minimum = -9223372036854775808
+    let maximum = 9223372036854775807
+    let source = IntIter.from_values([maximum - 1, 1, minimum + 1, -1, minimum, maximum])
+    expect_values(chunks(source, 2), [maximum, minimum, -1])
+}
+
+test "chunk_sum stops at positive overflow and negative underflow" {
+    let minimum = -9223372036854775808
+    let maximum = 9223372036854775807
+    let source = IntIter.from_values([maximum, 1, minimum, -1, 2, 3])
+    let sums = chunks(source, 3)
+    expect_error(sums.next(), IterErr.Overflow)
+    expect_error(sums.next(), IterErr.Overflow)
+    expect_values(sums, [5])
+}
+
+test "chunk_sum propagates an input error and discards the incomplete sum" {
+    let source = IntIter.from_results([Ok(40), Err(IterErr.OutputFull), Ok(2), Ok(3), Ok(4)])
+    let sums = chunks(source, 3)
+    expect_error(sums.next(), IterErr.OutputFull)
+    expect_values(sums, [9])
+}
+
+test "kmerge_sorted handles zero inputs, one input, and all empty inputs" {
+    expect_values(kmerge_sorted([]), [])
+    let source = IntIter.from_values([1, 2])
+    let merged = kmerge_sorted([source])
+    expect_next(source, 1)
+    expect_values(merged, [2])
+    expect_end(source)
+    expect_values(kmerge_sorted([IntIter.from_values([]), IntIter.from_results([])]), [])
+}
+
+test "kmerge_sorted orders uneven streams and preserves duplicates at signed limits" {
+    let minimum = -9223372036854775808
+    let maximum = 9223372036854775807
+    let merged = kmerge_sorted([
+        IntIter.from_values([]),
+        IntIter.from_values([minimum, -3, 4, 4]),
+        IntRange.create(-2, 2).iter(),
+        IntIter.from_values([]),
+        IntIter.from_values([minimum, 0, 4, maximum]),
+    ])
+    expect_values(merged, [minimum, minimum, -3, -2, -1, 0, 0, 1, 4, 4, 4, maximum])
+}
+
+test "kmerge_sorted advances earlier inputs first when their heads tie" {
+    // The error after each 5 identifies which input is advanced next.
+    let merged = kmerge_sorted([
+        IntIter.from_results([Ok(5), Err(IterErr.Overflow), Ok(6)]),
+        IntIter.from_results([Ok(5), Err(IterErr.OutputFull), Ok(7)]),
+        IntIter.from_results([Ok(5), Err(IterErr.InvalidChunkSize), Ok(8)]),
+    ])
+    expect_next(merged, 5)
+    expect_error(merged.next(), IterErr.Overflow)
+    expect_next(merged, 5)
+    expect_error(merged.next(), IterErr.OutputFull)
+    expect_next(merged, 5)
+    expect_error(merged.next(), IterErr.InvalidChunkSize)
+    expect_values(merged, [6, 7, 8])
+}
+
+test "kmerge_sorted preserves a buffered head when another input errors" {
+    let left = IntIter.from_values([1, 3])
+    let right = IntIter.from_results([Err(IterErr.Overflow), Ok(2)])
+    let merged = kmerge_sorted([left, right])
+    expect_error(merged.next(), IterErr.Overflow)
+    expect_values(merged, [1, 2, 3])
+    expect_end(left)
+    expect_end(right)
+}
+
+test "try_collect returns zero for empty input and leaves storage untouched" {
+    let output: []mut i64 = [91, 92]
+    assert_eq(try_collect(IntIter.from_values([]), output).unwrap_or(-1), 0)
+    assert_eq(output[0], 91)
+    assert_eq(output[1], 92)
+    assert_eq(try_collect(IntIter.from_results([]), []).unwrap_or(-1), 0)
+}
+
+test "try_collect fills exact capacity and leaves spare capacity untouched" {
+    let exact: []mut i64 = [91, 92]
+    let source = IntIter.from_values([-5, 0])
+    assert_eq(try_collect(source, exact).unwrap_or(-1), 2)
+    assert_eq(exact[0], -5)
+    assert_eq(exact[1], 0)
+    expect_end(source)
+
+    let spare: []mut i64 = [91, 92, 93]
+    assert_eq(try_collect(IntIter.from_values([7]), spare).unwrap_or(-1), 1)
+    assert_eq(spare[0], 7)
+    assert_eq(spare[1], 92)
+    assert_eq(spare[2], 93)
+}
+
+test "try_collect consumes only the first item that will not fit" {
+    let output: []mut i64 = [91, 92]
+    let source = IntIter.from_results([Ok(1), Ok(2), Ok(3), Err(IterErr.Overflow), Ok(4)])
+    expect_error(try_collect(source, output), IterErr.OutputFull)
+    assert_eq(output[0], 1)
+    assert_eq(output[1], 2)
+    expect_error(source.next(), IterErr.Overflow)
+    expect_values(source, [4])
+
+    let no_capacity = IntIter.from_values([8, 9])
+    expect_error(try_collect(no_capacity, []), IterErr.OutputFull)
+    expect_values(no_capacity, [9])
+}
+
+test "try_collect stops at the first source error and preserves the written prefix" {
+    let output: []mut i64 = [91, 92, 93]
+    let source = IntIter.from_results([Ok(1), Ok(2), Err(IterErr.InvalidChunkSize), Ok(3)])
+    expect_error(try_collect(source, output), IterErr.InvalidChunkSize)
+    assert_eq(output[0], 1)
+    assert_eq(output[1], 2)
+    assert_eq(output[2], 93)
+    expect_values(source, [3])
+}
+
+test "try_collect returns a source error even when the output is already full" {
+    let output: []mut i64 = [91]
+    let source = IntIter.from_results([Ok(1), Err(IterErr.Overflow), Ok(2)])
+    expect_error(try_collect(source, output), IterErr.Overflow)
+    assert_eq(output[0], 1)
+    expect_values(source, [2])
+}
+
+test "skip, take, chunk_sum, and try_collect compose across large boundaries" {
+    let source = IntRange.create(0, 8192).iter()
+    let window = take(skip(source, 1024), 4097)
+    let sums = chunks(window, 1024)
+    let output: []mut i64 = [0, 0, 0, 0, 0]
+    assert_eq(try_collect(sums, output).unwrap_or(-1), 5)
+    assert_eq(output[0], 1572352)
+    assert_eq(output[1], 2620928)
+    assert_eq(output[2], 3669504)
+    assert_eq(output[3], 4718080)
+    assert_eq(output[4], 5120)
+    expect_end(sums)
+    expect_next(source, 5121)
+}
