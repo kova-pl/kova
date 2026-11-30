@@ -1,0 +1,806 @@
+//! DWU 046 acceptance tests for the bounded std.sync.broadcast channel.
+
+package std.sync.broadcast
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.sync.broadcast.{Broadcast, BroadcastErr}
+import std.sync.{ChannelOf, Completion, Mutex}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
+import std.testing.{TestDomain}
+
+@no_suspend extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+@no_suspend extern "c" fn keel_rt_audit_oom_disarm() -> void
+@no_suspend extern "c" fn keel_rt_audit_oom_hits() -> i64
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_msg(passed, label)
+}
+
+fn require_value(label: String, actual: Result[i64, BroadcastErr], expected: i64) -> void {
+    match actual {
+        Ok(value) => require(label, value == expected),
+        Err(error) => {
+            match error {
+                BroadcastErr.Lagged(skipped) => {
+                    println("Lagged(" ++ fmt_i64(skipped) ++ ") for " ++ label)
+                },
+                _ => println("closed/empty/timeout for " ++ label),
+            }
+            require(label, false)
+        },
+    }
+}
+
+fn test_capacity_and_wrap() -> void {
+    let channel = Broadcast[i64].create(0)
+    defer channel.destroy()
+    require("zero capacity clamps to one", channel.capacity() == 1)
+    require("initial channel is open", !channel.is_closed())
+
+    let first = channel.subscribe()
+    defer first.destroy()
+    let second = channel.clone()
+    defer second.destroy()
+    require("two active subscribers", channel.subscriber_count() == 2)
+
+    match channel.send(41) {
+        Ok(_) => {},
+        Err(_) => { require("first send", false) },
+    }
+    require_value("first receiver value", first.try_recv(), 41)
+    require_value("second receiver value", second.try_recv(), 41)
+    match first.try_recv() {
+        Err(BroadcastErr.Empty) => {},
+        _ => { require("empty receive reports Empty", false) },
+    }
+}
+
+fn test_fifo_across_wrap() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+    let first = channel.subscribe()
+    defer first.destroy()
+    let second = channel.subscribe()
+    defer second.destroy()
+
+    let mut sequence = 0
+    while sequence < 23 {
+        match channel.send(sequence) {
+            Ok(_) => {},
+            Err(_) => { require("wrap send", false) },
+        }
+        require_value("wrap receiver one", first.try_recv(), sequence)
+        require_value("wrap receiver two", second.try_recv(), sequence)
+        sequence += 1
+    }
+    require("wrap retains bounded history", channel.len() == 4)
+}
+
+fn test_lag_and_recovery() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+    let slow = channel.subscribe()
+    defer slow.destroy()
+    let fast = channel.subscribe()
+    defer fast.destroy()
+
+    let mut sequence = 0
+    while sequence < 10 {
+        match channel.send(sequence) {
+            Ok(_) => {},
+            Err(_) => { require("lag send", false) },
+        }
+        require_value("fast receiver stays current", fast.try_recv(), sequence)
+        sequence += 1
+    }
+
+    match slow.try_recv() {
+        Err(BroadcastErr.Lagged(skipped)) => {
+            require("lag reports skipped count", skipped == 6)
+        },
+        _ => { require("slow receiver reports Lagged", false) },
+    }
+    require_value("lag resumes at oldest retained", slow.try_recv(), 6)
+    require_value("lag resumes in order", slow.try_recv(), 7)
+    require_value("lag resumes to tail", slow.try_recv(), 8)
+    require_value("lag drains tail", slow.try_recv(), 9)
+    match slow.try_recv() {
+        Err(BroadcastErr.Empty) => {},
+        _ => { require("lagged receiver drains empty", false) },
+    }
+
+    sequence = 10
+    while sequence < 16 {
+        match channel.send(sequence) {
+            Ok(_) => {},
+            Err(_) => { require("blocking lag send", false) },
+        }
+        sequence += 1
+    }
+    match slow.recv() {
+        Err(BroadcastErr.Lagged(skipped)) => {
+            require("blocking recv reports lag", skipped == 2)
+        },
+        _ => { require("blocking recv reports lag", false) },
+    }
+    match slow.recv() {
+        Ok(value) => require("blocking recv resumes at oldest", value == 12),
+        Err(_) => { require("blocking recv resumes at oldest", false) },
+    }
+}
+
+fn test_subscribe_and_clone_tail() -> void {
+    let channel = Broadcast[i64].create(8)
+    defer channel.destroy()
+    let original = channel.subscribe()
+    defer original.destroy()
+
+    match channel.send(1) {
+        Ok(_) => {},
+        Err(_) => { require("tail initial send", false) },
+    }
+    match channel.send(2) {
+        Ok(_) => {},
+        Err(_) => { require("tail second send", false) },
+    }
+    let late = channel.receiver()
+    defer late.destroy()
+    let cloned = original.clone()
+    defer cloned.destroy()
+    match channel.send(3) {
+        Ok(_) => {},
+        Err(_) => { require("tail final send", false) },
+    }
+
+    require_value("original keeps full stream", original.try_recv(), 1)
+    require_value("original keeps second value", original.try_recv(), 2)
+    require_value("original keeps third value", original.try_recv(), 3)
+    require_value("late subscriber starts at tail", late.try_recv(), 3)
+    require_value("cloned receiver starts at tail", cloned.try_recv(), 3)
+}
+
+fn test_close_drain_and_unsubscribe() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+    let first = channel.subscribe()
+    let second = channel.subscribe()
+
+    match channel.send(10) {
+        Ok(_) => {},
+        Err(_) => { require("close-drain first send", false) },
+    }
+    match channel.send(11) {
+        Ok(_) => {},
+        Err(_) => { require("close-drain second send", false) },
+    }
+    match channel.send(12) {
+        Ok(_) => {},
+        Err(_) => { require("close-drain third send", false) },
+    }
+    channel.close()
+
+    require_value("closed receiver drains first", first.try_recv(), 10)
+    require_value("closed receiver drains second", first.try_recv(), 11)
+    require_value("closed receiver drains third", first.try_recv(), 12)
+    match first.try_recv() {
+        Err(BroadcastErr.Closed) => {},
+        _ => { require("closed receiver reports Closed", false) },
+    }
+    require_value("second receiver drains first", second.try_recv(), 10)
+    require_value("second receiver drains second", second.try_recv(), 11)
+    require_value("second receiver drains third", second.try_recv(), 12)
+    match second.try_recv() {
+        Err(BroadcastErr.Closed) => {},
+        _ => { require("second closed receiver reports Closed", false) },
+    }
+    first.destroy()
+    second.destroy()
+
+    let churn = Broadcast[i64].create(2)
+    defer churn.destroy()
+    let dropped = churn.subscribe()
+    let retained = churn.subscribe()
+    dropped.close()
+    dropped.destroy()
+    require("receiver close unsubscribes", churn.subscriber_count() == 1)
+    match churn.send(21) {
+        Ok(_) => {},
+        Err(_) => { require("post-unsubscribe send", false) },
+    }
+    require_value("retained receiver sees send", retained.try_recv(), 21)
+    retained.destroy()
+}
+
+fn test_timeout_expiry_and_ready_winner() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+
+    let started = monotonic_now_ns()
+    match receiver.recv_timeout(40) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("empty timeout reports TimedOut", false) },
+    }
+    let elapsed = monotonic_now_ns() - started
+    require("timeout waits for its deadline", elapsed >= 30000000)
+    require("timeout does not wait forever", elapsed < 2000000000)
+
+    match channel.send(55) {
+        Ok(_) => {},
+        Err(_) => { require("ready winner send", false) },
+    }
+    require_value("ready value wins zero timeout", receiver.recv_timeout(0), 55)
+    match receiver.recv_timeout(-1) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("negative timeout expires immediately", false) },
+    }
+}
+
+fn test_timeout_wakeup() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    let result = Mutex[i64].create(-1)
+    defer result.destroy()
+
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        let value = match receiver.recv_timeout(1000) {
+            Ok(received) => received,
+            Err(_) => -2,
+        }
+        result.set(value)
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("timeout receiver spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while channel.waiting_count() < 1 && monotonic_now_ns() < deadline {}
+    require("timeout receiver is parked", channel.waiting_count() == 1)
+    let started = monotonic_now_ns()
+    match channel.send(77) {
+        Ok(_) => {},
+        Err(_) => { require("timeout wakeup send", false) },
+    }
+    require("timeout receiver scope join", scope.join() == 0)
+    require("timeout wakeup result", result.get() == 77)
+    require("timeout wakeup is prompt", monotonic_now_ns() - started < 500000000)
+}
+
+fn test_receiver_close_wakes_wait() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    let closed_count = Mutex[i64].create(0)
+    defer closed_count.destroy()
+
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        match receiver.recv() {
+            Err(BroadcastErr.Closed) => {
+                let _ = closed_count.update(|count| { return count + 1 })
+            },
+            _ => {},
+        }
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("receiver close wake spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while channel.waiting_count() < 1 && monotonic_now_ns() < deadline {}
+    require("receiver close waiter is parked", channel.waiting_count() == 1)
+    receiver.close()
+    require("receiver close scope join", scope.join() == 0)
+    require("receiver close wakes recv", closed_count.get() == 1)
+    require("receiver close unsubscribes", channel.subscriber_count() == 0)
+}
+
+fn test_receiver_destroy_wakes_wait() -> void {
+    let channel = Broadcast[i64].create(1)
+    let receiver = channel.subscribe()
+    let closed = Mutex[bool].create(false)
+    defer closed.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        closed.set(match receiver.recv() {
+            Err(BroadcastErr.Closed) => true,
+            _ => false,
+        })
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("receiver destroy waiter spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("receiver destroy wait is registered", receiver.is_waiting())
+
+    // The only carrier finishes this task before the signaled receiver resumes.
+    match scope.spawn(move || {
+        receiver.destroy()
+        require("destroyed receiver unsubscribes immediately", channel.subscriber_count() == 0)
+        let replacement = channel.subscribe()
+        match channel.send(91) {
+            Ok(_) => {},
+            Err(_) => { require("replacement receiver send", false) },
+        }
+        require_value("replacement receiver gets its own message", replacement.try_recv(), 91)
+        replacement.destroy()
+        channel.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("receiver destroy task spawn", false) },
+    }
+
+    require("receiver destroy scope join", scope.join() == 0)
+    require("destroy wakes receive after owner teardown", closed.get())
+}
+
+fn test_receiver_destroy_with_queued_recv() -> void {
+    let channel = Broadcast[i64].create(1)
+    let receiver = channel.subscribe()
+    let gate = channel.gate
+    channel.destroy()
+
+    let destroying = Completion.create()
+    defer destroying.destroy()
+    let queued = Completion.create()
+    defer queued.destroy()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+
+    // A single worker parks destroy first, then recv, while we hold the gate.
+    // The marker runs after both tasks have had a chance to reach the gate.
+    gate.lock()
+    match scope.spawn(move || {
+        destroying.complete()
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver destroy spawn", false) },
+    }
+    match destroying.wait_until(deadline) {
+        Ok(_) => {},
+        Err(_) => { require("last receiver destroy starts", false) },
+    }
+    match scope.spawn(move || {
+        match receiver.recv() {
+            Err(BroadcastErr.Closed) => {},
+            _ => { require("queued receive observes receiver destruction", false) },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver spawn", false) },
+    }
+    match scope.spawn(move || { queued.complete() }) {
+        Ok(_) => {},
+        Err(_) => { require("queued receiver marker spawn", false) },
+    }
+    match queued.wait_until(deadline) {
+        Ok(_) => {},
+        Err(_) => { require("destroy and receive queue behind the gate", false) },
+    }
+    gate.unlock()
+    require("queued receive scope join", scope.join() == 0)
+}
+
+fn test_overlapping_blocking_receives() -> void {
+    let channel = Broadcast[i64].create(2)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    let result = Mutex[i64].create(-1)
+    defer result.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        result.set(match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => -2,
+        })
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("first blocking receive spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("first blocking receive is registered", receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.Busy) => {},
+        _ => { require("second blocking receive reports Busy", false) },
+    }
+    match channel.send(17) {
+        Ok(_) => {},
+        Err(_) => { require("overlapping receive send", false) },
+    }
+    require("overlapping receive scope join", scope.join() == 0)
+    require("first blocking receive gets the message", result.get() == 17)
+    require("receive registration cleared after wake", !receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("subscription accepts another receive after wake", false) },
+    }
+}
+
+fn test_sticky_receive_cancellation() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        cancel_current()
+        match receiver.recv() {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("sticky cancellation interrupts recv", false) },
+        }
+        match receiver.recv_timeout(1000) {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("sticky cancellation interrupts recv_timeout", false) },
+        }
+        require("receive preserves sticky cancellation", is_canceled())
+        receiver.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("sticky cancellation task spawn", false) },
+    }
+    let _ = scope.join()
+    require("canceled task can destroy its receiver", channel.subscriber_count() == 0)
+}
+
+fn test_parked_receive_cancellation(timed: bool) -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        let result = if timed { receiver.recv_timeout(4000) } else { receiver.recv() }
+        match result {
+            Err(BroadcastErr.Canceled) => {},
+            _ => { require("scope cancellation interrupts parked receive", false) },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("parked cancellation receiver spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
+    require("receive registered before cancellation", receiver.is_waiting())
+    // Trigger the wake while this task holds the gate.
+    channel.gate.lock()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    scope.cancel()
+    channel.gate.unlock()
+    let joined = scope.join()
+    let hits = unsafe { keel_rt_audit_oom_hits() }
+    unsafe { keel_rt_audit_oom_disarm() }
+    require("parked receive scope was canceled", joined == -1)
+    require("receive reacquires without allocating shield scratch", hits == 0)
+    require("canceled receive clears its registration", !receiver.is_waiting())
+    match receiver.recv_timeout(0) {
+        Err(BroadcastErr.TimedOut) => {},
+        _ => { require("subscription accepts another receive after cancellation", false) },
+    }
+}
+
+fn test_owner_destroy_before_receiver() -> void {
+    let channel = Broadcast[i64].create(2)
+    let receiver = channel.subscribe()
+    match channel.send(88) {
+        Ok(_) => {},
+        Err(_) => { require("owner destroy send", false) },
+    }
+    channel.destroy()
+
+    require_value("receiver drains after owner destroy", receiver.try_recv(), 88)
+    match receiver.try_recv() {
+        Err(BroadcastErr.Closed) => {},
+        _ => { require("owner destroy closes stream", false) },
+    }
+    receiver.destroy()
+}
+
+fn test_close_wakes_after_drain() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+    let first = channel.subscribe()
+    let second = channel.subscribe()
+    let first_values = ChannelOf[i64].create(8)
+    defer first_values.destroy()
+    let second_values = ChannelOf[i64].create(8)
+    defer second_values.destroy()
+    let closed_count = Mutex[i64].create(0)
+    defer closed_count.destroy()
+
+    match channel.send(10) {
+        Ok(_) => {},
+        Err(_) => { require("close wake first buffered send", false) },
+    }
+    match channel.send(11) {
+        Ok(_) => {},
+        Err(_) => { require("close wake second buffered send", false) },
+    }
+    match channel.send(12) {
+        Ok(_) => {},
+        Err(_) => { require("close wake third buffered send", false) },
+    }
+
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    match scope.spawn(move || {
+        while true {
+            match first.recv() {
+                Ok(value) => {
+                    match first_values.send(value) {
+                        Ok(_) => {},
+                        Err(_) => {},
+                    }
+                },
+                Err(BroadcastErr.Closed) => {
+                    let _ = closed_count.update(|count| { return count + 1 })
+                    first.destroy()
+                    return
+                },
+                Err(_) => {},
+            }
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("close wake first spawn", false) },
+    }
+    match scope.spawn(move || {
+        while true {
+            match second.recv() {
+                Ok(value) => {
+                    match second_values.send(value) {
+                        Ok(_) => {},
+                        Err(_) => {},
+                    }
+                },
+                Err(BroadcastErr.Closed) => {
+                    let _ = closed_count.update(|count| { return count + 1 })
+                    second.destroy()
+                    return
+                },
+                Err(_) => {},
+            }
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("close wake second spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while channel.waiting_count() < 2 && monotonic_now_ns() < deadline {}
+    require("both receivers drained and parked", channel.waiting_count() == 2)
+    channel.close()
+    require("close wake scope join", scope.join() == 0)
+    require("both receivers observed close", closed_count.get() == 2)
+
+    let mut first_count = 0
+    while first_count < 3 {
+        match first_values.recv() {
+            Ok(value) => require("first receiver drains buffered", value == 10 + first_count),
+            Err(_) => { require("first receiver buffered count", false) },
+        }
+        first_count += 1
+    }
+    let mut second_count = 0
+    while second_count < 3 {
+        match second_values.recv() {
+            Ok(value) => require("second receiver drains buffered", value == 10 + second_count),
+            Err(_) => { require("second receiver buffered count", false) },
+        }
+        second_count += 1
+    }
+}
+
+fn test_concurrent_senders_and_receivers() -> void {
+    let channel = Broadcast[i64].create(512)
+    defer channel.destroy()
+    let first = channel.subscribe()
+    let second = channel.subscribe()
+    let first_values = ChannelOf[i64].create(256)
+    defer first_values.destroy()
+    let second_values = ChannelOf[i64].create(256)
+    defer second_values.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+
+    let manager = TaskMgr.isolated(4, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    match scope.spawn(move || {
+        let mut index = 0
+        while index < 100 {
+            match channel.send(100000 + index) {
+                Ok(_) => {},
+                Err(_) => { let _ = errors.update(|count| { return count + 1 }) },
+            }
+            index += 1
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("concurrent first sender spawn", false) },
+    }
+    match scope.spawn(move || {
+        let mut index = 0
+        while index < 100 {
+            match channel.send(200000 + index) {
+                Ok(_) => {},
+                Err(_) => { let _ = errors.update(|count| { return count + 100 }) },
+            }
+            index += 1
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("concurrent second sender spawn", false) },
+    }
+    match scope.spawn(move || {
+        let mut count = 0
+        while count < 200 {
+            match first.recv() {
+                Ok(value) => {
+                    match first_values.send(value) {
+                        Ok(_) => {},
+                        Err(_) => { let _ = errors.update(|total| { return total + 1000 }) },
+                    }
+                },
+                Err(_) => { let _ = errors.update(|total| { return total + 10000 }) },
+            }
+            count += 1
+        }
+        first.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("concurrent first receiver spawn", false) },
+    }
+    match scope.spawn(move || {
+        let mut count = 0
+        while count < 200 {
+            match second.recv() {
+                Ok(value) => {
+                    match second_values.send(value) {
+                        Ok(_) => {},
+                        Err(_) => { let _ = errors.update(|total| { return total + 2000 }) },
+                    }
+                },
+                Err(_) => { let _ = errors.update(|total| { return total + 20000 }) },
+            }
+            count += 1
+        }
+        second.destroy()
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("concurrent second receiver spawn", false) },
+    }
+
+    require("concurrent scope join", scope.join() == 0)
+    require("concurrent operations have no errors", errors.get() == 0)
+
+    let first_seen = Vec[i64].with_capacity(200)
+    defer first_seen.destroy()
+    let mut count = 0
+    while count < 200 {
+        match first_values.recv() {
+            Ok(value) => first_seen.push(value),
+            Err(_) => { require("first receiver produced 200 values", false) },
+        }
+        count += 1
+    }
+    let second_seen = Vec[i64].with_capacity(200)
+    defer second_seen.destroy()
+    count = 0
+    while count < 200 {
+        match second_values.recv() {
+            Ok(value) => second_seen.push(value),
+            Err(_) => { require("second receiver produced 200 values", false) },
+        }
+        count += 1
+    }
+
+    let mut first_last = 0
+    let mut second_sender_last = 0
+    let mut index = 0
+    while index < 200 {
+        let first_value = first_seen.index_get(index)
+        let second_value = second_seen.index_get(index)
+        require("subscribers observe the same FIFO", first_value == second_value)
+        if first_value >= 200000 {
+            require("second sender stays ordered", first_value > second_sender_last)
+            second_sender_last = first_value
+        } else {
+            require("first sender stays ordered", first_value > first_last)
+            first_last = first_value
+        }
+        index += 1
+    }
+}
+
+fn test_generic_payload() -> void {
+    let channel = Broadcast[String].create(2)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    match channel.send("alpha") {
+        Ok(_) => {},
+        Err(_) => { require("string payload first send", false) },
+    }
+    match channel.send("beta") {
+        Ok(_) => {},
+        Err(_) => { require("string payload second send", false) },
+    }
+    match receiver.try_recv() {
+        Ok(value) => require("string payload first value", value == "alpha"),
+        Err(_) => { require("string payload first value", false) },
+    }
+    match receiver.try_recv() {
+        Ok(value) => require("string payload second value", value == "beta"),
+        Err(_) => { require("string payload second value", false) },
+    }
+}
+
+fn main() -> i64 {
+    let domain = TestDomain.create(46)
+    defer domain.destroy()
+    test_capacity_and_wrap()
+    test_fifo_across_wrap()
+    test_lag_and_recovery()
+    test_subscribe_and_clone_tail()
+    test_close_drain_and_unsubscribe()
+    test_timeout_expiry_and_ready_winner()
+    test_timeout_wakeup()
+    test_receiver_close_wakes_wait()
+    test_receiver_destroy_wakes_wait()
+    test_receiver_destroy_with_queued_recv()
+    test_overlapping_blocking_receives()
+    test_parked_receive_cancellation(false)
+    test_parked_receive_cancellation(true)
+    test_sticky_receive_cancellation()
+    test_owner_destroy_before_receiver()
+    test_close_wakes_after_drain()
+    test_concurrent_senders_and_receivers()
+    test_generic_payload()
+    require("no live runtime resources", domain.audit())
+    println("DWU 046 broadcast PASS")
+    return 0
+}
