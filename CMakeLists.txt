@@ -1058,6 +1058,10 @@ keel_enable_warnings(keelc_llvm_perf_tests)
 keel_apply_rpath(keelc_llvm_perf_tests)
 add_test(NAME keelc_llvm_perf_tests COMMAND keelc_llvm_perf_tests)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/codegen/llvm_mvs_alias.hpp")
+    include(cmake/KeelRfc0013.cmake OPTIONAL)
+endif()
+
 if(KEEL_LEGACY_STAGE0)
     foreach(suite IN ITEMS tooling_ffi cgu_codegen llvm_perf)
         set(target keelc_${suite}_stage0_tests)

@@ -1,4 +1,5 @@
 #include "keel/codegen/llvm_backend.hpp"
+#include "llvm_mvs_alias.inc"
 #include "llvm_stackless.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/ephemeral_probe.hpp"
@@ -1816,6 +1817,7 @@ private:
                 auto* arr_ty = llvm::ArrayType::get(ptr_ty(), vt.method_fns.size());
                 auto* gv = new llvm::GlobalVariable(
                     *llvm_mod_, arr_ty, true, llvm::GlobalValue::ExternalLinkage, nullptr, vt.global_name);
+                mvs::mark_vtable_global_immutable(*gv);
                 gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
                 vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
                 continue;
@@ -1865,6 +1867,7 @@ private:
                                          : llvm::GlobalValue::InternalLinkage;
             auto* gv = new llvm::GlobalVariable(
                 *llvm_mod_, arr_ty, true, linkage, init, vt.global_name);
+            mvs::mark_vtable_global_immutable(*gv);
             if (sharded) gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
             vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
             std::vector<llvm::Function*> thunks;
@@ -2127,8 +2130,9 @@ private:
                             if (auto* source = constant_array(val)) {
                                 const auto& layout = llvm_mod_->getDataLayout();
                                 const auto align = layout.getABITypeAlign(ty);
-                                auto* copy = builder_.CreateMemCpy(slot, align, source, align,
-                                                                   intptr(layout.getTypeAllocSize(ty).getFixedValue()));
+                                auto* copy = mvs::emit_raw_byte_copy(builder_, slot, align.value(),
+                                    source, align.value(), intptr(layout.getTypeAllocSize(ty).getFixedValue()),
+                                    /*may_overlap=*/false);
                                 // KIR does not carry declaration mutability. The
                                 // emitted use graph proves whether storage is read-only.
                                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(slot))
@@ -2260,7 +2264,10 @@ private:
                         builder_.CreateCondBr(builder_.CreateICmpSGE(cur2, end_v), end_bb, increment_bb);
                         builder_.SetInsertPoint(increment_bb);
                     }
-                    builder_.CreateStore(builder_.CreateAdd(cur2, llvm::ConstantInt::get(i64_ty(), 1)), idx_slot);
+                    // Only the inclusive increment is guarded on this exact
+                    // value. KIR can write to the binding in the loop body.
+                    builder_.CreateStore(builder_.CreateAdd(cur2, builder_.getInt64(1), "",
+                        /*HasNUW=*/false, /*HasNSW=*/s.inclusive), idx_slot);
                     builder_.CreateBr(cond_bb);
 
                     builder_.SetInsertPoint(end_bb);
@@ -4204,7 +4211,10 @@ private:
                 llvm::Value* slot_ptr = builder_.CreateInBoundsGEP(
                     ptr_ty(), vtbl_ptr, llvm::ConstantInt::get(i64_ty(), e.method_index), "vslot_ptr");
                 auto* fn_ptr = builder_.CreateAlignedLoad(ptr_ty(), slot_ptr, natural_alignment(ptr_ty()), "vfn_ptr");
-                fn_ptr->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(ctx_, {}));
+                const auto* table = llvm::dyn_cast_if_present<llvm::GlobalVariable>(llvm::FindInsertedValue(fat, {1}));
+                const bool known_nonnull = table && table->isConstant() && table->hasDefinitiveInitializer() &&
+                    llvm::isa_and_nonnull<llvm::Function>(table->getInitializer()->getAggregateElement(e.method_index));
+                mvs::mark_dyn_vtable_slot_load(*fn_ptr, known_nonnull);
                 llvm::Type* ret_ty = llvm_type(expr.type);
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
@@ -4960,23 +4970,25 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                        llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
         if (opt == llvm::OptimizationLevel::O3) mpm.addPass(LoopCallInlineBudgetPass());
     });
-    pb.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& fpm,
-                                                llvm::OptimizationLevel opt) {
-        if (opt != llvm::OptimizationLevel::O3) return;
+    const bool run_scalar_contract_passes = opt_level != build::opt_min_size &&
+        (level == llvm::OptimizationLevel::O2 || level == llvm::OptimizationLevel::O3);
+    pb.registerScalarOptimizerLateEPCallback([run_scalar_contract_passes](llvm::FunctionPassManager& fpm,
+                                                                          llvm::OptimizationLevel) {
+        if (!run_scalar_contract_passes) return;
         fpm.addPass(ProveIntegerChecksPass());
         fpm.addPass(llvm::InstCombinePass());
         fpm.addPass(llvm::SimplifyCFGPass());
     });
-    pb.registerOptimizerEarlyEPCallback([](llvm::ModulePassManager& mpm,
-                                           llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
-        if (opt != llvm::OptimizationLevel::O3) return;
+    pb.registerOptimizerEarlyEPCallback([run_scalar_contract_passes](llvm::ModulePassManager& mpm,
+        llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
+        if (!run_scalar_contract_passes) return;
         // Hoist context lookups immediately after inlining and before loop
         // unswitching / integer-check proving, so hot loop bodies see the
         // cached binding rather than a repeated registry lookup.
         mpm.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::LoopSimplifyPass()));
         mpm.addPass(llvm::createModuleToFunctionPassAdaptor(HoistContextLookupPass()));
         mpm.addPass(SelectedAggregateCallPass());
-        mpm.addPass(llvm::DeadArgumentEliminationPass());
+        if (opt == llvm::OptimizationLevel::O3) mpm.addPass(llvm::DeadArgumentEliminationPass());
     });
     pb.registerVectorizerStartEPCallback([](llvm::FunctionPassManager& fpm, llvm::OptimizationLevel opt) {
         if (opt != llvm::OptimizationLevel::O3) return;
