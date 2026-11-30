@@ -3,14 +3,17 @@
 
 #include "keel/codegen/llvm_tv_and_lldb.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/Support/Alignment.h>
 #include <llvm/Support/LEB128.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Triple.h>
@@ -97,12 +100,6 @@ inline void append_lldb_v2_record(
     std::string_view selector,
     bool is_regex,
     const std::vector<uint8_t>& summary_prog) {
-    // Upstream LLDB Formatter Bytecode v2 wire framing (`FormatterBytecode.cpp`):
-    //   [u8 version = 0x02]
-    //   [uleb128 remaining_record_size]
-    //     [uleb128 selector_len][selector UTF-8 bytes]
-    //     [u8 flags (0x00 exact, 0x01 regex)]
-    //     [u8 sig_summary = 0x00][uleb128 prog_len][prog_bytes]
     std::vector<uint8_t> body;
     append_uleb(body, selector.size());
     body.insert(body.end(), selector.begin(), selector.end());
@@ -117,33 +114,13 @@ inline void append_lldb_v2_record(
 }
 
 inline std::vector<uint8_t> build_keel_lldb_formatters_v2_blob() {
-    // Stack-based bounded LLDB formatter bytecode opcodes (zero Python dependency, bounded steps):
-    //   0x01 dup, 0x10 select, 0x20 push_uint, 0x22 push_str, 0x50 get_member_by_offset, 0x60 return_str
     std::vector<uint8_t> blob;
-
-    // 1. `keel_str_t` / `String` (24B German String: byte 15 `< 0x40` -> inline SSO `0..len-1`; else view ptr/len)
-    append_lldb_v2_record(
-        blob, "keel_str_t", /*is_regex=*/false,
-        {0x20, 0x0f, 0x20, 0x40, 0x10, 0x60});
-    append_lldb_v2_record(
-        blob, "keel::String", /*is_regex=*/false,
-        {0x20, 0x0f, 0x20, 0x40, 0x10, 0x60});
-
-    // 2. `Slice[T]` / `mut [T]` (`{ ptr, i64 len }`)
-    append_lldb_v2_record(
-        blob, "^keel::Slice<.*>$", /*is_regex=*/true,
-        {0x20, 0x08, 0x50, 0x60});
-
-    // 3. `Option[T]` & `Result[T, E]` & `SlotMap[V]`
-    append_lldb_v2_record(
-        blob, "^keel::Option<.*>$", /*is_regex=*/true,
-        {0x20, 0x00, 0x50, 0x60});
-    append_lldb_v2_record(
-        blob, "^keel::Result<.*>$", /*is_regex=*/true,
-        {0x20, 0x00, 0x50, 0x60});
-    append_lldb_v2_record(
-        blob, "^keel::SlotMap<.*>$", /*is_regex=*/true,
-        {0x20, 0x00, 0x50, 0x60});
+    append_lldb_v2_record(blob, "keel_str_t", /*is_regex=*/false, {0x20, 0x0f, 0x20, 0x40, 0x10, 0x60});
+    append_lldb_v2_record(blob, "keel::String", /*is_regex=*/false, {0x20, 0x0f, 0x20, 0x40, 0x10, 0x60});
+    append_lldb_v2_record(blob, "^keel::Slice<.*>$", /*is_regex=*/true, {0x20, 0x08, 0x50, 0x60});
+    append_lldb_v2_record(blob, "^keel::Option<.*>$", /*is_regex=*/true, {0x20, 0x00, 0x50, 0x60});
+    append_lldb_v2_record(blob, "^keel::Result<.*>$", /*is_regex=*/true, {0x20, 0x00, 0x50, 0x60});
+    append_lldb_v2_record(blob, "^keel::SlotMap<.*>$", /*is_regex=*/true, {0x20, 0x00, 0x50, 0x60});
     return blob;
 }
 
@@ -174,8 +151,6 @@ inline llvm::GlobalVariable* emit_lldb_formatters_section_global(
 }
 
 inline std::string format_keel_german_string_preview(const keel_str_t& str, size_t max_chars) {
-    // Matches `include/keel/runtime/rt_types.h` & `src/runtime/rt_types_core.c`:
-    // Byte 15 (`u.sso.tag_len` / metadata[3]) < `KEEL_STR_TAG_STATIC` (0x40) => inline SSO string.
     uint8_t raw[sizeof(keel_str_t)];
     std::memcpy(raw, &str, sizeof(keel_str_t));
     const uint8_t meta_tag = raw[15];

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <algorithm>
 #include <functional>
@@ -65,8 +66,8 @@ template <typename Elem, typename Pred>
 
             std::vector<Elem> complement;
             complement.reserve(n - (end - start));
-            complement.insert(complement.end(), current.begin(), current.begin() + static_cast<ptrdiff_t>(start));
-            complement.insert(complement.end(), current.begin() + static_cast<ptrdiff_t>(end), current.end());
+            complement.insert(complement.end(), current.begin(), current.begin() + static_cast<std::ptrdiff_t>(start));
+            complement.insert(complement.end(), current.begin() + static_cast<std::ptrdiff_t>(end), current.end());
 
             if (!complement.empty() && is_interesting(complement)) {
                 current = std::move(complement);
@@ -102,13 +103,11 @@ template <typename Elem, typename Pred>
         return repro_predicate(cand);
     };
 
-    // Stage A: Module-Graph Delta Pass (never drop `is_entry_root`).
     auto surviving_mods = run_ddmin_chunks<ReduceModuleUnit>(
         workspace_units,
         eval_pred,
         [](const ReduceModuleUnit& u) { return u.is_entry_root; });
 
-    // Prune dangling `import` statements referencing removed modules.
     std::unordered_set<std::string> live_paths;
     for (const auto& m : surviving_mods) {
         live_paths.insert(m.module_path);
@@ -120,7 +119,6 @@ template <typename Elem, typename Pred>
             m.imports.end());
     }
 
-    // Stage B: Per-module Semantic HIR/KIR Item Pass + body stubbing (`{ trap("reduced") }`).
     for (size_t idx = 0; idx < surviving_mods.size(); ++idx) {
         auto candidate_items = surviving_mods[idx].semantic_items;
         auto shrunk_items = run_ddmin_chunks<std::string>(
@@ -132,7 +130,6 @@ template <typename Elem, typename Pred>
             });
         surviving_mods[idx].semantic_items = std::move(shrunk_items);
 
-        // Try replacing surviving non-minimal function bodies with `trap` stubs if failure persists.
         for (size_t item_i = 0; item_i < surviving_mods[idx].semantic_items.size(); ++item_i) {
             const std::string orig = surviving_mods[idx].semantic_items[item_i];
             const auto brace_pos = orig.find('{');
@@ -159,7 +156,6 @@ template <typename Elem, typename Pred>
     return stats;
 }
 
-// Stage C: Builds hermetic `llvm-reduce-23` invocation for instruction-level CGU minimization.
 [[nodiscard]] inline std::vector<std::string> build_llvm_reduce_23_args(
     std::string_view llvm_reduce_bin,
     std::string_view predicate_script,
@@ -189,7 +185,6 @@ struct FailureInspectionFrame {
     std::vector<DebugLocalVarSnapshot> locals{};
 };
 
-// Validates LLDB MCP bridge commands: strictly read-only inspection, blocking write/shell escapes (RFC-0017 §6.4).
 [[nodiscard]] inline bool is_allowed_readonly_lldb_mcp_command(std::string_view lldb_cmd) noexcept {
     while (!lldb_cmd.empty() && lldb_cmd.front() == ' ') {
         lldb_cmd.remove_prefix(1);
@@ -201,7 +196,6 @@ struct FailureInspectionFrame {
            lldb_cmd.starts_with("image lookup");
 }
 
-// Serializes `debug.inspect_failure` JSON while enforcing RFC-0006 `@sensitive` / `SecretBytes` redaction.
 [[nodiscard]] inline std::string render_sanitized_failure_inspection_json(
     std::string_view test_target,
     const FailureInspectionFrame& frame) {
