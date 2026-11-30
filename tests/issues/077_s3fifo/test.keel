@@ -1,8 +1,9 @@
 package issue_077_s3fifo_regression
 
 import std.cache.s3fifo.{CacheLoadErr, S3FifoCache}
+import std.collections.{HashKey, Vec}
 import std.sync.{Completion}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
 
 fn byte_weight(_key: i64, value: i64) -> u32 { return value as u32 }
 
@@ -142,4 +143,89 @@ test "an insertion weigher can inspect usage and rejects a nested flight wait" {
         assert_eq(observer.get_or_insert(2, 2), 2)
     })
     assert_eq(cache.get(1) orelse -1, 1)
+}
+
+pub struct CancelKey {
+    id: i64,
+    cancel_after: Option[Vec[i64]],
+}
+
+impl HashKey for CancelKey {
+    pub fn hash(self) -> i64 {
+        if let Some(remaining) = self.cancel_after {
+            let calls = remaining.index_get(0)
+            if calls > 0 {
+                let _ = remaining.set(0, calls - 1)
+                if calls == 1 { cancel_current() }
+            }
+        }
+        return self.id
+    }
+
+    pub fn equal(self, other: CancelKey) -> bool { return self.id == other.id }
+}
+
+fn assert_admission_result(result: Result[i64, CacheLoadErr], cancel_on_lookup: bool) -> void {
+    assert_msg(match result {
+        Ok(value) => !cancel_on_lookup && value == 3,
+        Err(CacheLoadErr.Canceled) => cancel_on_lookup,
+        _ => false,
+    }, "flight result must match the admission decision")
+}
+
+fn check_admission_cancellation(cancel_on_lookup: bool) -> void {
+    let remaining = Vec[i64].with_capacity(1)
+    defer remaining.destroy()
+    remaining.push(0)
+    let cache = S3FifoCache[CancelKey, i64].create(4, 1, |_key: CancelKey, value: i64| -> u32 {
+        return value as u32
+    })
+    defer cache.destroy()
+    let resident = CancelKey { id: 1, cancel_after: Some(remaining) }
+    let incoming = CancelKey { id: 2, cancel_after: None }
+    assert_eq(cache.get_or_insert(resident, 2), 2)
+
+    let started = Completion.create()
+    defer started.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let leader = tasks.spawn(move || {
+        assert_admission_result(cache.get_or_try_init(incoming, move || -> Result[i64, CacheLoadErr] {
+            started.complete()
+            await_signal(release)
+            // Eviction hashes the resident for lookup and again for removal.
+            // Only the leader touches the resident while the hook is armed.
+            let _ = remaining.set(0, if cancel_on_lookup { 1 } else { 2 })
+            return Ok(3)
+        }), cancel_on_lookup)
+        assert_msg(is_canceled(), "eviction did not trigger cancellation")
+    })
+    assert(match leader { Ok(_) => true, Err(_) => false })
+    await_signal(started)
+    let follower = tasks.spawn(move || {
+        assert_admission_result(cache.get_or_try_init(incoming, unexpected_loader), cancel_on_lookup)
+    })
+    assert(match follower { Ok(_) => true, Err(_) => false })
+    let until = deadline()
+    while cache.waiter_count(incoming) != 1 {
+        assert_msg(monotonic_now_ns() < until, "follower did not join")
+    }
+    release.complete()
+    assert_msg(tasks.join(deadline()), "flight did not wake its follower")
+
+    assert_eq(cache.get(resident) orelse -1, if cancel_on_lookup { 2 } else { -1 })
+    assert_eq(cache.get(incoming) orelse -1, if cancel_on_lookup { -1 } else { 3 })
+    let usage = cache.usage()
+    assert_eq(usage.entries, 1)
+    assert_eq(usage.bytes, if cancel_on_lookup { 2 } else { 3 })
+}
+
+test "cancellation before eviction preserves the resident and wakes the follower" {
+    check_admission_cancellation(true)
+}
+
+test "cancellation during committed eviction still admits the shared value" {
+    check_admission_cancellation(false)
 }
