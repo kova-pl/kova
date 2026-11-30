@@ -44,6 +44,7 @@ inline llvm::CallInst* emit_raw_byte_copy(
 #if __has_include("keel/codegen/llvm_mvs_alias.hpp")
 #include "keel/codegen/llvm_mvs_alias.hpp"
 
+#include <charconv>
 #include <sstream>
 #include <utility>
 
@@ -355,6 +356,7 @@ inline bool parse_kir_mvs_attr_line(
     //   ATTR fn <symbol> slice_ro <param_idx>
     //   ATTR fn <symbol> ret_unique [align <bytes>] [deref <bytes>]
     //   ATTR fn <symbol> pure_ro
+    // For parameter directives, the caller pre-sizes params to the declared parameter count.
     std::istringstream iss{std::string(line)};
     std::string kw_attr;
     std::string kw_fn;
@@ -367,14 +369,14 @@ inline bool parse_kir_mvs_attr_line(
         return false;
     }
 
-    auto& entry = out_contracts[fn_sym];
-    entry.symbol = fn_sym;
+    if (kind == "pure_ro" || kind == "ret_unique") {
+        auto& entry = out_contracts[fn_sym];
+        entry.symbol = fn_sym;
 
-    if (kind == "pure_ro") {
-        entry.is_pure = true;
-        return true;
-    }
-    if (kind == "ret_unique") {
+        if (kind == "pure_ro") {
+            entry.is_pure = true;
+            return true;
+        }
         entry.ret_contract = KirReturnContract::FreshUnique;
         std::string tok;
         while (iss >> tok) {
@@ -387,12 +389,18 @@ inline bool parse_kir_mvs_attr_line(
         return true;
     }
 
-    size_t param_idx = 0;
-    if (!(iss >> param_idx)) {
+    const auto it = out_contracts.find(fn_sym);
+    std::string index_token;
+    if (it == out_contracts.end() || !(iss >> index_token)) {
         return false;
     }
-    if (entry.params.size() <= param_idx) {
-        entry.params.resize(param_idx + 1);
+
+    size_t param_idx = 0;
+    const char* index_end = index_token.data() + index_token.size();
+    const auto [end, error] = std::from_chars(index_token.data(), index_end, param_idx);
+    auto& entry = it->second;
+    if (error != std::errc{} || end != index_end || param_idx >= entry.params.size()) {
+        return false;
     }
     auto& p = entry.params[param_idx];
     if (kind == "borrow_ro") {
@@ -406,6 +414,7 @@ inline bool parse_kir_mvs_attr_line(
     } else {
         return false;
     }
+    entry.symbol = fn_sym;
 
     std::string tok;
     while (iss >> tok) {

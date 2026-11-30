@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 
 #include "keel/codegen/llvm_backend.hpp"
@@ -405,6 +406,13 @@ void test_raw_byte_provenance_and_kir_attr_parser() {
 
     // KIR v2.1 `ATTR fn` parser check.
     std::unordered_map<std::string, FunctionContractDesc> parsed;
+    parsed["keel_fn_read"].params.resize(3);
+    const std::string max_index = std::to_string(std::numeric_limits<size_t>::max());
+    CHECK(!parse_kir_mvs_attr_line("ATTR fn keel_fn_read borrow_ro " + max_index, parsed));
+    CHECK(!parse_kir_mvs_attr_line("ATTR fn keel_fn_read borrow_ro 3", parsed));
+    CHECK(!parse_kir_mvs_attr_line("ATTR fn keel_fn_read borrow_ro -" + max_index, parsed));
+    CHECK(!parse_kir_mvs_attr_line("ATTR fn missing borrow_ro 0", parsed));
+    CHECK(parsed.size() == 1 && parsed.at("keel_fn_read").params.size() == 3);
     CHECK(parse_kir_mvs_attr_line("ATTR fn keel_fn_read borrow_ro 0 deref 24 align 8", parsed));
     CHECK(parse_kir_mvs_attr_line("ATTR fn keel_fn_read excl_mut 1 deref 8 align 8 packed", parsed));
     CHECK(parse_kir_mvs_attr_line("ATTR fn keel_fn_read ret_unique align 16 deref 32", parsed));
