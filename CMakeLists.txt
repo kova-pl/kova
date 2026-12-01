@@ -624,6 +624,11 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+# A removed source drops out of DEPENDS, so track changes to the list itself.
+set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
+list(JOIN _keel_std_sources "\n" _keel_std_source_list)
+file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
@@ -717,6 +722,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_bc04_compat_exe "${_keel_bc04_compat_root}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
         add_custom_command(
             OUTPUT "${_keel_bc04_compat_exe}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_keel_bc04_compat_root}/std"
             COMMAND "${CMAKE_COMMAND}" -E copy_directory
                     "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_bc04_compat_root}/std"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_seed_exe}"
@@ -724,7 +730,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                     -o "${_keel_bc04_compat_exe}" --self-link
                     "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            DEPENDS ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_compat_state_file}"
+            DEPENDS ${_keel_bootstrap_source_deps} "${_keel_compat_state_file}"
                     "${_keel_seed_exe}" "${_keel_backend_rsp}"
             VERBATIM
             COMMENT "Bridging the pre-BC-04 seed to explicit numeric conversions"
@@ -753,7 +759,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 ${_keel_stage1_bootstrap_flags}
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} ${_keel_std_sources} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Bootstrapping the self-hosted keelc from Stage-1 KIR seed"
     )
@@ -770,7 +776,7 @@ else()
                 # multi-config generators).
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} ${_keel_std_sources} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Bootstrapping the self-hosted keelc"
     )

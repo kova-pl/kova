@@ -13,16 +13,16 @@ import tempfile
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted keelc"
 
 
-def run(command: list[str], *, cwd: Path | None = None) -> str:
+def run(command: list[str], *, expect_failure: bool = False) -> str:
     result = subprocess.run(
         command,
-        cwd=cwd,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"command failed ({result.returncode}): {command!r}\n{result.stdout}")
+    if (result.returncode != 0) != expect_failure:
+        expected = "failure" if expect_failure else "success"
+        raise RuntimeError(f"expected {expected}, got exit code {result.returncode}: {command!r}\n{result.stdout}")
     return result.stdout
 
 
@@ -62,23 +62,29 @@ def main() -> None:
         configure.extend(f"-D{key}={value}" for key, value in cache_values.items() if value)
         run(configure)
 
-        first_build = run([args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"])
+        build_command = [args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"]
+        first_build = run(build_command)
         if BOOTSTRAP_MESSAGE not in first_build:
             raise AssertionError("cold build did not invoke the Stage-1 bootstrap command")
 
         vec = clone / "std/collections/vec.keel"
         with vec.open("a", encoding="utf-8") as source_file:
             source_file.write("\n// bootstrap dependency regression marker\n")
-        std_build = run([args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"])
+        std_build = run(build_command)
         if BOOTSTRAP_MESSAGE not in std_build:
             raise AssertionError("changing std/collections/vec.keel did not rebuild Stage-1")
 
         stage1_test = clone / "stage1/tests/native_spawn.keel"
         with stage1_test.open("a", encoding="utf-8") as source_file:
             source_file.write("\n// bootstrap test-source regression marker\n")
-        test_build = run([args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"])
+        test_build = run(build_command)
         if BOOTSTRAP_MESSAGE in test_build:
             raise AssertionError("changing stage1/tests unexpectedly rebuilt Stage-1")
+
+        vec.unlink()
+        deleted_build = run(build_command, expect_failure=True)
+        if "cannot resolve imported module `vec`" not in deleted_build:
+            raise AssertionError(f"deleting std/collections/vec.keel did not report the missing import\n{deleted_build}")
 
 
 if __name__ == "__main__":
