@@ -45,7 +45,7 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, el
     let tick: bool = str_eq(operation, "tick")
     let tick_ns: bool = str_eq(operation, "tick_ns")
     if !(recv || send || tick || tick_ns) {
-        report_error_at(st, pos, "E0101", "expected recv, send, tick, or canceled select arm")
+        report_error_at(st, pos, "E0101", "expected recv, send, tick, tick_ns, or canceled select arm")
         return ""
     }
     if !expect_kind(st, 40, "`(` after the select operation") { return "" }
@@ -89,7 +89,7 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, el
         }
     } else {
         if !is_integer_type(ty) {
-            report_error_at(st, operand_pos, "E0853", "select tick duration must be an integer")
+            report_error_at(st, operand_pos, "E0853", "select " ++ operation ++ " duration must be an integer")
         }
         let delay: String = temporary_value(st, ty, operand)
         let unsigned: bool = is_unsigned_type(ty)
@@ -181,6 +181,12 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let mut needs_status: bool = false
     let mut exits: bool = true
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let mut binder: i64 = -1
+        if peek_kind(st) == 1 && peek_kind_at(st, 1) == 61 {
+            binder = cur_pos(st)
+            advance(st)
+            advance(st)
+        }
         let arm_pos: i64 = cur_pos(st)
         let index: i64 = ivec_push(positions, arm_pos)
         advance(st)
@@ -195,9 +201,12 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
         let receive: bool = str_eq(token_text(st, arm_pos), "recv")
         let element: i64 = ivec_get(elements, index)
         if consume_kind(st, 124) {
-            let binder: i64 = cur_pos(st)
+            if binder >= 0 { report_error_at(st, cur_pos(st), "E0101", "duplicate receive binding") }
+            binder = cur_pos(st)
             let _name: bool = expect_kind(st, 1, "a receive binder")
             let _bar: bool = expect_kind(st, 124, "`|` after the receive binder")
+        }
+        if binder >= 0 {
             if !receive {
                 report_error_at(st, binder, "E0101", "only a recv arm can bind a value")
             } else if !str_eq(token_text(st, binder), "_") {
@@ -211,9 +220,10 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
         if receive && (element > 0 || !str_eq(init, "")) { needs_value = true }
         if element > 0 { needs_status = true }
         set_block_exit(st, false)
+        let old_handler = read_state_cell(st.select_handler)
         write_state_cell(st.select_handler, 1)
         parse_branch(st, arms)
-        write_state_cell(st.select_handler, 0)
+        write_state_cell(st.select_handler, old_handler)
         let _binding: i64 = svec_push(bindings, init)
         exits = exits && block_exits(st)
         flow_exit_bindings(st, base, cur_pos(st))
