@@ -1,70 +1,23 @@
-# Keel 架构演进提案（RFCs）目录与模块全景
+# Keel RFC 索引
 
-> **定位**：本目录存放面向 **Keel v1.0 生态扩展** 的模块化架构规范（Request for Comments）。
-> 所有提案均严守 **[Keel 设计总纲 (`docs/DESIGN_GOALS.md`)](../DESIGN_GOALS.md)** 与 **[Keel v1.0 世界分级模态 `MemManager` 内核规范 (`docs/design/v1-modal-kernel.md`)](../design/v1-modal-kernel.md)** 确立的五大第一性公理与 R1–R7 七条黄金法则——**绝不破坏无全局 GC 热路径、`.bmeta` 亚秒级 Early Cutoff、局部上下文可判定性以及 AI Agent 一等机器契约**。
->
-> **交付状态（RFC-0001 至 RFC-0008 全部 8 项已实装并通过 v1.0 门禁；RFC-0009 至 RFC-0011 为设计定稿待实装）**：
-> - **WebAssembly 与分块链（Implemented）**：**[RFC-0001](0001-wasm-backend-and-core-runtime.md)**（WASM 后端、`keel_rt_core`、2,754 B gz `rt_wasm_math.o` 与 WASI Preview 2）、**[RFC-0002](0002-deterministic-wasm-chunking.md)**（确定性静态分块、`pack-base` 与 SRI）以及 **[RFC-0007](0007-ai-guided-wasm-code-splitting.md)**（真实交互轨迹与带净收益门禁的 `--apply-plan` 源码改写）。
-> - **全栈 Debug / Perf / 线上观测（Implemented）**：**[RFC-0006](0006-agent-first-debug-perf-observability.md)**（`keelc build --timings` Chrome Trace、Crash Packet v2 离线符号化与独立 mTLS TLS 1.3 `keel-obsd` 集群守护进程）。
-> - **双端 UI 与独立视图后端（Implemented · CMake Opt-in `-DKEEL_ENABLE_UI_SIM=ON -DKEEL_ENABLE_VIEW_BACKEND=ON`）**：**[RFC-0003](0003-explicit-ui-model-and-agent-lints.md)**（`std/ui/`、规范化 `fmt`、5 项 `keelc lint` UI 门禁与 Stage-1 `@view fn` 派发）、**[RFC-0004](0004-agent-first-ui-architecture.md)**（无闭包 Solid 2.0 `SlotMap` 信号、7 个 `std/ui/base.keel` 无障碍控件、四级防重排管线与 `SimWindow`）、**[RFC-0005](0005-stateful-fast-refresh.md)**（`keelc dev` 三路径热刷、Path 0 免 LLVM 50 包 P50 `1.95 ms` 与 Redbox `--agent-stream` JSONL）以及 **[RFC-0008](0008-split-view-backend-ssr-and-native-shell.md)**（`ViewHIR v1`、`.kview` `KVW1` 校验、流式 SSR、`keel-ui-resume.mjs`、`Ed25519` `.kviewpkg` 沙箱及 macOS / Win32 / Linux GTK4 原生宿主）。非 UI 工程零编译与零体积税。
-> - **多盘低 IO 与跨沙箱缓存架构（Active Draft · Tracked by [Issue #68](https://github.com/jihuayu/keel/issues/68)）**：**[RFC-0009](0009-multi-zone-low-io-storage.md)**（四区目录路由 `workspace` / `scratch` / `hot_exec` / `cold_shared` × 四态物理存储 `virtual_ro_tree` / `loose_mmap` / `immutable_pack` `KPK1` / `stream_bundle`，覆盖慢盘零随机写、多客户端 NFS/SMB/WebDAV 无锁归档与多 Git Worktree / OverlayFS 零 Copy-Up 共享）。
-> - **Agent 双向闭环行为原语与「原生优先 + 三级自绘」全平台架构（Active Draft）**：**[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)**（`SelectorHandle` $O(1)$ 键值窄扇出、可寻址虚拟时钟 `UiClock`、`HumanFocus`/`AgentFocus` 非抢占双焦点、五大 `std.ui.behaviors` 状态机、`KVW1` `AGNT` 描述段、`AgentPolicy` 双盲防猜解以及跨全端 `snapshot`·`query`·`act`、`undo_source` 与 `keelc ui verify` 闭环）与 **[RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md)**（对齐 NSH 与 Expo Exact：`Author > Platform > CSS Default` 零破绽原生组件优先、引擎线程一次系统排版、`Canvas`·`Shader`·`GpuView` 三级按需自绘、`Hatch` 公开 API 舱口、后台免抢焦点验证与 Tier 0 `Web/macOS/Win` $\to$ Tier 1 `Linux/Android/iOS` 全平台宿主）。
+五仓拆分后，[`keel`](../../README.md) 维护核心编译器、标准库、运行时、WASM 工具链和观测服务。[`keel-script`](https://github.com/jihuayu/keel-script) 维护脚本运行时，[`keel-data`](https://github.com/jihuayu/keel-data) 维护数据库、缓存和消息客户端，[`keel-ui`](https://github.com/jihuayu/keel-ui) 维护 UI、View 后端和预览工具，[`keel-text`](https://github.com/jihuayu/keel-text) 是基于 UI 和数据仓的独立写作应用。RFC 编号按仓库解读，例如下表的 RFC-0009 是核心缓存提案，`keel-script` 的同号 RFC 描述脚本运行时。
 
----
+核心仓提交 `43380b1c` 移除了可选 UI 构建目标和 `KEEL_ENABLE_UI_SIM`、`KEEL_ENABLE_VIEW_BACKEND` 开关。表中的「迁至 `keel-ui`」指独立仓中有对应实现。「核心归档，`keel-ui` 部分落地」指扩展提案曾依赖的可选栈已从核心退役，独立仓已实现表中列出的部分。`keel-ui` 当前源码以 `kovar-ui` 为工具名。
 
-## 一、架构演进提案矩阵
+## RFC 矩阵
 
-| RFC 编号 | 标题 | 归属子系统 / 模块 | 当前状态 | 前置依赖与关联规范 |
-| :--- | :--- | :--- | :--- | :--- |
-| **[RFC-0001](0001-wasm-backend-and-core-runtime.md)** | WebAssembly 目标后端（`wasm32`/`wasm64`）、无 OS 核心运行时与跨模块 Stackless ABI | `keel_codegen` · `stage1` · `keel_rt_core` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) P0/P1 · [`coro-memory-tiers.md`](../design/coro-memory-tiers.md) |
-| **[RFC-0002](0002-deterministic-wasm-chunking.md)** | 确定性可复用 WASM 分块打包、泛型单态化归属与零级联失效流式加载协议 | `keel_build` · `lldWasm` · `bmeta` · Loader | **Implemented**（已实装） | RFC-0001 · [`keel_v0.1_build_spec.md`](../keel_v0.1_build_spec.md) · Issue #63 |
-| **[RFC-0003](0003-explicit-ui-model-and-agent-lints.md)** | 面向 AI Agent 编写与人类审阅的零新语法显式视图模型、跨平台属性契约与静态整洁度门禁 | `std/ui` · `stage1/fmt` · `lint` · `sema_json` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) 公理 1 · [`keel_v0.1_grammar.md`](../keel_v0.1_grammar.md) |
-| **[RFC-0004](0004-agent-first-ui-architecture.md)** | 基于模态 `MemManager` 的无闭包 Solid 2.0 信号内核、四级防重排重绘管线与 Headless Trace 仿真 | `ui.reactive` · `ui.pipeline` · `ui.base` · `ui.sim` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) R1–R7 · RFC-0003 · RFC-0008 |
-| **[RFC-0005](0005-stateful-fast-refresh.md)** | 三路径亚百毫秒级保状态快速刷新（含免 LLVM 亚毫秒视图热刷）与 `isolate` 崩溃自愈协议 | `keel_driver` · `view_backend` · `std.meta` · Dev Host | **Implemented**（已实装） | RFC-0002 · RFC-0004 · RFC-0008 · Issue #63 |
-| **[RFC-0006](0006-agent-first-debug-perf-observability.md)** | 面向 AI Agent 的全栈 Debug、Perf 与线上动态交互观测架构 | `stage1` · `keel_codegen` · `keel_driver` · `keel_rt` · `keel-obsd` | **Implemented**（已实装） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) · [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) R1–R7 · [`keel_v0.1_compiler_abi_spec.md`](../keel_v0.1_compiler_abi_spec.md) |
-| **[RFC-0007](0007-ai-guided-wasm-code-splitting.md)** | 基于真实交互轨迹的 AI 辅助 WASM 分块与源码改写 | `stage1` · `keel_codegen` · `keel_driver` · WASM loader | **Implemented**（已实装） | RFC-0002 |
-| **[RFC-0008](0008-split-view-backend-ssr-and-native-shell.md)** | 同构 `Typed HIR` 双轨分流、独立视图后端（流式 SSR HTML 与本机原生控件 `.kview`）及模态沙箱 | `stage1/view_backend` · `keel_rt` · `ui.host_*` | **Implemented**（已实装） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) P0 · RFC-0002 · RFC-0003 · RFC-0004 |
-| **[RFC-0009](0009-multi-zone-low-io-storage.md)** | Debug 多盘四区目录路由与四态物理存储引擎（`loose_mmap` / `immutable_pack` / `stream_bundle` / `virtual_ro_tree`） | `keel_build` · `keel_driver` · `stage1` · `keel_codegen` | **Active Draft**（待实装 · [Issue #68](https://github.com/jihuayu/keel/issues/68)） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) §一.2 · [`keel_v0.1_build_spec.md`](../keel_v0.1_build_spec.md) · Issue #60 · Issue #63 · RFC-0006 |
-| **[RFC-0010](0010-agent-ui-behaviors-and-bridge.md)** | 面向 Agent 双向闭环的无头行为原语、编译期 `AgentSchema`、可寻址时钟验证与跨端语义桥规范 | `std/ui` · `stage1/view_backend` · `lint` · `ui.sim` · `ui.agent` | **Active Draft**（待实装） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) §一.3 · RFC-0003 · RFC-0004 · RFC-0005 · RFC-0006 · RFC-0008 |
-| **[RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md)** | 对齐 NSH 与 Expo Exact 的「原生优先 + 三级渐进自绘」全平台架构（Tier 0/Tier 1）规范 | `ui_host` · `std/ui` · `stage1` · `keel_driver` | **Active Draft**（待实装） | RFC-0003 · RFC-0004 · RFC-0005 · RFC-0008 · RFC-0010 |
+| RFC | 主题 | 当前状态 | 源码与构建证据 |
+| :--- | :--- | :--- | :--- |
+| [RFC-0001](0001-wasm-backend-and-core-runtime.md) | WebAssembly 后端、核心运行时和 Stackless ABI | **核心已实现** | `keel_codegen`、`keel_rt_core`、`keel_rt_wasm` 及 CTest 的 `wasm32`、`wasm64`、WASI Preview 2 和 Stackless 协程测试。另见[模态内核规范](../design/v1-modal-kernel.md)和[协程内存分级](../design/coro-memory-tiers.md)。 |
+| [RFC-0002](0002-deterministic-wasm-chunking.md) | 确定性 WASM 分块、CAS 复用和加载 | **核心已实现** | `keelc wasm pack-base`、`std/wasm/loader` 和 `keelc_wasm_layered_node_tests`。另见[构建规范](../keel_v0.1_build_spec.md)。 |
+| [RFC-0003](0003-explicit-ui-model-and-agent-lints.md) | 显式视图模型与 UI 格式化和 lint | **迁至 `keel-ui`** | 独立仓 `x/ui` 中的视图和属性类型，以及 `tools/kovar_ui` 中的 `ui_fmt`、`ui_lint` 和 `kovar_ui_fmt_lint_tests`。 |
+| [RFC-0004](0004-agent-first-ui-architecture.md) | UI 信号、渲染管线和无头仿真 | **迁至 `keel-ui`** | 独立仓 `x/ui/reactive.kova`、`src/ui/layout_pipeline.cpp`、`kovar_ui_sim` 和 `kovar_ui_sim_pipeline_tests`。 |
+| [RFC-0005](0005-stateful-fast-refresh.md) | 保状态快速刷新与开发宿主 | **迁至 `keel-ui`** | 独立仓 `kovar-ui dev`、`kovar_dev` 和快速刷新、开发守护进程及 Redbox 测试。 |
+| [RFC-0006](0006-agent-first-debug-perf-observability.md) | 调试、性能分析与线上观测 | **核心已实现** | `keelc build --timings`、Crash Packet 解码、`keel_obs`、独立的 `keel-obsd` 和 mTLS 测试。另见[设计总纲](../DESIGN_GOALS.md)和[编译器 ABI 规范](../keel_v0.1_compiler_abi_spec.md)。 |
+| [RFC-0007](0007-ai-guided-wasm-code-splitting.md) | 基于交互轨迹的 WASM 分块与源码改写 | **核心已实现** | `--wasm-trace`、`--apply-plan`、`std/wasm/loader/keel-trace-recorder.mjs` 和 `keelc_wasm_ai_split_e2e_tests`。 |
+| [RFC-0008](0008-split-view-backend-ssr-and-native-shell.md) | ViewHIR、流式 SSR、KView 运行时和原生宿主 | **迁至 `keel-ui`** | 独立仓 `kovar_view_backend`、`kovar_kview_rt`、Web resume loader、SSR 测试和桌面宿主目标。 |
+| [RFC-0009](0009-multi-zone-low-io-storage.md) | 四区目录路由和四态物理存储 | **核心草案** | 构建器已有 CAS。四区路由及 `KPK1` 等存储格式仍是提案，跟踪编号见 RFC 正文。 |
+| [RFC-0010](0010-agent-ui-behaviors-and-bridge.md) | Agent UI 行为原语、`AgentSchema` 和语义桥 | **核心归档，`keel-ui` 部分落地** | 独立仓有 `x/ui/behaviors`、`AgentSchema`、`KVW1` 的 `AGNT` 段、Agent bridge 测试和 `kovar-ui verify`。原提案保留完整跨端语义与验收目标。 |
+| [RFC-0011](0011-native-first-all-platform-hosts-and-self-drawing.md) | 原生优先宿主和 `Canvas`、`Shader`、`GpuView` 自绘 | **核心归档，`keel-ui` 部分落地** | 独立仓有三级自绘源码与测试，以及桌面、Android 和 iOS 宿主目标。各端的原生构建和行为覆盖取决于宿主配置与实测记录。 |
 
----
-
-## 二、模块依赖拓扑与架构分层
-
-```mermaid
-flowchart LR
-    V1["v1.0 模态内核<br/>(Stage-1 Typed HIR + 24B German String)"] --> RFC1["RFC-0001 [Implemented]<br/>WASM 后端 + keel_rt_core<br/>+ 跨包 Stackless ABI"]
-    RFC1 --> RFC2["RFC-0002 [Implemented]<br/>确定性可复用 WASM 分块<br/>(CAS 复用 + pack-base + SRI)"]
-    RFC2 --> RFC7["RFC-0007 [Implemented]<br/>真实交互轨迹 + AI 辅助分块<br/>(--apply-plan + 净收益门禁)"]
-    V1 --> RFC6["RFC-0006 [Implemented]<br/>Agent-First Debug/Perf<br/>+ --timings + mTLS keel-obsd"]
-    RFC6 --> RFC9["RFC-0009 [Active Draft]<br/>四区多盘路由 + 四态存储<br/>(KPK1 零拷贝 + 无锁流整包)"]
-
-    subgraph UI["原生优先全平台 UI 与 Agent 双向闭环主线（零新语法 · Opt-in 独立模块）"]
-        RFC3["RFC-0003 [Implemented]<br/>std/ui + 规范化 fmt<br/>+ 5 项 UI Lint 门禁"]
-        RFC8["RFC-0008 [Implemented]<br/>ViewHIR v1 + .kview KVW1<br/>(流式 SSR + 视图字节码/沙箱)"]
-        RFC4["RFC-0004 [Implemented]<br/>SlotMap 无闭包 Solid 2.0 信号<br/>+ 四级防重排管线 + SimWindow"]
-        RFC5["RFC-0005 [Implemented]<br/>keelc dev 三路径保状态热刷<br/>(Path 0 P50 1.95ms + Redbox)"]
-        RFC10["RFC-0010 [Active Draft]<br/>std.ui.behaviors + UiClock<br/>+ KVW1 AGNT + 跨端语义桥"]
-        RFC11["RFC-0011 [Active Draft]<br/>原生组件优先 Tier 0/1 宿主<br/>+ Canvas/Shader/GpuView 自绘"]
-    end
-
-    V1 -->|"共享同一套 Typed HIR 与 .bmeta"| RFC3
-    V1 -->|"按 @view 出口分轨"| RFC8
-    RFC3 --> RFC8
-    RFC3 --> RFC4
-    RFC8 --> RFC4
-    RFC2 -->|"Web 按需恢复与分块热刷"| RFC8
-    RFC2 --> RFC5
-    RFC4 --> RFC5
-    RFC8 -->|"Path 0 免 LLVM 热刷"| RFC5
-    RFC3 & RFC4 & RFC8 --> RFC10
-    RFC6 -.->|"@sensitive 双盲 + 本地 MCP"| RFC10
-    RFC5 -.->|"Path 0 热替 AGNT 与 GPU 场景"| RFC10
-    RFC4 & RFC8 & RFC10 -->|"MountBatch v2 + 无头状态机 + AI 协同层"| RFC11
-```
-
-1. **核心与 WASM / 观测 / 存储底座（v1.0 内核 + RFC-0001 / 0002 / 0006 / 0007 / 0009）**：
-   - 世界分级模态 `MemManager` 内核、24B German `String` 统一值 ABI、裁剪微核 WASM（`keel_rt_core + std_core` L0 **`7,544 B` gz** `<= 8 KB` 预算）与 `pack-base` + SRI、Agent-First Debug/Perf/线上观测与 mTLS `keel-obsd`、带首载净收益门禁的 AI WASM `--apply-plan` 分块改写（真实冷包首载 gzip **-51.4%**），以及面向异构磁盘与多 Worktree / OverlayFS 并发沙箱的四区四态缓存架构（RFC-0009）。
-2. **原生优先全平台 UI 与 Agent 双向闭环主线（RFC-0003 / 0004 / 0005 / 0008 已实装 + RFC-0010 / 0011 待实装，Opt-in 按需启用）**：
-   - 零新语法显式视图模型与 `keelc lint` 门禁、无闭包 `SlotMap` Solid 2.0 信号与 `SimWindow`（10k 节点绘制 **`0.042 µs`**、布局 **`0.875 µs`**）、`ViewHIR v1` 流式 SSR（1,000 节点 **`31.17 µs` 无键 / `45.83 µs` 有键，0 堆分配**）+ `keel-ui-resume.mjs`（**`3,463 B` gz**）+ Ed25519 `.kviewpkg` 沙箱、`keelc dev` Path 0 免 LLVM 热刷（50 包 **P50 `1.95 ms` / P95 `2.17 ms`**），以及面向 Agent 构建/自检与运行态人机共居的无头行为原语库、编译期 `AgentSchema` 语义桥（RFC-0010）与对齐 NSH 与 Expo Exact 覆盖 Tier 0（Web DOM/SSR / macOS `AppKit` / Windows `Win32+D2D+DComp`）至 Tier 1（Linux `GTK4` / Android 原生视图 / iOS `UIKit`）的原生优先宿主与 `Canvas`·`Shader`·`GpuView` 三级自绘体系（RFC-0011）。
+核心功能的目标及测试注册见[核心 CMake 配置](../../CMakeLists.txt)。UI 的命令、平台选项和验收流程见[独立 UI 仓文档](https://github.com/jihuayu/keel-ui)。各 RFC 中的历史命令、基准和验收记录对应当时的版本。
