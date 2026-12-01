@@ -3,8 +3,8 @@
 # Extracts bootstrap/stage1_seed.kir from a verified Stage-2 == Stage-3 fixed point,
 # and publishes it with its manifest after isolated Stage-0-free validation.
 
-# Also sourced by update_bootstrap_seed.sh. With only the directory argument,
-# recover any interrupted publication before either script uses the active seed.
+# Recover any interrupted publication before using the active seed. A command
+# after -- runs with the publication lock held.
 seed_publication() {
     python3 - "$@" <<'PY'
 import fcntl
@@ -58,6 +58,9 @@ lock = os.open(bootstrap, os.O_RDONLY)
 try:
     fcntl.flock(lock, fcntl.LOCK_EX)
     recover()
+    if sys.argv[2:3] == ["--"]:
+        os.set_inheritable(lock, True)
+        os.execvp(sys.argv[3], sys.argv[3:])
     if len(sys.argv) > 2:
         source, version, commit = sys.argv[2:]
         try:

@@ -3,9 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
+source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
+
+# Bash holds this lock across CMake and both self-builds.
+exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
 echo "[1/5] Build public keelc (Stage-1)"
-cmake --build "$BUILD_DIR" --target keelc
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc
 cmp "$BUILD_DIR/keelc" "$BUILD_DIR/keelc-stage1"
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
