@@ -139,7 +139,7 @@ pub fn clamp_i64(value: i64, lower: i64, upper: i64) -> i64 {
 
 @pure @no_alloc
 fn unsigned_magnitude(value: i64) -> u64 {
-    return if value < 0 { (-(value + 1)) as u64 + 1 } else { value as u64 }
+    return if value < 0 { builtin.bitcast[u64](-(value + 1)) + 1 } else { builtin.bitcast[u64](value) }
 }
 
 // An unsigned result represents gcd(i64.MIN, 0) exactly.
@@ -173,10 +173,10 @@ fn decimal_byte(s: String, i: i64) -> i64 {
 }
 
 fn decimal_narrow(value: i128, scale: i64) -> Result[Decimal, MathErr] {
-    if value < (-(9223372036854775807 as i128) - 1) || value > (9223372036854775807 as i128) {
+    if value < (-builtin.to[i128](9223372036854775807) - 1) || value > builtin.to[i128](9223372036854775807) {
         return Err(MathErr.Overflow)
     }
-    return Ok(Decimal { scaled: value as i64, scale: scale })
+    return Ok(Decimal { scaled: builtin.truncate[i64](value), scale: scale })
 }
 
 fn decimal_rescale(value: i64, places: i64) -> Result[i128, MathErr] {
@@ -188,7 +188,7 @@ fn decimal_rescale(value: i64, places: i64) -> Result[i128, MathErr] {
     if places > 19 {
         return Err(MathErr.Overflow)
     }
-    let mut scaled = value as i128
+    let mut scaled = builtin.to[i128](value)
     let mut i = 0
     while i < places {
         // An i64 coefficient times 10^19 still fits in i128.
@@ -209,7 +209,7 @@ impl Decimal {
         let start = i
         let mut fraction_start = -1
         let mut value: i128 = 0
-        let limit = if negative { (9223372036854775807 as i128) + 1 } else { 9223372036854775807 as i128 }
+        let limit = if negative { builtin.to[i128](9223372036854775807) + 1 } else { builtin.to[i128](9223372036854775807) }
         while i < len {
             let ch = decimal_byte(s, i)
             if ch == 46 && fraction_start == -1 && i > start {
@@ -219,7 +219,7 @@ impl Decimal {
                     return Err(MathErr.InvalidDecimal)
                 }
                 // The previous digit left value bounded by the i64 magnitude.
-                value = value.wrapping_mul(10) + (ch - 48) as i128
+                value = value.wrapping_mul(10) + builtin.to[i128](ch - 48)
                 if value > limit {
                     return Err(MathErr.Overflow)
                 }
@@ -259,7 +259,7 @@ impl Decimal {
             return Err(MathErr.Overflow)
         }
         // The product of two i64 coefficients fits in i128.
-        let product = (self.scaled as i128).wrapping_mul(other.scaled as i128)
+        let product = builtin.to[i128](self.scaled).wrapping_mul(builtin.to[i128](other.scaled))
         return decimal_narrow(product, self.scale + other.scale)
     }
 
@@ -308,7 +308,7 @@ fn chacha_lane(a: u32, b: u32, c: u32, d: u32) -> ChaChaLane {
 }
 
 fn chacha_rotl(word: u32, bits: u32) -> u32 {
-    return (word << bits) | (word >> ((32 as u32) - bits))
+    return (word << bits) | (word >> (builtin.truncate[u32](32) - bits))
 }
 
 fn chacha_quarter(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> ChaChaLane {
@@ -347,10 +347,10 @@ fn chacha_double_round(block: ChaChaBlock) -> ChaChaBlock {
 
 fn chacha_output_lane(queue: VecDeque, initial: ChaChaLane, output: ChaChaLane) -> void {
     let mut pending = queue
-    pending.push_back(initial.a.wrapping_add(output.a) as i64)
-    pending.push_back(initial.b.wrapping_add(output.b) as i64)
-    pending.push_back(initial.c.wrapping_add(output.c) as i64)
-    pending.push_back(initial.d.wrapping_add(output.d) as i64)
+    pending.push_back(builtin.to[i64](initial.a.wrapping_add(output.a)))
+    pending.push_back(builtin.to[i64](initial.b.wrapping_add(output.b)))
+    pending.push_back(builtin.to[i64](initial.c.wrapping_add(output.c)))
+    pending.push_back(builtin.to[i64](initial.d.wrapping_add(output.d)))
 }
 
 // ChaCha with four double rounds, a 64-bit block counter and a zero nonce.
@@ -376,12 +376,12 @@ impl ChaCha8 {
     fn refill(self) -> void {
         // The counter is the last word in the deque, after the output words.
         let mut pending = self.pending
-        let counter = (pending.pop_front() orelse 0) as u64
+        let counter = builtin.bitcast[u64](pending.pop_front() orelse 0)
         let initial = ChaChaBlock {
             row0: chacha_lane(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574),
             row1: self.key_low,
             row2: self.key_high,
-            row3: chacha_lane(counter as u32, (counter >> 32) as u32, 0, 0),
+            row3: chacha_lane(builtin.truncate[u32](counter), builtin.truncate[u32](counter >> 32), 0, 0),
         }
         let mut output = initial
         let mut round = 0
@@ -393,7 +393,7 @@ impl ChaCha8 {
         chacha_output_lane(pending, initial.row1, output.row1)
         chacha_output_lane(pending, initial.row2, output.row2)
         chacha_output_lane(pending, initial.row3, output.row3)
-        pending.push_back(counter.wrapping_add(1) as i64)
+        pending.push_back(builtin.bitcast[i64](counter.wrapping_add(1)))
     }
 
     pub fn next_u32(mut self) -> u32 {
@@ -401,12 +401,12 @@ impl ChaCha8 {
         if pending.len() == 1 {
             self.refill()
         }
-        return (pending.pop_front() orelse 0) as u32
+        return builtin.truncate[u32](pending.pop_front() orelse 0)
     }
 
     pub fn next_u64(mut self) -> u64 {
-        let low = self.next_u32() as u64
-        let high = self.next_u32() as u64
+        let low = builtin.to[u64](self.next_u32())
+        let high = builtin.to[u64](self.next_u32())
         return low | (high << 32)
     }
 
@@ -414,14 +414,14 @@ impl ChaCha8 {
     // the stream. Rejection sampling removes modulo bias.
     pub fn next_range(mut self, bound: i64) -> i64 {
         assert_eq(if bound > 0 { 1 } else { 0 }, 1)
-        let n = bound as u64
+        let n = builtin.bitcast[u64](bound)
         let zero: u64 = 0
         let threshold = zero.wrapping_sub(n) % n
         let mut value = self.next_u64()
         while value < threshold {
             value = self.next_u64()
         }
-        return (value % n) as i64
+        return builtin.bitcast[i64](value % n)
     }
 
     pub fn destroy(self) -> void {
