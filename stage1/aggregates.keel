@@ -10,6 +10,174 @@ import kinds
 import hir_frontend
 import std.collections
 
+// Keep discovery metadata on ordinary functions. All other prefixes continue
+// through the existing annotation validator during the dual-syntax transition.
+fn discovery_annotation(name: String) -> bool {
+    return name == "test" || name == "fuzz" || name == "bench"
+}
+
+fn discovery_annotation_targets(name: String) -> String {
+    return if discovery_annotation(name) { "|fn|" } else { annotation_targets(name) }
+}
+
+fn has_discovery_prefix(st: CompilerState) -> bool {
+    let mut pos = cur_pos(st)
+    if token_text(st, pos) == "pub" { pos += 1 }
+    while ivec_get(st.tok_kinds, pos) == 64 {
+        if discovery_annotation(token_text(st, pos + 1)) { return true }
+        pos += 2
+        while ivec_get(st.tok_kinds, pos) == 46 { pos += 2 }
+        if ivec_get(st.tok_kinds, pos) == 40 {
+            let mut depth = 1
+            pos += 1
+            while depth > 0 && ivec_get(st.tok_kinds, pos) != 0 {
+                if ivec_get(st.tok_kinds, pos) == 40 { depth += 1 }
+                if ivec_get(st.tok_kinds, pos) == 41 { depth -= 1 }
+                pos += 1
+            }
+        }
+        if token_text(st, pos) == "pub" { pos += 1 }
+    }
+    return false
+}
+
+fn validate_discovery_annotation(st: CompilerState, records: i64, index: i64, entry: i64) {
+    let mut i = 0
+    while i < index {
+        if discovery_annotation(annotation_name(ivec_get(records, i))) {
+            report_error_at(st, ivec_get(entry, 0), "E0802", "duplicate or conflicting test discovery annotations")
+        }
+        i += 1
+    }
+    let start = ivec_get(entry, 1)
+    let end = ivec_get(entry, 2)
+    if start < end && ivec_get(st.tok_kinds, start) != 3 &&
+        !(ivec_get(st.tok_kinds, start) == 1 && ivec_get(st.tok_kinds, start + 1) == 58) {
+        report_error_at(st, start, "E0803", "expected an optional quoted display name or named discovery options")
+    }
+    if start + 1 < end && ivec_get(st.tok_kinds, start) == 3 && ivec_get(st.tok_kinds, start + 1) != 44 {
+        report_error_at(st, start + 1, "E0803", "expected `,` after the discovery display name")
+    }
+}
+
+fn parse_declaration_annotations(st: CompilerState, host: String) -> i64 {
+    if !has_discovery_prefix(st) { return parse_annotation_prefix(st, host) }
+    return parse_discovery_prefix(st, host)
+}
+
+fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
+    let mut flags: i64 = 0
+    if consume_kw(st, "pub") { flags = 16 }
+    if peek_kind(st) != 64 { return flags }
+    let records: i64 = ivec_new()
+    while consume_kind(st, 64) {
+        let entry: i64 = read_annotation(st)
+        if entry == 0 { return -1 }
+        let _entry: i64 = ivec_push(records, entry)
+        if consume_kw(st, "pub") { flags = add_decl_flag(flags, 16) }
+    }
+
+    let subject: i64 = cur_pos(st)
+    let mut target: String = host
+    if str_eq(host, "") { target = declaration_target(st) }
+    if annotations_at(st, subject) == 0 {
+        let index: i64 = ivec_new()
+        let _subject: i64 = ivec_push(index, subject)
+        let _records: i64 = ivec_push(index, records)
+        let _index: i64 = ivec_push(st.annotations, index)
+    }
+
+    let before: i64 = error_count(st)
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = annotation_name(entry)
+        let targets: String = discovery_annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
+            str_eq(annotation_import_package(st, name, pos), "") {
+            report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+
+    i = 0
+    let mut active: bool = true
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        if str_eq(annotation_name(entry), "cfg") {
+            active = cfg_matches(st, entry) && active
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+    if !active { return add_decl_flag(flags, 512) }
+
+    i = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = annotation_name(entry)
+        let targets: String = discovery_annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+            let imported = annotation_import_package(st, name, pos)
+            if read_state_cell(st.annotation_name_pass) == 0 {
+                validate_schema_application(st, records, i, subject, target, imported)
+            }
+            i += 1
+            continue
+        }
+        if discovery_annotation(name) {
+            validate_discovery_annotation(st, records, i, entry)
+            i += 1
+            continue
+        }
+        let intrinsic: i64 = annotation_flag(name)
+        if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
+        if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
+        if str_eq(name, "context_value") {
+            report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
+        } else if str_eq(name, "value") {
+            report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
+        } else if str_eq(name, "may_suspend") {
+            report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+        } else if str_eq(targets, "") {
+            // Qualified markers in metadata describe a declaration already
+            // checked by its producer. Its schema need not be imported here.
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
+            if read_state_cell(st.annotation_name_pass) == 0 && !metadata_marker {
+                validate_schema_application(st, records, i, subject, target, "")
+            }
+        } else if annotation_conflict(st, records, i, name) {
+            report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" ++ name ++ "`")
+        } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
+            report_error_at(st, pos, "E0809", "preview feature is not enabled")
+        } else {
+            if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+                validate_annotation_policy(st, records, entry, name)
+            } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
+                validate_policy_arguments(st, entry, name)
+            } else if str_eq(name, "export") {
+                validate_export_arguments(st, entry)
+            } else if str_eq(name, "json") {
+                validate_wire_annotation(st, entry, target)
+            } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
+                report_error_at(st, pos, "E0803", "`@" ++ name ++ "` takes no arguments")
+            }
+            let layout: i64 = annotation_layout(st, entry, name, target)
+            if layout != 0 { flags = add_decl_flag(flags, layout) }
+        }
+        i += 1
+    }
+    let schema: i64 = find_annotation(st, records, "annotation")
+    if schema != 0 && !valid_annotation_schema(st, schema, flags, subject) {
+        report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
+    }
+    if error_count(st) != before { return -1 }
+    return flags
+}
+
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let index = st.aggregate_index
     let mut i = ivec_get(index, 2)
@@ -927,7 +1095,7 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
     while peek_kind(st) != TOK_EOF {
         let mut annotations = 0
         if depth == 0 {
-            annotations = parse_decl_prefix(st)
+            annotations = parse_declaration_annotations(st, "")
             if annotations < 0 {
                 return
             }
@@ -1100,7 +1268,7 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let types = ivec_get(entry, 3)
     while consume_kind(st, TOK_SEMI) {}
     while peek_kind(st) != TOK_RBRACE && peek_kind(st) != TOK_EOF {
-        let flags = parse_annotation_prefix(st, "field")
+        let flags = parse_declaration_annotations(st, "field")
         if flags < 0 {
             return false
         }
@@ -1172,7 +1340,7 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let decl = buf_new()
     buf_push_str(decl, "ENUM " ++ name)
     while peek_kind(st) != TOK_RBRACE && peek_kind(st) != TOK_EOF {
-        let flags = parse_annotation_prefix(st, "variant")
+        let flags = parse_declaration_annotations(st, "variant")
         if flags < 0 { return false }
         if cfg_inactive(flags) {
             skip_inactive_member(st)

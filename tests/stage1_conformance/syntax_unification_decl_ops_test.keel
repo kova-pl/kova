@@ -146,9 +146,57 @@ fn decl_associated() {
     decl_error("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) { let value = Name.make }", "E0201", "ambiguous member access")
 }
 
+@test("checkout error", isolation: .process)
+fn decl_checkout_error() -> Result[void, i64] {
+    let payment: Result[void, i64] = Err(17)
+    try payment
+    assert(false)
+    return Ok(void)
+}
+
+@fuzz("parser bytes")
+fn decl_fuzz(input: String) { assert_eq(input, "input") }
+
+@bench
+fn decl_bench() {}
+
+test "legacy declaration block" { assert(true) }
+
+fn decl_discovery() {
+    match decl_checkout_error() { Ok(_) => assert(false), Err(error) => assert_eq(error, 17), }
+    decl_fuzz("input")
+    decl_bench()
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, "@test(\"display\", isolation: .process)\nfn real_name() -> Result[void, i64] { let value: Result[void, i64] = Err(9) try value return Ok(void) }\n@fuzz\nfn fuzz_input(input: String) {}\n@bench\nfn bench_work() {}\ntest \"old\" {}", "decl-ops.keel")
+    collect_aggregate_names(st, 0)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(tests), 8)
+    assert_eq(token_text(st, ivec_get(tests, 0)), "display")
+    assert_eq(discovered_test_function(st, tests, 0), "real_name")
+    assert_eq(test_discovery_id(st, tests, 0), "::real_name")
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    assert_eq(error_count(st), 0)
+    emit_test_main(st, tests)
+    let kir = buf_as_str(read_state_cell(st.kir_buf))
+    assert(suspend_contains(kir, "FN real_name res:void:i64"))
+    assert(suspend_contains(kir, "(call real_name)"))
+    assert(suspend_contains(kir, "annotated test returned Err"))
+    assert(!suspend_contains(kir, "(call fuzz_input)"))
+    decl_error("@test\n@bench\nfn duplicate() {}", "E0802", "conflicting test discovery")
+    decl_error("@test\nstruct Wrong {}", "E0801", "cannot target struct")
+}
+
 fn main() {
     decl_strings()
     decl_hir_concat()
     decl_associated()
+    decl_discovery()
     println("syntax unification declaration operations PASS")
 }
