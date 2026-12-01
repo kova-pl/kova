@@ -452,6 +452,7 @@ fn parse_primary(st: CompilerState) -> String {
             return "(void)"
         }
         if var_id < 0 && type_parameter < 0 && (kind == 1 || kind == 2) && peek_kind(st) == 123 &&
+            !(ivec_get(st.tok_kinds, pos - 1) == TOK_CATCH && catch_in_control_head(st, pos - 1)) &&
             (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             if alias == 0 && type_args == 0 {
                 check_named_type_access(st, pos, ty)
@@ -541,7 +542,10 @@ fn can_form_c_callback(st: CompilerState, expected: i64, actual: i64) -> bool {
 }
 
 fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
-    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    // An optional member's result context does not describe its receiver.
+    let expected: i64 = if group_followed_by_optional(st, cur_pos(st) - 1) { -1 } else {
+        read_state_cell(st.expected_expr_ty)
+    }
     let some: bool = str_eq(name, "Some")
     let success: bool = str_eq(name, "Ok")
     let mut index: i64 = 0
@@ -634,10 +638,25 @@ fn group_is_tuple_literal(st: CompilerState) -> bool {
     return false
 }
 
+fn group_followed_by_optional(st: CompilerState, open: i64) -> bool {
+    let mut pos = open + 1
+    let mut depth = 1
+    while pos < ivec_len(st.tok_kinds) {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == 0 { return false }
+        if kind == 40 { depth += 1 }
+        if kind == 41 { depth -= 1 }
+        if depth == 0 { return ivec_get(st.tok_kinds, pos + 1) == TOK_QUESTION_DOT }
+        pos += 1
+    }
+    return false
+}
+
 fn parse_parenthesized(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
-    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let outer_expected: i64 = read_state_cell(st.expected_expr_ty)
+    let expected: i64 = if group_followed_by_optional(st, pos) { -1 } else { outer_expected }
     let expected_tuple: bool = aggregate_kind(st, expected) == 22
     let tracking = read_state_cell(st.expression_sensitivity) != 0
     let mut first_expected: i64 = expected
@@ -647,7 +666,7 @@ fn parse_parenthesized(st: CompilerState) -> String {
     write_state_cell(st.expected_expr_ty, first_expected)
     let enclosing = if tracking { begin_sensitive_expression(st) } else { 0 }
     let left: String = parse_binary(st, 1)
-    write_state_cell(st.expected_expr_ty, expected)
+    write_state_cell(st.expected_expr_ty, outer_expected)
     let first_sensitivity = if tracking { end_sensitive_value(st, enclosing, pos + 1) } else { 0 }
     if !consume_kind(st, 44) {
         let _close: bool = expect_kind(st, 41, "`)` after expression")
@@ -975,6 +994,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     flow_select(st, field_entry)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let field_pos: i64 = cur_pos(st)
+        if spread >= 0 && peek_kind(st) != 20 {
+            report_error_at(st, field_pos, "E0200", "struct spread must be the last initializer item")
+        }
         if consume_kind(st, 20) {
             if spread >= 0 {
                 report_error_at(st, field_pos, "E0200", "duplicate struct spread")
@@ -1404,6 +1426,10 @@ fn parse_postfix(st: CompilerState) -> String {
 fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
     let mut value: String = initial
     while true {
+        if consume_kind(st, TOK_QUESTION_DOT) {
+            value = parse_optional_member(st, cur_pos(st) - 1, value)
+            continue
+        }
         if peek_kind(st) == 63 {
             let pos: i64 = cur_pos(st)
             advance(st)
@@ -1427,36 +1453,81 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         if !consume_kind(st, 46) {
             break
         }
-        let receiver_ty: i64 = get_last_ty(st)
-        if receiver_ty == 1 && str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
-            advance(st)
-            advance(st)
-            let _close: bool = expect_kind(st, 41, "`)` after `String.len(`")
-            set_last_ty(st, 0)
-            value = slice_expression(st, receiver_ty, "SLICE_LEN", " " ++ value)
-            continue
-        }
-        if aggregate_kind(st, receiver_ty) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
-            let pos: i64 = cur_pos(st)
-            let op: String = peek_text(st)
-            advance(st)
-            advance(st)
-            let operands: i64 = operand_list()
-            add_operand(operands, value, "", receiver_ty)
-            value = parse_integer_operation(st, pos, op, operands)
+        value = parse_dot_member(st, value)
+    }
+    return value
+}
+
+// Parse exactly one member step. Its arguments and generated temporaries belong
+// to the Some edge when invoked through `?.`.
+fn parse_dot_member(st: CompilerState, initial: String) -> String {
+    let mut value: String = initial
+    let receiver_ty: i64 = get_last_ty(st)
+    if receiver_ty == 1 && str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
+        advance(st)
+        advance(st)
+        let _close: bool = expect_kind(st, 41, "`)` after `String.len(`")
+        set_last_ty(st, 0)
+        value = slice_expression(st, receiver_ty, "SLICE_LEN", " " ++ value)
+        return value
+    }
+    if aggregate_kind(st, receiver_ty) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
+        let pos: i64 = cur_pos(st)
+        let op: String = peek_text(st)
+        advance(st)
+        advance(st)
+        let operands: i64 = operand_list()
+        add_operand(operands, value, "", receiver_ty)
+        value = parse_integer_operation(st, pos, op, operands)
+    } else {
+        value = resolve_numeric(st, value, -1)
+        let owner: i64 = pointee_type(st, get_last_ty(st))
+        let field: i64 = lookup_member(st, owner, peek_text(st))
+        let callable_field: bool = is_struct_type(st, owner) && field >= 0 && callable_type(st, type_component(st, owner, field))
+        if (peek_kind_at(st, 1) == 40 && !callable_field) || (peek_kind_at(st, 1) == 91 && field < 0) {
+            value = track_scoped_allocation(st, parse_method_call(st, get_last_ty(st), value, true))
         } else {
-            value = resolve_numeric(st, value, -1)
-            let owner: i64 = pointee_type(st, get_last_ty(st))
-            let field: i64 = lookup_member(st, owner, peek_text(st))
-            let callable_field: bool = is_struct_type(st, owner) && field >= 0 && callable_type(st, type_component(st, owner, field))
-            if (peek_kind_at(st, 1) == 40 && !callable_field) || (peek_kind_at(st, 1) == 91 && field < 0) {
-                value = track_scoped_allocation(st, parse_method_call(st, get_last_ty(st), value, true))
-            } else {
-                value = parse_field(st, value)
-            }
+            value = parse_field(st, value)
         }
     }
     return value
+}
+
+fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> String {
+    let ty = get_last_ty(st)
+    let payload = option_payload_type(st, ty)
+    if payload < 0 {
+        report_error_at(st, pos, "E0202", "`?.` requires an Option receiver")
+        return parse_dot_member(st, receiver)
+    }
+    let subject = temporary_value(st, ty, receiver)
+    let binding = new_temporary(st)
+    let present = "(match_expr bool " ++ subject ++ " (arm " ++ option_pattern(st, "_", payload) ++
+        " (bool 1)) (default (bool 0)))"
+    let absent = flow_split(st, present)
+    let mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous = begin_capture(st)
+    set_last_ty(st, payload)
+    let mut member = parse_dot_member(st, "(var " ++ binding ++ ")")
+    // A callable field's immediate invocation is part of this guarded step.
+    if peek_kind(st) == 40 && callable_type(st, get_last_ty(st)) {
+        let call_pos = cur_pos(st)
+        advance(st)
+        member = track_scoped_allocation(st, parse_indirect_call(st, call_pos, get_last_ty(st), member))
+    }
+    member = resolve_numeric(st, member, -1)
+    let member_ty = get_last_ty(st)
+    let result = if option_payload_type(st, member_ty) >= 0 { member_ty } else { option_type(st, pos, member_ty) }
+    if member_ty != result { member = "(wrap some " ++ ty_to_kir(st, result) ++ " " ++ member ++ ")" }
+    let body = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    flow_join(st, absent)
+    set_last_ty(st, result)
+    set_block_exit(st, false)
+    return "(match_expr " ++ ty_to_kir(st, result) ++ " " ++ subject ++ " (arm " ++
+        option_pattern(st, binding, payload) ++ " " ++ kir_branch(body, member) ++
+        ") (default (wrap none " ++ ty_to_kir(st, result) ++ ")))"
 }
 
 fn parse_cast(st: CompilerState, value: String) -> String {
@@ -2075,7 +2146,17 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     }
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     set_last_ty(st, ret_ty)
-    return finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
+    let value = finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
+    // The runtime's C trap entry never resumes this binding scope. Match the
+    // resolved ABI rather than treating an arbitrary user function as a trap.
+    if name == "keel_trap" && id >= 0 && is_extern_c(ivec_get(st.fn_flags, id)) &&
+        ret_ty == 3 && ivec_len(params) == 1 && ivec_get(params, 0) == 1 {
+        flow_run_defers_for(st, 0, HIR_EXIT_TRAP)
+        flow_exit_bindings(st, 0, pos)
+        flow_select(st, -1)
+        set_block_exit(st, true)
+    }
+    return value
 }
 
 fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
@@ -4007,7 +4088,7 @@ fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
     if ret != 5 && aggregate_kind(st, ret) != 4 {
-        report_error_at(st, pos, "E0205", "`?` on an Option requires the enclosing function to return an Option")
+        report_error_at(st, pos, "E0205", "Option propagation requires the enclosing function to return an Option")
         set_last_ty(st, -1)
         return operand
     }
@@ -4015,13 +4096,11 @@ fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
     let subject: String = temporary_value(st, ty, operand)
     let present: String = "(match_expr bool " ++ subject ++ " (arm " ++ option_pattern(st, "_", payload) ++
         " (bool 1)) (default (bool 0)))"
-    let success: i64 = flow_split(st, present)
+    let failure: i64 = flow_split(st, present)
+    let success: i64 = flow_current(st)
+    flow_select(st, failure)
     emit_control(st, "IF (un ! " ++ present ++ ")", " (if (un ! " ++ present ++ ") (block")
-    flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
-    let flags = errdefer_statements(st, 0, "(bool 1)")
-    if !str_eq(flags, "") {
-        emit_stmt(st, "EXPR", "expr", " (with_expr void none (block" ++ flags ++ "))")
-    }
+    flow_run_defers_for(st, 0, HIR_EXIT_NORMAL)
     flow_exit_bindings(st, 0, pos)
     emit_stmt(st, "RET", "ret", " (wrap none " ++ ty_to_kir(st, ret) ++ ")")
     emit_control(st, "ENDIF", "))")
@@ -4068,6 +4147,14 @@ fn parse_unary(st: CompilerState) -> String {
         let operand_pos: i64 = cur_pos(st)
         let operand: String = resolve_numeric(st, parse_unary(st), -1)
         write_state_cell(st.expected_expr_ty, expected)
+        if option_payload_type(st, get_last_ty(st)) >= 0 {
+            return lower_try_option(st, pos, operand)
+        }
+        if aggregate_kind(st, get_last_ty(st)) != AGG_RESULT {
+            report_error_at(st, pos, "E0205", "`try` requires a Result or Option operand")
+            set_last_ty(st, -1)
+            return operand
+        }
         return lower_try_result(st, pos, operand_pos, operand, "`try`")
     }
     let kind: i64 = peek_kind(st)
@@ -4423,7 +4510,7 @@ fn tuple_equality_expr(st: CompilerState, ty: i64, left: String, right: String) 
 }
 
 fn binary_precedence(kind: i64) -> i64 {
-    if kind == 22 || kind == 23 { return 1 }
+    if kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION { return 1 }
     if kind == 16 { return 2 }
     if kind == 15 { return 3 }
     if kind == 11 || kind == 12 || is_ordering(kind) { return 4 }
@@ -4493,14 +4580,15 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         let kind: i64 = peek_kind(st)
         let prec: i64 = binary_precedence(kind)
         let pos: i64 = cur_pos(st)
-        if prec < min_prec || (kind != 22 && kind != 23 && token_line(st, pos) != token_line(st, pos - 1)) {
+        if prec < min_prec || (kind != 22 && kind != 23 && kind != TOK_QUESTION_QUESTION && token_line(st, pos) != token_line(st, pos - 1)) {
             break
         }
         advance(st)
-        if kind == 22 || kind == 23 {
+        if kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION {
             set_last_ty(st, left_ty)
             lhs = resolve_numeric(st, lhs, -1)
-            lhs = parse_recovery(st, pos, kind, lhs, get_last_ty(st), prec + 1)
+            let right_prec = if kind == TOK_QUESTION_QUESTION { prec } else { prec + 1 }
+            lhs = parse_recovery(st, pos, kind, lhs, get_last_ty(st), right_prec)
         } else {
             let previous: i64 = begin_capture(st)
             let expected: i64 = read_state_cell(st.expected_expr_ty)
@@ -4576,6 +4664,40 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     return expression
 }
 
+// Only delimiters and keywords decide whether this catch is in an outer
+// control-flow head. A parenthesized expression starts a fresh binding context.
+fn catch_in_control_head(st: CompilerState, pos: i64) -> bool {
+    let mut i = pos - 1
+    let mut depth = 0
+    while i >= 0 {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 {
+            if kind == 59 || kind == 21 { return false }
+            if kind == 125 {
+                let next = ivec_get(st.tok_kinds, i + 1)
+                if token_line(st, i) != token_line(st, i + 1) ||
+                    (i + 1 < pos && binary_precedence(next) == 0 && next != 46 &&
+                     next != TOK_QUESTION_DOT && next != 40 && next != 91 && token_text(st, i + 1) != "as") {
+                    return false
+                }
+            }
+            if kind == 1 {
+                let word = token_text(st, i)
+                if word == "if" || word == "while" || word == "for" || word == "match" { return true }
+                if word == "return" || (word == "let" && token_text(st, i - 1) != "if" &&
+                    token_text(st, i - 1) != "while") { return false }
+            }
+        }
+        if kind == 41 || kind == 93 || kind == 125 { depth += 1 }
+        if kind == 40 || kind == 91 || kind == 123 {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
     let catching: bool = op == 23
     let base: i64 = var_count(st)
@@ -4593,7 +4715,10 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
         } else if ty >= 0 {
             report_error_at(st, pos, "E0207", "`catch` requires a Result operand")
         }
-        if consume_kind(st, 124) {
+        let legacy_binding = consume_kind(st, 124)
+        let block_binding = !legacy_binding && peek_kind(st) == 1 && peek_kind_at(st, 1) == 123 &&
+            !catch_in_control_head(st, pos)
+        if legacy_binding || block_binding {
             let binding_pos: i64 = cur_pos(st)
             if expect_kind(st, 1, "an error binding") && !str_eq(token_text(st, binding_pos), "_") {
                 if error_ty == 3 {
@@ -4601,23 +4726,28 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
                 }
                 binding = flow_reg_var(st, binding_pos, error_ty, 0)
             }
-            let _close: bool = expect_kind(st, 124, "`|` after the error binding")
+            if legacy_binding { let _close: bool = expect_kind(st, 124, "`|` after the error binding") }
         }
     } else if ty == 5 {
         payload = 0
     } else if aggregate_kind(st, ty) == 4 {
         payload = type_component(st, ty, 0)
     } else if ty >= 0 {
-        report_error_at(st, pos, "E0202", "`orelse` requires an Option operand")
+        report_error_at(st, pos, "E0202", "`" ++ token_text(st, pos) ++ "` requires an Option operand")
     }
     let branch_pos: i64 = cur_pos(st)
     let parts: i64 = operand_list()
+    let handler_entry = flow_current(st)
     parse_typed_branch(st, parts, payload, min_prec)
+    let handler_exits = !flow_reaches_binding_end(st, handler_entry, flow_current(st))
     flow_exit_bindings(st, base, branch_pos)
     flow_join(st, success)
     restore_vars(st, base)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let body: String = svec_get(ivec_get(parts, 1), 0)
+    if str_eq(tail, "") && !handler_exits && payload >= 0 && payload != 3 {
+        report_error_at(st, branch_pos, "E0202", "recovery branch must produce a value or diverge")
+    }
     let mut handler: String = branch_at(parts, 0)
     if !str_eq(tail, "") && payload >= 0 {
         let coerced: String = coerce_value(st, branch_pos, payload, tail, "recovery branch")
@@ -4657,13 +4787,7 @@ fn parse_mutability(st: CompilerState) -> i64 {
 fn parse_if(st: CompilerState, mode: i64) -> String {
     advance(st)
     if consume_kw(st, "let") {
-        if mode == 1 {
-            report_error_at(st, cur_pos(st), "E0202", "if let is a statement")
-        }
-        parse_if_let(st)
-        set_last_ty(st, 3)
-        set_block_exit(st, false)
-        return ""
+        return parse_if_let(st, mode)
     }
     let cond_pos: i64 = cur_pos(st)
     let cond: String = parse_expected(st, 2)
@@ -4713,9 +4837,9 @@ fn skip_binding_pattern(st: CompilerState) -> bool {
     return false
 }
 
-fn parse_if_let(st: CompilerState) {
+fn parse_if_let(st: CompilerState, mode: i64) -> String {
     let pattern_pos: i64 = cur_pos(st)
-    if !skip_binding_pattern(st) { return }
+    if !skip_binding_pattern(st) { return "" }
     let equals: i64 = cur_pos(st)
     advance(st)
     let subject_pos: i64 = cur_pos(st)
@@ -4736,44 +4860,82 @@ fn parse_if_let(st: CompilerState) {
         condition = "(bin >= " ++ selector ++ " (int 0))"
     }
     set_pos(st, body_pos)
-    let base: i64 = var_count(st)
     let mut flow_condition: String = condition
     if exhaustive { flow_condition = "(bool 1)" }
     if aggregate_kind(st, ty) == 5 {
         flow_value_use(st, subject_pos, subject_value, ty, 9)
     }
-    let otherwise: i64 = flow_split(st, flow_condition)
-    emit_control(st, "IF " ++ condition, " (if " ++ condition ++ " (block")
-    let moved: bool = register_pattern_bindings(st, group.bindings)
-    if moved {
-        flow_value_use(st, subject_pos, subject_value, ty, 2)
+    // The common branch parser captures binding initialization in the then
+    // branch and removes the names before parsing the else branch.
+    return parse_if_pattern_branches(st, flow_condition, mode, group.bindings, selector, exhaustive,
+        subject_pos, subject_value, ty)
+}
+
+fn pattern_let_else(st: CompilerState, pos: i64, condition: String) {
+    let failure = flow_split(st, condition)
+    let success = flow_current(st)
+    flow_select(st, failure)
+    let entry = flow_current(st)
+    emit_control(st, "IF (un ! " ++ condition ++ ")", " (if (un ! " ++ condition ++ ") (block")
+    let _body = parse_block(st, false)
+    if flow_reaches_binding_end(st, entry, flow_current(st)) {
+        report_error_at(st, pos, "E0844", "let-else failure block must diverge from the binding scope")
     }
-    activate_pattern_bindings(st, group.bindings, base, false)
-    emit_pattern_bindings(st, group.bindings, selector)
-    let _yes: String = parse_block(st, false)
-    flow_exit_bindings(st, base, cur_pos(st) - 1)
-    let yes_flow: i64 = flow_current(st)
-    flow_select(st, otherwise)
-    restore_vars(st, base)
-    if consume_kw(st, "else") {
-        if exhaustive {
-            report_error_at(st, pattern_pos, "E0847", "unreachable else after irrefutable if let pattern")
-        }
-        emit_control(st, "ELSE", ") (block")
-        if at_kw(st, "if") {
-            let _else_if: String = parse_if(st, 0)
-        } else {
-            let _no: String = parse_block(st, false)
-        }
-    }
-    flow_join(st, yes_flow)
     emit_control(st, "ENDIF", "))")
+    flow_select(st, success)
+    set_block_exit(st, false)
+}
+
+// Check actual reachability: an inner-loop break falls through, whereas an
+// outer-loop jump or an infinite loop cannot reach the end of this block.
+fn flow_reaches_binding_end(st: CompilerState, entry: i64, end: i64) -> bool {
+    if end < 0 { return false }
+    let graph = read_state_cell(st.move_flow)
+    if graph == 0 { return !block_exits(st) }
+    let nodes = ivec_get(graph, 0)
+    let edges = ivec_get(graph, 1)
+    let seen = ivec_new()
+    let queue = ivec_new()
+    let mut i = 0
+    while i < ivec_len(nodes) { let _seen = ivec_push(seen, 0); i += 1 }
+    if entry < 0 { return false }
+    let _entry = ivec_push(queue, entry)
+    ivec_set(seen, entry, 1)
+    i = 0
+    while i < ivec_len(queue) {
+        let id = ivec_get(queue, i)
+        if id == end { return true }
+        let mut edge = ivec_get(ivec_get(nodes, id), 3)
+        while edge > 0 {
+            let next = ivec_get(edges, edge - 1)
+            if ivec_get(seen, next) == 0 {
+                ivec_set(seen, next, 1)
+                let _next = ivec_push(queue, next)
+            }
+            edge = ivec_get(edges, edge)
+        }
+        i += 1
+    }
+    return false
+}
+
+fn begin_if_pattern(st: CompilerState, bindings: i64, selector: String, pos: i64,
+                    source: String, ty: i64) -> String {
+    let base = var_count(st)
+    let previous = begin_capture(st)
+    let moved: bool = register_pattern_bindings(st, bindings)
+    if moved { flow_value_use(st, pos, source, ty, 2) }
+    activate_pattern_bindings(st, bindings, base, false)
+    emit_pattern_bindings(st, bindings, selector)
+    return end_capture(st, previous)
 }
 
 fn destructuring_start(st: CompilerState) -> bool {
     let next: i64 = peek_kind_at(st, 1)
     return peek_kind(st) == 91 || peek_kind(st) == 46 || peek_kind(st) == 40 || next == 123 ||
-        next == 40 || next == 124 || next == 46 || at_kw(st, "move")
+        next == 40 || next == 124 || next == 46 || at_kw(st, "move") ||
+        peek_kind(st) == 2 || peek_kind(st) == 3 || peek_kind(st) == 5 || peek_kind(st) == 45 ||
+        at_kw(st, "true") || at_kw(st, "false") || at_kw(st, "None")
 }
 
 // `let (a, b, c) = tuple` is a tuple projection, not a match on a sum type.
@@ -4848,6 +5010,7 @@ fn parse_tuple_destructuring_let(st: CompilerState) {
     let sensitivity = end_sensitive_value(st, enclosing, value_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let ty: i64 = get_last_ty(st)
+    if consume_kw(st, "else") { pattern_let_else(st, pos, "(bool 1)") }
     if aggregate_kind(st, ty) != 22 {
         report_error_at(st, pos, "E0202", "tuple binding requires a tuple value, found " ++ type_name(st, ty))
         return
@@ -4902,7 +5065,18 @@ fn parse_destructuring_let(st: CompilerState) {
     }
     set_pos(st, end)
     let missing: String = pattern_group_witness(st, group, ty)
-    if !str_eq(missing, "") {
+    if aggregate_kind(st, ty) == 5 { flow_value_use(st, subject_pos, value, ty, 9) }
+    let has_else = consume_kw(st, "else")
+    let mut selector: String = "(int 0)"
+    let mut condition: String = svec_get(group.conditions, 0)
+    if svec_len(group.conditions) > 1 {
+        selector = temporary_value(st, 0, pattern_selector(group.conditions))
+        condition = "(bin >= " ++ selector ++ " (int 0))"
+    }
+    if has_else {
+        if str_eq(missing, "") { condition = "(bool 1)" }
+        pattern_let_else(st, pos, condition)
+    } else if !str_eq(missing, "") {
         report_error_at(st, pos, "E0844", "let pattern must be irrefutable; missing witness: " ++ missing)
         return
     }
@@ -4910,12 +5084,8 @@ fn parse_destructuring_let(st: CompilerState) {
     let moved: bool = register_pattern_bindings(st, group.bindings)
     if moved {
         flow_value_use(st, subject_pos, value, ty, 2)
-    } else if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, subject_pos, value, ty, 9)
     }
     activate_pattern_bindings(st, group.bindings, base, false)
-    let mut selector: String = "(int 0)"
-    if svec_len(group.conditions) > 1 { selector = temporary_value(st, 0, pattern_selector(group.conditions)) }
     emit_pattern_bindings(st, group.bindings, selector)
 }
 
@@ -5175,6 +5345,11 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let evacuation = read_state_cell(st.evacuated_from)
+    if consume_kw(st, "else") {
+        let init_ty = get_last_ty(st)
+        pattern_let_else(st, name_pos, "(bool 1)")
+        set_last_ty(st, init_ty)
+    }
     if !annotated {
         ty = get_last_ty(st)
         type_parameter = receiver_type_parameter(st, init)
@@ -5469,6 +5644,9 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     let origin = cur_pos(st) - 1
     let depth = read_state_cell(st.loop_depth)
     let return_ty = read_state_cell(st.return_ty)
+    if on_error && option_payload_type(st, return_ty) >= 0 {
+        report_error_at(st, origin, "E0205", "errdefer is not allowed in an Option-returning function")
+    }
     let cleanup = flow_defer_start(st)
     let native = on_error || read_state_cell(st.unwind_defers) != 0
     let mode = read_state_cell(st.inline_mode)
@@ -5745,6 +5923,12 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     check_discard(st, expr_pos, expr, get_last_ty(st))
     if !str_eq(expr, "(void)") {
         emit_stmt(st, "EXPR", "expr", " " ++ expr)
+    }
+    // A statically failing assertion is a diverging call, including when it
+    // appears in a let-else failure block.
+    if str_starts_with(expr, "(ASSERT (bool 0) ") {
+        flow_select(st, -1)
+        set_block_exit(st, true)
     }
     return ""
 }
@@ -6654,6 +6838,12 @@ fn effect_branch(parts: i64, index: i64) -> String {
 }
 
 fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
+    return parse_if_pattern_branches(st, cond, mode, 0, "(int 0)", false, -1, "", -1)
+}
+
+fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, bindings: i64,
+                             selector: String, exhaustive: bool, subject_pos: i64,
+                             subject: String, subject_ty: i64) -> String {
     let arms: i64 = operand_list()
     let then_pos: i64 = cur_pos(st)
     if peek_kind(st) != 123 {
@@ -6662,13 +6852,24 @@ fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
         return "(void)"
     }
     let otherwise: i64 = flow_split(st, cond)
+    let base = var_count(st)
+    let old_inline = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let init = if bindings != 0 { begin_if_pattern(st, bindings, selector, subject_pos, subject, subject_ty) } else { "" }
     parse_branch(st, arms)
+    write_state_cell(st.inline_mode, old_inline)
+    svec_set(ivec_get(arms, 1), 0, init ++ svec_get(ivec_get(arms, 1), 0))
+    flow_exit_bindings(st, base, cur_pos(st) - 1)
+    restore_vars(st, base)
     let then_flow: i64 = flow_current(st)
     flow_select(st, otherwise)
     let then_exits: bool = block_exits(st)
     let else_pos: i64 = cur_pos(st)
     let has_else: bool = consume_kw(st, "else")
     if has_else {
+        if exhaustive {
+            report_error_at(st, else_pos, "E0847", "unreachable else after irrefutable if let pattern")
+        }
         if at_kw(st, "if") && mode == 2 {
             let old_mode: i64 = read_state_cell(st.inline_mode)
             write_state_cell(st.inline_mode, 1)
@@ -6690,7 +6891,7 @@ fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
         return "(void)"
     }
     flow_join(st, then_flow)
-    let value_mode: bool = mode == 1 || (has_else && uses_branch_value(st))
+    let value_mode: bool = mode == 1 || (mode == 2 && has_else && uses_branch_value(st))
     let mut ty: i64 = 3
     let mut yes: String = ""
     let mut no: String = "(block)"
@@ -9705,12 +9906,13 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
     let ok_value = if ok == TY_VOID { "(void)" } else { "(var " ++ ok_name ++ ")" }
     let tag = if is_result { "ok" } else { "some" }
     let success = flow_split(st, "")
-    flow_activation_exit(st, state, activation, pos, HIR_EXIT_ERROR)
+    let reason = if is_result { HIR_EXIT_ERROR } else { HIR_EXIT_NORMAL }
+    flow_activation_exit(st, state, activation, pos, reason)
     flow_select(st, success)
     set_last_ty(st, ok)
     return "(match_expr " ++ ty_to_kir(st, ok) ++ " " ++ input ++
         " (arm " ++ tag ++ ":" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " " ++ ok_value ++ ")" ++
-        " (arm " ++ failure ++ " (block" ++ errdefer_statements(st, activation.defers, "(bool 1)") ++
+        " (arm " ++ failure ++ " (block" ++ (if is_result { errdefer_statements(st, activation.defers, "(bool 1)") } else { "" }) ++
         " (set" ++ activation_result_assignment(activation, returned) ++ ") (break))))"
 }
 

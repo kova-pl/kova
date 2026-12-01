@@ -21,6 +21,7 @@ const HIR_CFG_TEST_BOOL: i64 = 0
 const HIR_CFG_TEST_ERROR: i64 = 1
 const HIR_CFG_TEST_TRAP: i64 = 2
 const HIR_CFG_TEST_CANCEL: i64 = 3
+const HIR_CFG_TEST_NONE: i64 = 4
 
 struct HirCfgTerminator {
     kind: i64,
@@ -173,6 +174,13 @@ fn hir_cfg_op(cfg: HirCfg, block: HirBlockId, op: HirCfgOp) {
 
 fn hir_cfg_register(b: HirCfgBuilder, ctx: HirCfgContext, stmt: HirStmtId, binding: HirBindingId, kind: i64) -> i64 {
     let id = b.cleanups.len()
+    if kind == HIR_STMT_ERRDEFER {
+        let result = hir_get_type(b.hir.types, b.func.return_type)
+        if result.kind == HIR_TY_OPTION && result.ref_kind == HIR_REF_NONE {
+            hir_diagnose(b.diagnostics, "E0205", b.hir.stmts.index_get(stmt.slot).span_pos,
+                "errdefer is not allowed in an Option-returning function", "")
+        }
+    }
     if kind == HIR_STMT_USING {
         let _registered = b.cfg.using_stmts.set(binding.slot, stmt)
         let local = b.func.bindings.index_get(binding.slot)
@@ -278,6 +286,8 @@ fn hir_cfg_failure(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id
     } else if reason == HIR_EXIT_CANCEL {
         check_kind = HIR_CFG_TEST_CANCEL
         target = ctx.on_fault
+    } else if reason == HIR_EXIT_NORMAL {
+        check_kind = HIR_CFG_TEST_NONE
     }
     if known_error {
         hir_cfg_goto(b.cfg, current, failure, HIR_EXIT_ERROR)
@@ -349,7 +359,10 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
         current = hir_cfg_failure(b, ctx, current, id, HIR_EXIT_CANCEL, expr.span_pos)
     }
     if expr.kind == HIR_EXPR_TRY {
-        current = hir_cfg_failure(b, ctx, current, expr.operand, HIR_EXIT_ERROR, expr.span_pos)
+        let operand = b.hir.exprs.index_get(expr.operand.slot)
+        let ty = hir_get_type(b.hir.types, operand.type_id)
+        let reason = if ty.kind == HIR_TY_OPTION { HIR_EXIT_NORMAL } else { HIR_EXIT_ERROR }
+        current = hir_cfg_failure(b, ctx, current, expr.operand, reason, expr.span_pos)
     }
     return current
 }
