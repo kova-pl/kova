@@ -198,6 +198,23 @@ void test_fetch_git_dependencies() {
     write_file(manifest, R"(.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}})");
     std::string error;
     check(fetch_dependencies(app, {}, error), error);
+    const auto cache_target = tmp.path / "cache-target";
+    const auto cache_leaf_link = tmp.path / "cache-link";
+    fs::create_directories(cache_target);
+    std::error_code leaf_symlink_error;
+    fs::create_directory_symlink(cache_target, cache_leaf_link, leaf_symlink_error);
+    if (!leaf_symlink_error) {
+        const auto linked_cache_no_slash = cache_leaf_link.string();
+        EnvGuard linked_cache_dir("KEEL_CACHE_DIR", linked_cache_no_slash.c_str());
+        check(!fetch_dependencies(app, {}, error) && error.find("symbolic link") != std::string::npos,
+              "reject symlinked cache leaf without trailing slash");
+    }
+    if (!leaf_symlink_error) {
+        const auto linked_cache_with_slash = cache_leaf_link.string() + "/";
+        EnvGuard linked_cache_dir("KEEL_CACHE_DIR", linked_cache_with_slash.c_str());
+        check(!fetch_dependencies(app, {}, error) && error.find("symbolic link") != std::string::npos,
+              "reject symlinked cache leaf with trailing slash");
+    }
     const auto initial = read_file(lock_path);
     Lockfile lock;
     check(read_fetch_lock(lock_path, lock, error) && lock.entries.size() == 1, error);
