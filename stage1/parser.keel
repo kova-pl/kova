@@ -2201,6 +2201,11 @@ fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> 
     if has_message { let _message: i64 = ivec_push(params, 1) }
     let mut args: String = parse_arguments(st, pos, name, params, 0, operands)
     if !has_message { args = args ++ " (str \"assertion failed\")" }
+    // Record divergence before a branch can treat this call as its tail.
+    if str_starts_with(args, " (bool 0) ") {
+        flow_select(st, -1)
+        set_block_exit(st, true)
+    }
     set_last_ty(st, 3)
     return "(ASSERT" ++ args ++ ")"
 }
@@ -4669,8 +4674,11 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
 fn catch_in_control_head(st: CompilerState, pos: i64) -> bool {
     let mut i = pos - 1
     let mut depth = 0
+    let mut completed_matches = 0
+    let mut arm_body = false
     while i >= 0 {
         let kind = ivec_get(st.tok_kinds, i)
+        if depth == 1 && kind == 21 { arm_body = true }
         if depth == 0 {
             if kind == 59 || kind == 21 { return false }
             if kind == 125 {
@@ -4683,15 +4691,26 @@ fn catch_in_control_head(st: CompilerState, pos: i64) -> bool {
             }
             if kind == 1 {
                 let word = token_text(st, i)
+                // An arm list already passed by the scan belongs to a
+                // completed match/select operand, not an active outer head.
+                if (word == "match" || word == "select") && completed_matches > 0 {
+                    completed_matches -= 1
+                    i -= 1
+                    continue
+                }
                 if word == "if" || word == "while" || word == "for" || word == "match" { return true }
                 if word == "return" || (word == "let" && token_text(st, i - 1) != "if" &&
                     token_text(st, i - 1) != "while") { return false }
             }
         }
-        if kind == 41 || kind == 93 || kind == 125 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 {
+            if depth == 0 { arm_body = false }
+            depth += 1
+        }
         if kind == 40 || kind == 91 || kind == 123 {
             if depth == 0 { return false }
             depth -= 1
+            if depth == 0 && kind == 123 && arm_body { completed_matches += 1 }
         }
         i -= 1
     }
@@ -5924,12 +5943,6 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     if !str_eq(expr, "(void)") {
         emit_stmt(st, "EXPR", "expr", " " ++ expr)
     }
-    // A statically failing assertion is a diverging call, including when it
-    // appears in a let-else failure block.
-    if str_starts_with(expr, "(ASSERT (bool 0) ") {
-        flow_select(st, -1)
-        set_block_exit(st, true)
-    }
     return ""
 }
 
@@ -6937,7 +6950,7 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
     let else_exits: bool = has_else && block_exits(st)
     set_block_exit(st, (then_exits && else_exits) || (then_exits && str_eq(cond, "(bool 1)")) || (else_exits && str_eq(cond, "(bool 0)")))
     set_last_ty(st, ty)
-    if mode == 2 && ty == 3 {
+    if mode == 0 || (mode == 2 && ty == 3) {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
         return ""
     }
