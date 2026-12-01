@@ -830,6 +830,10 @@ add_test(NAME keelc_analysis_worker
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}")
+add_test(NAME keelc_stage1_golden_sentinels
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+            "${_keel_public_exe}")
+set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
 add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
