@@ -10,6 +10,84 @@ import kinds
 import hir_frontend
 import std.collections
 
+// Wave 3 changes this one constant to make declaration layout fatal.
+const STRICT_ANNOTATION_LAYOUT_ERROR: i64 = 0
+
+fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) {
+    if read_state_cell(st.suppress_diagnostics) != 0 { return }
+    let pos = ivec_get(entry, 0) - 1
+    // Dependency diagnostics must not pollute the caller's snapshot. Bundled
+    // stdlib sources are migrated separately; strict mode still checks them.
+    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 &&
+        contains_number(st.bundled_layout_modules, token_package(st, pos)) { return }
+    let file = svec_get(st.tok_files, pos)
+    let line = token_line(st, pos)
+    let col = ivec_get(st.tok_cols, pos)
+    let length = str_len(annotation_name(entry)) + 1
+    if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
+        save_error(st, "E0921", file, line, col, length, message)
+    } else {
+        save_diagnostic(st, "warning", "W0921", file, line, col, length, message)
+    }
+}
+
+fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
+    let file = svec_get(st.tok_files, pos)
+    let record = snapshot_file_record(st, file)
+    if record != 0 { return svec_get(ivec_get(record, 0), 0) }
+    let module = token_package(st, pos)
+    if module >= 0 && module * 2 < svec_len(st.frontend_sources) {
+        return svec_get(st.frontend_sources, module * 2)
+    }
+    return unsafe { keel_read_file(file) }
+}
+
+fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
+    if token_line(st, next) <= token_line(st, last) + 1 { return false }
+    let source = annotation_layout_source(st, last)
+    if source == "" { return true }
+    let end = ivec_get(st.tok_offsets, next)
+    let mut pos = ivec_get(st.tok_offsets, last) + str_len(token_text(st, last))
+    let mut full_line = false
+    let mut blank = true
+    while pos < end {
+        let byte = str_at(source, pos)
+        if byte == 10 || byte == 13 {
+            if full_line && blank { return true }
+            full_line = true
+            blank = true
+            if byte == 13 && str_at(source, pos + 1) == 10 { pos += 1 }
+        } else if byte != 32 && byte != 9 { blank = false }
+        pos += 1
+    }
+    return false
+}
+
+fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
+    let records = annotations_at(st, subject)
+    let mut i = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        let name = annotation_name(entry)
+        if name != "likely" && name != "unlikely" {
+            let args = ivec_get(entry, 1)
+            let last = if ivec_get(st.tok_kinds, args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
+            let next = last + 1
+            let at = ivec_get(entry, 0) - 1
+            let prior_inline = at > 0 && svec_get(st.tok_files, at - 1) == svec_get(st.tok_files, at) &&
+                token_line(st, at - 1) == token_line(st, at)
+            if prior_inline || token_line(st, last) == token_line(st, next) {
+                annotation_layout_diagnostic(st, entry,
+                    "declaration annotations must occupy separate lines; hint: put each @annotation and the declaration on its own line")
+            } else if annotation_blank_gap(st, last, next) {
+                annotation_layout_diagnostic(st, entry,
+                    "blank line after a declaration annotation; hint: remove blank lines between annotations and the declaration")
+            }
+        }
+        i += 1
+    }
+}
+
 // Keep discovery metadata on ordinary functions. All other prefixes continue
 // through the existing annotation validator during the dual-syntax transition.
 fn discovery_annotation(name: String) -> bool {
@@ -61,8 +139,15 @@ fn validate_discovery_annotation(st: CompilerState, records: i64, index: i64, en
 }
 
 fn parse_declaration_annotations(st: CompilerState, host: String) -> i64 {
-    if !has_discovery_prefix(st) { return parse_annotation_prefix(st, host) }
-    return parse_discovery_prefix(st, host)
+    let known = ivec_len(st.annotations)
+    let flags = if has_discovery_prefix(st) { parse_discovery_prefix(st, host) } else { parse_annotation_prefix(st, host) }
+    // Layout diagnostics never discard the declaration, including in strict
+    // mode. The first prefix pass owns the diagnostic so later passes recover
+    // the same annotation records without issuing duplicate warnings.
+    if flags >= 0 && ivec_len(st.annotations) > known {
+        check_declaration_annotation_layout(st, cur_pos(st))
+    }
+    return flags
 }
 
 fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {

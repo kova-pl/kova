@@ -13,6 +13,8 @@ extern "C" fn keel_rt_audit_live_handles() -> i64
 fn decl_fixture(source: String) -> CompilerState {
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.check_only, 1)
+    let _source = snapshot_source(st, "decl-ops.keel", source, "", 0)
     lex_source(st, source, "decl-ops.keel")
     collect_aggregate_names(st, 0)
     enable_unwind_defers(st)
@@ -143,6 +145,10 @@ fn decl_associated() {
     assert_eq(DeclBox[i64].make(), 42)
     let c = decl_fixture("extern \"C\" fn foreign(value: i64) -> i64")
     assert_eq(error_count(c), 0)
+    let callback = decl_fixture("fn f(cb: extern \"C\" fn(i64) -> i64) {}")
+    assert_eq(error_count(callback), 0)
+    let qualified = decl_fixture("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) -> i64 { return Name::make() }")
+    assert_eq(error_count(qualified), 0)
     decl_error("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) { let value = Name.make }", "E0201", "ambiguous member access")
 }
 
@@ -193,10 +199,79 @@ fn decl_discovery() {
     decl_error("@test\nstruct Wrong {}", "E0801", "cannot target struct")
 }
 
+fn decl_warning(st: CompilerState, index: i64, line: i64, col: i64, length: i64, message: String) {
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 1), "W0921")
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 3), "warning")
+    let text = svec_get(st.diagnostic_strings, index * 4 + 2)
+    assert(suspend_contains(text, message))
+    assert(suspend_contains(text, "hint:"))
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3), line)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 1), col)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 2), length)
+}
+
+fn decl_annotation_layout() {
+    assert_eq(STRICT_ANNOTATION_LAYOUT_ERROR, 0)
+    let inline = decl_fixture("  @no_alloc @pure pub fn first() {}\nfn recovered() {}")
+    assert_eq(error_count(inline), 0)
+    assert_eq(ivec_len(inline.declarations), 2)
+    assert_eq(svec_len(inline.diagnostic_strings), 8)
+    decl_warning(inline, 0, 1, 3, 9, "separate lines")
+    decl_warning(inline, 1, 1, 13, 5, "separate lines")
+    let blank = decl_fixture("@no_alloc\n\nfn first() {}\nfn recovered() {}")
+    assert_eq(error_count(blank), 0)
+    assert_eq(ivec_len(blank.declarations), 2)
+    assert_eq(svec_len(blank.diagnostic_strings), 4)
+    decl_warning(blank, 0, 1, 1, 9, "blank line")
+    let stacked = decl_fixture("@no_alloc\n\n@pure\nfn first() {}")
+    assert_eq(error_count(stacked), 0)
+    assert_eq(svec_len(stacked.diagnostic_strings), 4)
+    let comments = decl_fixture("@no_alloc\n// attached comment\nfn first() {}")
+    assert_eq(error_count(comments), 0)
+    assert_eq(svec_len(comments.diagnostic_strings), 0)
+    let multiline = decl_fixture("@inline(\n    .always\n) fn first() {}")
+    assert_eq(error_count(multiline), 0)
+    assert_eq(svec_len(multiline.diagnostic_strings), 4)
+    decl_warning(multiline, 0, 1, 1, 7, "separate lines")
+    let crlf = decl_fixture("@pure\r\n\r\nfn first() {}")
+    assert_eq(error_count(crlf), 0)
+    decl_warning(crlf, 0, 1, 1, 5, "blank line")
+    let hints = decl_fixture("fn f(value: bool) -> i64 { if @likely(value) { return 1 } if @unlikely(value) { return 2 } return 0 }")
+    assert_eq(error_count(hints), 0)
+    assert_eq(svec_len(hints.diagnostic_strings), 0)
+    let leading = decl_fixture("pub @pure\nfn first() {}")
+    assert_eq(error_count(leading), 0)
+    decl_warning(leading, 0, 1, 5, 5, "separate lines")
+    let clean = decl_fixture("@no_alloc\n@pure\npub fn first() {}")
+    assert_eq(error_count(clean), 0)
+    assert_eq(svec_len(clean.diagnostic_strings), 0)
+}
+
+// Build the same harness with only STRICT_ANNOTATION_LAYOUT_ERROR flipped to
+// exercise fatal severity and declaration recovery, without changing fixtures.
+fn decl_strict_layout_recovery() {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, "@no_alloc fn first() {}\nfn recovered() {}", "strict-layout.keel")
+    collect_aggregate_names(st, 0)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    assert_eq(error_count(st), 1)
+    assert_eq(ivec_len(st.declarations), 2)
+    assert_eq(svec_get(st.diagnostic_strings, 1), "E0921")
+    assert_eq(svec_get(st.diagnostic_strings, 3), "error")
+}
+
 fn main() {
+    if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
+        decl_strict_layout_recovery()
+        println("syntax unification strict layout recovery PASS")
+        return
+    }
     decl_strings()
     decl_hir_concat()
     decl_associated()
     decl_discovery()
+    decl_annotation_layout()
     println("syntax unification declaration operations PASS")
 }
