@@ -1,0 +1,2917 @@
+//! Safe, pure YAML 1.2 Core Schema parser, serializer, `std.diag` diagnostics
+//! adapter, and `SerializeShape` / `DeserializeShape` + `std.config` bindings.
+//!
+//! Security invariants:
+//! 1. Arbitrary type constructor tags (`!tag`, `!!python/object`, `!<...>`, `%TAG`)
+//!    are statically and permanently forbidden (`YamlErrKind.ForbiddenTag`).
+//! 2. Anchor (`&anchor`), alias (`*alias`), and merge-key (`<<`) expansions are
+//!    bounded by hard node-step (`max_alias_expansions`), output-byte
+//!    (`max_expanded_bytes`), anchor-count (`max_anchors`), and recursion-depth
+//!    (`max_depth`) quotas plus active-anchor cycle detection to eliminate
+//!    exponential Billion Laughs amplification attacks.
+
+package x.yaml
+
+import std.config.{ConfigLayer, ConfigValue, load, resolve}
+import std.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
+import std.fmt.{fmt_bool, fmt_i64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
+import std.json.{JsonCursor, JsonEncode}
+import std.meta
+
+pub enum YamlErrKind {
+    InputTooLarge,
+    MaxDepthExceeded,
+    ForbiddenTag,
+    MaxAnchorsExceeded,
+    UndefinedAnchor,
+    CyclicAnchor,
+    AliasExpansionBudgetExceeded,
+    ExpandedBytesBudgetExceeded,
+    TabIndentation,
+    InvalidIndentation,
+    DuplicateKey,
+    InvalidMergeValue,
+    UnterminatedQuote,
+    InvalidEscape,
+    InvalidUnicodeScalar,
+    IntegerOverflow,
+    InvalidBlockScalarHeader,
+    MultiDocumentUnsupported,
+    UnexpectedToken,
+    DecodeFailed,
+    EncodeFailed,
+}
+
+pub struct YamlError {
+    pub kind: YamlErrKind,
+    pub offset: i64,
+    pub end_offset: i64,
+    pub line: i64,
+    pub column: i64,
+    pub reason: String,
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_err(kind: YamlErrKind, offset: i64, end_offset: i64, line: i64, column: i64, reason: String) -> YamlError {
+    let safe_end = if end_offset > offset { end_offset } else { offset }
+    return YamlError {
+        kind: kind,
+        offset: offset,
+        end_offset: safe_end,
+        line: line,
+        column: column,
+        reason: reason,
+    }
+}
+
+pub struct YamlParseOptions {
+    pub max_input_bytes: i64 = 4194304,
+    pub max_depth: i64 = 64,
+    pub max_anchors: i64 = 256,
+    pub max_alias_expansions: i64 = 1024,
+    pub max_expanded_bytes: i64 = 1048576,
+    pub allow_merge_keys: bool = true,
+}
+
+impl YamlParseOptions {
+    @pure @no_alloc @no_suspend
+    pub fn defaults() -> YamlParseOptions {
+        return YamlParseOptions {}
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn strict_no_aliases() -> YamlParseOptions {
+        return YamlParseOptions {
+            max_anchors: 0,
+            max_alias_expansions: 0,
+            max_expanded_bytes: 0,
+            allow_merge_keys: false,
+        }
+    }
+}
+
+pub enum YamlFloatKind {
+    Finite,
+    PosInf,
+    NegInf,
+    Nan,
+}
+
+pub struct YamlFloat {
+    pub kind: YamlFloatKind,
+    pub raw: String,
+}
+
+struct YamlItemNode {
+    value: YamlValue,
+    previous: Option[ref YamlItemNode],
+}
+
+pub struct YamlSeq {
+    last: Option[ref YamlItemNode],
+    count: i64,
+}
+
+struct YamlEntryNode {
+    key: String,
+    value: YamlValue,
+    explicit_local: bool,
+    previous: Option[ref YamlEntryNode],
+}
+
+pub struct YamlMap {
+    last: Option[ref YamlEntryNode],
+    count: i64,
+}
+
+pub enum YamlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(YamlFloat),
+    Str(String),
+    Seq(YamlSeq),
+    Map(YamlMap),
+}
+
+pub struct YamlDoc {
+    pub root: YamlValue,
+    pub alias_expansions_used: i64,
+    pub expanded_bytes_used: i64,
+}
+
+impl YamlSeq {
+    @pure @no_alloc @no_suspend
+    pub fn empty() -> YamlSeq {
+        return YamlSeq { last: None, count: 0 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    pub fn push(self, value: YamlValue) -> YamlSeq {
+        let node = new YamlItemNode { value: value, previous: self.last }
+        return YamlSeq { last: Some(node), count: self.count + 1 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn get(self, index: i64) -> Option[YamlValue] {
+        if index < 0 || index >= self.count { return None }
+        let mut skip = self.count - 1 - index
+        let mut cur = self.last
+        while skip > 0 {
+            let node = cur orelse { return None }
+            cur = node.previous
+            skip -= 1
+        }
+        let target = cur orelse { return None }
+        return Some(target.value)
+    }
+}
+
+@pure
+fn yaml_rebuild_entries_replaced(
+    cur: Option[ref YamlEntryNode],
+    key: String,
+    value: YamlValue,
+    explicit_local: bool,
+) -> Option[ref YamlEntryNode] {
+    let node = cur orelse { return None }
+    let prev = yaml_rebuild_entries_replaced(node.previous, key, value, explicit_local)
+    let updated_val = if node.key == key { value } else { node.value }
+    let updated_exp = if node.key == key { explicit_local } else { node.explicit_local }
+    let rebuilt = new YamlEntryNode {
+        key: node.key,
+        value: updated_val,
+        explicit_local: updated_exp,
+        previous: prev,
+    }
+    return Some(rebuilt)
+}
+
+impl YamlMap {
+    @pure @no_alloc @no_suspend
+    pub fn empty() -> YamlMap {
+        return YamlMap { last: None, count: 0 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn get(self, key: String) -> Option[YamlValue] {
+        let mut cur = self.last
+        while true {
+            let node = cur orelse { return None }
+            if node.key == key { return Some(node.value) }
+            cur = node.previous
+        }
+        return None
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn contains_key(self, key: String) -> bool {
+        if let Some(_) = self.get(key) { return true }
+        return false
+    }
+
+    @pure @no_alloc @no_suspend
+    fn has_explicit_key(self, key: String) -> bool {
+        let mut cur = self.last
+        while true {
+            let node = cur orelse { return false }
+            if node.key == key { return node.explicit_local }
+            cur = node.previous
+        }
+        return false
+    }
+
+    @pure
+    pub fn put(self, key: String, value: YamlValue) -> YamlMap {
+        return self.put_flagged(key, value, true)
+    }
+
+    @pure
+    fn put_flagged(self, key: String, value: YamlValue, explicit_local: bool) -> YamlMap {
+        if self.contains_key(key) {
+            return YamlMap {
+                last: yaml_rebuild_entries_replaced(self.last, key, value, explicit_local),
+                count: self.count,
+            }
+        }
+        let node = new YamlEntryNode {
+            key: key,
+            value: value,
+            explicit_local: explicit_local,
+            previous: self.last,
+        }
+        return YamlMap { last: Some(node), count: self.count + 1 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn entry_at(self, index: i64) -> Option[(String, YamlValue)] {
+        if index < 0 || index >= self.count { return None }
+        let mut skip = self.count - 1 - index
+        let mut cur = self.last
+        while skip > 0 {
+            let node = cur orelse { return None }
+            cur = node.previous
+            skip -= 1
+        }
+        let target = cur orelse { return None }
+        return Some((target.key, target.value))
+    }
+}
+
+// Convert a `YamlError` into a `KOV-37` `std.diag.SourceDiag` with zero-based
+// UTF-8 byte spans and security remediation guidance.
+pub fn yaml_to_source_diag(err: YamlError, file_id: i64) -> SourceDiag {
+    let diag = SourceDiag.create("YAML", Severity.Error, err.reason)
+    let end = if err.end_offset > err.offset { err.end_offset } else { err.offset + 1 }
+    let labels = diag.labels
+    labels.push(LabeledSpan {
+        span: SourceSpan { file_id: file_id, start: err.offset, end: end },
+        label: err.reason,
+        severity: Severity.Error,
+    })
+    let help = diag.help
+    match err.kind {
+        .ForbiddenTag => {
+            help.push("x.yaml enforces the safe YAML 1.2 Core Schema and permanently forbids `!tag` / `!!type` constructors")
+        },
+        .AliasExpansionBudgetExceeded => {
+            help.push("reduce repeated `*alias` / `<<` expansions or adjust `YamlParseOptions.max_alias_expansions` if trusted")
+        },
+        .ExpandedBytesBudgetExceeded => {
+            help.push("alias materialization exceeded `YamlParseOptions.max_expanded_bytes` (Billion Laughs protection)")
+        },
+        .TabIndentation => {
+            help.push("replace leading tab characters with spaces; YAML 1.2 forbids tabs in structural indentation")
+        },
+        _ => {},
+    }
+    return diag
+}
+
+// ── Anchor Registry & Budgeted Deep Alias Materialization ─────────────────────
+
+struct YamlAnchorEntry {
+    name: String,
+    value: YamlValue,
+    previous: Option[ref YamlAnchorEntry],
+}
+
+struct YamlActiveAnchor {
+    name: String,
+    previous: Option[ref YamlActiveAnchor],
+}
+
+struct YamlParseState {
+    pos: i64,
+    line: i64,
+    col: i64,
+    anchors: Option[ref YamlAnchorEntry],
+    anchor_count: i64,
+    active_anchors: Option[ref YamlActiveAnchor],
+    alias_expansions: i64,
+    expanded_bytes: i64,
+}
+
+@pure
+fn yaml_buf_snapshot(buf: i64) -> String {
+    let s = unsafe { keel_buf_as_str(buf) }
+    return s ++ ""
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_is_active_anchor(head: Option[ref YamlActiveAnchor], name: String) -> bool {
+    let mut cur = head
+    while true {
+        let node = cur orelse { return false }
+        if node.name == name { return true }
+        cur = node.previous
+    }
+    return false
+}
+
+@pure
+fn yaml_push_active_anchor(st: YamlParseState, name: String) -> YamlParseState {
+    if name == "" { return st }
+    let node = new YamlActiveAnchor { name: name, previous: st.active_anchors }
+    return YamlParseState {
+        pos: st.pos,
+        line: st.line,
+        col: st.col,
+        anchors: st.anchors,
+        anchor_count: st.anchor_count,
+        active_anchors: Some(node),
+        alias_expansions: st.alias_expansions,
+        expanded_bytes: st.expanded_bytes,
+    }
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_pop_active_anchor(st: YamlParseState, had_anchor: bool) -> YamlParseState {
+    if !had_anchor { return st }
+    let popped = match st.active_anchors {
+        Some(node) => node.previous,
+        None => None,
+    }
+    return YamlParseState {
+        pos: st.pos,
+        line: st.line,
+        col: st.col,
+        anchors: st.anchors,
+        anchor_count: st.anchor_count,
+        active_anchors: popped,
+        alias_expansions: st.alias_expansions,
+        expanded_bytes: st.expanded_bytes,
+    }
+}
+
+@pure
+fn yaml_register_anchor(
+    st: YamlParseState,
+    opts: YamlParseOptions,
+    name: String,
+    value: YamlValue,
+    offset: i64,
+    end_offset: i64,
+    line: i64,
+    col: i64,
+) -> Result[YamlParseState, YamlError] {
+    if name == "" { return Ok(st) }
+    if st.anchor_count + 1 > opts.max_anchors {
+        return Err(yaml_err(YamlErrKind.MaxAnchorsExceeded, offset, end_offset, line, col,
+            "YAML anchor count exceeded `max_anchors` quota (" ++ fmt_i64(opts.max_anchors) ++ ")"))
+    }
+    let node = new YamlAnchorEntry { name: name, value: value, previous: st.anchors }
+    return Ok(YamlParseState {
+        pos: st.pos,
+        line: st.line,
+        col: st.col,
+        anchors: Some(node),
+        anchor_count: st.anchor_count + 1,
+        active_anchors: st.active_anchors,
+        alias_expansions: st.alias_expansions,
+        expanded_bytes: st.expanded_bytes,
+    })
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_lookup_anchor(head: Option[ref YamlAnchorEntry], name: String) -> Option[YamlValue] {
+    let mut cur = head
+    while true {
+        let node = cur orelse { return None }
+        if node.name == name { return Some(node.value) }
+        cur = node.previous
+    }
+    return None
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_scalar_weight(val: YamlValue) -> i64 {
+    return match val {
+        .Null => 4,
+        .Bool(_) => 5,
+        .Int(_) => 8,
+        .Float(fl) => if fl.raw.len > 8 { fl.raw.len } else { 8 },
+        .Str(s) => if s.len > 0 { s.len } else { 1 },
+        .Seq(_) => 16,
+        .Map(_) => 16,
+    }
+}
+
+// Deeply materialize an aliased value while charging EVERY cloned node and byte
+// against `max_alias_expansions` and `max_expanded_bytes`. An exponential alias
+// graph (Billion Laughs) halts in O(quota) steps before allocating amplified memory.
+@pure
+fn yaml_clone_alias_budgeted(
+    value: YamlValue,
+    st: YamlParseState,
+    opts: YamlParseOptions,
+    span_start: i64,
+    span_end: i64,
+    line: i64,
+    col: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, span_start, span_end, line, col,
+            "alias expansion exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let next_steps = st.alias_expansions + 1
+    if next_steps > opts.max_alias_expansions {
+        return Err(yaml_err(YamlErrKind.AliasExpansionBudgetExceeded, span_start, span_end, line, col,
+            "YAML alias expansion exceeded `max_alias_expansions` quota (" ++ fmt_i64(opts.max_alias_expansions) ++ ")"))
+    }
+    let next_bytes = st.expanded_bytes + yaml_scalar_weight(value)
+    if next_bytes > opts.max_expanded_bytes {
+        return Err(yaml_err(YamlErrKind.ExpandedBytesBudgetExceeded, span_start, span_end, line, col,
+            "YAML alias expansion exceeded `max_expanded_bytes` quota (" ++ fmt_i64(opts.max_expanded_bytes) ++ ")"))
+    }
+    let mut cur_st = YamlParseState {
+        pos: st.pos,
+        line: st.line,
+        col: st.col,
+        anchors: st.anchors,
+        anchor_count: st.anchor_count,
+        active_anchors: st.active_anchors,
+        alias_expansions: next_steps,
+        expanded_bytes: next_bytes,
+    }
+    match value {
+        .Seq(seq) => {
+            let mut out = YamlSeq.empty()
+            let mut i = 0
+            while i < seq.len() {
+                if let Some(item) = seq.get(i) {
+                    let (cloned, next_s) = try yaml_clone_alias_budgeted(
+                        item, cur_st, opts, span_start, span_end, line, col, depth + 1)
+                    cur_st = next_s
+                    out = out.push(cloned)
+                }
+                i += 1
+            }
+            return Ok((YamlValue.Seq(out), cur_st))
+        },
+        .Map(mp) => {
+            let mut out = YamlMap.empty()
+            let mut i = 0
+            while i < mp.len() {
+                if let Some((k, v)) = mp.entry_at(i) {
+                    let next_key_bytes = cur_st.expanded_bytes + k.len
+                    if next_key_bytes > opts.max_expanded_bytes {
+                        return Err(yaml_err(YamlErrKind.ExpandedBytesBudgetExceeded, span_start, span_end, line, col,
+                            "YAML alias expansion exceeded `max_expanded_bytes` quota (" ++ fmt_i64(opts.max_expanded_bytes) ++ ")"))
+                    }
+                    cur_st = YamlParseState {
+                        pos: cur_st.pos,
+                        line: cur_st.line,
+                        col: cur_st.col,
+                        anchors: cur_st.anchors,
+                        anchor_count: cur_st.anchor_count,
+                        active_anchors: cur_st.active_anchors,
+                        alias_expansions: cur_st.alias_expansions,
+                        expanded_bytes: next_key_bytes,
+                    }
+                    let (cloned_v, next_s) = try yaml_clone_alias_budgeted(
+                        v, cur_st, opts, span_start, span_end, line, col, depth + 1)
+                    cur_st = next_s
+                    out = out.put_flagged(k, cloned_v, false)
+                }
+                i += 1
+            }
+            return Ok((YamlValue.Map(out), cur_st))
+        },
+        _ => {
+            return Ok((value, cur_st))
+        },
+    }
+}
+
+// ── Lexical & Scalar Helpers ──────────────────────────────────────────────────
+
+@pure @no_alloc @no_suspend
+fn yaml_is_digit(b: u8) -> bool {
+    return b >= 48 as u8 && b <= 57 as u8
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_hex_val(b: u8) -> i64 {
+    if b >= 48 as u8 && b <= 57 as u8 { return (b - 48 as u8) as i64 }
+    if b >= 65 as u8 && b <= 70 as u8 { return (b - 65 as u8) as i64 + 10 }
+    if b >= 97 as u8 && b <= 102 as u8 { return (b - 97 as u8) as i64 + 10 }
+    return -1
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_is_space_or_tab(b: u8) -> bool {
+    return b == 32 as u8 || b == 9 as u8
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_is_eol(b: u8) -> bool {
+    return b == 10 as u8 || b == 13 as u8
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_is_anchor_char(b: u8) -> bool {
+    if yaml_is_space_or_tab(b) || yaml_is_eol(b) { return false }
+    if b == 44 as u8 || b == 91 as u8 || b == 93 as u8 || b == 123 as u8 || b == 125 as u8 {
+        return false
+    }
+    return b > 32 as u8
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_advance_one(text: String, st: YamlParseState) -> YamlParseState {
+    if st.pos >= text.len { return st }
+    let b = text[st.pos]
+    if b == 13 as u8 {
+        if st.pos + 1 < text.len && text[st.pos + 1] == 10 as u8 {
+            return YamlParseState {
+                pos: st.pos + 2,
+                line: st.line + 1,
+                col: 1,
+                anchors: st.anchors,
+                anchor_count: st.anchor_count,
+                active_anchors: st.active_anchors,
+                alias_expansions: st.alias_expansions,
+                expanded_bytes: st.expanded_bytes,
+            }
+        }
+        return YamlParseState {
+            pos: st.pos + 1,
+            line: st.line + 1,
+            col: 1,
+            anchors: st.anchors,
+            anchor_count: st.anchor_count,
+            active_anchors: st.active_anchors,
+            alias_expansions: st.alias_expansions,
+            expanded_bytes: st.expanded_bytes,
+        }
+    }
+    if b == 10 as u8 {
+        return YamlParseState {
+            pos: st.pos + 1,
+            line: st.line + 1,
+            col: 1,
+            anchors: st.anchors,
+            anchor_count: st.anchor_count,
+            active_anchors: st.active_anchors,
+            alias_expansions: st.alias_expansions,
+            expanded_bytes: st.expanded_bytes,
+        }
+    }
+    return YamlParseState {
+        pos: st.pos + 1,
+        line: st.line,
+        col: st.col + 1,
+        anchors: st.anchors,
+        anchor_count: st.anchor_count,
+        active_anchors: st.active_anchors,
+        alias_expansions: st.alias_expansions,
+        expanded_bytes: st.expanded_bytes,
+    }
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_with_cursor(st: YamlParseState, pos: i64, line: i64, col: i64) -> YamlParseState {
+    return YamlParseState {
+        pos: pos,
+        line: line,
+        col: col,
+        anchors: st.anchors,
+        anchor_count: st.anchor_count,
+        active_anchors: st.active_anchors,
+        alias_expansions: st.alias_expansions,
+        expanded_bytes: st.expanded_bytes,
+    }
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_skip_inline_spaces_and_comment(text: String, mut st: YamlParseState) -> YamlParseState {
+    let mut preceded_by_ws = st.col == 1
+    while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+        preceded_by_ws = true
+        st = yaml_advance_one(text, st)
+    }
+    if st.pos < text.len && text[st.pos] == 35 as u8 && preceded_by_ws {
+        while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+    }
+    return st
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_skip_flow_ws(text: String, mut st: YamlParseState) -> YamlParseState {
+    while st.pos < text.len {
+        let b = text[st.pos]
+        if yaml_is_space_or_tab(b) || yaml_is_eol(b) {
+            st = yaml_advance_one(text, st)
+        } else if b == 35 as u8 {
+            while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+                st = yaml_advance_one(text, st)
+            }
+        } else {
+            break
+        }
+    }
+    return st
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_at_doc_marker(text: String, pos: i64, marker_byte: u8) -> bool {
+    if pos + 3 > text.len { return false }
+    if text[pos] != marker_byte || text[pos + 1] != marker_byte || text[pos + 2] != marker_byte {
+        return false
+    }
+    if pos + 3 == text.len { return true }
+    let next = text[pos + 3]
+    return yaml_is_space_or_tab(next) || yaml_is_eol(next)
+}
+
+struct YamlLineLookahead {
+    eof: bool,
+    doc_end: bool,
+    doc_start: bool,
+    indent: i64,
+    content_pos: i64,
+    line: i64,
+}
+
+// Inspect the next non-blank, non-comment line starting from line-start (or
+// advancing from current EOL). Rejects tabs inside leading indentation.
+@pure @no_alloc @no_suspend
+fn yaml_peek_next_significant_line(text: String, start_st: YamlParseState) -> Result[YamlLineLookahead, YamlError] {
+    let mut cur = start_st
+    if cur.col != 1 {
+        cur = yaml_skip_inline_spaces_and_comment(text, cur)
+        if cur.pos < text.len && yaml_is_eol(text[cur.pos]) {
+            cur = yaml_advance_one(text, cur)
+        }
+    }
+    while cur.pos < text.len {
+        let line_no = cur.line
+        let mut p = cur.pos
+        let mut indent = 0
+        while p < text.len && text[p] == 32 as u8 {
+            p += 1
+            indent += 1
+        }
+        if p < text.len && text[p] == 9 as u8 {
+            // Allow trailing whitespace-only or comment-only lines even with tabs;
+            // forbid tabs before actual YAML content tokens.
+            let tab_pos = p
+            let tab_col = indent + 1
+            let mut probe = p
+            while probe < text.len && yaml_is_space_or_tab(text[probe]) {
+                probe += 1
+            }
+            if probe >= text.len || yaml_is_eol(text[probe]) || text[probe] == 35 as u8 {
+                cur = yaml_with_cursor(cur, probe, line_no, indent + 1)
+                if cur.pos < text.len && text[cur.pos] == 35 as u8 {
+                    while cur.pos < text.len && !yaml_is_eol(text[cur.pos]) {
+                        cur = yaml_advance_one(text, cur)
+                    }
+                }
+                if cur.pos < text.len && yaml_is_eol(text[cur.pos]) {
+                    cur = yaml_advance_one(text, cur)
+                }
+                continue
+            }
+            return Err(yaml_err(YamlErrKind.TabIndentation, tab_pos, tab_pos + 1, line_no, tab_col,
+                "tab character is forbidden in YAML structural indentation"))
+        }
+        if p >= text.len {
+            return Ok(YamlLineLookahead {
+                eof: true, doc_end: false, doc_start: false, indent: 0, content_pos: p, line: line_no,
+            })
+        }
+        if yaml_is_eol(text[p]) {
+            cur = yaml_with_cursor(cur, p, line_no, indent + 1)
+            cur = yaml_advance_one(text, cur)
+            continue
+        }
+        if text[p] == 35 as u8 {
+            cur = yaml_with_cursor(cur, p, line_no, indent + 1)
+            while cur.pos < text.len && !yaml_is_eol(text[cur.pos]) {
+                cur = yaml_advance_one(text, cur)
+            }
+            if cur.pos < text.len && yaml_is_eol(text[cur.pos]) {
+                cur = yaml_advance_one(text, cur)
+            }
+            continue
+        }
+        if indent == 0 && yaml_at_doc_marker(text, p, 46 as u8) {
+            return Ok(YamlLineLookahead {
+                eof: false, doc_end: true, doc_start: false, indent: 0, content_pos: p, line: line_no,
+            })
+        }
+        if indent == 0 && yaml_at_doc_marker(text, p, 45 as u8) {
+            return Ok(YamlLineLookahead {
+                eof: false, doc_end: false, doc_start: true, indent: 0, content_pos: p, line: line_no,
+            })
+        }
+        return Ok(YamlLineLookahead {
+            eof: false, doc_end: false, doc_start: false, indent: indent, content_pos: p, line: line_no,
+        })
+    }
+    return Ok(YamlLineLookahead {
+        eof: true, doc_end: false, doc_start: false, indent: 0, content_pos: text.len, line: cur.line,
+    })
+}
+
+@pure
+fn yaml_push_utf8_scalar(
+    buf: i64,
+    cp: i64,
+    offset: i64,
+    end_offset: i64,
+    line: i64,
+    col: i64,
+) -> Result[void, YamlError] {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Err(yaml_err(YamlErrKind.InvalidUnicodeScalar, offset, end_offset, line, col,
+            "invalid Unicode scalar value in YAML escape"))
+    }
+    if cp <= 127 {
+        unsafe { keel_buf_push_byte(buf, cp) }
+    } else if cp <= 2047 {
+        unsafe {
+            keel_buf_push_byte(buf, 192 | (cp >> 6))
+            keel_buf_push_byte(buf, 128 | (cp & 63))
+        }
+    } else if cp <= 65535 {
+        unsafe {
+            keel_buf_push_byte(buf, 224 | (cp >> 12))
+            keel_buf_push_byte(buf, 128 | ((cp >> 6) & 63))
+            keel_buf_push_byte(buf, 128 | (cp & 63))
+        }
+    } else {
+        unsafe {
+            keel_buf_push_byte(buf, 240 | (cp >> 18))
+            keel_buf_push_byte(buf, 128 | ((cp >> 12) & 63))
+            keel_buf_push_byte(buf, 128 | ((cp >> 6) & 63))
+            keel_buf_push_byte(buf, 128 | (cp & 63))
+        }
+    }
+    return Ok(void)
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_read_hex_escape(
+    text: String,
+    start: i64,
+    digits: i64,
+    esc_offset: i64,
+    line: i64,
+    col: i64,
+) -> Result[i64, YamlError] {
+    if start + digits > text.len {
+        return Err(yaml_err(YamlErrKind.InvalidEscape, esc_offset, text.len, line, col,
+            "truncated hexadecimal escape sequence in YAML double-quoted string"))
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < digits {
+        let hv = yaml_hex_val(text[start + i])
+        if hv < 0 {
+            return Err(yaml_err(YamlErrKind.InvalidEscape, esc_offset, start + i + 1, line, col,
+                "invalid hex digit in YAML escape sequence"))
+        }
+        acc = (acc << 4) | hv
+        i += 1
+    }
+    return Ok(acc)
+}
+
+@pure
+fn yaml_parse_double_quoted(text: String, mut st: YamlParseState) -> Result[(String, YamlParseState), YamlError] {
+    let q_off = st.pos
+    let q_line = st.line
+    let q_col = st.col
+    st = yaml_advance_one(text, st)
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+
+    while st.pos < text.len {
+        let b = text[st.pos]
+        if b == 34 as u8 {
+            st = yaml_advance_one(text, st)
+            return Ok((yaml_buf_snapshot(buf), st))
+        }
+        if b == 92 as u8 {
+            let esc_off = st.pos
+            let esc_line = st.line
+            let esc_col = st.col
+            st = yaml_advance_one(text, st)
+            if st.pos >= text.len {
+                return Err(yaml_err(YamlErrKind.UnterminatedQuote, q_off, st.pos, q_line, q_col,
+                    "unterminated double-quoted YAML string"))
+            }
+            let code = text[st.pos]
+            if yaml_is_eol(code) {
+                st = yaml_advance_one(text, st)
+                while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+                    st = yaml_advance_one(text, st)
+                }
+            } else if code == 48 as u8 {
+                unsafe { keel_buf_push_byte(buf, 0) }
+                st = yaml_advance_one(text, st)
+            } else if code == 97 as u8 {
+                unsafe { keel_buf_push_byte(buf, 7) }
+                st = yaml_advance_one(text, st)
+            } else if code == 98 as u8 {
+                unsafe { keel_buf_push_byte(buf, 8) }
+                st = yaml_advance_one(text, st)
+            } else if code == 116 as u8 || code == 9 as u8 {
+                unsafe { keel_buf_push_byte(buf, 9) }
+                st = yaml_advance_one(text, st)
+            } else if code == 110 as u8 {
+                unsafe { keel_buf_push_byte(buf, 10) }
+                st = yaml_advance_one(text, st)
+            } else if code == 118 as u8 {
+                unsafe { keel_buf_push_byte(buf, 11) }
+                st = yaml_advance_one(text, st)
+            } else if code == 102 as u8 {
+                unsafe { keel_buf_push_byte(buf, 12) }
+                st = yaml_advance_one(text, st)
+            } else if code == 114 as u8 {
+                unsafe { keel_buf_push_byte(buf, 13) }
+                st = yaml_advance_one(text, st)
+            } else if code == 101 as u8 {
+                unsafe { keel_buf_push_byte(buf, 27) }
+                st = yaml_advance_one(text, st)
+            } else if code == 32 as u8 || code == 34 as u8 || code == 47 as u8 || code == 92 as u8 {
+                unsafe { keel_buf_push_byte(buf, code as i64) }
+                st = yaml_advance_one(text, st)
+            } else if code == 120 as u8 {
+                st = yaml_advance_one(text, st)
+                let cp = try yaml_read_hex_escape(text, st.pos, 2, esc_off, esc_line, esc_col)
+                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 2, esc_line, esc_col)
+                st = yaml_with_cursor(st, st.pos + 2, st.line, st.col + 2)
+            } else if code == 117 as u8 {
+                st = yaml_advance_one(text, st)
+                let cp = try yaml_read_hex_escape(text, st.pos, 4, esc_off, esc_line, esc_col)
+                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 4, esc_line, esc_col)
+                st = yaml_with_cursor(st, st.pos + 4, st.line, st.col + 4)
+            } else if code == 85 as u8 {
+                st = yaml_advance_one(text, st)
+                let cp = try yaml_read_hex_escape(text, st.pos, 8, esc_off, esc_line, esc_col)
+                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 8, esc_line, esc_col)
+                st = yaml_with_cursor(st, st.pos + 8, st.line, st.col + 8)
+            } else {
+                return Err(yaml_err(YamlErrKind.InvalidEscape, esc_off, st.pos + 1, esc_line, esc_col,
+                    "unsupported escape sequence in YAML double-quoted string"))
+            }
+        } else if yaml_is_eol(b) {
+            // YAML multi-line double-quoted flow folding: single line break folds to space,
+            // consecutive empty lines emit line feeds.
+            st = yaml_advance_one(text, st)
+            let mut empty_lines = 0
+            while st.pos < text.len {
+                while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+                    st = yaml_advance_one(text, st)
+                }
+                if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+                    empty_lines += 1
+                    st = yaml_advance_one(text, st)
+                } else {
+                    break
+                }
+            }
+            if empty_lines == 0 {
+                unsafe { keel_buf_push_byte(buf, 32) }
+            } else {
+                let mut k = 0
+                while k < empty_lines {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    k += 1
+                }
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+            st = yaml_advance_one(text, st)
+        }
+    }
+    return Err(yaml_err(YamlErrKind.UnterminatedQuote, q_off, st.pos, q_line, q_col,
+        "unterminated double-quoted YAML string"))
+}
+
+@pure
+fn yaml_parse_single_quoted(text: String, mut st: YamlParseState) -> Result[(String, YamlParseState), YamlError] {
+    let q_off = st.pos
+    let q_line = st.line
+    let q_col = st.col
+    st = yaml_advance_one(text, st)
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+
+    while st.pos < text.len {
+        let b = text[st.pos]
+        if b == 39 as u8 {
+            if st.pos + 1 < text.len && text[st.pos + 1] == 39 as u8 {
+                unsafe { keel_buf_push_byte(buf, 39) }
+                st = yaml_with_cursor(st, st.pos + 2, st.line, st.col + 2)
+                continue
+            }
+            st = yaml_advance_one(text, st)
+            return Ok((yaml_buf_snapshot(buf), st))
+        }
+        if yaml_is_eol(b) {
+            st = yaml_advance_one(text, st)
+            let mut empty_lines = 0
+            while st.pos < text.len {
+                while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+                    st = yaml_advance_one(text, st)
+                }
+                if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+                    empty_lines += 1
+                    st = yaml_advance_one(text, st)
+                } else {
+                    break
+                }
+            }
+            if empty_lines == 0 {
+                unsafe { keel_buf_push_byte(buf, 32) }
+            } else {
+                let mut k = 0
+                while k < empty_lines {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    k += 1
+                }
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+            st = yaml_advance_one(text, st)
+        }
+    }
+    return Err(yaml_err(YamlErrKind.UnterminatedQuote, q_off, st.pos, q_line, q_col,
+        "unterminated single-quoted YAML string"))
+}
+
+// Parse literal `|` or folded `>` block scalar with chomping (`-`, `+`, clip)
+// and optional explicit indentation indicator `1`..`9`.
+@pure
+fn yaml_parse_block_scalar(
+    text: String,
+    mut st: YamlParseState,
+    min_indent: i64,
+) -> Result[(String, YamlParseState), YamlError] {
+    let hdr_off = st.pos
+    let hdr_line = st.line
+    let hdr_col = st.col
+    let folded = text[st.pos] == 62 as u8
+    st = yaml_advance_one(text, st)
+
+    // chomp: 0 = clip (default), -1 = strip (`-`), 1 = keep (`+`)
+    let mut chomp = 0
+    let mut explicit_indent = 0
+    let mut k = 0
+    while k < 2 && st.pos < text.len {
+        let c = text[st.pos]
+        if chomp == 0 && (c == 45 as u8 || c == 43 as u8) {
+            chomp = if c == 45 as u8 { -1 } else { 1 }
+            st = yaml_advance_one(text, st)
+        } else if explicit_indent == 0 && c >= 49 as u8 && c <= 57 as u8 {
+            explicit_indent = (c - 48 as u8) as i64
+            st = yaml_advance_one(text, st)
+        } else {
+            break
+        }
+        k += 1
+    }
+
+    let mut saw_ws = false
+    while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+        saw_ws = true
+        st = yaml_advance_one(text, st)
+    }
+    if st.pos < text.len && text[st.pos] == 35 as u8 {
+        if !saw_ws {
+            return Err(yaml_err(YamlErrKind.InvalidBlockScalarHeader, hdr_off, st.pos + 1, hdr_line, hdr_col,
+                "YAML block scalar comment must be preceded by whitespace"))
+        }
+        while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+    }
+    if st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+        return Err(yaml_err(YamlErrKind.InvalidBlockScalarHeader, hdr_off, st.pos + 1, hdr_line, hdr_col,
+            "invalid trailing characters in YAML block scalar header"))
+    }
+    if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+        st = yaml_advance_one(text, st)
+    }
+
+    let parent_floor = if min_indent < 0 { 0 } else { min_indent }
+    let mut content_indent = if explicit_indent > 0 { parent_floor + explicit_indent } else { 0 }
+    if explicit_indent == 0 {
+        // Auto-detect indentation from the first non-empty content line.
+        let mut scan = st
+        let mut max_blank_spaces = 0
+        let mut max_blank_off = scan.pos
+        let mut max_blank_line = scan.line
+        while scan.pos < text.len {
+            let line_start = scan.pos
+            let line_no = scan.line
+            let mut spaces = 0
+            while scan.pos < text.len && text[scan.pos] == 32 as u8 {
+                scan = yaml_advance_one(text, scan)
+                spaces += 1
+            }
+            if scan.pos >= text.len || yaml_is_eol(text[scan.pos]) {
+                if spaces > max_blank_spaces {
+                    max_blank_spaces = spaces
+                    max_blank_off = line_start
+                    max_blank_line = line_no
+                }
+                if scan.pos < text.len {
+                    scan = yaml_advance_one(text, scan)
+                }
+                continue
+            }
+            if spaces == 0 && (yaml_at_doc_marker(text, line_start, 46 as u8) || yaml_at_doc_marker(text, line_start, 45 as u8)) {
+                break
+            }
+            if spaces <= min_indent {
+                break
+            }
+            if text[scan.pos] == 9 as u8 {
+                return Err(yaml_err(YamlErrKind.TabIndentation, scan.pos, scan.pos + 1, line_no, spaces + 1,
+                    "tab character is forbidden in YAML block scalar indentation"))
+            }
+            content_indent = spaces
+            if max_blank_spaces > content_indent {
+                return Err(yaml_err(YamlErrKind.InvalidIndentation, max_blank_off, max_blank_off + max_blank_spaces,
+                    max_blank_line, 1,
+                    "leading blank line in YAML block scalar has more spaces than first content line"))
+            }
+            break
+        }
+        if content_indent == 0 {
+            content_indent = parent_floor + 1
+        }
+    }
+
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut had_content = false
+    let mut pending_breaks = 0
+    let mut prev_more_indented = false
+
+    while st.pos < text.len {
+        let line_start_st = st
+        let mut spaces = 0
+        let mut p = st.pos
+        while p < text.len && spaces < content_indent && text[p] == 32 as u8 {
+            p += 1
+            spaces += 1
+        }
+        if spaces < content_indent {
+            if p < text.len && text[p] == 9 as u8 && spaces > min_indent {
+                return Err(yaml_err(YamlErrKind.TabIndentation, p, p + 1, st.line, spaces + 1,
+                    "tab character is forbidden in YAML block scalar indentation"))
+            }
+            if p >= text.len {
+                st = yaml_with_cursor(st, p, st.line, spaces + 1)
+                break
+            }
+            if yaml_is_eol(text[p]) {
+                st = yaml_with_cursor(st, p, st.line, spaces + 1)
+                st = yaml_advance_one(text, st)
+                pending_breaks += 1
+                continue
+            }
+            // Dedented non-empty line terminates the block scalar.
+            st = line_start_st
+            break
+        }
+        if spaces == 0 && (yaml_at_doc_marker(text, line_start_st.pos, 46 as u8) || yaml_at_doc_marker(text, line_start_st.pos, 45 as u8)) {
+            st = line_start_st
+            break
+        }
+        st = yaml_with_cursor(st, p, st.line, spaces + 1)
+        if st.pos >= text.len || yaml_is_eol(text[st.pos]) {
+            if st.pos < text.len {
+                st = yaml_advance_one(text, st)
+            }
+            pending_breaks += 1
+            continue
+        }
+
+        let cur_more_indented = text[st.pos] == 32 as u8 || text[st.pos] == 9 as u8
+        if !had_content {
+            let mut b_idx = 0
+            while b_idx < pending_breaks {
+                unsafe { keel_buf_push_byte(buf, 10) }
+                b_idx += 1
+            }
+        } else if !folded {
+            let mut b_idx = 0
+            while b_idx < pending_breaks {
+                unsafe { keel_buf_push_byte(buf, 10) }
+                b_idx += 1
+            }
+        } else {
+            // Folded `>` rule (YAML 1.2 §8.1.3):
+            // - Around more-indented lines, all line breaks are preserved.
+            // - Between normal-indented lines, 1 break -> ' ', N breaks -> (N - 1) '\n'.
+            if prev_more_indented || cur_more_indented {
+                let mut b_idx = 0
+                while b_idx < pending_breaks {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    b_idx += 1
+                }
+            } else if pending_breaks == 1 {
+                unsafe { keel_buf_push_byte(buf, 32) }
+            } else if pending_breaks > 1 {
+                let mut b_idx = 0
+                while b_idx < pending_breaks - 1 {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    b_idx += 1
+                }
+            }
+        }
+        pending_breaks = 0
+        had_content = true
+        prev_more_indented = cur_more_indented
+
+        while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+            unsafe { keel_buf_push_byte(buf, text[st.pos] as i64) }
+            st = yaml_advance_one(text, st)
+        }
+        if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+            pending_breaks = 1
+        }
+    }
+
+    if chomp == -1 {
+        // Strip (`-`): keep zero trailing line breaks.
+    } else if chomp == 1 {
+        // Keep (`+`): keep all trailing line breaks.
+        let mut b_idx = 0
+        while b_idx < pending_breaks {
+            unsafe { keel_buf_push_byte(buf, 10) }
+            b_idx += 1
+        }
+    } else {
+        // Clip (default): single trailing '\n' if body had non-empty content.
+        if had_content && pending_breaks > 0 {
+            unsafe { keel_buf_push_byte(buf, 10) }
+        }
+    }
+
+    return Ok((yaml_buf_snapshot(buf), st))
+}
+
+// ── YAML 1.2 Core Schema Plain Scalar Type Resolution ────────────────────────
+
+@pure @no_alloc @no_suspend
+fn yaml_parse_core_int(
+    raw: String,
+    offset: i64,
+    end_offset: i64,
+    line: i64,
+    col: i64,
+) -> Result[Option[i64], YamlError] {
+    if raw.len == 0 { return Ok(None) }
+    if raw.len >= 3 && raw[0] == 48 as u8 && (raw[1] == 120 as u8 || raw[1] == 88 as u8) {
+        let mut i = 2
+        while i < raw.len {
+            if yaml_hex_val(raw[i]) < 0 { return Ok(None) }
+            i += 1
+        }
+        let mut acc: i64 = 0
+        i = 2
+        while i < raw.len {
+            let d = yaml_hex_val(raw[i])
+            let m = acc.checked_mul(16) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "hexadecimal YAML integer overflows `i64`"))
+            }
+            acc = m.checked_add(d) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "hexadecimal YAML integer overflows `i64`"))
+            }
+            i += 1
+        }
+        return Ok(Some(acc))
+    }
+    if raw.len >= 3 && raw[0] == 48 as u8 && (raw[1] == 111 as u8 || raw[1] == 79 as u8) {
+        let mut i = 2
+        while i < raw.len {
+            if raw[i] < 48 as u8 || raw[i] > 55 as u8 { return Ok(None) }
+            i += 1
+        }
+        let mut acc: i64 = 0
+        i = 2
+        while i < raw.len {
+            let d = (raw[i] - 48 as u8) as i64
+            let m = acc.checked_mul(8) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "octal YAML integer overflows `i64`"))
+            }
+            acc = m.checked_add(d) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "octal YAML integer overflows `i64`"))
+            }
+            i += 1
+        }
+        return Ok(Some(acc))
+    }
+
+    let neg = raw[0] == 45 as u8
+    let mut start = if neg || raw[0] == 43 as u8 { 1 } else { 0 }
+    if start >= raw.len { return Ok(None) }
+    let mut i = start
+    while i < raw.len {
+        if !yaml_is_digit(raw[i]) { return Ok(None) }
+        i += 1
+    }
+    let mut acc: i64 = 0
+    while start < raw.len {
+        let d = (raw[start] - 48 as u8) as i64
+        let m = acc.checked_mul(10) orelse {
+            return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                "decimal YAML integer overflows `i64`"))
+        }
+        if neg {
+            acc = m.checked_sub(d) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "decimal YAML integer underflows `i64`"))
+            }
+        } else {
+            acc = m.checked_add(d) orelse {
+                return Err(yaml_err(YamlErrKind.IntegerOverflow, offset, end_offset, line, col,
+                    "decimal YAML integer overflows `i64`"))
+            }
+        }
+        start += 1
+    }
+    return Ok(Some(acc))
+}
+
+@pure
+fn yaml_parse_core_float(raw: String) -> Option[YamlFloat] {
+    if raw == ".inf" || raw == ".Inf" || raw == ".INF" || raw == "+.inf" || raw == "+.Inf" || raw == "+.INF" {
+        return Some(YamlFloat { kind: YamlFloatKind.PosInf, raw: ".inf" })
+    }
+    if raw == "-.inf" || raw == "-.Inf" || raw == "-.INF" {
+        return Some(YamlFloat { kind: YamlFloatKind.NegInf, raw: "-.inf" })
+    }
+    if raw == ".nan" || raw == ".NaN" || raw == ".NAN" {
+        return Some(YamlFloat { kind: YamlFloatKind.Nan, raw: ".nan" })
+    }
+    if raw.len == 0 { return None }
+    let neg = raw[0] == 45 as u8
+    let mut pos = if neg || raw[0] == 43 as u8 { 1 } else { 0 }
+    if pos >= raw.len { return None }
+
+    let mut int_digits = 0
+    let int_start = pos
+    while pos < raw.len && yaml_is_digit(raw[pos]) {
+        int_digits += 1
+        pos += 1
+    }
+
+    let mut saw_dot = false
+    let mut frac_start = 0
+    let mut frac_digits = 0
+    if pos < raw.len && raw[pos] == 46 as u8 {
+        saw_dot = true
+        pos += 1
+        frac_start = pos
+        while pos < raw.len && yaml_is_digit(raw[pos]) {
+            frac_digits += 1
+            pos += 1
+        }
+    }
+
+    if int_digits == 0 && frac_digits == 0 { return None }
+
+    let mut saw_exp = false
+    let mut exp_start = 0
+    if pos < raw.len && (raw[pos] == 101 as u8 || raw[pos] == 69 as u8) {
+        saw_exp = true
+        exp_start = pos
+        pos += 1
+        if pos < raw.len && (raw[pos] == 43 as u8 || raw[pos] == 45 as u8) {
+            pos += 1
+        }
+        let mut exp_digits = 0
+        while pos < raw.len && yaml_is_digit(raw[pos]) {
+            exp_digits += 1
+            pos += 1
+        }
+        if exp_digits == 0 { return None }
+    }
+
+    if pos != raw.len || (!saw_dot && !saw_exp) {
+        return None
+    }
+
+    // Normalize into RFC 8259 JSON-compatible decimal text (`-.5` -> `-0.5`, `1.` -> `1.0`).
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    if neg { unsafe { keel_buf_push_byte(buf, 45) } }
+    if int_digits == 0 {
+        unsafe { keel_buf_push_byte(buf, 48) }
+    } else {
+        let mut i = 0
+        // Collapse multiple leading zeros in integer mantissa so `JsonCursor` accepts it.
+        let mut first_nz = int_start
+        while first_nz + 1 < int_start + int_digits && raw[first_nz] == 48 as u8 {
+            first_nz += 1
+        }
+        i = first_nz
+        while i < int_start + int_digits {
+            unsafe { keel_buf_push_byte(buf, raw[i] as i64) }
+            i += 1
+        }
+    }
+    if saw_dot {
+        unsafe { keel_buf_push_byte(buf, 46) }
+        if frac_digits == 0 {
+            unsafe { keel_buf_push_byte(buf, 48) }
+        } else {
+            let mut i = frac_start
+            while i < frac_start + frac_digits {
+                unsafe { keel_buf_push_byte(buf, raw[i] as i64) }
+                i += 1
+            }
+        }
+    }
+    if saw_exp {
+        let mut i = exp_start
+        while i < raw.len {
+            unsafe { keel_buf_push_byte(buf, raw[i] as i64) }
+            i += 1
+        }
+    }
+    return Some(YamlFloat { kind: YamlFloatKind.Finite, raw: yaml_buf_snapshot(buf) })
+}
+
+@pure
+fn yaml_resolve_plain_scalar(
+    raw: String,
+    offset: i64,
+    end_offset: i64,
+    line: i64,
+    col: i64,
+) -> Result[YamlValue, YamlError] {
+    if raw == "" || raw == "~" || raw == "null" || raw == "Null" || raw == "NULL" {
+        return Ok(YamlValue.Null)
+    }
+    if raw == "true" || raw == "True" || raw == "TRUE" {
+        return Ok(YamlValue.Bool(true))
+    }
+    if raw == "false" || raw == "False" || raw == "FALSE" {
+        return Ok(YamlValue.Bool(false))
+    }
+    if let Some(iv) = try yaml_parse_core_int(raw, offset, end_offset, line, col) {
+        return Ok(YamlValue.Int(iv))
+    }
+    if let Some(fv) = yaml_parse_core_float(raw) {
+        return Ok(YamlValue.Float(fv))
+    }
+    return Ok(YamlValue.Str(raw))
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_trim_trailing_ws(raw: String) -> String {
+    let mut end = raw.len
+    while end > 0 && yaml_is_space_or_tab(raw[end - 1]) {
+        end -= 1
+    }
+    return raw[0..end]
+}
+
+// Reject any `!tag` / `!!type` / `!<uri>` constructor tag immediately.
+@pure
+fn yaml_reject_if_tag(text: String, st: YamlParseState) -> Result[void, YamlError] {
+    if st.pos < text.len && text[st.pos] == 33 as u8 {
+        let start = st.pos
+        let mut end = start + 1
+        while end < text.len && !yaml_is_space_or_tab(text[end]) && !yaml_is_eol(text[end]) &&
+            text[end] != 44 as u8 && text[end] != 93 as u8 && text[end] != 125 as u8 {
+            end += 1
+        }
+        let tag_str = text[start..end]
+        return Err(yaml_err(YamlErrKind.ForbiddenTag, start, end, st.line, st.col,
+            "YAML tag constructor `" ++ tag_str ++ "` is forbidden by safe Core Schema policy"))
+    }
+    return Ok(void)
+}
+
+struct YamlNodeProps {
+    anchor: String,
+    anchor_off: i64,
+    anchor_end: i64,
+    anchor_line: i64,
+    anchor_col: i64,
+    st: YamlParseState,
+}
+
+@pure
+fn yaml_parse_node_props(text: String, mut st: YamlParseState, in_flow: bool) -> Result[YamlNodeProps, YamlError] {
+    try yaml_reject_if_tag(text, st)
+    let mut anchor = ""
+    let mut a_off = st.pos
+    let mut a_end = st.pos
+    let mut a_line = st.line
+    let mut a_col = st.col
+
+    if st.pos < text.len && text[st.pos] == 38 as u8 {
+        a_off = st.pos
+        a_line = st.line
+        a_col = st.col
+        st = yaml_advance_one(text, st)
+        let name_start = st.pos
+        while st.pos < text.len && yaml_is_anchor_char(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+        a_end = st.pos
+        if a_end == name_start {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, a_off, a_off + 1, a_line, a_col,
+                "expected anchor identifier after `&`"))
+        }
+        anchor = text[name_start..a_end]
+        if in_flow {
+            st = yaml_skip_flow_ws(text, st)
+        } else {
+            while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+                st = yaml_advance_one(text, st)
+            }
+        }
+    }
+
+    try yaml_reject_if_tag(text, st)
+    return Ok(YamlNodeProps {
+        anchor: anchor,
+        anchor_off: a_off,
+        anchor_end: a_end,
+        anchor_line: a_line,
+        anchor_col: a_col,
+        st: st,
+    })
+}
+
+@pure
+fn yaml_parse_alias_ref(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    let ref_off = st.pos
+    let ref_line = st.line
+    let ref_col = st.col
+    st = yaml_advance_one(text, st)
+    let name_start = st.pos
+    while st.pos < text.len && yaml_is_anchor_char(text[st.pos]) {
+        st = yaml_advance_one(text, st)
+    }
+    let ref_end = st.pos
+    if ref_end == name_start {
+        return Err(yaml_err(YamlErrKind.UnexpectedToken, ref_off, ref_off + 1, ref_line, ref_col,
+            "expected alias identifier after `*`"))
+    }
+    let name = text[name_start..ref_end]
+    if yaml_is_active_anchor(st.active_anchors, name) {
+        return Err(yaml_err(YamlErrKind.CyclicAnchor, ref_off, ref_end, ref_line, ref_col,
+            "cyclic YAML anchor reference `*" ++ name ++ "`"))
+    }
+    let target = yaml_lookup_anchor(st.anchors, name) orelse {
+        return Err(yaml_err(YamlErrKind.UndefinedAnchor, ref_off, ref_end, ref_line, ref_col,
+            "undefined YAML alias `*" ++ name ++ "`"))
+    }
+    return yaml_clone_alias_budgeted(target, st, opts, ref_off, ref_end, ref_line, ref_col, depth)
+}
+
+// ── Flow Collection & Flow Value Parser ───────────────────────────────────────
+
+@pure @no_alloc @no_suspend
+fn yaml_is_flow_delimiter(text: String, pos: i64) -> bool {
+    if pos >= text.len { return true }
+    let b = text[pos]
+    if b == 44 as u8 || b == 91 as u8 || b == 93 as u8 || b == 123 as u8 || b == 125 as u8 {
+        return true
+    }
+    if yaml_is_eol(b) { return true }
+    if b == 58 as u8 {
+        if pos + 1 >= text.len { return true }
+        let next = text[pos + 1]
+        if yaml_is_space_or_tab(next) || yaml_is_eol(next) ||
+            next == 44 as u8 || next == 93 as u8 || next == 125 as u8 {
+            return true
+        }
+    }
+    return false
+}
+
+@pure
+fn yaml_parse_flow_plain(text: String, mut st: YamlParseState) -> Result[(YamlValue, YamlParseState), YamlError] {
+    let start_off = st.pos
+    let start_line = st.line
+    let start_col = st.col
+    let mut preceded_by_ws = false
+    while st.pos < text.len {
+        let b = text[st.pos]
+        if b == 35 as u8 && preceded_by_ws {
+            break
+        }
+        if yaml_is_flow_delimiter(text, st.pos) {
+            break
+        }
+        preceded_by_ws = yaml_is_space_or_tab(b)
+        st = yaml_advance_one(text, st)
+    }
+    let end_off = st.pos
+    let raw = yaml_trim_trailing_ws(text[start_off..end_off])
+    let val = try yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)
+    return Ok((val, st))
+}
+
+@pure
+fn yaml_apply_merge_entry(
+    mut map: YamlMap,
+    merge_val: YamlValue,
+    span_start: i64,
+    span_end: i64,
+    line: i64,
+    col: i64,
+) -> Result[YamlMap, YamlError] {
+    match merge_val {
+        .Map(src_map) => {
+            let mut i = 0
+            while i < src_map.len() {
+                if let Some((k, v)) = src_map.entry_at(i) {
+                    if !map.contains_key(k) {
+                        map = map.put_flagged(k, v, false)
+                    }
+                }
+                i += 1
+            }
+            return Ok(map)
+        },
+        .Seq(seq) => {
+            let mut s = 0
+            while s < seq.len() {
+                if let Some(elem) = seq.get(s) {
+                    match elem {
+                        .Map(src_map) => {
+                            let mut i = 0
+                            while i < src_map.len() {
+                                if let Some((k, v)) = src_map.entry_at(i) {
+                                    // Earlier maps in `<<: [*high, *low]` win over later maps,
+                                    // while explicit local keys always win over any merged key.
+                                    if !map.contains_key(k) {
+                                        map = map.put_flagged(k, v, false)
+                                    }
+                                }
+                                i += 1
+                            }
+                        },
+                        _ => {
+                            return Err(yaml_err(YamlErrKind.InvalidMergeValue, span_start, span_end, line, col,
+                                "YAML merge sequence `<<` items must all be mappings"))
+                        },
+                    }
+                }
+                s += 1
+            }
+            return Ok(map)
+        },
+        _ => {
+            return Err(yaml_err(YamlErrKind.InvalidMergeValue, span_start, span_end, line, col,
+                "YAML merge key `<<` requires a mapping or sequence of mappings"))
+        },
+    }
+}
+
+@pure
+fn yaml_parse_flow_seq(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let open_off = st.pos
+    let open_line = st.line
+    let open_col = st.col
+    st = yaml_advance_one(text, st)
+    let mut seq = YamlSeq.empty()
+
+    while true {
+        st = yaml_skip_flow_ws(text, st)
+        if st.pos >= text.len {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, open_off, st.pos, open_line, open_col,
+                "unterminated YAML flow sequence `[`"))
+        }
+        if text[st.pos] == 93 as u8 {
+            st = yaml_advance_one(text, st)
+            return Ok((YamlValue.Seq(seq), st))
+        }
+        let (elem, next_st) = try yaml_parse_flow_value(text, st, opts, depth + 1)
+        seq = seq.push(elem)
+        st = yaml_skip_flow_ws(text, next_st)
+        if st.pos >= text.len {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, open_off, st.pos, open_line, open_col,
+                "unterminated YAML flow sequence `[`"))
+        }
+        if text[st.pos] == 44 as u8 {
+            st = yaml_advance_one(text, st)
+            continue
+        }
+        if text[st.pos] == 93 as u8 {
+            st = yaml_advance_one(text, st)
+            return Ok((YamlValue.Seq(seq), st))
+        }
+        return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+            "expected `,` or `]` in YAML flow sequence"))
+    }
+    return Ok((YamlValue.Seq(seq), st))
+}
+
+@pure
+fn yaml_parse_flow_map(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let open_off = st.pos
+    let open_line = st.line
+    let open_col = st.col
+    st = yaml_advance_one(text, st)
+    let mut map = YamlMap.empty()
+
+    while true {
+        st = yaml_skip_flow_ws(text, st)
+        if st.pos >= text.len {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, open_off, st.pos, open_line, open_col,
+                "unterminated YAML flow mapping `{`"))
+        }
+        if text[st.pos] == 125 as u8 {
+            st = yaml_advance_one(text, st)
+            return Ok((YamlValue.Map(map), st))
+        }
+        try yaml_reject_if_tag(text, st)
+        let key_off = st.pos
+        let key_line = st.line
+        let key_col = st.col
+        let mut key_quoted = false
+        let mut key_str = ""
+        if text[st.pos] == 34 as u8 {
+            key_quoted = true
+            let (s, next_s) = try yaml_parse_double_quoted(text, st)
+            key_str = s
+            st = next_s
+        } else if text[st.pos] == 39 as u8 {
+            key_quoted = true
+            let (s, next_s) = try yaml_parse_single_quoted(text, st)
+            key_str = s
+            st = next_s
+        } else {
+            let k_start = st.pos
+            while st.pos < text.len && !yaml_is_flow_delimiter(text, st.pos) {
+                st = yaml_advance_one(text, st)
+            }
+            key_str = yaml_trim_trailing_ws(text[k_start..st.pos])
+            if key_str == "" {
+                return Err(yaml_err(YamlErrKind.UnexpectedToken, key_off, st.pos + 1, key_line, key_col,
+                    "empty key in YAML flow mapping"))
+            }
+        }
+        let key_end = st.pos
+        st = yaml_skip_flow_ws(text, st)
+        if st.pos >= text.len || text[st.pos] != 58 as u8 {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+                "expected `:` after key in YAML flow mapping"))
+        }
+        st = yaml_advance_one(text, st)
+        st = yaml_skip_flow_ws(text, st)
+
+        let mut val = YamlValue.Null
+        if st.pos < text.len && text[st.pos] != 44 as u8 && text[st.pos] != 125 as u8 {
+            let (parsed_v, next_s) = try yaml_parse_flow_value(text, st, opts, depth + 1)
+            val = parsed_v
+            st = next_s
+        }
+
+        if opts.allow_merge_keys && !key_quoted && key_str == "<<" {
+            map = try yaml_apply_merge_entry(map, val, key_off, st.pos, key_line, key_col)
+        } else {
+            if map.has_explicit_key(key_str) {
+                return Err(yaml_err(YamlErrKind.DuplicateKey, key_off, key_end, key_line, key_col,
+                    "duplicate YAML mapping key `" ++ key_str ++ "`"))
+            }
+            map = map.put_flagged(key_str, val, true)
+        }
+
+        st = yaml_skip_flow_ws(text, st)
+        if st.pos >= text.len {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, open_off, st.pos, open_line, open_col,
+                "unterminated YAML flow mapping `{`"))
+        }
+        if text[st.pos] == 44 as u8 {
+            st = yaml_advance_one(text, st)
+            continue
+        }
+        if text[st.pos] == 125 as u8 {
+            st = yaml_advance_one(text, st)
+            return Ok((YamlValue.Map(map), st))
+        }
+        return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+            "expected `,` or `}` in YAML flow mapping"))
+    }
+    return Ok((YamlValue.Map(map), st))
+}
+
+@pure
+fn yaml_parse_flow_value(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    st = yaml_skip_flow_ws(text, st)
+    let props = try yaml_parse_node_props(text, st, true)
+    st = props.st
+    if st.pos >= text.len {
+        let reg = try yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
+            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+        return Ok((YamlValue.Null, reg))
+    }
+
+    if text[st.pos] == 42 as u8 {
+        if props.anchor != "" {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, props.anchor_off, st.pos + 1, props.anchor_line, props.anchor_col,
+                "YAML alias reference cannot declare a new anchor"))
+        }
+        return yaml_parse_alias_ref(text, st, opts, depth)
+    }
+
+    let had_anchor = props.anchor != ""
+    st = yaml_push_active_anchor(st, props.anchor)
+    let b = text[st.pos]
+    let mut val = YamlValue.Null
+
+    if b == 91 as u8 {
+        let (v, next_s) = try yaml_parse_flow_seq(text, st, opts, depth)
+        val = v
+        st = next_s
+    } else if b == 123 as u8 {
+        let (v, next_s) = try yaml_parse_flow_map(text, st, opts, depth)
+        val = v
+        st = next_s
+    } else if b == 34 as u8 {
+        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        val = YamlValue.Str(s)
+        st = next_s
+    } else if b == 39 as u8 {
+        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        val = YamlValue.Str(s)
+        st = next_s
+    } else {
+        let (v, next_s) = try yaml_parse_flow_plain(text, st)
+        val = v
+        st = next_s
+    }
+
+    st = yaml_pop_active_anchor(st, had_anchor)
+    st = try yaml_register_anchor(st, opts, props.anchor, val,
+        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+    return Ok((val, st))
+}
+
+// ── Block Collection & Block Value Parser ─────────────────────────────────────
+
+@pure @no_alloc @no_suspend
+fn yaml_is_seq_indicator_at(text: String, pos: i64) -> bool {
+    if pos >= text.len || text[pos] != 45 as u8 { return false }
+    if yaml_at_doc_marker(text, pos, 45 as u8) { return false }
+    if pos + 1 >= text.len { return true }
+    let next = text[pos + 1]
+    return yaml_is_space_or_tab(next) || yaml_is_eol(next)
+}
+
+// Find an unquoted mapping colon (`:` followed by space/tab/EOL) on the current line.
+// Returns `-1` if the line is a plain scalar rather than `key: value`.
+@pure @no_alloc @no_suspend
+fn yaml_find_unquoted_colon_on_line(text: String, start: i64) -> i64 {
+    if start >= text.len { return -1 }
+    let first = text[start]
+    if first == 91 as u8 || first == 123 as u8 || first == 124 as u8 || first == 62 as u8 ||
+        first == 42 as u8 || first == 38 as u8 || first == 33 as u8 {
+        return -1
+    }
+    let mut p = start
+    let mut preceded_by_ws = false
+    while p < text.len && !yaml_is_eol(text[p]) {
+        let b = text[p]
+        if b == 35 as u8 && preceded_by_ws {
+            return -1
+        }
+        if b == 58 as u8 {
+            if p + 1 >= text.len || yaml_is_space_or_tab(text[p + 1]) || yaml_is_eol(text[p + 1]) {
+                if p > start { return p }
+                return -1
+            }
+        }
+        preceded_by_ws = yaml_is_space_or_tab(b)
+        p += 1
+    }
+    return -1
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_line_starts_mapping(text: String, pos: i64) -> bool {
+    if pos >= text.len { return false }
+    let b = text[pos]
+    if b == 34 as u8 || b == 39 as u8 {
+        let quote = b
+        let mut p = pos + 1
+        while p < text.len && !yaml_is_eol(text[p]) {
+            if quote == 34 as u8 && text[p] == 92 as u8 {
+                p += 2
+                continue
+            }
+            if quote == 39 as u8 && text[p] == 39 as u8 && p + 1 < text.len && text[p + 1] == 39 as u8 {
+                p += 2
+                continue
+            }
+            if text[p] == quote {
+                p += 1
+                while p < text.len && yaml_is_space_or_tab(text[p]) { p += 1 }
+                if p < text.len && text[p] == 58 as u8 {
+                    return p + 1 >= text.len || yaml_is_space_or_tab(text[p + 1]) || yaml_is_eol(text[p + 1])
+                }
+                return false
+            }
+            p += 1
+        }
+        return false
+    }
+    return yaml_find_unquoted_colon_on_line(text, pos) >= 0
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_ensure_end_of_line(text: String, mut st: YamlParseState) -> Result[YamlParseState, YamlError] {
+    st = yaml_skip_inline_spaces_and_comment(text, st)
+    if st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+        return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+            "unexpected trailing characters on YAML line"))
+    }
+    if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+        st = yaml_advance_one(text, st)
+    }
+    return Ok(st)
+}
+
+@pure
+fn yaml_parse_inline_value(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    min_indent_for_block: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let props = try yaml_parse_node_props(text, st, false)
+    st = props.st
+
+    // Check if nothing remains on this line (e.g. `key: &anchor\n  nested: 1`).
+    let after_ws = yaml_skip_inline_spaces_and_comment(text, st)
+    if after_ws.pos >= text.len || yaml_is_eol(text[after_ws.pos]) {
+        st = after_ws
+        if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+        let look = try yaml_peek_next_significant_line(text, st)
+        if look.eof || look.doc_end || look.doc_start || look.indent <= min_indent_for_block {
+            // Special case: `key:\n- item` allows a block sequence at `look.indent == min_indent_for_block`
+            // when `look` starts with `-` and `min_indent_for_block >= 0`.
+            if !look.eof && !look.doc_end && !look.doc_start &&
+                look.indent == min_indent_for_block && yaml_is_seq_indicator_at(text, look.content_pos) {
+                let had_a = props.anchor != ""
+                st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
+                st = yaml_push_active_anchor(st, props.anchor)
+                let (seq_v, next_s) = try yaml_parse_block_seq(text, st, opts, look.indent, depth + 1)
+                st = yaml_pop_active_anchor(next_s, had_a)
+                st = try yaml_register_anchor(st, opts, props.anchor, seq_v,
+                    props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+                return Ok((seq_v, st))
+            }
+            let reg = try yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
+                props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+            return Ok((YamlValue.Null, reg))
+        }
+        let had_a = props.anchor != ""
+        st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
+        st = yaml_push_active_anchor(st, props.anchor)
+        let (nested_v, next_s) = try yaml_parse_block_node(text, st, opts, look.indent, depth + 1)
+        st = yaml_pop_active_anchor(next_s, had_a)
+        st = try yaml_register_anchor(st, opts, props.anchor, nested_v,
+            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+        return Ok((nested_v, st))
+    }
+
+    if text[st.pos] == 42 as u8 {
+        if props.anchor != "" {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, props.anchor_off, st.pos + 1, props.anchor_line, props.anchor_col,
+                "YAML alias reference cannot declare a new anchor"))
+        }
+        let (v, next_s) = try yaml_parse_alias_ref(text, st, opts, depth)
+        let clean_s = try yaml_ensure_end_of_line(text, next_s)
+        return Ok((v, clean_s))
+    }
+
+    let had_anchor = props.anchor != ""
+    st = yaml_push_active_anchor(st, props.anchor)
+    let b = text[st.pos]
+    let mut val = YamlValue.Null
+
+    if b == 124 as u8 || b == 62 as u8 {
+        let (s, next_s) = try yaml_parse_block_scalar(text, st, min_indent_for_block)
+        val = YamlValue.Str(s)
+        st = next_s
+    } else if b == 91 as u8 {
+        let (v, next_s) = try yaml_parse_flow_seq(text, st, opts, depth + 1)
+        val = v
+        st = try yaml_ensure_end_of_line(text, next_s)
+    } else if b == 123 as u8 {
+        let (v, next_s) = try yaml_parse_flow_map(text, st, opts, depth + 1)
+        val = v
+        st = try yaml_ensure_end_of_line(text, next_s)
+    } else if b == 34 as u8 {
+        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        val = YamlValue.Str(s)
+        st = try yaml_ensure_end_of_line(text, next_s)
+    } else if b == 39 as u8 {
+        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        val = YamlValue.Str(s)
+        st = try yaml_ensure_end_of_line(text, next_s)
+    } else {
+        let start_off = st.pos
+        let start_line = st.line
+        let start_col = st.col
+        let mut preceded_ws = false
+        while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+            let ch = text[st.pos]
+            if ch == 35 as u8 && preceded_ws { break }
+            if ch == 58 as u8 && st.pos + 1 < text.len && yaml_is_space_or_tab(text[st.pos + 1]) {
+                return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 2, st.line, st.col,
+                    "unquoted `: ` inside YAML plain scalar requires quoting"))
+            }
+            preceded_ws = yaml_is_space_or_tab(ch)
+            st = yaml_advance_one(text, st)
+        }
+        let end_off = st.pos
+        let raw = yaml_trim_trailing_ws(text[start_off..end_off])
+        val = try yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)
+        st = try yaml_ensure_end_of_line(text, st)
+    }
+
+    st = yaml_pop_active_anchor(st, had_anchor)
+    st = try yaml_register_anchor(st, opts, props.anchor, val,
+        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+    return Ok((val, st))
+}
+
+@pure
+fn yaml_parse_map_entry_at_cursor(
+    text: String,
+    mut st: YamlParseState,
+    mut map: YamlMap,
+    opts: YamlParseOptions,
+    map_indent: i64,
+    depth: i64,
+) -> Result[(YamlMap, YamlParseState), YamlError] {
+    try yaml_reject_if_tag(text, st)
+    let key_off = st.pos
+    let key_line = st.line
+    let key_col = st.col
+    let mut key_quoted = false
+    let mut key_str = ""
+
+    if text[st.pos] == 34 as u8 {
+        key_quoted = true
+        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        key_str = s
+        st = next_s
+        while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+        if st.pos >= text.len || text[st.pos] != 58 as u8 {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+                "expected `:` after double-quoted YAML mapping key"))
+        }
+        st = yaml_advance_one(text, st)
+    } else if text[st.pos] == 39 as u8 {
+        key_quoted = true
+        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        key_str = s
+        st = next_s
+        while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+        if st.pos >= text.len || text[st.pos] != 58 as u8 {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+                "expected `:` after single-quoted YAML mapping key"))
+        }
+        st = yaml_advance_one(text, st)
+    } else {
+        let colon_pos = yaml_find_unquoted_colon_on_line(text, st.pos)
+        if colon_pos < 0 {
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+                "expected `key: value` entry in YAML block mapping"))
+        }
+        key_str = yaml_trim_trailing_ws(text[st.pos..colon_pos])
+        let delta = (colon_pos - st.pos) + 1
+        st = yaml_with_cursor(st, colon_pos + 1, st.line, st.col + delta)
+    }
+    let key_end = st.pos
+
+    if st.pos < text.len && !yaml_is_space_or_tab(text[st.pos]) && !yaml_is_eol(text[st.pos]) {
+        return Err(yaml_err(YamlErrKind.UnexpectedToken, st.pos, st.pos + 1, st.line, st.col,
+            "YAML mapping `:` must be followed by whitespace or newline"))
+    }
+    while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+        st = yaml_advance_one(text, st)
+    }
+
+    let (val, next_st) = try yaml_parse_inline_value(text, st, opts, map_indent, depth)
+    st = next_st
+
+    if opts.allow_merge_keys && !key_quoted && key_str == "<<" {
+        map = try yaml_apply_merge_entry(map, val, key_off, key_end, key_line, key_col)
+    } else {
+        if map.has_explicit_key(key_str) {
+            return Err(yaml_err(YamlErrKind.DuplicateKey, key_off, key_end, key_line, key_col,
+                "duplicate YAML mapping key `" ++ key_str ++ "`"))
+        }
+        map = map.put_flagged(key_str, val, true)
+    }
+    return Ok((map, st))
+}
+
+@pure
+fn yaml_parse_block_map_rest(
+    text: String,
+    mut st: YamlParseState,
+    mut map: YamlMap,
+    opts: YamlParseOptions,
+    map_indent: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    while true {
+        let look = try yaml_peek_next_significant_line(text, st)
+        if look.eof || look.doc_end || look.doc_start {
+            break
+        }
+        if look.indent < map_indent {
+            break
+        }
+        if look.indent > map_indent {
+            return Err(yaml_err(YamlErrKind.InvalidIndentation, look.content_pos, look.content_pos + 1,
+                look.line, look.indent + 1,
+                "unexpected over-indented line inside YAML block mapping"))
+        }
+        st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
+        let (next_map, next_st) = try yaml_parse_map_entry_at_cursor(text, st, map, opts, map_indent, depth)
+        map = next_map
+        st = next_st
+    }
+    return Ok((YamlValue.Map(map), st))
+}
+
+@pure
+fn yaml_parse_block_map(
+    text: String,
+    st: YamlParseState,
+    opts: YamlParseOptions,
+    map_indent: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let (first_map, next_st) = try yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, map_indent, depth)
+    return yaml_parse_block_map_rest(text, next_st, first_map, opts, map_indent, depth)
+}
+
+@pure
+fn yaml_parse_block_seq(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    seq_indent: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    let mut seq = YamlSeq.empty()
+    let mut first = true
+
+    while true {
+        if !first {
+            let look = try yaml_peek_next_significant_line(text, st)
+            if look.eof || look.doc_end || look.doc_start {
+                break
+            }
+            if look.indent < seq_indent {
+                break
+            }
+            if look.indent > seq_indent {
+                return Err(yaml_err(YamlErrKind.InvalidIndentation, look.content_pos, look.content_pos + 1,
+                    look.line, look.indent + 1,
+                    "unexpected over-indented line inside YAML block sequence"))
+            }
+            if !yaml_is_seq_indicator_at(text, look.content_pos) {
+                break
+            }
+            st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
+        }
+        first = false
+
+        // Consume `-`
+        st = yaml_advance_one(text, st)
+        while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+            st = yaml_advance_one(text, st)
+        }
+        let item_indent = st.col - 1
+
+        let after_ws = yaml_skip_inline_spaces_and_comment(text, st)
+        if after_ws.pos >= text.len || yaml_is_eol(text[after_ws.pos]) {
+            st = after_ws
+            if st.pos < text.len && yaml_is_eol(text[st.pos]) {
+                st = yaml_advance_one(text, st)
+            }
+            let next_look = try yaml_peek_next_significant_line(text, st)
+            if next_look.eof || next_look.doc_end || next_look.doc_start || next_look.indent <= seq_indent {
+                seq = seq.push(YamlValue.Null)
+            } else {
+                st = yaml_with_cursor(st, next_look.content_pos, next_look.line, next_look.indent + 1)
+                let (nested_item, next_s) = try yaml_parse_block_node(text, st, opts, next_look.indent, depth + 1)
+                seq = seq.push(nested_item)
+                st = next_s
+            }
+        } else if yaml_is_seq_indicator_at(text, st.pos) {
+            let (nested_seq, next_s) = try yaml_parse_block_seq(text, st, opts, item_indent, depth + 1)
+            seq = seq.push(nested_seq)
+            st = next_s
+        } else if yaml_line_starts_mapping(text, st.pos) {
+            // Compact inline block mapping inside sequence item (`- name: web\n  port: 80`).
+            let (first_map, next_s) = try yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, item_indent, depth + 1)
+            let (full_map, end_s) = try yaml_parse_block_map_rest(text, next_s, first_map, opts, item_indent, depth + 1)
+            seq = seq.push(full_map)
+            st = end_s
+        } else {
+            // Check `&anchor` before compact mapping/sequence vs scalar item.
+            let (elem, next_s) = try yaml_parse_inline_value(text, st, opts, seq_indent, depth + 1)
+            seq = seq.push(elem)
+            st = next_s
+        }
+    }
+
+    return Ok((YamlValue.Seq(seq), st))
+}
+
+@pure
+fn yaml_parse_block_node(
+    text: String,
+    mut st: YamlParseState,
+    opts: YamlParseOptions,
+    node_indent: i64,
+    depth: i64,
+) -> Result[(YamlValue, YamlParseState), YamlError] {
+    if depth > opts.max_depth {
+        return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
+            "YAML nesting exceeded `max_depth` (" ++ fmt_i64(opts.max_depth) ++ ")"))
+    }
+    try yaml_reject_if_tag(text, st)
+
+    if yaml_is_seq_indicator_at(text, st.pos) {
+        return yaml_parse_block_seq(text, st, opts, node_indent, depth)
+    }
+    if yaml_line_starts_mapping(text, st.pos) {
+        return yaml_parse_block_map(text, st, opts, node_indent, depth)
+    }
+    return yaml_parse_inline_value(text, st, opts, node_indent - 1, depth)
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_starts_with(text: String, pos: i64, prefix: String) -> bool {
+    if pos + prefix.len > text.len { return false }
+    let mut i = 0
+    while i < prefix.len {
+        if text[pos + i] != prefix[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+pub fn yaml_parse_with_options(text: String, opts: YamlParseOptions) -> Result[YamlDoc, YamlError] {
+    if text.len > opts.max_input_bytes {
+        return Err(yaml_err(YamlErrKind.InputTooLarge, opts.max_input_bytes, text.len, 1, 1,
+            "YAML input size (" ++ fmt_i64(text.len) ++ " bytes) exceeds `max_input_bytes` (" ++ fmt_i64(opts.max_input_bytes) ++ ")"))
+    }
+
+    let mut start_pos = 0
+    if text.len >= 3 && text[0] == 239 as u8 && text[1] == 187 as u8 && text[2] == 191 as u8 {
+        start_pos = 3
+    }
+    let mut st = YamlParseState {
+        pos: start_pos,
+        line: 1,
+        col: 1,
+        anchors: None,
+        anchor_count: 0,
+        active_anchors: None,
+        alias_expansions: 0,
+        expanded_bytes: 0,
+    }
+
+    // Handle top-of-stream directives (`%YAML`, forbidden `%TAG`) and `---`.
+    let mut saw_doc_start = false
+    while true {
+        let look = try yaml_peek_next_significant_line(text, st)
+        if look.eof {
+            return Ok(YamlDoc { root: YamlValue.Null, alias_expansions_used: 0, expanded_bytes_used: 0 })
+        }
+        if !saw_doc_start && look.indent == 0 && text[look.content_pos] == 37 as u8 {
+            if yaml_starts_with(text, look.content_pos, "%TAG") {
+                let mut eol = look.content_pos
+                while eol < text.len && !yaml_is_eol(text[eol]) { eol += 1 }
+                return Err(yaml_err(YamlErrKind.ForbiddenTag, look.content_pos, eol, look.line, 1,
+                    "`%TAG` directive is forbidden by safe YAML 1.2 Core Schema policy"))
+            }
+            if yaml_starts_with(text, look.content_pos, "%YAML") {
+                st = yaml_with_cursor(st, look.content_pos, look.line, 1)
+                while st.pos < text.len && !yaml_is_eol(text[st.pos]) {
+                    st = yaml_advance_one(text, st)
+                }
+                if st.pos < text.len { st = yaml_advance_one(text, st) }
+                continue
+            }
+            return Err(yaml_err(YamlErrKind.UnexpectedToken, look.content_pos, look.content_pos + 1, look.line, 1,
+                "unsupported YAML directive"))
+        }
+        if look.doc_start {
+            if saw_doc_start {
+                return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, look.content_pos, look.content_pos + 3, look.line, 1,
+                    "multiple YAML documents (`---`) in a single config stream are not permitted"))
+            }
+            saw_doc_start = true
+            st = yaml_with_cursor(st, look.content_pos + 3, look.line, 4)
+            while st.pos < text.len && yaml_is_space_or_tab(text[st.pos]) {
+                st = yaml_advance_one(text, st)
+            }
+            let rem = yaml_skip_inline_spaces_and_comment(text, st)
+            if rem.pos >= text.len || yaml_is_eol(text[rem.pos]) {
+                st = rem
+                if st.pos < text.len { st = yaml_advance_one(text, st) }
+                continue
+            }
+            // Inline root value right after `--- ` (e.g. `--- { a: 1 }` or `--- !evil`).
+            let (root_val, end_st) = try yaml_parse_inline_value(text, st, opts, -1, 0)
+            st = end_st
+            let tail = try yaml_peek_next_significant_line(text, st)
+            if !tail.eof {
+                if tail.doc_end {
+                    st = yaml_with_cursor(st, tail.content_pos + 3, tail.line, 4)
+                    st = try yaml_ensure_end_of_line(text, st)
+                    let after_end = try yaml_peek_next_significant_line(text, st)
+                    if !after_end.eof {
+                        return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
+                            after_end.line, after_end.indent + 1,
+                            "unexpected content or second document after YAML `...` document end"))
+                    }
+                } else {
+                    return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, tail.content_pos, tail.content_pos + 1,
+                        tail.line, tail.indent + 1,
+                        "unexpected trailing content after inline YAML document root"))
+                }
+            }
+            return Ok(YamlDoc {
+                root: root_val,
+                alias_expansions_used: st.alias_expansions,
+                expanded_bytes_used: st.expanded_bytes,
+            })
+        }
+        if look.doc_end {
+            st = yaml_with_cursor(st, look.content_pos + 3, look.line, 4)
+            st = try yaml_ensure_end_of_line(text, st)
+            let after_end = try yaml_peek_next_significant_line(text, st)
+            if !after_end.eof {
+                return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
+                    after_end.line, after_end.indent + 1,
+                    "multiple YAML documents after `...` are not permitted"))
+            }
+            return Ok(YamlDoc { root: YamlValue.Null, alias_expansions_used: 0, expanded_bytes_used: 0 })
+        }
+
+        st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
+        let (root_val, end_st) = try yaml_parse_block_node(text, st, opts, look.indent, 0)
+        st = end_st
+        let tail = try yaml_peek_next_significant_line(text, st)
+        if !tail.eof {
+            if tail.doc_end {
+                st = yaml_with_cursor(st, tail.content_pos + 3, tail.line, 4)
+                st = try yaml_ensure_end_of_line(text, st)
+                let after_end = try yaml_peek_next_significant_line(text, st)
+                if !after_end.eof {
+                    return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
+                        after_end.line, after_end.indent + 1,
+                        "multiple YAML documents after `...` are not permitted"))
+                }
+            } else if tail.doc_start {
+                return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, tail.content_pos, tail.content_pos + 3,
+                    tail.line, 1,
+                    "multiple YAML documents (`---`) in a single config stream are not permitted"))
+            } else {
+                return Err(yaml_err(YamlErrKind.UnexpectedToken, tail.content_pos, tail.content_pos + 1,
+                    tail.line, tail.indent + 1,
+                    "unexpected trailing content at indentation " ++ fmt_i64(tail.indent)))
+            }
+        }
+        return Ok(YamlDoc {
+            root: root_val,
+            alias_expansions_used: st.alias_expansions,
+            expanded_bytes_used: st.expanded_bytes,
+        })
+    }
+
+    return Ok(YamlDoc { root: YamlValue.Null, alias_expansions_used: 0, expanded_bytes_used: 0 })
+}
+
+@pure
+pub fn yaml_parse(text: String) -> Result[YamlDoc, YamlError] {
+    return yaml_parse_with_options(text, YamlParseOptions.defaults())
+}
+
+// ── Pure JSON Conversion & `std.config.ConfigLayer` Bridge ────────────────────
+
+@pure
+fn yaml_write_json_escaped(buf: i64, s: String) -> void {
+    unsafe { keel_buf_push_byte(buf, 34) }
+    let mut i = 0
+    while i < s.len {
+        let b = s[i]
+        if b == 34 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\\"") }
+        } else if b == 92 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\\\") }
+        } else if b == 8 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\b") }
+        } else if b == 12 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\f") }
+        } else if b == 10 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\n") }
+        } else if b == 13 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\r") }
+        } else if b == 9 as u8 {
+            unsafe { keel_buf_push_str(buf, "\\t") }
+        } else if b < 32 as u8 {
+            let hi = (b >> 4) as i64
+            let lo = (b & 15 as u8) as i64
+            unsafe {
+                keel_buf_push_str(buf, "\\u00")
+                keel_buf_push_byte(buf, if hi < 10 { 48 + hi } else { 87 + hi })
+                keel_buf_push_byte(buf, if lo < 10 { 48 + lo } else { 87 + lo })
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+        }
+        i += 1
+    }
+    unsafe { keel_buf_push_byte(buf, 34) }
+}
+
+@pure
+fn yaml_write_json_value(buf: i64, val: YamlValue, allow_non_finite_as_str: bool) -> Result[void, YamlError] {
+    match val {
+        .Null => unsafe { keel_buf_push_str(buf, "null") },
+        .Bool(flag) => unsafe { keel_buf_push_str(buf, fmt_bool(flag)) },
+        .Int(n) => unsafe { keel_buf_push_str(buf, fmt_i64(n)) },
+        .Float(fl) => {
+            match fl.kind {
+                .Finite => unsafe { keel_buf_push_str(buf, fl.raw) },
+                .PosInf => {
+                    if !allow_non_finite_as_str {
+                        return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1,
+                            "non-finite YAML float `.inf` cannot be represented as strict JSON number"))
+                    }
+                    unsafe { keel_buf_push_str(buf, "\".inf\"") }
+                },
+                .NegInf => {
+                    if !allow_non_finite_as_str {
+                        return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1,
+                            "non-finite YAML float `-.inf` cannot be represented as strict JSON number"))
+                    }
+                    unsafe { keel_buf_push_str(buf, "\"-.inf\"") }
+                },
+                .Nan => {
+                    if !allow_non_finite_as_str {
+                        return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1,
+                            "non-finite YAML float `.nan` cannot be represented as strict JSON number"))
+                    }
+                    unsafe { keel_buf_push_str(buf, "\".nan\"") }
+                },
+            }
+        },
+        .Str(s) => yaml_write_json_escaped(buf, s),
+        .Seq(seq) => {
+            unsafe { keel_buf_push_byte(buf, 91) }
+            let mut i = 0
+            while i < seq.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some(elem) = seq.get(i) {
+                    try yaml_write_json_value(buf, elem, allow_non_finite_as_str)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 93) }
+        },
+        .Map(mp) => {
+            unsafe { keel_buf_push_byte(buf, 123) }
+            let mut i = 0
+            while i < mp.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some((k, v)) = mp.entry_at(i) {
+                    yaml_write_json_escaped(buf, k)
+                    unsafe { keel_buf_push_byte(buf, 58) }
+                    try yaml_write_json_value(buf, v, allow_non_finite_as_str)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+    }
+    return Ok(void)
+}
+
+@pure
+pub fn yaml_to_json(doc: YamlDoc) -> Result[String, YamlError] {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    try yaml_write_json_value(buf, doc.root, false)
+    return Ok(yaml_buf_snapshot(buf))
+}
+
+@pure
+fn yaml_value_to_json_relaxed(val: YamlValue) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let _ok = yaml_write_json_value(buf, val, true)
+    return yaml_buf_snapshot(buf)
+}
+
+@pure @no_alloc @no_suspend
+fn yaml_key_has_dot(key: String) -> bool {
+    let mut i = 0
+    while i < key.len {
+        if key[i] == 46 as u8 { return true }
+        i += 1
+    }
+    return false
+}
+
+@pure
+fn yaml_populate_layer(mut layer: ConfigLayer, prefix: String, mp: YamlMap) -> ConfigLayer {
+    if prefix != "" && mp.len() == 0 {
+        return layer.set(prefix, ConfigValue.Json("{}"))
+    }
+    let mut i = 0
+    while i < mp.len() {
+        if let Some((k, v)) = mp.entry_at(i) {
+            // If key contains literal `.` at nested level, preserve parent object JSON
+            // so `std.config`'s object path resolver can address literal dotted keys.
+            if yaml_key_has_dot(k) {
+                return layer.set(prefix, ConfigValue.Json(yaml_value_to_json_relaxed(YamlValue.Map(mp))))
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < mp.len() {
+        if let Some((k, v)) = mp.entry_at(i) {
+            let path = if prefix == "" { k } else { prefix ++ "." ++ k }
+            match v {
+                .Null => { layer = layer.set(path, ConfigValue.Null) },
+                .Bool(flag) => { layer = layer.set(path, ConfigValue.Bool(flag)) },
+                .Int(n) => { layer = layer.set(path, ConfigValue.Int(n)) },
+                .Float(fl) => {
+                    match fl.kind {
+                        .Finite => { layer = layer.set(path, ConfigValue.Json(fl.raw)) },
+                        _ => { layer = layer.set(path, ConfigValue.Text(fl.raw)) },
+                    }
+                },
+                .Str(s) => { layer = layer.set(path, ConfigValue.Text(s)) },
+                .Seq(_) => { layer = layer.set(path, ConfigValue.Json(yaml_value_to_json_relaxed(v))) },
+                .Map(sub) => { layer = yaml_populate_layer(layer, path, sub) },
+            }
+        }
+        i += 1
+    }
+    return layer
+}
+
+@pure
+pub fn yaml_to_config_layer(doc: YamlDoc) -> Result[ConfigLayer, YamlError] {
+    return match doc.root {
+        .Null => Ok(ConfigLayer.create()),
+        .Map(mp) => Ok(yaml_populate_layer(ConfigLayer.create(), "", mp)),
+        _ => Err(yaml_err(YamlErrKind.DecodeFailed, 0, 0, 1, 1,
+            "YAML configuration layer requires a mapping root document")),
+    }
+}
+
+@pure
+pub fn yaml_parse_layer_with_options(text: String, opts: YamlParseOptions) -> Result[ConfigLayer, YamlError] {
+    let doc = try yaml_parse_with_options(text, opts)
+    return yaml_to_config_layer(doc)
+}
+
+@pure
+pub fn yaml_parse_layer(text: String) -> Result[ConfigLayer, YamlError] {
+    return yaml_parse_layer_with_options(text, YamlParseOptions.defaults())
+}
+
+// Decode a YAML 1.2 Core Schema document into any typed Kovar struct `T` via
+// `std.config` and `meta.deserialize_shape[T]()`.
+pub fn yaml_decode_with_options[T](text: String, opts: YamlParseOptions) -> Result[T, YamlError] {
+    let layer = try yaml_parse_layer_with_options(text, opts)
+    let empty = ConfigLayer.create()
+    let loaded = load[T](resolve(empty, layer, empty, empty)) catch |cfg_err| {
+        return Err(yaml_err(YamlErrKind.DecodeFailed, 0, 0, 1, 1,
+            cfg_err.path ++ ": " ++ cfg_err.reason))
+    }
+    return Ok(loaded.value)
+}
+
+pub fn yaml_decode[T](text: String) -> Result[T, YamlError] {
+    return yaml_decode_with_options[T](text, YamlParseOptions.defaults())
+}
+
+// ── Safe Deterministic YAML 1.2 Serializer & `SerializeShape` Encoder ─────────
+
+@pure
+fn yaml_string_needs_quotes(s: String) -> bool {
+    if s.len == 0 { return true }
+    if s == "~" || s == "null" || s == "Null" || s == "NULL" ||
+        s == "true" || s == "True" || s == "TRUE" ||
+        s == "false" || s == "False" || s == "FALSE" ||
+        s == "<<" || s == ".inf" || s == ".Inf" || s == ".INF" ||
+        s == "+.inf" || s == "-.inf" || s == ".nan" || s == ".NaN" || s == ".NAN" {
+        return true
+    }
+    let first = s[0]
+    if yaml_is_space_or_tab(first) || yaml_is_space_or_tab(s[s.len - 1]) {
+        return true
+    }
+    if first == 33 as u8 || first == 38 as u8 || first == 42 as u8 || first == 35 as u8 ||
+        first == 63 as u8 || first == 124 as u8 || first == 62 as u8 || first == 64 as u8 ||
+        first == 96 as u8 || first == 37 as u8 || first == 34 as u8 || first == 39 as u8 ||
+        first == 91 as u8 || first == 93 as u8 || first == 123 as u8 || first == 125 as u8 ||
+        first == 44 as u8 || first == 45 as u8 || first == 43 as u8 || first == 46 as u8 ||
+        yaml_is_digit(first) {
+        return true
+    }
+    let mut i = 0
+    while i < s.len {
+        let b = s[i]
+        if b < 32 as u8 || b == 127 as u8 || b == 58 as u8 || b == 35 as u8 ||
+            b == 91 as u8 || b == 93 as u8 || b == 123 as u8 || b == 125 as u8 || b == 44 as u8 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+@pure
+fn yaml_write_indent(buf: i64, spaces: i64) -> void {
+    let mut i = 0
+    while i < spaces {
+        unsafe { keel_buf_push_byte(buf, 32) }
+        i += 1
+    }
+}
+
+@pure
+fn yaml_write_scalar_or_key(buf: i64, s: String) -> void {
+    if yaml_string_needs_quotes(s) {
+        yaml_write_json_escaped(buf, s)
+    } else {
+        unsafe { keel_buf_push_str(buf, s) }
+    }
+}
+
+@pure
+fn yaml_write_node(buf: i64, val: YamlValue, indent: i64) -> void {
+    match val {
+        .Null => unsafe { keel_buf_push_str(buf, "null") },
+        .Bool(flag) => unsafe { keel_buf_push_str(buf, fmt_bool(flag)) },
+        .Int(n) => unsafe { keel_buf_push_str(buf, fmt_i64(n)) },
+        .Float(fl) => {
+            match fl.kind {
+                .Finite => unsafe { keel_buf_push_str(buf, fl.raw) },
+                .PosInf => unsafe { keel_buf_push_str(buf, ".inf") },
+                .NegInf => unsafe { keel_buf_push_str(buf, "-.inf") },
+                .Nan => unsafe { keel_buf_push_str(buf, ".nan") },
+            }
+        },
+        .Str(s) => yaml_write_scalar_or_key(buf, s),
+        .Seq(seq) => {
+            if seq.len() == 0 {
+                unsafe { keel_buf_push_str(buf, "[]") }
+                return
+            }
+            let mut i = 0
+            while i < seq.len() {
+                if i > 0 {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    yaml_write_indent(buf, indent)
+                }
+                unsafe { keel_buf_push_str(buf, "-") }
+                if let Some(elem) = seq.get(i) {
+                    match elem {
+                        .Seq(sub_s) => {
+                            if sub_s.len() == 0 {
+                                unsafe { keel_buf_push_str(buf, " []") }
+                            } else {
+                                unsafe { keel_buf_push_byte(buf, 10) }
+                                yaml_write_indent(buf, indent + 2)
+                                yaml_write_node(buf, elem, indent + 2)
+                            }
+                        },
+                        .Map(sub_m) => {
+                            if sub_m.len() == 0 {
+                                unsafe { keel_buf_push_str(buf, " {}") }
+                            } else {
+                                unsafe { keel_buf_push_byte(buf, 10) }
+                                yaml_write_indent(buf, indent + 2)
+                                yaml_write_node(buf, elem, indent + 2)
+                            }
+                        },
+                        _ => {
+                            unsafe { keel_buf_push_byte(buf, 32) }
+                            yaml_write_node(buf, elem, indent + 2)
+                        },
+                    }
+                }
+                i += 1
+            }
+        },
+        .Map(mp) => {
+            if mp.len() == 0 {
+                unsafe { keel_buf_push_str(buf, "{}") }
+                return
+            }
+            let mut i = 0
+            while i < mp.len() {
+                if i > 0 {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    yaml_write_indent(buf, indent)
+                }
+                if let Some((k, v)) = mp.entry_at(i) {
+                    yaml_write_scalar_or_key(buf, k)
+                    unsafe { keel_buf_push_byte(buf, 58) }
+                    match v {
+                        .Seq(sub_s) => {
+                            if sub_s.len() == 0 {
+                                unsafe { keel_buf_push_str(buf, " []") }
+                            } else {
+                                unsafe { keel_buf_push_byte(buf, 10) }
+                                yaml_write_indent(buf, indent + 2)
+                                yaml_write_node(buf, v, indent + 2)
+                            }
+                        },
+                        .Map(sub_m) => {
+                            if sub_m.len() == 0 {
+                                unsafe { keel_buf_push_str(buf, " {}") }
+                            } else {
+                                unsafe { keel_buf_push_byte(buf, 10) }
+                                yaml_write_indent(buf, indent + 2)
+                                yaml_write_node(buf, v, indent + 2)
+                            }
+                        },
+                        _ => {
+                            unsafe { keel_buf_push_byte(buf, 32) }
+                            yaml_write_node(buf, v, indent + 2)
+                        },
+                    }
+                }
+                i += 1
+            }
+        },
+    }
+}
+
+@pure
+pub fn yaml_format(doc: YamlDoc) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    yaml_write_node(buf, doc.root, 0)
+    unsafe { keel_buf_push_byte(buf, 10) }
+    return yaml_buf_snapshot(buf)
+}
+
+fn yaml_from_json_cursor(cursor: JsonCursor) -> Result[YamlValue, YamlError] {
+    cursor.skip_ws()
+    if cursor.is_null() {
+        cursor.read_null() catch |_| {
+            return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON null"))
+        }
+        return Ok(YamlValue.Null)
+    }
+    let peek = cursor.peek_byte()
+    if peek == 34 {
+        let s = cursor.read_string() catch |_| {
+            return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON string"))
+        }
+        return Ok(YamlValue.Str(s))
+    }
+    if peek == 116 || peek == 102 {
+        let b = cursor.read_bool() catch |_| {
+            return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON boolean"))
+        }
+        return Ok(YamlValue.Bool(b))
+    }
+    if peek == 91 {
+        cursor.expect_array_start() catch |_| {
+            return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON array"))
+        }
+        let mut seq = YamlSeq.empty()
+        while cursor.next_array_elem() catch |_| { false } {
+            let elem = try yaml_from_json_cursor(cursor)
+            seq = seq.push(elem)
+        }
+        return Ok(YamlValue.Seq(seq))
+    }
+    if peek == 123 {
+        cursor.expect_object_start() catch |_| {
+            return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object"))
+        }
+        let mut mp = YamlMap.empty()
+        while true {
+            let next = cursor.next_object_key() catch |_| {
+                return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object key"))
+            }
+            let key = next orelse { break }
+            let val = try yaml_from_json_cursor(cursor)
+            mp = mp.put_flagged(key, val, true)
+        }
+        return Ok(YamlValue.Map(mp))
+    }
+    let raw = cursor.read_raw_value() catch |_| {
+        return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON number"))
+    }
+    let mut is_float = false
+    let mut i = 0
+    while i < raw.len {
+        let ch = raw[i]
+        if ch == 46 as u8 || ch == 101 as u8 || ch == 69 as u8 {
+            is_float = true
+        }
+        i += 1
+    }
+    if is_float {
+        return Ok(YamlValue.Float(YamlFloat { kind: YamlFloatKind.Finite, raw: raw }))
+    }
+    let sub_cursor = JsonCursor.create(raw)
+    let iv = sub_cursor.read_i64() catch |_| {
+        return Ok(YamlValue.Float(YamlFloat { kind: YamlFloatKind.Finite, raw: raw }))
+    }
+    return Ok(YamlValue.Int(iv))
+}
+
+// Serialize any `@derive(Json)` type `T` into safe YAML 1.2 Core Schema text
+// driven by `meta.serialize_shape[T]()` (preserving `@sensitive` redaction and
+// `@json(rename: ..., skip_serializing: ..., omit_none: ...)` contracts).
+pub fn yaml_encode[T: JsonEncode](value: T) -> Result[String, YamlError] {
+    let _shape: WireShape = comptime meta.serialize_shape[T]()
+    let raw_json = value.to_json()
+    let cursor = JsonCursor.create(raw_json)
+    let root = try yaml_from_json_cursor(cursor)
+    cursor.expect_eof() catch |_| {
+        return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "trailing tokens in serialized JSON"))
+    }
+    return Ok(yaml_format(YamlDoc {
+        root: root,
+        alias_expansions_used: 0,
+        expanded_bytes_used: 0,
+    }))
+}
+
+
+impl YamlError {
+    pub fn to_source_diag(self, file_id: i64) -> SourceDiag {
+        return yaml_to_source_diag(self, file_id)
+    }
+}
+
+impl YamlDoc {
+    @pure
+    pub fn to_json(self) -> Result[String, YamlError] {
+        return yaml_to_json(self)
+    }
+
+    @pure
+    pub fn to_config_layer(self) -> Result[ConfigLayer, YamlError] {
+        return yaml_to_config_layer(self)
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return yaml_format(self)
+    }
+}
+
+pub struct Yaml {}
+
+impl Yaml {
+    @pure
+    pub fn parse(text: String) -> Result[YamlDoc, YamlError] {
+        return yaml_parse(text)
+    }
+
+    @pure
+    pub fn parse_with_options(text: String, opts: YamlParseOptions) -> Result[YamlDoc, YamlError] {
+        return yaml_parse_with_options(text, opts)
+    }
+
+    @pure
+    pub fn parse_layer(text: String) -> Result[ConfigLayer, YamlError] {
+        return yaml_parse_layer(text)
+    }
+
+    @pure
+    pub fn parse_layer_with_options(text: String, opts: YamlParseOptions) -> Result[ConfigLayer, YamlError] {
+        return yaml_parse_layer_with_options(text, opts)
+    }
+
+    @pure
+    pub fn to_json(doc: YamlDoc) -> Result[String, YamlError] {
+        return yaml_to_json(doc)
+    }
+
+    @pure
+    pub fn to_config_layer(doc: YamlDoc) -> Result[ConfigLayer, YamlError] {
+        return yaml_to_config_layer(doc)
+    }
+
+    @pure
+    pub fn format(doc: YamlDoc) -> String {
+        return yaml_format(doc)
+    }
+}
