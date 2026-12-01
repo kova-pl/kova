@@ -7574,10 +7574,12 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
     let start = ivec_get(signature, 7)
     let mut i = start
     while i + 2 < end {
-        if ivec_get(st.tok_kinds, i + 1) == 46 &&
-            type_parameter_index(st, parameters, token_text(st, i)) >= 0 &&
-            ivec_get(st.tok_kinds, i - 1) != 46 {
-            let name = token_text(st, i)
+        let name = token_text(st, i)
+        let parameter_index = type_parameter_index(st, parameters, name)
+        if parameter_index >= 0 && ivec_get(st.tok_kinds, i) == 1 && ivec_get(st.tok_kinds, i - 1) != 46 {
+            let parameter = ivec_get(parameters, parameter_index)
+            // A const parameter is a value, so N.lossy_to[...] stays a dot.
+            if const_parameter_type(st, parameter) >= 0 { i += 1; continue }
             let mut shadowed = false
             let mut j = 0
             while j < ivec_len(positions) {
@@ -7592,7 +7594,31 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
                 }
                 j += 1
             }
-            if !shadowed { ivec_set(st.tok_kinds, i + 1, 266) }
+            if !shadowed {
+                let mut separator = i + 1
+                if ivec_get(st.tok_kinds, separator) == 91 {
+                    let mut depth = 1
+                    separator += 1
+                    while separator < end && depth > 0 {
+                        if ivec_get(st.tok_kinds, separator) == 91 { depth += 1 }
+                        if ivec_get(st.tok_kinds, separator) == 93 { depth -= 1 }
+                        separator += 1
+                    }
+                }
+                if ivec_get(st.tok_kinds, separator) == 46 {
+                    let member = token_text(st, separator + 1)
+                    if param_trait_bound(st, parameter, -1, member) == -1 {
+                        let code = if bounded_type_parameter(st, parameter) { "E0913" } else { "E0201" }
+                        report_error_at(st, i, code, "type parameter `" ++ name ++
+                            "` has no declared bound for associated item `" ++ member ++ "`; `" ++ name ++
+                            ".method(...)` and legacy `" ++ name ++ "::method(...)` require a matching trait bound")
+                    }
+                    ivec_set(st.tok_kinds, separator, 266)
+                } else if ivec_get(st.tok_kinds, separator) == 123 {
+                    report_error_at(st, i, "E0201", "type parameter `" ++ name ++
+                        "` cannot be constructed with a struct literal")
+                }
+            }
         }
         i += 1
     }
