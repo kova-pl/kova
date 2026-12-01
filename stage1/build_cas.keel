@@ -1,0 +1,263 @@
+package keelc_stage1
+import std.internal.rt
+import build_dag
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+extern "c" fn keel_env_get(name: String) -> String
+// No process-local index: independently opened caches share the global CAS.
+// Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
+pub struct BuildCas { fs: BuildCacheFs }
+pub struct BuildActionOutput { bytes: Bytes, used: Vec[BuildUsedSymbols], }
+pub struct BuildCachedOutput { bytes: Bytes, digest: String, hit: bool, cutoff: i64, }
+fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
+    let opened = BuildCacheFs.open(path) catch |_| { let mut end = build_str_len(path)
+        while end > 1 && build_str_at(path, end - 1) == 47 { end -= 1 }
+        let clean = build_str_slice(path, 0, end); let mut slash = end - 1
+        while slash >= 0 && build_str_at(clean, slash) != 47 { slash -= 1 }
+        let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { build_str_slice(clean, 0, slash) }; let leaf = build_str_slice(clean, slash + 1, end)
+        if build_str_eq(clean, ".") || build_str_eq(clean, "/") || build_str_eq(leaf, "") { return Err("cannot open global cache root") }
+        let fs = try build_cache_directory(parent); defer fs.destroy(); fs.mkdir_all(leaf) catch |_| { return Err("cannot create global cache root") }
+        let created = BuildCacheFs.open(clean) catch |_| { return Err("cannot open global cache root") }
+        return Ok(created)
+    }
+    return Ok(opened)
+}
+
+pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
+    if build_str_eq(root, "") { return Err("global cache root is empty") }
+    return Ok(BuildCas { fs: try build_cache_directory(root) })
+}
+
+pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
+// Match the native root precedence. An explicit root keeps tests isolated.
+
+pub fn build_cas_global_root(override: String, host_os: String) -> String {
+    if !build_str_eq(override, "") { return override }
+    let configured = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
+    if !build_str_eq(configured, "") { return configured }
+    if build_str_eq(host_os, "windows") { let local = unsafe { keel_env_get("LOCALAPPDATA") }
+        if !build_str_eq(local, "") { return local ++ "/keel/cache" }
+    } else {
+        // XDG_CACHE_HOME is used on Linux, but not on macOS.
+        if build_str_eq(host_os, "linux") { let xdg = unsafe { keel_env_get("XDG_CACHE_HOME") }
+            if !build_str_eq(xdg, "") { return xdg ++ "/keel" }
+        }
+        let home_dir = unsafe { keel_env_get("HOME") }
+        if !build_str_eq(home_dir, "") { return home_dir ++ "/.cache/keel" }
+    }
+    let temporary = unsafe { keel_env_get("TMPDIR") }
+    return (if build_str_eq(temporary, "") { "/tmp" } else { temporary }) ++ "/keel-cache"
+}
+fn build_cas_path(digest: String) -> String { return "cas/" ++ build_str_slice(digest, 0, 2) ++ "/" ++ digest }
+fn build_cache_path(area: String, key: String) -> String { return area ++ "/" ++ build_str_slice(key, 0, 2) ++ "/" ++ key }
+
+pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
+    if bytes.len() > 1073741824 { return Err("CAS blob exceeds read limit") }
+    let digest = build_blake3_bytes(bytes); let path = build_cas_path(digest)
+    // A corrupt blob is repairable by publishing its actual content again.
+    let existing = try build_cas_get(cache, digest)
+    match existing {
+        Some(data) => { data.destroy(); return Ok(digest) },
+        None => {},
+    }
+    cache.fs.mkdir_all("cas/" ++ build_str_slice(digest, 0, 2)) catch |_| { return Err("cannot create CAS shard") }; cache.fs.write_bytes_atomic(path, bytes) catch |_| { return Err("cannot publish CAS blob") }
+    return Ok(digest)
+}
+// None means missing, truncated, or corrupt. I/O errors remain errors; an
+// unreadable global cache must not silently masquerade as a successful hit.
+// The caller owns the returned Bytes, including zero-length blobs.
+
+pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], String] {
+    if !build_digest_valid(digest) { return Err("invalid CAS digest") }
+    let path = build_cas_path(digest)
+    if !cache.fs.is_file(path) { return Ok(None) }
+    let data = cache.fs.read_bytes(path, 1073741824) catch |_| { return Err("cannot read CAS blob") }
+    if !build_str_eq(build_blake3_bytes(data), digest) { data.destroy(); return Ok(None) }
+    return Ok(Some(data))
+}
+fn build_action_key(input: String, upstreams: Vec[BuildBmeta]) -> String {
+    let data = build_hash_frame("keel.stage1.action.v1"); defer data.destroy(); build_frame(data, input); let mut i = 0
+    while i < upstreams.len() { let upstream = upstreams.index_get(i); build_frame(data, upstream.pkg); build_frame(data, upstream.semantic); build_frame(data, upstream.link); i += 1 }
+    return build_blake3_bytes(data)
+}
+fn build_action_record(digest: String, upstreams: Vec[BuildBmeta], used: Vec[BuildUsedSymbols]) -> String {
+    let metadata = Vec[String].new(); let usages = Vec[String].new(); defer metadata.destroy(); defer usages.destroy(); let mut i = 0
+    while i < upstreams.len() { metadata.push(build_bmeta_json(upstreams.index_get(i))); i += 1 }
+    i = 0
+    while i < used.len() { let usage = used.index_get(i); let refs = Vec[String].new(); let negatives = Vec[String].new(); let mut j = 0
+        while j < usage.referenced.len() {
+            let symbol = usage.referenced.index_get(j); refs.push("{\"digest\":" ++ build_quote(symbol.digest) ++ ",\"name\":" ++ build_quote(symbol.name) ++ "}"); j += 1
+        }
+        j = 0
+        while j < usage.negative.len() { negatives.push(build_quote(usage.negative.index_get(j))); j += 1 }
+        usages.push("{\"pkg\":" ++ build_quote(usage.pkg) ++ ",\"referenced\":" ++ build_json_list(refs) ++
+            ",\"negative\":" ++ build_json_list(negatives) ++ "}")
+        refs.destroy(); negatives.destroy(); i += 1
+    }
+    return "{\"artifact\":" ++ build_quote(digest) ++ ",\"upstreams\":" ++ build_json_list(metadata) ++
+        ",\"used\":" ++ build_json_list(usages) ++ ",\"version\":1}"
+}
+fn build_read_usage(text: String) -> Result[Vec[BuildUsedSymbols], String] {
+    let entries = try build_json_array(text); let used = Vec[BuildUsedSymbols].new(); let mut i = 0
+    while i < entries.len() { let entry = entries.index_get(i)
+        let usage = BuildUsedSymbols { pkg: build_json_text(entry, "pkg"),
+            referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() }
+        let refs = try build_json_array(build_json_raw(entry, "referenced")); let mut j = 0
+        while j < refs.len() { let ref = refs.index_get(j); let name = build_json_text(ref, "name"); let digest = build_json_text(ref, "digest")
+            if build_str_eq(name, "") || !build_digest_valid(digest) { return Err("invalid symbol usage record") }
+            usage.referenced.push(BuildUsedSymbol { name: name, digest: digest }); j += 1
+        }
+        let negatives = try build_json_array(build_json_raw(entry, "negative")); j = 0
+        while j < negatives.len() {
+            let cursor = BuildJsonCursor.create(negatives.index_get(j)); defer cursor.close(); usage.negative.push(cursor.read_string() catch |_| { return Err("invalid negative lookup record") }); j += 1
+        }
+        used.push(usage); i += 1
+    }
+    return Ok(used)
+}
+fn build_read_cache_text(cache: BuildCas, path: String) -> String {
+    if !cache.fs.is_file(path) { return "" }
+    return cache.fs.read_to_string(path, 16777216) catch |_| { return "" }
+}
+fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
+    cache.fs.mkdir_all(area ++ "/" ++ build_str_slice(key, 0, 2)) catch |_| { return Err("cannot create action cache shard") }
+    cache.fs.write_atomic(build_cache_path(area, key), text) catch |_| { return Err("cannot publish action cache record") }
+    return Ok(void)
+}
+fn build_record_cutoff(record: String, upstreams: Vec[BuildBmeta]) -> i64 { let canonical = build_canonical_json(record) catch |_| { return 0 }
+    if !build_str_eq(build_json_raw(canonical, "version"), "1") { return 0 }
+    let old = build_json_array(build_json_raw(canonical, "upstreams")) catch |_| { return 0 }; let usage_text = build_json_raw(record, "used")
+    if build_str_eq(usage_text, "") { return 0 }
+    let used = build_read_usage(usage_text) catch |_| { return 0 }
+    if old.len() != upstreams.len() || used.len() != upstreams.len() { return 0 }
+    let mut verdict = 1; let mut i = 0
+    while i < upstreams.len() { let current = upstreams.index_get(i); let previous = build_bmeta_parse_json(old.index_get(i)) catch |_| { return 0 }
+        if !build_str_eq(previous.pkg, current.pkg) { return 0 }
+        let mut found = -1; let mut j = 0
+        while j < used.len() {
+            if build_str_eq(used.index_get(j).pkg, current.pkg) {
+                if found >= 0 { return 0 }
+                found = j
+            }
+            j += 1
+        }
+        if found < 0 { return 0 }
+        let level = build_early_cutoff(previous, current, used.index_get(found), true)
+        if level == 0 { return 0 }
+        if level == 2 { verdict = 2 }
+        i += 1
+    }
+    return verdict
+}
+// input_key must include source digests, toolchain, target, options, and all
+// non-bmeta dependencies. Upstreams are sorted here; callbacks run only on a
+// miss. The callback reports durable usage, and the caller owns result.bytes.
+// A cache record is published only after successful execution and CAS storage.
+
+pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta],
+    execute: fn() -> Result[BuildActionOutput, String]) -> Result[BuildCachedOutput, String] { let upstreams = Vec[BuildBmeta].new(); let mut i = 0
+    while i < dependencies.len() { let upstream = dependencies.index_get(i)
+        if build_str_eq(upstream.pkg, "") || !build_digest_valid(upstream.semantic) || !build_digest_valid(upstream.link) { return Err("invalid upstream metadata") }
+        let mut j = upstreams.len(); upstreams.push(upstream)
+        while j > 0 && build_less(upstream.pkg, upstreams.index_get(j - 1).pkg) { upstreams.set(j, upstreams.index_get(j - 1)); j -= 1 }
+        upstreams.set(j, upstream); i += 1
+    }
+    i = 1
+    while i < upstreams.len() {
+        if build_str_eq(upstreams.index_get(i - 1).pkg, upstreams.index_get(i).pkg) { return Err("duplicate upstream package") }
+        i += 1
+    }
+    let key = build_action_key(input_key, upstreams); let early = build_blake3_hex("keel.stage1.early.v1:" ++ input_key)
+    let exact = build_read_cache_text(cache, build_cache_path("ac", key)); let mut previous = ""; let mut cutoff = 0
+    if !build_str_eq(exact, "") && build_record_cutoff_exact(exact, upstreams) { previous = exact }
+    if build_str_eq(previous, "") && !upstreams.is_empty() { let old_key = build_read_cache_text(cache, build_cache_path("early", early))
+        if build_digest_valid(old_key) {
+            let record = build_read_cache_text(cache, build_cache_path("ac", old_key)); cutoff = build_record_cutoff(record, upstreams)
+            if cutoff != 0 { previous = record }
+        }
+    }
+    if !build_str_eq(previous, "") { let digest = build_json_text(previous, "artifact")
+        if build_digest_valid(digest) { let found = try build_cas_get(cache, digest)
+            match found {
+                Some(bytes) => {
+                    if cutoff != 0 {
+                        let used = try build_read_usage(build_json_raw(previous, "used")); let record = build_action_record(digest, upstreams, used)
+                        build_publish_record(cache, "ac", key, record) catch |error| { bytes.destroy(); return Err(error) }
+                    }
+                    build_publish_record(cache, "early", early, key) catch |error| { bytes.destroy(); return Err(error) }
+                    return Ok(BuildCachedOutput { bytes: bytes, digest: digest, hit: true, cutoff: cutoff })
+                },
+                None => {},
+            }
+        }
+    }
+    let output = try execute(); let digest = build_cas_put(cache, output.bytes) catch |error| { output.bytes.destroy(); return Err(error) }; let record = build_action_record(digest, upstreams, output.used)
+    build_publish_record(cache, "ac", key, record) catch |error| { output.bytes.destroy(); return Err(error) }
+    build_publish_record(cache, "early", early, key) catch |error| { output.bytes.destroy(); return Err(error) }
+    return Ok(BuildCachedOutput { bytes: output.bytes, digest: digest, hit: false, cutoff: 0 })
+}
+fn build_record_cutoff_exact(record: String, upstreams: Vec[BuildBmeta]) -> bool { let canonical = build_canonical_json(record) catch |_| { return false }
+    if !build_str_eq(build_json_raw(canonical, "version"), "1") { return false }
+    let old = build_json_array(build_json_raw(canonical, "upstreams")) catch |_| { return false }
+    if old.len() != upstreams.len() { return false }
+    let mut i = 0
+    while i < old.len() { let previous = build_bmeta_parse_json(old.index_get(i)) catch |_| { return false }; let current = upstreams.index_get(i)
+        if !build_str_eq(previous.pkg, current.pkg) || !build_str_eq(previous.semantic, current.semantic) || !build_str_eq(previous.link, current.link) { return false }
+        i += 1
+    }
+    return true
+}
+// Same C11 filesystem capability entries used by std.fs. Bind only these
+// primitives: importing std.fs also defines the Stage-1 path helper names.
+extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
+extern "c" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+extern "c" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
+extern "c" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_last_err() -> i64
+extern "c" fn keel_fs_os_destroy(fs: i64)
+extern "c" fn keel_osfs_read_at(fs: i64, path: BuildCachePath, offset: u64,
+    data: *mut u8, len: usize, count: *mut usize) -> i32
+// Matches keel_path_view_t, including native size_t width and String layout.
+@repr(.c)
+struct BuildCachePath { text: String, length: usize }
+struct BuildCacheFs { handle: i64 }
+impl BuildCacheFs {
+    fn open(root: String) -> Result[BuildCacheFs, String] { let handle = unsafe { keel_fs_os_open(root) }
+        if handle == 0 { return Err("cannot open cache directory") }
+        return Ok(BuildCacheFs { handle: handle })
+    }
+    fn destroy(self) { unsafe { keel_fs_os_destroy(self.handle) } }
+    fn mkdir_all(self, path: String) -> Result[void, String] {
+        if unsafe { keel_fs_os_mkdir_all(self.handle, path) } != 0 { return Err("cannot create cache directory") }
+        return Ok(void)
+    }
+    fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
+    fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
+    fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+        if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
+        return Ok(void)
+    }
+    fn write_bytes_atomic(self, path: String, bytes: Bytes) -> Result[void, String] {
+        if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
+        return Ok(void)
+    }
+    fn read_to_string(self, path: String, limit: i64) -> Result[String, String] { let text = unsafe { keel_fs_os_read_string(self.handle, path, limit) }
+        if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read cache record") }
+        return Ok(text)
+    }
+    fn read_bytes(self, path: String, limit: i64) -> Result[Bytes, String] { let name = BuildCachePath { text: path, length: builtin.lossy_to[usize](path.len) }
+        let count_buffer = Bytes.with_capacity(8) catch |_| { return Err("out of memory reading CAS") }; defer count_buffer.destroy()
+        let count = unsafe { builtin.ptr_cast[*mut usize](keel_bytes_data(count_buffer.runtime_handle())) }; let mut capacity = if limit < 4096 { limit + 1 } else { 4096 }
+        while true { let data = Bytes.with_capacity(capacity) catch |_| { return Err("out of memory reading CAS") }
+            let status = unsafe { keel_osfs_read_at(self.handle, name, 0, data.as_mut_ptr(), builtin.lossy_to[usize](capacity), count) }
+            if status != 0 { data.destroy(); return Err("cannot read CAS bytes") }
+            let size = builtin.lossy_to[i64](unsafe { *count })
+            if size > limit { data.destroy(); return Err("CAS blob exceeds read limit") }
+            if size < capacity { data.set_len(size); return Ok(data) }
+            data.destroy(); capacity = if capacity <= (limit + 1) / 2 { capacity * 2 } else { limit + 1 }
+        }
+        return Err("cannot read CAS bytes")
+    }
+}
