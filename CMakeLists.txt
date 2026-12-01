@@ -920,6 +920,84 @@ add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
 
+# Exercise String arguments across the instruction-selector fallback boundary,
+# then check the public compiler and two default-O0 self-hosted generations.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+compiler = pathlib.Path(sys.argv[1]).resolve()
+root = pathlib.Path(sys.argv[2]).resolve()
+environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[3], "KEEL_CGU_COUNT": "2"}
+message = "integer literal is out of range for u8"
+
+
+def run(*args, timeout=60):
+    return subprocess.run(args, cwd=root, env=environment, text=True,
+                          capture_output=True, timeout=timeout)
+
+
+def check_diagnostic(executable, source):
+    for mode in ("--format=json", "--emit-sema-json"):
+        result = run(executable, "check", source, mode)
+        assert result.returncode == 1, (executable, mode, result.stdout, result.stderr)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        assert diagnostics and all(d["code"] and d["message"] for d in diagnostics), (executable, diagnostics)
+        diagnostic, = diagnostics
+        assert (diagnostic["code"], diagnostic["message"], diagnostic["severity"]) == (
+            "E0202", message, "error"), (executable, diagnostic)
+    result = run(executable, "check", source)
+    assert result.returncode == 1 and "error[E0202]: " + message in result.stderr, (
+        executable, result.stdout, result.stderr)
+    print(f"{executable.name}: E0202: {message}", flush=True)
+
+
+with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory:
+    work = pathlib.Path(directory)
+    environment["KEEL_CACHE_DIR"] = str(work / "cache")
+    # The String metadata straddles the register/stack boundary. The checked
+    # u128 multiplication forces LLVM's O0 GlobalISel to fall back on Darwin.
+    abi = work / "string_abi.keel"
+    abi.write_text('''fn diagnostic(st: i64, pos: i64, ty: i64, negative: bool,
+    code: String, message: String, value: u128) {
+    let scaled = value * 10
+    if scaled == 20 { println(code ++ ": " ++ message) }
+}
+fn main() {
+    diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
+}
+''')
+    for optimization in (0, 2, 3):
+        executable = work / ("string_abi" + compiler.suffix)
+        result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        result = run(executable)
+        assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
+            optimization, result.stdout, result.stderr)
+
+    source = work / "overflow.keel"
+    source.write_text("package scalar_diagnostics\nfn byte(n: u8) {}\nfn bad() { byte(256) }\n")
+    check_diagnostic(compiler, source)
+    for generation in (2, 3):
+        executable = work / (f"keelc-stage{generation}" + compiler.suffix)
+        result = run(compiler, "build", root / "stage1/keelc_s1.keel", "-o", executable,
+                     "--self-link", "--opt=0", timeout=600)
+        assert result.returncode == 0, (generation, result.stdout, result.stderr)
+        compiler = executable
+        check_diagnostic(compiler, source)
+]=])
+add_test(NAME keelc_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}"
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
+# Each self-hosted build also runs parallel codegen. Reserve both gate slots
+# and bound its inner workers so native-build tests cannot oversubscribe it.
+set_tests_properties(keelc_scalar_diagnostics PROPERTIES
+    PROCESSORS 2 PRIORITY 10 TIMEOUT 1500)
+
 add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")
 set_tests_properties(keelc_bc04_provenance PROPERTIES TIMEOUT 120)
