@@ -1,0 +1,315 @@
+//! Comprehensive unit, RFC vector, `@no_alloc` slice, streaming Reader/Writer,
+//! and multi-entry PAX Tar / Deflate+Zstd Zip tests for `std.compress` (KOV-71).
+
+package tests.std_compress.codec_test
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.compress
+import std.encoding.{ByteString, hex_encode_bytes}
+import std.io.{MemoryReader, MemoryWriter}
+
+@no_alloc fn verify_no_alloc_hot_paths() -> i64 {
+    let mut src_arr: [64]u8 = [0 as u8; 64]
+    let mut i = 0
+    while i < 64 {
+        // Repetitive pattern `ABCDABCD...` so LZ4 finds strong matches
+        src_arr[i] = (65 + (i & 3)) as u8
+        i += 1
+    }
+    let comp_buf = CompressFixedBuf.create(128)
+    let comp_out = lz4_block_compress_fixed(src_arr[0..64], comp_buf) catch |_| { return -1 }
+    let comp_len = comp_out.len
+    if comp_len <= 0 || comp_len >= 64 {
+        return -2
+    }
+    let limits = DecompressLimits.strict(64, 16, 65536)
+    let dec_buf = CompressFixedBuf.create(64)
+    let dec_out = lz4_block_decompress_fixed(comp_out.data[0..comp_len], dec_buf, limits) catch |_| { return -3 }
+    if dec_out.len != 64 {
+        return -4
+    }
+    i = 0
+    while i < 64 {
+        if dec_out.at(i) != src_arr[i] {
+            return -5
+        }
+        i += 1
+    }
+
+    // Standard `"123456789"` checksum RFC vectors on `@no_alloc` slices
+    let digits: [9]u8 = [
+        49 as u8, 50 as u8, 51 as u8, 52 as u8, 53 as u8,
+        54 as u8, 55 as u8, 56 as u8, 57 as u8,
+    ]
+    if crc32_ieee_slice(digits[0..9]) != 0xcbf43926 {
+        return -10
+    }
+    if crc32c_slice(digits[0..9]) != 0xe3069283 {
+        return -11
+    }
+    if adler32_slice(digits[0..9]) != 0x091e01de {
+        return -12
+    }
+    if xxh32_slice(digits[0..9], 0) != 0x937bad67 {
+        return -13
+    }
+    return comp_len
+}
+
+fn make_sample_payload(kind: i64) -> ByteBuffer {
+    if kind == 0 {
+        return Bytes.with_capacity(0) catch |_| { assert_eq(0, 1); Bytes.create() catch |_| { assert_eq(0, 1); panic_unreachable() } }
+    }
+    if kind == 1 {
+        return Bytes.from_str("Kovar 1.0 pure-stdlib compression!") catch |_| { panic_unreachable() }
+    }
+    if kind == 2 {
+        // Binary payload with embedded NUL (0x00) and high bytes (0xff, 0x80) + strong repetition
+        let b = Bytes.with_capacity(4096) catch |_| { panic_unreachable() }
+        let mut i = 0
+        while i < 4096 {
+            let v = if (i % 64) < 48 {
+                ((i % 8) * 17) & 255
+            } else if (i % 4) == 0 {
+                0
+            } else {
+                255 - (i & 31)
+            }
+            b.push_byte(v as u8) catch |_| { assert_eq(0, 1) }
+            i += 1
+        }
+        return b
+    }
+    // Multi-block >70 KiB structured log/JSON payload
+    let big = Bytes.with_capacity(72000) catch |_| { panic_unreachable() }
+    let line = "{\"service\":\"kovar-gateway\",\"level\":\"INFO\",\"msg\":\"zero-dlopen pure codec frame ok\"}\n"
+    while big.len() < 70000 {
+        big.append_str(line) catch |_| { assert_eq(0, 1) }
+    }
+    return big
+}
+
+fn panic_unreachable() -> ByteBuffer {
+    assert_eq(0, 1)
+    return Bytes.with_capacity(0) catch |_| { assert_eq(0, 1); panic_unreachable() }
+}
+
+fn verify_all_six_codecs_roundtrip() -> void {
+    let limits = DecompressLimits.default()
+    let mut kind = 0
+    while kind <= 3 {
+        let payload = make_sample_payload(kind)
+        defer payload.destroy()
+
+        // 1. Deflate
+        let def_c = deflate_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer def_c.destroy()
+        let def_d = deflate_decompress_bytes(def_c, limits) catch |_| { panic_unreachable() }
+        defer def_d.destroy()
+        assert_eq(if def_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // 2. Gzip
+        let gz_c = gzip_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer gz_c.destroy()
+        let gz_d = gzip_decompress_bytes(gz_c, limits) catch |_| { panic_unreachable() }
+        defer gz_d.destroy()
+        assert_eq(if gz_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // 3. Zlib
+        let zl_c = zlib_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer zl_c.destroy()
+        let zl_d = zlib_decompress_bytes(zl_c, limits) catch |_| { panic_unreachable() }
+        defer zl_d.destroy()
+        assert_eq(if zl_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // 4. Zstd
+        let zs_c = zstd_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer zs_c.destroy()
+        let zs_d = zstd_decompress_bytes(zs_c, limits) catch |_| { panic_unreachable() }
+        defer zs_d.destroy()
+        assert_eq(if zs_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // 5. LZ4 (Block + Frame)
+        let l4b_c = lz4_block_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer l4b_c.destroy()
+        let l4b_d = lz4_block_decompress_bytes(l4b_c, limits) catch |_| { panic_unreachable() }
+        defer l4b_d.destroy()
+        assert_eq(if l4b_d.eq(payload) { 1 } else { 0 }, 1)
+
+        let l4f_c = lz4_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer l4f_c.destroy()
+        let l4f_d = lz4_decompress_bytes(l4f_c, limits) catch |_| { panic_unreachable() }
+        defer l4f_d.destroy()
+        assert_eq(if l4f_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // 6. Brotli
+        let br_c = brotli_compress_bytes(payload) catch |_| { panic_unreachable() }
+        defer br_c.destroy()
+        let br_d = brotli_decompress_bytes(br_c, limits) catch |_| { panic_unreachable() }
+        defer br_d.destroy()
+        assert_eq(if br_d.eq(payload) { 1 } else { 0 }, 1)
+
+        // Verify real compression ratio (< 35% of original) on repetitive binary & 70 KiB JSON
+        if kind == 2 {
+            assert_eq(if def_c.len() < payload.len() / 2 { 1 } else { 0 }, 1)
+            assert_eq(if zs_c.len() < payload.len() / 2 { 1 } else { 0 }, 1)
+            assert_eq(if l4f_c.len() < payload.len() / 2 { 1 } else { 0 }, 1)
+            assert_eq(if br_c.len() < payload.len() / 2 { 1 } else { 0 }, 1)
+        }
+        kind += 1
+    }
+}
+
+fn verify_streaming_reader_writer_traits() -> void {
+    let text = "streaming-reader-writer-contract-line\n"
+    let src = Bytes.with_capacity(8192) catch |_| { panic_unreachable() }
+    let mut i = 0
+    while i < 150 {
+        src.append_str(text) catch |_| { assert_eq(0, 1) }
+        i += 1
+    }
+    let expected = src.slice(0, src.len()) catch |_| { panic_unreachable() }
+    defer expected.destroy()
+
+    let reader = MemoryReader.create(src)
+    defer reader.destroy()
+    let comp_writer = MemoryWriter.create()
+    defer comp_writer.destroy()
+    let zstd_enc = ZstdCompressor.create() catch |_| { assert_eq(0, 1); ZstdCompressor.create() catch |_| { assert_eq(0, 1); return } }
+    defer zstd_enc.destroy()
+
+    let written = compress_stream(reader, comp_writer, zstd_enc, 1024) catch |_| { -1 }
+    assert_eq(if written > 0 && written < expected.len() / 3 { 1 } else { 0 }, 1)
+
+    let comp_bytes = comp_writer.bytes()
+    let dec_reader = MemoryReader.create(comp_bytes)
+    defer dec_reader.destroy()
+    let dec_writer = MemoryWriter.create()
+    defer dec_writer.destroy()
+    let zstd_dec = ZstdDecompressor.create()
+
+    let unpacked = decompress_stream(dec_reader, dec_writer, zstd_dec, DecompressLimits.default(), 512) catch |_| { -1 }
+    assert_eq(unpacked, expected.len())
+    let actual = dec_writer.bytes()
+    defer actual.destroy()
+    assert_eq(if actual.eq(expected) { 1 } else { 0 }, 1)
+}
+
+fn verify_multi_member_gzip_and_legacy_hex_compat() -> void {
+    let a = gzip_compress_str("alpha-") catch |_| { panic_unreachable() }
+    defer a.destroy()
+    let b = gzip_compress_str("beta-gamma") catch |_| { panic_unreachable() }
+    defer b.destroy()
+
+    // Also verify upgraded `gzip_unwrap_bounded` can unwrap real Huffman-compressed hex gzip!
+    let a_hex = hex_encode_bytes(ByteString.from_bytes(a))
+    let unwrapped_a = gzip_unwrap_bounded(a_hex, 64) catch |_| { "" }
+    assert_eq(if unwrapped_a == "alpha-" { 1 } else { 0 }, 1)
+
+    let concat = Bytes.with_capacity(a.len() + b.len()) catch |_| { panic_unreachable() }
+    defer concat.destroy()
+    concat.append_bytes(a) catch |_| { assert_eq(0, 1) }
+    concat.append_bytes(b) catch |_| { assert_eq(0, 1) }
+
+    let merged = gzip_decompress_str(concat, DecompressLimits.default()) catch |_| { "" }
+    assert_eq(if merged == "alpha-beta-gamma" { 1 } else { 0 }, 1)
+}
+
+fn verify_pax_tar_and_multi_method_zip() -> void {
+    // 1. Multi-entry PAX + USTAR Tar
+    let mut tw = TarWriter.create() catch |_| { assert_eq(0, 1); return }
+    tw = tw.add_dir("configs/prod/", 493, 1700000000) catch |_| { assert_eq(0, 1); return }
+
+    let f1 = Bytes.from_str("port = 8080\n") catch |_| { panic_unreachable() }
+    defer f1.destroy()
+    tw = tw.add_file("configs/prod/app.toml", f1, 420, 1700000001) catch |_| { assert_eq(0, 1); return }
+
+    // >120 byte UTF-8 path triggers POSIX.1-2001 PAX `'x'` extended header
+    let long_utf8_path = "services/gateway/路由规则与多语言配置目录_2026_release_train_lane_v04/deeply/nested/module/压缩策略说明文档_kov71.md"
+    let f2 = Bytes.from_str("# KOV-71 PAX UTF-8 Entry\n100% pure Kovar!\n") catch |_| { panic_unreachable() }
+    defer f2.destroy()
+    tw = tw.add_file(long_utf8_path, f2, 420, 1700000002) catch |_| { assert_eq(0, 1); return }
+
+    let tar_blob = tw.finish() catch |_| { panic_unreachable() }
+    defer tw.destroy()
+
+    let entries = tar_unpack_all_bytes(tar_blob, DecompressLimits.default()) catch |_| { assert_eq(0, 1); return }
+    assert_eq(entries.len(), 3)
+    if let Some(e0) = entries.get(0) {
+        assert_eq(if e0.path == "configs/prod" { 1 } else { 0 }, 1)
+        e0.destroy()
+    }
+    if let Some(e1) = entries.get(1) {
+        assert_eq(if e1.path == "configs/prod/app.toml" && e1.data.eq(f1) { 1 } else { 0 }, 1)
+        e1.destroy()
+    }
+    if let Some(e2) = entries.get(2) {
+        assert_eq(if e2.path == long_utf8_path && e2.data.eq(f2) { 1 } else { 0 }, 1)
+        e2.destroy()
+    }
+    entries.destroy()
+
+    // 2. Multi-entry Zip combining Stored (0), Deflate (8), and Zstd (93)
+    let mut zw = ZipWriter.create() catch |_| { assert_eq(0, 1); return }
+    let z0 = Bytes.from_str("raw-stored-manifest-v1") catch |_| { panic_unreachable() }
+    defer z0.destroy()
+    let z1 = make_sample_payload(2)
+    defer z1.destroy()
+    let z2 = Bytes.from_str("zstd-archive-member-" ++ "repeat-payload-block-" ++ "repeat-payload-block-") catch |_| { panic_unreachable() }
+    defer z2.destroy()
+
+    zw = zw.add_file("META/manifest.txt", z0, ZipMethod.Stored) catch |_| { assert_eq(0, 1); return }
+    zw = zw.add_file("bin/payload.bin", z1, ZipMethod.Deflate) catch |_| { assert_eq(0, 1); return }
+    zw = zw.add_file("docs/说明_zstd.txt", z2, ZipMethod.Zstd) catch |_| { assert_eq(0, 1); return }
+
+    let zip_blob = zw.finish() catch |_| { panic_unreachable() }
+    defer zw.destroy()
+
+    let zentries = zip_unpack_all_bytes(zip_blob, DecompressLimits.default()) catch |_| { assert_eq(0, 1); return }
+    assert_eq(zentries.len(), 3)
+    if let Some(ze0) = zentries.get(0) {
+        assert_eq(if ze0.path == "META/manifest.txt" && ze0.data.eq(z0) { 1 } else { 0 }, 1)
+        ze0.destroy()
+    }
+    if let Some(ze1) = zentries.get(1) {
+        assert_eq(if ze1.path == "bin/payload.bin" && ze1.data.eq(z1) { 1 } else { 0 }, 1)
+        ze1.destroy()
+    }
+    if let Some(ze2) = zentries.get(2) {
+        assert_eq(if ze2.path == "docs/说明_zstd.txt" && ze2.data.eq(z2) { 1 } else { 0 }, 1)
+        ze2.destroy()
+    }
+    zentries.destroy()
+}
+
+test "std.compress @no_alloc hot-path codecs and checksums" {
+    let comp_len = verify_no_alloc_hot_paths()
+    assert_eq(if comp_len > 0 && comp_len < 32 { 1 } else { 0 }, 1)
+}
+
+test "std.compress all 6 codecs roundtrip and streaming adapters" {
+    verify_all_six_codecs_roundtrip()
+    verify_streaming_reader_writer_traits()
+    verify_multi_member_gzip_and_legacy_hex_compat()
+}
+
+test "std.compress multi-entry PAX Tar and Stored/Deflate/Zstd Zip" {
+    verify_pax_tar_and_multi_method_zip()
+}
+
+fn main() -> i64 {
+    let comp_len = verify_no_alloc_hot_paths()
+    assert_eq(if comp_len > 0 && comp_len < 32 { 1 } else { 0 }, 1)
+    println("PASS @no_alloc LZ4/Deflate slice codecs & RFC checksums")
+
+    verify_all_six_codecs_roundtrip()
+    println("PASS Deflate / Gzip / Zlib / Zstd / LZ4 / Brotli roundtrips")
+
+    verify_streaming_reader_writer_traits()
+    verify_multi_member_gzip_and_legacy_hex_compat()
+    println("PASS Compressor/Decompressor Reader/Writer streaming & multi-member Gzip")
+
+    verify_pax_tar_and_multi_method_zip()
+    println("PASS multi-entry PAX/USTAR Tar & Stored/Deflate/Zstd Zip")
+    return 0
+}

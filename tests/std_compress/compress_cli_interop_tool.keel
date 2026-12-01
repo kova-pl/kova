@@ -1,0 +1,130 @@
+//! CLI helper compiled by `keelc` for bidirectional interoperability testing against
+//! system `gzip`, `zstd`, `lz4`, `brotli`, `tar`, `zip`/`unzip`, and Python `zlib`.
+
+package tests.std_compress.cli_interop_tool
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.compress
+import std.fs.{OsFs}
+import std.os.{args}
+
+fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
+    if argv.len() < 6 {
+        return 2
+    }
+    let op = argv.get(1) orelse ""
+    let fmt = argv.get(2) orelse ""
+    let workdir = argv.get(3) orelse ""
+    let in_rel = argv.get(4) orelse ""
+    let out_rel = argv.get(5) orelse ""
+
+    let fs = OsFs.open(workdir) catch |_| { return 10 }
+    defer fs.destroy()
+
+    let src = fs.read_bytes(in_rel, 16777216) catch |_| { return 11 }
+    defer src.destroy()
+    let limits = DecompressLimits.default()
+
+    if op == "encode" {
+        if fmt == "tar" {
+            let mut tw = TarWriter.create() catch |_| { return 3 }
+            let d1 = Bytes.from_str("hello from kovar tar\n") catch |_| { tw.destroy(); return 3 }
+            defer d1.destroy()
+            tw = tw.add_file("sub/hello.txt", d1, 420, 1700000000) catch |_| { return 3 }
+            tw = tw.add_file("nested/deep_pax_path_for_gnu_tar_verification_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789.bin", src, 420, 1700000001) catch |_| { return 3 }
+            let res = tw.finish() catch |_| { return 3 }
+            fs.write_bytes_atomic(out_rel, res) catch |_| { tw.destroy(); return 12 }
+            tw.destroy()
+            return 0
+        }
+        if fmt == "zip" {
+            let mut zw = ZipWriter.create() catch |_| { return 3 }
+            let s0 = Bytes.from_str("stored entry payload\n") catch |_| { zw.destroy(); return 3 }
+            defer s0.destroy()
+            zw = zw.add_file("meta/stored.txt", s0, ZipMethod.Stored) catch |_| { return 3 }
+            zw = zw.add_file("data/deflated.bin", src, ZipMethod.Deflate) catch |_| { return 3 }
+            let res = zw.finish() catch |_| { return 3 }
+            fs.write_bytes_atomic(out_rel, res) catch |_| { zw.destroy(); return 12 }
+            zw.destroy()
+            return 0
+        }
+        let out = if fmt == "deflate" {
+            deflate_compress_bytes(src) catch |_| { return 3 }
+        } else if fmt == "gzip" {
+            gzip_compress_bytes(src) catch |_| { return 3 }
+        } else if fmt == "zlib" {
+            zlib_compress_bytes(src) catch |_| { return 3 }
+        } else if fmt == "zstd" {
+            zstd_compress_bytes(src) catch |_| { return 3 }
+        } else if fmt == "lz4" {
+            lz4_compress_bytes(src) catch |_| { return 3 }
+        } else if fmt == "brotli" {
+            brotli_compress_bytes(src) catch |_| { return 3 }
+        } else {
+            return 4
+        }
+        defer out.destroy()
+        fs.write_bytes_atomic(out_rel, out) catch |_| { return 12 }
+        return 0
+    }
+
+    if op == "decode" {
+        if fmt == "tar" {
+            let entries = tar_unpack_all_bytes(src, limits) catch |_| { return 5 }
+            let joined = Bytes.with_capacity(256) catch |_| { return 5 }
+            let mut i = 0
+            while i < entries.len() {
+                if let Some(e) = entries.get(i) {
+                    joined.append_str(e.path ++ ":") catch |_| {}
+                    joined.append_bytes(e.data) catch |_| {}
+                    joined.append_str("|") catch |_| {}
+                    e.destroy()
+                }
+                i += 1
+            }
+            entries.destroy()
+            fs.write_bytes_atomic(out_rel, joined) catch |_| { joined.destroy(); return 12 }
+            joined.destroy()
+            return 0
+        }
+        if fmt == "zip" {
+            let entries = zip_unpack_all_bytes(src, limits) catch |_| { return 5 }
+            let joined = Bytes.with_capacity(256) catch |_| { return 5 }
+            let mut i = 0
+            while i < entries.len() {
+                if let Some(e) = entries.get(i) {
+                    joined.append_str(e.path ++ ":") catch |_| {}
+                    joined.append_bytes(e.data) catch |_| {}
+                    joined.append_str("|") catch |_| {}
+                    e.destroy()
+                }
+                i += 1
+            }
+            entries.destroy()
+            fs.write_bytes_atomic(out_rel, joined) catch |_| { joined.destroy(); return 12 }
+            joined.destroy()
+            return 0
+        }
+        let out = if fmt == "deflate" {
+            deflate_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else if fmt == "gzip" {
+            gzip_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else if fmt == "zlib" {
+            zlib_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else if fmt == "zstd" {
+            zstd_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else if fmt == "lz4" {
+            lz4_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else if fmt == "brotli" {
+            brotli_decompress_bytes(src, limits) catch |_| { return 5 }
+        } else {
+            return 4
+        }
+        defer out.destroy()
+        fs.write_bytes_atomic(out_rel, out) catch |_| { return 12 }
+        return 0
+    }
+    return 2
+}

@@ -1,0 +1,726 @@
+//! RFC 8878 Zstandard compressed block decoder and encoder (`std.compress`).
+
+package std.compress
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{hex_decode, ByteString}
+
+struct ZstdCursor {
+    bytes: ByteBuffer,
+    pos: i64,
+    end: i64,
+}
+
+impl ZstdCursor {
+    fn open(bytes: ByteBuffer, pos: i64, end: i64) -> ZstdCursor {
+        return ZstdCursor { bytes: bytes, pos: pos, end: end }
+    }
+
+    fn take(mut self, count: i64) -> Result[i64, CompressErr] {
+        if count < 0 || count > self.end - self.pos {
+            return Err(CompressErr.Malformed)
+        }
+        let start = self.pos
+        self.pos += count
+        return Ok(start)
+    }
+
+    fn uint(mut self, count: i64) -> Result[u64, CompressErr] {
+        let start = try self.take(count)
+        return buf_read_le(self.bytes, start, count)
+    }
+}
+
+struct ZstdOffsets {
+    first: i64,
+    second: i64,
+    third: i64,
+}
+
+impl ZstdOffsets {
+    @no_alloc @pure fn create() -> ZstdOffsets {
+        return ZstdOffsets { first: 1, second: 4, third: 8 }
+    }
+
+    @no_alloc @pure fn resolve(mut self, value: i64, no_literals: bool) -> (ZstdOffsets, i64) {
+        let repeat = value + (if no_literals { 1 } else { 0 })
+        if value <= 3 && repeat == 1 {
+            return (self, self.first)
+        }
+        let distance = if value > 3 {
+            value - 3
+        } else if repeat == 2 {
+            self.second
+        } else if repeat == 3 {
+            self.third
+        } else {
+            self.first - 1
+        }
+        if value > 3 || repeat != 2 {
+            self.third = self.second
+        }
+        self.second = self.first
+        self.first = distance
+        return (self, distance)
+    }
+}
+
+fn zstd_predefined_dist(kind: i64) -> Result[ByteString, CompressErr] {
+    // RFC 8878 §3.1.1.3.2.2 default normalized probability distributions.
+    let text = match kind {
+        0 => "0403020202020202020202020201010102020202020202020203020101010101ffffffff",
+        1 => "010101010101020202010101010101010101010101010101ffffffffff",
+        _ => "01040302020202020201010101010101010101010101010101010101010101010101010101010101010101010101ffffffffffffff",
+    }
+    return Ok(hex_decode(text) catch |_| { return Err(CompressErr.Malformed) })
+}
+
+@no_alloc @pure fn zstd_ll_extra_bits(code: i64) -> i64 {
+    if code < 16 { return 0 }
+    if code < 25 {
+        return match code {
+            16 => 1, 17 => 1, 18 => 1, 19 => 1,
+            20 => 2, 21 => 2, 22 => 3, 23 => 3,
+            _ => 4,
+        }
+    }
+    return code - 19
+}
+
+@no_alloc @pure fn zstd_ll_baseline(code: i64) -> i64 {
+    if code < 16 { return code }
+    if code < 24 {
+        return match code {
+            16 => 16, 17 => 18, 18 => 20, 19 => 22,
+            20 => 24, 21 => 28, 22 => 32, _ => 40,
+        }
+    }
+    if code == 24 { return 48 }
+    let w = code - 19
+    return 1 << w
+}
+
+@no_alloc @pure fn zstd_ml_extra_bits(code: i64) -> i64 {
+    if code < 32 { return 0 }
+    if code < 44 {
+        return match code {
+            32 => 1, 33 => 1, 34 => 1, 35 => 1,
+            36 => 2, 37 => 2, 38 => 3, 39 => 3,
+            40 => 4, 41 => 4, 42 => 5, _ => 7,
+        }
+    }
+    return code - 36
+}
+
+@no_alloc @pure fn zstd_ml_baseline(code: i64) -> i64 {
+    if code < 32 { return code + 3 }
+    if code < 43 {
+        return match code {
+            32 => 35, 33 => 37, 34 => 39, 35 => 41,
+            36 => 43, 37 => 47, 38 => 51, 39 => 59,
+            40 => 67, 41 => 83, _ => 99,
+        }
+    }
+    let w = code - 36
+    return (1 << w) + 3
+}
+
+@no_alloc @pure fn zstd_encode_ll_code(lit_len: i64) -> (i64, i64, i64) {
+    if lit_len < 16 { return (lit_len, 0, 0) }
+    let mut code = 35
+    while code > 16 && zstd_ll_baseline(code) > lit_len {
+        code -= 1
+    }
+    let bits = zstd_ll_extra_bits(code)
+    return (code, lit_len - zstd_ll_baseline(code), bits)
+}
+
+@no_alloc @pure fn zstd_encode_ml_code(match_len: i64) -> (i64, i64, i64) {
+    let mut code = 52
+    while code > 0 && zstd_ml_baseline(code) > match_len {
+        code -= 1
+    }
+    let bits = zstd_ml_extra_bits(code)
+    return (code, match_len - zstd_ml_baseline(code), bits)
+}
+
+@no_alloc @pure fn zstd_encode_of_code(distance: i64) -> (i64, i64, i64) {
+    let offset_val = distance + 3
+    let code = zstd_highbit(offset_val)
+    let extra = offset_val - (1 << code)
+    return (code, extra, code)
+}
+
+struct ZstdBlockWorkspace {
+    literals: ByteBuffer,
+    weights: ByteBuffer,
+    huffman: Vec[i64],
+    huff_log: i64,
+    counts: Vec[i64],
+    weight_codes: ZstdFseTable,
+    literal_codes: ZstdFseTable,
+    offset_codes: ZstdFseTable,
+    match_codes: ZstdFseTable,
+    offsets: ZstdOffsets,
+}
+
+impl ZstdBlockWorkspace {
+    fn create(literal_cap: i64) -> Result[ZstdBlockWorkspace, CompressErr] {
+        let cap = if literal_cap < 256 { 256 } else if literal_cap > 131072 { 131072 } else { literal_cap }
+        let literals = try buf_new_cap(cap)
+        let weights = buf_new_cap(256) catch |err| {
+            literals.destroy()
+            return Err(err)
+        }
+        return Ok(ZstdBlockWorkspace {
+            literals: literals,
+            weights: weights,
+            huffman: vec_i64_zeros(2048),
+            huff_log: 0,
+            counts: vec_i64_zeros(260),
+            weight_codes: ZstdFseTable.create(6),
+            literal_codes: ZstdFseTable.create(9),
+            offset_codes: ZstdFseTable.create(8),
+            match_codes: ZstdFseTable.create(9),
+            offsets: ZstdOffsets.create(),
+        })
+    }
+
+    fn destroy(self) -> void {
+        let match_codes = self.match_codes.entries
+        let offset_codes = self.offset_codes.entries
+        let literal_codes = self.literal_codes.entries
+        let weight_codes = self.weight_codes.entries
+        let counts = self.counts
+        let huffman = self.huffman
+        let weights = self.weights
+        let literals = self.literals
+        match_codes.destroy()
+        offset_codes.destroy()
+        literal_codes.destroy()
+        weight_codes.destroy()
+        counts.destroy()
+        huffman.destroy()
+        weights.destroy()
+        literals.destroy()
+    }
+
+    fn decode_weights(mut self, input: ByteBuffer, start: i64, end: i64) -> Result[ZstdBlockWorkspace, CompressErr] {
+        let (wc, data_pos) = try self.weight_codes.parse_fse(self.counts, input, start, end, 11, 6)
+        self.weight_codes = wc
+        let mut stream = try ZstdRevBits.open(input, data_pos, end)
+        let mut first = try stream.take(self.weight_codes.log)
+        let mut second = try stream.take(self.weight_codes.log)
+        while self.weights.len() < 254 {
+            let entry = self.weight_codes.get(first)
+            try buf_push_i64(self.weights, entry.symbol)
+            if entry.bits > stream.remaining {
+                try buf_push_i64(self.weights, self.weight_codes.get(second).symbol)
+                return Ok(self)
+            }
+            first = second
+            second = entry.base + (try stream.take(entry.bits))
+        }
+        return Err(CompressErr.Malformed)
+    }
+
+    fn build_huffman(mut self) -> Result[ZstdBlockWorkspace, CompressErr] {
+        let mut i = 0
+        while i < 13 {
+            if i < self.counts.len() {
+                self.counts.set(i, 0)
+            } else {
+                self.counts.push(0)
+            }
+            i += 1
+        }
+        let mut units = 0
+        i = 0
+        while i < self.weights.len() {
+            let weight = u8_to_i64(self.weights.at(i) orelse to_u8(0))
+            if weight > 11 {
+                return Err(CompressErr.Malformed)
+            }
+            if weight != 0 {
+                units += 1 << (weight - 1)
+                self.counts.set(weight, (self.counts.get(weight) orelse 0) + 1)
+            }
+            i += 1
+        }
+        let log = zstd_highbit(units) + 1
+        if log <= 0 || log > 11 {
+            return Err(CompressErr.Malformed)
+        }
+        let remaining = (1 << log) - units
+        if remaining <= 0 || (remaining & (remaining - 1)) != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        let last_w = zstd_highbit(remaining) + 1
+        try buf_push_i64(self.weights, last_w)
+        self.counts.set(last_w, (self.counts.get(last_w) orelse 0) + 1)
+        let ones = self.counts.get(1) orelse 0
+        if ones < 2 || (ones & 1) != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        let mut slot = 0
+        let mut weight = 1
+        while weight <= log {
+            let width = 1 << (weight - 1)
+            let bits = log + 1 - weight
+            let mut sym = 0
+            while sym < self.weights.len() {
+                if u8_to_i64(self.weights.at(sym) orelse to_u8(0)) == weight {
+                    let mut k = slot
+                    while k < slot + width {
+                        self.huffman.set(k, (sym << 8) | bits)
+                        k += 1
+                    }
+                    slot += width
+                }
+                sym += 1
+            }
+            weight += 1
+        }
+        self.huff_log = log
+        return Ok(self)
+    }
+
+    fn read_huffman_tree(mut self, input: ByteBuffer, start: i64, end: i64) -> Result[(ZstdBlockWorkspace, i64), CompressErr] {
+        let mut cur = ZstdCursor.open(input, start, end)
+        let header = u64_to_i64(try cur.uint(1))
+        self.weights.clear()
+        if header >= 128 {
+            let count = header - 127
+            let pos = try cur.take((count + 1) / 2)
+            let mut i = 0
+            while i < count {
+                let b = u8_to_i64(input.at(pos + i / 2) orelse to_u8(0))
+                try buf_push_i64(self.weights, if i % 2 == 0 { b >> 4 } else { b & 15 })
+                i += 1
+            }
+        } else {
+            let pos = try cur.take(header)
+            self = try self.decode_weights(input, pos, cur.pos)
+        }
+        self = try self.build_huffman()
+        return Ok((self, cur.pos))
+    }
+
+    fn decode_huffman_stream(self, input: ByteBuffer, start: i64, end: i64, count: i64) -> Result[void, CompressErr] {
+        let mut stream = try ZstdRevBits.open(input, start, end)
+        let mut i = 0
+        while i < count {
+            let entry = self.huffman.get(stream.peek(self.huff_log)) orelse 0
+            let width = entry & 255
+            if width == 0 || width > stream.remaining {
+                return Err(CompressErr.Malformed)
+            }
+            stream.remaining -= width
+            try buf_push_i64(self.literals, entry >> 8)
+            i += 1
+        }
+        if stream.remaining != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        return Ok(void)
+    }
+
+    fn decode_huffman_literals(
+        self,
+        input: ByteBuffer,
+        start: i64,
+        end: i64,
+        count: i64,
+        single_stream: bool,
+    ) -> Result[void, CompressErr] {
+        if self.huff_log == 0 {
+            return Err(CompressErr.Malformed)
+        }
+        if single_stream {
+            return self.decode_huffman_stream(input, start, end, count)
+        }
+        let mut sizes = ZstdCursor.open(input, start, end)
+        let one = u64_to_i64(try sizes.uint(2))
+        let two = u64_to_i64(try sizes.uint(2))
+        let three = u64_to_i64(try sizes.uint(2))
+        let chunk = (count + 3) / 4
+        if chunk * 3 > count || one + two + three > end - sizes.pos {
+            return Err(CompressErr.Malformed)
+        }
+        let a = try sizes.take(one)
+        let b = try sizes.take(two)
+        let c = try sizes.take(three)
+        try self.decode_huffman_stream(input, a, b, chunk)
+        try self.decode_huffman_stream(input, b, c, chunk)
+        try self.decode_huffman_stream(input, c, sizes.pos, chunk)
+        return self.decode_huffman_stream(input, sizes.pos, end, count - chunk * 3)
+    }
+
+    fn read_literals_section(
+        mut self,
+        input: ByteBuffer,
+        start: i64,
+        end: i64,
+        block_limit: i64,
+        compressed_so_far: i64,
+        already_produced: i64,
+        limits: DecompressLimits,
+    ) -> Result[(ZstdBlockWorkspace, i64), CompressErr] {
+        let mut cur = ZstdCursor.open(input, start, end)
+        let header = u64_to_i64(try cur.uint(1))
+        let kind = header & 3
+        let fmt = (header >> 2) & 3
+        self.literals.clear()
+        if kind < 2 {
+            let mut count = 0
+            if fmt == 0 || fmt == 2 {
+                count = header >> 3
+            } else {
+                let extra_bytes = if fmt == 1 { 1 } else { 2 }
+                let ext = try cur.uint(extra_bytes)
+                count = (header >> 4) | (u64_to_i64(ext) << 4)
+            }
+            if count > block_limit {
+                return Err(CompressErr.Malformed)
+            }
+            try limits.check_output_step(compressed_so_far + (cur.pos - start), already_produced, count)
+            if kind == 0 {
+                let pos = try cur.take(count)
+                try buf_append_range(self.literals, input, pos, count)
+            } else {
+                let byte = u64_to_u8(try cur.uint(1))
+                let mut i = 0
+                while i < count {
+                    try buf_push(self.literals, byte)
+                    i += 1
+                }
+            }
+        } else {
+            let hdr_extra = if fmt <= 1 { 2 } else { fmt + 1 }
+            let ext = try cur.uint(hdr_extra)
+            let field = (header >> 4) | (u64_to_i64(ext) << 4)
+            let width = if fmt <= 1 { 10 } else if fmt == 2 { 14 } else { 18 }
+            let count = field & ((1 << width) - 1)
+            let comp_size = field >> width
+            if count > block_limit || (fmt != 0 && count < 6) {
+                return Err(CompressErr.Malformed)
+            }
+            try limits.check_output_step(compressed_so_far + comp_size + 3, already_produced, count)
+            let lit_start = try cur.take(comp_size)
+            let mut streams_pos = lit_start
+            if kind == 2 {
+                let (ws2, sp) = try self.read_huffman_tree(input, lit_start, cur.pos)
+                self = ws2
+                streams_pos = sp
+            }
+            try self.decode_huffman_literals(input, streams_pos, cur.pos, count, fmt == 0)
+        }
+        return Ok((self, cur.pos))
+    }
+
+    fn select_seq_table(
+        self,
+        mut table: ZstdFseTable,
+        mut cur: ZstdCursor,
+        mode: i64,
+        dist: ByteString,
+        max_symbol: i64,
+        max_log: i64,
+    ) -> Result[(ZstdFseTable, ZstdCursor), CompressErr] {
+        if mode == 0 {
+            table = try table.build_predefined(self.counts, dist, if max_symbol == 31 { 5 } else { 6 })
+        } else if mode == 1 {
+            let code = u64_to_i64(try cur.uint(1))
+            if code > max_symbol {
+                return Err(CompressErr.Malformed)
+            }
+            table = table.set_rle(code)
+        } else if mode == 2 {
+            let (t2, next_pos) = try table.parse_fse(self.counts, cur.bytes, cur.pos, cur.end, max_symbol, max_log)
+            table = t2
+            cur.pos = next_pos
+        } else if table.log < 0 {
+            return Err(CompressErr.Malformed)
+        }
+        return Ok((table, cur))
+    }
+
+    fn decode_compressed_block(
+        mut self,
+        out: ByteBuffer,
+        input: ByteBuffer,
+        start: i64,
+        end: i64,
+        window: i64,
+        frame_out_start: i64,
+        block_limit: i64,
+        compressed_so_far: i64,
+        total_out_origin: i64,
+        limits: DecompressLimits,
+    ) -> Result[ZstdBlockWorkspace, CompressErr] {
+        let already_produced = out.len() - total_out_origin
+        let (ws1, seq_pos) = try self.read_literals_section(
+            input,
+            start,
+            end,
+            block_limit,
+            compressed_so_far,
+            already_produced,
+            limits,
+        )
+        self = ws1
+        let mut cur = ZstdCursor.open(input, seq_pos, end)
+        let first = u64_to_i64(try cur.uint(1))
+        let mut seq_count = 0
+        if first < 128 {
+            seq_count = first
+        } else if first < 255 {
+            seq_count = ((first - 128) << 8) + u64_to_i64(try cur.uint(1))
+        } else {
+            seq_count = 0x7f00 + u64_to_i64(try cur.uint(2))
+        }
+        if seq_count == 0 {
+            if cur.pos != end {
+                return Err(CompressErr.Malformed)
+            }
+            try limits.check_output_step(
+                compressed_so_far + (end - start),
+                out.len() - total_out_origin,
+                self.literals.len(),
+            )
+            try buf_append_range(out, self.literals, 0, self.literals.len())
+            return Ok(self)
+        }
+        if seq_count > block_limit {
+            return Err(CompressErr.Malformed)
+        }
+        let modes = u64_to_i64(try cur.uint(1))
+        if (modes & 3) != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        let ll_dist = try zstd_predefined_dist(0)
+        let of_dist = try zstd_predefined_dist(1)
+        let ml_dist = try zstd_predefined_dist(2)
+
+        let (lt, c4) = try self.select_seq_table(self.literal_codes, cur, (modes >> 6) & 3, ll_dist, 35, 9)
+        self.literal_codes = lt
+        let (ot, c5) = try self.select_seq_table(self.offset_codes, c4, (modes >> 4) & 3, of_dist, 31, 8)
+        self.offset_codes = ot
+        let (mt, c6) = try self.select_seq_table(self.match_codes, c5, (modes >> 2) & 3, ml_dist, 52, 9)
+        self.match_codes = mt
+        cur = c6
+
+        let mut stream = try ZstdRevBits.open(input, cur.pos, end)
+        let mut ll_state = try stream.take(self.literal_codes.log)
+        let mut of_state = try stream.take(self.offset_codes.log)
+        let mut ml_state = try stream.take(self.match_codes.log)
+
+        let block_out_start = out.len()
+        let mut lit_pos = 0
+        let mut i = 0
+        while i < seq_count {
+            let ll_e = self.literal_codes.get(ll_state)
+            let of_e = self.offset_codes.get(of_state)
+            let ml_e = self.match_codes.get(ml_state)
+
+            if of_e.symbol > 30 {
+                return Err(CompressErr.Malformed)
+            }
+            let offset_value = (1 << of_e.symbol) + (try stream.take(of_e.symbol))
+            let match_length = zstd_ml_baseline(ml_e.symbol) + (try stream.take(zstd_ml_extra_bits(ml_e.symbol)))
+            let lit_length = zstd_ll_baseline(ll_e.symbol) + (try stream.take(zstd_ll_extra_bits(ll_e.symbol)))
+
+            let (next_offsets, distance) = self.offsets.resolve(offset_value, lit_length == 0)
+            self.offsets = next_offsets
+
+            let block_written = out.len() - block_out_start
+            if lit_length > self.literals.len() - lit_pos ||
+                lit_length + match_length > block_limit - block_written ||
+                distance <= 0 || distance > window ||
+                distance > out.len() - frame_out_start + lit_length {
+                return Err(CompressErr.Malformed)
+            }
+            try limits.check_output_step(
+                compressed_so_far + (end - start),
+                out.len() - total_out_origin,
+                lit_length + match_length,
+            )
+            try buf_append_range(out, self.literals, lit_pos, lit_length)
+            lit_pos += lit_length
+            try buf_copy_match(out, match_length, distance)
+
+            if i + 1 < seq_count {
+                ll_state = ll_e.base + (try stream.take(ll_e.bits))
+                ml_state = ml_e.base + (try stream.take(ml_e.bits))
+                of_state = of_e.base + (try stream.take(of_e.bits))
+            }
+            i += 1
+        }
+        if stream.remaining != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        let tail = self.literals.len() - lit_pos
+        if tail > block_limit - (out.len() - block_out_start) {
+            return Err(CompressErr.Malformed)
+        }
+        if tail > 0 {
+            try limits.check_output_step(
+                compressed_so_far + (end - start),
+                out.len() - total_out_origin,
+                tail,
+            )
+            try buf_append_range(out, self.literals, lit_pos, tail)
+        }
+        return Ok(self)
+    }
+}
+
+// Encodes a single Zstd chunk `[start, end)` (at most 128 KiB) into `block_payload`
+// as an RFC 8878 Compressed_Block body using LZ77 hash-finding + Predefined FSE tables.
+// Caller compares `block_payload.len()` against raw size and picks Compressed vs Raw/RLE.
+fn zstd_encode_compressed_block_payload(
+    block_payload: ByteBuffer,
+    input: ByteBuffer,
+    start: i64,
+    end: i64,
+) -> Result[bool, CompressErr] {
+    let chunk_len = end - start
+    if chunk_len < 16 {
+        return Ok(false)
+    }
+    let lits = try buf_new_cap(chunk_len)
+    defer lits.destroy()
+    let seq_ll = Vec[i64].with_capacity(64)
+    defer seq_ll.destroy()
+    let seq_ml = Vec[i64].with_capacity(64)
+    defer seq_ml.destroy()
+    let seq_dist = Vec[i64].with_capacity(64)
+    defer seq_dist.destroy()
+
+    let hash_tab = vec_i64_zeros(8192)
+    defer hash_tab.destroy()
+
+    let mut anchor = start
+    let mut pos = start
+    while pos + 4 <= end {
+        let h_u32 = buf_u32_le_unchecked(input, pos).wrapping_mul(2654435761) >> 19
+        let h = u32_to_i64(h_u32) & 8191
+        let cand = (hash_tab.get(h) orelse 0) - 1
+        hash_tab.set(h, pos + 1)
+        let mut mlen = 0
+        let dist = pos - cand
+        if cand >= start && dist > 0 && dist <= 65536 {
+            let max_m = end - pos
+            while mlen < max_m && input.at(cand + mlen) == input.at(pos + mlen) {
+                mlen += 1
+            }
+        }
+        if mlen >= 4 {
+            let ll = pos - anchor
+            try buf_append_range(lits, input, anchor, ll)
+            seq_ll.push(ll)
+            seq_ml.push(mlen)
+            seq_dist.push(dist)
+            pos += mlen
+            anchor = pos
+        } else {
+            pos += 1
+        }
+    }
+    if seq_ll.is_empty() {
+        return Ok(false)
+    }
+    if anchor < end {
+        try buf_append_range(lits, input, anchor, end - anchor)
+    }
+
+    // 1. Emit Raw_Literals_Block header + literal bytes
+    let lit_count = lits.len()
+    if lit_count < 32 {
+        try buf_push_i64(block_payload, lit_count << 3)
+    } else if lit_count < 4096 {
+        try buf_put_le(block_payload, to_u64((lit_count << 4) | 4), 2)
+    } else {
+        try buf_put_le(block_payload, to_u64((lit_count << 4) | 12), 3)
+    }
+    try buf_append_range(block_payload, lits, 0, lit_count)
+
+    // 2. Emit Number_of_Sequences + Symbol_Compression_Modes = 0x00 (all Predefined FSE)
+    let scount = seq_ll.len()
+    if scount < 128 {
+        try buf_push_i64(block_payload, scount)
+    } else if scount < 0x7f00 {
+        try buf_push_i64(block_payload, (scount >> 8) + 128)
+        try buf_push_i64(block_payload, scount & 255)
+    } else {
+        try buf_push_i64(block_payload, 255)
+        try buf_put_le(block_payload, to_u64(scount - 0x7f00), 2)
+    }
+    try buf_push_i64(block_payload, 0) // Predefined FSE tables for LL, OF, ML
+
+    // 3. Build Predefined FSE tables and encode backward bitstream in reverse sequence order!
+    let counts = vec_i64_zeros(64)
+    defer counts.destroy()
+    let mut ll_tab = ZstdFseTable.create(6)
+    defer ll_tab.destroy()
+    let mut of_tab = ZstdFseTable.create(5)
+    defer of_tab.destroy()
+    let mut ml_tab = ZstdFseTable.create(6)
+    defer ml_tab.destroy()
+
+    ll_tab = try ll_tab.build_predefined(counts, try zstd_predefined_dist(0), 6)
+    of_tab = try of_tab.build_predefined(counts, try zstd_predefined_dist(1), 5)
+    ml_tab = try ml_tab.build_predefined(counts, try zstd_predefined_dist(2), 6)
+
+    // Forward LSB bit writer: push operations in exact reverse of ZstdRevBits `take` order!
+    // Forward `take` order in decoder:
+    //   init_ll (6), init_of (5), init_ml (6)
+    //   for i = 0 .. scount - 1:
+    //     of_extra[i], ml_extra[i], ll_extra[i]
+    //     if i + 1 < scount:
+    //       ll_trans[i], ml_trans[i], of_trans[i]
+    // Therefore reverse LSB push order:
+    //   for i = scount - 1 down to 0:
+    //     if i + 1 < scount:
+    //       push of_trans[i], ml_trans[i], ll_trans[i]
+    //     push ll_extra[i], ml_extra[i], of_extra[i]
+    //   push init_ml (6), init_of (5), init_ll (6), sentinel (1, 1)
+    let mut bw = DeflateBitWriter.create(block_payload)
+    let mut next_ll_state = 0
+    let mut next_of_state = 0
+    let mut next_ml_state = 0
+
+    let mut idx = scount - 1
+    while idx >= 0 {
+        let (ll_code, ll_ext, ll_ebits) = zstd_encode_ll_code(seq_ll.get(idx) orelse 0)
+        let (ml_code, ml_ext, ml_ebits) = zstd_encode_ml_code(seq_ml.get(idx) orelse 4)
+        let (of_code, of_ext, of_ebits) = zstd_encode_of_code(seq_dist.get(idx) orelse 1)
+
+        if idx == scount - 1 {
+            next_ll_state = try ll_tab.find_initial_state(ll_code)
+            next_of_state = try of_tab.find_initial_state(of_code)
+            next_ml_state = try ml_tab.find_initial_state(ml_code)
+        } else {
+            let (s_of, b_of, w_of) = try of_tab.find_encoder_state(of_code, next_of_state)
+            let (s_ml, b_ml, w_ml) = try ml_tab.find_encoder_state(ml_code, next_ml_state)
+            let (s_ll, b_ll, w_ll) = try ll_tab.find_encoder_state(ll_code, next_ll_state)
+            bw = try bw.put_bits(b_of, w_of)
+            bw = try bw.put_bits(b_ml, w_ml)
+            bw = try bw.put_bits(b_ll, w_ll)
+            next_of_state = s_of
+            next_ml_state = s_ml
+            next_ll_state = s_ll
+        }
+        bw = try bw.put_bits(ll_ext, ll_ebits)
+        bw = try bw.put_bits(ml_ext, ml_ebits)
+        bw = try bw.put_bits(of_ext, of_ebits)
+        idx -= 1
+    }
+    bw = try bw.put_bits(next_ml_state, ml_tab.log)
+    bw = try bw.put_bits(next_of_state, of_tab.log)
+    bw = try bw.put_bits(next_ll_state, ll_tab.log)
+    bw = try bw.put_bits(1, 1) // RFC 8878 trailing 1-bit sentinel
+    let _done = try bw.align_flush()
+    return Ok(block_payload.len() < chunk_len)
+}

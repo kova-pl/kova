@@ -1,0 +1,280 @@
+//! Reverse bitstreams and Finite-State Entropy (FSE) tables for RFC 8878 Zstandard (`std.compress`).
+
+package std.compress
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+
+@no_alloc @pure fn zstd_highbit(mut value: i64) -> i64 {
+    let mut log = -1
+    while value > 0 {
+        value >>= 1
+        log += 1
+    }
+    return log
+}
+
+struct ZstdRevBits {
+    input: ByteBuffer,
+    start: i64,
+    remaining: i64,
+}
+
+impl ZstdRevBits {
+    fn open(input: ByteBuffer, start: i64, end: i64) -> Result[ZstdRevBits, CompressErr] {
+        if start < 0 || end <= start || end > input.len() {
+            return Err(CompressErr.Malformed)
+        }
+        let last_byte = u8_to_i64(input.at(end - 1) orelse to_u8(0))
+        let marker = zstd_highbit(last_byte)
+        if marker < 0 {
+            return Err(CompressErr.Malformed)
+        }
+        return Ok(ZstdRevBits {
+            input: input,
+            start: start,
+            remaining: (end - start - 1) * 8 + marker,
+        })
+    }
+
+    fn peek(self, width: i64) -> i64 {
+        if width <= 0 {
+            return 0
+        }
+        let count = if width < self.remaining { width } else { self.remaining }
+        let mut bit = self.remaining - count
+        let mut read = 0
+        let mut value: i64 = 0
+        while read < count {
+            let offset = bit % 8
+            let avail = 8 - offset
+            let take = if count - read < avail { count - read } else { avail }
+            let byte = u8_to_i64(self.input.at(self.start + bit / 8) orelse to_u8(0))
+            let mask = (1 << take) - 1
+            value |= ((byte >> offset) & mask) << read
+            bit += take
+            read += take
+        }
+        return value << (width - count)
+    }
+
+    fn take(mut self, width: i64) -> Result[i64, CompressErr] {
+        if width < 0 || width > self.remaining {
+            return Err(CompressErr.Malformed)
+        }
+        let val = self.peek(width)
+        self.remaining -= width
+        return Ok(val)
+    }
+}
+
+struct ZstdFseEntry {
+    symbol: i64,
+    bits: i64,
+    base: i64,
+}
+
+struct ZstdFseTable {
+    entries: Vec[i64],
+    log: i64,
+}
+
+impl ZstdFseTable {
+    fn create(max_log: i64) -> ZstdFseTable {
+        return ZstdFseTable {
+            entries: vec_i64_zeros(1 << max_log),
+            log: -1,
+        }
+    }
+
+    fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+
+    fn get(self, index: i64) -> ZstdFseEntry {
+        let v = self.entries.get(index) orelse 0
+        return ZstdFseEntry {
+            symbol: v & 255,
+            bits: (v >> 8) & 255,
+            base: v >> 16,
+        }
+    }
+
+    fn set_rle(mut self, code: i64) -> ZstdFseTable {
+        self.entries.set(0, code & 255)
+        self.log = 0
+        return self
+    }
+
+    fn build(mut self, counts: Vec[i64], symbols: i64, log: i64) -> Result[ZstdFseTable, CompressErr] {
+        let size = 1 << log
+        while self.entries.len() < size {
+            self.entries.push(0)
+        }
+        let mut last = size - 1
+        let mut sym = 0
+        while sym < symbols {
+            if (counts.get(sym) orelse 0) == -1 {
+                if last < 0 {
+                    return Err(CompressErr.Malformed)
+                }
+                self.entries.set(last, sym)
+                last -= 1
+            }
+            sym += 1
+        }
+        let step = (size >> 1) + (size >> 3) + 3
+        let mut pos = 0
+        sym = 0
+        while sym < symbols {
+            let cnt = counts.get(sym) orelse 0
+            let mut k = 0
+            while k < cnt {
+                if pos > last {
+                    return Err(CompressErr.Malformed)
+                }
+                self.entries.set(pos, sym)
+                pos = (pos + step) & (size - 1)
+                while pos > last && last >= 0 {
+                    pos = (pos + step) & (size - 1)
+                }
+                k += 1
+            }
+            sym += 1
+        }
+        if pos != 0 && !(last < 0 && pos == 0) {
+            return Err(CompressErr.Malformed)
+        }
+        let next_rank = vec_i64_zeros(symbols)
+        defer next_rank.destroy()
+        sym = 0
+        while sym < symbols {
+            let cnt = counts.get(sym) orelse 0
+            next_rank.set(sym, if cnt < 0 { 1 } else { cnt })
+            sym += 1
+        }
+        let mut idx = 0
+        while idx < size {
+            let s = self.entries.get(idx) orelse 0
+            let rank = next_rank.get(s) orelse 1
+            let bits = log - zstd_highbit(rank)
+            let base = (rank << bits) - size
+            self.entries.set(idx, (base << 16) | (bits << 8) | s)
+            next_rank.set(s, rank + 1)
+            idx += 1
+        }
+        self.log = log
+        return Ok(self)
+    }
+
+    fn build_predefined(mut self, counts: Vec[i64], dist: ByteString, log: i64) -> Result[ZstdFseTable, CompressErr] {
+        counts.clear()
+        let mut i = 0
+        while i < dist.len() {
+            let raw = u8_to_i64(dist.at(i) orelse to_u8(0))
+            counts.push(if raw == 255 { -1 } else if raw >= 128 { raw - 256 } else { raw })
+            i += 1
+        }
+        return self.build(counts, dist.len(), log)
+    }
+
+    fn parse_fse(
+        mut self,
+        counts: Vec[i64],
+        input: ByteBuffer,
+        start: i64,
+        end: i64,
+        max_symbol: i64,
+        max_log: i64,
+    ) -> Result[(ZstdFseTable, i64), CompressErr] {
+        let mut stream = DeflateBitReader.open(input, start, end)
+        let log = (try stream.take(4)) + 5
+        if log > max_log {
+            return Err(CompressErr.Malformed)
+        }
+        counts.clear()
+        let mut z = 0
+        while z <= max_symbol + 1 {
+            counts.push(0)
+            z += 1
+        }
+        let mut remaining = 1 << log
+        let mut symbol = 0
+        let mut present = 0
+        while remaining > 0 {
+            if symbol > max_symbol {
+                return Err(CompressErr.Malformed)
+            }
+            let width = zstd_highbit(remaining + 1)
+            let short = (1 << (width + 1)) - (remaining + 2)
+            let mut encoded = try stream.take(width)
+            if encoded >= short {
+                encoded += (try stream.take(1)) << width
+                if encoded >= (1 << width) {
+                    encoded -= short
+                }
+            }
+            let count = encoded - 1
+            counts.set(symbol, count)
+            symbol += 1
+            if count == 0 {
+                let mut extra = 3
+                while extra == 3 {
+                    extra = try stream.take(2)
+                    if extra > max_symbol + 1 - symbol {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let mut j = 0
+                    while j < extra {
+                        counts.set(symbol + j, 0)
+                        j += 1
+                    }
+                    symbol += extra
+                }
+            } else {
+                remaining -= if count == -1 { 1 } else { count }
+                present += 1
+                if remaining < 0 {
+                    return Err(CompressErr.Malformed)
+                }
+            }
+        }
+        if present < 2 {
+            return Err(CompressErr.Malformed)
+        }
+        self = try self.build(counts, symbol, log)
+        return Ok((self, (stream.bit + 7) / 8))
+    }
+
+    // Finds the unique state `s` in `0 .. (1 << self.log)` for `symbol` whose
+    // decode transition interval `[entry.base, entry.base + (1 << entry.bits))`
+    // covers `target_next_state`. Used by the RFC 8878 Compressed_Block encoder.
+    fn find_encoder_state(self, symbol: i64, target_next_state: i64) -> Result[(i64, i64, i64), CompressErr] {
+        let size = 1 << self.log
+        let mut s = 0
+        while s < size {
+            let e = self.get(s)
+            if e.symbol == symbol {
+                let span = 1 << e.bits
+                if target_next_state >= e.base && target_next_state < e.base + span {
+                    return Ok((s, target_next_state - e.base, e.bits))
+                }
+            }
+            s += 1
+        }
+        return Err(CompressErr.Malformed)
+    }
+
+    fn find_initial_state(self, symbol: i64) -> Result[i64, CompressErr] {
+        let size = 1 << self.log
+        let mut s = 0
+        while s < size {
+            if self.get(s).symbol == symbol {
+                return Ok(s)
+            }
+            s += 1
+        }
+        return Err(CompressErr.Malformed)
+    }
+}

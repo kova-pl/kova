@@ -1,0 +1,255 @@
+//! Pure-Kovar RFC 1952 Gzip encoder and multi-member bounded decoder (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+
+pub fn gzip_compress_into(out: ByteBuffer, input: ByteBuffer, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // RFC 1952 10-byte header: ID1=0x1f, ID2=0x8b, CM=8, FLG=0, MTIME=0, XFL=0, OS=0xff
+    try buf_push_i64(out, 0x1f)
+    try buf_push_i64(out, 0x8b)
+    try buf_push_i64(out, 8)
+    try buf_push_i64(out, 0)
+    try buf_put_le(out, 0, 4)
+    try buf_push_i64(out, 0)
+    try buf_push_i64(out, 255)
+
+    try deflate_compress_into(out, input, start, end)
+
+    let crc = crc32_ieee_bytes(input, start, end)
+    let isize = to_u32(end - start)
+    try buf_put_le(out, u32_to_u64(crc), 4)
+    try buf_put_le(out, u32_to_u64(isize), 4)
+    return Ok(void)
+}
+
+pub fn gzip_compress_bytes(input: ByteBuffer) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(input.len() / 2 + 32)
+    gzip_compress_into(out, input, 0, input.len()) catch |err| {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+pub fn gzip_compress_str(text: String) -> Result[ByteBuffer, CompressErr] {
+    let raw = Bytes.from_str(text) catch |_| { return Err(CompressErr.InvalidText) }
+    defer raw.destroy()
+    return gzip_compress_bytes(raw)
+}
+
+fn gzip_skip_cstring(input: ByteBuffer, start: i64, end: i64) -> Result[i64, CompressErr] {
+    let mut pos = start
+    while pos < end {
+        if u8_to_i64(input.at(pos) orelse to_u8(0)) == 0 {
+            return Ok(pos + 1)
+        }
+        pos += 1
+    }
+    return Err(CompressErr.Malformed)
+}
+
+// Decodes one or more concatenated RFC 1952 gzip members within `limits`.
+pub fn gzip_decompress_into(
+    out: ByteBuffer,
+    input: ByteBuffer,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let out_origin = out.len()
+    let mut pos = start
+    let mut members = 0
+    while pos < end {
+        members += 1
+        if limits.max_entries > 0 && members > limits.max_entries {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if end - pos < 18 {
+            return Err(CompressErr.Malformed)
+        }
+        let id1 = u8_to_i64(input.at(pos) orelse to_u8(0))
+        let id2 = u8_to_i64(input.at(pos + 1) orelse to_u8(0))
+        let cm = u8_to_i64(input.at(pos + 2) orelse to_u8(0))
+        let flg = u8_to_i64(input.at(pos + 3) orelse to_u8(0))
+        if id1 != 0x1f || id2 != 0x8b {
+            return Err(CompressErr.Malformed)
+        }
+        if (flg & 0xe0) != 0 {
+            return Err(CompressErr.Malformed)
+        }
+        if cm != 8 {
+            return Err(CompressErr.Unsupported)
+        }
+        let hdr_start = pos
+        pos += 10
+        // FEXTRA
+        if (flg & 4) != 0 {
+            let xlen = u64_to_i64(try buf_read_le(input, pos, 2))
+            pos += 2
+            if xlen > end - pos {
+                return Err(CompressErr.Malformed)
+            }
+            pos += xlen
+        }
+        // FNAME
+        if (flg & 8) != 0 {
+            pos = try gzip_skip_cstring(input, pos, end)
+        }
+        // FCOMMENT
+        if (flg & 16) != 0 {
+            pos = try gzip_skip_cstring(input, pos, end)
+        }
+        // FHCRC
+        if (flg & 2) != 0 {
+            let expected_hcrc = u64_to_i64(try buf_read_le(input, pos, 2))
+            let actual_hcrc = u32_to_i64(crc32_ieee_bytes(input, hdr_start, pos)) & 0xffff
+            if expected_hcrc != actual_hcrc {
+                return Err(CompressErr.ChecksumMismatch)
+            }
+            pos += 2
+        }
+        if end - pos < 8 {
+            return Err(CompressErr.Malformed)
+        }
+        let member_out_start = out.len()
+        let already_out = member_out_start - out_origin
+        let member_limits = DecompressLimits {
+            max_output_bytes: limits.max_output_bytes - already_out,
+            max_expansion_ratio: limits.max_expansion_ratio,
+            max_window_bytes: limits.max_window_bytes,
+            max_entries: limits.max_entries,
+        }
+        let after_deflate = try deflate_decompress_stream_at(
+            out,
+            input,
+            pos,
+            end - 8,
+            32768,
+            member_limits,
+        )
+        if end - after_deflate < 8 {
+            return Err(CompressErr.Malformed)
+        }
+        let expected_crc = u64_to_u32(try buf_read_le(input, after_deflate, 4))
+        let expected_isize = u64_to_u32(try buf_read_le(input, after_deflate + 4, 4))
+        let member_len = out.len() - member_out_start
+        let actual_crc = crc32_ieee_bytes(out, member_out_start, out.len())
+        if expected_crc != actual_crc || expected_isize != to_u32(member_len) {
+            return Err(CompressErr.ChecksumMismatch)
+        }
+        pos = after_deflate + 8
+        try limits.check_output_step(pos - start, out.len() - out_origin, 0)
+    }
+    return Ok(void)
+}
+
+pub fn gzip_decompress_bytes(input: ByteBuffer, limits: DecompressLimits) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(64)
+    gzip_decompress_into(out, input, 0, input.len(), limits) catch |err| {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+pub fn gzip_decompress_str(input: ByteBuffer, limits: DecompressLimits) -> Result[String, CompressErr] {
+    let decoded = try gzip_decompress_bytes(input, limits)
+    defer decoded.destroy()
+    let text = decoded.to_str() catch |_| { return Err(CompressErr.InvalidText) }
+    return Ok(text)
+}
+
+pub struct GzipCompressor {
+    buffer: ByteBuffer,
+    finished: bool,
+}
+
+impl GzipCompressor {
+    pub fn create() -> Result[GzipCompressor, CompressErr] {
+        return Ok(GzipCompressor { buffer: try buf_new_cap(256), finished: false })
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}
+
+impl Compressor for GzipCompressor {
+    pub fn compress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        finish: bool,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.finished {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let take = src_end - src_pos
+        if take > 0 {
+            try buf_append_range(self.buffer, src, src_pos, take)
+        }
+        if !finish {
+            return Ok(StreamStep { status: StreamStatus.NeedInput, consumed: take, produced: 0 })
+        }
+        let before = dst.len()
+        try gzip_compress_into(dst, self.buffer, 0, self.buffer.len())
+        self.buffer.clear()
+        self.finished = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: take,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.buffer.clear()
+        self.finished = false
+    }
+}
+
+pub struct GzipDecompressor {
+    done: bool,
+}
+
+impl GzipDecompressor {
+    @no_alloc @pure pub fn create() -> GzipDecompressor {
+        return GzipDecompressor { done: false }
+    }
+}
+
+impl Decompressor for GzipDecompressor {
+    pub fn decompress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.done {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let before = dst.len()
+        try gzip_decompress_into(dst, src, src_pos, src_end, limits)
+        self.done = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: src_end - src_pos,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.done = false
+    }
+}

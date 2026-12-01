@@ -1,0 +1,725 @@
+//! Pure-Kovar RFC 1951 DEFLATE encoder and bounded decoder (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{hex_decode}
+
+// LSB-first bitstream reader for RFC 1951.
+struct DeflateBitReader {
+    bytes: ByteBuffer,
+    bit: i64,
+    end_bit: i64,
+}
+
+impl DeflateBitReader {
+    fn open(bytes: ByteBuffer, start_byte: i64, end_byte: i64) -> DeflateBitReader {
+        return DeflateBitReader {
+            bytes: bytes,
+            bit: start_byte * 8,
+            end_bit: end_byte * 8,
+        }
+    }
+
+    fn take(mut self, width: i64) -> Result[i64, CompressErr] {
+        if width < 0 || width > self.end_bit - self.bit {
+            return Err(CompressErr.Malformed)
+        }
+        if width == 0 {
+            return Ok(0)
+        }
+        let mut left = width
+        let mut value: i64 = 0
+        while left > 0 {
+            let offset = self.bit % 8
+            let avail = 8 - offset
+            let count = if left < avail { left } else { avail }
+            let octet = u8_to_i64(self.bytes.at(self.bit / 8) orelse to_u8(0))
+            let mask = (1 << count) - 1
+            let part = (octet >> offset) & mask
+            value |= part << (width - left)
+            left -= count
+            self.bit += count
+        }
+        return Ok(value)
+    }
+
+    fn align_to_byte(mut self) -> void {
+        self.bit = ((self.bit + 7) / 8) * 8
+    }
+
+    fn consumed_bytes(self, start_byte: i64) -> i64 {
+        let cur = (self.bit + 7) / 8
+        return if cur > start_byte { cur - start_byte } else { 1 }
+    }
+}
+
+// Canonical Huffman decoding table: counts[1..15] followed by sorted symbols.
+struct DeflateHuffmanTree {
+    table: Vec[i64],
+}
+
+impl DeflateHuffmanTree {
+    fn create() -> DeflateHuffmanTree {
+        return DeflateHuffmanTree { table: vec_i64_zeros(16 + 320) }
+    }
+
+    fn destroy(self) -> void {
+        self.table.destroy()
+    }
+
+    fn build(self, lengths: Vec[i64], start: i64, count: i64, strict_full: bool) -> Result[void, CompressErr] {
+        let mut i = 0
+        while i < 16 {
+            self.table.set(i, 0)
+            i += 1
+        }
+        i = 0
+        while i < count {
+            let bits = lengths.get(start + i) orelse 0
+            if bits < 0 || bits > 15 {
+                return Err(CompressErr.Malformed)
+            }
+            if bits > 0 {
+                self.table.set(bits, (self.table.get(bits) orelse 0) + 1)
+            }
+            i += 1
+        }
+        let mut unused = 1
+        let mut bits = 1
+        while bits < 16 {
+            unused = unused * 2 - (self.table.get(bits) orelse 0)
+            if unused < 0 {
+                return Err(CompressErr.Malformed)
+            }
+            bits += 1
+        }
+        let mut next = 16
+        bits = 1
+        while bits < 16 {
+            if (self.table.get(bits) orelse 0) != 0 {
+                let mut sym = 0
+                while sym < count {
+                    if (lengths.get(start + sym) orelse 0) == bits {
+                        self.table.set(next, sym)
+                        next += 1
+                    }
+                    sym += 1
+                }
+            }
+            bits += 1
+        }
+        // RFC 1951 permits an empty distance tree (next == 16) or a single-symbol
+        // code of length 1 (next == 17 && count[1] == 1) when not in code-length alphabet.
+        if unused != 0 {
+            if strict_full {
+                let single_one = next == 17 && (self.table.get(1) orelse 0) == 1
+                if !single_one {
+                    return Err(CompressErr.Malformed)
+                }
+            } else if next != 16 && !(next == 17 && (self.table.get(1) orelse 0) == 1) {
+                return Err(CompressErr.Malformed)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn decode_symbol(self, mut reader: DeflateBitReader) -> Result[(DeflateBitReader, i64), CompressErr] {
+        let mut code = 0
+        let mut first = 0
+        let mut index = 16
+        let mut bits = 1
+        while bits < 16 {
+            let bit = try reader.take(1)
+            code = code * 2 + bit
+            let count = self.table.get(bits) orelse 0
+            if code < first + count {
+                let sym = self.table.get(index + code - first) orelse 0
+                return Ok((reader, sym))
+            }
+            first = (first + count) * 2
+            index += count
+            bits += 1
+        }
+        return Err(CompressErr.Malformed)
+    }
+}
+
+@no_alloc @pure fn deflate_fixed_code_bits(symbol: i64) -> i64 {
+    if symbol < 144 { return 8 }
+    if symbol < 256 { return 9 }
+    if symbol < 280 { return 7 }
+    return 8
+}
+
+fn deflate_build_fixed(lit: DeflateHuffmanTree, dist: DeflateHuffmanTree, lengths: Vec[i64]) -> Result[void, CompressErr] {
+    lengths.clear()
+    let mut i = 0
+    while i < 288 {
+        lengths.push(deflate_fixed_code_bits(i))
+        i += 1
+    }
+    i = 0
+    while i < 32 {
+        lengths.push(5)
+        i += 1
+    }
+    try lit.build(lengths, 0, 288, false)
+    return dist.build(lengths, 288, 32, false)
+}
+
+@no_alloc @pure fn deflate_code_length_order(idx: i64) -> i64 {
+    return match idx {
+        0 => 16, 1 => 17, 2 => 18, 3 => 0, 4 => 8,
+        5 => 7, 6 => 9, 7 => 6, 8 => 10, 9 => 5,
+        10 => 11, 11 => 4, 12 => 12, 13 => 3, 14 => 13,
+        15 => 2, 16 => 14, 17 => 1, _ => 15,
+    }
+}
+
+@no_alloc @pure fn deflate_length_extra(code: i64) -> i64 {
+    return if code < 8 || code == 28 { 0 } else { code / 4 - 1 }
+}
+
+@no_alloc @pure fn deflate_length_base(code: i64) -> i64 {
+    if code < 8 { return code + 3 }
+    if code == 28 { return 258 }
+    let extra = deflate_length_extra(code)
+    return (4 + code % 4) * (1 << extra) + 3
+}
+
+@no_alloc @pure fn deflate_distance_extra(code: i64) -> i64 {
+    return if code < 4 { 0 } else { code / 2 - 1 }
+}
+
+@no_alloc @pure fn deflate_distance_base(code: i64) -> i64 {
+    if code < 4 { return code + 1 }
+    return (2 + code % 2) * (1 << deflate_distance_distance_shift(code)) + 1
+}
+
+@no_alloc @pure fn deflate_distance_distance_shift(code: i64) -> i64 {
+    return code / 2 - 1
+}
+
+fn deflate_build_dynamic(
+    mut reader: DeflateBitReader,
+    lit: DeflateHuffmanTree,
+    dist: DeflateHuffmanTree,
+    lengths: Vec[i64],
+) -> Result[DeflateBitReader, CompressErr] {
+    let hlit = (try reader.take(5)) + 257
+    let hdist = (try reader.take(5)) + 1
+    let hclen = (try reader.take(4)) + 4
+    if hlit > 286 || hdist > 30 {
+        return Err(CompressErr.Malformed)
+    }
+    lengths.clear()
+    let mut i = 0
+    while i < 19 {
+        lengths.push(0)
+        i += 1
+    }
+    i = 0
+    while i < hclen {
+        let slot = deflate_code_length_order(i)
+        let w = try reader.take(3)
+        lengths.set(slot, w)
+        i += 1
+    }
+    try lit.build(lengths, 0, 19, true)
+    lengths.clear()
+    let total = hlit + hdist
+    while lengths.len() < total {
+        let (r2, sym) = try lit.decode_symbol(reader)
+        reader = r2
+        if sym < 16 {
+            lengths.push(sym)
+        } else {
+            let repeat_val = if sym == 16 {
+                if lengths.is_empty() { return Err(CompressErr.Malformed) }
+                lengths.get(lengths.len() - 1) orelse 0
+            } else {
+                0
+            }
+            let repeat_count = if sym == 16 {
+                (try reader.take(2)) + 3
+            } else if sym == 17 {
+                (try reader.take(3)) + 3
+            } else if sym == 18 {
+                (try reader.take(7)) + 11
+            } else {
+                return Err(CompressErr.Malformed)
+            }
+            if repeat_count > total - lengths.len() {
+                return Err(CompressErr.Malformed)
+            }
+            let mut k = 0
+            while k < repeat_count {
+                lengths.push(repeat_val)
+                k += 1
+            }
+        }
+    }
+    if (lengths.get(256) orelse 0) == 0 {
+        return Err(CompressErr.Malformed)
+    }
+    try lit.build(lengths, 0, hlit, false)
+    try dist.build(lengths, hlit, hdist, false)
+    return Ok(reader)
+}
+
+// Inflates a single RFC 1951 stream starting at `start_byte` up to `end_byte`,
+// enforcing `limits` continuously and returning the byte offset immediately after
+// the final block (byte-aligned).
+pub fn deflate_decompress_stream_at(
+    out: ByteBuffer,
+    input: ByteBuffer,
+    start_byte: i64,
+    end_byte: i64,
+    window_cap: i64,
+    limits: DecompressLimits,
+) -> Result[i64, CompressErr] {
+    if start_byte < 0 || end_byte < start_byte || end_byte > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let effective_window = if window_cap <= 0 || window_cap > 32768 { 32768 } else { window_cap }
+    try limits.check_window(effective_window)
+
+    let out_start = out.len()
+    let mut reader = DeflateBitReader.open(input, start_byte, end_byte)
+    let lit = DeflateHuffmanTree.create()
+    defer lit.destroy()
+    let dist = DeflateHuffmanTree.create()
+    defer dist.destroy()
+    let lengths = Vec[i64].with_capacity(320)
+    defer lengths.destroy()
+
+    let mut is_last = false
+    while !is_last {
+        is_last = (try reader.take(1)) != 0
+        let btype = try reader.take(2)
+        if btype == 0 {
+            reader.align_to_byte()
+            let block_len = try reader.take(16)
+            let block_nlen = try reader.take(16)
+            if (block_len ^ 65535) != block_nlen || block_len * 8 > reader.end_bit - reader.bit {
+                return Err(CompressErr.Malformed)
+            }
+            let byte_pos = reader.bit / 8
+            reader.bit += block_len * 8
+            let consumed = reader.consumed_bytes(start_byte)
+            try limits.check_output_step(consumed, out.len() - out_start, block_len)
+            try buf_append_range(out, input, byte_pos, block_len)
+        } else if btype == 1 || btype == 2 {
+            if btype == 1 {
+                try deflate_build_fixed(lit, dist, lengths)
+            } else {
+                reader = try deflate_build_dynamic(reader, lit, dist, lengths)
+            }
+            while true {
+                let (r2, code) = try lit.decode_symbol(reader)
+                reader = r2
+                if code == 256 {
+                    break
+                }
+                if code < 256 {
+                    let consumed = reader.consumed_bytes(start_byte)
+                    try limits.check_output_step(consumed, out.len() - out_start, 1)
+                    try buf_push_i64(out, code)
+                } else {
+                    if code > 285 {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let lidx = code - 257
+                    let length = deflate_length_base(lidx) + (try reader.take(deflate_length_extra(lidx)))
+                    let (r3, dcode) = try dist.decode_symbol(reader)
+                    reader = r3
+                    if dcode > 29 {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let distance = deflate_distance_base(dcode) + (try reader.take(deflate_distance_extra(dcode)))
+                    let produced = out.len() - out_start
+                    if distance <= 0 || distance > produced || distance > effective_window {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let consumed = reader.consumed_bytes(start_byte)
+                    try limits.check_output_step(consumed, produced, length)
+                    try buf_copy_match(out, length, distance)
+                }
+            }
+        } else {
+            return Err(CompressErr.Malformed)
+        }
+    }
+    // Total compressed bytes check at stream end as well.
+    let final_byte = (reader.bit + 7) / 8
+    try limits.check_output_step(final_byte - start_byte, out.len() - out_start, 0)
+    return Ok(final_byte)
+}
+
+pub fn deflate_decompress_bytes(input: ByteBuffer, limits: DecompressLimits) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(64)
+    let end_pos = deflate_decompress_stream_at(out, input, 0, input.len(), 32768, limits) catch |err| {
+        out.destroy()
+        return Err(err)
+    }
+    if end_pos != input.len() {
+        out.destroy()
+        return Err(CompressErr.Malformed)
+    }
+    return Ok(out)
+}
+
+// ============================================================================
+// RFC 1951 Encoder (32 KiB LZ77 Hash-Chain + Fixed Huffman / Stored Fallback)
+// ============================================================================
+
+struct DeflateBitWriter {
+    out: ByteBuffer,
+    bits: u64,
+    count: i64,
+}
+
+impl DeflateBitWriter {
+    fn create(out: ByteBuffer) -> DeflateBitWriter {
+        return DeflateBitWriter { out: out, bits: 0, count: 0 }
+    }
+
+    fn put_bits(mut self, value: i64, width: i64) -> Result[DeflateBitWriter, CompressErr] {
+        if width <= 0 {
+            return Ok(self)
+        }
+        let mask = (to_u64(1) << to_u64(width)) - 1
+        self.bits |= (to_u64(value) & mask) << to_u64(self.count)
+        self.count += width
+        while self.count >= 8 {
+            try buf_push(self.out, u64_to_u8(self.bits))
+            self.bits >>= 8
+            self.count -= 8
+        }
+        return Ok(self)
+    }
+
+    fn put_huffman_msb(mut self, mut code: i64, width: i64) -> Result[DeflateBitWriter, CompressErr] {
+        let mut rev = 0
+        let mut i = 0
+        while i < width {
+            rev = (rev << 1) | (code & 1)
+            code >>= 1
+            i += 1
+        }
+        return self.put_bits(rev, width)
+    }
+
+    fn align_flush(mut self) -> Result[DeflateBitWriter, CompressErr] {
+        if self.count > 0 {
+            try buf_push(self.out, u64_to_u8(self.bits))
+            self.bits = 0
+            self.count = 0
+        }
+        return Ok(self)
+    }
+
+    fn emit_fixed_symbol(mut self, symbol: i64) -> Result[DeflateBitWriter, CompressErr] {
+        let code = if symbol < 144 {
+            symbol + 48
+        } else if symbol < 256 {
+            symbol - 144 + 400
+        } else if symbol < 280 {
+            symbol - 256
+        } else {
+            symbol - 280 + 192
+        }
+        return self.put_huffman_msb(code, deflate_fixed_code_bits(symbol))
+    }
+
+    fn emit_fixed_match(mut self, length: i64, distance: i64) -> Result[DeflateBitWriter, CompressErr] {
+        let mut lcode = 0
+        while lcode < 28 && deflate_length_base(lcode + 1) <= length {
+            lcode += 1
+        }
+        self = try self.emit_fixed_symbol(lcode + 257)
+        let lextra = deflate_length_extra(lcode)
+        if lextra > 0 {
+            self = try self.put_bits(length - deflate_length_base(lcode), lextra)
+        }
+        let mut dcode = 0
+        while dcode < 29 && deflate_distance_base(dcode + 1) <= distance {
+            dcode += 1
+        }
+        self = try self.put_huffman_msb(dcode, 5)
+        let dextra = deflate_distance_extra(dcode)
+        if dextra > 0 {
+            self = try self.put_bits(distance - deflate_distance_base(dcode), dextra)
+        }
+        return Ok(self)
+    }
+}
+
+fn deflate_hash3(input: ByteBuffer, pos: i64) -> i64 {
+    let a = u8_to_u32(input.at(pos) orelse to_u8(0))
+    let b = u8_to_u32(input.at(pos + 1) orelse to_u8(0))
+    let c = u8_to_u32(input.at(pos + 2) orelse to_u8(0))
+    let h = ((a << 16) | (b << 8) | c).wrapping_mul(2654435761) >> 18
+    return u32_to_i64(h) & 16383
+}
+
+pub fn deflate_compress_into(out: ByteBuffer, input: ByteBuffer, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let total = end - start
+    if total == 0 {
+        // Empty stored final block: BFINAL=1, BTYPE=00 -> byte 0x01 + LEN=0 + NLEN=0xffff
+        try buf_push_i64(out, 1)
+        try buf_put_le(out, 0, 2)
+        try buf_put_le(out, 65535, 2)
+        return Ok(void)
+    }
+
+    let head = vec_i64_zeros(16384)
+    defer head.destroy()
+    let prev = vec_i64_zeros(32768)
+    defer prev.destroy()
+
+    let mut writer = DeflateBitWriter.create(out)
+    writer = try writer.put_bits(3, 3) // BFINAL=1, BTYPE=01 (Fixed Huffman)
+
+    let mut pos = start
+    while pos < end {
+        let mut best_len = 0
+        let mut best_dist = 0
+        if end - pos >= 3 {
+            let h = deflate_hash3(input, pos)
+            let mut candidate = (head.get(h) orelse 0) - 1
+            let win_slot = (pos - start) & 32767
+            prev.set(win_slot, candidate + 1)
+            head.set(h, pos + 1)
+
+            let max_len = if end - pos < 258 { end - pos } else { 258 }
+            let mut steps = 0
+            while candidate >= start && pos - candidate <= 32768 && steps < 24 {
+                let dist = pos - candidate
+                if dist > 0 && input.at(candidate + best_len) == input.at(pos + best_len) {
+                    let mut mlen = 0
+                    while mlen < max_len && input.at(candidate + mlen) == input.at(pos + mlen) {
+                        mlen += 1
+                    }
+                    if mlen >= 3 && mlen > best_len {
+                        best_len = mlen
+                        best_dist = dist
+                        if best_len == max_len {
+                            break
+                        }
+                    }
+                }
+                let prev_slot = (candidate - start) & 32767
+                let next_cand = (prev.get(prev_slot) orelse 0) - 1
+                if next_cand >= candidate {
+                    break
+                }
+                candidate = next_cand
+                steps += 1
+            }
+        }
+        if best_len >= 3 {
+            writer = try writer.emit_fixed_match(best_len, best_dist)
+            let match_end = pos + best_len
+            pos += 1
+            while pos < match_end {
+                if end - pos >= 3 {
+                    let h2 = deflate_hash3(input, pos)
+                    let prev2 = head.get(h2) orelse 0
+                    prev.set((pos - start) & 32767, prev2)
+                    head.set(h2, pos + 1)
+                }
+                pos += 1
+            }
+        } else {
+            let lit = u8_to_i64(input.at(pos) orelse to_u8(0))
+            writer = try writer.emit_fixed_symbol(lit)
+            pos += 1
+        }
+    }
+    writer = try writer.emit_fixed_symbol(256)
+    let _flushed = try writer.align_flush()
+    return Ok(void)
+}
+
+pub fn deflate_compress_bytes(input: ByteBuffer) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(input.len() / 2 + 16)
+    deflate_compress_into(out, input, 0, input.len()) catch |err| {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+// `@no_alloc` zero-heap-allocation stored-block codec on caller-supplied slices.
+@no_alloc pub fn deflate_stored_compress_slice(src: []u8, dst: []mut u8) -> Result[i64, CompressErr] {
+    let total = src.len
+    let blocks = if total == 0 { 1 } else { (total + 65534) / 65535 }
+    let needed = total + blocks * 5
+    if dst.len < needed {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    let mut in_pos = 0
+    let mut out_pos = 0
+    while true {
+        let rem = total - in_pos
+        let chunk = if rem > 65535 { 65535 } else { rem }
+        let is_last = in_pos + chunk == total
+        dst[out_pos] = if is_last { to_u8(1) } else { to_u8(0) }
+        dst[out_pos + 1] = to_u8(chunk & 255)
+        dst[out_pos + 2] = to_u8((chunk >> 8) & 255)
+        let nlen = 65535 - chunk
+        dst[out_pos + 3] = to_u8(nlen & 255)
+        dst[out_pos + 4] = to_u8((nlen >> 8) & 255)
+        out_pos += 5
+        let mut i = 0
+        while i < chunk {
+            dst[out_pos + i] = src[in_pos + i]
+            i += 1
+        }
+        out_pos += chunk
+        in_pos += chunk
+        if is_last {
+            break
+        }
+    }
+    return Ok(out_pos)
+}
+
+@no_alloc pub fn deflate_stored_decompress_slice(
+    src: []u8,
+    dst: []mut u8,
+    limits: DecompressLimits,
+) -> Result[i64, CompressErr] {
+    let mut in_pos = 0
+    let mut out_pos = 0
+    while true {
+        if src.len - in_pos < 5 {
+            return Err(CompressErr.Malformed)
+        }
+        let hdr = u8_to_i64(src[in_pos])
+        if (hdr & 6) != 0 {
+            return Err(CompressErr.Unsupported)
+        }
+        let len = u8_to_i64(src[in_pos + 1]) | (u8_to_i64(src[in_pos + 2]) << 8)
+        let nlen = u8_to_i64(src[in_pos + 3]) | (u8_to_i64(src[in_pos + 4]) << 8)
+        in_pos += 5
+        if (len ^ 65535) != nlen || len > src.len - in_pos {
+            return Err(CompressErr.Malformed)
+        }
+        try limits.check_output_step(in_pos + len, out_pos, len)
+        if len > dst.len - out_pos {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        let mut i = 0
+        while i < len {
+            dst[out_pos + i] = src[in_pos + i]
+            i += 1
+        }
+        in_pos += len
+        out_pos += len
+        if (hdr & 1) != 0 {
+            break
+        }
+    }
+    if in_pos != src.len {
+        return Err(CompressErr.Malformed)
+    }
+    return Ok(out_pos)
+}
+
+pub struct DeflateCompressor {
+    buffer: ByteBuffer,
+    finished: bool,
+}
+
+impl DeflateCompressor {
+    pub fn create() -> Result[DeflateCompressor, CompressErr] {
+        return Ok(DeflateCompressor { buffer: try buf_new_cap(256), finished: false })
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}
+
+impl Compressor for DeflateCompressor {
+    pub fn compress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        finish: bool,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.finished {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let take = src_end - src_pos
+        if take > 0 {
+            try buf_append_range(self.buffer, src, src_pos, take)
+        }
+        if !finish {
+            return Ok(StreamStep { status: StreamStatus.NeedInput, consumed: take, produced: 0 })
+        }
+        let before = dst.len()
+        try deflate_compress_into(dst, self.buffer, 0, self.buffer.len())
+        self.buffer.clear()
+        self.finished = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: take,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.buffer.clear()
+        self.finished = false
+    }
+}
+
+pub struct DeflateDecompressor {
+    done: bool,
+}
+
+impl DeflateDecompressor {
+    @no_alloc @pure pub fn create() -> DeflateDecompressor {
+        return DeflateDecompressor { done: false }
+    }
+}
+
+impl Decompressor for DeflateDecompressor {
+    pub fn decompress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.done {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let before = dst.len()
+        let next = try deflate_decompress_stream_at(dst, src, src_pos, src_end, 32768, limits)
+        if next != src_end {
+            return Err(CompressErr.Malformed)
+        }
+        self.done = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: next - src_pos,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.done = false
+    }
+}
