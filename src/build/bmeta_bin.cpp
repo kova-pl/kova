@@ -146,11 +146,14 @@ void render_json(std::string& out, const sema::Json& value) {
     }
 }
 
-std::string canonicalize_json(std::string_view text) {
-    const auto root = sema::JsonReader(text).read();
+std::string canonicalize_json(const sema::Json& value) {
     std::string out;
-    render_json(out, root);
+    render_json(out, value);
     return out;
+}
+
+std::string canonicalize_json(std::string_view text) {
+    return canonicalize_json(sema::JsonReader(text).read());
 }
 
 std::string json_text(const sema::Json& value, std::string_view key) {
@@ -300,7 +303,7 @@ void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymb
             symbol.is_template = is_template;
             symbol.is_comptime = is_comptime;
             symbol.symbol_digest = compute_symbol_digest_with_layout(
-                kind, name, signature, is_template, is_comptime, item.source, layout);
+                kind, name, signature, is_template, is_comptime, canonicalize_json(item), layout);
             out.push_back(std::move(symbol));
         }
     };
@@ -475,7 +478,7 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
             return false;
         }
         HostBmeta meta;
-        meta.json_payload = canonicalize_json(json);
+        meta.json_payload = canonicalize_json(root);
         const auto& summary = root.at("summary");
         meta.pkg_name = json_text(summary, "package");
         if (meta.pkg_name.empty()) meta.pkg_name = json_text(root, "pkg");
@@ -487,7 +490,7 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
         if (valid_hex_digest(meta.semantic_fingerprint, 16) &&
             root.at("version").number<unsigned>() == 1 &&
             std::holds_alternative<sema::Json::Object>(summary.value)) {
-            meta.semantic_fingerprint = blake3_hex(summary.source);
+            meta.semantic_fingerprint = blake3_hex(canonicalize_json(summary));
         }
         if (!meta.semantic_fingerprint.empty() && !valid_hex_digest(meta.semantic_fingerprint)) {
             err = "bmeta semantic fingerprint is not 64 lowercase hex characters";

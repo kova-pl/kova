@@ -1910,6 +1910,68 @@ void test_per_symbol_early_cutoff() {
           "parity check actually virtualizes the workspace path");
 }
 
+void test_legacy_json_early_cutoff() {
+    constexpr std::string_view compact =
+        R"({"version":1,"fingerprint":"0123456789abcdef","summary":{"package":"lib",)"
+        R"("fns":[{"name":"ping","pure":true,"params":["i64"],"ret":"i64"}]}})";
+    constexpr std::string_view formatted = R"({
+        "version": 1,
+        "fingerprint": "0123456789abcdef",
+        "summary": {
+            "package": "lib",
+            "fns": [ { "name": "ping", "pure": true, "params": [ "i64" ], "ret": "i64" } ]
+        }
+    })";
+    constexpr std::string_view changed =
+        R"({"version":1,"fingerprint":"0123456789abcdef","summary":{"package":"lib",)"
+        R"("fns":[{"name":"ping","pure":false,"params":["i64"],"ret":"i64"}]}})";
+
+    TempDir tmp;
+    ActionCache cache(tmp.path);
+    const std::string bmeta_path = "lib::lib.bmeta";
+    BuildStep consumer;
+    consumer.name = "compile:app";
+    consumer.output_path = "out/app.o";
+    consumer.inputs.push_back({kInvalidStep, "src/app.keel", false});
+    int consumer_compiles = 0;
+
+    const auto run = [&](std::string_view json) {
+        std::string err;
+        HostBmeta meta;
+        check(decode_bmeta(json, meta, nullptr, err), err);
+        const auto* ping = meta.find_symbol("ping");
+        check(ping != nullptr, "legacy summary exposes the referenced function");
+        ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug",
+                        {{"src/app.keel", blake3_hex("app-source-v1")},
+                         {bmeta_path, blake3_hex(json)}}};
+        spec.upstreams[bmeta_path] = meta;
+        CachedActionResult result;
+        check(cache.run(consumer, spec, [&](ActionOutputs& out, std::string&) {
+            ++consumer_compiles;
+            out.artifacts[consumer.output_path] = "app-object-" + std::to_string(consumer_compiles);
+            out.used_symbols[meta.pkg_name] = {meta.pkg_name, {{ping->name, ping->symbol_digest}}, {}};
+            return true;
+        }, result, err), err);
+        return meta;
+    };
+
+    const auto before = run(compact);
+    check(consumer_compiles == 1, "cold consumer compiles once");
+    const auto after_format = run(formatted);
+    check(after_format.semantic_fingerprint == before.semantic_fingerprint &&
+              after_format.find_symbol("ping")->symbol_digest == before.find_symbol("ping")->symbol_digest,
+          "v1 JSON whitespace preserves both semantic and symbol digests");
+    check(consumer_compiles == 1 && cache.early_cutoff_stats().level1_hits == 1,
+          "whitespace-only v1 metadata change hits Level-1 Early Cutoff");
+
+    const auto after_change = run(changed);
+    check(after_change.semantic_fingerprint != before.semantic_fingerprint &&
+              after_change.find_symbol("ping")->symbol_digest != before.find_symbol("ping")->symbol_digest,
+          "v1 function purity changes both semantic and symbol digests");
+    check(consumer_compiles == 2 && cache.early_cutoff_stats().invalidations == 1,
+          "changing the referenced function's purity recompiles the consumer");
+}
+
 void test_wasm_chunks() {
     TempDir shared_cache;
     TempDir project_a;
@@ -2165,6 +2227,7 @@ int main() {
         test_wasm_static_manifest();
         test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
+        test_legacy_json_early_cutoff();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
