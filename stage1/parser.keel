@@ -1508,6 +1508,13 @@ fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> Strin
     let mode = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous = begin_capture(st)
+    // Until guarded moves can update the Option's source binding, expose its
+    // payload as a borrowed binding so consuming methods cannot move a copy.
+    let base = var_count(st)
+    let _payload = reg_var(st, pos, payload, 0)
+    svec_set(st.var_names, base, binding)
+    svec_set(st.var_kir_names, base, binding)
+    flow_binding_event(st, base, 10, pos)
     set_last_ty(st, payload)
     let mut member = parse_dot_member(st, "(var " ++ binding ++ ")")
     // A callable field's immediate invocation is part of this guarded step.
@@ -1521,6 +1528,7 @@ fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> Strin
     let result = if option_payload_type(st, member_ty) >= 0 { member_ty } else { option_type(st, pos, member_ty) }
     if member_ty != result { member = "(wrap some " ++ ty_to_kir(st, result) ++ " " ++ member ++ ")" }
     let body = end_capture(st, previous)
+    restore_vars(st, base)
     write_state_cell(st.inline_mode, mode)
     flow_join(st, absent)
     set_last_ty(st, result)
@@ -6890,11 +6898,11 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
         if exhaustive {
             report_error_at(st, else_pos, "E0847", "unreachable else after irrefutable if let pattern")
         }
-        if at_kw(st, "if") && mode == 2 {
+        if at_kw(st, "if") && mode != 1 {
             let old_mode: i64 = read_state_cell(st.inline_mode)
             write_state_cell(st.inline_mode, 1)
             let previous: i64 = begin_capture(st)
-            let tail: String = parse_if(st, 2)
+            let tail: String = parse_if(st, mode)
             let body: String = end_capture(st, previous)
             write_state_cell(st.inline_mode, old_mode)
             add_operand(arms, tail, body, get_last_ty(st))
@@ -6966,7 +6974,8 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
 
 fn uses_branch_value(st: CompilerState) -> bool {
     let kind: i64 = peek_kind(st)
-    if kind == 125 || kind == 46 || kind == 22 || kind == 23 || at_kw(st, "as") {
+    if kind == 125 || kind == 46 || kind == TOK_QUESTION_DOT ||
+        kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION || at_kw(st, "as") {
         return true
     }
     let pos: i64 = cur_pos(st)

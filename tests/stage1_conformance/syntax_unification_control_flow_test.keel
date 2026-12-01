@@ -77,6 +77,33 @@ fn syntax_statement_pattern(first: bool, value: Option[i64]) -> i64 {
     return out
 }
 
+fn syntax_statement_chain(counter: StateCell, input: Option[i64], flag: bool) {
+    if let Some(value) = input {
+        write_state_cell(counter, value)
+    } else if flag {
+        write_state_cell(counter, 2)
+    }
+    while true {
+        if let Some(value) = input {
+            write_state_cell(counter, read_state_cell(counter) + value)
+        } else if let Some(value) = input {
+            write_state_cell(counter, value)
+        } else if flag {
+            write_state_cell(counter, read_state_cell(counter) + 3)
+        }
+        break
+    }
+}
+
+fn syntax_tail_optional(input: Option[SyntaxLeaf]) -> Option[i64] {
+    if let Some(value) = input { input } else { input }?.value
+}
+
+fn syntax_tail_coalesce(input: Option[i64]) -> i64 {
+    if let Some(value) = input { input } else { input }
+        ?? 19
+}
+
 fn syntax_match_catch(counter: StateCell, flag: bool, fail: bool) -> i64 {
     let value = match flag {
         true => syntax_result_try(counter, fail),
@@ -144,6 +171,19 @@ fn syntax_expressions() {
     assert_eq(syntax_statement_pattern(false, Some(7)), 7)
     assert_eq(syntax_statement_pattern(false, None), 0)
     assert_eq(syntax_statement_pattern(true, Some(7)), 1)
+    let chain_counter = new_state_cell(0)
+    syntax_statement_chain(chain_counter, None, false)
+    assert_eq(read_state_cell(chain_counter), 0)
+    syntax_statement_chain(chain_counter, None, true)
+    assert_eq(read_state_cell(chain_counter), 5)
+    syntax_statement_chain(chain_counter, Some(7), false)
+    assert_eq(read_state_cell(chain_counter), 14)
+    syntax_statement_chain(chain_counter, Some(8), true)
+    assert_eq(read_state_cell(chain_counter), 16)
+    assert_eq(syntax_tail_optional(Some(SyntaxLeaf { value: 23 })) ?? -1, 23)
+    assert_eq(syntax_tail_optional(None) ?? -1, -1)
+    assert_eq(syntax_tail_coalesce(Some(24)), 24)
+    assert_eq(syntax_tail_coalesce(None), 19)
     assert_eq(if let Some(value) = first { value } else { 0 }, 12)
     let chosen = if let Some(value) = second { value } else if let Some(value) = first { value } else { -1 }
     assert_eq(chosen, 12)
@@ -239,6 +279,13 @@ fn syntax_require_error(source: String, code: String, message: String) {
 }
 
 fn syntax_diagnostics() {
+    // Guarded payloads are borrowed until conditional source moves are tracked.
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn consume(move self) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.consume() if let Some(move handle) = opt { handle.consume() } }", "E0713", "cannot move borrowed")
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn destroy(self) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.destroy() }", "E0713", "cannot move borrowed")
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn consume[T](move self, value: T) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.consume[i64](1) }", "E0713", "cannot move borrowed")
+    syntax_require_error("@unique struct Handle { value: i64 } impl Handle { fn consume(move self) -> i64 { return self.value } } fn f(move opt: Option[Handle]) { opt?.consume() }", "E0713", "cannot move borrowed")
+    let borrowed_optional = syntax_parse_fixture("struct Handle { value: i64 } impl Handle { fn read(self) -> i64 { return self.value } fn consume(move self) {} } fn f(opt: Option[Handle]) -> i64 { let value = opt?.read() ?? 0 if let Some(move handle) = opt { handle.consume() } return value }")
+    assert_eq(error_count(borrowed_optional), 0)
     syntax_require_error("fn f() -> i64 { let Some(x) = Some(1) else {} return x }", "E0844", "must diverge")
     syntax_require_error("fn f(b: bool) -> i64 { let Some(x) = Some(1) else { if b { return 0 } } return x }", "E0844", "must diverge")
     syntax_require_error("fn f() -> i64 { let Some(x) = Some(1) else { while true { break } } return x }", "E0844", "must diverge")
