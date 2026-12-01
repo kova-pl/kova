@@ -19,14 +19,14 @@ if [[ ! -f "$ROOT_DIR/bootstrap/stage1_seed.kir" ]]; then
 fi
 
 echo "[1/4] Materializing current seed compiler via keelc-seed-boot..."
-cmake --build "$BUILD_DIR" --target keelc-seed-boot
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc-seed-boot
 python3 "$ROOT_DIR/scripts/gen_backend_rsp.py" "$BUILD_DIR"
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/update-seed.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 export TMPDIR="$WORK_DIR"
 
-KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
+seed_publication "$ROOT_DIR/bootstrap" -- env KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
     "$BUILD_DIR/keelc-seed-boot" "$ROOT_DIR/bootstrap/stage1_seed.kir" \
     "$WORK_DIR/keelc-prev-seed" --release
 
@@ -90,7 +90,6 @@ test "$("$WORK_DIR/keelc-candidate-rebuilt" run "$ROOT_DIR/examples/hello.keel")
 rm -f "$WORK_DIR/keelc-candidate-rebuilt" "$WORK_DIR/candidate_rebuilt.kir"
 
 echo "[4/4] Publishing the verified seed and manifest..."
-BASE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
-KIR_SHA="$(seed_publication "$ROOT_DIR/bootstrap" "$WORK_DIR/stage2.kir" "$COMPILER_VER" "$BASE_COMMIT")"
+KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$WORK_DIR/stage2.kir" "$COMPILER_VER")"
 echo "Updated bootstrap/stage1_seed.kir (SHA-256: $KIR_SHA)."
 echo "NOTE: Breaking bootstrap updates MUST increment the minor version (0.x.0) before release."
