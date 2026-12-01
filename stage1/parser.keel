@@ -5569,6 +5569,24 @@ fn assignment_kind(st: CompilerState) -> i64 {
     return 0
 }
 
+// Keep RHS evaluation inside SET: KIR obtains the destination address first.
+// Only the old String snapshot precedes the assignment, and the builder is
+// still called after every RHS operand (including an early exit) completes.
+fn string_update_value(st: CompilerState, old: String, right: String) -> String {
+    let mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let capture = begin_capture(st)
+    let values = svec_new()
+    let _left = svec_push(values, old)
+    let _right = svec_push(values, temporary_value(st, 1, right))
+    ensure_string_concat(st, 2)
+    set_last_ty(st, 1)
+    let result = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+    let body = end_capture(st, capture)
+    write_state_cell(st.inline_mode, mode)
+    return "(with_expr str (mem none) " ++ kir_block(body, result) ++ ")"
+}
+
 fn parse_raw_assignment(st: CompilerState, op: i64) {
     let pos: i64 = cur_pos(st)
     if read_state_cell(st.guard_depth) > 0 {
@@ -5601,11 +5619,7 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
         value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
     }
     if old_string != "" {
-        let values = svec_new()
-        let _left = svec_push(values, old_string)
-        let _right = svec_push(values, temporary_value(st, 1, value))
-        ensure_string_concat(st, svec_len(values))
-        value = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+        value = string_update_value(st, old_string, value)
         emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
     } else if op == 61 {
         emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
@@ -5732,11 +5746,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
         value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
     }
     if old_string != "" {
-        let values = svec_new()
-        let _left = svec_push(values, old_string)
-        let _right = svec_push(values, temporary_value(st, 1, value))
-        ensure_string_concat(st, svec_len(values))
-        value = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+        value = string_update_value(st, old_string, value)
         emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
         write_fixed_array_places(st, array_places)
         if id >= 0 && !str_eq(using_record(st, id), "") { using_update_snapshot(st, id) }
