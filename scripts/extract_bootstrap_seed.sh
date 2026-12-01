@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 
 bootstrap = Path(sys.argv[1])
 staging = bootstrap / ".seed-publication.tmp"
@@ -22,8 +23,21 @@ journal = bootstrap / ".seed-publication"
 seed_name = "stage1_seed.kir"
 manifest_name = "SEED_MANIFEST.txt"
 names = (seed_name, manifest_name)
-candidates = {name: bootstrap / f".{name}.tmp" for name in names}
 restore = bootstrap / ".seed-publication.restore"
+prepared_prefix = "candidates-"
+
+
+def candidate_path(prepared, name):
+    return bootstrap / f".{name}.{prepared.name}.tmp"
+
+
+def candidate_is_staged(prepared, name):
+    try:
+        return os.path.samestat(
+            (prepared / name).lstat(), candidate_path(prepared, name).lstat()
+        )
+    except FileNotFoundError:
+        return False
 
 
 def recover():
@@ -31,9 +45,13 @@ def recover():
         previous = journal / "previous"
         if not previous.is_dir():
             raise OSError(f"older publication backups in {journal}; restore the saved files before retrying")
+        prepared = next(journal.glob(f"{prepared_prefix}*"), None)
         for name in reversed(names):
-            if os.path.lexists(candidates[name]) or os.path.lexists(journal / name):
-                continue  # The candidate is still staged, including in older journals.
+            if prepared is not None:
+                if candidate_is_staged(prepared, name):
+                    continue
+            elif os.path.lexists(bootstrap / f".{name}.tmp") or os.path.lexists(journal / name):
+                continue  # The candidate is still staged in an older publication.
             backup = previous / name
             active = bootstrap / name
             if os.path.lexists(backup):
@@ -44,8 +62,12 @@ def recover():
                 active.unlink(missing_ok=True)
         os.replace(journal, staging)
     if staging.exists():
-        for candidate in candidates.values():
-            candidate.unlink(missing_ok=True)
+        prepared = next(staging.glob(f"{prepared_prefix}*"), None)
+        for name in names:
+            if prepared is None:
+                (bootstrap / f".{name}.tmp").unlink(missing_ok=True)
+            elif candidate_is_staged(prepared, name):
+                candidate_path(prepared, name).unlink(missing_ok=True)
         restore.unlink(missing_ok=True)
         shutil.rmtree(staging)
 
@@ -76,6 +98,7 @@ try:
             raise ValueError("expected a single compiler version for the seed manifest")
         try:
             staging.mkdir(mode=0o700)
+            prepared = Path(tempfile.mkdtemp(prefix=prepared_prefix, dir=staging))
             previous = staging / "previous"
             previous.mkdir()
             for name in names:
@@ -83,12 +106,12 @@ try:
                 if os.path.lexists(active):
                     shutil.copy2(active, previous / name, follow_symlinks=False)
 
-            candidate = candidates[seed_name]
+            candidate = prepared / seed_name
             # Use a fresh mtime so incremental builds notice the new seed.
             shutil.copy(source, candidate)
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
-            candidates[manifest_name].write_text(
+            (prepared / manifest_name).write_text(
                 f"seed_file={seed_name}\n"
                 "seed_format=kir-v1\n"
                 f"compiler_version={version}\n"
@@ -99,10 +122,15 @@ try:
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
+            # The journal records the temporary paths through the prepared directory
+            # name. Linking creates each path exclusively in the destination directory
+            # and lets recovery identify our files even during interrupted preparation.
+            for name in names:
+                os.link(prepared / name, candidate_path(prepared, name))
             # Both candidates and backups must be complete before the first replacement.
             os.replace(staging, journal)
             for name in names:
-                os.replace(candidates[name], bootstrap / name)
+                os.replace(candidate_path(prepared, name), bootstrap / name)
             # Mark publication complete before deleting any backups.
             os.replace(journal, staging)
         except BaseException:

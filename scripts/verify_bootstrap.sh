@@ -38,10 +38,10 @@ with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
     previous_manifest = root / "previous-manifest.txt"
     shutil.copy2(manifest, previous_manifest)
 
-    def check_rollback():
+    def check_rollback(extra_paths=()):
         if seed.read_bytes() != previous.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
             raise SystemExit("expected the previous seed and manifest after rollback")
-        if set(bootstrap.iterdir()) != {seed, manifest}:
+        if set(bootstrap.iterdir()) != {seed, manifest, *extra_paths}:
             raise SystemExit("publication left temporary files behind")
 
     # Inject failures at the checksum and the active file replacements.
@@ -56,7 +56,8 @@ replace = os.replace
 
 def replace_with_fault(source, target):
     source, target = Path(source), Path(target)
-    candidate = source.name == f".{target.name}.tmp"
+    candidate = (target.name in ("stage1_seed.kir", "SEED_MANIFEST.txt")
+                 and source.name != ".seed-publication.restore")
     if candidate and source.parent != target.parent:
         raise OSError("candidate is outside the target directory")
     if candidate and target.name == "SEED_MANIFEST.txt" and fault == "rename":
@@ -96,9 +97,20 @@ if fault == "checksum":
             raise SystemExit(f"unexpected publication status for {fault}: {result.stderr}")
         return result.stdout.strip()
 
-    for fault, status in (("checksum", 1), ("rename", 1), ("SIGTERM", 128 + signal.SIGTERM)):
-        publish_candidate(fault, status)
-        check_rollback()
+    legacy_candidates = {bootstrap / f".{active.name}.tmp": active for active in (seed, manifest)}
+    for path, active in legacy_candidates.items():
+        path.symlink_to(active)
+    for fault in ("checksum", "rename"):
+        publish_candidate(fault, 1)
+        check_rollback(legacy_candidates)
+        if any(not path.is_symlink() or os.readlink(path) != str(active)
+               for path, active in legacy_candidates.items()):
+            raise SystemExit("publication modified a pre-existing candidate symlink")
+    for path in legacy_candidates:
+        path.unlink()
+
+    publish_candidate("SIGTERM", 128 + signal.SIGTERM)
+    check_rollback()
 
     publish_candidate("SIGKILL", 128 + signal.SIGKILL)
     if seed.read_bytes() != candidate.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
@@ -131,7 +143,7 @@ exit 42
         raise SystemExit("retry published incorrect seed metadata")
     if set(bootstrap.iterdir()) != {seed, manifest}:
         raise SystemExit("successful publication left temporary files behind")
-    print("Bootstrap publication verified after metadata failures, failed rename, SIGTERM, and SIGKILL")
+    print("Bootstrap publication verified with stale symlinks, metadata failures, failed rename, SIGTERM, and SIGKILL")
 PY
 fi
 
