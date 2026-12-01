@@ -230,7 +230,7 @@ fn main() -> i64 {
             "public keelc fmt --check must report v0.2 formatting changes");
     const auto stdin_format = invoke({"fmt", "--stdin"}, "@pure pub fn twice(value:i64)->i64{value*2}\n");
     require(stdin_format.status == 0 &&
-                stdin_format.out.find("@pure pub fn twice(value: i64) -> i64 { value * 2 }") !=
+                stdin_format.out.find("@pure\npub fn twice(value: i64) -> i64 { value * 2 }") !=
                     std::string::npos,
             "public keelc fmt --stdin must format v0.2 syntax");
     require(invoke({"fmt", "--check", "--stdin"}, "@pure pub fn twice(value:i64)->i64{value*2}\n").status == 1,
