@@ -1,0 +1,165 @@
+package keelc_stage1
+
+import obs_client
+import obs_agent_stream
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_as_str, keel_buf_free}
+import std.text.{byte_len, byte_slice, contains}
+fn obs_test_bytes(size: i64) -> Bytes {
+    let bytes = Bytes.with_capacity(size) catch |_| { assert_msg(false, "test allocation failed"); return obs_test_bytes(0) }; bytes.set_len(size)
+    return bytes
+}
+fn obs_test_put(bytes: Bytes, at: i64, width: i64, value: u64) {
+    assert_msg(obs_write_le(bytes, at, width, value), "fixture write")
+}
+fn obs_test_wire() {
+    let payload = Bytes.from_str("abc") catch |_| { assert_msg(false, "payload"); return }
+    defer payload.destroy()
+    let frame = ObsFrame { opcode: 5, flags: 0, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: payload }
+    let bytes = obs_encode_frame(frame) orelse { assert_msg(false, "encode"); return }
+    defer bytes.destroy()
+    assert_eq(bytes.len(), 35)
+    assert_msg(obs_hex(bytes, bytes.len()) == "4b4f4253010005000300000000000000ffffffffffffffff01000000988ce0a8616263", "wire golden bytes")
+    let decoded = obs_decode_frame(bytes) orelse { assert_msg(false, "decode"); return }
+    defer decoded.payload.destroy()
+    assert_eq(decoded.request_id, frame.request_id); assert_msg(decoded.payload.eq(payload), "payload round trip")
+    for size in 0..32 {
+        let truncated = bytes.slice(0, size) catch |_| { assert_msg(false, "slice"); return }; assert_msg(obs_decode_frame(truncated).is_none(), "short header"); truncated.destroy()
+    }
+    let extra = bytes.slice(0, bytes.len()) catch |_| { assert_msg(false, "copy"); return }
+    defer extra.destroy()
+    extra.push_byte(0) catch |_| { assert_msg(false, "append"); return }; assert_msg(obs_decode_frame(extra).is_none(), "trailing wire byte")
+    for at in [0, 4, 6, 8, 24, 32] {
+        let bad = bytes.slice(0, bytes.len()) catch |_| { assert_msg(false, "copy"); return }; obs_test_put(bad, at, 1, 255)
+        if at != 32 { obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad))) }
+        assert_msg(obs_decode_frame(bad).is_none(), "invalid code/version/length/CRC"); bad.destroy()
+    }
+    let maximum = obs_test_bytes(65536)
+    defer maximum.destroy()
+    let encoded = obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }) orelse { assert_msg(false, "max frame"); return }
+    defer encoded.destroy()
+    let maximum_frame = obs_decode_frame(encoded) orelse { assert_msg(false, "max decode"); return }; maximum_frame.payload.destroy()
+    maximum.push_byte(0) catch |_| { assert_msg(false, "oversize fixture"); return }
+    assert_msg(obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }).is_none(), "payload maximum")
+}
+fn obs_test_agent() {
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    paths.push("/nested/a~1b~0c/0"); let raw = "{\"password\":\"p\\u0061ss\",\"nested\":{\"a/b~c\":[\"private-value\",42]},\"API-Key\":{\"secret\":\"key-value\"},\"tokens_used\":17}"
+    let safe = obs_json_redact(raw, false, paths) orelse { assert_msg(false, "redact"); return }
+    assert_msg(safe == "{\"password\":\"[REDACTED]\",\"nested\":{\"a/b~c\":[\"[REDACTED]\",42]},\"API-Key\":\"[REDACTED]\",\"tokens_used\":17}", "nested and path redaction")
+    assert_msg(obs_json_redact("not JSON: private", true, paths) == Some("\"[REDACTED]\""), "sensitive adapter before parsing")
+    assert_msg(obs_json_redact("{\"\\u0074oken\":\"escaped-secret\"}", false, paths) == Some("{\"token\":\"[REDACTED]\"}"), "escaped sensitive key")
+    assert_msg(obs_json_redact("{\"x\":\"\\ud83d\\ude00\"}", false, paths).is_some(), "valid surrogate pair")
+    assert_msg(obs_json_redact("{\"a\\u0000b\":\"zero\"}", false, paths) == Some("{\"a\\u0000b\":\"zero\"}"), "embedded NUL in object key"); let pointer = buf_new()
+    buf_push_str(pointer, "/a"); buf_push_byte(pointer, 0); buf_push_str(pointer, "b"); paths.push(obs_text_finish(pointer))
+    unsafe { keel_buf_free(pointer) }
+    assert_msg(obs_json_redact("{\"a\\u0000b\":\"zero\"}", false, paths) == Some("{\"a\\u0000b\":\"[REDACTED]\"}"), "NUL-bearing sensitivity pointer")
+    for malformed in ["", "{", "[1,]", "{\"a\":1,}", "01", "1.", "1e+", "true false", "\"\\ud800\"", "\"\\udc00\"", "\"\\x20\"", "{\"token\":NaN}", "{\"token\":\"unterminated}"] {
+        assert_msg(obs_json_redact(malformed, false, paths).is_none(), "reject malformed JSON even in a sensitive value")
+    }
+    assert_msg(obs_agent_quote("quote=\" slash=\\ newline=\n é") == "\"quote=\\\" slash=\\\\ newline=\\n é\"", "agent escaping"); let buffer = unsafe { keel_buf_new() }
+    unsafe { keel_buf_push_byte(buffer, 255) }
+    assert_msg(obs_agent_quote(unsafe { keel_buf_as_str(buffer) }) == "\"�\"", "replace invalid UTF-8")
+    unsafe { keel_buf_free(buffer) }
+    let record = obs_agent_record("build\n", raw, paths) orelse { assert_msg(false, "record"); return }
+    assert_msg(!contains(record, "private-value") && !contains(record, "key-value"), "no plaintext in NDJSON"); assert_msg(obs_agent_decode(record, paths) == Some(record), "NDJSON stable redaction")
+    let payload = Bytes.from_str(record) catch |_| { assert_msg(false, "record bytes"); return }
+    defer payload.destroy()
+    let wire = obs_encode_frame(ObsFrame { opcode: 5, flags: 0, request_id: 9, status: OBS_OK, payload: payload }) orelse { assert_msg(false, "record frame"); return }
+    defer wire.destroy()
+    let decoded = obs_decode_frame(wire) orelse { assert_msg(false, "record decode"); return }
+    defer decoded.payload.destroy()
+    assert_msg((decoded.payload.to_str() catch |_| { return }) == record, "Wire and NDJSON share identical redaction")
+    for invalid in ["{}\n", "{\"event\":1}\n", "{\"event\":\"x\",\"event\":\"y\"}\n", "{\"event\":\"x\"}", "{\"event\":\"x\"}\n{}\n"] {
+        assert_msg(obs_agent_decode(invalid, paths).is_none(), "NDJSON boundary")
+    }
+    assert_msg(obs_agent_record("x", "{\"event\":\"override\"}", paths).is_none(), "reserved event key")
+    assert_msg(obs_agent_decode("{\n\"event\":\"x\"}\n", paths).is_none(), "one physical NDJSON line")
+    assert_msg(obs_agent_decode("{\"event\":\"x\"}\r\n", paths) == Some("{\"event\":\"x\"}\n"), "CRLF input"); let mut nested = "0"
+    for _ in 0..65 { nested = "[" ++ nested ++ "]" }
+    assert_msg(obs_json_redact(nested, false, paths).is_none(), "bounded JSON nesting"); paths.push("/event")
+    let hidden = obs_agent_record("private-event", "{}", paths) orelse { assert_msg(false, "sensitive event"); return }
+    assert_msg(hidden == "{\"event\":\"[REDACTED]\"}\n" && obs_agent_decode(hidden, paths) == Some(hidden), "event redaction parity")
+}
+fn obs_test_evidence(count: i64, dropped: u64) -> Bytes {
+    let bytes = obs_test_bytes(33 + count * 64); obs_test_put(bytes, 0, 8, 100); obs_test_put(bytes, 8, 8, 1000000); obs_test_put(bytes, 16, 8, dropped)
+    obs_test_put(bytes, 28, 2, builtin.lossy_to[u64](count)); obs_test_put(bytes, 30, 2, 1); obs_test_put(bytes, 32, 1, 98)
+    for i in 0..count {
+        let at = 33 + i * 64; obs_test_put(bytes, at, 8, builtin.lossy_to[u64](100 + i)); obs_test_put(bytes, at + 8, 8, builtin.lossy_to[u64](1000 + i)); obs_test_put(bytes, at + 16, 8, 81)
+        obs_test_put(bytes, at + 24, 4, 1); obs_test_put(bytes, at + 28, 4, 4); obs_test_put(bytes, at + 36, 2, if i == 0 { 256 } else { 10 })
+        obs_test_put(bytes, at + 40, 8, if i == 0 { 2000 } else { 123456789 })
+        obs_test_put(bytes, at + 48, 8, if i == 0 { 1 } else { 0 })
+    }
+    return bytes
+}
+fn obs_test_response(response: ObsResponse, budget: i64) {
+    assert_eq(response.tokens_used, byte_len(response.json)); assert_msg(response.tokens_used <= budget, "full envelope respects byte budget"); let paths = Vec[String].new()
+    defer paths.destroy()
+    assert_msg(obs_json_redact(response.json, false, paths).is_some(), "response is complete JSON")
+    assert_msg(contains(response.json, f"\"bytes_used\":{response.tokens_used},\"tokens_used\":{response.tokens_used}"), "self-inclusive byte accounting")
+    assert_msg(!contains(response.json, "123456789"), "event fields never serialized")
+}
+fn obs_test_pages() {
+    let bytes = obs_test_evidence(70, 3)
+    defer bytes.destroy()
+    assert_msg(obs_decode_evidence(bytes, "other-build").is_none(), "build binding"); let evidence = obs_decode_evidence(bytes, "b") orelse { assert_msg(false, "evidence"); return }
+    defer obs_evidence_destroy(evidence)
+    let slice = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(slice)
+    let first = obs_slice_page(slice, 37, 81, 20000, "", 0); obs_test_response(first, 20000); assert_msg(contains(first.json, "task_handoff"), "causal edge"); assert_msg(first.cursor != "" && first.status == OBS_PARTIAL, "cursor with partial coverage")
+    assert_msg(contains(first.json, "\"history_gap\":true") && contains(first.json, "\"ring_history\""), "explicit dropped history")
+    assert_msg(contains(first.json, "\"entity_id\":1031") && !contains(first.json, "\"entity_id\":1032"), "32 row page")
+    let blocked = obs_slice_page(slice, 37, 81, 500, first.cursor, 0); assert_msg(blocked.status == OBS_DENIED && blocked.json == "", "undersized continuation emits no bytes")
+    let wrong = obs_slice_page(slice, 37, 82, 20000, first.cursor, 0); assert_eq(wrong.status, OBS_DENIED)
+    let second = obs_slice_page(slice, 37, 81, 20000, first.cursor, 0); obs_test_response(second, 20000 - first.tokens_used)
+    assert_msg(second.cursor != "" && second.cursor != first.cursor, "rotate cursor")
+    assert_msg(contains(second.json, "\"entity_id\":1032") && !contains(second.json, "\"entity_id\":1031"), "retry has no row loss or duplication")
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, first.cursor, 0).status, OBS_DENIED); let last = obs_slice_page(slice, 37, 81, 20000, second.cursor, 0)
+    obs_test_response(last, 20000 - first.tokens_used - second.tokens_used); assert_msg(last.cursor == "" && contains(last.json, "\"entity_id\":1069"), "terminal page")
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, "", 0).status, OBS_DENIED); let narrow = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(narrow)
+    let start = obs_slice_page(narrow, 37, 81, 20000, "", 0); let small = obs_slice_page(narrow, 37, 81, 700, start.cursor, 0); obs_test_response(small, 700)
+    assert_msg(small.cursor != "" && narrow.state.index_get(0).offset > 32 && narrow.state.index_get(0).offset < 64, "smaller continuation page preserves the rest")
+    let truncated = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(truncated)
+    let partial = obs_slice_page(truncated, 37, 81, 900, "", 0); obs_test_response(partial, 900)
+    assert_msg(partial.status == OBS_PARTIAL && partial.cursor == "" && contains(partial.json, "\"token_budget\""), "terminal truncation"); let expired = obs_slice(evidence, OBS_OK, 37, 81, 10, "")
+    defer obs_slice_destroy(expired)
+    assert_eq(obs_slice_page(expired, 37, 81, 2000, "", 10).status, OBS_EXPIRED); assert_msg(obs_slice_page(expired, 37, 81, 1, "", 0).json == "", "admission denial")
+}
+fn obs_test_blocked(text: String) -> i64 { return 0 }
+fn obs_test_short(text: String) -> i64 { return if byte_len(text) > 3 { 3 } else { byte_len(text) } }
+fn obs_test_prefix(text: String) -> i64 { return if byte_slice(text, 0, 3) == "{\"e" { 3 } else { 0 } }
+fn obs_test_suffix(text: String) -> i64 {
+    assert_msg(text == "vent\":\"a\"}\n", "resume exact unwritten suffix")
+    return byte_len(text)
+}
+fn obs_test_backpressure() {
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    let stream = obs_agent_stream(128, 2, 2, 100, 0)
+    defer obs_agent_destroy(stream)
+    assert_msg(obs_agent_emit(stream, "a", "{}", paths, 0), "first queued event"); assert_msg(obs_agent_emit(stream, "b", "{}", paths, 0), "second queued event")
+    assert_msg(!obs_agent_emit(stream, "c", "{}", paths, 0), "bounded queue"); let pending = obs_agent_pending(stream)
+    assert_msg(!obs_agent_drain(stream, obs_test_blocked) && obs_agent_pending(stream) == pending, "backpressure keeps bytes")
+    assert_msg(obs_agent_drain(stream, obs_test_short) && obs_agent_pending(stream) == 0, "short writes drain all records")
+    assert_msg(!obs_agent_emit(stream, "c", "{}", paths, 99), "rate limit survives draining"); assert_msg(obs_agent_emit(stream, "c", "{}", paths, 100), "rate window reset")
+    assert_msg(!obs_agent_emit(stream, "d", "{}", paths, 0), "clock rollback cannot refill"); assert_eq(obs_agent_dropped(stream), builtin.lossy_to[u64](2))
+    let partial = obs_agent_stream(25, 3, 10, 100, 0)
+    defer obs_agent_destroy(partial)
+    assert_msg(obs_agent_emit(partial, "a", "{}", paths, 0), "partial record queued")
+    assert_msg(!obs_agent_drain(partial, obs_test_prefix) && obs_agent_pending(partial) == 11, "retain partial write")
+    assert_msg(!obs_agent_emit(partial, "b", "{}", paths, 0), "retained prefix counts against memory limit"); assert_msg(obs_agent_drain(partial, obs_test_suffix), "resume partial record")
+}
+fn obs_test_scope(test: fn() -> void) {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) { test() }
+}
+fn main() -> i64 {
+    obs_test_scope(obs_test_wire); obs_test_scope(obs_test_agent); obs_test_scope(obs_test_pages); obs_test_scope(obs_test_backpressure)
+    return 0
+}

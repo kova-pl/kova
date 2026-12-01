@@ -1,0 +1,319 @@
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_free}
+import std.text.{byte_at, byte_len, byte_slice}
+
+// The existing value-returning runtime binding preserves embedded NUL bytes
+// and copies the String before the scratch buffer is released.
+fn obs_text_finish(buffer: i64) -> String {
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
+// These modules own protocol policy, not OS descriptors. Callers serialize
+// access and supply a writer; zero means backpressure, negative means failure.
+fn obs_utf8_width(text: String, at: i64) -> i64 {
+    let first = byte_at(text, at)
+    if first < 128 { return 1 }
+    let width = if first >= 194 && first <= 223 { 2 }
+        else if first >= 224 && first <= 239 { 3 }
+        else if first >= 240 && first <= 244 { 4 } else { 0 }
+    if width == 0 || width > byte_len(text) - at { return 0 }
+    let second = byte_at(text, at + 1)
+    if (first == 224 && second < 160) || (first == 237 && second >= 160) ||
+        (first == 240 && second < 144) || (first == 244 && second >= 144) { return 0 }
+    let mut i = 1
+    while i < width {
+        let ch = byte_at(text, at + i)
+        if ch < 128 || ch > 191 { return 0 }
+        i += 1
+    }
+    return width
+}
+pub fn obs_agent_quote(text: String) -> String {
+    let out = buf_new(); defer { unsafe { keel_buf_free(out) } }; buf_push_str(out, "\""); let hex = "0123456789abcdef"
+    let mut i = 0; let mut run = 0
+    while i < byte_len(text) {
+        let ch = byte_at(text, i); let width = obs_utf8_width(text, i)
+        if ch == 34 || ch == 92 || ch < 32 || width == 0 {
+            buf_push_str(out, byte_slice(text, run, i))
+            if ch == 34 { buf_push_str(out, "\\\"") }
+            else if ch == 92 { buf_push_str(out, "\\\\") }
+            else if ch == 8 { buf_push_str(out, "\\b") }
+            else if ch == 12 { buf_push_str(out, "\\f") }
+            else if ch == 10 { buf_push_str(out, "\\n") }
+            else if ch == 13 { buf_push_str(out, "\\r") }
+            else if ch == 9 { buf_push_str(out, "\\t") }
+            else if ch < 32 {
+                buf_push_str(out, "\\u00" ++ byte_slice(hex, ch / 16, ch / 16 + 1) ++ byte_slice(hex, ch % 16, ch % 16 + 1))
+            } else { buf_push_str(out, "�") }
+            i += 1; run = i
+        } else { i += width }
+    }
+    buf_push_str(out, byte_slice(text, run, i)); buf_push_str(out, "\"")
+    return obs_text_finish(out)
+}
+fn obs_secret_key(key: String) -> bool {
+    let out = buf_new(); defer { unsafe { keel_buf_free(out) } }; let alphabet = "abcdefghijklmnopqrstuvwxyz"; let mut i = 0
+    while i < byte_len(key) {
+        let ch = byte_at(key, i)
+        if ch == 0 { return false }
+        if ch >= 65 && ch <= 90 { buf_push_str(out, byte_slice(alphabet, ch - 65, ch - 64)) }
+        else if ch != 95 && ch != 45 { buf_push_str(out, byte_slice(key, i, i + 1)) }
+        i += 1
+    }
+    let normalized = obs_text_finish(out)
+    return normalized == "password" || normalized == "passwd" || normalized == "secret" ||
+        normalized == "token" || normalized == "accesstoken" || normalized == "refreshtoken" ||
+        normalized == "apikey" || normalized == "privatekey" || normalized == "authorization" ||
+        normalized == "cookie" || normalized == "setcookie" || normalized == "credentials"
+}
+fn obs_pointer_key(key: String) -> String {
+    let out = buf_new(); defer { unsafe { keel_buf_free(out) } }; let mut i = 0
+    while i < byte_len(key) {
+        let ch = byte_at(key, i)
+        if ch == 126 { buf_push_str(out, "~0") }
+        else if ch == 47 { buf_push_str(out, "~1") }
+        else { buf_push_byte(out, ch) }
+        i += 1
+    }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) }
+}
+fn obs_redacted_path(paths: Vec[String], path: String) -> bool {
+    for selected in paths { if selected == path { return true } }
+    return false
+}
+
+// A bounded JSON scanner keeps protocol handling independent of compiler HIR.
+// The cursor is a shared Vec cell; no raw slice escapes into stored state.
+struct ObsJsonCursor { text: String, pos: Vec[i64], }
+fn obs_json_cursor(text: String) -> ObsJsonCursor {
+    let pos = Vec[i64].new(); pos.push(0)
+    return ObsJsonCursor { text: text, pos: pos }
+}
+fn obs_json_at(c: ObsJsonCursor) -> i64 { return byte_at(c.text, c.pos.index_get(0)) }
+fn obs_json_move(c: ObsJsonCursor, n: i64) { let _set = c.pos.set(0, c.pos.index_get(0) + n) }
+fn obs_json_ws(c: ObsJsonCursor) {
+    while obs_json_at(c) == 32 || obs_json_at(c) == 9 || obs_json_at(c) == 10 || obs_json_at(c) == 13 { obs_json_move(c, 1) }
+}
+fn obs_json_hex(c: ObsJsonCursor) -> i64 {
+    let mut value = 0
+    for _ in 0..4 {
+        let ch = obs_json_at(c); let digit = if ch >= 48 && ch <= 57 { ch - 48 }
+            else if ch >= 65 && ch <= 70 { ch - 55 }
+            else if ch >= 97 && ch <= 102 { ch - 87 } else { -1 }
+        if digit < 0 { return -1 }
+        value = value * 16 + digit; obs_json_move(c, 1)
+    }
+    return value
+}
+fn obs_json_scalar(out: i64, code: i64) {
+    if code < 128 { buf_push_byte(out, code) }
+    else {
+        let count = if code < 2048 { 1 } else if code < 65536 { 2 } else { 3 }; let lead = if count == 1 { 192 } else if count == 2 { 224 } else { 240 }
+        let divisor = if count == 1 { 64 } else if count == 2 { 4096 } else { 262144 }; buf_push_byte(out, lead + code / divisor); let mut part = divisor / 64
+        while part > 0 {
+            buf_push_byte(out, 128 + code / part % 64); part /= 64
+        }
+    }
+}
+
+// Only keys need decoding. Suppressed values are validated without copying
+// their plaintext into any output buffer, including escaped strings/objects.
+fn obs_json_string(c: ObsJsonCursor, decode: bool) -> Option[String] {
+    if obs_json_at(c) != 34 { return None }
+    obs_json_move(c, 1); let out = buf_new()
+    if out == 0 { return None }
+    defer { unsafe { keel_buf_free(out) } }
+    while true {
+        let ch = obs_json_at(c)
+        if ch == 34 {
+            obs_json_move(c, 1)
+            if decode { return Some(unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) }) }
+            return Some("")
+        }
+        if ch < 32 { return None }
+        if ch == 92 {
+            obs_json_move(c, 1); let escape = obs_json_at(c); obs_json_move(c, 1); let mut code = if escape == 34 || escape == 92 || escape == 47 { escape }
+                else if escape == 98 { 8 } else if escape == 102 { 12 }
+                else if escape == 110 { 10 } else if escape == 114 { 13 }
+                else if escape == 116 { 9 } else { -1 }
+            if escape == 117 {
+                code = obs_json_hex(c)
+                if code < 0 { return None }
+                if code >= 55296 && code <= 56319 {
+                    if obs_json_at(c) != 92 { return None }
+                    obs_json_move(c, 1)
+                    if obs_json_at(c) != 117 { return None }
+                    obs_json_move(c, 1); let low = obs_json_hex(c)
+                    if low < 56320 || low > 57343 { return None }
+                    code = 65536 + (code - 55296) * 1024 + low - 56320
+                } else if code >= 56320 && code <= 57343 { return None }
+            }
+            if code < 0 { return None }
+            if decode { obs_json_scalar(out, code) }
+        } else {
+            let width = obs_utf8_width(c.text, c.pos.index_get(0))
+            if width == 0 { return None }
+            if decode { buf_push_str(out, byte_slice(c.text, c.pos.index_get(0), c.pos.index_get(0) + width)) }
+            obs_json_move(c, width)
+        }
+    }
+    return None
+}
+fn obs_json_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+fn obs_json_atom(c: ObsJsonCursor) -> bool {
+    let start = c.pos.index_get(0)
+    for literal in ["true", "false", "null"] {
+        if byte_slice(c.text, start, start + byte_len(literal)) == literal { obs_json_move(c, byte_len(literal)); return true }
+    }
+    if obs_json_at(c) == 45 { obs_json_move(c, 1) }
+    if obs_json_at(c) == 48 { obs_json_move(c, 1) }
+    else {
+        if !obs_json_digit(obs_json_at(c)) { return false }
+        while obs_json_digit(obs_json_at(c)) { obs_json_move(c, 1) }
+    }
+    if obs_json_at(c) == 46 {
+        obs_json_move(c, 1)
+        if !obs_json_digit(obs_json_at(c)) { return false }
+        while obs_json_digit(obs_json_at(c)) { obs_json_move(c, 1) }
+    }
+    if obs_json_at(c) == 101 || obs_json_at(c) == 69 {
+        obs_json_move(c, 1)
+        if obs_json_at(c) == 43 || obs_json_at(c) == 45 { obs_json_move(c, 1) }
+        if !obs_json_digit(obs_json_at(c)) { return false }
+        while obs_json_digit(obs_json_at(c)) { obs_json_move(c, 1) }
+    }
+    return true
+}
+fn obs_redact_value(c: ObsJsonCursor, paths: Vec[String], path: String, suppressed: bool, depth: i64) -> Option[String] {
+    if depth > 64 { return None }
+    let sensitive = suppressed || obs_redacted_path(paths, path); obs_json_ws(c); let kind = obs_json_at(c)
+    if kind == 123 || kind == 91 {
+        obs_json_move(c, 1); let out = buf_new(); defer { unsafe { keel_buf_free(out) } }; buf_push_str(out, if kind == 123 { "{" } else { "[" })
+        let end = if kind == 123 { 125 } else { 93 }; let mut index = 0; obs_json_ws(c)
+        while obs_json_at(c) != end {
+            let mut key = ""
+            if kind == 123 {
+                key = obs_json_string(c, !sensitive) orelse { return None }; obs_json_ws(c)
+                if obs_json_at(c) != 58 { return None }
+                obs_json_move(c, 1)
+            }
+            let child = if kind == 123 { path ++ "/" ++ obs_pointer_key(key) } else { path ++ f"/{index}" }
+            let value = obs_redact_value(c, paths, child, sensitive || (kind == 123 && obs_secret_key(key)), depth + 1) orelse { return None }
+            if !sensitive {
+                if index != 0 { buf_push_str(out, ",") }
+                if kind == 123 { buf_push_str(out, obs_agent_quote(key) ++ ":") }
+                buf_push_str(out, value)
+            }
+            index += 1; obs_json_ws(c)
+            if obs_json_at(c) == end { break }
+            if obs_json_at(c) != 44 { return None }
+            obs_json_move(c, 1); obs_json_ws(c)
+            if obs_json_at(c) == end { return None }
+        }
+        obs_json_move(c, 1)
+        if sensitive { return Some("\"[REDACTED]\"") }
+        buf_push_str(out, if kind == 123 { "}" } else { "]" })
+        return Some(obs_text_finish(out))
+    }
+    let start = c.pos.index_get(0)
+    if kind == 34 { let _string = obs_json_string(c, false) orelse { return None } }
+    else if !obs_json_atom(c) { return None }
+    if sensitive { return Some("\"[REDACTED]\"") }
+    return Some(byte_slice(c.text, start, c.pos.index_get(0)))
+}
+
+// Paths are RFC-6901 pointers. Annotation/SecretString adapters set sensitive
+// before serialization; a whole sensitive value need not even be valid JSON.
+pub fn obs_json_redact(raw: String, sensitive: bool, paths: Vec[String]) -> Option[String] {
+    if sensitive { return Some("\"[REDACTED]\"") }
+    if byte_len(raw) > 65536 { return None }
+    let cursor = obs_json_cursor(raw)
+    defer cursor.pos.destroy()
+    let result = obs_redact_value(cursor, paths, "", false, 0) orelse { return None }; obs_json_ws(cursor)
+    if obs_json_at(cursor) != -1 { return None }
+    return Some(result)
+}
+fn obs_agent_event_members(safe: String, require_event: bool, paths: Vec[String]) -> bool {
+    let c = obs_json_cursor(safe)
+    defer c.pos.destroy()
+    if obs_json_at(c) != 123 { return false }
+    obs_json_move(c, 1); let mut found = false
+    while obs_json_at(c) != 125 {
+        let key = obs_json_string(c, true) orelse { return false }; obs_json_move(c, 1)
+        if key == "event" {
+            if !require_event || found || obs_json_at(c) != 34 { return false }
+            found = true
+        }
+        let _value = obs_redact_value(c, paths, "", false, 0) orelse { return false }
+        if obs_json_at(c) == 125 { break }
+        obs_json_move(c, 1)
+    }
+    return !require_event || found
+}
+pub fn obs_agent_record(event: String, fields: String, paths: Vec[String]) -> Option[String] {
+    if byte_len(event) > 65536 { return None }
+    let safe = obs_json_redact(fields, false, paths) orelse { return None }
+    if !obs_agent_event_members(safe, false, paths) { return None }
+    let members = byte_slice(safe, 1, byte_len(safe) - 1)
+    let line = "{\"event\":" ++ obs_agent_quote(if obs_redacted_path(paths, "/event") { "[REDACTED]" } else { event }) ++
+        (if members == "" { "" } else { "," ++ members }) ++ "}\n"
+    if byte_len(line) > 65536 { return None }
+    return Some(line)
+}
+
+// Exactly one complete NDJSON object, with a string event discriminator.
+pub fn obs_agent_decode(line: String, paths: Vec[String]) -> Option[String] {
+    if byte_len(line) == 0 || byte_at(line, byte_len(line) - 1) != 10 { return None }
+    for i in 0..byte_len(line) - 1 {
+        let ch = byte_at(line, i)
+        if ch == 10 || (ch == 13 && i != byte_len(line) - 2) { return None }
+    }
+    let safe = obs_json_redact(line, false, paths) orelse { return None }
+    if !obs_agent_event_members(safe, true, paths) { return None }
+    return Some(safe ++ "\n")
+}
+struct ObsAgentState { bytes: i64, offset: i64, window_start: i64, admitted: i64, dropped: u64, }
+pub struct ObsAgentStream {
+    state: Vec[ObsAgentState], queue: Vec[String], max_bytes: i64, max_records: i64, rate: i64,
+    window_ms: i64,
+}
+pub fn obs_agent_stream(max_bytes: i64, max_records: i64, rate: i64, window_ms: i64, now: i64) -> ObsAgentStream {
+    let state = Vec[ObsAgentState].new(); state.push(ObsAgentState { bytes: 0, offset: 0, window_start: now, admitted: 0, dropped: 0 })
+    return ObsAgentStream {
+        state: state,
+        queue: Vec[String].new(), max_bytes: max_bytes, max_records: max_records, rate: rate, window_ms: window_ms,
+    }
+}
+pub fn obs_agent_emit(stream: ObsAgentStream, event: String, fields: String, paths: Vec[String], now: i64) -> bool {
+    let mut state = stream.state.index_get(0)
+    if now < state.window_start || stream.window_ms <= 0 || stream.rate <= 0 { return false }
+    if now - state.window_start >= stream.window_ms {
+        state.window_start = now; state.admitted = 0
+    }
+    if stream.queue.len() >= stream.max_records || state.admitted >= stream.rate { state.dropped += 1; let _set = stream.state.set(0, state); return false }
+    let line = obs_agent_record(event, fields, paths) orelse { return false }
+    if byte_len(line) > stream.max_bytes - state.bytes - state.offset { state.dropped += 1; let _set = stream.state.set(0, state); return false }
+    stream.queue.push(line); state.bytes += byte_len(line); state.admitted += 1; let _set = stream.state.set(0, state)
+    return true
+}
+pub fn obs_agent_pending(stream: ObsAgentStream) -> i64 { return stream.state.index_get(0).bytes }
+pub fn obs_agent_dropped(stream: ObsAgentStream) -> u64 { return stream.state.index_get(0).dropped }
+
+// A failed/blocked write retains the exact unwritten suffix. No later record
+// can overtake it. The writer borrows the text for this call only.
+pub fn obs_agent_drain(stream: ObsAgentStream, write: fn(String) -> i64) -> bool {
+    while !stream.queue.is_empty() {
+        let mut state = stream.state.index_get(0); let line = stream.queue.index_get(0); let rest = byte_slice(line, state.offset, byte_len(line)); let count = write(rest)
+        if count <= 0 || count > byte_len(rest) { return false }
+        state.offset += count; state.bytes -= count
+        if state.offset == byte_len(line) {
+            let _removed = stream.queue.remove(0); state.offset = 0
+        }
+        let _set = stream.state.set(0, state)
+    }
+    return true
+}
+pub fn obs_agent_destroy(stream: ObsAgentStream) { let state = stream.state; let queue = stream.queue; state.destroy(); queue.destroy() }
