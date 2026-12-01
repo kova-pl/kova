@@ -398,6 +398,9 @@ public:
         : root_(std::move(root)), options_(options), prior_(std::move(prior)) {
         const char* cache = std::getenv("KEEL_CACHE_DIR");
         cache_ = (root_ / (cache && *cache ? fs::path(cache) : fs::path(".keel-cache"))).lexically_normal();
+        std::error_code cache_parent_error;
+        const auto canonical_cache_parent = fs::weakly_canonical(cache_.parent_path(), cache_parent_error);
+        if (!cache_parent_error) cache_ = canonical_cache_parent / cache_.filename();
         const char* global = std::getenv("KEEL_GLOBAL_CACHE_DIR");
         const char* opt_in = std::getenv("KEEL_GLOBAL_CACHE");
         const bool explicit_global = global && *global;
