@@ -328,7 +328,7 @@ fn parse_primary(st: CompilerState) -> String {
             let scalar: i64 = type_component(st, const_parameter, 0)
             return comptime_kir(st, pos, comptime_value(scalar, type_component(st, const_parameter, 1), ""), -1)
         }
-        let var_id: i64 = if compiler_builtin { -1 } else {
+        let mut var_id: i64 = if compiler_builtin { -1 } else {
             bracket_binding(st, pos, name, lookup_var(st, name))
         }
         let mut type_args: i64 = 0
@@ -368,11 +368,13 @@ fn parse_primary(st: CompilerState) -> String {
             let id: i64 = specialize_function(st, pos, name, template, type_args, -1)
             return function_reference(st, pos, name, id)
         }
+        let active_parameters: i64 = read_state_cell(st.active_type_params)
+        let parameter_index: i64 = type_parameter_index(st, active_parameters, name)
         let mut ty: i64 = lookup_aggregate(st, name)
         let alias: i64 = lookup_type_alias(st, name)
-        if alias != 0 && var_id < 0 && (peek_kind(st) == 46 || peek_kind(st) == 123 || peek_kind(st) == 266) {
+        if alias != 0 && (var_id < 0 || peek_kind(st) == 266) && (peek_kind(st) == 46 || peek_kind(st) == 123 || peek_kind(st) == 266) {
             ty = resolve_type_alias(st, pos, alias, type_args)
-        } else if type_args != 0 {
+        } else if type_args != 0 && parameter_index < 0 {
             ty = instantiate_aggregate(st, pos, name, type_args)
         } else if ty < 0 && lookup_aggregate_template(st, name) != 0 {
             let expected: i64 = read_state_cell(st.expected_expr_ty)
@@ -382,11 +384,12 @@ fn parse_primary(st: CompilerState) -> String {
                 report_error_at(st, pos, "E0202", "missing type arguments for `" ++ name ++ "`")
             }
         }
-        let active_parameters: i64 = read_state_cell(st.active_type_params)
-        let parameter_index: i64 = type_parameter_index(st, active_parameters, name)
         let mut type_parameter: i64 = -1
         if parameter_index >= 0 {
             ty = active_type_argument(st, parameter_index)
+            if type_args != 0 && ty >= 0 {
+                ty = instantiate_aggregate(st, pos, aggregate_base_name(st, ty), type_args)
+            }
             if ty < 0 {
                 report_error_at(st, pos, "E0202", "unresolved generic type parameter `" ++ name ++ "`")
             }
@@ -402,13 +405,28 @@ fn parse_primary(st: CompilerState) -> String {
         } else if ty < 0 {
             ty = scalar_type(name)
         }
+        if ty >= 0 && peek_kind(st) == 266 { var_id = -1 }
+        if var_id >= 0 && ty >= 0 && peek_kind(st) == 46 {
+            let member = token_text(st, cur_pos(st) + 1)
+            let value_ty = pointee_type(st, var_type(st, var_id))
+            let value_method = lookup_fn(st, method_name(st, value_ty, member))
+            let value_member = lookup_member(st, value_ty, member) >= 0 ||
+                (value_method >= 0 && has_receiver(st, value_method))
+            let associated_method = lookup_fn(st, method_name(st, ty, member))
+            let associated = (associated_method >= 0 && !has_receiver(st, associated_method)) ||
+                (aggregate_kind(st, ty) == AGG_ENUM && lookup_member(st, ty, member) >= 0)
+            if associated && value_member {
+                report_error_at(st, pos, "E0201", "ambiguous member access `" ++ name ++ "." ++ member ++
+                    "`: both a value and a type define this member; rename the value or qualify the type with `::`")
+            } else if associated { var_id = -1 }
+        }
         let kind: i64 = aggregate_kind(st, ty)
         if var_id < 0 && type_parameter < 0 && ty >= 0 && kind >= 1 && kind <= 3 {
             let mut target_kind: String = "struct"
             if kind == 3 { target_kind = "enum" }
             record_reference(st, pos, name, ivec_get(aggregate_entry(st, ty), 0), name, target_kind, ty)
         }
-        if var_id < 0 && type_parameter < 0 && kind >= 1 && kind <= 3 && peek_kind(st) == 46 {
+        if var_id < 0 && type_parameter < 0 && ty >= 0 && peek_kind(st) == 46 {
             if alias == 0 && type_args == 0 {
                 check_named_type_access(st, pos, ty)
             }
@@ -418,21 +436,9 @@ fn parse_primary(st: CompilerState) -> String {
             }
             return track_scoped_allocation(st, parse_method_call(st, ty, "", false))
         }
-        if var_id < 0 && type_parameter >= 0 && peek_kind(st) == 266 {
+        if var_id < 0 && type_parameter >= 0 && (peek_kind(st) == 266 || peek_kind(st) == 46) {
             advance(st)
             return track_scoped_allocation(st, parse_static_method_call(st, ty, type_parameter))
-        }
-        if var_id < 0 && type_parameter >= 0 && peek_kind(st) == 46 {
-            report_error_at(st, pos, "E0201",
-                "type parameter `" ++ name ++ "` requires `" ++ name ++ "::method(...)` through a trait bound")
-            advance(st)
-            let member: String = peek_text(st)
-            let _member_ok: bool = expect_kind(st, 1, "a member name")
-            if consume_kind(st, 40) {
-                let _args: String = parse_arguments(st, pos, member, 0, 0, operand_list())
-            }
-            set_last_ty(st, -1)
-            return "(void)"
         }
         if var_id < 0 && ty >= 0 && peek_kind(st) == 266 {
             if kind >= 1 && kind <= 3 && alias == 0 && type_args == 0 && !str_eq(name, "Self") {
@@ -7384,7 +7390,7 @@ fn extern_abi(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     let abi: String = peek_text(st)
     if consume_kind(st, 3) {
-        if str_eq(abi, "c") { return 1 }
+        if str_eq(abi, "C") || str_eq(abi, "c") { return 1 }
         if str_eq(abi, "keel") && metadata_declaration(st, pos) {
             return 0
         }
@@ -7560,6 +7566,38 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     return signature
 }
 
+// Canonicalize a resolved type-parameter separator for the legacy generic
+// definition checker. Keep token spelling and source coordinates unchanged.
+// Value bindings retain a dot and are resolved by ordinary member analysis.
+fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64, end: i64) {
+    let positions = ivec_get(signature, 1)
+    let start = ivec_get(signature, 7)
+    let mut i = start
+    while i + 2 < end {
+        if ivec_get(st.tok_kinds, i + 1) == 46 &&
+            type_parameter_index(st, parameters, token_text(st, i)) >= 0 &&
+            ivec_get(st.tok_kinds, i - 1) != 46 {
+            let name = token_text(st, i)
+            let mut shadowed = false
+            let mut j = 0
+            while j < ivec_len(positions) {
+                if token_text(st, ivec_get(positions, j)) == name { shadowed = true }
+                j += 1
+            }
+            j = start
+            while j < i {
+                if token_text(st, j) == "let" {
+                    let binding = if token_text(st, j + 1) == "mut" { j + 2 } else { j + 1 }
+                    if token_text(st, binding) == name { shadowed = true }
+                }
+                j += 1
+            }
+            if !shadowed { ivec_set(st.tok_kinds, i + 1, 266) }
+        }
+        i += 1
+    }
+}
+
 fn collect_function_template(st: CompilerState, name_pos: i64, name: String, parameters: i64, owner: i64, impl_type: i64, impl_count: i64, flags: i64) -> bool {
     let start: i64 = cur_pos(st)
     write_state_cell(st.active_type_params, parameters)
@@ -7574,6 +7612,7 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" ++ name ++ "`")
         return false
     }
+    normalize_parameter_access(st, parameters, signature, cur_pos(st))
     ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, name_pos, signature) + 1)
     let template: i64 = ivec_new()
     let _name: i64 = ivec_push(template, name_pos)
