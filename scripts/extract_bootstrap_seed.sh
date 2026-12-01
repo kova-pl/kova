@@ -11,9 +11,11 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
+import tempfile
 
 bootstrap = Path(sys.argv[1])
 staging = bootstrap / ".seed-publication.tmp"
@@ -21,6 +23,21 @@ journal = bootstrap / ".seed-publication"
 seed_name = "stage1_seed.kir"
 manifest_name = "SEED_MANIFEST.txt"
 names = (seed_name, manifest_name)
+restore = bootstrap / ".seed-publication.restore"
+prepared_prefix = "candidates-"
+
+
+def candidate_path(prepared, name):
+    return bootstrap / f".{name}.{prepared.name}.tmp"
+
+
+def candidate_is_staged(prepared, name):
+    try:
+        return os.path.samestat(
+            (prepared / name).lstat(), candidate_path(prepared, name).lstat()
+        )
+    except FileNotFoundError:
+        return False
 
 
 def recover():
@@ -28,13 +45,16 @@ def recover():
         previous = journal / "previous"
         if not previous.is_dir():
             raise OSError(f"older publication backups in {journal}; restore the saved files before retrying")
+        prepared = next(journal.glob(f"{prepared_prefix}*"), None)
         for name in reversed(names):
-            if (journal / name).exists():
-                continue  # This candidate was never installed.
+            if prepared is not None:
+                if candidate_is_staged(prepared, name):
+                    continue
+            elif os.path.lexists(bootstrap / f".{name}.tmp") or os.path.lexists(journal / name):
+                continue  # The candidate is still staged in an older publication.
             backup = previous / name
             active = bootstrap / name
             if os.path.lexists(backup):
-                restore = journal / "restore"
                 restore.unlink(missing_ok=True)
                 shutil.copy2(backup, restore, follow_symlinks=False)
                 os.replace(restore, active)
@@ -42,6 +62,13 @@ def recover():
                 active.unlink(missing_ok=True)
         os.replace(journal, staging)
     if staging.exists():
+        prepared = next(staging.glob(f"{prepared_prefix}*"), None)
+        for name in names:
+            if prepared is None:
+                (bootstrap / f".{name}.tmp").unlink(missing_ok=True)
+            elif candidate_is_staged(prepared, name):
+                candidate_path(prepared, name).unlink(missing_ok=True)
+        restore.unlink(missing_ok=True)
         shutil.rmtree(staging)
 
 
@@ -49,11 +76,13 @@ def interrupt(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-for signum in (signal.SIGHUP, signal.SIGTERM):
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, interrupt)
 
-# Lock the directory inode across recovery and publication. Unlocked readers
-# can see the interval between renames. The journal supports rollback.
+# Lock the directory inode across recovery and publication. Each file rename
+# is atomic. Readers outside the lock can observe a mixed pair between
+# renames. After a process interruption, the next locked invocation uses the
+# journal to roll back an unfinished publication.
 lock = os.open(bootstrap, os.O_RDONLY)
 try:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -63,8 +92,13 @@ try:
         os.execvp(sys.argv[3], sys.argv[3:])
     if len(sys.argv) > 2:
         source, version, commit = sys.argv[2:]
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise ValueError("expected a full Git commit SHA for the seed manifest")
+        if not version or "\r" in version or "\n" in version:
+            raise ValueError("expected a single compiler version for the seed manifest")
         try:
             staging.mkdir(mode=0o700)
+            prepared = Path(tempfile.mkdtemp(prefix=prepared_prefix, dir=staging))
             previous = staging / "previous"
             previous.mkdir()
             for name in names:
@@ -72,11 +106,12 @@ try:
                 if os.path.lexists(active):
                     shutil.copy2(active, previous / name, follow_symlinks=False)
 
-            candidate = staging / seed_name
-            shutil.copy2(source, candidate)
+            candidate = prepared / seed_name
+            # Use a fresh mtime so incremental builds notice the new seed.
+            shutil.copy(source, candidate)
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
-            (staging / manifest_name).write_text(
+            (prepared / manifest_name).write_text(
                 f"seed_file={seed_name}\n"
                 "seed_format=kir-v1\n"
                 f"compiler_version={version}\n"
@@ -87,10 +122,15 @@ try:
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
-            # Mark the backups complete before the first active replacement.
+            # The journal records the temporary paths through the prepared directory
+            # name. Linking creates each path exclusively in the destination directory
+            # and lets recovery identify our files even during interrupted preparation.
+            for name in names:
+                os.link(prepared / name, candidate_path(prepared, name))
+            # Both candidates and backups must be complete before the first replacement.
             os.replace(staging, journal)
             for name in names:
-                os.replace(journal / name, bootstrap / name)
+                os.replace(candidate_path(prepared, name), bootstrap / name)
             # Mark publication complete before deleting any backups.
             os.replace(journal, staging)
         except BaseException:
@@ -102,7 +142,7 @@ try:
             print(f"warning: seed published, but cleanup of {staging} failed: {error}",
                   file=sys.stderr)
         print(digest)
-except OSError as error:
+except (OSError, ValueError) as error:
     print(f"error: seed publication failed: {error}", file=sys.stderr)
     if journal.is_dir():
         print(f"error: publication backups retained in {journal}", file=sys.stderr)
@@ -110,6 +150,12 @@ except OSError as error:
 finally:
     os.close(lock)
 PY
+}
+
+publish_bootstrap_seed() {
+    local root="$1" candidate="$2" version="$3" commit
+    commit="$(git -C "$root" rev-parse --verify 'HEAD^{commit}')" || return
+    seed_publication "$root/bootstrap" "$candidate" "$version" "$commit"
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -151,7 +197,7 @@ fi
 echo "[3/5] Direct Stage-0-free blind materialization via keelc-seed-boot..."
 export TMPDIR="$WORK_DIR"
 
-cmake --build "$BUILD_DIR" --target keelc-seed-boot
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc-seed-boot
 
 KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
     "$BUILD_DIR/keelc-seed-boot" "$STAGED_KIR" \
@@ -216,6 +262,5 @@ fi
 
 echo "[5/5] Publishing the verified seed and manifest..."
 COMPILER_VER="$("$BUILD_DIR/keelc" --version | awk '{print $2}')"
-BASE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
-KIR_SHA="$(seed_publication "$ROOT_DIR/bootstrap" "$STAGED_KIR" "$COMPILER_VER" "$BASE_COMMIT")"
+KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$COMPILER_VER")"
 echo "Bootstrap seed extracted and blind-verified: $ROOT_DIR/bootstrap/stage1_seed.kir (SHA-256: $KIR_SHA)"
