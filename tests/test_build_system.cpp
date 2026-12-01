@@ -150,6 +150,13 @@ void test_fetch_path_dependencies() {
           "offline path digest mismatch preserves lock");
     check(fetch_dependencies(app, {}, error) && read_file(lock_path) != initial, "path source change updates digest");
     const auto updated = read_file(lock_path);
+    std::error_code symlink_error;
+    fs::create_symlink(lib / "README.md", lib / "src/external", symlink_error);
+    if (!symlink_error) {
+        check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated,
+              "reject symlink in path dependency");
+        fs::remove(lib / "src/external");
+    }
     fs::remove(lib / "keel.mod");
     check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated,
           "missing path manifest preserves lock");
@@ -160,8 +167,13 @@ void test_fetch_path_dependencies() {
 void test_fetch_git_dependencies() {
     TempDir tmp;
     const auto app = tmp.path / "app";
-    const auto cache = app / ".keel-cache";
-    const auto cache_text = cache.string();
+    const auto cache_parent = tmp.path / "cache-real";
+    const auto cache_parent_alias = tmp.path / "cache-alias";
+    fs::create_directories(cache_parent);
+    std::error_code cache_symlink_error;
+    fs::create_directory_symlink(cache_parent, cache_parent_alias, cache_symlink_error);
+    const auto cache = cache_parent / ".keel-cache";
+    const auto cache_text = (cache_symlink_error ? cache : cache_parent_alias / ".keel-cache").string();
     EnvGuard cache_dir("KEEL_CACHE_DIR", cache_text.c_str());
     EnvGuard global_cache_dir("KEEL_GLOBAL_CACHE_DIR", nullptr);
     const auto original_dir = fs::current_path();
