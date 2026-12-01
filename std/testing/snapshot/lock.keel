@@ -24,16 +24,16 @@ fn snapshot_errno() -> i32 { return unsafe { *__error() } }
 fn snapshot_errno() -> i32 { return unsafe { *__errno_location() } }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u16](info + 4, 0) } as i32 }
+fn snapshot_file_mode(info: i64) -> i32 { return builtin.to[i32](unsafe { ptr_load[u16](info + 4, 0) }) }
 
 @cfg(target_os: "macos", target_arch: "x86_64")
-fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u16](info + 8, 0) } as i32 }
+fn snapshot_file_mode(info: i64) -> i32 { return builtin.to[i32](unsafe { ptr_load[u16](info + 8, 0) }) }
 
 @cfg(target_os: "linux", target_arch: "x86_64")
-fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u32](info + 24, 0) } as i32 }
+fn snapshot_file_mode(info: i64) -> i32 { return builtin.bitcast[i32](unsafe { ptr_load[u32](info + 24, 0) }) }
 
 @cfg(target_os: "linux", target_arch: "aarch64")
-fn snapshot_file_mode(info: i64) -> i32 { return unsafe { ptr_load[u32](info + 16, 0) } as i32 }
+fn snapshot_file_mode(info: i64) -> i32 { return builtin.bitcast[i32](unsafe { ptr_load[u32](info + 16, 0) }) }
 
 fn snapshot_regular_file(fd: i32, mode: fn(i64) -> i32) -> bool {
     // Aligned storage for struct stat. The mode accessor selects its ABI offset.
@@ -47,7 +47,7 @@ fn flock_snapshot(fd: i32, mode: fn(i64) -> i32, errno_pointer: *const i32) -> i
     if fd < 0 { return 0 }
     if snapshot_regular_file(fd, mode) {
         while true {
-            if unsafe { flock(fd, 2) } == 0 { return (fd as i64) + 1 } // LOCK_EX
+            if unsafe { flock(fd, 2) } == 0 { return builtin.to[i64](fd) + 1 } // LOCK_EX
             if unsafe { *errno_pointer } != 4 { break } // EINTR
         }
     }
@@ -56,7 +56,7 @@ fn flock_snapshot(fd: i32, mode: fn(i64) -> i32, errno_pointer: *const i32) -> i
 }
 
 fn close_flock(lock: i64) -> void {
-    let _ = unsafe { close((lock - 1) as i32) }
+    let _ = unsafe { close(builtin.truncate[i32](lock - 1)) }
 }
 
 // Darwin's fixed-argument syscall entry point takes the creation mode in a
@@ -130,13 +130,13 @@ fn open_snapshot_lock(fs: i64, path: String) -> i64 {
     if how == 0 { return 0 }
     defer { unsafe { free(how) } }
     unsafe {
-        ptr_store[u64](how, 0, flags as u64)
+        ptr_store[u64](how, 0, builtin.lossy_to[u64](flags))
         ptr_store[u64](how, 1, 384) // 0600
         ptr_store[u64](how, 2, 0x08 | 0x04) // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
     }
-    let mut fd = unsafe { syscall(437, root as i64, path, how, 24) } as i32 // SYS_openat2
+    let mut fd = builtin.truncate[i32](unsafe { syscall(437, builtin.to[i64](root), path, how, 24) }) // SYS_openat2
     while fd < 0 && snapshot_errno() == 4 {
-        fd = unsafe { syscall(437, root as i64, path, how, 24) } as i32
+        fd = builtin.truncate[i32](unsafe { syscall(437, builtin.to[i64](root), path, how, 24) })
     }
     if fd < 0 && snapshot_errno() == 38 { // ENOSYS
         fd = linux_lock_walk(root, path, flags)
@@ -203,16 +203,16 @@ fn open_snapshot_lock(fs: i64, path: String) -> i64 {
     while index < path.len {
         let ch = byte_at(path, index)
         let windows_char = if ch == 47 { 92 } else { ch }
-        unsafe { ptr_store[u16](wide, index, windows_char as u16) }
+        unsafe { ptr_store[u16](wide, index, builtin.truncate[u16](windows_char)) }
         index += 1
     }
-    let length = (path.len * 2) as u16
+    let length = builtin.truncate[u16](path.len * 2)
     unsafe {
         ptr_store[SnapshotLockUnicodeString](name, 0, SnapshotLockUnicodeString {
             length: length, capacity: length, buffer: wide,
         })
         ptr_store[SnapshotLockObjectAttributes](attributes, 0, SnapshotLockObjectAttributes {
-            length: sizeof[SnapshotLockObjectAttributes]() as u32,
+            length: builtin.truncate[u32](sizeof[SnapshotLockObjectAttributes]()),
             root: directory, name: name, flags: 0x40 | 0x1000, // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
             security: 0, quality_of_service: 0,
         })
