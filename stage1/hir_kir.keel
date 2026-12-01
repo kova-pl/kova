@@ -173,6 +173,99 @@ fn hir_kir_call(e: HirKirEmitter, expr: HirExpr) -> String {
     return buf_as_str(out)
 }
 
+// The runtime typed buffer is a single pre-sized scratch allocation: two
+// String ABI slots followed by the concatenated bytes. Copying the final value
+// crosses the ownership boundary; destroying scratch never invalidates it.
+fn hir_kir_concat_runtime() -> String {
+    return hir_kir_concat_value_abi() ++ "EXT keel_typed_buf_create i64 i64 i64 i64\n" ++
+        "EXT keel_typed_buf_data i64 i64\nEXT keel_typed_buf_destroy void i64\n" ++
+        "EXT memcpy ptr_mut:void ptr_mut:void ptr:void usize\n"
+}
+
+// These must precede foreign String adapters, which also request the same
+// native value symbols while the backend declares the rest of the module.
+fn hir_kir_concat_value_abi() -> String {
+    return "EXT keel_str_value_address ptr:u8 ptr:void\n" ++
+        "EXT keel_str_value_copy void ptr_mut:void ptr:u8 usize u32\n"
+}
+
+fn hir_kir_concat_pointer(ty: String, address: String) -> String {
+    return "(cast " ++ ty ++ " (cast usize " ++ address ++ "))"
+}
+
+fn hir_kir_concat_helper(count: i64) -> String {
+    let out = buf_new()
+    buf_push_str(out, "FN $syntax.concat." ++ i64_text(count) ++ " str")
+    let mut size = "(int 0)"
+    let mut i = 0
+    while i < count {
+        let name = "$part" ++ i64_text(i)
+        buf_push_str(out, " " ++ name ++ ":str")
+        size = "(bin + " ++ size ++ " (SLICE_LEN (var " ++ name ++ ")))"
+        i += 1
+    }
+    buf_push_str(out, "\nLET $size i64 " ++ size ++
+        "\nEXPR (ASSERT (bin <= (var $size) (int 4294967295)) (str \"concatenated String is too large\"))" ++
+        "\nLET $header i64 (bin * (sizeof str) (int 2))" ++
+        "\nLET $buffer i64 (call keel_typed_buf_create (int 8) (int 8) (bin / (bin + (bin + (var $size) (var $header)) (int 7)) (int 8)))" ++
+        "\nEXPR (ASSERT (bin != (var $buffer) (int 0)) (str \"string concatenation allocation failed\"))" ++
+        "\nLET $base i64 (call keel_typed_buf_data (var $buffer))" ++
+        "\nLET $offset i64 (var $header)\n")
+    i = 0
+    while i < count {
+        let part = "(var $part" ++ i64_text(i) ++ ")"
+        buf_push_str(out, "EXPR (PTR_STORE str (var $base) (int 1) " ++ part ++ ")\n" ++
+            "EXPR (call memcpy " ++ hir_kir_concat_pointer("ptr_mut:void", "(bin + (var $base) (var $offset))") ++
+            " (cast ptr:void (call keel_str_value_address " ++ hir_kir_concat_pointer("ptr:void", "(bin + (var $base) (sizeof str))") ++
+            ")) (cast usize (SLICE_LEN " ++ part ++ ")))\n" ++
+            "SET $offset (bin + (var $offset) (SLICE_LEN " ++ part ++ "))\n")
+        i += 1
+    }
+    buf_push_str(out, "EXPR (call keel_str_value_copy " ++ hir_kir_concat_pointer("ptr_mut:void", "(var $base)") ++
+        " " ++ hir_kir_concat_pointer("ptr:u8", "(bin + (var $base) (var $header))") ++
+        " (cast usize (var $size)) (scalar u32 0))\n" ++
+        "LET $result str (PTR_LOAD str (var $base) (int 0))\n" ++
+        "EXPR (call keel_typed_buf_destroy (var $buffer))\nRET (var $result)\nENDFN\n")
+    return buf_as_str(out)
+}
+
+// `prefix` evaluates all operands before calling the allocating leaf helper.
+fn hir_kir_string_concat(values: i64, prefix: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, "(call $syntax.concat." ++ i64_text(svec_len(values)))
+    let mut i = 0
+    while i < svec_len(values) {
+        buf_push_str(out, " " ++ svec_get(values, i))
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    if prefix == "" { return buf_as_str(out) }
+    return "(with_expr str (mem none) (block" ++ prefix ++ " (tail " ++ buf_as_str(out) ++ ")))"
+}
+
+fn hir_kir_concat_size(hir: HirModule, id: HirExprId) -> i64 {
+    let expr = hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_BINARY && hir_get_type(hir.types, expr.type_id).kind == HIR_TY_STRING &&
+        (expr.text == "+" || expr.text == "++") {
+        return hir_kir_concat_size(hir, expr.operand) + hir_kir_concat_size(hir, expr.right)
+    }
+    return 1
+}
+
+fn hir_kir_concat_operands(e: HirKirEmitter, id: HirExprId, values: i64, prefix: i64) {
+    let expr = e.hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_BINARY && hir_get_type(e.hir.types, expr.type_id).kind == HIR_TY_STRING &&
+        (expr.text == "+" || expr.text == "++") {
+        hir_kir_concat_operands(e, expr.operand, values, prefix)
+        hir_kir_concat_operands(e, expr.right, values, prefix)
+        return
+    }
+    let name = "$hir.concat." ++ i64_text(id.slot) ++ "." ++ i64_text(svec_len(values))
+    let value = hir_kir_expr(e, id)
+    buf_push_str(prefix, " (let " ++ name ++ " str " ++ value ++ ")")
+    let _value = svec_push(values, "(var " ++ name ++ ")")
+}
+
 fn hir_kir_expr(e: HirKirEmitter, id: HirExprId) -> String {
     let expr = e.hir.exprs.index_get(id.slot)
     let kind = expr.kind
@@ -206,6 +299,13 @@ fn hir_kir_expr(e: HirKirEmitter, id: HirExprId) -> String {
     }
     if kind == HIR_EXPR_INDEX {
         return "(SLICE_BYTE " ++ hir_kir_expr(e, expr.operand) ++ " " ++ hir_kir_expr(e, expr.right) ++ ")"
+    }
+    if kind == HIR_EXPR_BINARY && hir_get_type(e.hir.types, expr.type_id).kind == HIR_TY_STRING &&
+        (expr.text == "+" || expr.text == "++") {
+        let values = svec_new()
+        let prefix = buf_new()
+        hir_kir_concat_operands(e, id, values, prefix)
+        return hir_kir_string_concat(values, buf_as_str(prefix))
     }
     if kind == HIR_EXPR_UNARY || kind == HIR_EXPR_BINARY {
         let prefix = if kind == HIR_EXPR_UNARY { "(un " } else { "(bin " }
@@ -418,6 +518,21 @@ fn hir_kir_check_cleanup(hir: HirModule, cfg: HirCfg, reachable: i64, out: Vec[H
 }
 
 fn hir_kir_declarations(hir: HirModule, out: i64, diagnostics: Vec[HirDiagnostic]) {
+    let counts = ivec_new()
+    let mut scan = 0
+    while scan < hir.exprs.len() {
+        let count = hir_kir_concat_size(hir, HirExprId { slot: scan })
+        if count > 1 && !contains_number(counts, count) { let _count = ivec_push(counts, count) }
+        scan += 1
+    }
+    if ivec_len(counts) > 0 {
+        buf_push_str(out, hir_kir_concat_runtime())
+        scan = 0
+        while scan < ivec_len(counts) {
+            buf_push_str(out, hir_kir_concat_helper(ivec_get(counts, scan)))
+            scan += 1
+        }
+    }
     let mut i = 0
     while i < hir.types.rows.len() {
         let ty = hir.types.rows.index_get(i)

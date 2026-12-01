@@ -1,0 +1,136 @@
+package keelc_stage1
+
+// Run with the full keelc_s1 imports/helpers, replacing its main (the same
+// internal-module harness used by the other syntax_unification_* tests).
+import runtime_abi
+import parser
+import hir_kir
+import std.sync
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+fn decl_fixture(source: String) -> CompilerState {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, source, "decl-ops.keel")
+    collect_aggregate_names(st, 0)
+    enable_unwind_defers(st)
+    let tests = ivec_new()
+    if error_count(st) == 0 { collect_signatures(st, 0, tests) }
+    let mut i = 0
+    while error_count(st) == 0 && i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    return st
+}
+
+fn decl_error(source: String, code: String, message: String) {
+    let st = decl_fixture(source)
+    let mut found = false
+    let mut i = 0
+    while i < svec_len(st.diagnostic_strings) {
+        if svec_get(st.diagnostic_strings, i + 1) == code &&
+            suspend_contains(svec_get(st.diagnostic_strings, i + 2), message) { found = true }
+        i += 4
+    }
+    assert_msg(found, source)
+}
+
+fn decl_occurrences(text: String, needle: String) -> i64 {
+    let mut count = 0
+    let mut i = 0
+    while i + str_len(needle) <= str_len(text) {
+        if str_slice(text, i, i + str_len(needle)) == needle { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn decl_piece(order: StateCell, digit: i64, text: String) -> String {
+    write_state_cell(order, read_state_cell(order) * 10 + digit)
+    return text
+}
+
+fn decl_early(value: Option[String]) -> String {
+    return "left" + (value ?? { return "fallback" }) + "right"
+}
+
+fn decl_strings() {
+    let order = new_state_cell(0)
+    let value = decl_piece(order, 1, "a") + decl_piece(order, 2, "b") + decl_piece(order, 3, "c") + decl_piece(order, 4, "d")
+    assert_eq(value, "abcd")
+    assert_eq(read_state_cell(order), 1234)
+    let mut self = "a"
+    self += self + self
+    assert_eq(self, "aaa")
+    self += self
+    assert_eq(self, "aaaaaa")
+    assert_eq("a" ++ "b", "ab")
+    let nul = "a\0" + "b\0" + "c"
+    assert_eq(nul.len(), 5)
+    assert_eq(decl_early(None), "fallback")
+    assert_eq(decl_early(Some("middle")), "leftmiddleright")
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let mut attempts = 0
+    while attempts < 512 {
+        assert_eq(decl_early(None), "fallback")
+        attempts += 1
+    }
+    let missing: Option[String] = None
+    let mut iterations = 0
+    while iterations < 4 {
+        iterations += 1
+        let _unused = "left" + (missing ?? { continue }) + "right"
+        assert(false)
+    }
+    while true {
+        let _unused = "left" + (missing ?? { break }) + "right"
+        assert(false)
+    }
+    assert_eq(iterations, 4)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    decl_error("fn f() { let x = \"a\" + 1 }", "E0202", "String")
+    decl_error("@no_alloc\nfn f(a: String, b: String) -> String { return a + b }", "E0219", "concatenate strings")
+    decl_error("@no_alloc\nfn f() { let mut a = \"a\" a += \"b\" }", "E0219", "concatenate strings")
+    decl_error("fn f() { let mut a = \"a\" a += 1 }", "E0202", "String")
+    let st = decl_fixture("fn f(a: String, b: String, c: String, d: String) -> String { return a + b + c + d }")
+    assert_eq(error_count(st), 0)
+    assert_eq(decl_occurrences(buf_as_str(read_state_cell(st.kir_buf)), "(call $syntax.concat.4"), 1)
+}
+
+fn decl_hir_concat() {
+    let hir = hir_module("concat")
+    let string = hir_add_type(hir.types, hir_type(HIR_TY_STRING, "String"))
+    let id = hir_add_fn(hir, "concat", string)
+    let func = hir.functions.index_get(id.slot)
+    let mut left = hir_add_expr(hir, hir_expr(HIR_EXPR_STR, string, 1))
+    let mut i = 0
+    while i < 3 {
+        let mut literal = hir_expr(HIR_EXPR_STR, string, i + 2)
+        literal.text = "part"
+        let mut binary = hir_expr(HIR_EXPR_BINARY, string, i + 2)
+        binary.text = "+"
+        binary.operand = left
+        binary.right = hir_add_expr(hir, literal)
+        left = hir_add_expr(hir, binary)
+        i += 1
+    }
+    let mut ret = hir_stmt(HIR_STMT_RETURN, 5)
+    ret.value = left
+    let _ret = hir_add_stmt(hir, func.body, ret)
+    let diagnostics = Vec[HirDiagnostic].new()
+    let kir = hir_emit_module_kir_checked(hir, diagnostics)
+    assert_eq(diagnostics.len(), 0)
+    assert_eq(decl_occurrences(kir, "(call $syntax.concat.4"), 1)
+    assert_eq(decl_occurrences(kir, "(let $hir.concat."), 4)
+}
+
+fn main() {
+    decl_strings()
+    decl_hir_concat()
+    println("syntax unification declaration operations PASS")
+}

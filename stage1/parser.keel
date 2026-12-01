@@ -4575,9 +4575,9 @@ fn binary_result_type(st: CompilerState, pos: i64, kind: i64, left: i64, right: 
         if is_numeric_type(left) || left == 16 {
             return 2
         }
-    } else if kind == 17 {
+    } else if kind == 17 || (kind == 43 && left == 1) {
         if left == 1 {
-            check_no_alloc(st, pos, "concatenate strings with `++`")
+            check_no_alloc(st, pos, "concatenate strings with `" ++ op ++ "`")
             return 1
         }
     } else if kind == 15 || kind == 16 {
@@ -4603,6 +4603,11 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         if prec < min_prec || (kind != 22 && kind != 23 && kind != TOK_QUESTION_QUESTION && token_line(st, pos) != token_line(st, pos - 1)) {
             break
         }
+        if left_ty == 1 && kind == 43 {
+            lhs = parse_string_chain(st, lhs)
+            left_ty = get_last_ty(st)
+            continue
+        }
         advance(st)
         if kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION {
             set_last_ty(st, left_ty)
@@ -4627,6 +4632,66 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         left_ty = get_last_ty(st)
     }
     return lhs
+}
+
+// Add generated runtime declarations once, reusing existing native bindings.
+fn ensure_string_concat(st: CompilerState, count: i64) {
+    let helper = "FN $syntax.concat." ++ i64_text(count) ++ " str"
+    let mut i = 0
+    while i < svec_len(st.closure_functions) {
+        if suspend_contains(svec_get(st.closure_functions, i), helper) { return }
+        i += 1
+    }
+    let runtime = hir_kir_concat_runtime()
+    let mut start = 0
+    i = 0
+    while i < str_len(runtime) {
+        if str_at(runtime, i) == 10 {
+            let line = str_slice(runtime, start, i)
+            let mut name_end = start + 4
+            while str_at(runtime, name_end) != 32 { name_end += 1 }
+            let name = str_slice(runtime, start + 4, name_end)
+            let mut declared = name == "keel_str_value_address" || name == "keel_str_value_copy"
+            let mut j = 0
+            while j < svec_len(st.fn_names) {
+                if is_extern_c(ivec_get(st.fn_flags, j)) && token_text(st, ivec_get(st.fn_positions, j)) == name {
+                    declared = true
+                }
+                j += 1
+            }
+            j = 0
+            while j < svec_len(st.closure_functions) {
+                if svec_get(st.closure_functions, j) == line { declared = true }
+                j += 1
+            }
+            if !declared { let _line = svec_push(st.closure_functions, line) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let _helper = svec_push(st.closure_functions, hir_kir_concat_helper(count))
+}
+
+// Snapshot every operand before the pre-sized builder is created. In particular,
+// an orelse/try operand may leave the function or loop without owning a builder.
+fn parse_string_chain(st: CompilerState, initial: String) -> String {
+    let values = svec_new()
+    let _first = svec_push(values, temporary_value(st, 1, initial))
+    while (peek_kind(st) == 43 || peek_kind(st) == 17) &&
+        token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) {
+        let pos = cur_pos(st)
+        let kind = peek_kind(st)
+        advance(st)
+        let raw = parse_binary(st, 10)
+        let value = resolve_numeric(st, raw, 1)
+        let actual = get_last_ty(st)
+        let result = binary_result_type(st, pos, kind, 1, actual)
+        let _value = svec_push(values, temporary_value(st, if actual < 0 { 1 } else { actual }, value))
+        if result < 0 { set_last_ty(st, -1); return "(void)" }
+    }
+    set_last_ty(st, 1)
+    ensure_string_concat(st, svec_len(values))
+    return track_scoped_allocation(st, hir_kir_string_concat(values, ""))
 }
 
 fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
@@ -5504,11 +5569,17 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
         report_error_at(st, pos, "E0845", "match guard cannot mutate a binding")
     }
     advance(st)
-    let place: String = raw_dereference(st, pos, parse_unary(st), true)
+    let pointer = parse_unary(st)
+    let pointer_ty = get_last_ty(st)
+    let stable_pointer = if op == 18 && type_component(st, pointer_ty, 0) == 1 {
+        temporary_value(st, pointer_ty, pointer)
+    } else { pointer }
+    let place: String = raw_dereference(st, pos, stable_pointer, true)
     let ty: i64 = get_last_ty(st)
     let operator: String = peek_text(st)
     advance(st)
     let rhs_pos: i64 = cur_pos(st)
+    let old_string = if ty == 1 && op == 18 { temporary_value(st, 1, place) } else { "" }
     let previous: i64 = begin_capture(st)
     let rhs: String = parse_expected(st, ty)
     let actual: i64 = get_last_ty(st)
@@ -5523,7 +5594,14 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
     if !str_eq(prelude, "") {
         value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
     }
-    if op == 61 {
+    if old_string != "" {
+        let values = svec_new()
+        let _left = svec_push(values, old_string)
+        let _right = svec_push(values, temporary_value(st, 1, value))
+        ensure_string_concat(st, svec_len(values))
+        value = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+        emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
+    } else if op == 61 {
         emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
     } else {
         emit_stmt(st, "UPDATE", "update", " " ++ operator ++ " " ++ place ++ " " ++ value)
@@ -5603,6 +5681,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let op_pos: i64 = cur_pos(st)
     advance(st)
     let rhs_pos: i64 = cur_pos(st)
+    let old_string = if ty == 1 && op == 18 { temporary_value(st, 1, place) } else { "" }
     let mode: i64 = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
@@ -5645,6 +5724,17 @@ fn parse_assignment(st: CompilerState, op: i64) {
     // Keep the RHS statements inside the expression so the place is evaluated first.
     if !str_eq(prelude, "") {
         value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
+    }
+    if old_string != "" {
+        let values = svec_new()
+        let _left = svec_push(values, old_string)
+        let _right = svec_push(values, temporary_value(st, 1, value))
+        ensure_string_concat(st, svec_len(values))
+        value = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+        emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
+        write_fixed_array_places(st, array_places)
+        if id >= 0 && !str_eq(using_record(st, id), "") { using_update_snapshot(st, id) }
+        return
     }
     if op != 61 {
         emit_stmt(st, "UPDATE", "update", " " ++ token_text(st, op_pos) ++ " " ++ place ++ " " ++ value)
