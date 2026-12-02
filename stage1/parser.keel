@@ -7595,6 +7595,35 @@ fn parameter_value_binding(st: CompilerState, positions: i64, locals: Vec[Generi
     return false
 }
 
+// Resolve a brace literal head using the same value-before-type order as parse_primary.
+fn parameter_brace_literal(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], open: i64, start: i64) -> bool {
+    let mut type_pos = open - 1
+    if ivec_get(st.tok_kinds, type_pos) == 93 {
+        let mut brackets = 1
+        while type_pos > start && brackets > 0 {
+            type_pos -= 1
+            let token = ivec_get(st.tok_kinds, type_pos)
+            if token == 93 { brackets += 1 }
+            if token == 91 { brackets -= 1 }
+        }
+        type_pos -= 1
+    }
+    let name = token_text(st, type_pos)
+    // Like parse_primary, resolve active values before aggregate types
+    // and resolve Self through the enclosing method's owner.
+    let signature_owner = ivec_get(signature, 10)
+    let owner = if signature_owner == -2 { read_state_cell(st.active_impl_owner) }
+        else { signature_owner }
+    let previous = ivec_get(st.tok_kinds, type_pos - 1)
+    let standalone = previous != 46 && previous != TOK_QUESTION_DOT && previous != 266
+    return previous != TOK_ARROW && ivec_get(st.tok_kinds, type_pos) == 1 &&
+        (name != "Self" || standalone) &&
+        !parameter_value_binding(st, ivec_get(signature, 1), locals, name) &&
+        (lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
+         lookup_type_alias(st, name) != 0 ||
+         (name == "Self" && is_struct_type(st, owner)))
+}
+
 // Find the conditional body without treating braces in the subject as its
 // opener. Delimited operands and named struct literals belong to the subject.
 fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], start: i64, end: i64) -> i64 {
@@ -7605,31 +7634,7 @@ fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[Generic
         let kind = ivec_get(st.tok_kinds, i)
         if depth == 0 && kind == 61 { subject = true }
         if depth == 0 && subject && kind == 123 {
-            let mut type_pos = i - 1
-            if ivec_get(st.tok_kinds, type_pos) == 93 {
-                let mut brackets = 1
-                while type_pos > start && brackets > 0 {
-                    type_pos -= 1
-                    let token = ivec_get(st.tok_kinds, type_pos)
-                    if token == 93 { brackets += 1 }
-                    if token == 91 { brackets -= 1 }
-                }
-                type_pos -= 1
-            }
-            let name = token_text(st, type_pos)
-            // Like parse_primary, resolve active values before aggregate types
-            // and resolve Self through the enclosing method's owner.
-            let signature_owner = ivec_get(signature, 10)
-            let owner = if signature_owner == -2 { read_state_cell(st.active_impl_owner) }
-                else { signature_owner }
-            let previous = ivec_get(st.tok_kinds, type_pos - 1)
-            let standalone = previous != 46 && previous != TOK_QUESTION_DOT && previous != 266
-            let literal = ivec_get(st.tok_kinds, type_pos) == 1 &&
-                (name != "Self" || standalone) &&
-                !parameter_value_binding(st, ivec_get(signature, 1), locals, name) &&
-                (lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
-                 lookup_type_alias(st, name) != 0 ||
-                 (name == "Self" && is_struct_type(st, owner)))
+            let literal = parameter_brace_literal(st, signature, locals, i, start)
             if !literal && ivec_get(st.tok_kinds, i - 1) != 61 { return i }
         }
         if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
@@ -7640,14 +7645,30 @@ fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[Generic
 }
 
 // Skip a let initializer without exposing its binding to expressions within it.
-fn parameter_local_end(st: CompilerState, binding: i64, end: i64) -> i64 {
+fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> i64 {
     let mut depth = 0
     let mut initializer = -1
+    let mut bodies = 0
     let mut i = binding + 1
     while i < end {
         let kind = ivec_get(st.tok_kinds, i)
         if depth == 0 {
             if initializer < 0 && kind == 61 { initializer = i + 1 }
+            if initializer >= 0 && i >= initializer {
+                let name = token_text(st, i)
+                let previous = ivec_get(st.tok_kinds, i - 1)
+                let head = token_text(st, i - 1)
+                // Control heads and closure signatures can end in an operand
+                // before their body. Literal braces do not consume that body.
+                if (kind == TOK_IDENT && (name == "if" || name == "while" ||
+                    name == "for" || name == "match" || name == "select" || name == "with" ||
+                    (name == "else" && token_text(st, i + 1) != "if"))) ||
+                    ((kind == 124 || kind == 16) && previous != TOK_CATCH &&
+                    (i == initializer || head == "move" ||
+                    previous == 61 || binary_precedence(previous) > 0)) {
+                    bodies += 1
+                }
+            }
             if initializer >= 0 && i > initializer {
                 let name = token_text(st, i)
                 let previous = ivec_get(st.tok_kinds, i - 1)
@@ -7656,6 +7677,13 @@ fn parameter_local_end(st: CompilerState, binding: i64, end: i64) -> i64 {
                     (name == "return" || name == "break" || name == "continue" ||
                      (name == "let" && head != "if" && head != "while"))) {
                     return i
+                }
+                if kind == 123 && !parameter_brace_literal(st, signature, locals, i, initializer) {
+                    if bodies > 0 { bodies -= 1 }
+                    else if previous != 61 && previous != 124 && previous != 16 &&
+                        head != "unsafe" && head != "comptime" && head != "loop" &&
+                        ivec_get(st.tok_kinds, i - 2) != TOK_CATCH &&
+                        binary_precedence(previous) == 0 { return i }
                 }
                 // A new statement follows a completed operand. Keep expression
                 // continuations, conditional heads and else branches together.
@@ -7727,7 +7755,7 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
                 let _binding = ivec_push(conditional_bodies, binding)
             } else {
                 // parse_let introduces the value only after its initializer.
-                let _start = ivec_push(local_starts, parameter_local_end(st, binding, end))
+                let _start = ivec_push(local_starts, parameter_local_end(st, signature, locals, binding, end))
                 let _binding = ivec_push(local_starts, binding)
             }
         }
