@@ -7,6 +7,9 @@ import query
 
 import std.internal.rt
 
+extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
+extern "c" fn keel_buf_take_text_value(h: i64) -> i64
+
 pub enum UrlErr {
     EmptyInput,
     InvalidScheme,
@@ -302,7 +305,16 @@ impl Url {
         if self.raw_query == "" && !self.has_query {
             return path
         }
-        return path + "?" + self.raw_query
+        // The C adapters borrow inline operands through stack scratch storage;
+        // snapshot only the completed target so short results stay inline.
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe {
+            keel_buf_push_text_slice(buffer, path, 0, url_size(path))
+            keel_buf_push_byte(buffer, 63)
+            keel_buf_push_text_slice(buffer, self.raw_query, 0, url_size(self.raw_query))
+        }
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
     }
 
     pub fn to_string(self) -> String {
