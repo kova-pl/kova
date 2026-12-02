@@ -17,10 +17,9 @@ BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted keelc"
 STAGE1_ENTRY = "stage1/keelc_s1.keel"
 
 
-def run(command: list[str], *, cwd: Path | None = None, expect_failure: bool = False) -> str:
+def run(command: list[str], *, expect_failure: bool = False) -> str:
     result = subprocess.run(
         command,
-        cwd=cwd,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -47,13 +46,18 @@ def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     shutil.copytree(source, clone, ignore=ignored)
 
 
-def write_bootstrap_probe(probe: Path) -> None:
+def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
     probe.write_text(
         f"""from pathlib import Path
+import subprocess
 import sys
 
 if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
     sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
+
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2]])
+if result.returncode:
+    sys.exit(result.returncode)
 
 output = Path(sys.argv[4])
 output.write_bytes(b"bootstrap dependency probe\\n")
@@ -123,7 +127,7 @@ def main() -> None:
         }
         probe = workspace / "bootstrap_probe.py"
         if fast:
-            write_bootstrap_probe(probe)
+            write_bootstrap_probe(probe, compiler)
             cache_values["KEELC_BOOTSTRAP"] = str(probe)
             cache_values["KEEL_BOOTSTRAP_BACKEND_RSP"] = str(backend_rsp)
         else:
@@ -161,11 +165,7 @@ def main() -> None:
         check_build("changing stage1/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
-        if fast:
-            check_build("deleting std/collections/vec.keel should rebuild Stage-1", invoked=True, runs=3)
-            deleted_build = run([str(compiler), "check", STAGE1_ENTRY], cwd=clone, expect_failure=True)
-        else:
-            deleted_build = run(build_command, expect_failure=True)
+        deleted_build = run(build_command, expect_failure=True)
         if "cannot resolve imported module `vec`" not in deleted_build:
             raise AssertionError(f"deleting std/collections/vec.keel did not report the missing import\n{deleted_build}")
 
