@@ -1244,10 +1244,18 @@ if(KEEL_LEGACY_STAGE0)
 endif()
 
 add_executable(keelc_build_system_tests tests/test_build_system.cpp)
-target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
+target_link_libraries(keelc_build_system_tests PRIVATE keel_build keel_codegen)
+target_include_directories(keelc_build_system_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 keel_enable_warnings(keelc_build_system_tests)
+keel_apply_rpath(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+add_test(NAME keelc_native_runtime_search COMMAND keelc_build_system_tests --native-runtime-search)
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_dependencies(keelc_build_system_tests keelc)
+    add_test(NAME keelc_relocated_crypto COMMAND keelc_build_system_tests --relocated-crypto
+        "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/std"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel"
+        "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>")
     add_test(NAME keelc_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
 endif()
@@ -1470,3 +1478,18 @@ add_test(NAME keelc_stackless_coro_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
 set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
+
+if(UNIX)
+    # Keep temporary Keel sources near the build so import lookup reaches this
+    # checkout's std before any std directory above the runner's temporary path.
+    foreach(source_test IN ITEMS
+            keelc_stage1_check_snapshot
+            keelc_wasm_ai_split_e2e_tests
+            keelc_lint_check_tests
+            keelc_stackless_coro_tests)
+        if(TEST ${source_test})
+            set_property(TEST ${source_test} APPEND PROPERTY
+                ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+    endforeach()
+endif()

@@ -5311,24 +5311,72 @@ bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbo
     return true;
 }
 
-static std::string native_runtime_archive(const char* built_path, const char* installed_name) {
+namespace detail {
+
+std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
+                                        const std::filesystem::path& override_path,
+                                        const std::filesystem::path& built_path,
+                                        std::string_view installed_name, bool main_runtime,
+                                        std::string& error_out) {
     namespace fs = std::filesystem;
-    const auto executable = LlvmBackend::executable_directory();
-    if (!executable.empty()) {
-        std::error_code error;
-        const auto installed = fs::path(executable).parent_path() / "lib" / installed_name;
-        if (fs::is_regular_file(installed, error)) return installed.string();
-        const auto adjacent = fs::path(executable) / fs::path(built_path).filename();
-        if (fs::is_regular_file(adjacent, error)) return adjacent.string();
+    const auto built_name = built_path.filename();
+    std::vector<fs::path> candidates;
+    const auto add_candidate = [&](fs::path path) {
+        if (std::ranges::find(candidates, path) == candidates.end()) candidates.push_back(std::move(path));
+    };
+    const auto add_directory = [&](const fs::path& dir) {
+        add_candidate(dir / installed_name);
+        if (built_name != installed_name) add_candidate(dir / built_name);
+    };
+    if (!executable_dir.empty()) add_directory(executable_dir);
+    if (!override_path.empty()) {
+        // KEEL_RT_LIB names the full archive. Companion archives share its directory.
+        if (main_runtime) add_candidate(override_path);
+        const auto dir = override_path.parent_path();
+        add_directory(dir.empty() ? fs::path(".") : dir);
     }
-    return built_path;
+    if (!executable_dir.empty()) add_directory(executable_dir.parent_path() / "lib");
+    add_candidate(built_path);
+
+    std::error_code error;
+    for (const auto& candidate : candidates) {
+        if (fs::is_regular_file(candidate, error)) return candidate.string();
+    }
+    if (!error_out.empty()) error_out += '\n';
+    error_out += "native runtime archive `" + std::string(installed_name) + "` not found\nSearched paths";
+    for (const auto& candidate : candidates) error_out += "\n  " + candidate.string();
+    return {};
 }
 
-static std::vector<std::string> native_runtime_libraries() {
-    // These follow user libraries so LLD can extract crypto members for
-    // references introduced by those libraries as well as by Keel objects.
-    return {native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a"),
-            native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
+}  // namespace detail
+
+struct NativeRuntimeLibraries {
+    std::string full;
+    std::string crypto;
+    std::string compact;
+};
+
+static std::optional<NativeRuntimeLibraries> native_runtime_libraries(bool use_compact,
+                                                                      std::string& error_out) {
+    const auto executable_dir = LlvmBackend::executable_directory();
+    std::filesystem::path configured;
+    if (const char* override_path = std::getenv("KEEL_RT_LIB"); override_path && *override_path) {
+        std::error_code error;
+        configured = std::filesystem::absolute(override_path, error);
+        if (error) configured = override_path;
+    }
+    const auto find = [&](const char* built_path, const char* installed_name, bool main_runtime = false) {
+        return detail::find_native_runtime_archive(executable_dir, configured, built_path,
+                                                   installed_name, main_runtime, error_out);
+    };
+    error_out.clear();
+    NativeRuntimeLibraries runtime{
+        find(KEEL_RT_LIB_PATH, "libkeel_rt.a", true),
+        find(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a"),
+        use_compact ? find(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a") : std::string{},
+    };
+    if (!error_out.empty()) return std::nullopt;
+    return runtime;
 }
 
 static std::string find_wasm_archive(std::string_view name) {
@@ -5541,17 +5589,14 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
-    std::string compact_runtime;
-    if (optimized && !release_sidecar) {
-        const char* crash_output = std::getenv("KEEL_CRASH_OUT");
-        const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
-        if ((!crash_output || !*crash_output) && (!collect_counters || std::string_view(collect_counters) != "1")) {
-            compact_runtime = native_runtime_archive(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a");
-        }
-    }
+    const char* crash_output = std::getenv("KEEL_CRASH_OUT");
+    const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
+    const bool use_compact = optimized && !release_sidecar && (!crash_output || !*crash_output) &&
+        (!collect_counters || std::string_view(collect_counters) != "1");
+    const auto runtime = native_runtime_libraries(use_compact, error_out);
+    if (!runtime) return false;
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -5581,7 +5626,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-o");
     arg_storage.push_back(exe_path);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -5590,7 +5635,8 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    // Crypto follows user libraries so LLD can extract members for their references.
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5631,9 +5677,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         }
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5707,9 +5753,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (!scrt1.empty()) arg_storage.push_back(scrt1);
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
@@ -5749,7 +5795,8 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
+    const auto runtime = native_runtime_libraries(false, error_out);
+    if (!runtime) return false;
     const std::string basename = std::filesystem::path(lib_path).filename().string();
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
@@ -5791,7 +5838,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5830,7 +5877,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5892,7 +5939,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
 #if defined(KEEL_LINK_LIBDL)

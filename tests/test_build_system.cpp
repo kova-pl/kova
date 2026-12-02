@@ -11,7 +11,10 @@
 
 #include "../src/build/build_script.hpp"
 
+#include <llvm/Support/Program.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -28,6 +31,14 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+
+namespace keel::codegen::detail {
+std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
+                                        const std::filesystem::path& override_path,
+                                        const std::filesystem::path& built_path,
+                                        std::string_view installed_name, bool main_runtime,
+                                        std::string& error_out);
+}
 
 namespace {
 namespace fs = std::filesystem;
@@ -119,6 +130,133 @@ private:
     std::string name_;
     std::optional<std::string> previous_;
 };
+
+constexpr std::array native_archive_names{
+    "libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a",
+};
+
+void test_native_runtime_search() {
+    using keel::codegen::detail::find_native_runtime_archive;
+    TempDir tmp;
+    const auto bin = tmp.path / "bin";
+    const auto lib = tmp.path / "lib";
+    const auto configured = tmp.path / "external" / "custom-runtime.a";
+    fs::create_directories(configured);  // A directory cannot satisfy the file override.
+
+    std::string error;
+    for (const auto* name : native_archive_names) {
+        const auto built = tmp.path / "build" / name;
+        const bool main_runtime = std::string_view(name) == "libkeel_rt.a";
+        const auto resolve = [&](const fs::path& build_path) {
+            return find_native_runtime_archive(bin, configured, build_path, name, main_runtime, error);
+        };
+        const auto start = error.size();
+        check(resolve(built).empty(), "missing native archive");
+        const auto diagnostic = std::string_view(error).substr(start);
+        check(diagnostic.contains(std::string("native runtime archive `") + name + "` not found\nSearched paths"),
+              diagnostic);
+        const auto adjacent_at = diagnostic.find((bin / name).string());
+        const auto external_at = diagnostic.find((configured.parent_path() / name).string());
+        const auto installed_at = diagnostic.find((lib / name).string());
+        const auto built_at = diagnostic.find(built.string());
+        check(adjacent_at < external_at && external_at < installed_at && installed_at < built_at &&
+              built_at != std::string_view::npos, diagnostic);
+        const auto override_at = diagnostic.find(configured.string());
+        check(main_runtime ? adjacent_at < override_at && override_at < external_at
+                           : override_at == std::string_view::npos, diagnostic);
+
+        error.clear();
+        write_file(built, "build archive");
+        fs::create_directories(bin / name);
+        check(resolve(built) == built.string() && error.empty(), "regular build fallback");
+        const auto windows_name = fs::path(name).stem().string().substr(3) + ".lib";
+        const auto alternate = tmp.path / "other-build" / windows_name;
+        write_file(bin / alternate.filename(), "platform build filename");
+        check(resolve(alternate) == (bin / alternate.filename()).string() && error.empty(),
+              "adjacent platform build name");
+    }
+}
+
+#ifndef _WIN32
+void test_relocated_crypto(char** args) {
+    TempDir tmp;
+    const auto root = fs::canonical(tmp.path);
+    const auto bin = root / "bin";
+    const auto installed = root / "lib";
+    const auto external = root / "external";
+    const auto compiler = (bin / fs::path(args[0]).filename()).string();
+    const auto source = (root / "ed25519.keel").string();
+    const auto configured = (external / "custom-runtime.a").string();
+    const auto output = (root / "ed25519").string();
+    const auto dependencies = (root / "link-dependencies").string();
+    const auto log = (root / "link.log").string();
+    const auto cache = (root / "cache").string();
+    EnvGuard cache_dir("KEEL_CACHE_DIR", cache.c_str());
+    EnvGuard global_cache_dir("KEEL_GLOBAL_CACHE_DIR", cache.c_str());
+    EnvGuard crash_output("KEEL_CRASH_OUT", nullptr);
+    EnvGuard bench_build("KEEL_BENCH_BUILD", nullptr);
+
+    for (const auto& dir : {bin, installed, external}) fs::create_directory(dir);
+    fs::copy_file(args[0], compiler);
+    fs::copy(args[1], root / "std", fs::copy_options::recursive);
+    fs::copy_file(args[2], source);
+    for (size_t i = 0; i < native_archive_names.size(); ++i) {
+        const auto* name = native_archive_names[i];
+        const auto* archive = args[i + 3];
+        fs::copy_file(archive, bin / name);
+        fs::copy_file(archive, installed / name);
+        fs::copy_file(archive, i == 0 ? fs::path(configured) : external / name);
+    }
+
+    const auto dependency_path = [](std::string_view path) {
+#ifdef __APPLE__
+        return std::string(path);
+#else
+        // ELF LLD writes Makefile prerequisites.
+        std::string escaped;
+        for (const auto ch : path) {
+            if (ch == ' ' || ch == '#') escaped += '\\';
+            if (ch == '$') escaped += '$';
+            escaped += ch;
+        }
+        return escaped;
+#endif
+    };
+    const auto build_and_run = [&](const char* override_path, const fs::path& selected) {
+        EnvGuard runtime_lib("KEEL_RT_LIB", override_path);
+        fs::remove(dependencies);
+        fs::remove(output);
+        std::vector<llvm::StringRef> command{compiler, "build", source, "--release", "-o", output};
+#ifdef __APPLE__
+        command.push_back("--link-lib=-dependency_info");
+        const auto dependency_option = "--link-lib=" + dependencies;
+#else
+        const auto dependency_option = "--link-lib=--dependency-file=" + dependencies;
+#endif
+        command.push_back(dependency_option);
+        const std::array<std::optional<llvm::StringRef>, 3> streams{std::nullopt, log, log};
+        std::string launch_error;
+        const auto status = llvm::sys::ExecuteAndWait(compiler, command, std::nullopt, streams, 60, 0, &launch_error);
+        check(status >= 0, launch_error);
+        check(status == 0, read_file(log));
+        const auto inputs = read_file(dependencies);
+        for (size_t i = 0; i < native_archive_names.size(); ++i) {
+            const auto archive = i == 0 && selected == external ? fs::path(configured)
+                                                               : selected / native_archive_names[i];
+            check(inputs.contains(dependency_path(archive.string())), "expected link input " + archive.string());
+            check(!inputs.contains(dependency_path(args[i + 3])), "unexpected original build archive");
+        }
+        check(llvm::sys::ExecuteAndWait(output, {output}, std::nullopt, {}, 30) == 0,
+              "relocated compiler's Ed25519 executable");
+    };
+
+    build_and_run(configured.c_str(), bin);
+    for (const auto* name : native_archive_names) fs::remove(bin / name);
+    fs::create_directory(bin / native_archive_names[1]);
+    build_and_run(configured.c_str(), external);
+    build_and_run(nullptr, installed);
+}
+#endif
 
 void test_fetch_path_dependencies() {
     TempDir tmp;
@@ -2228,8 +2366,19 @@ void test_wasm_static_manifest() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--native-runtime-search") {
+            test_native_runtime_search();
+            return 0;
+        }
+#ifndef _WIN32
+        if (argc == 8 && std::string_view(argv[1]) == "--relocated-crypto") {
+            test_relocated_crypto(argv + 2);
+            return 0;
+        }
+#endif
+        check(argc == 1, "unexpected build system test arguments");
         test_manifests();
         test_options();
         test_phase0_option_values();
