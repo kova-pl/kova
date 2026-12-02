@@ -1,0 +1,233 @@
+package keelc_stage1
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains}
+
+pub const DRIVER_SUCCESS: i64 = 0
+pub const DRIVER_FAILURE: i64 = 1
+pub const DRIVER_USAGE: i64 = 2
+
+pub struct DriverDiagnostic { code: String, message: String, argument: i64, }
+pub struct DriverOption { name: String, value: String, }
+// Owns all vector storage; strings are immutable values. argv includes argv[0].
+// Parsing has no environment, filesystem, output or process side effects.
+pub struct DriverCommandPlan {
+    command: String,
+    action: String,
+    inputs: Vec[String],
+    options: Vec[DriverOption],
+    program_args: Vec[String],
+    diagnostics: Vec[DriverDiagnostic],
+    output: String,
+    output_specified: bool,
+    opt_level: i64,
+    json_diagnostics: bool,
+    syntax_only: bool,
+    args_start: i64,
+}
+
+pub fn driver_plan_new(argc: i64) -> DriverCommandPlan {
+    return DriverCommandPlan { command: "", action: "compile", inputs: Vec[String].new(),
+        options: Vec[DriverOption].new(), program_args: Vec[String].new(),
+        diagnostics: Vec[DriverDiagnostic].new(), output: "a.out", output_specified: false,
+        opt_level: -1, json_diagnostics: false, syntax_only: false, args_start: argc }
+}
+
+pub fn driver_plan_destroy(plan: DriverCommandPlan) {
+    let inputs = plan.inputs; let options = plan.options; let args = plan.program_args; let diagnostics = plan.diagnostics
+    inputs.destroy(); options.destroy(); args.destroy(); diagnostics.destroy()
+}
+
+pub fn driver_option(plan: DriverCommandPlan, name: String) -> Option[String] {
+    let mut i = plan.options.len()
+    while i > 0 { i -= 1; let option = plan.options.index_get(i)
+        if option.name == name { return Some(option.value) }
+    }
+    return None
+}
+
+pub fn driver_has_option(plan: DriverCommandPlan, name: String) -> bool { return driver_option(plan, name).is_some() }
+pub fn driver_plan_status(plan: DriverCommandPlan) -> i64 {
+    return if plan.diagnostics.is_empty() { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+fn driver_bad(plan: DriverCommandPlan, at: i64, message: String) {
+    plan.diagnostics.push(DriverDiagnostic { code: "CLI0001", message: message, argument: at })
+}
+
+pub fn driver_unsigned(value: String) -> Option[u64] {
+    if value == "" { return None }
+    let maximum: u64 = 18446744073709551615
+    let mut result: u64 = 0; let mut i = 0
+    while i < byte_len(value) { let digit = byte_at(value, i) - 48
+        if digit < 0 || digit > 9 { return None }
+        let d = builtin.lossy_to[u64](digit)
+        if result > (maximum - d) / 10 { return None }
+        result = result * 10 + d; i += 1
+    }
+    return Some(result)
+}
+
+fn driver_compile_command(command: String) -> bool {
+    return command == "check" || command == "build" || command == "run" || command == "test" || command == "emit-header"
+}
+
+fn driver_value_option(name: String) -> bool {
+    return name == "-o" || name == "--format" || name == "--emit-c-header" ||
+        name == "--global-cache-dir" || name == "--target" || name == "--emit-kir" ||
+        name == "--keep-obj" || name == "--emit-analysis" || name == "--analysis-filter" ||
+        name == "--link-lib" || name == "--seed" || name == "--track-alloc" ||
+        name == "--release-symbols" || name == "--obs-anchors" || name == "--probe" ||
+        name == "--wasm-chunks" || name == "--wasm-split-plan" || name == "--wasm-static-manifest" ||
+        name == "--wasm-base-url" || name == "--coro-mode" || name == "--sanitize" ||
+        name == "--timings-chrome" || name == "--watch-cycles"
+}
+
+fn driver_flag_option(name: String) -> bool {
+    return name == "--syntax-only" || name == "--json" || name == "--dump-ast" || name == "--dump-ir" ||
+        name == "--emit-llvm" || name == "--emit-bmeta" || name == "--emit-sema-json" ||
+        name == "--release" || name == "--wasm-debug" || name == "--wasm-trace" ||
+        name == "--apply-plan" || name == "--dry-run" || name == "--verify-perf-lock" ||
+        name == "--self-link" || name == "--system-libs" || name == "--shared" ||
+        name == "--eject-build" || name == "--sim" || name == "--shrink" || name == "--doc" ||
+        name == "--all-targets" || name == "--watch" || name == "--watch-once" ||
+        name == "--timings" || name == "--time-report" || name == "--verify-llvm" ||
+        name == "--help" || name == "-h"
+}
+
+fn driver_option_allowed(command: String, name: String) -> bool {
+    if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" { return command == "test" }
+    if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
+        name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" { return command == "build" }
+    if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
+    if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" { return command == "check" }
+    return true
+}
+
+fn driver_valid_value(command: String, name: String, value: String) -> bool {
+    if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
+    if name == "--format" { return value == "json" }
+    if name == "--seed" { return driver_unsigned(value).is_some() }
+    if name == "--watch-cycles" {
+        let cycles = driver_unsigned(value) orelse { return false }; return cycles > 0 && cycles <= 2147483647
+    }
+    if name == "--release-symbols" { return value == "none" || value == "line-tables" }
+    if name == "--obs-anchors" { return value == "explicit" }
+    if name == "--wasm-chunks" { return value == "single" || value == "layered" }
+    if name == "--coro-mode" { return value == "auto" || value == "stackful" || value == "stackless" }
+    if name == "--sanitize" { return value == "mem" || (command == "test" && value == "mem,quarantine") }
+    if name == "--emit-mgr-graph" { return value == "json" || value == "dot" || value == "mermaid" }
+    return true
+}
+
+fn driver_validate_plan(plan: DriverCommandPlan) {
+    let target = driver_option(plan, "--target") orelse { "" }
+    let chunks = driver_option(plan, "--wasm-chunks") orelse { "single" }
+    let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
+    if driver_has_option(plan, "--analysis-filter") && !driver_has_option(plan, "--emit-analysis") {
+        driver_bad(plan, -1, "--analysis-filter requires --emit-analysis")
+    }
+    if driver_has_option(plan, "--emit-analysis") && (plan.syntax_only || (plan.command != "check" && plan.command != "build") || plan.inputs.len() > 1) {
+        driver_bad(plan, -1, "--emit-analysis requires one typed check or build input")
+    }
+    if driver_has_option(plan, "--probe") && plan.opt_level != 0 { driver_bad(plan, -1, "--probe requires -O0") }
+    if wasm && (plan.command == "run" || plan.command == "test" || driver_has_option(plan, "--shared")) {
+        driver_bad(plan, -1, "WebAssembly targets require build and a WebAssembly host")
+    }
+    if chunks == "layered" && (target != "wasm32-unknown-unknown" || (plan.command != "check" && plan.command != "build")) {
+        driver_bad(plan, -1, "layered WASM requires wasm32-unknown-unknown and check or build")
+    }
+    if driver_has_option(plan, "--wasm-trace") && (plan.command != "build" || chunks != "single" ||
+        (target != "wasm32-unknown-unknown" && target != "wasm64-unknown-unknown")) {
+        driver_bad(plan, -1, "--wasm-trace requires a monolithic unknown-unknown WASM build")
+    }
+    if driver_has_option(plan, "--wasm-split-plan") && (plan.command != "build" || chunks != "layered") {
+        driver_bad(plan, -1, "--wasm-split-plan requires a layered WASM build")
+    }
+    if (driver_has_option(plan, "--apply-plan") || driver_has_option(plan, "--dry-run")) && !driver_has_option(plan, "--wasm-split-plan") {
+        driver_bad(plan, -1, "--apply-plan and --dry-run require --wasm-split-plan")
+    }
+    if driver_has_option(plan, "--wasm-static-manifest") && chunks != "layered" { driver_bad(plan, -1, "WASM manifest requires layered output") }
+    if driver_has_option(plan, "--wasm-base-url") && !driver_has_option(plan, "--wasm-static-manifest") { driver_bad(plan, -1, "WASM base URL requires a manifest") }
+    if (driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--verify-perf-lock")) && (wasm || driver_has_option(plan, "--shared")) {
+        driver_bad(plan, -1, "observed builds require a native executable")
+    }
+    if plan.command == "emit-header" && (!plan.output_specified || plan.inputs.is_empty()) { driver_bad(plan, -1, "emit-header requires a source and -o <header>") }
+}
+
+pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
+    let mut plan = driver_plan_new(argv.len())
+    if argv.len() < 2 { driver_bad(plan, -1, "expected a command"); return plan }
+    let first = argv.index_get(1)
+    if first == "help" || first == "--help" || first == "-h" { plan.action = "help"; return plan }
+    if first == "--version" { plan.action = "version"; return plan }
+    let mut i = 2
+    plan.command = first
+    if ends_with(first, ".keel") || starts_with(first, "--emit-analysis=") || starts_with(first, "--analysis-filter=") { plan.command = "build"; i = 1 }
+    if !driver_compile_command(plan.command) {
+        // Host tools have their own grammars. Preserve argv without interpreting
+        // their operands as compiler flags (including options following `--`).
+        plan.action = "tool"
+        while i < argv.len() { plan.program_args.push(argv.index_get(i)); i += 1 }
+        return plan
+    }
+    let mut release = false
+    while i < argv.len() {
+        let at = i; let arg = argv.index_get(i)
+        if contains(arg, "\0") { driver_bad(plan, at, "NUL byte in argument"); break }
+        if arg == "--" {
+            if plan.command == "run" { plan.args_start = i + 1; i += 1
+                while i < argv.len() { plan.program_args.push(argv.index_get(i)); i += 1 }
+            } else { i += 1
+                while i < argv.len() { plan.inputs.push(argv.index_get(i)); i += 1 }
+            }
+            break
+        }
+        if !starts_with(arg, "-") { plan.inputs.push(arg); i += 1; continue }
+        let mut name = arg; let mut value = "true"; let mut equal = -1; let mut p = 0
+        while p < byte_len(arg) { if byte_at(arg, p) == 61 { equal = p; break }; p += 1 }
+        if starts_with(arg, "-D") {
+            name = "-D"; value = byte_slice(arg, 2, byte_len(arg))
+            if value == "" || starts_with(value, "=") || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { driver_bad(plan, at, "invalid build definition") }
+            if !contains(value, "=") { value = value ++ "=true" }
+        } else if arg == "-O0" || arg == "-O2" || arg == "-O3" || arg == "-Os" || arg == "-Oz" || starts_with(arg, "--opt=") {
+            value = if starts_with(arg, "-O") { byte_slice(arg, 2, byte_len(arg)) } else { byte_slice(arg, 6, byte_len(arg)) }
+            name = "--opt"
+            if value == "0" { plan.opt_level = 0 } else if value == "2" { plan.opt_level = 2 } else if value == "3" { plan.opt_level = 3 }
+            else if value == "s" { plan.opt_level = 4 } else if value == "z" { plan.opt_level = 5 }
+            else { driver_bad(plan, at, "invalid optimization level") }
+        } else {
+            if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
+            if name == "--emit-mgr-graph" {
+                if equal < 0 { value = "mermaid" }
+            } else if driver_value_option(name) {
+                if equal < 0 {
+                    if i + 1 >= argv.len() || starts_with(argv.index_get(i + 1), "-") { driver_bad(plan, at, "missing value for " ++ name); break }
+                    i += 1; value = argv.index_get(i)
+                }
+            } else if !driver_flag_option(name) || equal >= 0 { driver_bad(plan, at, "unknown option: " ++ arg); break }
+            if !driver_option_allowed(plan.command, name) { driver_bad(plan, at, name ++ " is invalid for " ++ plan.command) }
+            if !driver_valid_value(plan.command, name, value) { driver_bad(plan, at, "invalid value for " ++ name) }
+        }
+        plan.options.push(DriverOption { name: name, value: value })
+        if name == "-o" { plan.output = value; plan.output_specified = true }
+        if name == "--release" { release = true }
+        if name == "--json" || name == "--format" { plan.json_diagnostics = true }
+        if name == "--syntax-only" { plan.syntax_only = true }
+        if name == "--help" || name == "-h" { plan.action = "help" }
+        i += 1
+    }
+    if plan.opt_level < 0 { plan.opt_level = if release { 3 } else { 0 } }
+    if plan.command != "check" && plan.inputs.len() > 1 { driver_bad(plan, -1, "expected one source or project") }
+    let mut input_index = 0
+    while input_index < plan.inputs.len() { if plan.inputs.index_get(input_index) == "" { driver_bad(plan, -1, "empty target path") }; input_index += 1 }
+    driver_validate_plan(plan)
+    if plan.action == "compile" && ((plan.command == "check" && (driver_has_option(plan, "--watch") ||
+        driver_has_option(plan, "--watch-once") || driver_has_option(plan, "--watch-cycles"))) ||
+        (plan.command == "test" && (driver_has_option(plan, "--doc") || driver_has_option(plan, "--json")))) {
+        plan.action = "tool"
+        let mut forwarded = 2
+        while forwarded < argv.len() { plan.program_args.push(argv.index_get(forwarded)); forwarded += 1 }
+    }
+    return plan
+}

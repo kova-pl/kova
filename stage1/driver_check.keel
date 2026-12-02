@@ -1,0 +1,308 @@
+package keelc_stage1
+
+import driver_cli
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{ends_with, split_vec}
+
+// Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
+// sorted snapshot in the current memory scope; no ownership shim is needed.
+extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
+extern "c" fn keel_fs_os_destroy(fs: i64)
+
+pub struct DriverSources { files: Vec[String], project_root: String, }
+pub struct DriverModule { path: String, package_name: String, imports: Vec[String], }
+pub struct DriverModuleGraph { modules: Vec[DriverModule], order: Vec[i64], }
+
+pub fn driver_sources_destroy(sources: DriverSources) { sources.files.destroy() }
+pub fn driver_graph_destroy(graph: DriverModuleGraph) {
+    let modules = graph.modules; let order = graph.order; let mut i = 0
+    while i < modules.len() { modules.index_get(i).imports.destroy(); i += 1 }
+    modules.destroy(); order.destroy()
+}
+
+fn driver_string_index(values: Vec[String], value: String) -> i64 {
+    let mut i = 0
+    while i < values.len() { if values.index_get(i) == value { return i }; i += 1 }
+    return -1
+}
+
+fn driver_unique_push(values: Vec[String], value: String) {
+    if driver_string_index(values, value) < 0 { values.push(value) }
+}
+
+fn driver_string_less(left: String, right: String) -> bool {
+    let mut i = 0
+    while i < str_len(left) && i < str_len(right) {
+        let a = str_at(left, i); let b = str_at(right, i)
+        if a != b { return a < b }; i += 1
+    }
+    return str_len(left) < str_len(right)
+}
+
+pub fn driver_excluded_directory(name: String) -> bool {
+    return name == ".git" || name == "build" || name == "keel-out" || name == ".keel-cache" || name == "node_modules"
+}
+
+fn driver_walk_sources(fs: i64, root: String, relative: String, files: Vec[String]) {
+    let names = split_vec(unsafe { keel_fs_os_read_dir(fs, relative) }, "\n"); defer names.destroy()
+    let mut i = 0
+    while i < names.len() { let name = names.index_get(i); i += 1
+        if name == "" { continue }
+        let path = path_join(relative, name)
+        if unsafe { keel_fs_os_is_dir(fs, path) } != 0 {
+            if !driver_excluded_directory(name) { driver_walk_sources(fs, root, path, files) }
+        } else if ends_with(name, ".keel") && unsafe { keel_fs_os_is_file(fs, path) } != 0 {
+            let canonical = canonical_file(path_join(root, path))
+            if canonical != "" { driver_unique_push(files, canonical) }
+        }
+    }
+}
+
+pub fn driver_find_project_root(start: String) -> String {
+    let mut path = unsafe { keel_path_realpath(start) }
+    if path == "" { return "" }
+    if canonical_file(path) != "" { path = path_dirname(path) }
+    while path != "" {
+        if canonical_file(path_join(path, "keel.mod")) != "" { return path }
+        let parent = path_dirname(path)
+        if parent == path { break }; path = parent
+    }
+    return ""
+}
+
+fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, String] {
+    if input == "" { return Err("empty target path") }
+    let mut base = input; let mut recursive = false
+    if input == "..." || input == "./..." { base = "."; recursive = true }
+    else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
+        if base == "" { base = "/" }
+    }
+    let full = unsafe { keel_path_realpath(base) }
+    if full != "" {
+        let parent = path_dirname(full)
+        // read_dir requires a named child, not the capability root (".").
+        if parent == full { return Err("cannot enumerate filesystem root with the current directory ABI") }
+        let fs = unsafe { keel_fs_os_open(parent) }
+        if fs != 0 {
+            defer { unsafe { keel_fs_os_destroy(fs) } }
+            let name = path_basename(full)
+            if unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
+                driver_walk_sources(fs, parent, name, files); return Ok(void)
+            }
+        }
+    }
+    let file = canonical_file(base)
+    if file != "" && !recursive {
+        if !ends_with(base, ".keel") { return Err("target is not a .keel file: " ++ input) }
+        driver_unique_push(files, file); return Ok(void)
+    }
+    return Err((if recursive { "target directory does not exist: " } else { "target does not exist: " }) ++ base)
+}
+
+// Matches check's directory / ./... / explicit-file discovery, with canonical
+// deduplication and bytewise deterministic order. Traversal uses a confined
+// OsFs root and does not follow symlink directories. The runtime read_dir ABI
+// currently supports native POSIX hosts, the same scope as this stage1 module.
+pub fn driver_discover_sources(inputs: Vec[String]) -> Result[DriverSources, String] {
+    let files = Vec[String].new()
+    if inputs.is_empty() {
+        driver_add_source_input(".", files) catch |error| { files.destroy(); return Err(error) }
+        if files.is_empty() { let root = driver_find_project_root(".")
+            if root != "" { driver_add_source_input(root, files) catch |error| { files.destroy(); return Err(error) } }
+        }
+    } else { let mut i = 0
+        while i < inputs.len() {
+            driver_add_source_input(inputs.index_get(i), files) catch |error| { files.destroy(); return Err(error) }; i += 1
+        }
+    }
+    if files.is_empty() { files.destroy(); return Err("no .keel targets found") }
+    files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    return Ok(DriverSources { files: files, project_root: driver_find_project_root(files.index_get(0)) })
+}
+
+pub fn driver_all_project_targets(start: String) -> Result[DriverSources, String] {
+    let root = driver_find_project_root(start)
+    if root == "" { return Err("no keel.mod found for --all-targets") }
+    let fs = unsafe { keel_fs_os_open(root) }
+    if fs == 0 { return Err("cannot open project root: " ++ root) }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let files = Vec[String].new()
+    // Native all_project_targets scans only these project source trees.
+    for directory in ["src", "tests", "examples"] {
+        if unsafe { keel_fs_os_is_dir(fs, directory) } != 0 { driver_walk_sources(fs, root, directory, files) }
+    }
+    if files.is_empty() { files.destroy(); return Err("no .keel targets found in project") }
+    files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    return Ok(DriverSources { files: files, project_root: root })
+}
+
+fn driver_read_import(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
+    try cursor.expect_object_start(); let mut resolved = ""
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "resolved_path" { resolved = try cursor.read_string() } else { try cursor.skip_value() }
+    }
+    return Ok(resolved)
+}
+
+fn driver_read_module(cursor: JsonCursor) -> Result[DriverModule, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut module = DriverModule { path: "", package_name: "", imports: Vec[String].new() }
+    // The vector transfers to the graph on success, and is freed on any error.
+    let result = driver_read_module_fields(cursor, module)
+    match result { Ok(value) => { return Ok(value) }, Err(error) => { module.imports.destroy(); return Err(error) } }
+}
+
+fn driver_read_module_fields(cursor: JsonCursor, mut module: DriverModule) -> Result[DriverModule, JsonDecodeErr] {
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "path" { module.path = try cursor.read_string() }
+        else if field == "package" { module.package_name = try cursor.read_string() }
+        else if field == "import_decls" {
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { let path = try driver_read_import(cursor)
+                if path != "" { driver_unique_push(module.imports, path) }
+            }
+        } else { try cursor.skip_value() }
+    }
+    if module.path == "" { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(module)
+}
+
+fn driver_read_modules(cursor: JsonCursor, modules: Vec[DriverModule]) -> Result[void, JsonDecodeErr] {
+    try cursor.expect_object_start(); let mut found = false
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "files" {
+            if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { modules.push(try driver_read_module(cursor)) }
+        } else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof()
+    if !found { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(void)
+}
+
+fn driver_module_index(modules: Vec[DriverModule], path: String) -> i64 {
+    let mut i = 0
+    while i < modules.len() { if modules.index_get(i).path == path { return i }; i += 1 }
+    return -1
+}
+
+// Consume the existing loader's semantic snapshot rather than introducing a
+// second import parser/resolver. Empty resolved_path is a virtual or unresolved
+// import, retained in frontend diagnostics but not an invented filesystem edge.
+// Dependencies outside files (e.g. lazy imports) remain in each module's imports.
+// root is the entry file's directory: snapshot file paths are relative to it,
+// whereas resolved imports are absolute. Empty root accepts an already
+// normalized snapshot (useful for overlays without filesystem backing).
+pub fn driver_collect_module_graph(snapshot: String, root: String) -> Result[DriverModuleGraph, String] {
+    let graph = DriverModuleGraph { modules: Vec[DriverModule].new(), order: Vec[i64].new() }
+    driver_read_modules(JsonCursor.create(snapshot), graph.modules) catch |_| {
+        driver_graph_destroy(graph); return Err("invalid semantic snapshot module graph")
+    }
+    let mut i = 0
+    while i < graph.modules.len() { let mut module = graph.modules.index_get(i)
+        module.path = driver_graph_path(root, module.path); let mut d = 0
+        let paths = Vec[String].new()
+        while d < module.imports.len() { driver_unique_push(paths, driver_graph_path(root, module.imports.index_get(d))); d += 1 }
+        let previous = module.imports; module.imports = paths; graph.modules.set(i, module); previous.destroy(); i += 1
+    }
+    graph.modules.sort_by(|a: DriverModule, b: DriverModule| { return driver_string_less(a.path, b.path) }); i = 0
+    while i < graph.modules.len() { let module = graph.modules.index_get(i)
+        if i > 0 && graph.modules.index_get(i - 1).path == module.path {
+            driver_graph_destroy(graph); return Err("duplicate module path: " ++ module.path)
+        }
+        module.imports.sort_by(|a: String, b: String| { return driver_string_less(a, b) }); i += 1
+    }
+    let done = Vec[bool].new(); defer done.destroy(); i = 0
+    while i < graph.modules.len() { done.push(false); i += 1 }
+    while graph.order.len() < graph.modules.len() { let before = graph.order.len(); i = 0
+        while i < graph.modules.len() {
+            if !done.index_get(i) { let deps = graph.modules.index_get(i).imports; let mut ready = true; let mut d = 0
+                while d < deps.len() { let producer = driver_module_index(graph.modules, deps.index_get(d))
+                    if producer >= 0 && !done.index_get(producer) { ready = false }; d += 1
+                }
+                if ready { done.set(i, true); graph.order.push(i) }
+            }
+            i += 1
+        }
+        if graph.order.len() == before { driver_graph_destroy(graph); return Err("module import cycle") }
+    }
+    return Ok(graph)
+}
+
+fn driver_graph_path(root: String, path: String) -> String {
+    if root == "" { return path }
+    let joined = if str_starts_with(path, "/") || has_drive_root(path) { path } else { path_join(root, path) }
+    let canonical = unsafe { keel_path_realpath(joined) }
+    return if canonical == "" { joined } else { canonical }
+}
+
+// Continue checking/testing independent inputs after a failure, as the native
+// driver does. Preserve run's child exit status and infrastructure/usage errors;
+// never let a later successful target erase an earlier failure.
+pub fn driver_run_targets(plan: DriverCommandPlan, project: i64, count: i64,
+    compile: fn(DriverCommandPlan, i64, i64) -> i64) -> i64 {
+    if driver_plan_status(plan) != 0 { return DRIVER_USAGE }
+    if count < 0 { return DRIVER_USAGE }
+    let mut result = DRIVER_SUCCESS; let mut i = 0
+    while i < count { let status = compile(plan, project, i)
+        if status != 0 {
+            if plan.command == "run" { return status }
+            if status == DRIVER_USAGE { result = DRIVER_USAGE } else if result == 0 { result = DRIVER_FAILURE }
+        }
+        i += 1
+    }
+    return result
+}
+
+fn driver_option_lines(plan: DriverCommandPlan, name: String) -> String {
+    let mut result = ""; let mut i = 0
+    while i < plan.options.len() { let option = plan.options.index_get(i)
+        if option.name == name { result = result ++ option.value ++ "\n" }; i += 1
+    }
+    return result
+}
+
+fn driver_project_for(plan: DriverCommandPlan, input: String) -> i64 {
+    return unsafe { keel_host_resolve_project(input, plan.command, driver_option(plan, "--target") orelse { "" },
+        if driver_has_option(plan, "--system-libs") { 1 } else { 0 },
+        if driver_has_option(plan, "--eject-build") { 1 } else { 0 },
+        if plan.action == "help" { 1 } else { 0 }, driver_option_lines(plan, "-D")) }
+}
+
+// The frontend/backend hook is compile_target's boundary: it receives the live
+// HostProject and input index, including project build scripts, dependency
+// overlays, test synthesis and native linking. It must not close the project.
+// Tool and informational actions remain with the entry point's output/dispatch.
+pub fn driver_dispatch_compiler(plan: DriverCommandPlan,
+    compile: fn(DriverCommandPlan, i64, i64) -> i64) -> Result[i64, String] {
+    if driver_plan_status(plan) != 0 { return Ok(DRIVER_USAGE) }
+    if plan.action == "version" || (plan.action == "help" && (plan.command != "build" || plan.inputs.is_empty())) { return Ok(0) }
+    if plan.action == "tool" { return Err("command requires host tool dispatch") }
+    if plan.command == "check" {
+        let sources = if driver_has_option(plan, "--all-targets") {
+            try driver_all_project_targets(if plan.inputs.is_empty() { "." } else { plan.inputs.index_get(0) })
+        } else { try driver_discover_sources(plan.inputs) }
+        defer driver_sources_destroy(sources)
+        if driver_has_option(plan, "--emit-analysis") && sources.files.len() != 1 { return Ok(DRIVER_USAGE) }
+        let mut status = 0; let mut i = 0
+        while i < sources.files.len() { let project = driver_project_for(plan, sources.files.index_get(i))
+            if project == 0 { return Err(unsafe { keel_host_project_error() }) }
+            let result = driver_run_targets(plan, project, unsafe { keel_host_project_input_count(project) }, compile)
+            unsafe { keel_host_close_project(project) }
+            if result == DRIVER_USAGE { status = DRIVER_USAGE } else if result != 0 && status == 0 { status = DRIVER_FAILURE }; i += 1
+        }
+        return Ok(status)
+    }
+    let project = driver_project_for(plan, if plan.inputs.is_empty() { "" } else { plan.inputs.index_get(0) })
+    if project == 0 { return Err(unsafe { keel_host_project_error() }) }
+    defer { unsafe { keel_host_close_project(project) } }
+    let count = unsafe { keel_host_project_input_count(project) }
+    if driver_has_option(plan, "--emit-analysis") && count != 1 { return Ok(DRIVER_USAGE) }
+    return Ok(driver_run_targets(plan, project, count, compile))
+}
