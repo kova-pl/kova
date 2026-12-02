@@ -622,6 +622,13 @@ endfunction()
 # Private source bootstrap seed
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
+list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
+file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+# A removed source drops out of DEPENDS, so track changes to the list itself.
+set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
+list(JOIN _keel_std_sources "\n" _keel_std_source_list)
+file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
@@ -715,6 +722,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_bc04_compat_exe "${_keel_bc04_compat_root}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
         add_custom_command(
             OUTPUT "${_keel_bc04_compat_exe}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_keel_bc04_compat_root}/std"
             COMMAND "${CMAKE_COMMAND}" -E copy_directory
                     "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_bc04_compat_root}/std"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_seed_exe}"
@@ -722,7 +730,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                     -o "${_keel_bc04_compat_exe}" --self-link
                     "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            DEPENDS ${_keel_stage1_sources} "${_keel_compat_state_file}"
+            DEPENDS ${_keel_bootstrap_source_deps} "${_keel_compat_state_file}"
                     "${_keel_seed_exe}" "${_keel_backend_rsp}"
             VERBATIM
             COMMENT "Bridging the pre-BC-04 seed to explicit numeric conversions"
@@ -751,7 +759,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 ${_keel_stage1_bootstrap_flags}
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Bootstrapping the self-hosted keelc from Stage-1 KIR seed"
     )
@@ -768,7 +776,7 @@ else()
                 # multi-config generators).
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_stage1_sources} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Bootstrapping the self-hosted keelc"
     )
@@ -809,6 +817,17 @@ endif()
 
 # Tests
 enable_testing()
+add_test(NAME keelc_bootstrap_dependencies
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
+            --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+            --cmake "${CMAKE_COMMAND}"
+            --generator "${CMAKE_GENERATOR}"
+            --build-type "${CMAKE_BUILD_TYPE}"
+            --cxx-compiler "${CMAKE_CXX_COMPILER}"
+            --llvm-dir "${LLVM_DIR}"
+            --lld-dir "${LLD_DIR}"
+            --osx-architectures "${CMAKE_OSX_ARCHITECTURES}")
+set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
 set(_keel_audit_nm_arg "")
 if(WIN32)
     find_program(KEEL_AUDIT_NM NAMES llvm-nm
@@ -830,6 +849,10 @@ add_test(NAME keelc_analysis_worker
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}")
+add_test(NAME keelc_stage1_golden_sentinels
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+            "${_keel_public_exe}")
+set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
 add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
 target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
@@ -915,6 +938,84 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
 add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
+
+# Exercise String arguments across the instruction-selector fallback boundary,
+# then check the public compiler and two default-O0 self-hosted generations.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+compiler = pathlib.Path(sys.argv[1]).resolve()
+root = pathlib.Path(sys.argv[2]).resolve()
+environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[3], "KEEL_CGU_COUNT": "2"}
+message = "integer literal is out of range for u8"
+
+
+def run(*args, timeout=60):
+    return subprocess.run(args, cwd=root, env=environment, text=True,
+                          capture_output=True, timeout=timeout)
+
+
+def check_diagnostic(executable, source):
+    for mode in ("--format=json", "--emit-sema-json"):
+        result = run(executable, "check", source, mode)
+        assert result.returncode == 1, (executable, mode, result.stdout, result.stderr)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        assert diagnostics and all(d["code"] and d["message"] for d in diagnostics), (executable, diagnostics)
+        diagnostic, = diagnostics
+        assert (diagnostic["code"], diagnostic["message"], diagnostic["severity"]) == (
+            "E0202", message, "error"), (executable, diagnostic)
+    result = run(executable, "check", source)
+    assert result.returncode == 1 and "error[E0202]: " + message in result.stderr, (
+        executable, result.stdout, result.stderr)
+    print(f"{executable.name}: E0202: {message}", flush=True)
+
+
+with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory:
+    work = pathlib.Path(directory)
+    environment["KEEL_CACHE_DIR"] = str(work / "cache")
+    # The String metadata straddles the register/stack boundary. The checked
+    # u128 multiplication forces LLVM's O0 GlobalISel to fall back on Darwin.
+    abi = work / "string_abi.keel"
+    abi.write_text('''fn diagnostic(st: i64, pos: i64, ty: i64, negative: bool,
+    code: String, message: String, value: u128) {
+    let scaled = value * 10
+    if scaled == 20 { println(code ++ ": " ++ message) }
+}
+fn main() {
+    diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
+}
+''')
+    for optimization in (0, 2, 3):
+        executable = work / ("string_abi" + compiler.suffix)
+        result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        result = run(executable)
+        assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
+            optimization, result.stdout, result.stderr)
+
+    source = work / "overflow.keel"
+    source.write_text("package scalar_diagnostics\nfn byte(n: u8) {}\nfn bad() { byte(256) }\n")
+    check_diagnostic(compiler, source)
+    for generation in (2, 3):
+        executable = work / (f"keelc-stage{generation}" + compiler.suffix)
+        result = run(compiler, "build", root / "stage1/keelc_s1.keel", "-o", executable,
+                     "--self-link", "--opt=0", timeout=600)
+        assert result.returncode == 0, (generation, result.stdout, result.stderr)
+        compiler = executable
+        check_diagnostic(compiler, source)
+]=])
+add_test(NAME keelc_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}"
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
+# Each self-hosted build also runs parallel codegen. Reserve both gate slots
+# and bound its inner workers so native-build tests cannot oversubscribe it.
+set_tests_properties(keelc_scalar_diagnostics PROPERTIES
+    PROCESSORS 2 PRIORITY 10 TIMEOUT 1500)
 
 add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")

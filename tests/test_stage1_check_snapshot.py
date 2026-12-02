@@ -48,6 +48,16 @@ def snapshots(harness, entry):
     return full, full_lints
 
 
+def assert_syntax_clean(compiler, entry):
+    result = subprocess.run(
+        [compiler, "check", "--syntax-only", "--format=json", entry],
+        capture_output=True, text=True, cwd=ROOT, timeout=60,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    snapshot = json.loads(result.stdout)
+    assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
+
+
 def main():
     compiler = Path(sys.argv[1]).resolve()
     with TemporaryDirectory() as directory:
@@ -65,6 +75,15 @@ def main():
             env={**os.environ, "KEEL_BACKEND_RSP": str(compiler.parent / "keel_backend_libs.rsp")},
             timeout=300,
         )
+
+        assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
+        pointer_types = root / "pointer_types.keel"
+        pointer_types.write_text('''fn probe() {
+    let _ = cast[*T](value)
+    let _ = cast[*mut T](value)
+}
+''', newline="\n")
+        assert_syntax_clean(compiler, pointer_types)
 
         entry = root / "example.keel"
         program = '''package example

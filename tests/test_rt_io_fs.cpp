@@ -953,11 +953,17 @@ void test_reactor_async_watch() {
     require(keel_reactor_watch_fd_async(reactor, drained_pair.reader, KEEL_REACTOR_READ, 0,
                                        async_watch_cb, &drained) == KEEL_IO_OK,
             "async drain watch registration failed");
-    require(keel_reactor_close_fd(reactor, drained_pair.writer) == KEEL_IO_OK,
-            "async drain writer close failed");
+    // Keep the writer open so EOF cannot complete the watch before shutdown.
     keel_reactor_destroy(reactor);
     require(drained.calls.load() == 1 && drained.result == KEEL_IO_CLOSED,
             "reactor destroy leaked an async watch callback");
+#if defined(_WIN32)
+    require(closesocket(static_cast<SOCKET>(drained_pair.reader)) == 0, "async drain reader close failed");
+    require(closesocket(static_cast<SOCKET>(drained_pair.writer)) == 0, "async drain writer close failed");
+#else
+    require(close(static_cast<int>(drained_pair.reader)) == 0, "async drain reader close failed");
+    require(close(static_cast<int>(drained_pair.writer)) == 0, "async drain writer close failed");
+#endif
 }
 
 #if defined(_WIN32)

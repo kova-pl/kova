@@ -240,6 +240,13 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view targ
         target->createTargetMachine(triple, cpu, wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "",
                                     options, wasm && !shared_library ? llvm::Reloc::Static : llvm::Reloc::PIC_,
                                     std::nullopt, opt_level));
+    if (tm && triple.isAArch64() && triple.isOSDarwin() && level == llvm::OptimizationLevel::O0) {
+        // GlobalISel packs the String metadata's i8 stack arguments, while
+        // SelectionDAG widens them to i32. Functions using i128 arithmetic can
+        // fall back to SelectionDAG, corrupting strings across that call edge.
+        // Select one ABI consistently, including across independently built CGUs.
+        tm->setGlobalISel(false);
+    }
     if (!tm) error_out = "LLVM failed to create TargetMachine";
     return tm;
 }

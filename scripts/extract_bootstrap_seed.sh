@@ -3,13 +3,173 @@
 # Extracts bootstrap/stage1_seed.kir from a verified Stage-2 == Stage-3 fixed point,
 # and publishes it with its manifest after isolated Stage-0-free validation.
 
+# Recover any interrupted publication before using the active seed. A command
+# after -- runs with the publication lock held.
+seed_publication() {
+    python3 - "$@" <<'PY'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sys
+import tempfile
+
+bootstrap = Path(sys.argv[1])
+staging = bootstrap / ".seed-publication.tmp"
+journal = bootstrap / ".seed-publication"
+seed_name = "stage1_seed.kir"
+manifest_name = "SEED_MANIFEST.txt"
+names = (seed_name, manifest_name)
+restore = bootstrap / ".seed-publication.restore"
+prepared_prefix = "candidates-"
+
+
+def candidate_path(prepared, name):
+    return bootstrap / f".{name}.{prepared.name}.tmp"
+
+
+def candidate_is_staged(prepared, name):
+    try:
+        return os.path.samestat(
+            (prepared / name).lstat(), candidate_path(prepared, name).lstat()
+        )
+    except FileNotFoundError:
+        return False
+
+
+def recover():
+    if journal.exists():
+        previous = journal / "previous"
+        if not previous.is_dir():
+            raise OSError(f"older publication backups in {journal}; restore the saved files before retrying")
+        prepared = next(journal.glob(f"{prepared_prefix}*"), None)
+        for name in reversed(names):
+            if prepared is not None:
+                if candidate_is_staged(prepared, name):
+                    continue
+            elif os.path.lexists(bootstrap / f".{name}.tmp") or os.path.lexists(journal / name):
+                continue  # The candidate is still staged in an older publication.
+            backup = previous / name
+            active = bootstrap / name
+            if os.path.lexists(backup):
+                restore.unlink(missing_ok=True)
+                shutil.copy2(backup, restore, follow_symlinks=False)
+                os.replace(restore, active)
+            else:
+                active.unlink(missing_ok=True)
+        os.replace(journal, staging)
+    if staging.exists():
+        prepared = next(staging.glob(f"{prepared_prefix}*"), None)
+        for name in names:
+            if prepared is None:
+                (bootstrap / f".{name}.tmp").unlink(missing_ok=True)
+            elif candidate_is_staged(prepared, name):
+                candidate_path(prepared, name).unlink(missing_ok=True)
+        restore.unlink(missing_ok=True)
+        shutil.rmtree(staging)
+
+
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(signum, interrupt)
+
+# Lock the directory inode across recovery and publication. Each file rename
+# is atomic. Readers outside the lock can observe a mixed pair between
+# renames. After a process interruption, the next locked invocation uses the
+# journal to roll back an unfinished publication.
+lock = os.open(bootstrap, os.O_RDONLY)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    recover()
+    if sys.argv[2:3] == ["--"]:
+        os.set_inheritable(lock, True)
+        os.execvp(sys.argv[3], sys.argv[3:])
+    if len(sys.argv) > 2:
+        source, version, commit = sys.argv[2:]
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise ValueError("expected a full Git commit SHA for the seed manifest")
+        if not version or "\r" in version or "\n" in version:
+            raise ValueError("expected a single compiler version for the seed manifest")
+        try:
+            staging.mkdir(mode=0o700)
+            prepared = Path(tempfile.mkdtemp(prefix=prepared_prefix, dir=staging))
+            previous = staging / "previous"
+            previous.mkdir()
+            for name in names:
+                active = bootstrap / name
+                if os.path.lexists(active):
+                    shutil.copy2(active, previous / name, follow_symlinks=False)
+
+            candidate = prepared / seed_name
+            # Use a fresh mtime so incremental builds notice the new seed.
+            shutil.copy(source, candidate)
+            data = candidate.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            (prepared / manifest_name).write_text(
+                f"seed_file={seed_name}\n"
+                "seed_format=kir-v1\n"
+                f"compiler_version={version}\n"
+                f"base_commit={commit}\n"
+                "stage1_entry=stage1/keelc_s1.keel\n"
+                f"seed_bytes={len(data)}\n"
+                f"seed_sha256={digest}\n"
+                "llvm_major=23\n",
+                encoding="utf-8",
+            )
+            # The journal records the temporary paths through the prepared directory
+            # name. Linking creates each path exclusively in the destination directory
+            # and lets recovery identify our files even during interrupted preparation.
+            for name in names:
+                os.link(prepared / name, candidate_path(prepared, name))
+            # Both candidates and backups must be complete before the first replacement.
+            os.replace(staging, journal)
+            for name in names:
+                os.replace(candidate_path(prepared, name), bootstrap / name)
+            # Mark publication complete before deleting any backups.
+            os.replace(journal, staging)
+        except BaseException:
+            recover()
+            raise
+        try:
+            shutil.rmtree(staging)
+        except OSError as error:
+            print(f"warning: seed published, but cleanup of {staging} failed: {error}",
+                  file=sys.stderr)
+        print(digest)
+except (OSError, ValueError) as error:
+    print(f"error: seed publication failed: {error}", file=sys.stderr)
+    if journal.is_dir():
+        print(f"error: publication backups retained in {journal}", file=sys.stderr)
+    sys.exit(1)
+finally:
+    os.close(lock)
+PY
+}
+
+publish_bootstrap_seed() {
+    local root="$1" candidate="$2" version="$3" commit
+    commit="$(git -C "$root" rev-parse --verify 'HEAD^{commit}')" || return
+    seed_publication "$root/bootstrap" "$candidate" "$version" "$commit"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return
+fi
+
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 SKIP_BLIND_CMAKE="${KEEL_SKIP_BLIND_CMAKE:-0}"
+seed_publication "$ROOT_DIR/bootstrap"
 
-echo "[1/5] Running full Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point gate..."
+echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BUILD_DIR"
 
 if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.o" ]]; then
@@ -17,19 +177,10 @@ if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.o" ]]; then
     exit 1
 fi
 
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    else
-        shasum -a 256 "$1" | awk '{print $1}'
-    fi
-}
-
 echo "[2/5] Staging and checking the deterministic KIR bootstrap seed..."
 WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 STAGED_KIR="$WORK_DIR/stage1_seed.kir"
-STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
 cp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 
 # Reclaim large Stage-2 / Stage-3 binaries once stage2.kir is captured.
@@ -43,28 +194,10 @@ else
     test "$?" -eq 1
 fi
 
-KIR_SHA="$(sha256_file "$STAGED_KIR")"
-KIR_BYTES="$(wc -c < "$STAGED_KIR" | tr -d '[:space:]')"
-VERSION_LINE="$("$BUILD_DIR/keelc" --version)"
-COMPILER_VER="$(printf '%s\n' "$VERSION_LINE" | awk '{print $2}')"
-BASE_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
-
-echo "[3/5] Staging the seed manifest..."
-cat > "$STAGED_MANIFEST" <<EOF
-seed_file=stage1_seed.kir
-seed_format=kir-v1
-compiler_version=${COMPILER_VER}
-base_commit=${BASE_COMMIT}
-stage1_entry=stage1/keelc_s1.keel
-seed_bytes=${KIR_BYTES}
-seed_sha256=${KIR_SHA}
-llvm_major=23
-EOF
-
-echo "[4/5] Direct Stage-0-free blind materialization via keelc-seed-boot..."
+echo "[3/5] Direct Stage-0-free blind materialization via keelc-seed-boot..."
 export TMPDIR="$WORK_DIR"
 
-cmake --build "$BUILD_DIR" --target keelc-seed-boot
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc-seed-boot
 
 KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
     "$BUILD_DIR/keelc-seed-boot" "$STAGED_KIR" \
@@ -86,9 +219,9 @@ test "$("$WORK_DIR/keelc-rebuilt" run "$ROOT_DIR/examples/hello.keel")" = "Hello
 rm -f "$WORK_DIR/keelc-rebuilt" "$WORK_DIR/rebuilt.kir"
 
 if [[ "$SKIP_BLIND_CMAKE" == "1" ]]; then
-    echo "[5/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
+    echo "[4/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
 else
-    echo "[5/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds without keelc-bootstrap..."
+    echo "[4/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds without keelc-bootstrap..."
     BLIND_BUILD="$WORK_DIR/cmake-seed-build"
     CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
     CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -127,45 +260,7 @@ else
     test "$("$BLIND_BUILD/keelc" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
 fi
 
-# Serialize publishers and keep replacement files and backups on the same
-# filesystem as the active pair. Each rename leaves a complete file visible.
-python3 - "$ROOT_DIR/bootstrap" "$STAGED_KIR" "$STAGED_MANIFEST" <<'PY'
-import os
-from pathlib import Path
-import shutil
-import sys
-
-bootstrap, *staged = map(Path, sys.argv[1:])
-publication = bootstrap / ".seed-publication"
-publication.mkdir(mode=0o700)
-published = []
-keep_backups = False
-try:
-    for candidate in staged:
-        active = bootstrap / candidate.name
-        if os.path.lexists(active):
-            shutil.copy2(active, publication / (candidate.name + ".previous"), follow_symlinks=False)
-        shutil.copy2(candidate, publication / candidate.name)
-    for candidate in staged:
-        active = bootstrap / candidate.name
-        os.replace(publication / candidate.name, active)
-        published.append(active)
-except BaseException:
-    for active in reversed(published):
-        backup = publication / (active.name + ".previous")
-        try:
-            if os.path.lexists(backup):
-                os.replace(backup, active)
-            else:
-                active.unlink()
-        except OSError as error:
-            keep_backups = True
-            print(f"error: could not restore {active}: {error}; recovery files are in {publication}",
-                  file=sys.stderr)
-    raise
-finally:
-    if not keep_backups:
-        shutil.rmtree(publication)
-PY
-
+echo "[5/5] Publishing the verified seed and manifest..."
+COMPILER_VER="$("$BUILD_DIR/keelc" --version | awk '{print $2}')"
+KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$COMPILER_VER")"
 echo "Bootstrap seed extracted and blind-verified: $ROOT_DIR/bootstrap/stage1_seed.kir (SHA-256: $KIR_SHA)"

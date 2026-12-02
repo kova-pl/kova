@@ -2,10 +2,160 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ "${1:-}" == "--test-publication-recovery" ]]; then
+    exec python3 - "$ROOT_DIR" "$BASH" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+source_root, bash = sys.argv[1:]
+with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
+    root = Path(temp).resolve()
+    scripts = root / "scripts"
+    bootstrap = root / "bootstrap"
+    build = root / "build"
+    for directory in (scripts, bootstrap, build):
+        directory.mkdir()
+    for name in ("extract_bootstrap_seed.sh", "verify_bootstrap.sh"):
+        shutil.copy2(Path(source_root) / "scripts" / name, scripts)
+
+    seed = bootstrap / "stage1_seed.kir"
+    manifest = bootstrap / "SEED_MANIFEST.txt"
+    previous = root / "previous.kir"
+    candidate = root / "candidate.kir"
+    previous.write_bytes(b"previous seed\n")
+    candidate.write_bytes(b"candidate seed\n")
+    publish = [bash, "-c", 'source "$1"; shift; seed_publication "$@"',
+               "publish", str(scripts / "extract_bootstrap_seed.sh"), str(bootstrap)]
+    subprocess.run([*publish, str(previous), "0.0.0", "0" * 40],
+                   check=True, stdout=subprocess.DEVNULL)
+    previous_manifest = root / "previous-manifest.txt"
+    shutil.copy2(manifest, previous_manifest)
+
+    def check_rollback(extra_paths=()):
+        if seed.read_bytes() != previous.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
+            raise SystemExit("expected the previous seed and manifest after rollback")
+        if set(bootstrap.iterdir()) != {seed, manifest, *extra_paths}:
+            raise SystemExit("publication left temporary files behind")
+
+    # Inject failures at the checksum and the active file replacements.
+    (root / "sitecustomize.py").write_text("""\
+import hashlib
+import os
+from pathlib import Path
+import signal
+
+fault = os.environ["KEEL_TEST_PUBLICATION_FAULT"]
+replace = os.replace
+
+def replace_with_fault(source, target):
+    source, target = Path(source), Path(target)
+    candidate = (target.name in ("stage1_seed.kir", "SEED_MANIFEST.txt")
+                 and source.name != ".seed-publication.restore")
+    if candidate and source.parent != target.parent:
+        raise OSError("candidate is outside the target directory")
+    if candidate and target.name == "SEED_MANIFEST.txt" and fault == "rename":
+        raise OSError("injected manifest replacement failure")
+    replace(source, target)
+    if candidate and target.name == "stage1_seed.kir" and fault in ("SIGTERM", "SIGKILL"):
+        os.kill(os.getpid(), getattr(signal, fault))
+
+def fail_checksum(data):
+    raise OSError("injected checksum failure")
+
+os.replace = replace_with_fault
+if fault == "checksum":
+    hashlib.sha256 = fail_checksum
+""", encoding="utf-8")
+
+    git = root / "git"
+    git.write_text("#!/bin/sh\nexit 43\n", encoding="utf-8")
+    git.chmod(0o700)
+    test_path = f"{root}:{os.environ['PATH']}"
+    failed_git = subprocess.run(
+        [bash, "-c", 'source "$1"; shift; publish_bootstrap_seed "$@"',
+         "publish", str(scripts / "extract_bootstrap_seed.sh"), str(root), str(candidate), "0.1.0"],
+        env={**os.environ, "PATH": test_path},
+    )
+    if failed_git.returncode != 43:
+        raise SystemExit("expected Git lookup to fail before publication")
+    check_rollback()
+
+    def publish_candidate(fault=None, expected_status=0):
+        env = os.environ.copy()
+        if fault:
+            env.update(PYTHONPATH=str(root), KEEL_TEST_PUBLICATION_FAULT=fault)
+        result = subprocess.run([*publish, str(candidate), "0.1.0", "1" * 40],
+                                env=env, capture_output=True, text=True)
+        if result.returncode != expected_status:
+            raise SystemExit(f"unexpected publication status for {fault}: {result.stderr}")
+        return result.stdout.strip()
+
+    legacy_candidates = {bootstrap / f".{active.name}.tmp": active for active in (seed, manifest)}
+    for path, active in legacy_candidates.items():
+        path.symlink_to(active)
+    for fault in ("checksum", "rename"):
+        publish_candidate(fault, 1)
+        check_rollback(legacy_candidates)
+        if any(not path.is_symlink() or os.readlink(path) != str(active)
+               for path, active in legacy_candidates.items()):
+            raise SystemExit("publication modified a pre-existing candidate symlink")
+    for path in legacy_candidates:
+        path.unlink()
+
+    publish_candidate("SIGTERM", 128 + signal.SIGTERM)
+    check_rollback()
+
+    publish_candidate("SIGKILL", 128 + signal.SIGKILL)
+    if seed.read_bytes() != candidate.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
+        raise SystemExit("expected the candidate seed beside the previous manifest after SIGKILL")
+
+    # Stop at CMake after checking the files it would read during the build.
+    cmake = root / "cmake"
+    cmake.write_text("""\
+#!/bin/sh
+set -eu
+root=$(dirname "$0")
+cmp "$root/previous.kir" "$root/bootstrap/stage1_seed.kir"
+cmp "$root/previous-manifest.txt" "$root/bootstrap/SEED_MANIFEST.txt"
+exit 42
+""", encoding="utf-8")
+    cmake.chmod(0o700)
+    verification = subprocess.run([bash, str(scripts / "verify_bootstrap.sh"), str(build)],
+                                  env={**os.environ, "PATH": test_path})
+    if verification.returncode != 42:
+        raise SystemExit("verification did not restore the previous seed pair before CMake")
+    check_rollback()
+
+    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    if publish_candidate() != digest or seed.read_bytes() != candidate.read_bytes():
+        raise SystemExit("retry did not publish the candidate seed")
+    fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines())
+    if (fields["seed_sha256"], fields["seed_bytes"], fields["base_commit"]) != (
+        digest, str(candidate.stat().st_size), "1" * 40
+    ):
+        raise SystemExit("retry published incorrect seed metadata")
+    if set(bootstrap.iterdir()) != {seed, manifest}:
+        raise SystemExit("successful publication left temporary files behind")
+    print("Bootstrap publication verified with stale symlinks, metadata failures, failed rename, SIGTERM, and SIGKILL")
+PY
+fi
+
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
+source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
+
+# Bash holds this lock across CMake and both self-builds.
+exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
 echo "[1/5] Build public keelc (Stage-1)"
-cmake --build "$BUILD_DIR" --target keelc
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc
 cmp "$BUILD_DIR/keelc" "$BUILD_DIR/keelc-stage1"
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
@@ -37,25 +187,29 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 '
 test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
 
-echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
-# Mach-O link signatures include the output basename.
+# Mach-O signatures include the executable basename, and Debug maps record
+# the absolute object path. Link both stages through the same paths and leave
+# the final object at the linked path for the debugger.
 link_output="$WORK_DIR/keelc"
-(cd "$ROOT_DIR" && "$BUILD_DIR/keelc" build "$source" \
-    -o "$link_output" \
-    --emit-kir="$BUILD_DIR/stage2.kir" \
-    --keep-obj="$BUILD_DIR/stage2.o" \
-    "$OPT_FLAG" \
-    --self-link)
-mv -f -- "$link_output" "$BUILD_DIR/keelc-stage2"
+link_object="$BUILD_DIR/stage3.o"
+build_stage() {
+    local compiler="$1" stage="$2"
+    (cd "$ROOT_DIR" && "$compiler" build "$source" \
+        -o "$link_output" \
+        --emit-kir="$WORK_DIR/bootstrap.kir" \
+        --keep-obj="$link_object" \
+        "$OPT_FLAG" \
+        --self-link)
+    mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
+    mv -f -- "$link_output" "$BUILD_DIR/keelc-$stage"
+}
+
+echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
+build_stage "$BUILD_DIR/keelc" stage2
+mv -f -- "$link_object" "$BUILD_DIR/stage2.o"
 
 echo "[4/5] keelc-stage2 -> keelc-stage3"
-(cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" build "$source" \
-    -o "$link_output" \
-    --emit-kir="$BUILD_DIR/stage3.kir" \
-    --keep-obj="$BUILD_DIR/stage3.o" \
-    "$OPT_FLAG" \
-    --self-link)
-mv -f -- "$link_output" "$BUILD_DIR/keelc-stage3"
+build_stage "$BUILD_DIR/keelc-stage2" stage3
 test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"

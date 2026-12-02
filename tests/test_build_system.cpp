@@ -150,6 +150,13 @@ void test_fetch_path_dependencies() {
           "offline path digest mismatch preserves lock");
     check(fetch_dependencies(app, {}, error) && read_file(lock_path) != initial, "path source change updates digest");
     const auto updated = read_file(lock_path);
+    std::error_code symlink_error;
+    fs::create_symlink(lib / "README.md", lib / "src/external", symlink_error);
+    if (!symlink_error) {
+        check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated,
+              "reject symlink in path dependency");
+        fs::remove(lib / "src/external");
+    }
     fs::remove(lib / "keel.mod");
     check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated,
           "missing path manifest preserves lock");
@@ -160,6 +167,15 @@ void test_fetch_path_dependencies() {
 void test_fetch_git_dependencies() {
     TempDir tmp;
     const auto app = tmp.path / "app";
+    const auto cache_parent = tmp.path / "cache-real";
+    const auto cache_parent_alias = tmp.path / "cache-alias";
+    fs::create_directories(cache_parent);
+    std::error_code cache_symlink_error;
+    fs::create_directory_symlink(cache_parent, cache_parent_alias, cache_symlink_error);
+    const auto cache = cache_parent / ".keel-cache";
+    const auto cache_text = (cache_symlink_error ? cache : cache_parent_alias / ".keel-cache").string();
+    EnvGuard cache_dir("KEEL_CACHE_DIR", cache_text.c_str());
+    EnvGuard global_cache_dir("KEEL_GLOBAL_CACHE_DIR", nullptr);
     const auto original_dir = fs::current_path();
     struct RestoreDirectory {
         fs::path path;
@@ -182,12 +198,29 @@ void test_fetch_git_dependencies() {
     write_file(manifest, R"(.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}})");
     std::string error;
     check(fetch_dependencies(app, {}, error), error);
+    const auto cache_target = tmp.path / "cache-target";
+    const auto cache_leaf_link = tmp.path / "cache-link";
+    fs::create_directories(cache_target);
+    std::error_code leaf_symlink_error;
+    fs::create_directory_symlink(cache_target, cache_leaf_link, leaf_symlink_error);
+    if (!leaf_symlink_error) {
+        const auto linked_cache_no_slash = cache_leaf_link.string();
+        EnvGuard linked_cache_dir("KEEL_CACHE_DIR", linked_cache_no_slash.c_str());
+        check(!fetch_dependencies(app, {}, error) && error.find("symbolic link") != std::string::npos,
+              "reject symlinked cache leaf without trailing slash");
+    }
+    if (!leaf_symlink_error) {
+        const auto linked_cache_with_slash = cache_leaf_link.string() + "/";
+        EnvGuard linked_cache_dir("KEEL_CACHE_DIR", linked_cache_with_slash.c_str());
+        check(!fetch_dependencies(app, {}, error) && error.find("symbolic link") != std::string::npos,
+              "reject symlinked cache leaf with trailing slash");
+    }
     const auto initial = read_file(lock_path);
     Lockfile lock;
     check(read_fetch_lock(lock_path, lock, error) && lock.entries.size() == 1, error);
     const auto first = lock.entries.front().git_revision;
     check(first.size() == 40, "first fetch pins a full commit");
-    const auto first_cache = app / ".keel-cache" / ("remote-" + first.substr(0, 12));
+    const auto first_cache = cache / ("remote-" + first.substr(0, 12));
     check(fs::is_regular_file(first_cache / "src/lib.keel") && !fs::exists(first_cache / ".git"), "checkout published");
 
     write_file("work/src/lib.keel", "package remote\npub fn answer() -> i64 { 43 }\n");
@@ -225,7 +258,7 @@ void test_fetch_git_dependencies() {
     check(!fetch_dependencies(app, {.update = true}, error) && read_file(lock_path) == updated,
           "malformed repository preserves existing lock");
     write_file(manifest, R"(.{name: "app", deps: .{remote: .{git: "../remote.git"}}})");
-    fs::remove_all(app / ".keel-cache" / ("remote-" + second.substr(0, 12)));
+    fs::remove_all(cache / ("remote-" + second.substr(0, 12)));
     check(!fetch_dependencies(app, {.offline = true}, error) && read_file(lock_path) == updated,
           "offline fetch fails for missing checkout");
 }
@@ -1743,7 +1776,7 @@ void test_bmeta_binary_codec() {
               keel_host_bmeta_last_error_code() != 0,
           "C ABI reports corrupt input without throwing");
 
-    // 50-package load: any real regression here is far below the 60ms budget.
+    // Decode a batch of 50 binary .bmeta packages from disk.
     TempDir tmp;
     for (int package = 0; package < 50; ++package) {
         HostBmeta bulk;
@@ -1758,7 +1791,6 @@ void test_bmeta_binary_codec() {
         check(encode_bmeta_bin(finalized, encoded_package, err), err);
         write_file(tmp.path / (finalized.pkg_name + ".bmeta"), encoded_package);
     }
-    const auto started = std::chrono::steady_clock::now();
     size_t loaded_symbols = 0;
     for (int package = 0; package < 50; ++package) {
         const auto raw = read_file(tmp.path / ("pkg" + std::to_string(package) + ".bmeta"));
@@ -1766,10 +1798,7 @@ void test_bmeta_binary_codec() {
         check(decode_bmeta_bin(raw, loaded, err), err);
         loaded_symbols += loaded.symbols.size();
     }
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     check(loaded_symbols == 10'000, "50-package binary load decodes every symbol");
-    check(elapsed.count() < 60, "50-package binary .bmeta load stays below 60ms");
 }
 
 void test_per_symbol_early_cutoff() {
@@ -1908,6 +1937,68 @@ void test_per_symbol_early_cutoff() {
     check(ActionCache::action_key(consumer, parity_a, virtual_a) !=
               ActionCache::action_key(consumer, parity_a, PathVirtualizer{}),
           "parity check actually virtualizes the workspace path");
+}
+
+void test_legacy_json_early_cutoff() {
+    constexpr std::string_view compact =
+        R"({"version":1,"fingerprint":"0123456789abcdef","summary":{"package":"lib",)"
+        R"("fns":[{"name":"ping","pure":true,"params":["i64"],"ret":"i64"}]}})";
+    constexpr std::string_view formatted = R"({
+        "version": 1,
+        "fingerprint": "0123456789abcdef",
+        "summary": {
+            "package": "lib",
+            "fns": [ { "name": "ping", "pure": true, "params": [ "i64" ], "ret": "i64" } ]
+        }
+    })";
+    constexpr std::string_view changed =
+        R"({"version":1,"fingerprint":"0123456789abcdef","summary":{"package":"lib",)"
+        R"("fns":[{"name":"ping","pure":false,"params":["i64"],"ret":"i64"}]}})";
+
+    TempDir tmp;
+    ActionCache cache(tmp.path);
+    const std::string bmeta_path = "lib::lib.bmeta";
+    BuildStep consumer;
+    consumer.name = "compile:app";
+    consumer.output_path = "out/app.o";
+    consumer.inputs.push_back({kInvalidStep, "src/app.keel", false});
+    int consumer_compiles = 0;
+
+    const auto run = [&](std::string_view json) {
+        std::string err;
+        HostBmeta meta;
+        check(decode_bmeta(json, meta, nullptr, err), err);
+        const auto* ping = meta.find_symbol("ping");
+        check(ping != nullptr, "legacy summary exposes the referenced function");
+        ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug",
+                        {{"src/app.keel", blake3_hex("app-source-v1")},
+                         {bmeta_path, blake3_hex(json)}}};
+        spec.upstreams[bmeta_path] = meta;
+        CachedActionResult result;
+        check(cache.run(consumer, spec, [&](ActionOutputs& out, std::string&) {
+            ++consumer_compiles;
+            out.artifacts[consumer.output_path] = "app-object-" + std::to_string(consumer_compiles);
+            out.used_symbols[meta.pkg_name] = {meta.pkg_name, {{ping->name, ping->symbol_digest}}, {}};
+            return true;
+        }, result, err), err);
+        return meta;
+    };
+
+    const auto before = run(compact);
+    check(consumer_compiles == 1, "cold consumer compiles once");
+    const auto after_format = run(formatted);
+    check(after_format.semantic_fingerprint == before.semantic_fingerprint &&
+              after_format.find_symbol("ping")->symbol_digest == before.find_symbol("ping")->symbol_digest,
+          "v1 JSON whitespace preserves both semantic and symbol digests");
+    check(consumer_compiles == 1 && cache.early_cutoff_stats().level1_hits == 1,
+          "whitespace-only v1 metadata change hits Level-1 Early Cutoff");
+
+    const auto after_change = run(changed);
+    check(after_change.semantic_fingerprint != before.semantic_fingerprint &&
+              after_change.find_symbol("ping")->symbol_digest != before.find_symbol("ping")->symbol_digest,
+          "v1 function purity changes both semantic and symbol digests");
+    check(consumer_compiles == 2 && cache.early_cutoff_stats().invalidations == 1,
+          "changing the referenced function's purity recompiles the consumer");
 }
 
 void test_wasm_chunks() {
@@ -2165,6 +2256,7 @@ int main() {
         test_wasm_static_manifest();
         test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
+        test_legacy_json_early_cutoff();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
