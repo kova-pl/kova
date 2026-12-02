@@ -79,17 +79,41 @@ static void test_growth_and_lifetime() {
 }
 
 static void test_budget() {
-    for (int repeat = 0; repeat < 32; ++repeat) {
-        auto* mgr = keel_chunk_mgr_create(2 * KEEL_CHUNK_SIZE);
-        check(mgr, "create a manager with two chunks of budget");
-        keel_mem_set_obs_mode(KEEL_MEM_CENSUS);
-        for (unsigned i = 0; i < 2; ++i) {
-            check(keel_chunk_mgr_alloc(mgr, 60 * 1024).ptr &&
-                      keel_chunk_mgr_alloc(mgr, 4032).ptr, "jitter cannot charge an extra logical header");
+    constexpr size_t budget_chunks = 16;
+    constexpr int64_t budget_bytes = budget_chunks * KEEL_CHUNK_SIZE;
+    for (auto mode : {KEEL_MEM_CENSUS, KEEL_MEM_SAFE_RECLAIM}) {
+        keel_mem_set_obs_mode(mode);
+        bool saw_spill = false;
+        for (int repeat = 0; repeat < 32; ++repeat) {
+            auto* mgr = keel_chunk_mgr_create(budget_bytes);
+            check(mgr, "create a manager with an exact chunk budget");
+            size_t chunks_held = 1;
+            auto* last_chunk = mgr->chunk;
+            keel_managed_ref_t spill{};
+            for (size_t i = 0; i < budget_chunks; ++i) {
+                auto large = keel_chunk_mgr_alloc(mgr, 60 * 1024);
+                auto small = keel_chunk_mgr_alloc(mgr, 4032);
+                check(large.ptr && small.ptr, "jitter cannot charge an extra logical header");
+                auto* large_chunk = keel_chunk_from_ptr(large.ptr);
+                auto* small_chunk = keel_chunk_from_ptr(small.ptr);
+                chunks_held += large_chunk != last_chunk;
+                chunks_held += small_chunk != large_chunk;
+                if (small_chunk != large_chunk) spill = small;
+                last_chunk = small_chunk;
+            }
+            check(keel_chunk_mgr_stats(mgr).used_bytes == budget_bytes &&
+                      !keel_chunk_mgr_alloc(mgr, 64).ptr, "jitter respects exact exhaustion");
+            check(chunks_held <= budget_chunks + 1,
+                  "jitter holds at most one chunk beyond the logical budget");
+            if (spill.ptr) {
+                keel_chunk_birth_t birth{};
+                check(keel_mem_chunk_birth(spill, &birth) && birth.origin_mgr_id == mgr->mgr_id &&
+                          birth.pc_stack_id && birth.start_offset == 0, "a physical spill records a birth without jitter");
+                saw_spill = true;
+            }
+            keel_chunk_mgr_dispose(mgr);
         }
-        check(keel_chunk_mgr_stats(mgr).used_bytes == 2 * KEEL_CHUNK_SIZE &&
-                  !keel_chunk_mgr_alloc(mgr, 64).ptr, "jitter respects exact exhaustion");
-        keel_chunk_mgr_dispose(mgr);
+        check(saw_spill, "exercise a physical spill within a logical chunk");
     }
 
     auto exercise = [](keel_mem_obs_mode_t mode, int64_t budget) {

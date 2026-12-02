@@ -1208,13 +1208,16 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
     bind_arena_chunk(mgr, entry, shared);
     start = ARENA_START + (int64_t)phase;
     if (keel_rt_atomic_load(&arena_obs_mode, memory_order_relaxed) != KEEL_MEM_OBS_OFF) {
-        /* Keep the requested alignment and avoid rounding a large allocation
-         * into an extra page just to make room for observation. */
-        size_t slack = block - (size_t)start - (size_t)aligned;
-        size_t limit = slack < KEEL_MEM_MAX_START_OFFSET ? slack : KEEL_MEM_MAX_START_OFFSET;
-        uint64_t sample = arena_mix((uintptr_t)entry->base ^ mgr->public.generation);
-        uint16_t offset = (uint16_t)((sample % (limit / ARENA_ALIGNMENT + 1)) * ARENA_ALIGNMENT);
-        start += offset;
+        uint16_t offset = 0;
+        /* A spill already carries the displacement of its logical chunk.
+         * Only jitter logical growth, within the existing physical capacity. */
+        if (logical_growth) {
+            size_t slack = block - (size_t)start - (size_t)aligned;
+            size_t limit = slack < KEEL_MEM_MAX_START_OFFSET ? slack : KEEL_MEM_MAX_START_OFFSET;
+            uint64_t sample = arena_mix((uintptr_t)entry->base ^ mgr->public.generation);
+            offset = (uint16_t)((sample % (limit / ARENA_ALIGNMENT + 1)) * ARENA_ALIGNMENT);
+            start += offset;
+        }
 
 #if defined(_WIN32)
         uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
