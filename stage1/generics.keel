@@ -378,6 +378,8 @@ fn check_generic_definition_call(st: CompilerState, parameters: i64, locals: Vec
 
 fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, impl_type: i64, end: i64) {
     let locals = Vec[GenericBodyBinding].new()
+    let pending_locals = Vec[GenericBodyBinding].new()
+    let local_starts = ivec_new()
     let positions = ivec_get(signature, 1)
     let types = ivec_get(signature, 4)
     let mut i = 0
@@ -394,6 +396,13 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
     while i < end {
         let kind = ivec_get(st.tok_kinds, i)
         let name = token_text(st, i)
+        let mut local = 0
+        while local < ivec_len(local_starts) {
+            if ivec_get(local_starts, local) == i {
+                locals.push(pending_locals.index_get(local))
+            }
+            local += 1
+        }
         if kind == TOK_LBRACE {
             depth += 1
         } else if kind == TOK_RBRACE {
@@ -415,7 +424,15 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                         type_pos = generic_definition_receiver(st, locals, source, start)
                     }
                 }
-                locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos, depth: depth })
+                // Match normalization: the new value is not in scope in its
+                // initializer, and conditional bindings belong to their body.
+                let head = token_text(st, i - 1)
+                let conditional = head == "if" || head == "while"
+                let activation = if conditional { parameter_binding_body(st, signature, locals, binding, end) }
+                    else { parameter_local_end(st, signature, locals, binding, end) }
+                let _start = ivec_push(local_starts, activation)
+                pending_locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos,
+                    depth: if conditional { depth + 1 } else { depth } })
             }
         } else if kind == TOK_DOT || kind == PARAMETER_VALUE_DOT || kind == TOK_COLON_COLON {
             let receiver = generic_definition_receiver(st, locals, i - 1, start)
