@@ -20,193 +20,6 @@ option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
 
-set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir" CACHE FILEPATH
-    "Path to the Stage-1 KIR bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
-
-if(KEELC_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
-    message(FATAL_ERROR "Specify at most one of KEELC_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
-endif()
-
-if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTRAP)
-    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
-endif()
-
-# Stage-1 compiler bootstrap
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
-list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
-file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
-# A removed source drops out of DEPENDS, so track changes to the list itself.
-set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
-list(JOIN _keel_std_sources "\n" _keel_std_source_list)
-file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
-set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
-set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
-if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    if(NOT KEELC_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
-       OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KEELC_BOOTSTRAP and an existing response file")
-    endif()
-    set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-endif()
-set(_keel_bootstrap_exclude_from_all "")
-set(_keel_stage1_bootstrap_env
-    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
-set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
-set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
-
-if(KEELC_BOOTSTRAP)
-    if(NOT EXISTS "${KEELC_BOOTSTRAP}")
-        message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
-    endif()
-    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
-    set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
-    if(KEELC_BOOTSTRAP MATCHES "\\.py$")
-        list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
-    endif()
-    set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
-    # The C++ seed adds keel_backend_libs.rsp automatically when it sees the
-    # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
-    # explicit equivalent so its output links the host driver symbols.
-    set(_keel_stage1_bootstrap_flags --self-link)
-    message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
-elseif(KEEL_BOOTSTRAP_FROM_SEED)
-    if(NOT EXISTS "${KEEL_BOOTSTRAP_SEED}")
-        message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
-    endif()
-    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
-    set(_keel_stage1_bootstrap_command "${_keel_seed_exe}")
-    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}")
-    set(_keel_stage1_bootstrap_flags --self-link)
-    message(STATUS "Bootstrapping Stage-1 from KIR seed: ${KEEL_BOOTSTRAP_SEED}")
-else()
-    set(_keel_stage1_bootstrap_command "$<TARGET_FILE:keelc-bootstrap>")
-    set(_keel_stage1_bootstrap_dep keelc-bootstrap)
-    set(_keel_stage1_bootstrap_flags "")
-endif()
-
-set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
-set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
-
-if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
-    add_custom_command(
-        OUTPUT "${_keel_backend_rsp}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
-                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
-        DEPENDS keelc-seed-boot scripts/gen_backend_rsp.py
-        VERBATIM
-        COMMENT "Extracting linker inputs from keelc-seed-boot"
-    )
-endif()
-
-if(KEEL_BOOTSTRAP_FROM_SEED)
-    # The frozen pre-BC-04 seed cannot parse explicit conversions. Build one
-    # private compiler from a compatibility copy, then compile the real sources
-    # with its current parser. Never downgrade conversions in the source tree.
-    file(STRINGS "${KEEL_BOOTSTRAP_SEED}" _keel_seed_numeric_parser
-        REGEX "^FN parse_numeric_conversion ")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KEEL_BOOTSTRAP_SEED}")
-    if(NOT _keel_seed_numeric_parser)
-        set(_keel_bc04_compat_root "${CMAKE_CURRENT_BINARY_DIR}/bc04-bootstrap")
-        foreach(_source IN LISTS _keel_stage1_sources)
-            file(RELATIVE_PATH _relative "${CMAKE_CURRENT_SOURCE_DIR}" "${_source}")
-            if(NOT _relative STREQUAL "stage1/state.keel")
-                configure_file("${_source}" "${_keel_bc04_compat_root}/${_relative}" COPYONLY)
-            endif()
-        endforeach()
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel")
-        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel" _keel_compat_state)
-        string(REGEX REPLACE "([A-Za-z_][A-Za-z_0-9]*)\\.bitcast\\[(u64|i64)\\]\\(\\)"
-            "(\\1 as \\2)" _keel_compat_state "${_keel_compat_state}")
-        string(REPLACE ").bitcast[i64]()" ") as i64"
-            _keel_compat_state "${_keel_compat_state}")
-        set(_keel_compat_state_file "${_keel_bc04_compat_root}/stage1/state.keel")
-        set(_keel_previous_compat_state "")
-        if(EXISTS "${_keel_compat_state_file}")
-            file(READ "${_keel_compat_state_file}" _keel_previous_compat_state)
-        endif()
-        if(NOT _keel_compat_state STREQUAL _keel_previous_compat_state)
-            file(WRITE "${_keel_compat_state_file}" "${_keel_compat_state}")
-        endif()
-        set(_keel_bc04_compat_exe "${_keel_bc04_compat_root}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
-        add_custom_command(
-            OUTPUT "${_keel_bc04_compat_exe}"
-            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_keel_bc04_compat_root}/std"
-            COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                    "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_bc04_compat_root}/std"
-            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_seed_exe}"
-                    build "${_keel_bc04_compat_root}/stage1/keelc_s1.keel"
-                    -o "${_keel_bc04_compat_exe}" --self-link
-                    "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            DEPENDS ${_keel_bootstrap_source_deps} "${_keel_compat_state_file}"
-                    "${_keel_seed_exe}" "${_keel_backend_rsp}"
-            VERBATIM
-            COMMENT "Bridging the pre-BC-04 seed to explicit numeric conversions"
-        )
-        set(_keel_stage1_bootstrap_command "${_keel_bc04_compat_exe}")
-        set(_keel_stage1_bootstrap_dep "${_keel_bc04_compat_exe}")
-    endif()
-    add_custom_command(
-        OUTPUT "${_keel_seed_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
-                "$<TARGET_FILE:keelc-seed-boot>"
-                "${KEEL_BOOTSTRAP_SEED}"
-                "${_keel_seed_exe}"
-                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
-        VERBATIM
-        COMMENT "Materializing Stage-1 seed compiler from bootstrap/stage1_seed.kir"
-    )
-    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc from Stage-1 KIR seed")
-else()
-    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc")
-endif()
-add_custom_command(
-    OUTPUT "${_keel_stage1_exe}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
-    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage1_bootstrap_command}
-            build "stage1/keelc_s1.keel"
-            -o "${_keel_stage1_exe}"
-            ${_keel_stage1_bootstrap_flags}
-            # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
-            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-    VERBATIM
-    COMMENT "${_keel_stage1_bootstrap_message}"
-)
-# Keep the tracked output in a subdirectory so the Ninja phony target can
-# share the public executable's basename. Recreate either public copy on demand.
-if(UNIX)
-    add_custom_target(keelc ALL
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
-                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}"
-        BYPRODUCTS "${_keel_stage1_alias}"
-        DEPENDS "${_keel_stage1_exe}"
-        VERBATIM
-    )
-else()
-    add_custom_target(keelc ALL
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
-        BYPRODUCTS "${_keel_stage1_alias}"
-        DEPENDS "${_keel_stage1_exe}"
-        VERBATIM
-    )
-endif()
-install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
-
-# The prebuilt compiler and response file provide the inputs for the same
-# Stage-1 rules above without configuring the native toolchain.
-if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    return()
-endif()
-
 get_property(_keel_llvm_targets_help CACHE KEEL_LLVM_TARGETS PROPERTY HELPSTRING)
 if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
     # Drop the release helper's cache entry left by older configurations.
@@ -214,7 +27,7 @@ if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
     unset(_keel_llvm_targets_help)
 endif()
 
-if(KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     get_property(_keel_llvm_targets_type CACHE KEEL_LLVM_TARGETS PROPERTY TYPE)
     set(_keel_llvm_targets_value "$CACHE{KEEL_LLVM_TARGETS}")
     include(cmake/llvm_release/targets.cmake)
@@ -233,6 +46,20 @@ if(KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     _keel_restore_llvm_targets_cache()
     cmake_language(DEFER CALL _keel_restore_llvm_targets_cache)
 endif()
+
+set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir" CACHE FILEPATH
+    "Path to the Stage-1 KIR bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
+
+if(KEELC_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
+    message(FATAL_ERROR "Specify at most one of KEELC_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
+endif()
+
+if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTRAP)
+    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
+endif()
+
+# A prebuilt backend provides the native inputs for the Stage-1 rules below.
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -804,17 +631,195 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
-if(KEEL_LEGACY_STAGE0)
+endif()
+
+# Stage-1 compiler bootstrap
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
+list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
+file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+# A removed source drops out of DEPENDS, so track changes to the list itself.
+set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
+list(JOIN _keel_std_sources "\n" _keel_std_source_list)
+file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
+set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
+if(KEEL_BOOTSTRAP_BACKEND_RSP)
+    if(NOT KEELC_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
+       OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KEELC_BOOTSTRAP and an existing response file")
+    endif()
+    set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+endif()
+set(_keel_bootstrap_exclude_from_all "")
+set(_keel_stage1_bootstrap_env
+    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
+set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
+set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
+
+if(KEELC_BOOTSTRAP)
+    if(NOT EXISTS "${KEELC_BOOTSTRAP}")
+        message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
+    endif()
+    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
+    set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
+    if(KEELC_BOOTSTRAP MATCHES "\\.py$")
+        list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
+    endif()
+    set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
+    # The C++ seed adds keel_backend_libs.rsp automatically when it sees the
+    # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
+    # explicit equivalent so its output links the host driver symbols.
+    set(_keel_stage1_bootstrap_flags --self-link)
+    message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
+elseif(KEEL_BOOTSTRAP_FROM_SEED)
+    if(NOT EXISTS "${KEEL_BOOTSTRAP_SEED}")
+        message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
+    endif()
+    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
+    set(_keel_stage1_bootstrap_command "${_keel_seed_exe}")
+    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}")
+    set(_keel_stage1_bootstrap_flags --self-link)
+    message(STATUS "Bootstrapping Stage-1 from KIR seed: ${KEEL_BOOTSTRAP_SEED}")
+else()
+    set(_keel_stage1_bootstrap_command "$<TARGET_FILE:keelc-bootstrap>")
+    set(_keel_stage1_bootstrap_dep keelc-bootstrap)
+    set(_keel_stage1_bootstrap_flags "")
+endif()
+
+if(KEEL_LEGACY_STAGE0 AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-bootstrap ${_keel_bootstrap_exclude_from_all} src/main.cpp)
     target_link_libraries(keelc-bootstrap PRIVATE keel_driver)
     keel_enable_warnings(keelc-bootstrap)
     keel_apply_rpath(keelc-bootstrap)
 endif()
 
-add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
-keel_enable_warnings(keelc-seed-boot)
-keel_apply_rpath(keelc-seed-boot)
+set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
+set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
+
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
+    target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
+    keel_enable_warnings(keelc-seed-boot)
+    keel_apply_rpath(keelc-seed-boot)
+
+    add_custom_command(
+        OUTPUT "${_keel_backend_rsp}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
+                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
+        DEPENDS keelc-seed-boot scripts/gen_backend_rsp.py
+        VERBATIM
+        COMMENT "Extracting linker inputs from keelc-seed-boot"
+    )
+endif()
+
+if(KEEL_BOOTSTRAP_FROM_SEED)
+    # The frozen pre-BC-04 seed cannot parse explicit conversions. Build one
+    # private compiler from a compatibility copy, then compile the real sources
+    # with its current parser. Never downgrade conversions in the source tree.
+    file(STRINGS "${KEEL_BOOTSTRAP_SEED}" _keel_seed_numeric_parser
+        REGEX "^FN parse_numeric_conversion ")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KEEL_BOOTSTRAP_SEED}")
+    if(NOT _keel_seed_numeric_parser)
+        set(_keel_bc04_compat_root "${CMAKE_CURRENT_BINARY_DIR}/bc04-bootstrap")
+        foreach(_source IN LISTS _keel_stage1_sources)
+            file(RELATIVE_PATH _relative "${CMAKE_CURRENT_SOURCE_DIR}" "${_source}")
+            if(NOT _relative STREQUAL "stage1/state.keel")
+                configure_file("${_source}" "${_keel_bc04_compat_root}/${_relative}" COPYONLY)
+            endif()
+        endforeach()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/stage1/state.keel" _keel_compat_state)
+        string(REGEX REPLACE "([A-Za-z_][A-Za-z_0-9]*)\\.bitcast\\[(u64|i64)\\]\\(\\)"
+            "(\\1 as \\2)" _keel_compat_state "${_keel_compat_state}")
+        string(REPLACE ").bitcast[i64]()" ") as i64"
+            _keel_compat_state "${_keel_compat_state}")
+        set(_keel_compat_state_file "${_keel_bc04_compat_root}/stage1/state.keel")
+        set(_keel_previous_compat_state "")
+        if(EXISTS "${_keel_compat_state_file}")
+            file(READ "${_keel_compat_state_file}" _keel_previous_compat_state)
+        endif()
+        if(NOT _keel_compat_state STREQUAL _keel_previous_compat_state)
+            file(WRITE "${_keel_compat_state_file}" "${_keel_compat_state}")
+        endif()
+        set(_keel_bc04_compat_exe "${_keel_bc04_compat_root}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+        add_custom_command(
+            OUTPUT "${_keel_bc04_compat_exe}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_keel_bc04_compat_root}/std"
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_bc04_compat_root}/std"
+            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_seed_exe}"
+                    build "${_keel_bc04_compat_root}/stage1/keelc_s1.keel"
+                    -o "${_keel_bc04_compat_exe}" --self-link
+                    "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            DEPENDS ${_keel_bootstrap_source_deps} "${_keel_compat_state_file}"
+                    "${_keel_seed_exe}" "${_keel_backend_rsp}"
+            VERBATIM
+            COMMENT "Bridging the pre-BC-04 seed to explicit numeric conversions"
+        )
+        set(_keel_stage1_bootstrap_command "${_keel_bc04_compat_exe}")
+        set(_keel_stage1_bootstrap_dep "${_keel_bc04_compat_exe}")
+    endif()
+    add_custom_command(
+        OUTPUT "${_keel_seed_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+                "$<TARGET_FILE:keelc-seed-boot>"
+                "${KEEL_BOOTSTRAP_SEED}"
+                "${_keel_seed_exe}"
+                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+        VERBATIM
+        COMMENT "Materializing Stage-1 seed compiler from bootstrap/stage1_seed.kir"
+    )
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc from Stage-1 KIR seed")
+else()
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc")
+endif()
+add_custom_command(
+    OUTPUT "${_keel_stage1_exe}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
+    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage1_bootstrap_command}
+            build "stage1/keelc_s1.keel"
+            -o "${_keel_stage1_exe}"
+            ${_keel_stage1_bootstrap_flags}
+            # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
+            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+    VERBATIM
+    COMMENT "${_keel_stage1_bootstrap_message}"
+)
+# Keep the tracked output in a subdirectory so the Ninja phony target can
+# share the public executable's basename. Recreate either public copy on demand.
+if(UNIX)
+    add_custom_target(keelc ALL
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
+                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}"
+        BYPRODUCTS "${_keel_stage1_alias}"
+        DEPENDS "${_keel_stage1_exe}"
+        VERBATIM
+    )
+else()
+    add_custom_target(keelc ALL
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
+        BYPRODUCTS "${_keel_stage1_alias}"
+        DEPENDS "${_keel_stage1_exe}"
+        VERBATIM
+    )
+endif()
+install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+
+# The prebuilt compiler and response file provide the inputs for the same
+# Stage-1 rules above without configuring the native toolchain.
+if(KEEL_BOOTSTRAP_BACKEND_RSP)
+    return()
+endif()
 
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
