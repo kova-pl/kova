@@ -189,6 +189,44 @@ fn decl_conditional_shadow[T: DeclFactory](local: DeclLocal) -> i64 {
     return T.make()
 }
 
+// Isolate signature normalization and subject parsing from the separate
+// generic-definition checker, which cannot resolve these inferred bindings.
+fn decl_subject_access(body: String) {
+    let source = "trait Factory { fn make() -> i64 } struct DeclLocal { value: i64 } impl DeclLocal { fn read(self) -> i64 { return self.value } } impl Factory for DeclLocal { fn make() -> i64 { return 42 } } " + body
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.check_only, 1)
+    lex_source(st, source, "decl-subject.keel")
+    collect_aggregate_names(st, 0)
+    collect_trait_signatures(st, 0, true)
+    collect_trait_signatures(st, 0, false)
+    collect_signatures(st, 0, ivec_new())
+    assert_msg(error_count(st) == 0, body)
+    let mut i = 0
+    while i + 2 < ivec_len(st.tok_kinds) {
+        if token_text(st, i) == "T" && token_text(st, i + 2) == "read" {
+            assert_eq(ivec_get(st.tok_kinds, i + 1), 46)
+        }
+        if token_text(st, i) == "T" && token_text(st, i + 2) == "make" {
+            assert_eq(ivec_get(st.tok_kinds, i + 1), 266)
+        }
+        i += 1
+    }
+    i = 0
+    while error_count(st) == 0 && i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    assert_msg(error_count(st) == 0, body)
+}
+
+fn decl_conditional_subjects() {
+    decl_subject_access("fn f[T: Factory](DeclLocal: DeclLocal) -> i64 { while let T = DeclLocal { let value = T.read(); break } let made = T.make(); if let T = DeclLocal { return T.read() } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let DeclLocal = local; while let T = DeclLocal { let value = T.read(); break } let made = T.make(); if let T = DeclLocal { return T.read() } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("impl DeclLocal { fn f[T: Factory](self) -> i64 { while let T = Self { value: 9 } { let value = T.read(); break } let made = T.make(); if let T = Self { value: 9 } { return T.read() } return 0 } } fn probe(local: DeclLocal) -> i64 { return local.f[DeclLocal]() }")
+    decl_subject_access("impl DeclLocal { fn f[T: Factory](self, Self: DeclLocal) -> i64 { while let T = Self { let value = T.read(); break } let made = T.make(); if let T = Self { return T.read() } return 0 } } fn probe(local: DeclLocal) -> i64 { return local.f[DeclLocal](local) }")
+}
+
 fn decl_associated() {
     assert_eq(decl_const_value[4](), 4)
     assert_eq(decl_closed_shadow[DeclBox[i64]](), 42)
@@ -349,6 +387,7 @@ fn main() {
     decl_strings()
     decl_hir_concat()
     decl_associated()
+    decl_conditional_subjects()
     decl_discovery()
     decl_annotation_layout()
     decl_layout_snapshot_compatibility()
