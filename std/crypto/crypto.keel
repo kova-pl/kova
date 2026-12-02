@@ -119,7 +119,7 @@ fn read_hash_block(mut cursor: ByteReader, size: i64, little: bool) -> ReadHashB
     while i < size {
         let index = i / 4
         let in_word = if little { i % 4 } else { 3 - i % 4 }
-        let byte = builtin.to[u32](cursor.byte() orelse 0)
+        let byte = builtin.to[u32](cursor.byte() ?? 0)
         let word = words.word(index) | (byte << builtin.truncate[u32](in_word * 8))
         words = words.replace(index, word)
         cursor = cursor.advance()
@@ -253,7 +253,7 @@ fn sha256_compress(state: HashWords, mut schedule: HashBlock) -> HashWords {
 
 fn sha256_finish(mut state: HashWords, mut cursor: ByteReader, prefix_bytes: u64) -> HashWords {
     let total = prefix_bytes + builtin.bitcast[u64](cursor.remaining())
-    let bit_length = total.checked_mul(8) orelse {
+    let Some(bit_length) = total.checked_mul(8) else {
         assert_eq(0, 1)
         return state
     }
@@ -305,7 +305,7 @@ fn hash_hex(words: HashWords, little: bool) -> String {
     write_hash_word(buffer, words.f, little)
     write_hash_word(buffer, words.g, little)
     write_hash_word(buffer, words.h, little)
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
 pub fn sha256_hex(input: String) -> String {
@@ -554,10 +554,10 @@ pub enum CryptoErr {
     NotYetValid,
 }
 
-extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
-extern "c" fn keel_crypto_hkdf_extract_buffer(salt: i64, ikm: i64, out: i64) -> i32
-extern "c" fn keel_crypto_hkdf_expand_buffer(prk: i64, info: i64, out: i64) -> i32
-extern "c" fn keel_crypto_aead_buffer(encrypt: i32, key: i64, nonce: i64, aad: i64, input: i64, out: i64) -> i32
+extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
+extern "C" fn keel_crypto_hkdf_extract_buffer(salt: i64, ikm: i64, out: i64) -> i32
+extern "C" fn keel_crypto_hkdf_expand_buffer(prk: i64, info: i64, out: i64) -> i32
+extern "C" fn keel_crypto_aead_buffer(encrypt: i32, key: i64, nonce: i64, aad: i64, input: i64, out: i64) -> i32
 
 fn crypto_err(status: i32) -> CryptoErr {
     return match status {
@@ -570,7 +570,7 @@ fn crypto_err(status: i32) -> CryptoErr {
 
 fn crypto_buffer(capacity: i64) -> Result[ByteBuffer, CryptoErr] {
     if capacity < 0 { return Err(CryptoErr.InvalidArgument) }
-    let bytes = Bytes.with_capacity(capacity) catch |_| { return Err(CryptoErr.System) }
+    let bytes = Bytes.with_capacity(capacity) catch { return Err(CryptoErr.System) }
     return Ok(bytes)
 }
 
@@ -599,12 +599,12 @@ pub fn random_hex(byte_count: i64) -> Result[String, CryptoErr] {
     defer hex.destroy()
     let mut index = 0
     while index < byte_count {
-        let byte = builtin.to[i64](bytes.at(index) orelse { return Err(CryptoErr.System) })
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte >> 4))) catch |_| { return Err(CryptoErr.System) }
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte & 15))) catch |_| { return Err(CryptoErr.System) }
+        let byte = builtin.to[i64](bytes.at(index) ?? { return Err(CryptoErr.System) })
+        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte >> 4))) catch { return Err(CryptoErr.System) }
+        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte & 15))) catch { return Err(CryptoErr.System) }
         index += 1
     }
-    let output = hex.to_str() catch |_| { return Err(CryptoErr.System) }
+    let output = hex.to_str() catch { return Err(CryptoErr.System) }
     return Ok(output)
 }
 
@@ -651,11 +651,11 @@ pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with
     return chacha20_poly1305(0, key, nonce, aad, ciphertext_with_tag)
 }
 
-extern "c" fn keel_crypto_jwt_signature(input: String, length: i64, secret: String, secret_len: i64, out: i64) -> i32
-extern "c" fn keel_crypto_jwt_verify_signature(token: String, token_len: i64, input_len: i64, secret: String, secret_len: i64) -> i32
-extern "c" fn keel_crypto_jwt_find_dot(text: String, length: i64, start: i64) -> i64
-extern "c" fn keel_crypto_jwt_base64url(encode: i32, text: String, length: i64, start: i64, end: i64, out: i64) -> i32
-extern "c" fn keel_crypto_jwt_compare_date(raw: String, length: i64, now: i64) -> i32
+extern "C" fn keel_crypto_jwt_signature(input: String, length: i64, secret: String, secret_len: i64, out: i64) -> i32
+extern "C" fn keel_crypto_jwt_verify_signature(token: String, token_len: i64, input_len: i64, secret: String, secret_len: i64) -> i32
+extern "C" fn keel_crypto_jwt_find_dot(text: String, length: i64, start: i64) -> i64
+extern "C" fn keel_crypto_jwt_base64url(encode: i32, text: String, length: i64, start: i64, end: i64, out: i64) -> i32
+extern "C" fn keel_crypto_jwt_compare_date(raw: String, length: i64, now: i64) -> i32
 
 fn jwt_byte(text: String, index: i64) -> i64 {
     return crypto_byte(text, index)
@@ -673,22 +673,22 @@ fn jwt_base64url_text(encode: i32, text: String, start: i64, end: i64) -> Result
     defer bytes.destroy()
     let status = unsafe { keel_crypto_jwt_base64url(encode, text, text.len, start, end, bytes.runtime_handle()) }
     if status != 0 { return Err(CryptoErr.InvalidToken) }
-    let utf8 = bytes.to_str() catch |_| { return Err(CryptoErr.InvalidToken) }
+    let utf8 = bytes.to_str() catch { return Err(CryptoErr.InvalidToken) }
     return Ok(utf8)
 }
 
 fn jwt_validate_object(json: String) -> Result[void, CryptoErr] {
-    let root = json_get_path(json, "$") catch |_| { return Err(CryptoErr.InvalidToken) }
+    let root = json_get_path(json, "$") catch { return Err(CryptoErr.InvalidToken) }
     if jwt_byte(root.raw(), 0) != 123 { return Err(CryptoErr.InvalidToken) }
     return Ok(void)
 }
 
 fn jwt_validate_header(header: String) -> Result[void, CryptoErr] {
-    let alg = json_get_path(header, "$.alg") catch |err| {
+    let alg = json_get_path(header, "$.alg") catch err {
         if err.reason == "field not found" { return Err(CryptoErr.UnsupportedAlgorithm) }
         return Err(CryptoErr.InvalidToken)
     }
-    let name = alg.as_string() catch |_| { return Err(CryptoErr.UnsupportedAlgorithm) }
+    let name = alg.as_string() catch { return Err(CryptoErr.UnsupportedAlgorithm) }
     if name != "HS256" { return Err(CryptoErr.UnsupportedAlgorithm) }
 
     // Only ordinary base64url JWS is supported. Reject critical extensions
@@ -705,7 +705,7 @@ fn jwt_validate_header(header: String) -> Result[void, CryptoErr] {
 }
 
 fn jwt_check_date(payload: String, path: String, now: i64, expiration: bool) -> Result[void, CryptoErr] {
-    let claim = json_get_path(payload, path) catch |err| {
+    let claim = json_get_path(payload, path) catch err {
         if err.reason == "field not found" { return Ok(void) }
         return Err(CryptoErr.InvalidToken)
     }
@@ -722,13 +722,13 @@ pub fn jwt_sign_hs256(payload_json: String, secret: String) -> Result[String, Cr
     if secret.len == 0 { return Err(CryptoErr.InvalidArgument) }
     try jwt_validate_object(payload_json)
     let encoded = try jwt_base64url_text(1, payload_json, 0, payload_json.len)
-    let input = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." ++ encoded
+    let input = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + encoded
     let buffer = try crypto_buffer(43)
     defer buffer.destroy()
     let status = unsafe { keel_crypto_jwt_signature(input, input.len, secret, secret.len, buffer.runtime_handle()) }
     if status != 0 { return Err(crypto_err(status)) }
-    let signature = buffer.to_str() catch |_| { return Err(CryptoErr.System) }
-    return Ok(input ++ "." ++ signature)
+    let signature = buffer.to_str() catch { return Err(CryptoErr.System) }
+    return Ok(input + "." + signature)
 }
 
 pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Result[String, CryptoErr] {
