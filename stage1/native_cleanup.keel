@@ -5,6 +5,8 @@ import hir_cfg
 import runtime_abi
 import state
 
+// Interpolation also works in the frozen bootstrap seed, before String + support.
+
 // Stage-1 reserves four i64 slots for the runtime cleanup header.
 const CLEANUP_PAYLOAD_WORD: i64 = 4
 const CLEANUP_ARMED_U32: i64 = 7
@@ -22,23 +24,22 @@ fn emit_cleanup_runtime(st: CompilerState) {
     emit_line(st, "EXT keel_cleanup_disarm void i64")
     if read_state_cell(st.island_pin_cleanup) != 0 {
         emit_line(st, "FN $cleanup.island.unpin void $node:i64 $reason:i32")
-        emit_line(st, "EXPR (call keel_island_unpin_mut (PTR_LOAD ptr_mut:void (var $node)" ++ island_handle_field(st) ++ ")" ++
-            " (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
+        emit_line(st, f"EXPR (call keel_island_unpin_mut (PTR_LOAD ptr_mut:void (var $node){island_handle_field(st)}) (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
         emit_line(st, "ENDFN")
     }
 }
 
 fn cleanup_callback(st: CompilerState, pos: i64, callback: String) -> String {
-    let address = "(FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ")"
+    let address = f"(FN_ADDR (fnptr:((i64),(i32)):(void)) {callback})"
     let runtime = lookup_fn(st, "keel_cleanup_push")
     if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 2) == 0 {
-        return "(PTR_LOAD i64 " ++ stack_slot(st, pos, "cleanup_callback", address) ++ " (int 0))"
+        return f"(PTR_LOAD i64 {stack_slot(st, pos, "cleanup_callback", address)} (int 0))"
     }
     return address
 }
 
 fn cleanup_field(word: i64) -> String {
-    return " (int " ++ i64_text(word) ++ ")"
+    return f" (int {i64_text(word)})"
 }
 
 fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
@@ -67,10 +68,10 @@ fn emit_cleanup_place(st: CompilerState, binding: i64) {
     let ptr = new_temporary(st)
     let pos = ivec_get(st.var_positions, binding)
     let kir = ty_to_kir(st, ty)
-    let ptr_ty = "ptr_mut:" ++ kir
-    let storage = stack_slot_address(st, pos, "cleanup_place:" ++ kir, ptr_ty,
-        "(var " ++ var_kir_name(st, binding) ++ ")")
-    emit_stmt(st, "LET", "let", " " ++ ptr ++ " " ++ ptr_ty ++ " " ++ storage)
+    let ptr_ty = f"ptr_mut:{kir}"
+    let storage = stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty,
+        f"(var {var_kir_name(st, binding)})")
+    emit_stmt(st, "LET", "let", f" {ptr} {ptr_ty} {storage}")
     svec_set(st.var_cleanup_places, binding, ptr)
 }
 
@@ -82,10 +83,9 @@ fn using_set_armed(st: CompilerState, record: String, armed: bool) {
     if str_eq(record, "") { return }
     if armed {
         let index = if configured_pointer_width(st) == 32 { 4 } else { CLEANUP_ARMED_U32 }
-        emit_stmt(st, "EXPR", "expr", " (PTR_STORE u32 (var " ++ record ++ ")" ++
-            cleanup_field(index) ++ " (scalar u32 1))")
+        emit_stmt(st, "EXPR", "expr", f" (PTR_STORE u32 (var {record}){cleanup_field(index)} (scalar u32 1))")
     } else {
-        emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_disarm (var " ++ record ++ "))")
+        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_disarm (var {record}))")
     }
 }
 
@@ -93,8 +93,8 @@ fn using_update_snapshot(st: CompilerState, binding: i64) {
     if !str_eq(cleanup_place_name(st, binding), "") { return }
     let record = using_record(st, binding)
     let ty = ty_to_kir(st, var_type(st, binding))
-    let snapshot = "(PTR_LOAD i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")"
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE " ++ ty ++ " " ++ snapshot ++ " (int 0) " ++ var_kir_value(st, binding) ++ ")")
+    let snapshot = f"(PTR_LOAD i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)})"
+    emit_stmt(st, "EXPR", "expr", f" (PTR_STORE {ty} {snapshot} (int 0) {var_kir_value(st, binding)})")
 }
 
 fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
@@ -113,28 +113,23 @@ fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, pla
                         id: i64) -> String {
     write_state_cell(st.cleanup_runtime, 1)
     let kir = ty_to_kir(st, ty)
-    let callback = "$using.cleanup." ++ new_temporary(st)
+    let callback = f"$using.cleanup.{new_temporary(st)}"
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let snapshot = new_temporary(st)
-    let _callback = svec_push(st.closure_functions, "FN " ++ callback ++ " void $record:i64 $reason:i32\n" ++
-        "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")\n" ++
-        "LET $resource " ++ kir ++ " (PTR_LOAD " ++ kir ++ " (var $snapshot) (int 0))\n" ++
-        "EXPR " ++ container_call(st, id, "(var $resource)", "") ++ "\nENDFN")
-    emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 " ++ stack_words(st, pos, "using_node", 5))
+    let _callback = svec_push(st.closure_functions, f"FN {callback} void $record:i64 $reason:i32\nLET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $resource {kir} (PTR_LOAD {kir} (var $snapshot) (int 0))\nEXPR {container_call(st, id, "(var $resource)", "")}\nENDFN")
+    emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
+    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "using_node", 5)}")
     let payload = if str_eq(place, "") {
-        stack_slot(st, pos, "using_payload:" ++ kir, value)
+        stack_slot(st, pos, f"using_payload:{kir}", value)
     } else {
-        "(PTR_LOAD i64 " ++ stack_slot(st, pos, "using_pointer:" ++ kir, "(var " ++ place ++ ")") ++ " (int 0))"
+        f"(PTR_LOAD i64 {stack_slot(st, pos, f"using_pointer:{kir}", f"(var {place})")} (int 0))"
     }
-    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 " ++ payload)
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
-        " (var " ++ snapshot ++ "))")
-    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 2)" ++
-        " " ++ cleanup_callback(st, pos, callback) ++ " (var " ++ record ++ "))")
+    emit_stmt(st, "LET", "let", f" {snapshot} i64 {payload}")
+    emit_stmt(st, "EXPR", "expr", f" (PTR_STORE i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)} (var {snapshot}))")
+    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_push (var {record}) (scalar i32 2) {cleanup_callback(st, pos, callback)} (var {record}))")
     emit_control(st, "DEFER", " (defer (block")
-    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0))")
+    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0))")
     emit_control(st, "ENDDEFER", "))")
     return record
 }
@@ -196,10 +191,9 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
             ivec_get(guard, 2) == read_state_cell(st.island_return) &&
             ivec_get(guard, 3) == read_state_cell(st.closure_captures) {
             let names = ivec_get(guard, 4)
-            let same = container_call(st, same_packet, svec_get(names, 1), " (var " ++ returned ++ ")")
+            let same = container_call(st, same_packet, svec_get(names, 1), f" (var {returned})")
             let release = container_call(st, unpin, svec_get(names, 1), "")
-            buf_push_str(checks, " (if " ++ same ++ " (block (expr " ++ release ++
-                ") (expr (call keel_cleanup_disarm (var " ++ svec_get(names, 0) ++ ")))))")
+            buf_push_str(checks, f" (if {same} (block (expr {release}) (expr (call keel_cleanup_disarm (var {svec_get(names, 0)})))))")
         }
         guard = ivec_get(guard, 0)
     }
@@ -207,14 +201,12 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     if disarm == "" { return value }
     let saved = new_temporary(st)
     let kir = ty_to_kir(st, ty)
-    let local = "(var " ++ saved ++ ")"
-    return "(with_expr " ++ kir ++ " none (block (let " ++ saved ++ " " ++ kir ++ " " ++ value ++ ")" ++
-        " (expr (match_expr bool " ++ local ++ " (arm err:" ++ returned ++ ":" ++ ty_to_kir(st, err) ++
-        " (block" ++ disarm ++ " (tail (bool 1)))) (default (bool 0)))) (tail " ++ local ++ ")))"
+    let local = f"(var {saved})"
+    return f"(with_expr {kir} none (block (let {saved} {kir} {value}) (expr (match_expr bool {local} (arm err:{returned}:{ty_to_kir(st, err)} (block{disarm} (tail (bool 1)))) (default (bool 0)))) (tail {local})))"
 }
 
 fn cleanup_error_name(cleanup: i64) -> String {
-    return "$cleanup.error." ++ i64_text(ivec_get(cleanup, 0))
+    return f"$cleanup.error.{i64_text(ivec_get(cleanup, 0))}"
 }
 
 fn errdefer_statements(st: CompilerState, base: i64, condition: String) -> String {
@@ -224,7 +216,7 @@ fn errdefer_statements(st: CompilerState, base: i64, condition: String) -> Strin
     while i < flow_defer_count(st) {
         let cleanup = ivec_get(cleanups, i)
         if flow_defer_is_error_only(cleanup) {
-            buf_push_str(out, " (set (var " ++ cleanup_error_name(cleanup) ++ ") " ++ condition ++ ")")
+            buf_push_str(out, f" (set (var {cleanup_error_name(cleanup)}) {condition})")
         }
         i += 1
     }
@@ -240,19 +232,17 @@ fn cleanup_result_reason(st: CompilerState, ty: i64, value: String) -> i64 {
 fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> String {
     if read_state_cell(st.error_cleanup_used) == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
     let name = new_temporary(st)
-    let local = "(var " ++ name ++ ")"
-    let condition = "(match_expr bool " ++ local ++ " (arm err:_:" ++
-        ty_to_kir(st, type_component(st, ty, 1)) ++ " (bool 1)) (default (bool 0)))"
+    let local = f"(var {name})"
+    let condition = f"(match_expr bool {local} (arm err:_:{ty_to_kir(st, type_component(st, ty, 1))} (bool 1)) (default (bool 0)))"
     let flags = errdefer_statements(st, base, condition)
     if str_eq(flags, "") { return value }
     let kir = ty_to_kir(st, ty)
-    return "(with_expr " ++ kir ++ " none (block (let " ++ name ++ " " ++ kir ++ " " ++ value ++ ")" ++
-        flags ++ " (tail " ++ local ++ ")))"
+    return f"(with_expr {kir} none (block (let {name} {kir} {value}){flags} (tail {local})))"
 }
 
 fn cleanup_cancel_condition(st: CompilerState, error_flag: String) -> String {
     write_state_cell(st.error_cleanup_used, 1)
-    return "(bin || (var " ++ error_flag ++ ") (call keel_task_is_canceled))"
+    return f"(bin || (var {error_flag}) (call keel_task_is_canceled))"
 }
 
 fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
@@ -272,9 +262,9 @@ fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
 }
 
 fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String, on_error: bool) -> String {
-    let callback = "$unwind.cleanup." ++ new_temporary(st)
-    let env = "$unwind.env." ++ new_temporary(st)
-    let env_kir = "struct:" ++ env
+    let callback = f"$unwind.cleanup.{new_temporary(st)}"
+    let env = f"$unwind.env.{new_temporary(st)}"
+    let env_kir = f"struct:{env}"
     let fields = buf_new()
     let initializers = buf_new()
     let locals = buf_new()
@@ -282,53 +272,50 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
     let mut index = 0
     while i < ivec_len(captures) {
         let binding = ivec_get(captures, i)
-        let field = "capture" ++ i64_text(index)
+        let field = f"capture{i64_text(index)}"
         let place = cleanup_place_name(st, binding)
         let value_type = ty_to_kir(st, var_type(st, binding))
-        let kir = if str_eq(place, "") { value_type } else { "ptr_mut:" ++ value_type }
+        let kir = if str_eq(place, "") { value_type } else { f"ptr_mut:{value_type}" }
         let name = if str_eq(place, "") { var_kir_name(st, binding) } else { place }
-        buf_push_str(fields, " " ++ field ++ ":" ++ kir)
-        buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
-        buf_push_str(locals, "LET " ++ name ++ " " ++ kir ++ " (field (var $env) " ++ field ++ " " ++ i64_text(index) ++ ")\n")
+        buf_push_str(fields, f" {field}:{kir}")
+        buf_push_str(initializers, f" {field}=(var {name})")
+        buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
         let guard = using_record(st, binding)
         if !str_eq(guard, "") {
-            let field = "capture" ++ i64_text(index)
-            buf_push_str(fields, " " ++ field ++ ":i64")
-            buf_push_str(initializers, " " ++ field ++ "=(var " ++ guard ++ ")")
-            buf_push_str(locals, "LET " ++ guard ++ " i64 (field (var $env) " ++ field ++ " " ++ i64_text(index) ++ ")\n")
+            let field = f"capture{i64_text(index)}"
+            buf_push_str(fields, f" {field}:i64")
+            buf_push_str(initializers, f" {field}=(var {guard})")
+            buf_push_str(locals, f"LET {guard} i64 (field (var $env) {field} {i64_text(index)})\n")
             index += 1
         }
         i += 1
     }
-    let mut entry = "FN " ++ callback ++ " void $record:i64 $reason:i32\n"
+    let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
     let mut payload = "(int 0)"
     if ivec_len(captures) > 0 {
-        let _layout = svec_push(st.closure_structs, "STRUCT " ++ env ++ buf_as_str(fields))
-        payload = stack_slot(st, pos, "defer_payload:" ++ env, "(struct " ++ env ++ buf_as_str(initializers) ++ ")")
-        entry = entry ++ "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")\n" ++
-            "LET $env " ++ env_kir ++ " (PTR_LOAD " ++ env_kir ++ " (var $snapshot) (int 0))\n" ++ buf_as_str(locals)
+        let _layout = svec_push(st.closure_structs, f"STRUCT {env}{buf_as_str(fields)}")
+        payload = stack_slot(st, pos, f"defer_payload:{env}", f"(struct {env}{buf_as_str(initializers)})")
+        entry = f"{entry}LET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $env {env_kir} (PTR_LOAD {env_kir} (var $snapshot) (int 0))\n{buf_as_str(locals)}"
     }
-    let _callback = svec_push(st.closure_functions, entry ++ "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")\nENDFN")
+    let _callback = svec_push(st.closure_functions, f"{entry}EXPR (with_expr void none {kir_block(body, "")})\nENDFN")
 
     write_state_cell(st.cleanup_runtime, 1)
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let kind = if on_error { "1" } else { "0" }
-    emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 " ++ stack_words(st, pos, "defer_node", 5))
+    emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
+    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "defer_node", 5)}")
     if ivec_len(captures) > 0 {
-        emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
-            " " ++ payload ++ ")")
+        emit_stmt(st, "EXPR", "expr", f" (PTR_STORE i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)} {payload})")
     }
-    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 " ++ kind ++ ")" ++
-        " " ++ cleanup_callback(st, pos, callback) ++ " (var " ++ record ++ "))")
+    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_push (var {record}) (scalar i32 {kind}) {cleanup_callback(st, pos, callback)} (var {record}))")
     return mark
 }
 
 fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, on_error: bool) {
     let flag = cleanup_error_name(cleanup)
-    if on_error { emit_stmt(st, "LET", "let", " " ++ flag ++ " bool (bool 0)") }
+    if on_error { emit_stmt(st, "LET", "let", f" {flag} bool (bool 0)") }
     let captures = cleanup_capture_bindings(st, cleanup)
     let mark = if captures != 0 {
         emit_defer_callback(st, pos, captures, body, on_error)
@@ -338,22 +325,21 @@ fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, 
     emit_control(st, "DEFER", " (defer (block")
     if !str_eq(mark, "") {
         let reason = if on_error {
-            "(ifexpr i32 (call keel_task_is_canceled) (scalar i32 3)" ++
-                " (ifexpr i32 (var " ++ flag ++ ") (scalar i32 1) (scalar i32 0)))"
+            f"(ifexpr i32 (call keel_task_is_canceled) (scalar i32 3) (ifexpr i32 (var {flag}) (scalar i32 1) (scalar i32 0)))"
         } else {
             "(scalar i32 0)"
         }
         if on_error { write_state_cell(st.error_cleanup_used, 1) }
-        emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") " ++ reason ++ ")")
+        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_unwind_to (var {mark}) {reason})")
     } else {
-        let work = "(with_expr void none " ++ kir_block(body, "") ++ ")"
+        let work = f"(with_expr void none {kir_block(body, "")})"
         if on_error {
             let condition = cleanup_cancel_condition(st, flag)
-            emit_control(st, "IF " ++ condition, " (if " ++ condition ++ " (block")
-            emit_stmt(st, "EXPR", "expr", " " ++ work)
+            emit_control(st, f"IF {condition}", f" (if {condition} (block")
+            emit_stmt(st, "EXPR", "expr", f" {work}")
             emit_control(st, "ENDIF", "))")
         } else {
-            emit_stmt(st, "EXPR", "expr", " " ++ work)
+            emit_stmt(st, "EXPR", "expr", f" {work}")
         }
     }
     emit_control(st, "ENDDEFER", "))")
@@ -385,15 +371,8 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
     write_state_cell(st.island_pin_cleanup, 1)
     let mark = new_temporary(st)
     let node = new_temporary(st)
-    let address = "(var " ++ node ++ ")"
-    let target = "(var " ++ handle ++ ")"
-    let token = "(var " ++ ticket ++ ")"
-    return " (let " ++ mark ++ " i64 (call keel_cleanup_top))" ++
-        " (let " ++ node ++ " i64 " ++ stack_words(st, pos, "island_pin_node", 6) ++ ")" ++
-        " (expr (call keel_island_pin_mut " ++ target ++ " (cast u64 " ++ token ++ ")))" ++
-        " (expr (PTR_STORE ptr_mut:void " ++ address ++ island_handle_field(st) ++ " " ++ target ++ "))" ++
-        " (expr (PTR_STORE i64 " ++ address ++ " (int 5) " ++ token ++ "))" ++
-        " (expr (call keel_cleanup_push " ++ address ++ " (scalar i32 5)" ++
-        " " ++ cleanup_callback(st, pos, "$cleanup.island.unpin") ++ " " ++ address ++ "))" ++
-        " (defer (block (expr (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0)))))"
+    let address = f"(var {node})"
+    let target = f"(var {handle})"
+    let token = f"(var {ticket})"
+    return f" (let {mark} i64 (call keel_cleanup_top)) (let {node} i64 {stack_words(st, pos, "island_pin_node", 6)}) (expr (call keel_island_pin_mut {target} (cast u64 {token}))) (expr (PTR_STORE ptr_mut:void {address}{island_handle_field(st)} {target})) (expr (PTR_STORE i64 {address} (int 5) {token})) (expr (call keel_cleanup_push {address} (scalar i32 5) {cleanup_callback(st, pos, "$cleanup.island.unpin")} {address})) (defer (block (expr (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0)))))"
 }
