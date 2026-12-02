@@ -7629,6 +7629,44 @@ fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[Generic
     return end
 }
 
+// Skip a let initializer without exposing its binding to expressions within it.
+fn parameter_local_end(st: CompilerState, binding: i64, end: i64) -> i64 {
+    let mut depth = 0
+    let mut initializer = -1
+    let mut i = binding + 1
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 {
+            if initializer < 0 && kind == 61 { initializer = i + 1 }
+            if initializer >= 0 && i > initializer {
+                let name = token_text(st, i)
+                let previous = ivec_get(st.tok_kinds, i - 1)
+                let head = token_text(st, i - 1)
+                if kind == 59 || kind == 125 || name == "return" || name == "break" ||
+                    name == "continue" || (name == "let" && head != "if" && head != "while") {
+                    return i
+                }
+                // A line break ends a completed operand, but not a continued
+                // expression, a conditional head, or its else branch.
+                let complete = (previous >= TOK_IDENT && previous <= TOK_CHAR) ||
+                    previous == 41 || previous == 93 || previous == 125 ||
+                    previous == TOK_TEMPLATE_END || previous == 63
+                let continues = kind == 123 || kind == 40 || kind == 91 || kind == 46 ||
+                    kind == TOK_QUESTION_DOT || kind == 266 || kind == 61 ||
+                    binary_precedence(kind) > 0 || name == "else" || name == "as"
+                if complete && !continues && token_line(st, i) != token_line(st, i - 1) &&
+                    head != "if" && head != "let" && head != "mut" && head != "move" {
+                    return i
+                }
+            }
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        i += 1
+    }
+    return end
+}
+
 // Canonicalize a resolved type-parameter separator for the legacy generic
 // definition checker. Keep token spelling and source coordinates unchanged.
 // Value bindings retain a dot and are resolved by ordinary member analysis.
@@ -7636,12 +7674,20 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
     let positions = ivec_get(signature, 1)
     let start = ivec_get(signature, 7)
     let locals = Vec[GenericBodyBinding].new()
+    let local_starts = ivec_new()
     let conditional_bodies = ivec_new()
     let mut depth = 0
     let mut i = start
     while i + 2 < end {
         let kind = ivec_get(st.tok_kinds, i)
         let name = token_text(st, i)
+        let mut local = 0
+        while local < ivec_len(local_starts) {
+            if ivec_get(local_starts, local) == i {
+                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth })
+            }
+            local += 2
+        }
         if kind == 123 {
             depth += 1
             let mut j = 0
@@ -7665,7 +7711,9 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
                 let _body = ivec_push(conditional_bodies, parameter_binding_body(st, signature, locals, binding, end))
                 let _binding = ivec_push(conditional_bodies, binding)
             } else {
-                locals.push(GenericBodyBinding { pos: binding, type_pos: -1, depth: depth })
+                // parse_let introduces the value only after its initializer.
+                let _start = ivec_push(local_starts, parameter_local_end(st, binding, end))
+                let _binding = ivec_push(local_starts, binding)
             }
         }
         let parameter_index = type_parameter_index(st, parameters, name)
