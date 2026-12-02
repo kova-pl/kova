@@ -8,6 +8,7 @@ set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
 option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.kir via C-ABI backend without building the C++ Stage-0 frontend binary"
     ON)
+option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap dependency test" OFF)
 option(KEEL_LEGACY_STAGE0 "Enable the legacy C++ source bootstrap and its compiler comparisons" OFF)
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
@@ -818,17 +819,27 @@ endif()
 
 # Tests
 enable_testing()
+set(_keel_bootstrap_dependency_test
+    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
+    --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    --cmake "${CMAKE_COMMAND}"
+    --generator "${CMAKE_GENERATOR}"
+    "--build-type=${CMAKE_BUILD_TYPE}"
+    "--c-compiler=${CMAKE_C_COMPILER}"
+    "--cxx-compiler=${CMAKE_CXX_COMPILER}"
+    "--llvm-dir=${LLVM_DIR}"
+    "--lld-dir=${LLD_DIR}"
+    "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
+)
 add_test(NAME keelc_bootstrap_dependencies
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
-            --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
-            --cmake "${CMAKE_COMMAND}"
-            --generator "${CMAKE_GENERATOR}"
-            --build-type "${CMAKE_BUILD_TYPE}"
-            --cxx-compiler "${CMAKE_CXX_COMPILER}"
-            --llvm-dir "${LLVM_DIR}"
-            --lld-dir "${LLD_DIR}"
-            --osx-architectures "${CMAKE_OSX_ARCHITECTURES}")
-set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
+    COMMAND ${_keel_bootstrap_dependency_test}
+            --bootstrap-keelc "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
+set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 60)
+if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
+    add_test(NAME keelc_bootstrap_dependencies_full
+        COMMAND ${_keel_bootstrap_dependency_test} --full-cold-bootstrap)
+    set_tests_properties(keelc_bootstrap_dependencies_full PROPERTIES LABELS "slow;bootstrap" TIMEOUT 1800)
+endif()
 set(_keel_audit_nm_arg "")
 if(WIN32)
     find_program(KEEL_AUDIT_NM NAMES llvm-nm
