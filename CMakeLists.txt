@@ -869,15 +869,16 @@ set(_keel_bootstrap_dependency_test
     "--cxx-compiler=${CMAKE_CXX_COMPILER}"
     "--llvm-dir=${LLVM_DIR}"
     "--lld-dir=${LLD_DIR}"
-    "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
 )
 add_test(NAME keelc_bootstrap_dependencies
     COMMAND ${_keel_bootstrap_dependency_test}
+            "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
             --prebuilt-keelc "${_keel_public_exe}" --prebuilt-backend-rsp "${_keel_backend_rsp}")
 set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
 if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
     add_test(NAME keelc_bootstrap_dependencies_full
-        COMMAND ${_keel_bootstrap_dependency_test} --full-cold-bootstrap)
+        COMMAND ${_keel_bootstrap_dependency_test}
+                "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}" --full-cold-bootstrap)
     set_tests_properties(keelc_bootstrap_dependencies_full PROPERTIES LABELS "slow;bootstrap" TIMEOUT 1800)
 endif()
 set(_keel_audit_nm_arg "")
