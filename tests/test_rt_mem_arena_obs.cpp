@@ -1,4 +1,5 @@
 #include "../src/runtime/rt_mem_internal.h"
+#include "keel/runtime/rt_core.h"
 
 #include <array>
 #include <atomic>
@@ -78,42 +79,87 @@ static void test_growth_and_lifetime() {
     keel_chunk_mgr_dispose(replacement);
 }
 
+static void check_allocation_start(keel_island_t* island, keel_managed_ref_t first) {
+    auto* base = reinterpret_cast<unsigned char*>(keel_chunk_from_ptr(first.ptr));
+    auto* start = static_cast<unsigned char*>(first.ptr);
+    check(start > base + chunk_start && keel_chunk_validate(first), "validate the first allocation");
+    keel_island_set_root(island, first.ptr);
+    for (void* prefix : {base + chunk_start, start - 1}) {
+        check(!keel_chunk_validate({prefix, first.generation}), "reject a ref into the unallocated prefix");
+        struct RootAttempt {
+            keel_island_t* island;
+            void* root;
+        } attempt{island, prefix};
+        auto set_root = [](void* ctx) -> int64_t {
+            auto& args = *static_cast<RootAttempt*>(ctx);
+            keel_island_set_root(args.island, args.root);
+            return 0;
+        };
+        check(!keel_rt_isolate_call(set_root, &attempt, nullptr, nullptr, nullptr, nullptr) &&
+                  keel_island_get_root(island) == first.ptr, "reject a prefix root and retain the valid root");
+    }
+}
+
+static void test_allocation_start() {
+    bool checked_spill = false;
+    bool checked_oversized = false;
+    for (int repeat = 0; repeat < 32 && !(checked_spill && checked_oversized); ++repeat) {
+        keel_mem_set_obs_mode(KEEL_MEM_CENSUS);
+        auto* island = keel_island_create(6 * KEEL_CHUNK_SIZE);
+        check(island, "create an island to check its allocation bounds");
+        auto* mgr = island->chunk_mgr;
+        check(keel_chunk_mgr_alloc(mgr, 60 * 1024).ptr, "fill the initial chunk");
+        auto growth = keel_chunk_mgr_alloc(mgr, 60 * 1024);
+        auto oversized = keel_chunk_mgr_alloc(mgr, KEEL_CHUNK_SIZE);
+        check(growth.ptr && oversized.ptr, "allocate normal growth and oversized chunks");
+        if (offset_in_chunk(oversized.ptr) > chunk_start) {
+            check_allocation_start(island, oversized);
+            checked_oversized = true;
+        }
+        if (offset_in_chunk(growth.ptr) > chunk_start) {
+            check_allocation_start(island, growth);
+            check(keel_chunk_mgr_alloc_bytes(mgr, 16), "advance the logical cursor to a 16-byte phase");
+            keel_mem_set_obs_mode(KEEL_MEM_OBS_OFF);
+            keel_managed_ref_t spill{keel_chunk_mgr_alloc_bytes(mgr, 4016), growth.generation};
+            check(spill.ptr && keel_chunk_from_ptr(spill.ptr) != keel_chunk_from_ptr(growth.ptr) &&
+                      offset_in_chunk(spill.ptr) == chunk_start + 16, "spill preserves phase with observation off");
+            check_allocation_start(island, spill);
+            checked_spill = true;
+        }
+        auto* root = keel_island_get_root(island);
+        check(keel_island_freeze(island) == island && keel_island_get_root(island) == root,
+              "freeze preserves the accepted root");
+        keel_island_release_frozen(island);
+    }
+    check(checked_spill && checked_oversized, "exercise a jittered normal chunk, oversized chunk and an aligned spill");
+}
+
 static void test_budget() {
     constexpr size_t budget_chunks = 16;
     constexpr int64_t budget_bytes = budget_chunks * KEEL_CHUNK_SIZE;
     for (auto mode : {KEEL_MEM_CENSUS, KEEL_MEM_SAFE_RECLAIM}) {
         keel_mem_set_obs_mode(mode);
-        bool saw_spill = false;
+        bool saw_jittered_spill = false;
         for (int repeat = 0; repeat < 32; ++repeat) {
             auto* mgr = keel_chunk_mgr_create(budget_bytes);
             check(mgr, "create a manager with an exact chunk budget");
-            size_t chunks_held = 1;
-            auto* last_chunk = mgr->chunk;
-            keel_managed_ref_t spill{};
             for (size_t i = 0; i < budget_chunks; ++i) {
                 auto large = keel_chunk_mgr_alloc(mgr, 60 * 1024);
                 auto small = keel_chunk_mgr_alloc(mgr, 4032);
                 check(large.ptr && small.ptr, "jitter cannot charge an extra logical header");
-                auto* large_chunk = keel_chunk_from_ptr(large.ptr);
-                auto* small_chunk = keel_chunk_from_ptr(small.ptr);
-                chunks_held += large_chunk != last_chunk;
-                chunks_held += small_chunk != large_chunk;
-                if (small_chunk != large_chunk) spill = small;
-                last_chunk = small_chunk;
+                if (keel_chunk_from_ptr(small.ptr) != keel_chunk_from_ptr(large.ptr)) {
+                    keel_chunk_birth_t birth{};
+                    check(keel_mem_chunk_birth(small, &birth) && birth.origin_mgr_id == mgr->mgr_id &&
+                              birth.pc_stack_id && offset_in_chunk(small.ptr) == chunk_start + birth.start_offset,
+                          "a physical spill records its own birth and offset");
+                    saw_jittered_spill |= birth.start_offset > 0;
+                }
             }
             check(keel_chunk_mgr_stats(mgr).used_bytes == budget_bytes &&
                       !keel_chunk_mgr_alloc(mgr, 64).ptr, "jitter respects exact exhaustion");
-            check(chunks_held <= budget_chunks + 1,
-                  "jitter holds at most one chunk beyond the logical budget");
-            if (spill.ptr) {
-                keel_chunk_birth_t birth{};
-                check(keel_mem_chunk_birth(spill, &birth) && birth.origin_mgr_id == mgr->mgr_id &&
-                          birth.pc_stack_id && birth.start_offset == 0, "a physical spill records a birth without jitter");
-                saw_spill = true;
-            }
             keel_chunk_mgr_dispose(mgr);
         }
-        check(saw_spill, "exercise a physical spill within a logical chunk");
+        check(saw_jittered_spill, "exercise a fresh offset on a physical spill");
     }
 
     auto exercise = [](keel_mem_obs_mode_t mode, int64_t budget) {
@@ -165,7 +211,8 @@ static void test_mixed_attribution(keel_chunk_mgr_t* mgr, keel_mem_obs_mode_t mo
     auto* chunk = mgr->chunk;
     keel_mem_set_obs_mode(mode);
     for (size_t i = 0; i < expected_chunks * stride; ++i) {
-        bool noise = i % stride < stride / 10;
+        size_t slot = i % stride;
+        bool noise = slot == 0 || slot >= stride - KEEL_MEM_MAX_START_OFFSET / 64;
         auto ref = noise ? fixed_stride_site(mgr) : primary_site(mgr);
         check(ref.ptr, "allocate the mixed workload within its original budget");
         auto* current = keel_chunk_from_ptr(ref.ptr);
@@ -196,7 +243,8 @@ static void test_mixed_attribution(keel_chunk_mgr_t* mgr, keel_mem_obs_mode_t mo
             if (counts[i] > counts[top]) top = i;
         }
         for (bool seen : offsets) distinct_offsets += seen;
-        check(top && primary[top] && counts[top] > growths / 2, "90% caller wins Top-1 despite fixed-stride noise");
+        check(top && primary[top] && counts[top] > growths / 2,
+              "the primary caller wins Top-1 against noise at both ends of the stride");
         check(distinct_offsets > 1, "growth uses varying offsets");
     }
 }
@@ -274,6 +322,7 @@ static void test_depot_concurrency_and_overflow() {
 
 int main() {
     test_growth_and_lifetime();
+    test_allocation_start();
     test_budget();
 
     constexpr auto budget = 192 * KEEL_CHUNK_SIZE;

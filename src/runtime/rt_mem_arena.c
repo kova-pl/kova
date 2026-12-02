@@ -352,12 +352,14 @@ static _Atomic(uint64_t) arena_pc_stacks[KEEL_MEM_PC_SLOTS][KEEL_MEM_PC_DEPTH];
 
 _Static_assert(sizeof(keel_chunk_birth_t) == 16, "arena birth certificate must be 16 bytes");
 _Static_assert(sizeof(arena_chunk_header_t) <= ARENA_START, "arena birth must fit the header padding");
+_Static_assert(ARENA_START + ARENA_ALIGNMENT - 1 + KEEL_MEM_MAX_START_OFFSET <= UINT16_MAX,
+               "arena payload start must fit its header field");
 _Static_assert((KEEL_MEM_PC_SLOTS & (KEEL_MEM_PC_SLOTS - 1)) == 0, "PC slots must be a power of two");
 _Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2, "PC words must be lock-free");
-/* Count the certificate and both cursors per chunk, even when they fit
+/* Count the certificate, payload start and both cursors per chunk, even when they fit
  * existing padding. The table has no per-entry allocation or overflow list. */
 _Static_assert(sizeof(arena_obs_mode) + sizeof(arena_pc_stacks) +
-               (sizeof(keel_chunk_birth_t) + 2 * sizeof(uint32_t)) *
+               (sizeof(keel_chunk_birth_t) + sizeof(uint16_t) + 2 * sizeof(uint32_t)) *
                ((1ULL << 30) / KEEL_CHUNK_SIZE) <= 512 * 1024, "arena observation metadata budget");
 
 void keel_mem_set_obs_mode(keel_mem_obs_mode_t mode) {
@@ -958,6 +960,7 @@ static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool share
     hdr->destroyed = false;
     hdr->island_flags = mgr->modal ? &mgr->island_flags : NULL;
 #if defined(KEEL_NATIVE_ARENA_OBS)
+    hdr->arena_first_offset = ARENA_START;
     ((arena_chunk_header_t*)hdr)->birth = (keel_chunk_birth_t){0};
     arena_set_logical_end(entry, KEEL_CHUNK_SIZE);
 #endif
@@ -1208,16 +1211,14 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
     bind_arena_chunk(mgr, entry, shared);
     start = ARENA_START + (int64_t)phase;
     if (keel_rt_atomic_load(&arena_obs_mode, memory_order_relaxed) != KEEL_MEM_OBS_OFF) {
-        uint16_t offset = 0;
-        /* A spill already carries the displacement of its logical chunk.
-         * Only jitter logical growth, within the existing physical capacity. */
-        if (logical_growth) {
-            size_t slack = block - (size_t)start - (size_t)aligned;
-            size_t limit = slack < KEEL_MEM_MAX_START_OFFSET ? slack : KEEL_MEM_MAX_START_OFFSET;
-            uint64_t sample = arena_mix((uintptr_t)entry->base ^ mgr->public.generation);
-            offset = (uint16_t)((sample % (limit / ARENA_ALIGNMENT + 1)) * ARENA_ALIGNMENT);
-            start += offset;
-        }
+        /* A spill needs a fresh offset to break fixed-stride phase lock.
+         * Leave room for the entire logical tail so it cannot spill again. */
+        size_t payload = logical_growth ? (size_t)aligned : logical_remaining;
+        size_t slack = block - (size_t)start - payload;
+        size_t limit = slack < KEEL_MEM_MAX_START_OFFSET ? slack : KEEL_MEM_MAX_START_OFFSET;
+        uint64_t sample = arena_mix((uintptr_t)entry->base ^ mgr->public.generation);
+        uint16_t offset = (uint16_t)((sample % (limit / ARENA_ALIGNMENT + 1)) * ARENA_ALIGNMENT);
+        start += offset;
 
 #if defined(_WIN32)
         uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
@@ -1240,7 +1241,9 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
         };
     }
     arena_set_logical_end(entry, (uint32_t)start + logical_remaining);
-    *ref = arena_bump(&mgr->lease, entry->base, start, aligned, charge);
+    hdr = entry->base;
+    hdr->arena_first_offset = (uint16_t)start;
+    *ref = arena_bump(&mgr->lease, hdr, start, aligned, charge);
 }
 #endif
 

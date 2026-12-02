@@ -61,7 +61,12 @@ bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out);
 
 static inline bool keel_mem_arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {
     uintptr_t offset = (uintptr_t)ptr - (uintptr_t)hdr;
-    return offset >= ARENA_START && offset < (uintptr_t)hdr->used_bytes;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    size_t first = hdr->arena_first_offset;
+#else
+    size_t first = ARENA_START;
+#endif
+    return offset >= first && offset < (uintptr_t)hdr->used_bytes;
 }
 
 #if defined(KEEL_WASM_LEAN_MEM)
