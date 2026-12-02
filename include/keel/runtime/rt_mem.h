@@ -30,6 +30,9 @@ typedef struct keel_chunk_hdr {
     int32_t active_borrows;
     bool destroyed;
 #endif
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+    uint16_t arena_first_offset;  // physical start of arena payload
+#endif
     const uint32_t* island_flags;  // modal flags are shared across all chunks
 #if defined(KEEL_WASM_MINIMAL) && !defined(__wasm_atomics__)
     struct keel_chunk_hdr* next;
@@ -37,6 +40,16 @@ typedef struct keel_chunk_hdr {
     keel_chunk_mgr_t* origin;
 #endif
 } keel_chunk_hdr_t;
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+/* Native arena growth provenance, stored in the chunk's header padding. */
+typedef struct {
+    uint64_t origin_mgr_id;
+    uint32_t pc_stack_id;
+    uint16_t start_offset;
+    uint16_t reserved;
+} keel_chunk_birth_t;
+#endif
 
 struct keel_chunk_mgr {
     keel_chunk_hdr_t* chunk;

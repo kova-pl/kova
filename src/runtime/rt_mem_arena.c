@@ -3,6 +3,10 @@
 #endif
 #include "rt_mem_internal.h"
 
+#if defined(KEEL_NATIVE_ARENA_OBS) && !defined(__APPLE__) && !defined(_WIN32)
+#include <unwind.h>
+#endif
+
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_collections.h"
@@ -331,6 +335,89 @@ void keel_mem_arena_adopt(keel_chunk_mgr_t* parent, keel_chunk_mgr_t* child) {
     keel_chunk_mgr_dispose(child);
 }
 #else
+#if defined(KEEL_NATIVE_ARENA_OBS)
+#if defined(_MSC_VER)
+#define ARENA_NOINLINE __declspec(noinline)
+#else
+#define ARENA_NOINLINE __attribute__((noinline))
+#endif
+
+typedef struct {
+    keel_chunk_hdr_t header;
+    keel_chunk_birth_t birth;
+} arena_chunk_header_t;
+
+static _Atomic(keel_mem_obs_mode_t) arena_obs_mode;
+static _Atomic(uint64_t) arena_pc_stacks[KEEL_MEM_PC_SLOTS][KEEL_MEM_PC_DEPTH];
+
+_Static_assert(sizeof(keel_chunk_birth_t) == 16, "arena birth certificate must be 16 bytes");
+_Static_assert(sizeof(arena_chunk_header_t) <= ARENA_START, "arena birth must fit the header padding");
+_Static_assert(ARENA_START + ARENA_ALIGNMENT - 1 + KEEL_MEM_MAX_START_OFFSET <= UINT16_MAX,
+               "arena payload start must fit its header field");
+_Static_assert((KEEL_MEM_PC_SLOTS & (KEEL_MEM_PC_SLOTS - 1)) == 0, "PC slots must be a power of two");
+_Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2, "PC words must be lock-free");
+/* Count the certificate, payload start and both cursors per chunk, even when they fit
+ * existing padding. The table has no per-entry allocation or overflow list. */
+_Static_assert(sizeof(arena_obs_mode) + sizeof(arena_pc_stacks) +
+               (sizeof(keel_chunk_birth_t) + sizeof(uint16_t) + 2 * sizeof(uint32_t)) *
+               ((1ULL << 30) / KEEL_CHUNK_SIZE) <= 512 * 1024, "arena observation metadata budget");
+
+void keel_mem_set_obs_mode(keel_mem_obs_mode_t mode) {
+    keel_rt_atomic_store(&arena_obs_mode, mode, memory_order_relaxed);
+}
+
+static uint64_t arena_mix(uint64_t value) {
+    value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+uint32_t keel_mem_pc_intern(const uint64_t pcs[KEEL_MEM_PC_DEPTH]) {
+    if (!pcs[0]) return 0;
+    uint64_t hash = 0;
+    for (unsigned i = 0; i < KEEL_MEM_PC_DEPTH; ++i) {
+        if (pcs[i] == UINT64_MAX) return KEEL_MEM_PC_OVERFLOW;
+        hash = arena_mix(hash ^ pcs[i]);
+    }
+
+    const unsigned mask = KEEL_MEM_PC_SLOTS - 1;
+    unsigned slot = (unsigned)hash & mask;
+    for (unsigned probe = 0; probe < KEEL_MEM_PC_SLOTS; ++probe, slot = (slot + 1) & mask) {
+        unsigned i = 0;
+        /* Publish immutable PCs in order. A contender can finish a matching
+         * prefix itself. Every skipped slot has a permanent mismatch, so
+         * a stalled writer cannot block progress or split the overflow ID. */
+        for (; i < KEEL_MEM_PC_DEPTH; ++i) {
+            uint64_t pc = pcs[i] ? pcs[i] : UINT64_MAX;
+            _Atomic(uint64_t)* word = &arena_pc_stacks[slot][i];
+            uint64_t seen = keel_rt_atomic_load(word, memory_order_acquire);
+            if (!seen && keel_rt_atomic_cas(word, &seen, pc, memory_order_acq_rel, memory_order_acquire))
+                continue;
+            if (seen != pc) break;
+        }
+        if (i == KEEL_MEM_PC_DEPTH) return slot + 1;
+    }
+    return KEEL_MEM_PC_OVERFLOW;
+}
+
+bool keel_mem_pc_lookup(uint32_t id, uint64_t out[KEEL_MEM_PC_DEPTH]) {
+    if (id == 0 || id > KEEL_MEM_PC_SLOTS) return false;
+    _Atomic(uint64_t)* slot = arena_pc_stacks[id - 1];
+    /* The last PC publishes all earlier words, including words installed
+     * by other writers that helped complete this slot. */
+    uint64_t last = keel_rt_atomic_load(&slot[KEEL_MEM_PC_DEPTH - 1], memory_order_acquire);
+    if (!last) return false;
+    for (unsigned i = 0; i < KEEL_MEM_PC_DEPTH - 1; ++i) {
+        uint64_t pc = keel_rt_atomic_load(&slot[i], memory_order_relaxed);
+        out[i] = pc == UINT64_MAX ? 0 : pc;
+    }
+    out[KEEL_MEM_PC_DEPTH - 1] = last == UINT64_MAX ? 0 : last;
+    return true;
+}
+#else
+#define ARENA_NOINLINE
+#endif
+
 #if defined(__wasm__)
 #define KEEL_THREAD_LOCAL KEEL_WASM_TLS
 #elif defined(_WIN32)
@@ -856,6 +943,13 @@ static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
     return entry;
 }
 
+#if defined(KEEL_NATIVE_ARENA_OBS)
+static void arena_set_logical_end(chunk_record_t* entry, uint32_t end) {
+    entry->logical_end = end;
+    entry->bump_limit = end < KEEL_CHUNK_SIZE ? end : KEEL_CHUNK_SIZE;
+}
+#endif
+
 static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool shared) {
     keel_chunk_hdr_t* hdr = entry->base;
     hdr->mgr_id = mgr->public.mgr_id;
@@ -865,6 +959,11 @@ static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool share
     hdr->active_borrows = 0;
     hdr->destroyed = false;
     hdr->island_flags = mgr->modal ? &mgr->island_flags : NULL;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    hdr->arena_first_offset = ARENA_START;
+    ((arena_chunk_header_t*)hdr)->birth = (keel_chunk_birth_t){0};
+    arena_set_logical_end(entry, KEEL_CHUNK_SIZE);
+#endif
     if (shared) ++mgr->lease.refs;
     entry->arena = &mgr->lease;
     chain_append(arena_chain(entry), entry);
@@ -1050,8 +1149,106 @@ KEEL_WASM_ABI keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t
     return stats;
 }
 
-static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alignment,
-                                      bool shared, bool locked, bool* needs_gate) {
+#if defined(KEEL_NATIVE_ARENA_OBS)
+static inline keel_managed_ref_t arena_bump(arena_lease_t* lease, keel_chunk_hdr_t* hdr,
+                                           int64_t start, int64_t aligned, int64_t charge) {
+    hdr->used_bytes = start + aligned;
+    ++hdr->live_objects;
+    lease->stats.used_bytes += charge;
+    ++lease->stats.live_objects;
+    return (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
+}
+
+/* Both gate retries pass through the same three internal allocation frames. */
+enum { ARENA_PC_SKIP = 3 };
+#if !defined(__APPLE__) && !defined(_WIN32)
+typedef struct {
+    uint64_t pcs[KEEL_MEM_PC_DEPTH];
+    unsigned visited;
+} arena_pc_capture_t;
+
+static _Unwind_Reason_Code arena_capture_pc(struct _Unwind_Context* context, void* arg) {
+    arena_pc_capture_t* capture = arg;
+    unsigned frame = capture->visited++;
+    if (frame < ARENA_PC_SKIP) return _URC_NO_REASON;
+    capture->pcs[frame - ARENA_PC_SKIP] = _Unwind_GetIP(context);
+    return frame + 1 == ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
+
+/* The output lives in arena_alloc's frame, keeping that frame in the stack
+ * captured here regardless of sibling-call optimization. */
+static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, int64_t start,
+                                    int64_t aligned, bool oversized, bool shared, bool locked,
+                                    bool* needs_gate, keel_managed_ref_t* ref) {
+    keel_chunk_hdr_t* hdr = entry->base;
+    bool logical_growth = oversized || start > (int64_t)entry->logical_end - aligned;
+    int64_t charge = aligned + (logical_growth ? (int64_t)ARENA_START : start - hdr->used_bytes);
+    if (charge > mgr->public.budget_bytes - mgr->lease.stats.used_bytes) return;
+    /* A logical boundary may arrive while this physical chunk still has
+     * space. Reset the logical cursor without acquiring or recording a chunk. */
+    if (!oversized && logical_growth) {
+        int64_t next = (int64_t)ALIGN_TO((size_t)start, ARENA_ALIGNMENT);
+        if (next <= (int64_t)KEEL_CHUNK_SIZE - aligned) {
+            arena_set_logical_end(entry, (uint32_t)next + KEEL_CHUNK_SIZE - ARENA_START);
+            *ref = arena_bump(&mgr->lease, hdr, next, aligned, charge);
+            return;
+        }
+    }
+
+    uint32_t logical_remaining = logical_growth ? KEEL_CHUNK_SIZE - ARENA_START
+                                                : (uint32_t)(entry->logical_end - start);
+    /* Preserve the logical cursor's phase for later 16- and 64-byte bumps. */
+    size_t phase = logical_growth ? 0 : (size_t)start % ARENA_ALIGNMENT;
+    size_t block = oversized ? ALIGN_TO(aligned + ARENA_START, KEEL_CHUNK_SIZE) : KEEL_CHUNK_SIZE;
+    entry = !oversized ? take_cached_chunk(keel_mem_current_cache()) : NULL;
+    if (!entry) {
+        if (!locked) { *needs_gate = true; return; }
+        entry = acquire_arena_chunk(oversized ? CHUNK_ARENA_LARGE : CHUNK_ARENA, block);
+        if (!entry) return;
+    }
+    keel_perf_count(oversized ? KEEL_PERF_chunk_slow_path_oversized : KEEL_PERF_chunk_slow_path_growth, 1);
+    bind_arena_chunk(mgr, entry, shared);
+    start = ARENA_START + (int64_t)phase;
+    if (keel_rt_atomic_load(&arena_obs_mode, memory_order_relaxed) != KEEL_MEM_OBS_OFF) {
+        /* A spill needs a fresh offset to break fixed-stride phase lock.
+         * Leave room for the entire logical tail so it cannot spill again. */
+        size_t payload = logical_growth ? (size_t)aligned : logical_remaining;
+        size_t slack = block - (size_t)start - payload;
+        size_t limit = slack < KEEL_MEM_MAX_START_OFFSET ? slack : KEEL_MEM_MAX_START_OFFSET;
+        uint64_t sample = arena_mix((uintptr_t)entry->base ^ mgr->public.generation);
+        uint16_t offset = (uint16_t)((sample % (limit / ARENA_ALIGNMENT + 1)) * ARENA_ALIGNMENT);
+        start += offset;
+
+#if defined(_WIN32)
+        uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
+        void* frames[KEEL_MEM_PC_DEPTH];
+        unsigned count = CaptureStackBackTrace(ARENA_PC_SKIP, KEEL_MEM_PC_DEPTH, frames, NULL);
+        for (unsigned i = 0; i < count; ++i) pcs[i] = (uintptr_t)frames[i];
+#elif defined(__APPLE__)
+        uint64_t frames[ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH] = {0};
+        keel_debug_capture_pcs(frames, ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH);
+        const uint64_t* pcs = frames + ARENA_PC_SKIP;
+#else
+        arena_pc_capture_t capture = {0};
+        _Unwind_Backtrace(arena_capture_pc, &capture);
+        const uint64_t* pcs = capture.pcs;
+#endif
+        ((arena_chunk_header_t*)entry->base)->birth = (keel_chunk_birth_t){
+            .origin_mgr_id = mgr->public.mgr_id,
+            .pc_stack_id = keel_mem_pc_intern(pcs),
+            .start_offset = offset,
+        };
+    }
+    arena_set_logical_end(entry, (uint32_t)start + logical_remaining);
+    hdr = entry->base;
+    hdr->arena_first_offset = (uint16_t)start;
+    *ref = arena_bump(&mgr->lease, hdr, start, aligned, charge);
+}
+#endif
+
+static ARENA_NOINLINE keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alignment,
+                                                     bool shared, bool locked, bool* needs_gate) {
     keel_managed_ref_t ref = {NULL, 0};
     arena_lease_t* lease = &mgr->lease;
     if (mgr->island_flags & KEEL_CHUNK_FROZEN) return ref;
@@ -1060,6 +1257,17 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
     int64_t start = (int64_t)ALIGN_TO((size_t)hdr->used_bytes, alignment);
     int64_t aligned = (int64_t)ALIGN_TO(size ? size : 1, alignment);
     bool oversized = size > ARENA_LARGE_THRESHOLD;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    /* Fold oversized requests into the same boundary check as other growth. */
+    int64_t limit = (int64_t)entry->bump_limit - (int64_t)KEEL_CHUNK_SIZE * oversized;
+    if (start > limit - aligned) {
+        arena_grow(mgr, entry, start, aligned, oversized, shared, locked, needs_gate, &ref);
+        return ref;
+    }
+    int64_t charge = aligned + start - hdr->used_bytes;
+    if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
+    return arena_bump(lease, hdr, start, aligned, charge);
+#else
     bool grow = oversized || start > (int64_t)KEEL_CHUNK_SIZE - aligned;
     int64_t charge = aligned + (grow ? (int64_t)ARENA_START : start - hdr->used_bytes);
     if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
@@ -1084,9 +1292,10 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
     lease->stats.used_bytes += charge;
     ++lease->stats.live_objects;
     return ref;
+#endif
 }
 
-static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
+static ARENA_NOINLINE keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
     keel_managed_ref_t ref = {NULL, 0};
     if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START) return ref;
 #if SIZE_MAX > INT64_MAX
@@ -1132,6 +1341,25 @@ bool keel_mem_admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint
     keel_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
     return valid;
 }
+
+#if defined(KEEL_NATIVE_ARENA_OBS)
+bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out) {
+    if (!ref.ptr || !out) return false;
+    keel_mem_lock_chunks();
+    chunk_record_t* entry = keel_mem_find_chunk(keel_chunk_from_ptr(ref.ptr));
+    enum arena_state state;
+    bool found = false;
+    if (entry && keel_mem_is_arena_chunk(entry) &&
+        keel_mem_admit_arena_ref(entry, ref.ptr, &ref.generation, false, &state)) {
+        const arena_chunk_header_t* chunk = entry->base;
+        found = chunk->birth.origin_mgr_id != 0;
+        if (found) *out = chunk->birth;
+        keel_mem_leave_arena(entry->arena, state);
+    }
+    keel_mem_unlock_chunks();
+    return found;
+}
+#endif
 
 void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_state state) {
     keel_chunk_hdr_t* hdr = entry->base;
