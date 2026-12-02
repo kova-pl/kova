@@ -656,6 +656,9 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
     set(_keel_skip_backend_entry OFF)
     foreach(_entry IN LISTS _keel_backend_entries)
+        if(_entry STREQUAL "" OR _entry STREQUAL "\"\"")
+            continue()
+        endif()
         if(_entry MATCHES "^\"")
             separate_arguments(_argument UNIX_COMMAND "${_entry}")
             list(GET _argument 0 _entry)
@@ -664,10 +667,17 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
             set(_keel_skip_backend_entry OFF)
         elseif(_entry MATCHES "^(-l|-L|-F|--library-path|-rpath|-rpath-link|-framework|-weak_framework)$")
             set(_keel_skip_backend_entry ON)
-        elseif(NOT _entry MATCHES "^-")
+        elseif(NOT _entry MATCHES "^(-|/[A-Za-z][A-Za-z0-9_-]*(:|$))")
             # Resolve relative paths from the bootstrap command's working directory.
             get_filename_component(_path "${_entry}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-            if(EXISTS "${_path}" AND NOT IS_DIRECTORY "${_path}")
+            string(TOLOWER "${_entry}" _entry_lower)
+            # Keep file dependencies even when restored after configure. On Windows,
+            # a bare .lib name can come from the linker search path. Use an explicit
+            # path to track a local .lib that is absent at configure time.
+            if(NOT IS_DIRECTORY "${_path}" AND
+               (EXISTS "${_path}" OR _entry MATCHES "[/\\\\]" OR
+                (_entry_lower MATCHES "\\.(a|lib|o|obj|so(\\.[0-9]+)*|dylib|tbd|dll)$" AND
+                 NOT (WIN32 AND _entry_lower MATCHES "\\.lib$"))))
                 list(APPEND _keel_prebuilt_backend_inputs "${_path}")
             endif()
         endif()
