@@ -94,20 +94,27 @@ def main() -> None:
     parser.add_argument("--llvm-dir", default="")
     parser.add_argument("--lld-dir", default="")
     parser.add_argument("--osx-architectures", default="")
-    parser.add_argument("--bootstrap-keelc", type=Path, help="Already-built keelc for the missing-import check")
-    parser.add_argument("--backend-rsp", type=Path, help="Backend response file beside keelc by default")
+    parser.add_argument("--prebuilt-keelc", "--bootstrap-keelc", type=Path, help="Already-built keelc for the probe")
+    parser.add_argument("--prebuilt-backend-rsp", "--backend-rsp", type=Path,
+                        help="Backend response file beside keelc by default")
     parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the KIR seed")
     args = parser.parse_args()
 
     source = args.source_dir.resolve()
-    fast = args.bootstrap_keelc is not None and not args.full_cold_bootstrap
-    if fast:
-        compiler = args.bootstrap_keelc.resolve()
-        backend_rsp = (args.backend_rsp or compiler.with_name("keel_backend_libs.rsp")).resolve()
-        if not compiler.is_file():
-            parser.error(f"bootstrap compiler does not exist: {compiler}")
-        if not backend_rsp.is_file():
-            parser.error(f"backend response file does not exist: {backend_rsp}")
+    fast = False
+    if not args.full_cold_bootstrap:
+        compiler = args.prebuilt_keelc
+        if compiler is None:
+            missing = "no prebuilt compiler was specified"
+        elif not compiler.is_file():
+            missing = f"prebuilt compiler is unavailable at {compiler}"
+        else:
+            compiler = compiler.resolve()
+            backend_rsp = (args.prebuilt_backend_rsp or compiler.with_name("keel_backend_libs.rsp")).resolve()
+            fast = backend_rsp.is_file()
+            missing = f"prebuilt backend response file is unavailable at {backend_rsp}"
+        if not fast:
+            print(f"Falling back to cold bootstrap because {missing}.", file=sys.stderr)
 
     with tempfile.TemporaryDirectory(prefix="keel-bootstrap-deps-") as temporary:
         workspace = Path(temporary)

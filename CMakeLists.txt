@@ -850,8 +850,8 @@ set(_keel_bootstrap_dependency_test
 )
 add_test(NAME keelc_bootstrap_dependencies
     COMMAND ${_keel_bootstrap_dependency_test}
-            --bootstrap-keelc "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
-set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 60)
+            --prebuilt-keelc "${_keel_public_exe}" --prebuilt-backend-rsp "${_keel_backend_rsp}")
+set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
 if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
     add_test(NAME keelc_bootstrap_dependencies_full
         COMMAND ${_keel_bootstrap_dependency_test} --full-cold-bootstrap)
