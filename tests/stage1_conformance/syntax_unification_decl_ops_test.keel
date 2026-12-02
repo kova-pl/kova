@@ -18,8 +18,11 @@ fn decl_fixture(source: String) -> CompilerState {
     lex_source(st, source, "decl-ops.keel")
     collect_aggregate_names(st, 0)
     enable_unwind_defers(st)
+    collect_trait_signatures(st, 0, true)
+    collect_trait_signatures(st, 0, false)
     let tests = ivec_new()
     if error_count(st) == 0 { collect_signatures(st, 0, tests) }
+    if error_count(st) == 0 { check_generic_definitions(st) }
     let mut i = 0
     while error_count(st) == 0 && i < ivec_len(st.declarations) {
         emit_declaration(st, ivec_get(st.declarations, i))
@@ -146,8 +149,36 @@ fn decl_legacy[T: DeclFactory]() -> i64 { return T::make() }
 
 fn decl_const_value[const N: usize]() -> i64 { return N.lossy_to[i64]() }
 
+fn decl_closed_shadow[T: DeclFactory]() -> i64 {
+    if true { let T = 0 }
+    return T.make()
+}
+
+// Deliberately never instantiated: definition checking must see type access.
+fn decl_unused_closed_shadow[T: DeclFactory]() -> i64 {
+    if true { let mut T = 0 }
+    return T.make()
+}
+
+struct DeclLocal { value: i64 }
+impl DeclLocal { fn read(self) -> i64 { return self.value } }
+
+fn decl_live_shadow[T: DeclFactory]() -> i64 {
+    let T: DeclLocal = DeclLocal { value: 7 }
+    if true {
+        let T: DeclLocal = DeclLocal { value: 9 }
+        if true { assert_eq(T.read(), 9) }
+        assert_eq(T.read(), 9)
+    }
+    return T.read()
+}
+
 fn decl_associated() {
     assert_eq(decl_const_value[4](), 4)
+    assert_eq(decl_closed_shadow[DeclBox[i64]](), 42)
+    assert_eq(decl_live_shadow[DeclBox[i64]](), 7)
+    let unused = decl_fixture("trait Factory { fn make() -> i64 } fn unused[T: Factory]() -> i64 { if true { let T = 0 }; return T.make() }")
+    assert_eq(error_count(unused), 0)
     decl_error("fn f[T]() { T.inherent() }", "E0201", "no declared bound")
     decl_error("fn f[T]() { let x = T.Red }", "E0201", "no declared bound")
     decl_error("fn f[T]() { let x = T {} }", "E0201", "struct literal")
