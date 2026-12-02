@@ -7577,6 +7577,40 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     return signature
 }
 
+// Find the conditional body without treating braces in the subject as its
+// opener. Delimited operands and named struct literals belong to the subject.
+fn parameter_binding_body(st: CompilerState, start: i64, end: i64) -> i64 {
+    let mut depth = 0
+    let mut subject = false
+    let mut i = start
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 && kind == 61 { subject = true }
+        if depth == 0 && subject && kind == 123 {
+            let mut type_pos = i - 1
+            if ivec_get(st.tok_kinds, type_pos) == 93 {
+                let mut brackets = 1
+                while type_pos > start && brackets > 0 {
+                    type_pos -= 1
+                    let token = ivec_get(st.tok_kinds, type_pos)
+                    if token == 93 { brackets += 1 }
+                    if token == 91 { brackets -= 1 }
+                }
+                type_pos -= 1
+            }
+            let name = token_text(st, type_pos)
+            let literal = ivec_get(st.tok_kinds, type_pos) == 1 &&
+                (lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
+                 lookup_type_alias(st, name) != 0)
+            if !literal && ivec_get(st.tok_kinds, i - 1) != 61 { return i }
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        i += 1
+    }
+    return end
+}
+
 // Canonicalize a resolved type-parameter separator for the legacy generic
 // definition checker. Keep token spelling and source coordinates unchanged.
 // Value bindings retain a dot and are resolved by ordinary member analysis.
@@ -7584,6 +7618,7 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
     let positions = ivec_get(signature, 1)
     let start = ivec_get(signature, 7)
     let locals = Vec[GenericBodyBinding].new()
+    let conditional_bodies = ivec_new()
     let mut depth = 0
     let mut i = start
     while i + 2 < end {
@@ -7591,6 +7626,13 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
         let name = token_text(st, i)
         if kind == 123 {
             depth += 1
+            let mut j = 0
+            while j < ivec_len(conditional_bodies) {
+                if ivec_get(conditional_bodies, j) == i {
+                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth })
+                }
+                j += 2
+            }
         } else if kind == 125 {
             depth -= 1
             while locals.len() > 0 && locals.index_get(locals.len() - 1).depth > depth {
@@ -7598,11 +7640,15 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
             }
         } else if name == "let" {
             let binding = if token_text(st, i + 1) == "mut" { i + 2 } else { i + 1 }
-            // Conditional bindings belong to the following body, not the
-            // enclosing block (and must expire before an else branch).
+            // Activate conditional bindings only at the branch opener, after
+            // the subject has been scanned, and expire them before else.
             let head = token_text(st, i - 1)
-            let binding_depth = if head == "if" || head == "while" { depth + 1 } else { depth }
-            locals.push(GenericBodyBinding { pos: binding, type_pos: -1, depth: binding_depth })
+            if head == "if" || head == "while" {
+                let _body = ivec_push(conditional_bodies, parameter_binding_body(st, binding, end))
+                let _binding = ivec_push(conditional_bodies, binding)
+            } else {
+                locals.push(GenericBodyBinding { pos: binding, type_pos: -1, depth: depth })
+            }
         }
         let parameter_index = type_parameter_index(st, parameters, name)
         if parameter_index >= 0 && ivec_get(st.tok_kinds, i) == 1 && ivec_get(st.tok_kinds, i - 1) != 46 {
