@@ -1,7 +1,44 @@
 #pragma once
 
-#include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_mem.h"
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+#define KEEL_NATIVE_ARENA_OBS 1
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    KEEL_MEM_PC_DEPTH = 4,
+    KEEL_MEM_PC_SLOTS = 2048,
+    KEEL_MEM_PC_OVERFLOW = KEEL_MEM_PC_SLOTS + 1,
+    KEEL_MEM_MAX_START_OFFSET = 512,
+    /* Limit for reporting a path back to gc->root. */
+    KEEL_MEM_GC_ROOT_DEPTH = 8,
+};
+
+typedef enum {
+    KEEL_MEM_OBS_OFF,
+    KEEL_MEM_CENSUS,
+    KEEL_MEM_SAFE_RECLAIM,
+} keel_mem_obs_mode_t;
+
+/* Both observation modes record subsequent growth. Existing records persist. */
+void keel_mem_set_obs_mode(keel_mem_obs_mode_t mode);
+/* An all-zero stack is unknown (ID 0). Slot IDs are stable for process life.
+ * Zero frames pad short stacks. UINT64_MAX is reserved for the padding encoding. */
+uint32_t keel_mem_pc_intern(const uint64_t pcs[KEEL_MEM_PC_DEPTH]);
+bool keel_mem_pc_lookup(uint32_t id, uint64_t out[KEEL_MEM_PC_DEPTH]);
+/* Resolves the chunk for a live arena ref while its lease is admitted. */
+bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+#ifndef __cplusplus
+#include "keel/runtime/rt_alloc.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
 
@@ -44,6 +81,12 @@ typedef struct keel_pool_slab keel_pool_slab_t;
 typedef struct arena_lease arena_lease_t;
 typedef struct keel_chunk_record {
     void* base;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    /* Translate the unshifted arena boundary into physical coordinates.
+     * The bump limit is the earlier of the logical and physical boundaries. */
+    uint32_t logical_end;
+    uint32_t bump_limit;
+#endif
 #if defined(__wasm__)
     size_t pages;
 #endif
@@ -211,3 +254,4 @@ static inline const void* keel_mem_island_import_frozen(keel_island_t*** imports
 void keel_mem_island_drop_ref(keel_island_t* island, keel_island_t** pending);
 void keel_mem_island_reclaim(keel_island_t* pending);
 #endif
+#endif /* !__cplusplus */

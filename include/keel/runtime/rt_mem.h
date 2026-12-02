@@ -38,6 +38,16 @@ typedef struct keel_chunk_hdr {
 #endif
 } keel_chunk_hdr_t;
 
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+/* Native arena growth provenance, stored in the chunk's header padding. */
+typedef struct {
+    uint64_t origin_mgr_id;
+    uint32_t pc_stack_id;
+    uint16_t start_offset;
+    uint16_t reserved;
+} keel_chunk_birth_t;
+#endif
+
 struct keel_chunk_mgr {
     keel_chunk_hdr_t* chunk;
     uint64_t mgr_id;
