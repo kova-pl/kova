@@ -667,7 +667,7 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
             set(_keel_skip_backend_entry OFF)
         elseif(_entry MATCHES "^(-l|-L|-F|--library-path|-rpath|-rpath-link|-framework|-weak_framework)$")
             set(_keel_skip_backend_entry ON)
-        elseif(NOT _entry MATCHES "^(-|/[A-Za-z][A-Za-z0-9_-]*(:|$))")
+        elseif(NOT _entry MATCHES "^-" AND NOT (WIN32 AND _entry MATCHES "^/[A-Za-z][A-Za-z0-9_-]*(:|$)"))
             # Resolve relative paths from the bootstrap command's working directory.
             get_filename_component(_path "${_entry}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
             string(TOLOWER "${_entry}" _entry_lower)
