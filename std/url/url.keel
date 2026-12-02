@@ -7,6 +7,7 @@ import query
 
 import std.internal.rt
 
+extern "c" fn keel_str_concat(a: String, b: String) -> String
 extern "c" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
 extern "c" fn keel_buf_take_text_value(h: i64) -> i64
 
@@ -305,8 +306,13 @@ impl Url {
         if self.raw_query == "" && !self.has_query {
             return path
         }
-        // The C adapters borrow inline operands through stack scratch storage;
-        // snapshot only the completed target so short results stay inline.
+        // The compiler lowers this entry to value-ABI concatenation, copying
+        // inline bytes directly. Both intermediate and result fit in 23 bytes.
+        if url_size(path) + 1 + url_size(self.raw_query) <= 23 {
+            return unsafe { keel_str_concat(keel_str_concat(path, "?"), self.raw_query) }
+        }
+        // Longer targets borrow operands through the C adapters' stack scratch
+        // storage and snapshot only the completed buffer.
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe {
