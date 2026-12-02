@@ -32,8 +32,8 @@ def run(command: list[str], *, cwd: Path | None = None, expect_failure: bool = F
 
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
-    # Keep the CMake project and its source inputs. Build trees can be arbitrarily large.
-    fast_roots = {"CMakeLists.txt", "bootstrap", "cmake", "include", "scripts", "src", "stage1", "std", "tests"}
+    # The prebuilt backend configuration only needs the Stage-1 project inputs.
+    fast_roots = {"CMakeLists.txt", "scripts", "stage1", "std"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
@@ -118,11 +118,6 @@ def main() -> None:
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {
             "CMAKE_BUILD_TYPE": args.build_type,
-            "CMAKE_C_COMPILER": args.c_compiler,
-            "CMAKE_CXX_COMPILER": args.cxx_compiler,
-            "LLVM_DIR": args.llvm_dir,
-            "LLD_DIR": args.lld_dir,
-            "CMAKE_OSX_ARCHITECTURES": args.osx_architectures,
             "Python3_EXECUTABLE": sys.executable,
             "KEEL_BOOTSTRAP_FROM_SEED": "OFF" if fast else "ON",
         }
@@ -131,6 +126,14 @@ def main() -> None:
             write_bootstrap_probe(probe)
             cache_values["KEELC_BOOTSTRAP"] = str(probe)
             cache_values["KEEL_BOOTSTRAP_BACKEND_RSP"] = str(backend_rsp)
+        else:
+            cache_values.update(
+                CMAKE_C_COMPILER=args.c_compiler,
+                CMAKE_CXX_COMPILER=args.cxx_compiler,
+                LLVM_DIR=args.llvm_dir,
+                LLD_DIR=args.lld_dir,
+                CMAKE_OSX_ARCHITECTURES=args.osx_architectures,
+            )
         configure.extend(f"-D{key}={value}" for key, value in cache_values.items() if value)
         run(configure)
 
