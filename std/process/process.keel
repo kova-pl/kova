@@ -13,20 +13,20 @@ import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 
-extern "c" fn getenv(name: String) -> i64
-extern "c" fn getcwd(buffer: *mut u8, size: usize) -> i64
-extern "c" fn strlen(address: *mut u8) -> i64
-extern "c" fn getpid() -> i32
+extern "C" fn getenv(name: String) -> i64
+extern "C" fn getcwd(buffer: *mut u8, size: usize) -> i64
+extern "C" fn strlen(address: *mut u8) -> i64
+extern "C" fn getpid() -> i32
 
-extern "c" fn keel_process_capture_create(argc: i64) -> i64
-extern "c" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
-extern "c" fn keel_process_capture_run(handle: i64, max_bytes: i64, timeout_ns: i64) -> i32
-extern "c" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
-extern "c" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
-extern "c" fn keel_process_capture_exit_code(handle: i64) -> i64
-extern "c" fn keel_process_capture_signal(handle: i64) -> i32
-extern "c" fn keel_process_capture_timed_out(handle: i64) -> i32
-extern "c" fn keel_process_capture_destroy(handle: i64) -> void
+extern "C" fn keel_process_capture_create(argc: i64) -> i64
+extern "C" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
+extern "C" fn keel_process_capture_run(handle: i64, max_bytes: i64, timeout_ns: i64) -> i32
+extern "C" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
+extern "C" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
+extern "C" fn keel_process_capture_exit_code(handle: i64) -> i64
+extern "C" fn keel_process_capture_signal(handle: i64) -> i32
+extern "C" fn keel_process_capture_timed_out(handle: i64) -> i32
+extern "C" fn keel_process_capture_destroy(handle: i64) -> void
 
 pub enum ProcessErr {
     EmptyProgram,
@@ -84,7 +84,7 @@ fn process_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: S
 
 fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> Result[ByteBuffer, ProcessErr] {
     let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
-    let bytes = Bytes.with_capacity(size) catch |_| {
+    let bytes = Bytes.with_capacity(size) catch {
         return Err(ProcessErr.System)
     }
     if unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) } < 0 {
@@ -100,7 +100,7 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, time
         return Err(process_status_error(builtin.to[i64](status)))
     }
     let stdout = try process_take_bytes(handle, 0)
-    let stderr = process_take_bytes(handle, 1) catch |error| {
+    let stderr = process_take_bytes(handle, 1) catch error {
         stdout.destroy()
         return Err(error)
     }
@@ -129,7 +129,7 @@ fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
     try process_set_arg(handle, 0, program)
     let mut index = 0
     while index < arguments.len() {
-        let value = arguments.get(index) orelse {
+        let Some(value) = arguments.get(index) else {
             return Err(ProcessErr.InvalidArgument)
         }
         try process_set_arg(handle, index + 1, value)
@@ -152,14 +152,14 @@ impl CmdOutput {
     }
 
     pub fn stdout_str(self) -> Result[String, ProcessErr] {
-        let text = self.raw.stdout.to_str() catch |_| {
+        let text = self.raw.stdout.to_str() catch {
             return Err(ProcessErr.InvalidUtf8)
         }
         return Ok(text)
     }
 
     pub fn stderr_str(self) -> Result[String, ProcessErr] {
-        let text = self.raw.stderr.to_str() catch |_| {
+        let text = self.raw.stderr.to_str() catch {
             return Err(ProcessErr.InvalidUtf8)
         }
         return Ok(text)
@@ -198,7 +198,7 @@ fn shell_quote(value: String) -> String {
         index += 1
     }
     unsafe { keel_buf_push_byte(buffer, 39) }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
 pub struct Cmd {
@@ -229,7 +229,7 @@ impl Cmd {
     pub fn args(self, values: Vec[String]) -> Cmd {
         let mut index = 0
         while index < values.len() {
-            let value = values.get(index) orelse { break }
+            let Some(value) = values.get(index) else { break }
             self.argv.push(value)
             index += 1
         }
@@ -256,14 +256,14 @@ impl Cmd {
         unsafe { keel_buf_push_str(buffer, shell_quote(self.program)) }
         let mut index = 0
         while index < self.argv.len() {
-            let value = self.argv.get(index) orelse { break }
+            let Some(value) = self.argv.get(index) else { break }
             unsafe {
                 keel_buf_push_byte(buffer, 32)
                 keel_buf_push_str(buffer, shell_quote(value))
             }
             index += 1
         }
-        return unsafe { keel_buf_as_str(buffer) } ++ ""
+        return unsafe { keel_buf_as_str(buffer) } + ""
     }
 
     fn timeout_ns(self) -> Result[i64, ProcessErr] {
@@ -279,12 +279,12 @@ impl Cmd {
     // Consumes the argument buffer, so a Cmd must not be reused after running.
     pub fn output(self) -> Result[CmdOutput, ProcessErr] {
         let argv = self.argv
-        let timeout = self.timeout_ns() catch |error| {
+        let timeout = self.timeout_ns() catch error {
             argv.destroy()
             return Err(error)
         }
         let max_bytes = self.max_bytes
-        let raw = run_process(self.program, argv, max_bytes, timeout) catch |error| {
+        let raw = run_process(self.program, argv, max_bytes, timeout) catch error {
             argv.destroy()
             return Err(error)
         }
@@ -347,14 +347,14 @@ pub fn current_args() -> Vec[String] {
     let mut index = 0
     while index < count {
         let value = unsafe { keel_argv(index) }
-        values.push(value ++ "")
+        values.push(value + "")
         index += 1
     }
     return values
 }
 
 pub fn current_dir() -> Result[String, ProcessErr] {
-    let buffer = Bytes.with_capacity(4096) catch |_| {
+    let buffer = Bytes.with_capacity(4096) catch {
         return Err(ProcessErr.System)
     }
     defer buffer.destroy()
@@ -365,7 +365,7 @@ pub fn current_dir() -> Result[String, ProcessErr] {
     }
     let length = unsafe { strlen(data) }
     unsafe { keel_bytes_commit(buffer.runtime_handle(), length) }
-    let directory = buffer.to_str() catch |_| {
+    let directory = buffer.to_str() catch {
         return Err(ProcessErr.InvalidUtf8)
     }
     return Ok(directory)
@@ -390,7 +390,7 @@ pub fn env_get(key: String) -> Option[String] {
         unsafe { keel_buf_push_byte(buffer, builtin.to[i64](ptr_load[u8](pointer, index))) }
         index += 1
     }
-    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+    return Some(unsafe { keel_buf_as_str(buffer) } + "")
 }
 
 pub fn env_or(key: String, fallback: String) -> String {
