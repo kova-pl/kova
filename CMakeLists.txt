@@ -644,12 +644,34 @@ list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
+set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
     if(NOT KEELC_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
        OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
         message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KEELC_BOOTSTRAP and an existing response file")
     endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
+    # The backend reads one optionally quoted linker argument per line.
+    file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
+    set(_keel_skip_backend_entry OFF)
+    foreach(_entry IN LISTS _keel_backend_entries)
+        if(_entry MATCHES "^\"")
+            separate_arguments(_argument UNIX_COMMAND "${_entry}")
+            list(GET _argument 0 _entry)
+        endif()
+        if(_keel_skip_backend_entry)
+            set(_keel_skip_backend_entry OFF)
+        elseif(_entry MATCHES "^(-l|-L|-F|--library-path|-rpath|-rpath-link|-framework|-weak_framework)$")
+            set(_keel_skip_backend_entry ON)
+        elseif(NOT _entry MATCHES "^-")
+            # Resolve relative paths from the bootstrap command's working directory.
+            get_filename_component(_path "${_entry}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+            if(EXISTS "${_path}" AND NOT IS_DIRECTORY "${_path}")
+                list(APPEND _keel_prebuilt_backend_inputs "${_path}")
+            endif()
+        endif()
+    endforeach()
 endif()
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
@@ -791,6 +813,7 @@ add_custom_command(
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+            ${_keel_prebuilt_backend_inputs}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
