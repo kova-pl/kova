@@ -1,11 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
-project(keelc VERSION 0.2.0 LANGUAGES C CXX)
 
 set(KEELC_BOOTSTRAP "" CACHE FILEPATH
-    "Optional path to an existing keelc binary to bootstrap stage1 without building the C++ Stage-0 seed")
+    "Optional path to an existing keelc executable or Python wrapper to bootstrap Stage-1")
+set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
+    "Prebuilt backend linker response file for a compiler-only build with KEELC_BOOTSTRAP")
+
+if(KEEL_BOOTSTRAP_BACKEND_RSP)
+    project(keelc VERSION 0.2.0 LANGUAGES NONE)
+else()
+    project(keelc VERSION 0.2.0 LANGUAGES C CXX)
+endif()
+
 option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.kir via C-ABI backend without building the C++ Stage-0 frontend binary"
     ON)
+option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap dependency test" OFF)
 option(KEEL_LEGACY_STAGE0 "Enable the legacy C++ source bootstrap and its compiler comparisons" OFF)
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
@@ -18,7 +27,7 @@ if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
     unset(_keel_llvm_targets_help)
 endif()
 
-if(KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     get_property(_keel_llvm_targets_type CACHE KEEL_LLVM_TARGETS PROPERTY TYPE)
     set(_keel_llvm_targets_value "$CACHE{KEEL_LLVM_TARGETS}")
     include(cmake/llvm_release/targets.cmake)
@@ -37,6 +46,7 @@ if(KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     _keel_restore_llvm_targets_cache()
     cmake_language(DEFER CALL _keel_restore_llvm_targets_cache)
 endif()
+
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir" CACHE FILEPATH
     "Path to the Stage-1 KIR bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
 
@@ -48,6 +58,8 @@ if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTR
     message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
 endif()
 
+# A prebuilt backend provides the native inputs for the Stage-1 rules below.
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -619,7 +631,9 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
-# Private source bootstrap seed
+endif()
+
+# Stage-1 compiler bootstrap
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
@@ -630,6 +644,45 @@ list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
+set(_keel_prebuilt_backend_inputs "")
+if(KEEL_BOOTSTRAP_BACKEND_RSP)
+    if(NOT KEELC_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
+       OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KEELC_BOOTSTRAP and an existing response file")
+    endif()
+    set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
+    # The backend reads one optionally quoted linker argument per line.
+    file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
+    set(_keel_skip_backend_entry OFF)
+    foreach(_entry IN LISTS _keel_backend_entries)
+        if(_entry STREQUAL "" OR _entry STREQUAL "\"\"")
+            continue()
+        endif()
+        if(_entry MATCHES "^\"")
+            separate_arguments(_argument UNIX_COMMAND "${_entry}")
+            list(GET _argument 0 _entry)
+        endif()
+        if(_keel_skip_backend_entry)
+            set(_keel_skip_backend_entry OFF)
+        elseif(_entry MATCHES "^(-l|-L|-F|--library-path|-rpath|-rpath-link|-framework|-weak_framework)$")
+            set(_keel_skip_backend_entry ON)
+        elseif(NOT _entry MATCHES "^-" AND NOT (WIN32 AND _entry MATCHES "^/[A-Za-z][A-Za-z0-9_-]*(:|$)"))
+            # Resolve relative paths from the bootstrap command's working directory.
+            get_filename_component(_path "${_entry}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+            string(TOLOWER "${_entry}" _entry_lower)
+            # Keep file dependencies even when restored after configure. On Windows,
+            # a bare .lib name can come from the linker search path. Use an explicit
+            # path to track a local .lib that is absent at configure time.
+            if(NOT IS_DIRECTORY "${_path}" AND
+               (EXISTS "${_path}" OR _entry MATCHES "[/\\\\]" OR
+                (_entry_lower MATCHES "\\.(a|lib|o|obj|so(\\.[0-9]+)*|dylib|tbd|dll)$" AND
+                 NOT (WIN32 AND _entry_lower MATCHES "\\.lib$"))))
+                list(APPEND _keel_prebuilt_backend_inputs "${_path}")
+            endif()
+        endif()
+    endforeach()
+endif()
 set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
@@ -642,6 +695,9 @@ if(KEELC_BOOTSTRAP)
     endif()
     set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
     set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
+    if(KEELC_BOOTSTRAP MATCHES "\\.py$")
+        list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
+    endif()
     set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
     # The C++ seed adds keel_backend_libs.rsp automatically when it sees the
     # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
@@ -663,31 +719,33 @@ else()
     set(_keel_stage1_bootstrap_flags "")
 endif()
 
-if(KEEL_LEGACY_STAGE0)
+if(KEEL_LEGACY_STAGE0 AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-bootstrap ${_keel_bootstrap_exclude_from_all} src/main.cpp)
     target_link_libraries(keelc-bootstrap PRIVATE keel_driver)
     keel_enable_warnings(keelc-bootstrap)
     keel_apply_rpath(keelc-bootstrap)
 endif()
 
-add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
-keel_enable_warnings(keelc-seed-boot)
-keel_apply_rpath(keelc-seed-boot)
-
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
 
-add_custom_command(
-    OUTPUT "${_keel_backend_rsp}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
-            "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
-    DEPENDS keelc-seed-boot scripts/gen_backend_rsp.py
-    VERBATIM
-    COMMENT "Extracting linker inputs from keelc-seed-boot"
-)
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
+    target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
+    keel_enable_warnings(keelc-seed-boot)
+    keel_apply_rpath(keelc-seed-boot)
+
+    add_custom_command(
+        OUTPUT "${_keel_backend_rsp}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
+                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
+        DEPENDS keelc-seed-boot scripts/gen_backend_rsp.py
+        VERBATIM
+        COMMENT "Extracting linker inputs from keelc-seed-boot"
+    )
+endif()
 
 if(KEEL_BOOTSTRAP_FROM_SEED)
     # The frozen pre-BC-04 seed cannot parse explicit conversions. Build one
@@ -750,37 +808,25 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         VERBATIM
         COMMENT "Materializing Stage-1 seed compiler from bootstrap/stage1_seed.kir"
     )
-    add_custom_command(
-        OUTPUT "${_keel_stage1_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_bootstrap_command}"
-                build "stage1/keelc_s1.keel"
-                -o "${_keel_stage1_exe}"
-                ${_keel_stage1_bootstrap_flags}
-                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-        VERBATIM
-        COMMENT "Bootstrapping the self-hosted keelc from Stage-1 KIR seed"
-    )
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc from Stage-1 KIR seed")
 else()
-    add_custom_command(
-        OUTPUT "${_keel_stage1_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_bootstrap_command}"
-                build "stage1/keelc_s1.keel"
-                -o "${_keel_stage1_exe}"
-                ${_keel_stage1_bootstrap_flags}
-                # Keep the bootstrap seed at -O0 in Debug builds, and optimize the
-                # self-hosted compiler for Release/RelWithDebInfo (single- and
-                # multi-config generators).
-                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-        VERBATIM
-        COMMENT "Bootstrapping the self-hosted keelc"
-    )
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc")
 endif()
+add_custom_command(
+    OUTPUT "${_keel_stage1_exe}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
+    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage1_bootstrap_command}
+            build "stage1/keelc_s1.keel"
+            -o "${_keel_stage1_exe}"
+            ${_keel_stage1_bootstrap_flags}
+            # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
+            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
+            ${_keel_prebuilt_backend_inputs}
+    VERBATIM
+    COMMENT "${_keel_stage1_bootstrap_message}"
+)
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename. Recreate either public copy on demand.
 if(UNIX)
@@ -802,6 +848,12 @@ else()
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 
+# The prebuilt compiler and response file provide the inputs for the same
+# Stage-1 rules above without configuring the native toolchain.
+if(KEEL_BOOTSTRAP_BACKEND_RSP)
+    return()
+endif()
+
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
@@ -817,17 +869,28 @@ endif()
 
 # Tests
 enable_testing()
+set(_keel_bootstrap_dependency_test
+    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
+    --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    --cmake "${CMAKE_COMMAND}"
+    --generator "${CMAKE_GENERATOR}"
+    "--build-type=${CMAKE_BUILD_TYPE}"
+    "--c-compiler=${CMAKE_C_COMPILER}"
+    "--cxx-compiler=${CMAKE_CXX_COMPILER}"
+    "--llvm-dir=${LLVM_DIR}"
+    "--lld-dir=${LLD_DIR}"
+)
 add_test(NAME keelc_bootstrap_dependencies
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
-            --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
-            --cmake "${CMAKE_COMMAND}"
-            --generator "${CMAKE_GENERATOR}"
-            --build-type "${CMAKE_BUILD_TYPE}"
-            --cxx-compiler "${CMAKE_CXX_COMPILER}"
-            --llvm-dir "${LLVM_DIR}"
-            --lld-dir "${LLD_DIR}"
-            --osx-architectures "${CMAKE_OSX_ARCHITECTURES}")
+    COMMAND ${_keel_bootstrap_dependency_test}
+            "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
+            --prebuilt-keelc "${_keel_public_exe}" --prebuilt-backend-rsp "${_keel_backend_rsp}")
 set_tests_properties(keelc_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
+if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
+    add_test(NAME keelc_bootstrap_dependencies_full
+        COMMAND ${_keel_bootstrap_dependency_test}
+                "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}" --full-cold-bootstrap)
+    set_tests_properties(keelc_bootstrap_dependencies_full PROPERTIES LABELS "slow;bootstrap" TIMEOUT 1800)
+endif()
 set(_keel_audit_nm_arg "")
 if(WIN32)
     find_program(KEEL_AUDIT_NM NAMES llvm-nm

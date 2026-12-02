@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted keelc"
+STAGE1_ENTRY = "stage1/keelc_s1.keel"
 
 
 def run(command: list[str], *, expect_failure: bool = False) -> str:
@@ -26,60 +30,146 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
     return result.stdout
 
 
+def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
+    # The prebuilt backend configuration only needs the Stage-1 project inputs.
+    fast_roots = {"CMakeLists.txt", "scripts", "stage1", "std"}
+
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        excluded = {".git", ".cache", "__pycache__"}
+        excluded.update(name for name in names if name.startswith("cmake-build-"))
+        if Path(directory) == source:
+            excluded.add("build")
+            if fast:
+                excluded.update(set(names) - fast_roots)
+        return excluded.intersection(names)
+
+    shutil.copytree(source, clone, ignore=ignored)
+
+
+def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
+    probe.write_text(
+        f"""from pathlib import Path
+import subprocess
+import sys
+
+if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
+    sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
+
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2]])
+if result.returncode:
+    sys.exit(result.returncode)
+
+output = Path(sys.argv[4])
+output.write_bytes(b"bootstrap dependency probe\\n")
+output.chmod(0o755)
+with Path(__file__).with_suffix(".log").open("ab") as log:
+    log.write(b"invoked\\n")
+""",
+        encoding="utf-8",
+    )
+
+
+def append_marker(source: Path, marker: str, *, output: Path) -> None:
+    with source.open("a", encoding="utf-8") as source_file:
+        source_file.write(f"\n// {marker}\n")
+
+    # A change inside the same filesystem clock tick may otherwise appear up to date.
+    output_mtime = output.stat().st_mtime_ns
+    deadline = time.monotonic() + 3
+    while source.stat().st_mtime_ns <= output_mtime:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"could not make {source} newer than {output}")
+        time.sleep(0.1)
+        os.utime(source)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--cmake", required=True)
     parser.add_argument("--generator", required=True)
     parser.add_argument("--build-type", default="")
+    parser.add_argument("--c-compiler", default="")
     parser.add_argument("--cxx-compiler", default="")
     parser.add_argument("--llvm-dir", default="")
     parser.add_argument("--lld-dir", default="")
     parser.add_argument("--osx-architectures", default="")
+    parser.add_argument("--prebuilt-keelc", "--bootstrap-keelc", type=Path, help="Already-built keelc for the probe")
+    parser.add_argument("--prebuilt-backend-rsp", "--backend-rsp", type=Path,
+                        help="Backend response file beside keelc by default")
+    parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the KIR seed")
     args = parser.parse_args()
 
     source = args.source_dir.resolve()
-
-    def ignored(directory: str, names: list[str]) -> set[str]:
-        excluded = {".git"}
-        if Path(directory).resolve() == source:
-            excluded.update(name for name in names if name == "build" or name.startswith("cmake-build-"))
-        return excluded.intersection(names)
+    fast = False
+    if not args.full_cold_bootstrap:
+        compiler = args.prebuilt_keelc
+        if compiler is None:
+            missing = "no prebuilt compiler was specified"
+        elif not compiler.is_file():
+            missing = f"prebuilt compiler is unavailable at {compiler}"
+        else:
+            compiler = compiler.resolve()
+            backend_rsp = (args.prebuilt_backend_rsp or compiler.with_name("keel_backend_libs.rsp")).resolve()
+            fast = backend_rsp.is_file()
+            missing = f"prebuilt backend response file is unavailable at {backend_rsp}"
+        if not fast:
+            print(f"Falling back to cold bootstrap because {missing}.", file=sys.stderr)
 
     with tempfile.TemporaryDirectory(prefix="keel-bootstrap-deps-") as temporary:
         workspace = Path(temporary)
         clone = workspace / "source"
-        shutil.copytree(source, clone, ignore=ignored)
+        copy_source_tree(source, clone, fast=fast)
+        if fast and (compiler.parent.parent / "std").is_dir():
+            # An installed stdlib takes precedence over the input's source tree.
+            bin_dir = workspace / "bin"
+            bin_dir.mkdir()
+            compiler = Path(shutil.copy2(compiler, bin_dir))
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {
             "CMAKE_BUILD_TYPE": args.build_type,
-            "CMAKE_CXX_COMPILER": args.cxx_compiler,
-            "LLVM_DIR": args.llvm_dir,
-            "LLD_DIR": args.lld_dir,
-            "CMAKE_OSX_ARCHITECTURES": args.osx_architectures,
+            "Python3_EXECUTABLE": sys.executable,
+            "KEEL_BOOTSTRAP_FROM_SEED": "OFF" if fast else "ON",
         }
+        probe = workspace / "bootstrap_probe.py"
+        if fast:
+            write_bootstrap_probe(probe, compiler)
+            cache_values["KEELC_BOOTSTRAP"] = str(probe)
+            cache_values["KEEL_BOOTSTRAP_BACKEND_RSP"] = str(backend_rsp)
+        else:
+            cache_values.update(
+                CMAKE_C_COMPILER=args.c_compiler,
+                CMAKE_CXX_COMPILER=args.cxx_compiler,
+                LLVM_DIR=args.llvm_dir,
+                LLD_DIR=args.lld_dir,
+                CMAKE_OSX_ARCHITECTURES=args.osx_architectures,
+            )
         configure.extend(f"-D{key}={value}" for key, value in cache_values.items() if value)
         run(configure)
 
         build_command = [args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"]
-        first_build = run(build_command)
-        if BOOTSTRAP_MESSAGE not in first_build:
-            raise AssertionError("cold build did not invoke the Stage-1 bootstrap command")
+        stage1_output = build / "stage1-bin" / ("keelc.exe" if os.name == "nt" else "keelc")
+        probe_log = probe.with_suffix(".log")
+
+        def check_build(message: str, *, invoked: bool, runs: int) -> None:
+            output = run(build_command)
+            if (BOOTSTRAP_MESSAGE in output) != invoked:
+                raise AssertionError(f"{message}\n{output}")
+            if fast:
+                actual_runs = len(probe_log.read_bytes().splitlines()) if probe_log.exists() else 0
+                if actual_runs != runs:
+                    raise AssertionError(f"{message}: expected {runs} probe invocations, got {actual_runs}\n{output}")
+
+        check_build("cold build should invoke Stage-1 bootstrap", invoked=True, runs=1)
 
         vec = clone / "std/collections/vec.keel"
-        with vec.open("a", encoding="utf-8") as source_file:
-            source_file.write("\n// bootstrap dependency regression marker\n")
-        std_build = run(build_command)
-        if BOOTSTRAP_MESSAGE not in std_build:
-            raise AssertionError("changing std/collections/vec.keel did not rebuild Stage-1")
+        append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)
+        check_build("changing std/collections/vec.keel should rebuild Stage-1", invoked=True, runs=2)
 
         stage1_test = clone / "stage1/tests/native_spawn.keel"
-        with stage1_test.open("a", encoding="utf-8") as source_file:
-            source_file.write("\n// bootstrap test-source regression marker\n")
-        test_build = run(build_command)
-        if BOOTSTRAP_MESSAGE in test_build:
-            raise AssertionError("changing stage1/tests unexpectedly rebuilt Stage-1")
+        append_marker(stage1_test, "bootstrap test-source regression marker", output=stage1_output)
+        check_build("changing stage1/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
         deleted_build = run(build_command, expect_failure=True)
