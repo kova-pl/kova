@@ -14,12 +14,9 @@ Contract: [RFC-0012](../../docs/rfcs/0012-syntax-unification.md).
 | Associated access | No legacy `::` occurs in Keel code. |
 | Declarations | Named `@test("original display name")` functions replace test blocks; annotations occupy separate lines and C ABI uses `extern "C"`. |
 
-All 15 standalone Keel files were checked, excluding comments and string contents
-from syntax matching. All 107 test display names retain their original spelling
-and order. All 478 assertion expressions retain their operands, order and messages
-after syntax normalization. The five standard-unit runners count `@test` declarations;
-signal discovery still compares the complete expected display-name list.
-The Wasm harnesses retain their fixture names, exports and expected diagnostics.
+All 15 standalone Keel files were checked. All 107 test display names retain
+their spelling and order. The five standard-unit runners count `@test`
+declarations; signal discovery compares the complete expected name list.
 
 ## Necessary negative-diagnostic legacy-syntax exceptions
 
@@ -46,5 +43,4 @@ unchanged. These comparison exceptions do not apply to Stage-1 fixtures.
 
 - `regex/regex_test.keel`: `"a++"` remains an invalid-regex input expecting `RegexErr.InvalidQuantifier`.
 - `url/url_test.keel` and `url/resolution_test.keel`: `::` remains IPv6 address data, including malformed-host inputs.
-- URL and regex strings retain `?` as input data; regex strings also retain `|`.
 - Wasm JavaScript retains JS increments (`++`), ternaries and optional chaining; shell runners retain awk increments and regexes.
