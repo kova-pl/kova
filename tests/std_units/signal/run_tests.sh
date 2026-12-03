@@ -20,7 +20,7 @@ cd -- "$scratch"
 
 "${CC:-cc}" -std=c11 -c "$suite_dir/process_signals.c" -o process_signals.o
 source_file="$suite_dir/signal_test.keel"
-expected="$(sed -n 's/^test "\(.*\)" {$/[PASS] \1/p' "$source_file")"
+expected="$(sed -n 's/^@test("\(.*\)")$/[PASS] \1/p' "$source_file")"
 if ! "$compiler" test "$source_file" --link-lib="$scratch/process_signals.o" > result.log; then
     cat result.log
     exit 1

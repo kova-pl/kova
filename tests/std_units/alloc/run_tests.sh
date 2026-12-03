@@ -26,7 +26,7 @@ run_suite() {
     shift
     local source expected output passed total=0
     for source in "${tests[@]}"; do
-        expected="$(awk '/^[[:space:]]*test[[:space:]]+"/ { count++ } END { print count + 0 }' "$source")"
+        expected="$(awk '/^[[:space:]]*@test\(/ { count++ } END { print count + 0 }' "$source")"
         printf '\nRunning %s (%s)\n' "${source#"$suite_dir"/}" "$mode"
         if ! output="$("$compiler" test "$source" "$@" 2>&1)"; then
             printf '%s\n' "$output" >&2

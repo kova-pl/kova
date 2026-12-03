@@ -213,7 +213,7 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
     const params = ["x", "y"].slice(0, args.length)
     const signature = params.map(param => `${param}: f64`).join(", ")
     return [
-      `@export(symbol: "${symbol}") fn ${symbol}(${signature}) -> f64 {`,
+      `@export(symbol: "${symbol}")\nfn ${symbol}(${signature}) -> f64 {`,
       `    return unsafe { ${fn}(${params.join(", ")}) }`,
       "}",
     ]
@@ -256,16 +256,19 @@ int linked_sqrtf_calls(void) { return calls; }
   await writeFile(source, `
 import std.math.{sqrt}
 
-extern "c" fn sqrtf(value: f32) -> f32
-extern "c" fn linked_sqrtf_calls() -> i32
+extern "C" fn sqrtf(value: f32) -> f32
+extern "C" fn linked_sqrtf_calls() -> i32
 
-@export(symbol: "linked_sqrtf") fn linked_sqrtf(value: f32) -> f32 {
+@export(symbol: "linked_sqrtf")
+fn linked_sqrtf(value: f32) -> f32 {
     return unsafe { sqrtf(value) }
 }
-@export(symbol: "linked_calls") fn linked_calls() -> i32 {
+@export(symbol: "linked_calls")
+fn linked_calls() -> i32 {
     return unsafe { linked_sqrtf_calls() }
 }
-@export(symbol: "native_sqrt") fn native_sqrt(value: f64) -> f64 {
+@export(symbol: "native_sqrt")
+fn native_sqrt(value: f64) -> f64 {
     return unsafe { sqrt(value) }
 }
 `)
@@ -415,11 +418,11 @@ fn main() -> i64 {
         return 1
     }
     if total_cmp_f64(-0.0, 0.0) != -1 { return 2 }
-    let decimal = Decimal.parse("42.010") catch |_| { return 3 }
-    let one = Decimal.parse("1") catch |_| { return 4 }
-    let product = decimal.mul(one) catch |_| { return 5 }
+    let decimal = Decimal.parse("42.010") catch { return 3 }
+    let one = Decimal.parse("1") catch { return 4 }
+    let product = decimal.mul(one) catch { return 5 }
     if product.format() != "42.010" { return 6 }
-    let sum = product.add(one) catch |_| { return 7 }
+    let sum = product.add(one) catch { return 7 }
     if sum.format() != "43.010" { return 8 }
     let mut rng = Rng.seeded(1)
     let items = Vec[i64].new()
@@ -428,10 +431,10 @@ fn main() -> i64 {
     if items.len() != 0 { return 13 }
     items.push(42)
     rng.shuffle_i64(items)
-    if items.len() != 1 || (items.get(0) orelse 0) != 42 { return 14 }
+    if items.len() != 1 || (items.get(0) ?? 0) != 42 { return 14 }
     if rng.next_u64() != 0xb3f2af6d0fc710c5 { return 9 }
     if Duration.from_micros(-1500).as_millis() != -1 { return 10 }
-    let calendar = DateTime.parse_rfc3339("2000-02-29T23:59:59.123Z") catch |_| { return 11 }
+    let calendar = DateTime.parse_rfc3339("2000-02-29T23:59:59.123Z") catch { return 11 }
     if calendar.format_rfc3339() != "2000-02-29T23:59:59.123Z" { return 12 }
     return 0
 }
@@ -443,15 +446,15 @@ import std.time.{Instant, unix_now_ms}
 
 fn main() -> i64 {
     let instant = Instant.now()
-    let future = instant.checked_add_ns(3000000000) orelse { return 1 }
+    let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }
     if future.elapsed_ns() != 0 { return 2 }
     if unix_now_ms() < 1600000000000 { return 3 }
-    let random = Csprng.bytes(10) catch |_| { return 4 }
+    let random = Csprng.bytes(10) catch { return 4 }
     defer random.destroy()
     if random.len() != 10 { return 5 }
-    Csprng.fill(random) catch |_| { return 6 }
+    Csprng.fill(random) catch { return 6 }
     if random.len() != 10 { return 7 }
-    let _ = Csprng.next_u64() catch |_| { return 8 }
+    let _ = Csprng.next_u64() catch { return 8 }
     return 0
 }
 `
@@ -467,11 +470,11 @@ fn main() -> i64 {
     if !from_rng.eq(seeded) { return 2 }
     let v7 = Uuid.v7_at(1469918176385, 0xabc, 0x123456789abcdef)
     if v7.to_string() != "01563df3-6481-7abc-8123-456789abcdef" { return 3 }
-    let parsed = Uuid.parse(v7.to_simple()) catch |_| { return 4 }
+    let parsed = Uuid.parse(v7.to_simple()) catch { return 4 }
     if !parsed.eq(v7) { return 5 }
     let ulid = Ulid.from_parts(1469918176385, 0x1234, 0x56789abcdef01234)
     if ulid.to_string() != "01ARYZ6S4128T5CY4TQKFF04HM" { return 6 }
-    let parsed_ulid = Ulid.parse(ulid.to_string()) catch |_| { return 7 }
+    let parsed_ulid = Ulid.parse(ulid.to_string()) catch { return 7 }
     if !parsed_ulid.eq(ulid) { return 8 }
     return 0
 }
@@ -481,11 +484,11 @@ const uuidServicesFixture = `
 import std.uuid.{Uuid, Ulid}
 
 fn main() -> i64 {
-    let v4 = Uuid.v4() catch |_| { return 1 }
+    let v4 = Uuid.v4() catch { return 1 }
     if v4.version() != 4 || v4.variant() != 2 { return 2 }
-    let v7 = Uuid.v7() catch |_| { return 3 }
-    if (v7.timestamp_ms() orelse 0) < 1600000000000 { return 4 }
-    let ulid = Ulid.generate() catch |_| { return 5 }
+    let v7 = Uuid.v7() catch { return 3 }
+    if (v7.timestamp_ms() ?? 0) < 1600000000000 { return 4 }
+    let ulid = Ulid.generate() catch { return 5 }
     if ulid.timestamp_ms() < 1600000000000 { return 6 }
     return 0
 }

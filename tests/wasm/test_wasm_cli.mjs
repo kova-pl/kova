@@ -69,12 +69,12 @@ async function standalone(compiler, work) {
   const bufferOutput = join(work, "single-buffer.wasm")
   await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
     unsafe { *data = 42 as u8 }
     bytes.set_len(1)
-    return (bytes.at(0) orelse 0 as u8) as i64
+    return (bytes.at(0) ?? 0 as u8) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -696,8 +696,8 @@ async function trappedWaker(compiler, work) {
   const output = join(work, "waker-output")
   await writeFile(source, `package waker_app
 lazy import waker_dep
-extern "c" fn keel_async_test_first_run() -> bool
-extern "c" fn keel_async_test_push_frame()
+extern "C" fn keel_async_test_first_run() -> bool
+extern "C" fn keel_async_test_push_frame()
 
 fn main() -> i64 {
     let first = unsafe { keel_async_test_first_run() }
@@ -760,12 +760,12 @@ fn main() -> i64 { return buffer_route.read() }
 import std.bytes.{Bytes}
 
 pub fn read() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
     unsafe { *data = 42 as u8 }
     bytes.set_len(1)
-    return (bytes.at(0) orelse 0 as u8) as i64
+    return (bytes.at(0) ?? 0 as u8) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
