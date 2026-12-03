@@ -2571,6 +2571,11 @@ static void test_aggregate_stack_lifetimes() {
     static_assert(branches * elements * sizeof(int64_t) > KEEL_CORO_STACK_SIZE);
 
     const auto build = fs::current_path();
+    const auto compiler = build / "keelc";
+    if (!fs::exists(compiler)) {
+        std::fprintf(stderr, "aggregate stack lifetimes skipped: keelc is missing from the build directory\n");
+        return;
+    }
     auto scratch = (build / "aggregate-stack-XXXXXX").string();
     check(mkdtemp(scratch.data()) != nullptr, "create stack lifetime fixture directory");
     const fs::path directory(scratch);
@@ -2636,7 +2641,6 @@ fn main() {
     source.close();
     check(source.good(), "write stack lifetime fixture");
 
-    const auto compiler = build / "keelc";
     run_stack_lifetime_fixture(directory, compiler,
         {"check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm"}, "branches.ll");
     std::ifstream ir(directory / "branches.ll");
