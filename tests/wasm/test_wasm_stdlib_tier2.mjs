@@ -241,7 +241,7 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
   }
 }
 
-async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags) {
+async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, stage1) {
   const object = join(work, "linked-math.o")
   const source = join(work, "linked-math.keel")
   const wasmPath = join(work, "linked-math.wasm")
@@ -256,8 +256,8 @@ int linked_sqrtf_calls(void) { return calls; }
   await writeFile(source, `
 import std.math.{sqrt}
 
-extern "C" fn sqrtf(value: f32) -> f32
-extern "C" fn linked_sqrtf_calls() -> i32
+extern "${stage1 ? "C" : "c"}" fn sqrtf(value: f32) -> f32
+extern "${stage1 ? "C" : "c"}" fn linked_sqrtf_calls() -> i32
 
 @export(symbol: "linked_sqrtf")
 fn linked_sqrtf(value: f32) -> f32 {
@@ -554,6 +554,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const compilers = [[stage1, "Stage-1"]]
   if (stage0) compilers.unshift([stage0, "Stage-0"])
   for (const [compiler, label] of compilers) {
+    const isStage1 = label === "Stage-1"
     await t.test(`${label} native f64 math instructions`, async () => {
       const targets = [wasmTarget, wasiTarget]
       if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(memory64Probe()))
@@ -561,12 +562,17 @@ test("Tier 2 WebAssembly stdlib", async t => {
       await verifyNativeMath(work, compiler, targets, objdump)
     })
     await t.test(`${label} linked math FFI stays on the linker path`, async () => {
-      await verifyLinkedMath(work, compiler, clang, objdump, wasmFlags)
+      await verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, isStage1)
     })
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
-      await writeFile(join(fixtures, "pure.keel"), pureFixture)
-      await writeFile(join(fixtures, "services.keel"), servicesFixture)
+      // Only frozen Stage-0 inputs retain legacy fallback and early-return syntax.
+      await writeFile(join(fixtures, "pure.keel"), isStage1 ? pureFixture
+        : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0"))
+      await writeFile(join(fixtures, "services.keel"), isStage1 ? servicesFixture
+        : servicesFixture.replace(
+          "let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }",
+          "let future = instant.checked_add_ns(3000000000) orelse { return 1 }"))
       await verifyFixture(fixtures, compiler, "pure", [])
       const state = await verifyFixture(fixtures, compiler, "services", [monotonicImport, wallImport, randomImport])
       assert.deepEqual(state.lengths, [10, 10, 8])

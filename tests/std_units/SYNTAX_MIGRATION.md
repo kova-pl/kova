@@ -26,6 +26,22 @@ The Wasm harnesses retain their fixture names, exports and expected diagnostics.
 None. This scope contains no compiler-negative fixture that requires legacy Keel
 syntax. Runtime rejection tests keep their input strings and expected error enums.
 
+## Frozen Stage-0 comparison inputs
+
+Canonical fixtures and Stage-1 inputs retain the unified syntax. The Wasm
+harnesses generate these equivalent legacy inputs only for the frozen Stage-0:
+
+- CLI `standalone.keel`: lowercase C ABI, two `orelse` fallbacks, and `++`
+  for the shared collection string concatenation.
+- CLI `single-buffer.keel` and `buffer_route.keel`: `orelse` for the byte fallback.
+- CLI `waker.keel`: lowercase C ABI for both asynchronous test hooks.
+- Tier 2 `linked-math.keel`: lowercase C ABI for both linked math declarations.
+- Tier 2 `pure.keel`: `orelse` for the shuffled vector element fallback.
+- Tier 2 `services.keel`: an `orelse` return block for the checked instant addition.
+
+The Stage-0 UUID rejection input and its tuple-syntax diagnostic assertions are
+unchanged. These comparison exceptions do not apply to Stage-1 fixtures.
+
 ## Text matches that are not legacy Keel syntax
 
 - `regex/regex_test.keel`: `"a++"` remains an invalid-regex input expecting `RegexErr.InvalidQuantifier`.
