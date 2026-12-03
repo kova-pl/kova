@@ -32,6 +32,7 @@
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/StackLifetime.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/CFG.h>
@@ -276,53 +277,69 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
 }
 
 // A full initialization makes each execution of the start independent of
-// previous iterations. Limit the proof to memory operations whose addresses
-// remain local, including through GEPs. Runtime and cleanup calls can retain
-// addresses or access them indirectly through a saved frame.
-void mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& dominance,
+// previous iterations. Follow local addresses through GEPs, including calls
+// whose argument is explicitly known to capture neither address nor provenance.
+bool mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& dominance,
                              const llvm::DataLayout& layout) {
     auto* type = slot.getAllocatedType();
     const auto size = layout.getTypeAllocSize(type);
-    if (size.isZero() || size.isScalable()) return;
+    if (size.isZero() || size.isScalable()) return false;
     llvm::SmallVector<llvm::Value*, 8> addresses{&slot};
     llvm::SmallVector<llvm::Instruction*, 8> accesses;
     llvm::Instruction* start = nullptr;
+    llvm::LifetimeIntrinsic* explicit_start = nullptr;
+    llvm::LifetimeIntrinsic* explicit_end = nullptr;
     while (!addresses.empty()) {
         auto* address = addresses.pop_back_val();
         for (auto& use : address->uses()) {
             auto* instruction = llvm::dyn_cast<llvm::Instruction>(use.getUser());
             bool initializes = false;
-            if (auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(instruction)) {
+            if (!instruction || !dominance.isReachableFromEntry(instruction->getParent())) return false;
+            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(instruction)) {
                 addresses.push_back(gep);
                 continue;
             }
-            if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(instruction)) {
-                if (!load->isSimple()) return;
-            } else if (auto* store = llvm::dyn_cast_or_null<llvm::StoreInst>(instruction)) {
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
+                if (!load->isSimple()) return false;
+            } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
                 if (!store->isSimple() || use.getOperandNo() != llvm::StoreInst::getPointerOperandIndex())
-                    return;
+                    return false;
                 initializes = address == &slot && store->getValueOperand()->getType() == type;
-            } else if (auto* mem = llvm::dyn_cast_or_null<llvm::MemIntrinsic>(instruction)) {
+            } else if (auto* mem = llvm::dyn_cast<llvm::MemIntrinsic>(instruction)) {
                 const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(mem);
                 const auto* bytes = llvm::dyn_cast<llvm::ConstantInt>(mem->getLength());
                 if (mem->isVolatile() || (use.getOperandNo() != 0 && !(copy && use.getOperandNo() == 1)))
-                    return;
+                    return false;
                 initializes = address == &slot && use.getOperandNo() == 0 && bytes &&
                     bytes->equalsInt(size.getFixedValue()) &&
                     (llvm::isa<llvm::MemSetInst>(mem) ||
                      (copy && llvm::isa<llvm::GlobalVariable>(copy->getRawSource())));
+            } else if (auto* marker = llvm::dyn_cast<llvm::LifetimeIntrinsic>(instruction)) {
+                auto*& boundary = marker->getIntrinsicID() == llvm::Intrinsic::lifetime_start
+                    ? explicit_start : explicit_end;
+                if (address != &slot || boundary) return false;
+                boundary = marker;
+                continue;
+            } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(instruction)) {
+                if (!call->isArgOperand(&use) || call->isTailCall() || call->hasOperandBundles() ||
+                    !call->doesNotCapture(call->getArgOperandNo(&use))) return false;
             } else {
-                return;
+                return false;
             }
-            if (!dominance.isReachableFromEntry(instruction->getParent())) return;
             if (initializes && (!start || dominance.dominates(instruction, start))) start = instruction;
             accesses.push_back(instruction);
         }
     }
+    // The lowering emits explicit pairs around array construction and runtime
+    // results. Those pairs delimit complete initialization through the final load.
+    if (explicit_start || explicit_end)
+        return explicit_start && explicit_end && dominance.dominates(explicit_start, explicit_end) &&
+            llvm::all_of(accesses, [&](auto* access) { return dominance.dominates(explicit_start, access); });
+
     if (!start || !llvm::all_of(accesses, [&](auto* access) {
             return access == start || dominance.dominates(start, access);
         }))
-        return;
+        return false;
 
     auto* start_block = start->getParent();
     llvm::DenseMap<llvm::BasicBlock*, llvm::Instruction*> last_access;
@@ -361,7 +378,7 @@ void mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& domina
             // Split only ordinary edges with a single successor operand for
             // this destination. Other CFG forms can keep their original slot.
             if (!llvm::isa<llvm::CondBrInst, llvm::SwitchInst>(block->getTerminator()) ||
-                !dead_successors.insert(succ).second) return;
+                !dead_successors.insert(succ).second) return false;
             exits.emplace_back(block, succ);
         }
     }
@@ -375,9 +392,58 @@ void mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& domina
             llvm::IRBuilder<>(edge->getTerminator()).CreateLifetimeEnd(&slot);
         }
     }
+    return true;
 }
 
-void mark_aggregate_lifetimes(llvm::Function& function, const llvm::DataLayout& layout) {
+void reuse_aggregate_slots(llvm::Function& function, const llvm::DataLayout& layout,
+                           llvm::SmallVectorImpl<llvm::AllocaInst*>& slots) {
+    if (slots.size() < 2) return;
+    const auto size = [&](const llvm::AllocaInst* slot) {
+        return layout.getTypeAllocSize(slot->getAllocatedType()).getFixedValue();
+    };
+    std::stable_sort(slots.begin(), slots.end(), [&](auto* a, auto* b) { return size(a) > size(b); });
+    llvm::SmallVector<const llvm::AllocaInst*, 8> analyzed(slots.begin(), slots.end());
+    llvm::StackLifetime lifetimes(function, analyzed, llvm::StackLifetime::LivenessType::May);
+    lifetimes.run();
+
+    struct Storage {
+        llvm::StackLifetime::LiveRange live;
+        llvm::SmallVector<llvm::AllocaInst*, 2> members;
+        llvm::Align alignment;
+    };
+    llvm::SmallVector<Storage, 8> storage;
+    for (auto* slot : slots) {
+        const auto& live = lifetimes.getLiveRange(slot);
+        auto available = llvm::find_if(storage, [&](const auto& group) {
+            return slot->getAddressSpace() == group.members.front()->getAddressSpace() &&
+                !live.overlaps(group.live);
+        });
+        if (available == storage.end()) {
+            storage.push_back({live, {slot}, slot->getAlign()});
+            continue;
+        }
+        available->live.join(live);
+        available->members.push_back(slot);
+        available->alignment = std::max(available->alignment, slot->getAlign());
+    }
+    auto& entry = function.getEntryBlock();
+    for (const auto& group : storage) {
+        if (group.members.size() < 2) continue;
+        // Opaque pointers preserve each access's original type. LLVM 23 lifetime
+        // intrinsics cover the entire allocation, which is exclusive here.
+        llvm::IRBuilder<> builder(&entry, entry.getFirstInsertionPt());
+        auto* largest = group.members.front();
+        auto* bytes = llvm::ArrayType::get(builder.getInt8Ty(), size(largest));
+        auto* shared = builder.CreateAlloca(bytes, largest->getAddressSpace(), nullptr, "aggregate.storage");
+        shared->setAlignment(group.alignment);
+        for (auto* slot : group.members) {
+            slot->replaceAllUsesWith(shared);
+            slot->eraseFromParent();
+        }
+    }
+}
+
+void mark_aggregate_lifetimes(llvm::Function& function, const llvm::DataLayout& layout, bool reuse) {
     llvm::SmallVector<llvm::AllocaInst*, 8> slots;
     for (auto& instruction : function.getEntryBlock()) {
         auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
@@ -386,7 +452,11 @@ void mark_aggregate_lifetimes(llvm::Function& function, const llvm::DataLayout& 
     }
     if (slots.empty()) return;
     llvm::DominatorTree dominance(function);
-    for (auto* slot : slots) mark_aggregate_lifetime(*slot, dominance, layout);
+    llvm::SmallVector<llvm::AllocaInst*, 8> bounded;
+    for (auto* slot : slots) {
+        if (mark_aggregate_lifetime(*slot, dominance, layout) && reuse) bounded.push_back(slot);
+    }
+    reuse_aggregate_slots(function, layout, bounded);
 }
 
 class LlvmLowerer {
@@ -419,7 +489,7 @@ public:
         if (!release_opt_ || line_tables_) init_debug_info(std::move(split_dwarf_file));
     }
 
-    std::unique_ptr<llvm::Module> build(std::string& error_out) {
+    std::unique_ptr<llvm::Module> build(std::string& error_out, bool reuse_stack_slots = false) {
         declare_runtime();
         declare_types();
         declare_functions();
@@ -441,7 +511,7 @@ public:
         if (dib_) dib_->finalize();
         for (auto* fn : compact_result_candidates_) compact_result_return(*fn);
         for (auto& function : *llvm_mod_) {
-            if (!function.isDeclaration()) mark_aggregate_lifetimes(function, llvm_mod_->getDataLayout());
+            if (!function.isDeclaration()) mark_aggregate_lifetimes(function, llvm_mod_->getDataLayout(), reuse_stack_slots);
         }
 
         if (verify_llvm_) {
@@ -622,12 +692,21 @@ private:
         return slot;
     }
 
-    llvm::Value* string_result(llvm::StringRef helper, llvm::ArrayRef<llvm::Value*> args) {
+    llvm::Value* string_result(llvm::StringRef helper, llvm::ArrayRef<llvm::Value*> args,
+                               unsigned local_inputs = 0) {
         auto* out = create_entry_alloca(german_text_type(), "str.result");
         llvm::SmallVector<llvm::Value*> operands{out};
         operands.append(args.begin(), args.end());
-        island_runtime(helper, void_ty(), operands);
-        return builder_.CreateLoad(german_text_type(), out);
+        builder_.CreateLifetimeStart(out);
+        auto* call = island_runtime(helper, void_ty(), operands);
+        // These runtime helpers write a complete result and consume the leading
+        // String descriptors in-place. A borrowed C byte pointer may escape in
+        // the result; leave the capture contract for such operands unspecified.
+        const auto captures_none = llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none());
+        for (unsigned i = 0; i <= local_inputs; ++i) call->addParamAttr(i, captures_none);
+        auto* result = builder_.CreateLoad(german_text_type(), out);
+        builder_.CreateLifetimeEnd(out);
+        return result;
     }
 
     llvm::Value* string_from_c(llvm::Value* value) {
@@ -650,7 +729,7 @@ private:
     }
 
     llvm::Value* concat_strings(llvm::Value* a, llvm::Value* b) {
-        return string_result("keel_str_value_concat", {string_slot(a), string_slot(b)});
+        return string_result("keel_str_value_concat", {string_slot(a), string_slot(b)}, 2);
     }
 
     llvm::Value* equal_strings(llvm::Value* a, llvm::Value* b) {
@@ -692,14 +771,14 @@ private:
         auto* island = builder_.CreateICmpEQ(tag, builder_.getInt8(KEEL_STR_TAG_ISLAND));
         if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(island)) {
             if (known->isZero()) return value;
-            return string_result("keel_str_value_evacuate", {string_slot(value)});
+            return string_result("keel_str_value_evacuate", {string_slot(value)}, 1);
         }
         auto* direct = builder_.GetInsertBlock();
         auto* copy = llvm::BasicBlock::Create(ctx_, "str.evacuate", cur_llvm_fn_);
         auto* end = llvm::BasicBlock::Create(ctx_, "str.evacuated", cur_llvm_fn_);
         builder_.CreateCondBr(island, copy, end);
         builder_.SetInsertPoint(copy);
-        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)});
+        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)}, 1);
         builder_.CreateBr(end);
         builder_.SetInsertPoint(end);
         auto* result = builder_.CreatePHI(german_text_type(), 2);
@@ -1749,7 +1828,7 @@ private:
                                               {string_data(text), string_length(text), index}));
         } else if (fn.name == "keel_str_slice_cstr" && text_param) {
             builder_.CreateRet(string_result("keel_str_value_slice_bytes",
-                {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
+                {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}, 1));
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
         } else {
@@ -5089,10 +5168,16 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const bool line_tables = use_release_line_tables(opts);
     const auto* contracts = opts.contracts;
     const auto opt_level = opts.opt_level;
+    const bool legacy_stackless = coro_mode_enables_stackless(opts.coro_mode, opt_level, opts.release_opt);
+    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
+    // CoroSplit uses the original alloca lifetimes to construct suspension
+    // frames. A native shared slot can have several independent lifetimes.
+    const bool reuse_stack_slots = !optimized && !legacy_stackless && !has_effect_contracts;
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
-                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
+                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer)
+                      .build(error_out, reuse_stack_slots);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
@@ -5134,8 +5219,6 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    const bool legacy_stackless = coro_mode_enables_stackless(opts.coro_mode, opt_level, opts.release_opt);
-    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
     if (has_effect_contracts && effective_coro_mode(opts.coro_mode) == CoroMode::Stackful &&
         std::ranges::any_of(contracts->may_suspend, [](const auto& entry) { return entry.second; })) {
         error_out = "KIR may_suspend contracts require stackless lowering";

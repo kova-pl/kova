@@ -22,6 +22,7 @@
 #include <mutex>
 #include <semaphore>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -2568,6 +2569,8 @@ static void test_aggregate_stack_lifetimes() {
     static_assert(KEEL_CORO_STACK_SIZE == 512 * 1024);
     constexpr int branches = 40;
     constexpr int elements = 2048;
+    constexpr int largest_bytes = (elements + branches) * sizeof(int64_t);
+    constexpr int call_branches = 8;
     static_assert(branches * elements * sizeof(int64_t) > KEEL_CORO_STACK_SIZE);
 
     const auto build = fs::current_path();
@@ -2588,20 +2591,56 @@ extern "c" fn keel_coro_stack_check(frame_bytes: usize)
 extern "c" fn keel_coro_yield()
 
 @inline(.never)
-fn stack_branches(arm: i64, write_at: i64, read_at: i64) -> i64 {
+fn stack_branches(arm: i64, read_at: i64) -> i64 {
     assert(unsafe { keel_coro_current_stack_limit() } != 0)
     unsafe { keel_coro_stack_check(393216) }
 )";
     for (int arm = 0; arm < branches; ++arm) {
-        const int length = elements + arm;
+        const bool byte_array = arm == branches - 1;
+        const int length = byte_array ? largest_bytes : elements + arm;
         source << "    if arm == " << arm << " {\n"
-               << "        let mut branch_slot_" << arm << ": [" << length << "]i64 = [0; " << length << "]\n"
-               << "        branch_slot_" << arm << "[write_at] = " << arm + 1 << "\n"
-               << "        return branch_slot_" << arm << "[read_at]\n"
+               << "        let branch_slot: [" << length << ']' << (byte_array ? "u8" : "i64") << " = [";
+        // A literal list stores the initializer directly. Repetition lowers via
+        // a full aggregate load and can introduce independent machine spill slots.
+        for (int i = 0; i < length; ++i) {
+            if (i != 0) source << ", ";
+            source << arm + 1;
+        }
+        source << "]\n"
+               << "        return branch_slot[read_at]" << (byte_array ? " as i64\n" : "\n")
                << "    }\n";
     }
     source << R"(
     return -1
+}
+
+@inline(.never)
+fn return_array(value: i64) -> [4]i64 {
+    return [value; 4]
+}
+
+@inline(.never)
+fn verify_calls(arm: i64, index: i64, left: String, right: String) {
+)";
+    for (int arm = 0; arm < call_branches; ++arm) {
+        source << "    if arm == " << arm << R"( {
+        let mut first = return_array(arm)
+        let mut second = return_array(arm + 10)
+        first[index] = second[index] + 1
+        second[index] = second[index] + 2
+        let short = left ++ right
+        let long = short ++ " across a second call and a yield"
+        unsafe { keel_coro_yield() }
+        assert_eq(first[index], arm + 11)
+        assert_eq(second[index], arm + 12)
+        assert_eq(short, "left:right")
+        assert_eq(long, "left:right across a second call and a yield")
+        return
+    }
+)";
+    }
+    source << R"(
+    assert(false)
 }
 
 @inline(.never)
@@ -2614,6 +2653,7 @@ fn verify_loop(index: i64) {
         let mut cleanup_slot: [8]i64 = [0; 8]
         defer { assert_eq(cleanup_slot[index], i + 2) }
         cleanup_slot[index] = i + 2
+        verify_calls(i, index, "left:", "right")
         if i < 2 { continue }
         if i == 4 { break }
         unsafe { keel_coro_yield() }
@@ -2627,9 +2667,14 @@ fn main() {
     let spawned = tasks.spawn(|| {
 )";
     source << "        for arm in 0.." << branches << " {\n";
+    source << "            assert_eq(stack_branches(arm, arm + 1), arm + 1)\n"
+           << "            assert_eq(stack_branches(arm, " << elements - 1 << " + arm), arm + 1)\n"
+           << "        }\n"
+           << "        assert_eq(stack_branches(" << branches - 1 << ", " << largest_bytes - 1 << "), "
+           << branches << ")\n";
+    source << "        for arm in 0.." << call_branches << " {\n";
     source << R"(
-            assert_eq(stack_branches(arm, arm + 1, arm + 1), arm + 1)
-            assert_eq(stack_branches(arm, arm + 1, arm), 0)
+            verify_calls(arm, arm % 4, "left:", "right")
         }
         verify_loop(3)
         println("aggregate stack lifetimes PASS")
@@ -2644,28 +2689,66 @@ fn main() {
     run_stack_lifetime_fixture(directory, compiler,
         {"check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm"}, "branches.ll");
     std::ifstream ir(directory / "branches.ll");
-    std::unordered_set<std::string> slots, starts, ends;
+    std::unordered_set<std::string> slots, starts, ends, call_results, call_starts, call_ends;
+    int starts_count = 0, concat_count = 0, array_call_count = 0;
+    bool largest_aligned = false;
     bool in_branches = false;
+    bool in_calls = false;
+    const std::string largest_slot = " = alloca [" + std::to_string(largest_bytes) + " x i8], align 8";
     for (std::string line; std::getline(ir, line);) {
-        if (!in_branches) {
-            in_branches = line.starts_with("define ") && line.contains("@keel_fn_stack_branches(");
+        if (line.starts_with("define ")) {
+            in_branches = line.contains("@keel_fn_stack_branches(");
+            in_calls = line.contains("@keel_fn_verify_calls(");
             continue;
         }
-        if (line == "}") break;
-        if (const auto alloca = line.find(" = alloca ["); alloca != std::string::npos)
-            slots.insert(line.substr(2, alloca - 2));
+        if (line == "}") in_branches = in_calls = false;
+        if (in_calls) {
+            if (line.contains("call [4 x i64] @keel_fn_return_array(")) ++array_call_count;
+            constexpr std::string_view concat = "call void @keel_str_value_concat(";
+            if (const auto call = line.find(concat); call != std::string::npos) {
+                ++concat_count;
+                std::unordered_set<std::string> operands;
+                auto pos = call + concat.size();
+                for (int arg = 0; arg < 3; ++arg) {
+                    const auto start = line.find('%', pos);
+                    const auto end = line.find_first_of(",)", start);
+                    check(end != std::string::npos, "concat uses a local slot for each descriptor");
+                    auto slot = line.substr(start, end - start);
+                    if (arg == 0) call_results.insert(slot);
+                    check(operands.insert(std::move(slot)).second, "simultaneous concat operands use separate slots");
+                    pos = end + 1;
+                }
+            }
+        }
+        if (in_branches) {
+            largest_aligned |= line.contains(largest_slot);
+            if (const auto alloca = line.find(" = alloca ["); alloca != std::string::npos)
+                slots.insert(line.substr(2, alloca - 2));
+        }
+        if (!in_branches && !in_calls) continue;
         const auto marker = line.find("call void @llvm.lifetime.");
         if (marker == std::string::npos) continue;
         const auto operand = line.find("(ptr ", marker);
         if (operand == std::string::npos) continue;
         const auto end = line.find(')', operand);
         const auto slot = line.substr(operand + 5, end - operand - 5);
-        if (line.find(".start.", marker) != std::string::npos) starts.insert(slot);
-        if (line.find(".end.", marker) != std::string::npos) ends.insert(slot);
+        if (line.find(".start.", marker) != std::string::npos) {
+            (in_branches ? starts : call_starts).insert(slot);
+            if (in_branches) ++starts_count;
+        } else if (line.find(".end.", marker) != std::string::npos) {
+            (in_branches ? ends : call_ends).insert(slot);
+        }
     }
-    check(slots.size() >= branches, "IR contains at least one aggregate slot per branch");
+    check(!slots.empty() && slots.size() <= 2 && starts_count >= branches && largest_aligned,
+          "O0 folds branch arrays into shared slots with maximum size and alignment");
     for (const auto& slot : slots)
-        check(starts.contains(slot) && ends.contains(slot), "each branch aggregate has a bounded IR lifetime");
+        check(starts.contains(slot) && ends.contains(slot), "each shared aggregate has a bounded IR lifetime");
+    check(array_call_count == call_branches * 2 && concat_count == call_branches * 2 && call_results.size() <= 3,
+          "O0 retains aggregate returns and reuses the call result storage");
+    for (const auto& slot : call_results)
+        check(call_starts.contains(slot) && call_ends.contains(slot), "each call result has a bounded IR lifetime");
+    ir.clear();
+    ir.seekg(0);
     std::string cleanup_capture;
     for (std::string line; std::getline(ir, line);) {
         const auto alloca = line.find(" = alloca [8 x i64]");
@@ -2678,14 +2761,16 @@ fn main() {
 
     // The call inside stack_branches needs 384 KiB of remaining space. This
     // bounds the actual native frame and its callers to less than 128 KiB.
-    run_stack_lifetime_fixture(directory, compiler,
-        {"build", "branches.keel", "-O2", "--coro-mode=stackful", "--verify-llvm", "-o", "branches"},
-        "build.out");
-    run_stack_lifetime_fixture(directory, directory / "branches", {}, "run.out");
-    std::ifstream result(directory / "run.out");
-    std::string line;
-    check(std::getline(result, line) && line == "aggregate stack lifetimes PASS",
-          "coroutine completed every stack lifetime check");
+    for (const auto* level : {"-O0", "-O2"}) {
+        run_stack_lifetime_fixture(directory, compiler,
+            {"build", "branches.keel", level, "--coro-mode=stackful", "--verify-llvm", "-o", "branches"},
+            "build.out");
+        run_stack_lifetime_fixture(directory, directory / "branches", {}, "run.out");
+        std::ifstream result(directory / "run.out");
+        std::string line;
+        check(std::getline(result, line) && line == "aggregate stack lifetimes PASS",
+              "coroutine completed every stack lifetime check");
+    }
     fs::remove_all(directory);
 }
 #endif
