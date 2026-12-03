@@ -155,6 +155,8 @@ void test_wire() {
           "maximum legal payload rejected");
 }
 
+constexpr std::uint64_t parked_request_tag = 120;
+
 struct Parked {
     keel_carrier_waker_t waker{};
     std::uint32_t site = 0;
@@ -170,7 +172,7 @@ void park_task(void* arg) {
         frames[i].suspend_point = static_cast<std::uint32_t>(100 + i);
         if (i + 1 < frames.size()) frames[i].parent = &frames[i + 1];
     }
-    keel_sched_obs_note_wait(KEEL_OBS_WAIT_LOCK, 987, 4, task.site, 120, frames.data());
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_LOCK, 987, 4, task.site, parked_request_tag, frames.data());
     task.entered->fetch_add(1, std::memory_order_release);
     check(keel_coro_park_with_waker(task.waker, 0), "parked task lost wake");
     keel_coro_disarm_waker(task.waker);
@@ -925,6 +927,36 @@ void test_uds() {
     ::close(listener);
 }
 
+keel_obs_status_t serve_cli_snapshot(void* ctx, std::uint16_t opcode, std::uint64_t entity_or_tag,
+                                    std::uint32_t generation, const std::uint8_t*,
+                                    std::uint8_t* out, std::uint32_t* length) {
+    const auto& snapshot = *static_cast<const Evidence*>(ctx);
+    const auto& entity = snapshot.entities.front();
+    *length = 0;
+    if (opcode == KEEL_OBS_OP_DRILL_DOWN &&
+        (entity_or_tag != entity.entity_id || generation != entity.generation)) return KEEL_OBS_UNAVAILABLE;
+    if (opcode == KEEL_OBS_OP_CAUSAL_SLICE && entity_or_tag != parked_request_tag) return KEEL_OBS_UNAVAILABLE;
+    const auto size = encode_evidence(snapshot, std::as_writable_bytes(std::span(out, KEEL_OBS_SNAPSHOT_CAP)));
+    check(size.has_value(), "could not encode the parked CLI snapshot");
+    *length = static_cast<std::uint32_t>(*size);
+    return opcode == KEEL_OBS_OP_CAUSAL_SLICE ? KEEL_OBS_PARTIAL : KEEL_OBS_OK;
+}
+
+Evidence capture_cli_snapshot(keel_ws_sched_t* scheduler) {
+    // Complete a real cursor scan before starting the CLI. A live snapshot
+    // request can legitimately return partial evidence under scheduler load.
+    const auto start = monotonic_ns();
+    constexpr std::uint32_t epoch = 1;
+    check(keel_ws_sched_obs_query(scheduler, epoch), "CLI fixture cursor query rejected");
+    Scan scan;
+    const auto page = read_page(keel_ws_sched_obs_worker(scheduler, 0), epoch, scan);
+    check(page.complete && scan.records.size() == 1, "CLI fixture did not capture its parked entity");
+    return {.build_id = std::string(2 * KEEL_OBS_BUILD_ID_BYTES, '4'),
+            .start_mono_ns = start, .end_mono_ns = monotonic_ns(),
+            .shards = {{0, page.epoch, 0, 0, false, false}},
+            .entities = std::move(scan.records), .events = {}};
+}
+
 void test_cli(const char* compiler) {
     TempDirectory directory;
     const auto socket = directory.path / "watch.sock";
@@ -940,9 +972,10 @@ void test_cli(const char* compiler) {
         keel_ws_worker_stats_t stats{};
         return entered.load(std::memory_order_acquire) == 1 && keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
     }, "live CLI task never parked");
+    auto snapshot = capture_cli_snapshot(scheduler);
 
     keel_obs_config_t config{};
-    std::memset(config.auth.build_id, 0x42, sizeof(config.auth.build_id));
+    std::memset(config.auth.build_id, 0x44, sizeof(config.auth.build_id));
     std::memset(config.auth.token, 0x11, sizeof(config.auth.token));
     config.worker_count = 1;
     config.ring_capacity = 16;
@@ -955,8 +988,8 @@ void test_cli(const char* compiler) {
     config.budget_window_ns = 1'000'000;
     config.cooldown_ns = 10'000'000;
     config.probe_window_ns = 1'000'000;
-    config.snapshot = keel_ws_sched_obs_snapshot;
-    config.snapshot_ctx = scheduler;
+    config.snapshot = serve_cli_snapshot;
+    config.snapshot_ctx = &snapshot;
     auto* stub = keel_obs_init(&config);
     check(stub && keel_obs_listen(stub, socket.c_str()) >= 0, "live CLI UDS setup failed");
     std::jthread server([&](std::stop_token stop) {
@@ -987,7 +1020,8 @@ void test_cli(const char* compiler) {
     const auto& record = drill.at("data").at("entity");
     check(record.at("last_site_id").number<unsigned>() == 456 && record.at("async_sites").items().size() == 4,
           "drill-down lost scheduler cursor fields");
-    const auto slice_text = invoke({"causal-slice", "--lease", lease, "--request-tag", "120", "--max-tokens", "2000"});
+    const auto slice_text = invoke({"causal-slice", "--lease", lease, "--request-tag",
+                                    std::to_string(parked_request_tag), "--max-tokens", "2000"});
     const auto slice = JsonReader(slice_text).read();
     const auto& records = slice.at("data").at("entities").items();
     check(records.size() == 1 && records.front().at("entity_id").source == record.at("entity_id").source,

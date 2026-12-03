@@ -1470,3 +1470,16 @@ add_test(NAME keelc_stackless_coro_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
 set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
+
+if(UNIX)
+    # These tests compile temporary Keel sources. With the preset's build
+    # tree under the checkout, ancestor import lookup finds this checkout's
+    # stdlib before any std tree beside the enclosing job's temporary directory.
+    set(_keel_import_test_tmp "${CMAKE_CURRENT_BINARY_DIR}/import-test-tmp")
+    file(MAKE_DIRECTORY "${_keel_import_test_tmp}")
+    set(_keel_import_tests keelc_stage1_check_snapshot keelc_lint_check_tests keelc_stackless_coro_tests)
+    if(TEST keelc_wasm_ai_split_e2e_tests)
+        list(APPEND _keel_import_tests keelc_wasm_ai_split_e2e_tests)
+    endif()
+    set_tests_properties(${_keel_import_tests} PROPERTIES ENVIRONMENT "TMPDIR=${_keel_import_test_tmp}")
+endif()
