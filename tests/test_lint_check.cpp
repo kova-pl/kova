@@ -5,6 +5,7 @@
 #include "keel/runtime/rt_mem.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -117,6 +118,35 @@ public:
 
 private:
     fs::path previous_;
+};
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* name, const std::string& value) : name_(name) {
+        const auto* previous = std::getenv(name);
+        present_ = previous != nullptr;
+        if (previous) previous_ = previous;
+#if defined(_WIN32)
+        require(_putenv_s(name, value.c_str()) == 0, "could not set test environment");
+#else
+        require(setenv(name, value.c_str(), 1) == 0, "could not set test environment");
+#endif
+    }
+    ~ScopedEnvironment() {
+#if defined(_WIN32)
+        _putenv_s(name_, previous_.c_str());
+#else
+        if (present_) setenv(name_, previous_.c_str(), 1);
+        else unsetenv(name_);
+#endif
+    }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+private:
+    const char* name_;
+    std::string previous_;
+    bool present_ = false;
 };
 
 RunResult run_lint(const std::string& compiler, std::vector<std::string> arguments) {
@@ -362,6 +392,109 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
         }
     }
     require(unused_imports == 1, "backend demo must report one unused import: " + backend.out);
+}
+
+void test_stdlib_root_resolution(const std::string& compiler) {
+    FixtureDirectory fixture;
+    const ScopedEnvironment default_std("KEEL_STD_DIR", "");
+    // Model a job's TMPDIR below an unrelated std tree, including both layouts.
+    // These packages must neither shadow compiler std nor gain layout exemptions.
+    for (const std::string package : {"os", "task"}) {
+        const auto source = "package std." + package +
+            "\npub struct Unrelated { borrowed: ref i64, bytes: []u8 }\n";
+        fixture.write("std/" + package + "/" + package + ".keel", source);
+        fixture.write("std/" + package + ".keel", source);
+    }
+    const auto project = fixture.path / "tmp/project";
+    fs::create_directories(project);
+    const ScopedDirectory working(project);
+    const auto verify = [&](const std::string& executable) {
+        for (const std::string package : {"os", "task"}) {
+            const auto source = fixture.write("tmp/project/" + package + ".keel",
+                "package std_root_test\nimport std." + package + "\npub fn main() {}\n");
+            for (const auto& command : {"check", "lint"}) {
+                const auto result = keel::driver::detail::run_process(
+                    executable, {command, source.string(), "--format=json"});
+                const auto diagnostics = result.out + result.err;
+                require(diagnostics.find("E0901") == std::string::npos &&
+                            diagnostics.find("E0906") == std::string::npos,
+                        "compiler std." + package + " must retain layout exemptions: " + diagnostics);
+                require(result.status == 0, "std." + package + " must resolve: " + diagnostics);
+            }
+        }
+    };
+    // No installed std beside this binary: use its compiled-in source root.
+    const auto relocated = fixture.path / "install/bin" / fs::path(compiler).filename();
+    fs::create_directories(relocated.parent_path());
+    fs::copy_file(compiler, relocated);
+    verify(relocated.string());
+
+    const auto std_source = test_source_directory().parent_path() / "std";
+    const auto configured = fixture.path / "configured-std";
+    fs::copy(std_source, configured, fs::copy_options::recursive);
+    fixture.write("configured-std/root_probe.keel",
+        "package std.root_probe\n"
+        "pub struct ConfiguredLayout { bytes: []u8 }\n"
+        "pub fn value() -> i64 { return 42 }\n");
+    {
+        const ScopedEnvironment configured_std("KEEL_STD_DIR", configured.string());
+        verify(relocated.string());
+        const auto probe = fixture.write("tmp/project/probe.keel",
+            "package configured_root_test\nimport std.root_probe\n"
+            "pub fn main() -> i64 { return value() }\n");
+        const auto result = run_check(relocated.string(), {probe.string()});
+        require(result.code == 0, "explicit std root must resolve and retain layout exemptions: " +
+                result.out + result.err);
+    }
+    {
+        const auto checkout = fixture.path / "compiler-source";
+        fixture.write("compiler-source/CMakeLists.txt", "project(keelc)\n");
+        fixture.write("compiler-source/stage1/runtime_abi.keel", "package keelc_stage1\n");
+        const auto entry = fixture.write("compiler-source/stage1/keelc_s1.keel",
+            "package bootstrap_root_test\nimport std.collections\npub fn main() {}\n");
+        fs::copy(configured, checkout / "std", fs::copy_options::recursive);
+        const ScopedDirectory compiler_sources(checkout);
+        const auto initial = run_check(relocated.string(), {entry.string(), "--format=json"});
+        require(initial.code == 0, "compiler checkout std must retain layout exemptions: " +
+                initial.out + initial.err);
+        fs::remove(checkout / "std/collections/vec.keel");
+        const auto deleted = run_check(relocated.string(), {entry.string(), "--format=json"});
+        require(deleted.code != 0 && deleted.out.find("cannot resolve imported module `vec`") != std::string::npos,
+                "a compiler checkout must not hide deleted std sources behind prebuilt std: " +
+                deleted.out + deleted.err);
+    }
+    {
+        const ScopedEnvironment missing_std("KEEL_STD_DIR", (fixture.path / "missing-std").string());
+        const auto missing = run_check(relocated.string(), {(project / "os.keel").string(), "--format=json"});
+        require(missing.code != 0 && missing.out.find("E0151") != std::string::npos,
+                "an invalid explicit std root must not fall back to ancestor or compiler std: " +
+                missing.out + missing.err);
+    }
+#if !defined(_WIN32)
+    // Canonicalize the std directory itself, since it may link outside the install.
+    fs::create_directory_symlink(std_source, fixture.path / "install/std");
+    verify(relocated.string());
+    fs::create_directory_symlink(configured, fixture.path / "std-alias");
+    const ScopedEnvironment aliased_std("KEEL_STD_DIR", "../../std-alias/../std-alias");
+    verify(relocated.string());
+#endif
+
+    const auto user = fixture.write("configured-std-extra/escape.keel",
+        "package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n");
+    const auto rejected = run_check(relocated.string(), {user.string(), "--format=json"});
+    require(rejected.code != 0 && rejected.out.find("E0901") != std::string::npos &&
+                rejected.out.find("E0906") != std::string::npos,
+            "a std package name outside the selected root must not gain layout exemptions: " +
+            rejected.out + rejected.err);
+#if !defined(_WIN32)
+    fs::create_symlink(user, configured / "escape.keel");
+    const auto escape = fixture.write("tmp/project/escape.keel",
+        "package escaped_root_test\nimport std.escape\npub fn main() {}\n");
+    const auto escaped = run_check(relocated.string(), {escape.string(), "--format=json"});
+    require(escaped.code != 0 && escaped.out.find("E0901") != std::string::npos &&
+                escaped.out.find("E0906") != std::string::npos,
+            "a symlink escaping std must not gain layout exemptions: " + escaped.out + escaped.err);
+#endif
 }
 
 void test_stage1_cross_package_generic_static(const std::string& compiler) {
@@ -1919,6 +2052,7 @@ int main(int argc, char** argv) {
 #endif
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
+        test_stdlib_root_resolution(compiler);
         test_stage1_cross_package_generic_static(compiler);
         test_stage1_private_static_type_access(compiler);
         test_stage1_generic_type_parameter_escapes(compiler);

@@ -389,6 +389,27 @@ void print_usage(std::ostream& out) {
 
 namespace fs = std::filesystem;
 
+// KEEL_STD_DIR names the std directory itself. A configured root is exclusive;
+// otherwise prefer installed std, a compiler source checkout in the working
+// directory, then the compiled-in root. Never search arbitrary ancestors.
+fs::path standard_source_root() {
+    const auto* configured = std::getenv("KEEL_STD_DIR");
+    auto candidate = configured && *configured ? fs::path(configured)
+        : fs::path(keel_backend_source_root()) / "std";
+    std::error_code error;
+    if ((!configured || !*configured) && !*keel_backend_installed_root()) {
+        const auto working = fs::current_path(error);
+        if (!error && fs::is_regular_file(working / "CMakeLists.txt", error) &&
+            fs::is_regular_file(working / "stage1/keelc_s1.keel", error) &&
+            fs::is_regular_file(working / "stage1/runtime_abi.keel", error)) {
+            candidate = working / "std";
+        }
+    }
+    auto root = fs::canonical(candidate, error);
+    if (error || !fs::is_directory(root, error)) return {};
+    return root;
+}
+
 #if !KEEL_HOST_ONLY
 int execute_impl(const Options& options, const SourceOverlay* overlay,
                  build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
@@ -1244,7 +1265,8 @@ struct WasmPackageInput {
 #endif
 
 fs::path wasm_core_source() {
-    return fs::path(keel_backend_source_root()) / "std/internal/rt/rt.keel";
+    const auto root = standard_source_root();
+    return root.empty() ? fs::path{} : root / "internal/rt/rt.keel";
 }
 
 #if !KEEL_HOST_ONLY
@@ -1310,7 +1332,10 @@ std::string read_wasm_input(const fs::path& path) {
 
 fs::path wasm_standard_source(std::string_view name) {
     if (name == build::WasmChunkPlan::std_core) return wasm_core_source();
-    auto path = fs::path(keel_backend_source_root());
+    auto path = standard_source_root();
+    if (path.empty() || !name.starts_with("std."))
+        throw std::invalid_argument("invalid WASM standard package or std root");
+    name.remove_prefix(4);
     while (!name.empty()) {
         const auto dot = name.find('.');
         const auto part = name.substr(0, dot);
@@ -3531,6 +3556,11 @@ std::vector<std::filesystem::path> bundled_source_roots(
     const std::filesystem::path& project_root, const char* directory) {
     std::vector<std::filesystem::path> roots;
     const bool extension_root = std::string_view(directory) == "x";
+    if (!extension_root) {
+        const auto standard = standard_source_root();
+        if (!standard.empty()) roots.push_back(standard);
+        return roots;
+    }
     const auto add_root = [&](const std::filesystem::path& candidate) {
         std::error_code error;
         if (!std::filesystem::is_directory(candidate, error)) return;
@@ -3554,11 +3584,6 @@ std::vector<std::filesystem::path> bundled_source_roots(
         const auto parent = ancestor.parent_path();
         if (parent.empty() || parent == ancestor) break;
         ancestor = parent;
-    }
-    if (!extension_root) {
-        std::error_code error;
-        auto working = std::filesystem::current_path(error);
-        if (!error) add_root(working / directory);
     }
     return roots;
 }
@@ -5228,6 +5253,12 @@ struct AnalysisWorkerSources {
 
 }  // namespace
 
+extern "C" const char* keel_host_std_root() {
+    thread_local std::string root;
+    root = standard_source_root().generic_string();
+    return root.c_str();
+}
+
 extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
     if (handle) {
         const auto& project = host_project(handle);
@@ -5235,23 +5266,13 @@ extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
         if (project.analysis_sources && project.analysis_sources->overlays.contains(key)) return 0;
         if (project.overlay.contains(key)) return 1;
     }
-    static const auto bundled_root = [] {
-        std::error_code error;
-        return fs::canonical(keel_backend_source_root(), error).generic_string();
-    }();
-    if (bundled_root.empty()) return 0;
-    static const auto standard = bundled_root + "/std/";
-    static const auto extensions = bundled_root + "/x/";
-    const auto bundled = [](std::string_view file) {
-        return file.starts_with(standard) || file.starts_with(extensions);
-    };
-    if (!bundled(path)) return 0;
-#if defined(_WIN32)
-    // Stage-1's Windows realpath implementation leaves symlinks unresolved.
     std::error_code error;
-    if (!bundled(fs::canonical(path, error).generic_string())) return 0;
-#endif
-    return 2;
+    const auto file = fs::canonical(path, error).generic_string();
+    if (error) return 0;
+    const auto standard = standard_source_root();
+    if (!standard.empty() && file.starts_with(standard.generic_string() + "/")) return 2;
+    const auto extensions = fs::canonical(fs::path(keel_backend_source_root()) / "x", error);
+    return !error && file.starts_with(extensions.generic_string() + "/") ? 2 : 0;
 }
 
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
