@@ -355,6 +355,49 @@ std::uint64_t monotonic_ns() {
 #endif
 }
 
+// These fixtures have one worker and one tracked parked task. Wait for each
+// request's cursor page so the assertions do not depend on the runtime's 10 ms
+// collection budget. Each fixture has a single control reader.
+struct ParkedSnapshot {
+    keel_ws_sched_t* scheduler;
+    std::uint32_t epoch = 0;
+
+    static keel_obs_status_t capture(void* ctx, std::uint16_t opcode, std::uint64_t entity_or_tag,
+        std::uint32_t generation, const std::uint8_t build_id[KEEL_OBS_BUILD_ID_BYTES],
+        std::uint8_t* out, std::uint32_t* length) {
+        auto& fixture = *static_cast<ParkedSnapshot*>(ctx);
+        Evidence evidence;
+        constexpr char hex[] = "0123456789abcdef";
+        for (std::size_t i = 0; i < KEEL_OBS_BUILD_ID_BYTES; ++i) {
+            evidence.build_id += hex[build_id[i] >> 4];
+            evidence.build_id += hex[build_id[i] & 15];
+        }
+
+        evidence.start_mono_ns = monotonic_ns();
+        const auto epoch = ++fixture.epoch;
+        check(keel_ws_sched_obs_query(fixture.scheduler, epoch), "fixture snapshot query rejected");
+        auto* worker = keel_ws_sched_obs_worker(fixture.scheduler, 0);
+        Scan scan;
+        const auto page = read_page(worker, epoch, scan);
+        check(page.complete && scan.records.size() == 1, "expected one tracked task in the fixture snapshot");
+        const auto& record = scan.records.front();
+        const bool causal = opcode == KEEL_OBS_OP_CAUSAL_SLICE;
+        // park_task registers the same known tag for every task in these fixtures.
+        if (opcode == KEEL_OBS_OP_OVERVIEW || (causal && entity_or_tag == parked_request_tag) ||
+            (opcode == KEEL_OBS_OP_DRILL_DOWN && record.entity_id == entity_or_tag && record.generation == generation)) {
+            evidence.entities.push_back(record);
+        }
+        const auto summary = keel_sched_obs_summary(worker, epoch, 0, 0);
+        evidence.shards.push_back({0, summary.ack_epoch, summary.running_since_mono_ns, summary.last_site_id,
+                                   summary.in_systemstack, summary.stale, summary.missed_slots != 0});
+        evidence.end_mono_ns = monotonic_ns();
+        const auto size = encode_evidence(evidence, {reinterpret_cast<std::byte*>(out), KEEL_OBS_SNAPSHOT_CAP});
+        check(size.has_value(), "could not encode fixture snapshot");
+        *length = static_cast<std::uint32_t>(*size);
+        return causal || summary.missed_slots ? KEEL_OBS_PARTIAL : KEEL_OBS_OK;
+    }
+};
+
 Event event(std::uint64_t time, std::uint64_t entity, std::uint64_t request,
             EventKind kind, std::uint64_t peer, std::uint64_t gen, std::uint64_t interval = 0) {
     return {time, entity, request, 1, 4, 0, static_cast<std::uint16_t>(kind), 0, {peer, gen, interval}};
@@ -410,7 +453,7 @@ public:
     std::optional<std::uint64_t> lease_deadline;
     bool expire_on_reply = false;
     bool raw_stub = false;
-    keel_ws_sched_t* snapshot_scheduler = nullptr;
+    ParkedSnapshot* scheduler_snapshot = nullptr;
     bool wrong_request_id = false;
     std::uint32_t poll_count = 0;
     std::uint32_t fail_poll_at = 0;
@@ -431,9 +474,9 @@ public:
         switch (frame->opcode) {
             case Opcode::overview:
                 check(args.size() == 64, "bad overview request size");
-                if (snapshot_scheduler) {
+                if (scheduler_snapshot) {
                     std::uint32_t length = 0;
-                    status = static_cast<Status>(keel_ws_sched_obs_snapshot(snapshot_scheduler, KEEL_OBS_OP_OVERVIEW,
+                    status = static_cast<Status>(ParkedSnapshot::capture(scheduler_snapshot, KEEL_OBS_OP_OVERVIEW,
                         0, 0, reinterpret_cast<const std::uint8_t*>(credentials.build_id.data()),
                         reinterpret_cast<std::uint8_t*>(payload.data()), &length));
                     size = length;
@@ -566,7 +609,8 @@ void test_missed_observation_slot() {
                keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
     }, "tasks did not park after registry allocation failure");
 
-    peer.snapshot_scheduler = scheduler;
+    ParkedSnapshot snapshot{scheduler};
+    peer.scheduler_snapshot = &snapshot;
     const auto overview = client.overview(2048);
     const auto json = inspect(overview, 2048);
     const auto& missing = json.at("coverage").at("missing").items();
@@ -942,15 +986,15 @@ void test_cli(const char* compiler) {
         keel_ws_worker_stats_t stats{};
         return entered.load(std::memory_order_acquire) == 1 && keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
     }, "live CLI task never parked");
-    constexpr unsigned snapshot_attempts = 5;
+    ParkedSnapshot snapshot{scheduler};
     keel_obs_config_t config{};
     std::memset(config.auth.build_id, 0x44, sizeof(config.auth.build_id));
     std::memset(config.auth.token, 0x11, sizeof(config.auth.token));
     config.worker_count = 1;
     config.ring_capacity = 16;
     config.attempts_per_worker = 32;
-    // One lease covers both drill-down and causal-slice, including retries.
-    config.page_units_per_worker = 2 * snapshot_attempts * (KEEL_OBS_SNAPSHOT_PAGES + KEEL_OBS_PAGE_MAX);
+    // One lease covers both drill-down and causal-slice.
+    config.page_units_per_worker = 2 * (KEEL_OBS_SNAPSHOT_PAGES + KEEL_OBS_PAGE_MAX);
     config.probe_units = 8;
     config.soft_pressure = 2;
     config.hard_pressure = 4;
@@ -958,8 +1002,8 @@ void test_cli(const char* compiler) {
     config.budget_window_ns = 1'000'000;
     config.cooldown_ns = 10'000'000;
     config.probe_window_ns = 1'000'000;
-    config.snapshot = keel_ws_sched_obs_snapshot;
-    config.snapshot_ctx = scheduler;
+    config.snapshot = ParkedSnapshot::capture;
+    config.snapshot_ctx = &snapshot;
     auto* stub = keel_obs_init(&config);
     check(stub && keel_obs_listen(stub, socket.c_str()) >= 0, "live CLI UDS setup failed");
     std::jthread server([&](std::stop_token stop) {
@@ -968,39 +1012,18 @@ void test_cli(const char* compiler) {
         }
     });
 
-    const auto invoke = [&](std::vector<std::string> args, std::string_view snapshot_field = {}) {
-        const bool drilling = args.front() == "drill-down";
+    const auto invoke = [&](std::vector<std::string> args) {
         args.insert(args.begin(), "obs");
         args.insert(args.end(), {"--json", "--target", socket.string(), "--token", std::string(64, '1')});
-        for (unsigned attempt = 1;; ++attempt) {
-            const auto reply = keel::driver::detail::run_process(compiler, args);
-            if (reply.status != 0 && !(drilling && reply.status == 1)) {
-                std::fprintf(stderr, "obs %s exited with status %d\n", args[1].c_str(), reply.status);
-                check(false, reply.err.empty() ? reply.out.c_str() : reply.err.c_str());
-            }
-            check(!reply.out.empty(), reply.err.empty() ? "obs CLI returned no JSON" : reply.err.c_str());
-            if (snapshot_field.empty()) return reply.out;
-
-            const auto json = JsonReader(reply.out).read();
-            const auto status = json.at("status").text();
-            const auto& evidence = json.at("data").at(snapshot_field);
-            const auto& missing = json.at("coverage").at("missing").items();
-            // The client reports an empty drill-down as unavailable even if the
-            // worker only missed the deadline. The fixture keeps the entity parked.
-            const bool missing_generation = drilling && status == "unavailable" &&
-                !missing.empty() && missing.front().text() == "entity_generation";
-            check(reply.status == (missing_generation ? 1 : 0), reply.out.c_str());
-            const bool empty = drilling ? evidence.source.empty() : evidence.items().empty();
-            if (!empty || (status != "partial" && !missing_generation)) return reply.out;
-            if (attempt == snapshot_attempts) {
-                std::fprintf(stderr, "obs %s returned no scheduler evidence after %u attempts\n",
-                             args[1].c_str(), attempt);
-                check(false, reply.out.c_str());
-            }
-            std::this_thread::sleep_for(5ms);
+        const auto reply = keel::driver::detail::run_process(compiler, args);
+        if (reply.status != 0) {
+            std::fprintf(stderr, "obs %s exited with status %d\n", args[1].c_str(), reply.status);
+            check(false, reply.err.empty() ? reply.out.c_str() : reply.err.c_str());
         }
+        check(!reply.out.empty(), reply.err.empty() ? "obs CLI returned no JSON" : reply.err.c_str());
+        return reply.out;
     };
-    const auto overview_text = invoke({"overview"}, "candidates");
+    const auto overview_text = invoke({"overview"});
     const auto overview = JsonReader(overview_text).read();
     const auto& candidates = overview.at("data").at("candidates").items();
     check(overview.at("status").text() == "ok" && candidates.size() == 1, "missing live entity in overview");
@@ -1010,13 +1033,13 @@ void test_cli(const char* compiler) {
     const auto open = JsonReader(open_text).read();
     const auto lease = std::string(open.at("data").at("lease_id").source);
     check(!lease.empty(), "missing live lease id");
-    const auto drill_text = invoke({"drill-down", "--lease", lease, "--entity", entity, "--max-tokens", "2000"}, "entity");
+    const auto drill_text = invoke({"drill-down", "--lease", lease, "--entity", entity, "--max-tokens", "2000"});
     const auto drill = JsonReader(drill_text).read();
     const auto& record = drill.at("data").at("entity");
     check(record.at("last_site_id").number<unsigned>() == 456 && record.at("async_sites").items().size() == 4,
           "drill-down lost scheduler cursor fields");
     const auto slice_text = invoke({"causal-slice", "--lease", lease, "--request-tag",
-                                    std::to_string(parked_request_tag), "--max-tokens", "2000"}, "entities");
+                                    std::to_string(parked_request_tag), "--max-tokens", "2000"});
     const auto slice = JsonReader(slice_text).read();
     const auto& records = slice.at("data").at("entities").items();
     check(records.size() == 1 && records.front().at("entity_id").source == record.at("entity_id").source,
