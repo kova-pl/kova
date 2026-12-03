@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_sim.h"
@@ -14,6 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <semaphore>
@@ -27,6 +31,7 @@
 #include <mach/mach.h>
 #endif
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2531,9 +2536,160 @@ static void test_json_string_runs() {
     check(keel_json_scan_string_run(address, text.size(), 0) == -1, "JSON scanner reports unterminated strings");
 }
 
+#if !defined(_WIN32)
+static void run_stack_lifetime_fixture(const std::filesystem::path& directory,
+                                      const std::filesystem::path& executable,
+                                      std::initializer_list<const char*> arguments,
+                                      const char* output) {
+    std::vector<char*> argv{const_cast<char*>(executable.c_str())};
+    for (auto* argument : arguments) argv.push_back(const_cast<char*>(argument));
+    argv.push_back(nullptr);
+    const auto cache = directory / "cache";
+    const pid_t child = fork();
+    check(child >= 0, "fork stack lifetime fixture");
+    if (child == 0) {
+        if (chdir(directory.c_str()) != 0 ||
+            setenv("KEEL_CACHE_DIR", cache.c_str(), 1) != 0 ||
+            setenv("KEEL_GLOBAL_CACHE_DIR", cache.c_str(), 1) != 0 ||
+            setenv("KEEL_STACK_SLAB", "0", 1) != 0) _exit(127);
+        const int fd = open(output, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0) _exit(127);
+        if (fd != STDOUT_FILENO) close(fd);
+        execv(executable.c_str(), argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "stack lifetime fixture subprocess failed");
+}
+
+static void test_aggregate_stack_lifetimes() {
+    namespace fs = std::filesystem;
+    static_assert(KEEL_CORO_STACK_SIZE == 512 * 1024);
+    constexpr int branches = 40;
+    constexpr int elements = 2048;
+    static_assert(branches * elements * sizeof(int64_t) > KEEL_CORO_STACK_SIZE);
+
+    const auto build = fs::current_path();
+    auto scratch = (build / "aggregate-stack-XXXXXX").string();
+    check(mkdtemp(scratch.data()) != nullptr, "create stack lifetime fixture directory");
+    const fs::path directory(scratch);
+    std::ofstream source(directory / "branches.keel");
+    source << R"(
+import std.task.{TaskMgr}
+
+extern "c" fn keel_coro_current_stack_limit() -> usize
+extern "c" fn keel_coro_stack_check(frame_bytes: usize)
+extern "c" fn keel_coro_yield()
+
+@inline(.never)
+fn stack_branches(arm: i64, write_at: i64, read_at: i64) -> i64 {
+    assert(unsafe { keel_coro_current_stack_limit() } != 0)
+    unsafe { keel_coro_stack_check(393216) }
+)";
+    for (int arm = 0; arm < branches; ++arm) {
+        const int length = elements + arm;
+        source << "    if arm == " << arm << " {\n"
+               << "        let mut branch_slot_" << arm << ": [" << length << "]i64 = [0; " << length << "]\n"
+               << "        branch_slot_" << arm << "[write_at] = " << arm + 1 << "\n"
+               << "        return branch_slot_" << arm << "[read_at]\n"
+               << "    }\n";
+    }
+    source << R"(
+    return -1
+}
+
+@inline(.never)
+fn verify_loop(index: i64) {
+    for i in 0..6 {
+        let original: [16]i64 = [i; 16]
+        let mut copy = original
+        copy[index] = i + 1
+        assert_eq(original[index], i)
+        let mut cleanup_slot: [8]i64 = [0; 8]
+        defer { assert_eq(cleanup_slot[index], i + 2) }
+        cleanup_slot[index] = i + 2
+        if i < 2 { continue }
+        if i == 4 { break }
+        unsafe { keel_coro_yield() }
+        assert_eq(copy[index], i + 1)
+    }
+}
+
+fn main() {
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    let spawned = tasks.spawn(|| {
+)";
+    source << "        for arm in 0.." << branches << " {\n";
+    source << R"(
+            assert_eq(stack_branches(arm, arm + 1, arm + 1), arm + 1)
+            assert_eq(stack_branches(arm, arm + 1, arm), 0)
+        }
+        verify_loop(3)
+        println("aggregate stack lifetimes PASS")
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(0))
+}
+)";
+    source.close();
+    check(source.good(), "write stack lifetime fixture");
+
+    const auto compiler = build / "keelc";
+    run_stack_lifetime_fixture(directory, compiler,
+        {"check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm"}, "branches.ll");
+    std::ifstream ir(directory / "branches.ll");
+    std::unordered_set<std::string> slots, starts, ends;
+    bool in_branches = false;
+    for (std::string line; std::getline(ir, line);) {
+        if (!in_branches) {
+            in_branches = line.starts_with("define ") && line.contains("@keel_fn_stack_branches(");
+            continue;
+        }
+        if (line == "}") break;
+        if (const auto alloca = line.find(" = alloca ["); alloca != std::string::npos)
+            slots.insert(line.substr(2, alloca - 2));
+        const auto marker = line.find("call void @llvm.lifetime.");
+        if (marker == std::string::npos) continue;
+        const auto operand = line.find("(ptr ", marker);
+        if (operand == std::string::npos) continue;
+        const auto end = line.find(')', operand);
+        const auto slot = line.substr(operand + 5, end - operand - 5);
+        if (line.find(".start.", marker) != std::string::npos) starts.insert(slot);
+        if (line.find(".end.", marker) != std::string::npos) ends.insert(slot);
+    }
+    check(slots.size() >= branches, "IR contains at least one aggregate slot per branch");
+    for (const auto& slot : slots)
+        check(starts.contains(slot) && ends.contains(slot), "each branch aggregate has a bounded IR lifetime");
+    std::string cleanup_capture;
+    for (std::string line; std::getline(ir, line);) {
+        const auto alloca = line.find(" = alloca [8 x i64]");
+        if (line.starts_with("  %with.ctx") && alloca != std::string::npos)
+            cleanup_capture = line.substr(2, alloca - 2);
+        if (!cleanup_capture.empty() && line.contains("(ptr " + cleanup_capture + ")"))
+            check(!line.contains("call void @llvm.lifetime."), "defer context storage keeps its original lifetime");
+    }
+    check(!cleanup_capture.empty(), "IR contains the aggregate held by the defer context");
+
+    // The call inside stack_branches needs 384 KiB of remaining space. This
+    // bounds the actual native frame and its callers to less than 128 KiB.
+    run_stack_lifetime_fixture(directory, compiler,
+        {"build", "branches.keel", "-O2", "--coro-mode=stackful", "--verify-llvm", "-o", "branches"},
+        "build.out");
+    run_stack_lifetime_fixture(directory, directory / "branches", {}, "run.out");
+    std::ifstream result(directory / "run.out");
+    std::string line;
+    check(std::getline(result, line) && line == "aggregate stack lifetimes PASS",
+          "coroutine completed every stack lifetime check");
+    fs::remove_all(directory);
+}
+#endif
+
 int main() {
 #if !defined(_WIN32)
     test_chunk_quarantine();
+    test_aggregate_stack_lifetimes();
 #endif
     test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();

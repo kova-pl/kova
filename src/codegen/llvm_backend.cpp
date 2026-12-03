@@ -23,6 +23,8 @@
 #include "keel/runtime/rt_types.h"
 
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -32,6 +34,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
@@ -272,6 +275,120 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_wait_inline_ex", i64, {ptr, i64, ptr, ptr});
 }
 
+// A full initialization makes each execution of the start independent of
+// previous iterations. Limit the proof to memory operations whose addresses
+// remain local, including through GEPs. Runtime and cleanup calls can retain
+// addresses or access them indirectly through a saved frame.
+void mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& dominance,
+                             const llvm::DataLayout& layout) {
+    auto* type = slot.getAllocatedType();
+    const auto size = layout.getTypeAllocSize(type);
+    if (size.isZero() || size.isScalable()) return;
+    llvm::SmallVector<llvm::Value*, 8> addresses{&slot};
+    llvm::SmallVector<llvm::Instruction*, 8> accesses;
+    llvm::Instruction* start = nullptr;
+    while (!addresses.empty()) {
+        auto* address = addresses.pop_back_val();
+        for (auto& use : address->uses()) {
+            auto* instruction = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+            bool initializes = false;
+            if (auto* gep = llvm::dyn_cast_or_null<llvm::GetElementPtrInst>(instruction)) {
+                addresses.push_back(gep);
+                continue;
+            }
+            if (auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(instruction)) {
+                if (!load->isSimple()) return;
+            } else if (auto* store = llvm::dyn_cast_or_null<llvm::StoreInst>(instruction)) {
+                if (!store->isSimple() || use.getOperandNo() != llvm::StoreInst::getPointerOperandIndex())
+                    return;
+                initializes = address == &slot && store->getValueOperand()->getType() == type;
+            } else if (auto* mem = llvm::dyn_cast_or_null<llvm::MemIntrinsic>(instruction)) {
+                const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(mem);
+                const auto* bytes = llvm::dyn_cast<llvm::ConstantInt>(mem->getLength());
+                if (mem->isVolatile() || (use.getOperandNo() != 0 && !(copy && use.getOperandNo() == 1)))
+                    return;
+                initializes = address == &slot && use.getOperandNo() == 0 && bytes &&
+                    bytes->equalsInt(size.getFixedValue()) &&
+                    (llvm::isa<llvm::MemSetInst>(mem) ||
+                     (copy && llvm::isa<llvm::GlobalVariable>(copy->getRawSource())));
+            } else {
+                return;
+            }
+            if (!dominance.isReachableFromEntry(instruction->getParent())) return;
+            if (initializes && (!start || dominance.dominates(instruction, start))) start = instruction;
+            accesses.push_back(instruction);
+        }
+    }
+    if (!start || !llvm::all_of(accesses, [&](auto* access) {
+            return access == start || dominance.dominates(start, access);
+        }))
+        return;
+
+    auto* start_block = start->getParent();
+    llvm::DenseMap<llvm::BasicBlock*, llvm::Instruction*> last_access;
+    llvm::SmallVector<llvm::BasicBlock*, 8> live;
+    for (auto* access : accesses) {
+        auto* block = access->getParent();
+        auto [it, inserted] = last_access.try_emplace(block, access);
+        if (inserted) live.push_back(block);
+        else if (it->second != access && it->second->comesBefore(access)) it->second = access;
+    }
+
+    // Propagate need for the slot backwards from its actual accesses, stopping
+    // at the initialization even on a backedge. A cleanup that reads by value
+    // participates here just like any other access.
+    for (size_t i = 0; i < live.size(); ++i) {
+        auto* block = live[i];
+        if (block == start_block) continue;
+        for (auto* pred : llvm::predecessors(block)) {
+            if (!dominance.isReachableFromEntry(pred)) continue;
+            if (last_access.try_emplace(pred, nullptr).second) live.push_back(pred);
+        }
+    }
+    const auto live_on_entry = [&](llvm::BasicBlock* block) {
+        return block != start_block && last_access.contains(block);
+    };
+    llvm::SmallVector<llvm::Instruction*, 8> ends;
+    llvm::SmallVector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, 8> exits;
+    for (auto* block : live) {
+        if (llvm::none_of(llvm::successors(block), live_on_entry)) {
+            ends.push_back(last_access.lookup(block)->getNextNode());
+            continue;
+        }
+        llvm::SmallPtrSet<llvm::BasicBlock*, 4> dead_successors;
+        for (auto* succ : llvm::successors(block)) {
+            if (live_on_entry(succ)) continue;
+            // Split only ordinary edges with a single successor operand for
+            // this destination. Other CFG forms can keep their original slot.
+            if (!llvm::isa<llvm::CondBrInst, llvm::SwitchInst>(block->getTerminator()) ||
+                !dead_successors.insert(succ).second) return;
+            exits.emplace_back(block, succ);
+        }
+    }
+    llvm::IRBuilder<>(start).CreateLifetimeStart(&slot);
+    for (auto* end : ends) llvm::IRBuilder<>(end).CreateLifetimeEnd(&slot);
+    for (auto [from, to] : exits) {
+        if (to->getSinglePredecessor() == from) {
+            llvm::IRBuilder<>(&*to->getFirstInsertionPt()).CreateLifetimeEnd(&slot);
+        } else {
+            auto* edge = llvm::SplitEdge(from, to, &dominance, nullptr, nullptr, "lifetime.exit");
+            llvm::IRBuilder<>(edge->getTerminator()).CreateLifetimeEnd(&slot);
+        }
+    }
+}
+
+void mark_aggregate_lifetimes(llvm::Function& function, const llvm::DataLayout& layout) {
+    llvm::SmallVector<llvm::AllocaInst*, 8> slots;
+    for (auto& instruction : function.getEntryBlock()) {
+        auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+        if (slot && slot->isStaticAlloca() && !slot->isArrayAllocation() &&
+            slot->getAllocatedType()->isAggregateType()) slots.push_back(slot);
+    }
+    if (slots.empty()) return;
+    llvm::DominatorTree dominance(function);
+    for (auto* slot : slots) mark_aggregate_lifetime(*slot, dominance, layout);
+}
+
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
@@ -323,6 +440,9 @@ public:
         promote_read_only_arrays();
         if (dib_) dib_->finalize();
         for (auto* fn : compact_result_candidates_) compact_result_return(*fn);
+        for (auto& function : *llvm_mod_) {
+            if (!function.isDeclaration()) mark_aggregate_lifetimes(function, llvm_mod_->getDataLayout());
+        }
 
         if (verify_llvm_) {
             std::string verify_err;
@@ -2936,13 +3056,16 @@ private:
             return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
         }
         auto* slot = create_entry_alloca(array_type, "array.lit");
+        builder_.CreateLifetimeStart(slot);
         const auto alignment = natural_alignment(element_type);
         for (size_t i = 0; i < values.size(); ++i) {
             builder_.CreateAlignedStore(values[i],
                 builder_.CreateInBoundsGEP(array_type, slot, {builder_.getInt64(0), builder_.getInt64(i)}),
                 alignment);
         }
-        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        auto* result = builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        builder_.CreateLifetimeEnd(slot);
+        return result;
     }
 
     llvm::Value* emit_array_repeat(const ir::IrCall& call, sema::SemTypeId type) {
@@ -2966,6 +3089,7 @@ private:
             return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
         }
         auto* slot = create_entry_alloca(array_type, "array.repeat");
+        builder_.CreateLifetimeStart(slot);
         auto* entry = builder_.GetInsertBlock();
         auto* loop = llvm::BasicBlock::Create(ctx_, "array.repeat.loop", cur_llvm_fn_);
         auto* done = llvm::BasicBlock::Create(ctx_, "array.repeat.done", cur_llvm_fn_);
@@ -2980,7 +3104,9 @@ private:
         index->addIncoming(next, loop);
         builder_.CreateCondBr(builder_.CreateICmpULT(next, builder_.getInt64(array->length)), loop, done);
         builder_.SetInsertPoint(done);
-        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        auto* result = builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        builder_.CreateLifetimeEnd(slot);
+        return result;
     }
 
     llvm::Value* emit_array_get(const ir::IrCall& call, sema::SemTypeId result) {
