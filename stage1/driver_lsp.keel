@@ -24,7 +24,8 @@ pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
         if colon == 0 { return Err("empty LSP header name") }
         for i in 0..colon {
             let ch = byte_at(line, i)
-            if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45) {
+            let punctuation = find_byte_offset("!#$%&'*+-.^_`|~", byte_slice(line, i, i + 1), 0).is_some()
+            if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || punctuation) {
                 return Err("invalid LSP header name")
             }
         }
@@ -65,7 +66,9 @@ pub fn lsp_server_new() -> LspServer {
     let flags = Vec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
     return LspServer { flags: flags, documents: Vec[LspDocument].new() }
 }
-pub fn lsp_server_destroy(server: LspServer) { server.flags.destroy(); server.documents.destroy() }
+pub fn lsp_server_destroy(server: LspServer) {
+    let flags = server.flags; let documents = server.documents; flags.destroy(); documents.destroy()
+}
 pub fn lsp_exited(server: LspServer) -> bool { return server.flags.index_get(2) }
 pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.flags.index_get(1) { 0 } else { 1 } }
 
@@ -128,10 +131,13 @@ pub fn lsp_dispatch(server: LspServer, body: String,
     let root = json_get_path(body, "$") catch |_| { return lsp_error("null", -32700, "Parse error") }
     let id = lsp_raw(body, "id"); let request = id != ""
     let method = lsp_string(body, "method") orelse { return lsp_error("null", -32600, "Invalid Request") }
-    let first = byte_at(id, 0)
+    let first = byte_at(id, 0); let params = lsp_raw(body, "params")
     if byte_at(root.raw(), 0) != 123 || lsp_string(body, "jsonrpc") != Some("2.0") || method == "" ||
         (request && id != "null" && first != 34 && first != 45 && (first < 48 || first > 57)) {
         return lsp_error("null", -32600, "Invalid Request")
+    }
+    if params != "" && byte_at(params, 0) != 123 && byte_at(params, 0) != 91 {
+        return if request { lsp_error(id, -32600, "Invalid Request") } else { "" }
     }
     if method == "exit" && !request { server.flags.set(2, true); return "" }
     if !server.flags.index_get(0) {
@@ -143,7 +149,6 @@ pub fn lsp_dispatch(server: LspServer, body: String,
     if server.flags.index_get(1) { return if request { lsp_error(id, -32600, "Server shut down") } else { "" } }
     if method == "initialize" && request { return lsp_error(id, -32600, "Server already initialized") }
     if method == "shutdown" && request { server.flags.set(1, true); return lsp_reply(id, "null") }
-    let params = lsp_raw(body, "params")
     if request {
         if !lsp_query_method(method) { return lsp_error(id, -32601, "Method not found") }
         if byte_at(params, 0) != 123 { return lsp_error(id, -32602, "Invalid params") }
@@ -160,7 +165,7 @@ pub fn lsp_dispatch(server: LspServer, body: String,
     let index = lsp_document_index(server, uri)
     if method == "textDocument/didClose" {
         if index < 0 { return "" }
-        server.documents.remove(index); return lsp_publish(uri, "[]")
+        let _removed = server.documents.remove(index); return lsp_publish(uri, "[]")
     }
     let version = lsp_integer(params, "textDocument.version") orelse { return "" }
     if method == "textDocument/didOpen" {
