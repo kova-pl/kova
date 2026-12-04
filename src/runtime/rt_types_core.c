@@ -204,6 +204,10 @@ KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
     return len == text_length(b) && (!len || memcmp(keel_str_data(a), keel_str_data(b), len) == 0);
 }
 
+KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
+    if (len) memcpy(dst, src, len);
+}
+
 KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     bool ok;
     *out = copy_text(data, len, keel_mem_scoped_arena(), &ok, require_backing);
