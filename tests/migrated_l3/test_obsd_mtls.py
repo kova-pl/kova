@@ -4,10 +4,9 @@
 Run with python3 tests/migrated_l3/test_obsd_mtls.py [keel-obsd].
 By default keelc and libkeel_rt_obs_stub.a come from the daemon's build directory.
 
-The daemon CLI does not expose the listener's rejected counter or the audit
-callback used to swap the UDS directory precisely during the pending write.
-The tests check individual TLS alerts and audit exclusion, and replace the
-pinned directory after startup to check the rejection and both sockets.
+The daemon CLI does not expose the listener's rejected counter. The tests
+check individual TLS alerts and audit exclusion. The pinned-directory test
+uses an audit file lock and lsof to synchronize the swap with the pending append.
 """
 
 import argparse
@@ -522,7 +521,11 @@ class ObsdMtlsTests(unittest.TestCase):
             "--max-tokens", str(max_tokens), "--max-instances", str(max_instances),
         ]
 
-    def start_daemon(self, audit, *, uds=None, max_tokens=800, max_instances=64, file_limit=None):
+    def start_daemon(self, audit, **options):
+        port, _ = self.launch_daemon(audit, **options)
+        return port
+
+    def launch_daemon(self, audit, *, uds=None, max_tokens=800, max_instances=64, file_limit=None):
         command = self.daemon_command(uds or self.uds, audit, max_tokens, max_instances)
         if file_limit is not None:
             command = [sys.executable, "-c", LIMIT_FILE_SIZE, str(file_limit), *command]
@@ -534,7 +537,7 @@ class ObsdMtlsTests(unittest.TestCase):
         port = int(ready[1])
         self.assertIn(port, range(1, 65536))
         self.assertIsNone(process.process.poll(), process.details())
-        return port
+        return port, process
 
     def obs(self, port, operation, *args, target=None, instance=None, build=None, token=None):
         url = f"https://{HOST}:{port}"
@@ -798,6 +801,7 @@ class ObsdMtlsTests(unittest.TestCase):
             self.close_probe(port, alpha, first)
 
     def test_uds_ancestors_and_replaced_pinned_directory(self):
+        lsof = require_command("lsof")
         parent = self.work / "ancestor"
         uds = parent / "uds"
         uds.mkdir(parents=True)
@@ -812,11 +816,46 @@ class ObsdMtlsTests(unittest.TestCase):
         replacement = parent / "replacement"
         replacement.mkdir()
         with unix_listener(os.fspath(replacement / "alpha.sock")) as impostor:
-            port = self.start_daemon(audit, uds=uds)
+            port, daemon = self.launch_daemon(audit, uds=uds)
             self.json_response(self.obs(port, "overview", "--max-tokens", "3000", target=original), "ok")
-            uds.rename(parent / "original")
-            replacement.rename(uds)
-            self.open_probe(port, original, "directory-swap", status="unavailable")
+            baseline = audit.read_bytes()
+            with ThreadPoolExecutor(1) as worker:
+                with audit.open("rb") as log:
+                    fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    request = worker.submit(
+                        self.open_probe, port, original, "directory-swap", status="unavailable",
+                    )
+                    # OpenLease opens the audit log after validating the manifest.
+                    # Hold the append lock until the directory has been replaced.
+                    command = [lsof, "-a", "-p", str(daemon.process.pid), "-F", "f", "--", audit]
+                    deadline = time.monotonic() + IO_TIMEOUT
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        self.assertIsNone(daemon.process.poll(), daemon.details())
+                        opened = run(command, self.work, timeout=remaining)
+                        if opened.returncode == 0:
+                            self.assertRegex(opened.stdout, rb"(?m)^f[0-9]+$")
+                            break
+                        self.assertEqual((opened.returncode, opened.stderr), (1, b""), transcript(opened))
+                        if request.done():
+                            request.result()
+                            self.fail("OpenLease completed before the pending audit append")
+                        time.sleep(0.02)
+                    else:
+                        self.fail(f"timed out waiting for keel-obsd to open {audit}\n{daemon.details()}")
+
+                    self.assertEqual(audit.read_bytes(), baseline)
+                    uds.rename(parent / "original")
+                    replacement.rename(uds)
+                self.assertIsNone(request.result(timeout=COMMAND_TIMEOUT))
+
+            updated = audit.read_bytes()
+            self.assertTrue(updated.startswith(baseline))
+            self.assertEqual(
+                [(row["peer_cn"], row["instance_id"], row["opcode"], row["request_id"], row["status"])
+                 for row in audit_records(updated[len(baseline):])],
+                [("keel-agent", "alpha.sock", "OpenLease", 1, "pending"),
+                 ("keel-agent", "alpha.sock", "OpenLease", 1, "unavailable")],
+            )
             self.assertEqual(original.emit(17), b"inactive")
             impostor.setblocking(False)
             try:
