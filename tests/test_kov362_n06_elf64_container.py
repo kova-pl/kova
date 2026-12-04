@@ -20,7 +20,8 @@ N06_RUNS = REPO_ROOT / "research" / "runs" / "N-06"
 
 class TestKov362N06Elf64Container(unittest.TestCase):
     def test_live_bidirectional_c_clang_cross_link_execution(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        (Path.home() / '.cache').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=Path.home() / '.cache') as td:
             rep = run_bidirectional_cross_link_check(Path(td))
             self.assertTrue(rep["all_g2_cross_link_gates_passed"])
             self.assertEqual(rep["execution_output"]["plt32_call_result"], 78)
