@@ -1,0 +1,232 @@
+//! Conformance and negative test suite for KOV-394 (`stage1.diagnostics.resource_explain`).
+
+package tests.conformance.runtime_diag.resource_explain
+
+import std.collections.{Vec}
+
+import stage1.diagnostics.resource_explain.{
+    HolderKind, MemoryLedgerSnapshot, ResourceExplainLimits, RetentionEdgeFact,
+    ScopeQuiescenceFacts, explain_why_not_quiescent, explain_why_retained,
+}
+import stage1.obs_runtime_contract.{EntityKind, EntityRef, result_status_name}
+
+fn ref_of(kind: EntityKind, id: i64, gen_num: i64) -> EntityRef {
+    return EntityRef {
+        process_incarnation: "inc-res-1",
+        kind: kind,
+        local_id: id,
+        generation: gen_num,
+    }
+}
+
+test "full 6-step trajectory: submit I/O -> cancel -> business finish -> late completion -> cleanup -> quiescent" {
+    let scope = ref_of(EntityKind.Scope, 70, 3)
+
+    // Step 1: Submit I/O (business running, I/O in flight, cleanup not started)
+    let f1_ids = Vec[String].create()
+    f1_ids.push("ev-io-submit")
+    let f1 = ScopeQuiescenceFacts {
+        scope: scope,
+        observed_at_ns: 100,
+        active_child_tasks: 1,
+        business_response_finished: false,
+        cancel_requested: false,
+        in_flight_io_ops: 1,
+        io_final_observed: false,
+        io_completion_missing_gap: false,
+        duplicate_callback_count: 0,
+        pending_callbacks: 1,
+        cleanup_completed: false,
+        pinned_old_epoch_frames: 0,
+        active_borrows_or_leases: 1,
+        supporting_fact_ids: f1_ids,
+    }
+    let r1 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f1)
+    f1.destroy()
+    assert_msg(!r1.diagnostic_quiescent, "step 1 not quiescent")
+    assert_msg(!r1.is_reclamation_license, "never a reclamation license")
+    r1.destroy()
+
+    // Step 2 & 3: Cancel requested + business response finished, but kernel I/O still in-flight!
+    let f3_ids = Vec[String].create()
+    f3_ids.push("ev-cancel-req")
+    f3_ids.push("ev-biz-done")
+    let f3 = ScopeQuiescenceFacts {
+        scope: scope,
+        observed_at_ns: 200,
+        active_child_tasks: 0,
+        business_response_finished: true,
+        cancel_requested: true,
+        in_flight_io_ops: 1,
+        io_final_observed: false,
+        io_completion_missing_gap: false,
+        duplicate_callback_count: 0,
+        pending_callbacks: 0,
+        cleanup_completed: false,
+        pinned_old_epoch_frames: 0,
+        active_borrows_or_leases: 0,
+        supporting_fact_ids: f3_ids,
+    }
+    let r3 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f3)
+    f3.destroy()
+    assert_msg(!r3.diagnostic_quiescent, "cancel + business finish != quiescent while I/O active")
+    assert_eq(r3.blockers.len(), 2)
+    assert_msg(
+        r3.blockers.index_get(0).code == "cancel_requested_but_external_io_not_final",
+        "must report cancel does not stop I/O",
+    )
+    r3.destroy()
+
+    // Step 4: Late I/O completion arrives (`io_final_observed = true`), but cleanup NOT yet complete!
+    let f4_ids = Vec[String].create()
+    f4_ids.push("ev-io-late-cqe")
+    let f4 = ScopeQuiescenceFacts {
+        scope: scope,
+        observed_at_ns: 300,
+        active_child_tasks: 0,
+        business_response_finished: true,
+        cancel_requested: true,
+        in_flight_io_ops: 0,
+        io_final_observed: true,
+        io_completion_missing_gap: false,
+        duplicate_callback_count: 2,
+        pending_callbacks: 0,
+        cleanup_completed: false,
+        pinned_old_epoch_frames: 0,
+        active_borrows_or_leases: 0,
+        supporting_fact_ids: f4_ids,
+    }
+    let r4 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f4)
+    f4.destroy()
+    assert_msg(!r4.diagnostic_quiescent, "io_final cannot replace cleanup completion")
+    assert_eq(r4.blockers.len(), 1)
+    assert_msg(
+        r4.blockers.index_get(0).code == "cleanup_obligation_incomplete",
+        "cleanup remains sole blocker",
+    )
+    assert_eq(r4.duplicate_callbacks_ignored, 2)
+    r4.destroy()
+
+    // Step 5 & 6: Cleanup completed -> final quiescence!
+    let f6_ids = Vec[String].create()
+    f6_ids.push("ev-cleanup-done")
+    let f6 = ScopeQuiescenceFacts {
+        scope: scope,
+        observed_at_ns: 400,
+        active_child_tasks: 0,
+        business_response_finished: true,
+        cancel_requested: true,
+        in_flight_io_ops: 0,
+        io_final_observed: true,
+        io_completion_missing_gap: false,
+        duplicate_callback_count: 2,
+        pending_callbacks: 0,
+        cleanup_completed: true,
+        pinned_old_epoch_frames: 0,
+        active_borrows_or_leases: 0,
+        supporting_fact_ids: f6_ids,
+    }
+    let r6 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f6)
+    f6.destroy()
+    assert_msg(r6.diagnostic_quiescent, "step 6 reaches diagnostic quiescence")
+    assert_eq(r6.blockers.len(), 0)
+    assert_msg(!r6.is_reclamation_license, "still diagnostic-only, not reclamation license")
+    r6.destroy()
+}
+
+test "why_retained deduplicates shared buffers/diamond paths, rejects stale generation, and avoids leak false-positive" {
+    let region = ref_of(EntityKind.Island, 9, 4)
+    let stale_region = ref_of(EntityKind.Island, 9, 3)
+    let shared_buf = ref_of(EntityKind.IoOp, 500, 1)
+    let cache_obj = ref_of(EntityKind.Manager, 600, 1)
+
+    let ledger = MemoryLedgerSnapshot {
+        region: region,
+        requested_bytes: 16384,
+        committed_bytes: 32768,
+        live_estimate_bytes: 12288,
+        os_rss_bytes: 65536,
+        observed_at_ns: 900,
+    }
+
+    let edges = Vec[RetentionEdgeFact].create()
+    // Two distinct owners holding the same 4096-byte shared buffer + 1 duplicate edge
+    edges.push(RetentionEdgeFact {
+        fact_id: "ret-1",
+        region: region,
+        holder: ref_of(EntityKind.Task, 1, 1),
+        holder_kind: HolderKind.ActiveTask,
+        retained_object: shared_buf,
+        object_bytes: 4096,
+        observed_at_ns: 900,
+        release_condition: "task_1_complete",
+    })
+    edges.push(RetentionEdgeFact {
+        fact_id: "ret-1-dup",
+        region: region,
+        holder: ref_of(EntityKind.Task, 1, 1),
+        holder_kind: HolderKind.ActiveTask,
+        retained_object: shared_buf,
+        object_bytes: 4096,
+        observed_at_ns: 900,
+        release_condition: "task_1_complete",
+    })
+    edges.push(RetentionEdgeFact {
+        fact_id: "ret-2",
+        region: region,
+        holder: ref_of(EntityKind.IoOp, 2, 1),
+        holder_kind: HolderKind.InFlightIo,
+        retained_object: shared_buf,
+        object_bytes: 4096,
+        observed_at_ns: 900,
+        release_condition: "io_2_final",
+    })
+    // Normal cache growth (4096B)
+    edges.push(RetentionEdgeFact {
+        fact_id: "ret-cache",
+        region: region,
+        holder: ref_of(EntityKind.Manager, 8, 1),
+        holder_kind: HolderKind.BoundedCache,
+        retained_object: cache_obj,
+        object_bytes: 4096,
+        observed_at_ns: 900,
+        release_condition: "lru_eviction_or_ttl",
+    })
+    // Stale generation fact must be ignored!
+    edges.push(RetentionEdgeFact {
+        fact_id: "ret-stale",
+        region: stale_region,
+        holder: ref_of(EntityKind.Task, 99, 1),
+        holder_kind: HolderKind.ActiveTask,
+        retained_object: ref_of(EntityKind.IoOp, 999, 1),
+        object_bytes: 999999,
+        observed_at_ns: 100,
+        release_condition: "stale",
+    })
+
+    let missing = Vec[String].create()
+    let rep = explain_why_retained(
+        "build-8bea5cd6",
+        "epoch-1",
+        ledger,
+        edges,
+        missing,
+        ResourceExplainLimits.default_v1(),
+    )
+    edges.destroy()
+    missing.destroy()
+    defer rep.destroy()
+
+    // Shared 4096B counted ONCE in shared_attributed_bytes, cache 4096B in exclusive_attributed_bytes!
+    assert_eq(rep.shared_attributed_bytes, 4096)
+    assert_eq(rep.exclusive_attributed_bytes, 4096)
+    assert_eq(rep.unique_retained_total_bytes, 8192)
+    assert_eq(rep.unattributed_lower_bound_bytes, 4096)
+    assert_eq(rep.duplicate_edges_skipped, 1)
+    assert_eq(rep.stale_generation_rejected, 1)
+    assert_eq(rep.cache_normal_growth_bytes, 4096)
+    assert_msg(!rep.is_confirmed_leak, "unobserved release / cache growth != confirmed leak")
+    assert_msg(!rep.is_complete_heap_graph, "region ledger is never claimed as full heap graph")
+    assert_msg(!rep.is_reclamation_license, "never authorizes free/reclaim")
+    assert_msg(result_status_name(rep.status) == "partial", "unattributed + stale gap -> partial")
+}
