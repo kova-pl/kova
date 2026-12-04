@@ -1,0 +1,221 @@
+package keelc_stage1
+
+import obs_client
+import obs_agent_stream
+import obs_mtls
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub enum ObsServerPermission { ReadOnly, StopLoss, Probe, }
+const OBS_SERVER_INSTANCE_ROUTE: u32 = 1
+const OBS_SERVER_LEASE_DURATION: u32 = 4
+const OBS_SERVER_LEASE_ADMISSION: u32 = 256
+const OBS_SERVER_LEASE_FRESH: u32 = 512
+const OBS_SERVER_LEASE_REPLAYED: u32 = 1024
+// Deployment supplies trusted instance IDs and pinned build IDs. The adapter
+// must authenticate the local target (including UDS inode/owner checks) and
+// return an owned reply. Like ObsClient.exchange, it is a transport boundary;
+// the target stub retains its final veto over tokens, TTL and resource limits.
+pub struct ObsServerTarget { pub instance: String, pub build_id: Bytes, }
+pub struct ObsServerConfig {
+    pub targets: Vec[ObsServerTarget],
+    pub authorize: fn(String) -> Option[ObsServerPermission],
+    pub exchange: fn(String, ObsFrame) -> Option[ObsFrame],
+    // Must durably append the complete NDJSON record, or return false.
+    pub audit: fn(String) -> bool,
+}
+pub struct ObsServer { listener: Option[ObsMtlsListener], config: ObsServerConfig, state: Vec[i64], }
+pub enum ObsServerResult { Idle, Rejected, Served, IoError, }
+
+fn obs_server_instance(name: String) -> bool {
+    if byte_len(name) == 0 || byte_len(name) > 255 || name == "." || name == ".." { return false }
+    for i in 0..byte_len(name) {
+        let ch = byte_at(name, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45 || ch == 46 || ch == 95) { return false }
+    }
+    return true
+}
+pub fn obs_server_listen(host: String, port: i64, tls: ObsMtlsConfig, config: ObsServerConfig) -> Result[ObsServer, ObsMtlsErr] {
+    let mut server = obs_server_create(config) catch |error| { return Err(error) }
+    let listener = obs_mtls_listen(host, port, tls) catch |error| { obs_server_destroy(server); return Err(error) }
+    server.listener = Some(listener)
+    return Ok(server)
+}
+// The same policy can be embedded without owning a network listener.
+pub fn obs_server_create(config: ObsServerConfig) -> Result[ObsServer, ObsMtlsErr] {
+    if config.targets.len() == 0 || config.targets.len() > 64 { return Err(ObsMtlsErr.BadConfig) }
+    for i in 0..config.targets.len() {
+        let target = config.targets.index_get(i)
+        if !obs_server_instance(target.instance) || target.build_id.len() != 32 { return Err(ObsMtlsErr.BadConfig) }
+        for j in 0..i { if config.targets.index_get(j).instance == target.instance { return Err(ObsMtlsErr.BadConfig) } }
+    }
+    let state = Vec[i64].new(); state.push(0); state.push(0)
+    // Snapshot caller-owned configuration so later mutation cannot relax pins.
+    let targets = Vec[ObsServerTarget].new()
+    for target in config.targets {
+        let build = target.build_id.slice_owned(0, 32) catch |_| {
+            for prior in targets { prior.build_id.destroy() }
+            targets.destroy(); state.destroy(); return Err(ObsMtlsErr.Memory)
+        }
+        targets.push(ObsServerTarget { instance: target.instance, build_id: build })
+    }
+    return Ok(ObsServer { listener: None, state: state,
+        config: ObsServerConfig { targets: targets, authorize: config.authorize, exchange: config.exchange, audit: config.audit } })
+}
+pub fn obs_server_port(server: ObsServer) -> i64 {
+    let listener = server.listener orelse { return 0 }; return obs_mtls_port(listener)
+}
+pub fn obs_server_active_sessions(server: ObsServer) -> i64 { return server.state.index_get(0) }
+pub fn obs_server_close(server: ObsServer) {
+    let _closed = server.state.set(1, 1)
+    if let Some(listener) = server.listener { obs_mtls_listener_close(listener) }
+}
+pub fn obs_server_destroy(server: ObsServer) {
+    let state = server.state; let targets = server.config.targets
+    obs_server_close(server)
+    if let Some(listener) = server.listener { obs_mtls_listener_destroy(listener) }
+    for target in targets { target.build_id.destroy() }
+    targets.destroy(); state.destroy()
+}
+fn obs_server_reply(request: ObsFrame, status: i64) -> Option[ObsFrame] {
+    let payload = Bytes.owned_with_capacity(0) catch |_| { return None }
+    return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
+}
+fn obs_server_audit(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: String) -> bool {
+    // Never record tokens, predicate immediates, or request payloads.
+    return (server.config.audit)("{\"schema_version\":1,\"peer_cn\":" ++ obs_agent_quote(peer) ++
+        ",\"instance_id\":" ++ obs_agent_quote(instance) ++ f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" ++ obs_agent_quote(status) ++ "}\n")
+}
+fn obs_server_finish(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: i64) -> Option[ObsFrame] {
+    let _logged = obs_server_audit(server, peer, instance, request, obs_status_name(status))
+    return obs_server_reply(request, status)
+}
+fn obs_server_allowed(permission: ObsServerPermission, opcode: i64) -> bool {
+    if opcode == 3 { return permission == ObsServerPermission.Probe }
+    if opcode == 6 { return permission == ObsServerPermission.StopLoss || permission == ObsServerPermission.Probe }
+    return opcode >= 1 && opcode <= 7
+}
+// The fixed v1 runtime Manifest contains a 32-byte build ID and 28 8-byte
+// Tier-0 anchors. Reject duplicate/unknown sites, mask relaxation and a build
+// replacement before forwarding credentials or permitting an admission.
+pub fn obs_server_manifest_valid(manifest: Bytes, build: Bytes) -> bool {
+    if manifest.len() != 256 || build.len() != 32 { return false }
+    for i in 0..32 { if manifest.at(i) != build.at(i) { return false } }
+    for i in 0..28 {
+        let at = 32 + i * 8; let id = builtin.lossy_to[u64](i + 1)
+        let sensitive: u64 = if i == 16 || i == 17 { 6 } else { 4 }
+        if obs_read_le(manifest, at, 4) != id || obs_read_le(manifest, at + 4, 2) != id ||
+            obs_read_le(manifest, at + 6, 1) != 7 || obs_read_le(manifest, at + 7, 1) != sensitive { return false }
+    }
+    return true
+}
+fn obs_server_local(server: ObsServer, instance: String, request: ObsFrame) -> Option[ObsFrame] {
+    let reply = (server.config.exchange)(instance, request) orelse { return None }
+    let admission = request.opcode == 3 && reply.status == OBS_OK
+    if reply.opcode != request.opcode || reply.request_id != request.request_id || reply.status < 0 || reply.status > 6 ||
+        reply.payload.len() > OBS_MAX_PAYLOAD || (admission && reply.flags != OBS_SERVER_LEASE_FRESH && reply.flags != OBS_SERVER_LEASE_REPLAYED) || (!admission && reply.flags != 0) {
+        reply.payload.destroy(); return None
+    }
+    return Some(reply)
+}
+fn obs_server_build_matches(reply: ObsFrame, build: Bytes) -> bool {
+    if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return true }
+    if reply.status == OBS_PARTIAL && reply.payload.len() == 0 { return true }
+    if reply.opcode == 2 && reply.status == OBS_OK && reply.payload.len() == 24 { return true }
+    let expected = obs_hex(build, 32)
+    if reply.payload.len() < 96 || obs_read_le(reply.payload, 30, 2) != 64 { return false }
+    for i in 0..64 { if obs_read_le(reply.payload, 32 + i, 1) != builtin.lossy_to[u64](byte_at(expected, i)) { return false } }
+    return true
+}
+// Borrow the request; the caller owns the returned payload. Dispatch is public
+// for in-process adapters and tests; network callers enter only through mTLS.
+pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -> Option[ObsFrame] {
+    if server.state.index_get(1) != 0 { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    let permission = (server.config.authorize)(peer) orelse { return obs_server_finish(server, peer, "", request, OBS_DENIED) }
+    if request.status != OBS_OK || request.flags != OBS_SERVER_INSTANCE_ROUTE || request.payload.len() == 0 || !obs_codes(request.opcode, request.status) {
+        return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST)
+    }
+    if !obs_server_allowed(permission, request.opcode) { return obs_server_finish(server, peer, "", request, OBS_DENIED) }
+    let name_size = builtin.lossy_to[i64](obs_read_le(request.payload, 0, 1))
+    if name_size == 0 || request.payload.len() < 1 + name_size { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
+    let name_bytes = request.payload.slice(1, 1 + name_size) catch |_| { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    defer name_bytes.destroy()
+    let instance = name_bytes.to_str() catch |_| { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
+    if !obs_server_instance(instance) { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
+    let mut target_index = -1
+    for i in 0..server.config.targets.len() { if server.config.targets.index_get(i).instance == instance { target_index = i } }
+    if target_index < 0 { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    let args = request.payload.slice(1 + name_size, request.payload.len()) catch |_| { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    defer args.destroy()
+    if (request.opcode == 1 && args.len() != 0) || (request.opcode != 1 && args.len() < 64) {
+        return obs_server_finish(server, peer, instance, request, OBS_BAD_REQUEST)
+    }
+    let empty = Bytes.owned_with_capacity(0) catch |_| { return None }
+    defer empty.destroy()
+    let manifest_request = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: empty }
+    let manifest = obs_server_local(server, instance, manifest_request) orelse { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    defer manifest.payload.destroy()
+    let build = server.config.targets.index_get(target_index).build_id
+    if manifest.status != OBS_OK || !obs_server_manifest_valid(manifest.payload, build) {
+        return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
+    }
+    if request.opcode == 1 {
+        let response = manifest.payload.slice_owned(0, 256) catch |_| { return None }
+        let _logged = obs_server_audit(server, peer, instance, request, "ok")
+        return Some(ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: response })
+    }
+    for i in 0..32 { if args.at(i) != build.at(i) { return obs_server_finish(server, peer, instance, request, OBS_DENIED) } }
+    let open = request.opcode == 3
+    if open && !obs_server_audit(server, peer, instance, request, "pending") { return obs_server_reply(request, OBS_DENIED) }
+    let local = ObsFrame { opcode: request.opcode, flags: if open { OBS_SERVER_LEASE_ADMISSION } else { 0 }, request_id: request.request_id, status: OBS_OK, payload: args }
+    let reply = obs_server_local(server, instance, local) orelse { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    if (request.opcode == 2 || request.opcode == 4 || request.opcode == 5) && !obs_server_build_matches(reply, build) {
+        reply.payload.destroy(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
+    }
+    let opened = open && reply.status == OBS_OK && reply.payload.len() == 16 && obs_read_le(reply.payload, 0, 8) != 0
+    if open && reply.status == OBS_OK && !opened { reply.payload.destroy(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    if !obs_server_audit(server, peer, instance, request, obs_status_name(reply.status)) && open {
+        // Only revoke a fresh admission. Replaying a key must never revoke the
+        // pre-existing lease when the audit sink fails on this request.
+        if opened && reply.flags == OBS_SERVER_LEASE_FRESH {
+            let close = args.slice_owned(0, 64) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            defer close.destroy()
+            let id = reply.payload.slice(0, 8) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            defer id.destroy()
+            close.append_bytes(id) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            let revoke = ObsFrame { opcode: 6, flags: 0, request_id: request.request_id, status: OBS_OK, payload: close }
+            if let Some(closed) = obs_server_local(server, instance, revoke) { closed.payload.destroy() }
+        }
+        reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED)
+    }
+    if opened {
+        // Clock epochs differ across hosts. Match obsd's duration extension;
+        // the remote adapter anchors this duration to its own send timestamp.
+        let expiry = obs_read_le(reply.payload, 8, 8)
+        let now = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() })
+        let _duration = obs_write_le(reply.payload, 8, 8, if expiry > now { expiry - now } else { 0 })
+        let mut routed = reply; routed.flags = routed.flags | OBS_SERVER_LEASE_DURATION
+        return Some(routed)
+    }
+    return Some(reply)
+}
+// The serving loop is caller-owned and serialized. Every path releases the
+// authenticated session, including unknown identity, bad Wire and failed I/O.
+pub fn obs_server_serve_once(server: ObsServer, deadline: u64) -> ObsServerResult {
+    if server.state.index_get(1) != 0 { return ObsServerResult.IoError }
+    let listener = server.listener orelse { return ObsServerResult.IoError }
+    let session = obs_mtls_accept(listener, deadline) catch |error| {
+        if error == ObsMtlsErr.Idle { return ObsServerResult.Idle }
+        if error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity { return ObsServerResult.Rejected }
+        return ObsServerResult.IoError
+    }
+    let _active = server.state.set(0, 1)
+    defer { obs_mtls_session_destroy(session); let _inactive = server.state.set(0, 0) }
+    let request = obs_mtls_receive(session, deadline) catch |_| { return ObsServerResult.Rejected }
+    defer request.payload.destroy()
+    let reply = obs_server_dispatch(server, session.peer_cn, request) orelse { return ObsServerResult.IoError }
+    defer reply.payload.destroy()
+    obs_mtls_send(session, reply, deadline) catch |_| { return ObsServerResult.IoError }
+    return ObsServerResult.Served
+}
