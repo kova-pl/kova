@@ -1,0 +1,172 @@
+package keelc_stage1
+
+import build_manifest
+import build_options
+import build_dag
+import build_cas
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+// This layer orchestrates resolved packages; it does not fetch sources or run a
+// host compiler. Manifests and option registries are borrowed until destroy.
+// source_digest covers the complete source/generated/non-bmeta input closure.
+pub struct BuildEngineStep { manifest: BuildManifest, options: BuildOptions, source_digest: String, link: bool, }
+pub struct BuildEngine {
+    steps: Vec[BuildEngineStep], dag: BuildDag, toolchain: String,
+    target: TargetTriple, profile: BuildProfile, include_dev: bool,
+}
+
+// Return an owned package, resolving workspace aliases in every dependency
+// class. Diagnostics retain the parser's file/line/column information.
+pub fn build_check_manifest(source: String, file: String, workspace: Option[WorkspaceManifest]) -> Result[BuildManifest, String] {
+    if file == "keel.mod" { return parse_keel_mod(source) }
+    if file != "mod.kova" { return Err("unsupported manifest file `" ++ file ++ "`") }
+    let parsed = try parse_mod_kova(source)
+    defer { match parsed.workspace { Some(w) => { workspace_manifest_destroy(w) }, None => {} } }
+    let package = parsed.package orelse { return Err("mod.kova: missing Mod declaration") }
+    let pool = match workspace { Some(w) => Some(w), None => parsed.workspace }
+    let mut success = false; defer { if !success { build_manifest_destroy(package) } }
+    try build_engine_inherit(package.deps, pool)
+    try build_engine_inherit(package.build_deps, pool)
+    try build_engine_inherit(package.dev_deps, pool)
+    success = true; return Ok(package)
+}
+fn build_engine_inherit(deps: Vec[ManifestDependency], pool: Option[WorkspaceManifest]) -> Result[void, String] {
+    let mut i = 0
+    while i < deps.len() { let dep = deps.index_get(i)
+        if dep.workspace_alias.is_some() {
+            let workspace = pool orelse { return Err("dependency `" ++ dep.alias ++ "` requires a workspace") }
+            let resolved = try inherit_workspace_dependency(dep, workspace)
+            manifest_dependency_destroy(dep); deps.set(i, resolved)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+pub fn build_engine_new(toolchain: String, target: String, release: bool, optimization: String,
+    symbols: String, include_dev: bool) -> Result[BuildEngine, String] {
+    if toolchain == "" { return Err("build toolchain identity is empty") }
+    let triple = try build_target_parse(target); let profile = try build_profile(release, optimization, symbols)
+    return Ok(BuildEngine { steps: Vec[BuildEngineStep].new(), dag: build_dag_new(), toolchain: toolchain,
+        target: triple, profile: profile, include_dev: include_dev })
+}
+pub fn build_engine_destroy(engine: BuildEngine) { build_dag_destroy(engine.dag); engine.steps.destroy() }
+fn build_engine_find(engine: BuildEngine, name: String) -> i64 { let mut i = 0
+    while i < engine.steps.len() { if engine.steps.index_get(i).manifest.name == name { return i }; i += 1 }
+    return -1
+}
+pub fn build_engine_add(engine: BuildEngine, manifest: BuildManifest, options: BuildOptions,
+    source_digest: String, link: bool) -> Result[i64, String] {
+    if !build_name_valid(manifest.name) { return Err("invalid build package name") }
+    if build_engine_find(engine, manifest.name) >= 0 { return Err("duplicate build package `" ++ manifest.name ++ "`") }
+    if !build_digest_valid(source_digest) { return Err("invalid source digest for `" ++ manifest.name ++ "`") }
+    engine.steps.push(BuildEngineStep { manifest: manifest, options: options, source_digest: source_digest, link: link })
+    return Ok(build_dag_add(engine.dag, manifest.name))
+}
+// Explicit edges also model generated inputs and activate lazy dependencies.
+pub fn build_engine_depend(engine: BuildEngine, consumer: i64, producer: i64) -> Result[void, String] {
+    return build_dag_depend(engine.dag, consumer, producer)
+}
+fn build_engine_value(value: BuildOptionValue) -> String {
+    return match value {
+        BuildOptionValue.Bool(v) => if v { "bool:true" } else { "bool:false" },
+        BuildOptionValue.Integer(v) => "int:" ++ build_i64_text(v),
+        BuildOptionValue.Text(v) => "text:" ++ v,
+        BuildOptionValue.Tag(v) => "tag:" ++ v,
+    }
+}
+fn build_engine_require(engine: BuildEngine, dag: BuildDag, id: i64, dep: ManifestDependency) -> Result[void, String] {
+    let owner = engine.steps.index_get(id).manifest.name
+    if dep.workspace_alias.is_some() { return Err("unresolved workspace dependency `" ++ dep.alias ++ "` in `" ++ owner ++ "`") }
+    if dep.lazy { return Ok(void) }
+    let name = if dep.package == "" { dep.alias } else { dep.package }; let producer = build_engine_find(engine, name)
+    if producer < 0 { return Err("missing build dependency `" ++ name ++ "` required by `" ++ owner ++ "`") }
+    let step = engine.steps.index_get(producer)
+    if dep.fingerprint != 0 && dep.fingerprint != step.manifest.fingerprint { return Err("dependency fingerprint mismatch for `" ++ name ++ "`") }
+    let mut i = 0
+    while i < dep.options.len() { let option = dep.options.index_get(i); let slot = build_option_find(step.options, option.name)
+        if slot < 0 { return Err("unknown dependency option `" ++ option.name ++ "` for `" ++ name ++ "`") }
+        let definition = step.options.definitions.index_get(slot); try build_option_check(definition, option.value)
+        if build_engine_value(definition.current_value) != build_engine_value(option.value) { return Err("dependency option conflict for `" ++ name ++ "." ++ option.name ++ "`") }
+        i += 1
+    }
+    return build_dag_depend(dag, id, producer)
+}
+fn build_engine_edges(engine: BuildEngine) -> Result[BuildDag, String] {
+    let dag = build_dag_new(); let mut success = false; defer { if !success { build_dag_destroy(dag) } }; let mut i = 0
+    while i < engine.steps.len() { let _id = build_dag_add(dag, engine.steps.index_get(i).manifest.name); i += 1 }
+    i = 0
+    while i < engine.steps.len() { let m = engine.steps.index_get(i).manifest; let mut d = 0
+        while d < engine.dag.dependencies.index_get(i).len() { try build_dag_depend(dag, i, engine.dag.dependencies.index_get(i).index_get(d)); d += 1 }
+        d = 0
+        while d < m.dependencies.len() { let name = m.dependencies.index_get(d); let producer = build_engine_find(engine, name)
+            if producer < 0 { return Err("missing build dependency `" ++ name ++ "` required by `" ++ m.name ++ "`") }
+            try build_dag_depend(dag, i, producer); d += 1
+        }
+        d = 0
+        while d < m.deps.len() { try build_engine_require(engine, dag, i, m.deps.index_get(d)); d += 1 }
+        d = 0
+        while d < m.build_deps.len() { try build_engine_require(engine, dag, i, m.build_deps.index_get(d)); d += 1 }
+        if engine.include_dev { d = 0
+            while d < m.dev_deps.len() { try build_engine_require(engine, dag, i, m.dev_deps.index_get(d)); d += 1 }
+        }
+        i += 1
+    }
+    success = true; return Ok(dag)
+}
+fn build_engine_plan_dag(engine: BuildEngine, dag: BuildDag, target: String) -> Result[BuildPlan, String] {
+    let id = if target == "" { -1 } else { build_engine_find(engine, target) }
+    if id < 0 && target != "" { return Err("unknown build target `" ++ target ++ "`") }
+    let plan = try build_dag_plan(dag, id); let mut success = false; defer { if !success { build_plan_destroy(plan) } }; let mut i = 0
+    while i < plan.order.len() { let current = engine.steps.index_get(plan.order.index_get(i)).manifest; let mut j = 0
+        while j < i { let previous = engine.steps.index_get(plan.order.index_get(j)).manifest
+            if current.links_native != "" && current.links_native == previous.links_native { return Err("duplicate links_native `" ++ current.links_native ++ "` claimed by `" ++ previous.name ++ "` and `" ++ current.name ++ "`") }
+            j += 1
+        }
+        i += 1
+    }
+    success = true; return Ok(plan)
+}
+// Empty target plans all packages. Graph errors are checked before pruning.
+pub fn build_engine_plan(engine: BuildEngine, target: String) -> Result[BuildPlan, String] {
+    let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
+    return build_engine_plan_dag(engine, dag, target)
+}
+fn build_engine_strings(out: Bytes, values: Vec[String]) {
+    build_frame(out, build_i64_text(values.len())); let mut i = 0
+    while i < values.len() { build_frame(out, values.index_get(i)); i += 1 }
+}
+fn build_engine_deps(out: Bytes, deps: Vec[ManifestDependency]) {
+    build_frame(out, build_i64_text(deps.len())); let mut i = 0
+    while i < deps.len() { let dep = deps.index_get(i)
+        build_frame(out, dep.alias); build_frame(out, dep.package); build_frame(out, dep.version); build_frame(out, f"{dep.fingerprint}")
+        build_frame(out, dep.path); build_frame(out, dep.url); build_frame(out, dep.git); build_frame(out, dep.rev); build_frame(out, dep.hash)
+        build_frame(out, build_bool(dep.lazy)); build_frame(out, dep.workspace_alias orelse "")
+        let options = Vec[String].new(); defer options.destroy(); let mut j = 0
+        while j < dep.options.len() { let option = dep.options.index_get(j)
+            options.push(build_quote(option.name) ++ ":" ++ build_quote(build_engine_value(option.value))); j += 1
+        }
+        options.sort_by(|a: String, b: String| { return build_less(a, b) }); build_engine_strings(out, options); i += 1
+    }
+}
+// Length-framed keys include manifest semantics, effective typed options and
+// the complete target/profile/toolchain identity. Declaration order is ignored
+// for options; descriptions/defaults do not affect the selected build.
+pub fn build_engine_input_key(engine: BuildEngine, id: i64) -> Result[String, String] {
+    if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
+    let step = engine.steps.index_get(id); let m = step.manifest; let data = build_hash_frame("keel.stage1.engine.v1"); defer data.destroy()
+    build_frame(data, engine.toolchain); build_frame(data, engine.target.arch); build_frame(data, engine.target.os); build_frame(data, engine.target.abi)
+    build_frame(data, build_bool(engine.target.system_libs)); build_frame(data, build_i64_text(engine.profile.opt_level)); build_frame(data, engine.profile.release_symbols)
+    build_frame(data, build_bool(engine.include_dev)); build_frame(data, build_bool(step.link)); build_frame(data, step.source_digest)
+    build_frame(data, m.name); build_frame(data, m.version); build_frame(data, f"{m.fingerprint}"); build_frame(data, m.min_keel_version); build_frame(data, m.links_native)
+    build_engine_strings(data, m.paths); build_engine_strings(data, m.capabilities); build_engine_strings(data, m.dependencies)
+    build_engine_deps(data, m.deps); build_engine_deps(data, m.build_deps)
+    if engine.include_dev { build_engine_deps(data, m.dev_deps) }
+    let values = Vec[String].new(); defer values.destroy(); let mut i = 0
+    while i < step.options.definitions.len() { let definition = step.options.definitions.index_get(i)
+        try build_option_check(definition, definition.current_value)
+        values.push(build_quote(definition.name) ++ ":" ++ build_quote(build_engine_value(definition.current_value))); i += 1
+    }
+    values.sort_by(|a: String, b: String| { return build_less(a, b) }); build_engine_strings(data, values)
+    return Ok(build_blake3_bytes(data))
+}

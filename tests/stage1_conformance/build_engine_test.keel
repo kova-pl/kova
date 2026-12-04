@@ -3,6 +3,9 @@ package keelc_stage1
 // `keelc run build_engine_test.keel` with the self-hosted compiler.
 import build_dag
 import build_cas
+import build_engine
+import build_manifest
+import build_options
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr}
@@ -11,10 +14,79 @@ extern "c" fn keel_remove_dir(path: String) -> i64
 fn engine_test_ok[T](result: Result[T, String]) -> T {
     return match result { Ok(value) => value, Err(error) => { assert_msg(false, error); engine_test_ok(result) } }
 }
+fn engine_test_void(result: Result[void, String]) { result catch |error| { assert_msg(false, error) } }
 fn engine_test_bytes(text: String) -> Bytes {
     let bytes = Bytes.create() catch |_| { assert_msg(false, "allocation failed"); return engine_test_bytes(text) }
     bytes.append_str(text) catch |_| { assert_msg(false, "allocation failed") }
     return bytes
+}
+fn engine_test_error[T](result: Result[T, String], expected: String) {
+    match result {
+        Ok(_) => { assert_msg(false, "expected error: " ++ expected) },
+        Err(message) => { assert_msg(build_text_contains(message, expected), "diagnostic: " ++ message) },
+    }
+}
+fn engine_test_manifest(source: String) -> BuildManifest { return engine_test_ok(build_check_manifest(source, "keel.mod", None)) }
+fn test_engine_manifests() {
+    engine_test_error(build_check_manifest("{}", "keel.mod", None), "keel.mod:1:1:")
+    engine_test_error(build_check_manifest("", "unknown", None), "unsupported manifest")
+    engine_test_error(build_check_manifest("Workspace {members: []}", "mod.kova", None), "missing Mod")
+    engine_test_error(build_check_manifest("Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "requires a workspace")
+    let combined = engine_test_ok(build_check_manifest("Workspace {members: [], deps: {shared: {package: \"lib\", path: \"lib\", options: {enabled: false}}}}; " ++
+        "Mod {name: \"app\", deps: {local: .workspace(\"shared\")}, build_deps: {generator: .workspace(\"shared\")}, dev_deps: {dev: .workspace(\"shared\")}}", "mod.kova", None))
+    defer build_manifest_destroy(combined)
+    assert_msg(combined.deps.index_get(0).package == "lib", "workspace alias resolved")
+    assert_msg(!combined.build_deps.index_get(0).workspace_alias.is_some() && !combined.dev_deps.index_get(0).workspace_alias.is_some(), "all dependency classes inherited")
+    engine_test_error(build_check_manifest("Workspace {members: [], deps: {}}; Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "missing workspace dependency")
+}
+fn test_engine_planning() {
+    let app = engine_test_manifest("{name: \"app\", dependencies: [\"generator\"], deps: {renamed: {package: \"lib\", path: \"lib\", options: {enabled: true}}, " ++
+        "optional: {path: \"absent\", lazy: true}}, build_deps: {generator: {path: \"generator\"}}, dev_deps: {dev: {path: \"dev\"}}}")
+    let lib = engine_test_manifest("{name: \"lib\"}"); let generator = engine_test_manifest("{name: \"generator\"}"); let dev = engine_test_manifest("{name: \"dev\"}")
+    defer build_manifest_destroy(app); defer build_manifest_destroy(lib); defer build_manifest_destroy(generator); defer build_manifest_destroy(dev)
+    let options = build_options_new(); defer build_options_destroy(options)
+    let lib_options = build_options_new(); defer build_options_destroy(lib_options); engine_test_void(build_feature_declare(lib_options, "enabled", true))
+    let mut engine = engine_test_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false)); defer build_engine_destroy(engine)
+    let app_id = engine_test_ok(build_engine_add(engine, app, options, build_blake3_hex("app"), false))
+    let lib_id = engine_test_ok(build_engine_add(engine, lib, lib_options, build_blake3_hex("lib"), false))
+    let gen_id = engine_test_ok(build_engine_add(engine, generator, options, build_blake3_hex("generator"), false))
+    let dev_id = engine_test_ok(build_engine_add(engine, dev, options, build_blake3_hex("dev"), false))
+    let plan = engine_test_ok(build_engine_plan(engine, "app")); defer build_plan_destroy(plan)
+    assert_eq(plan.order.len(), 3); assert_eq(plan.order.index_get(0), lib_id); assert_eq(plan.order.index_get(1), gen_id); assert_eq(plan.order.index_get(2), app_id)
+    assert_eq(plan.batches.len(), 2); assert_eq(plan.batches.index_get(0).len(), 2)
+    engine_test_void(build_engine_depend(engine, gen_id, lib_id)); engine_test_void(build_engine_depend(engine, gen_id, lib_id))
+    let generated = engine_test_ok(build_engine_plan(engine, "app")); defer build_plan_destroy(generated); assert_eq(generated.batches.len(), 3)
+    engine.include_dev = true; let testing = engine_test_ok(build_engine_plan(engine, "app")); defer build_plan_destroy(testing); assert_eq(testing.order.len(), 4)
+    engine.include_dev = false; engine_test_error(build_engine_plan(engine, "missing"), "unknown build target")
+    engine_test_error(build_engine_add(engine, lib, lib_options, build_blake3_hex("lib"), false), "duplicate build package")
+    engine_test_error(build_engine_add(engine, engine_test_manifest("{name: \"bad_digest\"}"), options, "bad", false), "source digest")
+    engine_test_void(build_option_apply(lib_options, "enabled", BuildOptionValue.Bool(false)))
+    engine_test_error(build_engine_plan(engine, "app"), "dependency option conflict")
+    engine_test_void(build_option_apply(lib_options, "enabled", BuildOptionValue.Bool(true)))
+    engine_test_void(build_engine_depend(engine, dev_id, dev_id)); engine_test_error(build_engine_plan(engine, "app"), "Step DAG cycle")
+    let empty = engine_test_ok(build_engine_new("compiler-v1", "wasm32-wasi", false, "", "none", false)); defer build_engine_destroy(empty)
+    let empty_plan = engine_test_ok(build_engine_plan(empty, "")); defer build_plan_destroy(empty_plan); assert_eq(empty_plan.order.len(), 0)
+    engine_test_error(build_engine_new("", "wasm32-wasi", false, "", "none", false), "toolchain")
+    engine_test_error(build_engine_new("c", "native", false, "", "none", false), "target")
+    engine_test_error(build_engine_new("c", "wasm32-wasi", false, "-O1", "none", false), "optimization")
+}
+fn test_engine_keys() {
+    let package = engine_test_manifest("{name: \"keys\"}"); defer build_manifest_destroy(package)
+    let options = build_options_new(); defer build_options_destroy(options)
+    engine_test_void(build_feature_declare(options, "enabled", false)); engine_test_void(build_feature_declare(options, "other", true))
+    let mut engine = engine_test_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false)); defer build_engine_destroy(engine)
+    let id = engine_test_ok(build_engine_add(engine, package, options, build_blake3_hex("sources"), false))
+    let original = engine_test_ok(build_engine_input_key(engine, id)); let a = options.definitions.index_get(0); let b = options.definitions.index_get(1)
+    options.definitions.set(0, b); options.definitions.set(1, a)
+    assert_msg(engine_test_ok(build_engine_input_key(engine, id)) == original, "option order independent")
+    engine_test_void(build_option_flag(options, "enabled", "true")); assert_msg(engine_test_ok(build_engine_input_key(engine, id)) != original, "effective option invalidates")
+    engine_test_void(build_option_flag(options, "enabled", "false")); engine.toolchain = "compiler-v2"
+    assert_msg(engine_test_ok(build_engine_input_key(engine, id)) != original, "toolchain invalidates"); engine.toolchain = "compiler-v1"
+    engine.target.os = "linux"; assert_msg(engine_test_ok(build_engine_input_key(engine, id)) != original, "target invalidates"); engine.target.os = "darwin"
+    engine.profile.opt_level = 3; assert_msg(engine_test_ok(build_engine_input_key(engine, id)) != original, "profile invalidates"); engine.profile.opt_level = 0
+    let mut step = engine.steps.index_get(id); step.source_digest = build_blake3_hex("edited"); engine.steps.set(id, step)
+    assert_msg(engine_test_ok(build_engine_input_key(engine, id)) != original, "sources invalidate")
+    engine_test_error(build_engine_input_key(engine, -1), "invalid build step")
 }
 fn test_engine_cache_query(cache: BuildCas) {
     let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy()
@@ -37,14 +109,14 @@ fn test_engine_cache_query(cache: BuildCas) {
         used.push(BuildUsedSymbols { pkg: "lib", referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() })
         return Ok(BuildActionOutput { bytes: engine_test_bytes("consumer"), used: used })
     }
-    let consumer = engine_test_ok(build_cached_action(cache, "cutoff-query", upstreams, compile)); consumer.bytes.destroy()
+    let consumer = engine_test_ok(build_cached_action(cache, "cutoff-query", upstreams, compile)); let consumer_digest = consumer.digest; consumer.bytes.destroy()
     upstreams.set(0, engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v2"))))
     let exact_path = build_cache_path("ac", build_action_key("cutoff-query", upstreams))
     assert_msg(!cache.fs.is_file(exact_path), "no promoted record")
     let early = engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)) orelse { assert_msg(false, "semantic query"); return }
     assert_eq(early.cutoff, 1); early.bytes.destroy()
     assert_msg(!cache.fs.is_file(exact_path), "query must not publish")
-    engine_test_ok(cache.fs.write_all(build_cas_path(consumer.digest), "corrupt"))
+    engine_test_void(cache.fs.write_all(build_cas_path(consumer_digest), "corrupt"))
     assert_msg(!engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)).is_some(), "corrupt blob is a miss")
 }
 fn main() -> i64 {
@@ -54,6 +126,7 @@ fn main() -> i64 {
         defer { let _removed = unsafe { keel_remove_dir(root) } }
         let cache = engine_test_ok(build_cas_open(root)); defer build_cas_close(cache)
         test_engine_cache_query(cache)
+        test_engine_manifests(); test_engine_planning(); test_engine_keys()
     }
     println("build engine conformance PASS")
     return 0
