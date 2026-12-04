@@ -1,0 +1,1197 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#elif defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+/* The runtime headers declare C11 atomics and alignment as part of the ABI.
+ * Keep their definitions intact and check the test code in C99 mode. */
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc11-extensions"
+#pragma clang diagnostic ignored "-Wtypedef-redefinition"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#include "keel/runtime/rt_alloc.h"
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_sim.h"
+#include "keel/runtime/rt_test.h"
+#include "keel/runtime/rt_types.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+#include <inttypes.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+/* The test expressions also exercise runtime operations in Release builds. */
+#undef NDEBUG
+#include <assert.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+void* keel_arena_create(int64_t capacity);
+void keel_arena_destroy(void* arena);
+void* keel_arena_alloc(void* arena, int64_t size);
+int64_t keel_arena_used(void* arena);
+int64_t keel_arena_live(void* arena);
+const char* keel_str_concat(const char* a, const char* b);
+const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
+#define ARRAY_COUNT(items) (sizeof(items) / sizeof((items)[0]))
+static size_t checked_out_chunks(void) { return keel_global_chunk_pool_stats().checked_out; }
+
+static keel_os_thread_t start_thread(keel_os_thread_fn_t fn, void* arg) { keel_os_thread_t thread; assert(keel_os_thread_start(&thread, fn, arg)); return thread; }
+static void join_threads(const keel_os_thread_t* threads, size_t count) { for (size_t i = 0; i < count; ++i) keel_os_thread_join(threads[i]); }
+typedef struct { keel_os_mutex_t mutex; keel_os_cond_t changed; unsigned participants, pending, phase; } ArenaTestBarrier;
+static void barrier_init(ArenaTestBarrier* barrier, unsigned participants) {
+    assert(keel_os_mutex_init(&barrier->mutex)); assert(keel_os_cond_init(&barrier->changed));
+    barrier->participants = participants; barrier->pending = participants; barrier->phase = 0;
+}
+static void barrier_wait(ArenaTestBarrier* barrier) {
+    keel_os_mutex_lock(&barrier->mutex); const unsigned phase = barrier->phase;
+    if (--barrier->pending == 0) {
+        barrier->pending = barrier->participants; ++barrier->phase; keel_os_cond_broadcast(&barrier->changed);
+    } else {
+        while (barrier->phase == phase) { keel_os_cond_wait(&barrier->changed, &barrier->mutex, 0); }
+    }
+    keel_os_mutex_unlock(&barrier->mutex);
+}
+static void barrier_destroy(ArenaTestBarrier* barrier) { keel_os_cond_destroy(&barrier->changed); keel_os_mutex_destroy(&barrier->mutex); }
+typedef struct { keel_os_mutex_t mutex; keel_os_cond_t changed; bool available; } TestSignal;
+static void signal_init(TestSignal* signal) { assert(keel_os_mutex_init(&signal->mutex)); assert(keel_os_cond_init(&signal->changed)); signal->available = false; }
+static void signal_release(TestSignal* signal) {
+    keel_os_mutex_lock(&signal->mutex);
+    signal->available = true;
+    keel_os_cond_signal(&signal->changed);
+    keel_os_mutex_unlock(&signal->mutex);
+}
+/* A zero timeout waits indefinitely. */
+static bool signal_acquire(TestSignal* signal, uint64_t timeout_ns) {
+    const uint64_t deadline = timeout_ns ? keel_monotonic_now_ns() + timeout_ns : 0; keel_os_mutex_lock(&signal->mutex);
+    while (!signal->available && keel_os_cond_wait(&signal->changed, &signal->mutex, deadline)) {
+    }
+    const bool available = signal->available; signal->available = false; keel_os_mutex_unlock(&signal->mutex);
+    return available;
+}
+static void signal_destroy(TestSignal* signal) { keel_os_cond_destroy(&signal->changed); keel_os_mutex_destroy(&signal->mutex); }
+typedef struct { keel_task_scope_t* scope; atomic_uint ready, accepted; } BudgetRace;
+static void charge_last_byte(void* arg) {
+    BudgetRace* race = arg; atomic_fetch_add(&race->ready, 1);
+    while (atomic_load(&race->ready) < 4) keel_wait_spin_yield();
+    if (keel_task_budget_charge(race->scope, 1)) atomic_fetch_add(&race->accepted, 1);
+}
+
+static void test_atomic_budget(void) {
+    keel_domain_t domain; keel_domain_boot(&domain, 1, 1, 42); keel_task_scope_t shared_scope;
+    keel_task_scope_init(&shared_scope, &domain, 0, 0, 1); BudgetRace race = {.scope = &shared_scope}; keel_os_thread_t workers[4];
+    for (size_t i = 0; i < ARRAY_COUNT(workers); ++i) workers[i] = start_thread(charge_last_byte, &race);
+    join_threads(workers, ARRAY_COUNT(workers)); assert(atomic_load(&race.accepted) == 1 && keel_domain_budget_used(&domain) == 1 && shared_scope.budget_used == 1);
+    assert(!keel_task_budget_charge(&shared_scope, INT64_MAX)); assert(keel_task_budget_release(&shared_scope, 1) && keel_domain_budget_used(&domain) == 0);
+    assert(!keel_task_budget_release(&shared_scope, 1)); keel_domain_shutdown(&domain); assert(!keel_task_budget_charge(&shared_scope, 1));
+}
+typedef struct { keel_task_scope_t* scope; atomic_uint *start, *ready; } FullScopeWorker;
+static void charge_full_scope(void* arg) {
+    FullScopeWorker* worker = arg; atomic_fetch_add(worker->ready, 1);
+    while (!atomic_load(worker->start)) keel_wait_spin_yield();
+    for (unsigned trial = 0; trial < 20000; ++trial) assert(!keel_task_budget_charge(worker->scope, 1));
+}
+
+static void test_exhausted_scopes_leave_domain_capacity(void) {
+    keel_domain_t domain; keel_domain_boot(&domain, 1, 5, 42); keel_task_scope_t full[4];
+    keel_os_thread_t workers[ARRAY_COUNT(full)]; FullScopeWorker args[ARRAY_COUNT(full)]; atomic_uint start = 0, ready = 0;
+    for (size_t i = 0; i < ARRAY_COUNT(full); ++i) {
+        keel_task_scope_init(&full[i], &domain, 0, 0, 1); assert(keel_task_budget_charge(&full[i], 1)); args[i] = (FullScopeWorker){&full[i], &start, &ready}; workers[i] = start_thread(charge_full_scope, &args[i]);
+    }
+    keel_task_scope_t eligible; keel_task_scope_init(&eligible, &domain, 0, 0, 1);
+    while (atomic_load(&ready) < ARRAY_COUNT(workers)) keel_wait_spin_yield();
+    atomic_store(&start, 1);
+    for (unsigned trial = 0; trial < 20000; ++trial) assert(keel_task_budget_charge(&eligible, 1) && keel_task_budget_release(&eligible, 1));
+    join_threads(workers, ARRAY_COUNT(workers));
+    for (size_t i = 0; i < ARRAY_COUNT(full); ++i) assert(keel_task_budget_release(&full[i], 1));
+    assert(keel_domain_budget_used(&domain) == 0); keel_domain_shutdown(&domain);
+}
+typedef struct { int values[6]; size_t count; } ShutdownPhases;
+static void record_shutdown_phase(keel_domain_t* domain, keel_shutdown_phase_t phase, void* arg) {
+    ShutdownPhases* observed = arg; assert(!keel_domain_accepts_tasks(domain)); assert(keel_domain_budget_used(domain) == 20);
+    assert(observed->count < ARRAY_COUNT(observed->values)); observed->values[observed->count++] = phase; keel_domain_shutdown(domain);
+}
+
+static void test_domain_shutdown(void) {
+    keel_domain_t domain; keel_domain_boot(&domain, 9, 20, 42); keel_task_scope_t scope; keel_task_scope_init(&scope, &domain, 0, 0, 0);
+    assert(keel_task_budget_charge(&scope, 20)); ShutdownPhases observed = {0}; const keel_shutdown_phase_t phases[] = {5, 3, 1, 4, 2, 2}; const int expected[] = {1, 2, 2, 3, 4, 5};
+    for (size_t i = 0; i < ARRAY_COUNT(phases); ++i) assert(keel_domain_on_shutdown(&domain, phases[i], record_shutdown_phase, &observed));
+    keel_domain_shutdown(&domain); keel_domain_shutdown(&domain);
+    assert(observed.count == ARRAY_COUNT(expected) && memcmp(observed.values, expected, sizeof(expected)) == 0 && domain.shutdown_count == 5 && keel_domain_budget_used(&domain) == 0);
+    assert(!keel_domain_on_shutdown(&domain, KEEL_SHUTDOWN_FLUSH_TRACE, record_shutdown_phase, &observed));
+}
+typedef struct { keel_allocator_t allocator; atomic_uint running; } AuditWorkers;
+static void allocate_and_free(void* arg) {
+    AuditWorkers* workers = arg; keel_allocator_t allocator = workers->allocator;
+    for (unsigned i = 0; i < 2000; ++i) { keel_alloc_err_t err; void* ptr = allocator.alloc(allocator.ctx, (keel_layout_t){32, 8}, &err); assert(ptr); allocator.free(allocator.ctx, ptr, 32, 8); }
+    atomic_fetch_sub(&workers->running, 1);
+}
+
+static void test_concurrent_allocator_audit(void) {
+    keel_test_domain_t domain; keel_test_domain_init(&domain, 42); keel_os_thread_t workers[4]; AuditWorkers args = {.allocator = keel_test_domain_allocator(&domain), .running = ARRAY_COUNT(workers)};
+    for (size_t i = 0; i < ARRAY_COUNT(workers); ++i) workers[i] = start_thread(allocate_and_free, &args);
+    while (atomic_load(&args.running)) {
+        char message[512] = {0};
+        if (!keel_test_domain_audit(&domain, message, sizeof(message))) {
+            const char* counts = strstr(message, "live_allocations="); size_t allocations = 0, bytes = 0;
+            assert(counts && sscanf(counts, "live_allocations=%zu allocated_bytes=%zu", &allocations, &bytes) == 2 && bytes == allocations * 32);
+        }
+    }
+    join_threads(workers, ARRAY_COUNT(workers)); assert(keel_test_domain_audit(&domain, NULL, 0));
+}
+typedef struct { TestSignal waiting, returned; } FatalEmission;
+static void wait_for_fatal_emission(void* arg) {
+    FatalEmission* emission = arg; assert(!keel_rt_record_fatal_packet("RuntimeTrap", "second", 1, 0)); keel_rt_mark_fatal_emitted();
+    signal_release(&emission->waiting); assert(keel_rt_wait_fatal_emitted()); signal_release(&emission->returned);
+}
+
+static void test_fatal_emission(void) {
+    keel_rt_reset_fatal_packet_for_test(); assert(keel_rt_record_fatal_packet("RuntimeTrap", "first", 1, 0)); assert(!keel_rt_wait_fatal_emitted());
+    FatalEmission emission; signal_init(&emission.waiting); signal_init(&emission.returned); keel_os_thread_t competing = start_thread(wait_for_fatal_emission, &emission);
+    assert(signal_acquire(&emission.waiting, UINT64_C(2000000000)) && !signal_acquire(&emission.returned, UINT64_C(20000000))); keel_rt_mark_fatal_emitted();
+    assert(signal_acquire(&emission.returned, UINT64_C(2000000000))); keel_os_thread_join(competing); assert(strcmp(keel_rt_get_fatal_packet()->message, "first") == 0);
+    keel_rt_reset_fatal_packet_for_test(); signal_destroy(&emission.returned); signal_destroy(&emission.waiting);
+}
+typedef struct { atomic_uint* winner; unsigned id; } FatalWriter;
+static void write_fatal_packet(void* arg) {
+    FatalWriter* writer = arg; char message[] = "allocation failed";
+    if (keel_rt_record_fatal_packet("OOM", message, 56, writer->id)) assert(atomic_exchange(writer->winner, writer->id) == 0);
+    message[0] = 'X';
+}
+
+static void test_fatal_packet(void) {
+    keel_fault_alloc_t fault; keel_fault_alloc_init(&fault, keel_system_allocator(), 0, 0); keel_allocator_t allocator = keel_fault_allocator(&fault);
+    keel_alloc_err_t err; assert(!allocator.alloc(allocator.ctx, (keel_layout_t){16, 8}, &err) && err == KEEL_ALLOC_OOM); keel_rt_reset_fatal_packet_for_test();
+    assert(!keel_rt_get_fatal_packet()); atomic_uint winner = 0; keel_os_thread_t workers[4]; FatalWriter args[ARRAY_COUNT(workers)];
+    for (unsigned i = 0; i < ARRAY_COUNT(workers); ++i) { args[i] = (FatalWriter){&winner, i + 1}; workers[i] = start_thread(write_fatal_packet, &args[i]); }
+    join_threads(workers, ARRAY_COUNT(workers)); const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet(); const unsigned winner_id = atomic_load(&winner);
+    assert(packet && strcmp(packet->kind, "OOM") == 0 && strcmp(packet->message, "allocation failed") == 0 && packet->domain_id == 56 &&
+           packet->task_id == winner_id && winner_id != 0 && packet->thread_id != 0 && packet->timestamp_ns != 0 && fault.alloc_count == 0 && fault.injected_failures == 1);
+    assert(!keel_rt_record_fatal_packet("other", "later trap", 0, 0)); keel_rt_reset_fatal_packet_for_test();
+}
+typedef struct {
+    keel_chunk_pool_t pool; keel_domain_t domain; atomic_uint ready, accepted, next_id;
+    keel_task_scope_t scopes[8]; keel_os_mutex_t gate; void* live_chunks[8];
+} ChunkRace;
+static void race_chunks_and_budget(void* arg) {
+    ChunkRace* race = arg; const unsigned id = atomic_fetch_add(&race->next_id, 1); const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(10000000000); atomic_fetch_add(&race->ready, 1);
+    while (atomic_load(&race->ready) < 8) { assert(keel_monotonic_now_ns() < deadline); keel_wait_spin_yield(); }
+    keel_task_scope_t* scope = &race->scopes[id]; keel_task_scope_init(scope, &race->domain, 0, 0, 1);
+    if (keel_task_budget_charge(scope, 1)) atomic_fetch_add(&race->accepted, 1);
+    for (unsigned i = 0; i < 512; ++i) {
+        unsigned char* raw = keel_chunk_pool_acquire_64k(&race->pool); assert(raw && (uintptr_t)raw % KEEL_CHUNK_SIZE == 0); keel_os_mutex_lock(&race->gate);
+        for (size_t slot = 0; slot < ARRAY_COUNT(race->live_chunks); ++slot) assert(race->live_chunks[slot] != raw);
+        race->live_chunks[id] = raw; keel_os_mutex_unlock(&race->gate); raw[KEEL_CHUNK_SIZE - 1] = (unsigned char)id;
+        if (i % 128 == 0) { keel_chunk_pool_freeze_64k(&race->pool, raw); assert(keel_chunk_pool_is_frozen(&race->pool, raw)); }
+        keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
+        assert(keel_chunk_validate(ref) && keel_borrow_write_begin(ref.ptr)); *(unsigned*)ref.ptr = id; keel_borrow_write_end(ref.ptr);
+        keel_chunk_mgr_dispose(arena); assert(!keel_chunk_validate(ref)); assert(raw[KEEL_CHUNK_SIZE - 1] == id); keel_os_mutex_lock(&race->gate);
+        race->live_chunks[id] = NULL; keel_os_mutex_unlock(&race->gate); keel_chunk_pool_release_64k(&race->pool, raw, false); keel_coro_yield();
+    }
+}
+
+static void test_chunk_and_budget_race(void) {
+    ChunkRace race = {0}; assert(keel_os_mutex_init(&race.gate)); keel_chunk_pool_init(&race.pool); keel_domain_boot(&race.domain, 44, 1024, 1);
+    keel_task_scope_t primed; keel_task_scope_init(&primed, &race.domain, 0, 0, 0); assert(keel_task_budget_charge(&primed, 1023));
+    keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats(); keel_ws_sched_t* scheduler = keel_ws_sched_create(4, 8); assert(scheduler && keel_ws_sched_num_workers(scheduler) == 4);
+    for (unsigned i = 0; i < 4; ++i) assert(keel_ws_sched_spawn(scheduler, race_chunks_and_budget, &race) == KEEL_SPAWN_OK);
+    keel_os_thread_t threads[4];
+    for (size_t i = 0; i < ARRAY_COUNT(threads); ++i) threads[i] = start_thread(race_chunks_and_budget, &race);
+    join_threads(threads, ARRAY_COUNT(threads)); assert(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 10000000000));
+    keel_task_stats_t tasks = keel_ws_sched_stats(scheduler); keel_stack_stats_t stacks = keel_ws_sched_stack_stats(scheduler);
+    keel_chunk_pool_stats_t chunks = keel_chunk_pool_stats(&race.pool); assert(atomic_load(&race.accepted) == 1 && keel_domain_budget_used(&race.domain) == 1024);
+    for (size_t i = 0; i < ARRAY_COUNT(race.scopes); ++i) { keel_task_scope_t* scope = &race.scopes[i]; if (scope->budget_used) assert(keel_task_budget_release(scope, 1)); }
+    assert(keel_task_budget_release(&primed, 1023) && keel_domain_budget_used(&race.domain) == 0);
+    assert(tasks.spawned_total == 4 && tasks.completed_total == 4 && tasks.active_tasks == 0 && stacks.live_stacks == 0); bool no_live_chunks = true;
+    for (size_t i = 0; i < ARRAY_COUNT(race.live_chunks); ++i) no_live_chunks = no_live_chunks && !race.live_chunks[i];
+    assert(no_live_chunks && chunks.checked_out == 0 && chunks.frozen_chunks == 32 && chunks.total_reused > 0 && checked_out_chunks() == baseline.checked_out);
+    keel_ws_sched_destroy(scheduler); keel_chunk_pool_destroy(&race.pool); keel_domain_shutdown(&race.domain); keel_os_mutex_destroy(&race.gate);
+}
+
+static void test_chunk_watermark_and_freeze(void) {
+    keel_chunk_pool_t pool; keel_chunk_pool_init(&pool); void* chunks[KEEL_CHUNK_POOL_CAP + 4] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(chunks); ++i) { void* chunk = keel_chunk_pool_acquire_64k(&pool); assert(chunk); chunks[i] = chunk; }
+    for (size_t i = 0; i < ARRAY_COUNT(chunks); ++i) keel_chunk_pool_release_64k(&pool, chunks[i], false);
+    keel_chunk_pool_stats_t stats = keel_chunk_pool_stats(&pool); assert(stats.cached_chunks == KEEL_CHUNK_POOL_CAP && stats.checked_out == 0);
+#if defined(__APPLE__)
+    assert(stats.lazy_reclaims == KEEL_CHUNK_POOL_CAP - KEEL_CHUNK_POOL_RECLAIM_WATERMARK);
+#endif
+    for (size_t i = 0; i < ARRAY_COUNT(chunks); ++i) {
+        void* chunk = keel_chunk_pool_acquire_64k(&pool); assert(chunk); chunks[i] = chunk;
+        keel_chunk_pool_freeze_64k(&pool, chunk); keel_chunk_pool_release_64k(&pool, chunk, true);
+    }
+    for (size_t i = 0; i < ARRAY_COUNT(chunks); ++i) assert(keel_chunk_pool_is_frozen(&pool, chunks[i]));
+    void* another = keel_chunk_pool_acquire_64k(&pool); assert(another && !keel_chunk_pool_is_frozen(&pool, another)); keel_chunk_pool_release_64k(&pool, another, false);
+    keel_chunk_pool_destroy(&pool); stats = keel_chunk_pool_stats(&pool); assert(stats.cached_chunks == 0 && stats.checked_out == 0 && stats.frozen_chunks == 0);
+    keel_chunk_pool_init(&pool); uint8_t* outstanding = keel_chunk_pool_acquire_64k(&pool); assert(outstanding); keel_chunk_pool_destroy(&pool);
+    outstanding[0] = 0xa1; keel_chunk_pool_freeze_64k(&pool, outstanding); assert(!keel_chunk_pool_acquire_64k(&pool) && !keel_chunk_pool_is_frozen(&pool, outstanding) && keel_chunk_pool_stats(&pool).checked_out == 1);
+    keel_chunk_pool_release_64k(&pool, outstanding, true); assert(keel_chunk_pool_stats(&pool).checked_out == 0); const uint64_t baseline = checked_out_chunks();
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, 64); assert(keel_borrow_read_begin(ref.ptr));
+    keel_chunk_mgr_dispose(arena); assert(!keel_chunk_validate(ref) && !keel_borrow_read_begin(ref.ptr) && checked_out_chunks() == baseline + 1); keel_borrow_read_end(ref.ptr);
+    assert(checked_out_chunks() == baseline); keel_chunk_mgr_t* arenas[KEEL_CHUNK_POOL_CAP + 4] = {0}; keel_managed_ref_t retired[ARRAY_COUNT(arenas)] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) { arenas[i] = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); retired[i] = keel_chunk_mgr_alloc(arenas[i], 64); assert(keel_chunk_validate(retired[i])); }
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) keel_chunk_mgr_dispose(arenas[i]);
+    for (size_t i = 0; i < ARRAY_COUNT(retired); ++i) assert(!keel_chunk_validate(retired[i]));
+    assert(checked_out_chunks() == baseline);
+}
+
+static void test_chunk_pool_idle_reclaim(void) {
+    keel_chunk_pool_reclaim_idle(); const keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats(); keel_chunk_mgr_t* arenas[12] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) { keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(arena && keel_chunk_mgr_alloc(arena, 64).ptr); arenas[i] = arena; }
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) keel_chunk_mgr_dispose(arenas[i]);
+    assert(keel_chunk_pool_cached_count() >= ARRAY_COUNT(arenas)); keel_chunk_pool_reclaim_idle(); assert(keel_chunk_pool_cached_count() == 0); assert(checked_out_chunks() == baseline.checked_out);
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, sizeof(int)); assert(arena && ref.ptr && keel_chunk_validate(ref));
+    keel_chunk_mgr_dispose(arena); keel_chunk_pool_reclaim_idle(); assert(keel_chunk_pool_cached_count() == 0 && checked_out_chunks() == baseline.checked_out);
+}
+
+#if defined(__APPLE__)
+static mach_vm_size_t resident_bytes(void) {
+    mach_task_basic_info_data_t info = {0}; mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT; assert(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)(&info), &count) == KERN_SUCCESS);
+    return info.resident_size;
+}
+#elif defined(__linux__)
+static uint64_t resident_bytes(void) {
+    FILE* statm = fopen("/proc/self/statm", "r"); assert(statm); unsigned long long total = 0, resident = 0;
+    const int fields = fscanf(statm, "%llu %llu", &total, &resident); fclose(statm); const long page_size = sysconf(_SC_PAGESIZE); assert(fields == 2 && page_size > 0);
+    return resident * (uint64_t)page_size;
+}
+#endif
+static void test_private_arena_reuse(void) {
+    keel_chunk_mgr_t* first = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); const keel_managed_ref_t old = keel_chunk_mgr_alloc(first, sizeof(int)); assert(old.ptr);
+    keel_chunk_hdr_t* header = keel_chunk_from_ptr(old.ptr); keel_chunk_mgr_destroy(first); assert(!keel_chunk_mgr_alloc(first, 1).ptr && keel_chunk_mgr_stats(first).live_objects == 0 && !keel_chunk_validate(old));
+    keel_chunk_mgr_dispose(first); const keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats();
+#if defined(__APPLE__)
+    const mach_vm_size_t warmed_rss = resident_bytes();
+#endif
+    for (int cycle = 0; cycle < 100000; ++cycle) {
+        keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, sizeof(int));
+        assert(arena == first && ref.ptr == old.ptr && ref.generation != old.generation && (uintptr_t)ref.ptr % 64 == 0);
+        assert(header->active_borrows == 0 && !header->destroyed); *(int*)ref.ptr = cycle; keel_arena_destroy(arena);
+    }
+    const keel_chunk_pool_stats_t after = keel_global_chunk_pool_stats();
+    assert(after.total_allocated == baseline.total_allocated && after.total_reused == baseline.total_reused + 100000 && after.checked_out == baseline.checked_out && after.cached_chunks == baseline.cached_chunks);
+#if defined(__APPLE__)
+    assert(resident_bytes() <= warmed_rss + 2 * 1024 * 1024);
+#endif
+}
+
+static void test_private_arena_promotion(void) {
+    for (int first_use = 0; first_use < 3; ++first_use) {
+        const size_t baseline = checked_out_chunks(); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(3 * KEEL_CHUNK_SIZE); keel_managed_ref_t first = keel_chunk_mgr_alloc(arena, 60 * 1024);
+        keel_managed_ref_t second = keel_chunk_mgr_alloc(arena, 60 * 1024); assert(first.ptr && second.ptr); keel_chunk_hdr_t* first_hdr = keel_chunk_from_ptr(first.ptr);
+        keel_chunk_hdr_t* second_hdr = keel_chunk_from_ptr(second.ptr); assert(first_hdr != second_hdr); *(int*)second.ptr = 42;
+        if (first_use == 0) assert(keel_chunk_validate(second));
+        if (first_use == 1) assert(keel_borrow_read_begin(second.ptr));
+        if (first_use == 2) assert(keel_borrow_write_begin_ref(second));
+        if (first_use == 0) assert(keel_borrow_read_begin_ref(second));
+        assert(!keel_borrow_write_begin(second.ptr) && keel_chunk_mgr_stats(arena).active_borrows == 1); keel_chunk_mgr_dispose(arena);
+        assert(!keel_chunk_validate(first) && !keel_chunk_validate(second) && !keel_borrow_read_begin_ref(second) && checked_out_chunks() == baseline + 1 && *(int*)second.ptr == 42);
+        if (first_use == 2)
+            keel_borrow_write_end(second.ptr);
+        else
+            keel_borrow_read_end(second.ptr);
+        assert(checked_out_chunks() == baseline);
+    }
+}
+static void check_os_root_arena(void* warm_cache) {
+    if (warm_cache) {
+        // Initialize the cache slot before the root-arena slot.
+        keel_chunk_mgr_t* arena = keel_chunk_mgr_create(2 * KEEL_CHUNK_SIZE); assert(arena && keel_chunk_mgr_alloc(arena, 60 * 1024).ptr && keel_chunk_mgr_alloc(arena, 60 * 1024).ptr); keel_chunk_mgr_dispose(arena);
+    }
+    keel_chunk_mgr_t* root = keel_mem_current(); assert(root && (!warm_cache || keel_chunk_mgr_alloc(root, 64).ptr));
+}
+
+static void test_thread_exit_with_cached_and_live_arenas(void) {
+    const uint64_t baseline = checked_out_chunks(); bool warm_cache = true;
+    keel_os_thread_t worker = start_thread(check_os_root_arena, &warm_cache); keel_os_thread_join(worker); assert(checked_out_chunks() == baseline);
+}
+enum { arena_thread_count = 8, chunks_per_thread = 3, arena_cache_cycles = 4000 };
+typedef struct { ArenaTestBarrier* warm; unsigned id; keel_chunk_hdr_t* chunks[chunks_per_thread]; } ArenaCacheWorker;
+static void churn_private_arenas(void* arg) {
+    ArenaCacheWorker* worker = arg; const unsigned id = worker->id;
+    for (unsigned cycle = 0; cycle < arena_cache_cycles; ++cycle) {
+        keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(chunks_per_thread * KEEL_CHUNK_SIZE); unsigned* payloads[chunks_per_thread];
+        for (unsigned i = 0; i < chunks_per_thread; ++i) {
+            keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 60 * 1024); assert(ref.ptr); keel_chunk_hdr_t* header = keel_chunk_from_ptr(ref.ptr);
+            if (!cycle)
+                worker->chunks[i] = header;
+            else { keel_chunk_hdr_t* const* owned = worker->chunks; assert(header == owned[0] || header == owned[1] || header == owned[2]); }
+            payloads[i] = ref.ptr; *payloads[i] = (id << 24) | (cycle << 8) | i;
+        }
+        for (unsigned i = 0; i < chunks_per_thread; ++i) assert(*payloads[i] == ((id << 24) | (cycle << 8) | i));
+        keel_chunk_mgr_dispose(mgr);
+        if (cycle == 0 || cycle == arena_cache_cycles - 1) { barrier_wait(worker->warm); barrier_wait(worker->warm); }
+    }
+}
+
+static void test_private_arena_thread_caches(void) {
+    ArenaCacheWorker workers[arena_thread_count] = {0}; keel_os_thread_t threads[arena_thread_count]; ArenaTestBarrier warm;
+    barrier_init(&warm, arena_thread_count + 1); const keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats();
+    for (unsigned id = 0; id < arena_thread_count; ++id) { workers[id].warm = &warm; workers[id].id = id; threads[id] = start_thread(churn_private_arenas, &workers[id]); }
+    barrier_wait(&warm); keel_chunk_hdr_t* unique[arena_thread_count * chunks_per_thread]; size_t unique_count = 0;
+    for (size_t id = 0; id < ARRAY_COUNT(workers); ++id) {
+        for (size_t i = 0; i < chunks_per_thread; ++i) {
+            keel_chunk_hdr_t* chunk = workers[id].chunks[i];
+            for (size_t seen = 0; seen < unique_count; ++seen) assert(unique[seen] != chunk);
+            unique[unique_count++] = chunk;
+        }
+    }
+    const keel_chunk_pool_stats_t warmed = keel_global_chunk_pool_stats(); assert(warmed.checked_out == baseline.checked_out && warmed.cached_chunks >= unique_count);
+    barrier_wait(&warm); barrier_wait(&warm); const keel_chunk_pool_stats_t stable = keel_global_chunk_pool_stats();
+    assert(stable.total_allocated == warmed.total_allocated && stable.total_reused == warmed.total_reused + arena_thread_count * chunks_per_thread * (arena_cache_cycles - 1));
+    barrier_wait(&warm); join_threads(threads, ARRAY_COUNT(threads)); const keel_chunk_pool_stats_t after = keel_global_chunk_pool_stats();
+    assert(after.checked_out == baseline.checked_out && after.cached_chunks <= baseline.cached_chunks && after.total_reused == stable.total_reused); barrier_destroy(&warm);
+}
+enum { arena_sharing_rounds = 1000, shared_allocations = 48 };
+typedef struct { ArenaTestBarrier phase; keel_chunk_mgr_t* arena; keel_managed_ref_t seed; keel_managed_ref_t foreign[shared_allocations]; } ArenaSharing;
+static void share_foreign_arena(void* arg) {
+    ArenaSharing* sharing = arg;
+    for (unsigned round = 0; round < arena_sharing_rounds; ++round) {
+        barrier_wait(&sharing->phase);
+        for (size_t i = 0; i < ARRAY_COUNT(sharing->foreign); ++i) {
+            keel_managed_ref_t ref = keel_chunk_mgr_alloc(sharing->arena, sizeof(unsigned)); assert(ref.ptr); *(unsigned*)ref.ptr = round + 1; sharing->foreign[i] = ref;
+        }
+        assert(keel_chunk_validate(sharing->seed)); barrier_wait(&sharing->phase);
+        barrier_wait(&sharing->phase); keel_chunk_mgr_destroy(sharing->arena); barrier_wait(&sharing->phase);
+    }
+}
+static void destroy_foreign_arena(void* arena) { keel_chunk_mgr_destroy(arena); }
+static void test_cross_thread_arena_sharing(void) {
+    ArenaSharing sharing = {0}; barrier_init(&sharing.phase, 2); keel_managed_ref_t local[shared_allocations] = {0}; keel_os_thread_t other = start_thread(share_foreign_arena, &sharing);
+    for (unsigned round = 0; round < arena_sharing_rounds; ++round) {
+        keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); sharing.arena = arena;
+        sharing.seed = keel_chunk_mgr_alloc(arena, sizeof(unsigned)); assert(sharing.seed.ptr); barrier_wait(&sharing.phase);
+        for (size_t i = 0; i < ARRAY_COUNT(local); ++i) { local[i] = keel_chunk_mgr_alloc(arena, sizeof(unsigned)); assert(local[i].ptr); *(unsigned*)local[i].ptr = 0; }
+        barrier_wait(&sharing.phase);
+        for (unsigned i = 0; i < shared_allocations; ++i) {
+            assert(keel_chunk_validate(local[i]) && keel_chunk_validate(sharing.foreign[i]) && *(unsigned*)local[i].ptr == 0 &&
+                   *(unsigned*)sharing.foreign[i].ptr == round + 1);
+        }
+        assert(keel_chunk_mgr_stats(arena).live_objects == 2 * shared_allocations + 1); barrier_wait(&sharing.phase); keel_chunk_mgr_destroy(arena);
+        barrier_wait(&sharing.phase); assert(!keel_chunk_validate(sharing.seed) && !keel_chunk_mgr_alloc(arena, 1).ptr); keel_chunk_mgr_dispose(arena);
+    }
+    keel_os_thread_join(other); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_managed_ref_t seed = keel_chunk_mgr_alloc(arena, 1);
+    keel_os_thread_t destroyer = start_thread(destroy_foreign_arena, arena); keel_os_thread_join(destroyer);
+    assert(seed.ptr && !keel_chunk_validate(seed) && !keel_chunk_mgr_alloc(arena, 1).ptr); keel_chunk_mgr_dispose(arena); barrier_destroy(&sharing.phase);
+}
+enum { retirement_rounds = 10000 };
+typedef struct { ArenaTestBarrier phase; keel_managed_ref_t ref; } RetirementRace;
+static void borrow_from_retiring_arena(void* arg) {
+    RetirementRace* race = arg;
+    for (int round = 0; round < retirement_rounds; ++round) {
+        barrier_wait(&race->phase); bool borrowed = keel_borrow_read_begin_ref(race->ref); barrier_wait(&race->phase); assert(!keel_chunk_validate(race->ref) && !keel_borrow_write_begin_ref(race->ref));
+        if (borrowed) { assert(*(const int*)race->ref.ptr == round); keel_borrow_read_end(race->ref.ptr); }
+        barrier_wait(&race->phase);
+    }
+}
+
+static void test_private_retirement_race(void) {
+    RetirementRace race = {0}; barrier_init(&race.phase, 2); keel_os_thread_t borrower = start_thread(borrow_from_retiring_arena, &race);
+    for (int round = 0; round < retirement_rounds; ++round) {
+        keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); race.ref = keel_chunk_mgr_alloc(arena, sizeof(int)); assert(race.ref.ptr);
+        *(int*)race.ref.ptr = round; barrier_wait(&race.phase); keel_chunk_mgr_dispose(arena); keel_chunk_mgr_t* replacement = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        keel_managed_ref_t fresh = keel_chunk_mgr_alloc(replacement, sizeof(int)); assert(fresh.ptr); *(int*)fresh.ptr = -1;
+        barrier_wait(&race.phase); barrier_wait(&race.phase); keel_chunk_mgr_dispose(replacement);
+    }
+    keel_os_thread_join(borrower); barrier_destroy(&race.phase);
+}
+
+static void test_scoped_strings(void) {
+    const keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats(); assert(!keel_mem_has_scoped_arena());
+    char* heap = keel_rt_alloc_cstr(8); assert(heap && !keel_rt_alloc_cstr(SIZE_MAX)); free(heap);
+#if defined(__APPLE__)
+    mach_vm_size_t warmed_rss = 0;
+#endif
+    uint64_t warmed_chunks = 0;
+    for (int iteration = 0; iteration < 20000; ++iteration) {
+        keel_chunk_mgr_t* arena = keel_arena_create(400 * 1024); keel_mem_push(arena); assert(keel_mem_has_scoped_arena());
+        const char* joined = keel_str_concat("scoped", " string"); assert(strcmp(joined, "scoped string") == 0 && keel_chunk_validate((keel_managed_ref_t){(char*)joined, arena->generation}));
+        for (int i = 0; i < 3; ++i) { keel_managed_ref_t ref = keel_chunk_mgr_alloc(arena, 60 * 1024); assert(keel_chunk_validate(ref) && ref.generation == arena->generation); memset(ref.ptr, i, 60 * 1024); }
+        keel_managed_ref_t direct = keel_chunk_mgr_alloc(arena, 96 * 1024); assert(keel_chunk_validate(direct)); memset(direct.ptr, 'x', 96 * 1024);
+        assert(!keel_rt_alloc_cstr(256 * 1024) && keel_chunk_mgr_stats(arena).live_objects == 5); const bool hold_borrow = iteration == 0;
+        if (hold_borrow) { assert(keel_borrow_read_begin_ref(direct) && keel_chunk_mgr_stats(arena).active_borrows == 1); }
+        keel_mem_pop(); keel_arena_destroy(arena); assert(!keel_chunk_validate(direct) && !keel_mem_has_scoped_arena());
+        if (hold_borrow) { assert(((const char*)direct.ptr)[96 * 1024 - 1] == 'x' && checked_out_chunks() == baseline.checked_out + 1); keel_borrow_read_end(direct.ptr); }
+        keel_chunk_pool_stats_t after = keel_global_chunk_pool_stats(); assert(after.checked_out == baseline.checked_out);
+        if (iteration == 999) {
+            warmed_chunks = after.total_allocated;
+#if defined(__APPLE__)
+            warmed_rss = resident_bytes();
+#endif
+        }
+        if (iteration >= 1000) assert(after.total_allocated == warmed_chunks);
+    }
+#if defined(__APPLE__)
+    assert(resident_bytes() <= warmed_rss + 4 * 1024 * 1024);
+#endif
+}
+static void coroutine_scope_churn_task(void* arg) {
+    (void)arg;
+    for (int iteration = 0; iteration < 50000; ++iteration) {
+        keel_chunk_mgr_t* outer = keel_arena_create(400 * 1024); keel_chunk_mgr_t* inner = keel_arena_create(200 * 1024); keel_mem_push(outer); assert(keel_mem_has_scoped_arena() && keel_mem_scoped_arena() == outer);
+        const char* outer_text = keel_str_concat("outer", " text"); assert(keel_chunk_validate((keel_managed_ref_t){(char*)outer_text, outer->generation})); keel_mem_push(inner);
+        const char* inner_text = keel_str_concat("inner", " text"); assert(keel_mem_scoped_arena() == inner && keel_chunk_validate((keel_managed_ref_t){(char*)inner_text, inner->generation}));
+        keel_ctx_push(iteration % 7 + 1, inner_text); assert(keel_ctx_get(iteration % 7 + 1) == inner_text); keel_ctx_pop(iteration % 7 + 1);
+        assert(keel_ctx_get(iteration % 7 + 1) == NULL); keel_mem_pop(); assert(keel_mem_scoped_arena() == outer);
+        keel_mem_pop(); assert(!keel_mem_has_scoped_arena()); keel_arena_destroy(inner); keel_arena_destroy(outer);
+    }
+    // Exercise the dynamically spilled tiers beyond the inline capacities.
+    keel_chunk_mgr_t* arenas[12] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) { keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); arenas[i] = arena; }
+    assert(keel_mem_scoped_arena() == arenas[ARRAY_COUNT(arenas) - 1]);
+    for (size_t i = ARRAY_COUNT(arenas); i > 0; --i) { assert(keel_mem_scoped_arena() == arenas[i - 1]); keel_mem_pop(); }
+    assert(!keel_mem_has_scoped_arena());
+    for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) keel_arena_destroy(arenas[i]);
+    for (uint64_t id = 1; id <= 20; ++id) keel_ctx_push(id, (const void*)id);
+    for (uint64_t id = 20; id > 0; --id) { assert(keel_ctx_get(id) == (const void*)id); keel_ctx_pop(id); }
+    assert(keel_ctx_get(1) == NULL);
+}
+
+static void test_coroutine_scoped_arena_churn(void) {
+    const keel_chunk_pool_stats_t baseline = keel_global_chunk_pool_stats(); keel_local_sched_t* scheduler = keel_local_sched_create(0); assert(scheduler);
+    assert(keel_local_sched_spawn(scheduler, coroutine_scope_churn_task, NULL) == KEEL_SPAWN_OK); assert(keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 30000000000));
+    keel_task_stats_t stats = keel_local_sched_stats(scheduler); assert(stats.spawned_total == 1 && stats.completed_total == 1 && stats.active_tasks == 0);
+    keel_local_sched_destroy(scheduler); assert(checked_out_chunks() == baseline.checked_out);
+}
+
+static void test_scoped_string_scalar_helpers(void) {
+    keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); const char* slice = keel_str_slice_cstr("abcdef", 1, 4);
+    assert(strcmp(slice, "bcd") == 0 && keel_chunk_validate((keel_managed_ref_t){(char*)slice, arena->generation}));
+    assert(keel_str_byte_at_known("abcdef", 6, 2) == 'c' && keel_str_byte_at_known("abcdef", 6, 6) == -1 && keel_str_byte_at_known("abcdef", -1, 0) == -1);
+    int64_t buffer = keel_buf_new(); assert(buffer != 0); keel_buf_push_str(buffer, "taken"); const char* taken = keel_buf_take_str(buffer);
+    assert(strcmp(taken, "taken") == 0 && taken != keel_buf_as_str(buffer) && keel_chunk_validate((keel_managed_ref_t){(char*)taken, arena->generation})); const uint64_t generation = arena->generation;
+    keel_buf_free(buffer); keel_mem_pop(); keel_arena_destroy(arena); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)slice, generation}) && !keel_chunk_validate((keel_managed_ref_t){(char*)taken, generation}));
+    const int64_t wall = keel_wall_now_ns(); assert(wall > 1700000000000000000LL);
+}
+
+static void test_scoped_byte_alignment(void) {
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); char* first = keel_rt_alloc_cstr(5);
+    char* second = keel_rt_alloc_cstr(6); keel_managed_ref_t object = keel_chunk_mgr_alloc(arena, 5); char* last = keel_rt_alloc_cstr(7);
+    assert(first && second && object.ptr && last && (uintptr_t)first % 16 == 0 && second == first + 16 && (uintptr_t)object.ptr % 64 == 0 && last == (char*)object.ptr + 64);
+    strcpy(first, "first"); strcpy(second, "second"); strcpy(last, "last"); assert(keel_chunk_validate((keel_managed_ref_t){second, object.generation}) && keel_borrow_write_begin_ref(object));
+    memset(object.ptr, 0xab, 5); keel_borrow_write_end(object.ptr); assert(strcmp(first, "first") == 0 && strcmp(second, "second") == 0 && strcmp(last, "last") == 0);
+    keel_mem_pop(); keel_chunk_mgr_dispose(arena); assert(!keel_chunk_validate((keel_managed_ref_t){second, object.generation}));
+}
+
+static void test_scoped_string_buffers(void) {
+    const uint64_t baseline = checked_out_chunks(); char payload[2049]; memset(payload, 'x', sizeof(payload) - 1); payload[sizeof(payload) - 1] = '\0';
+    int64_t heap = keel_buf_new(); assert(heap && strcmp(keel_buf_as_str(heap), "") == 0); keel_buf_push_i64(heap, 0); keel_buf_push_byte(heap, ':');
+    keel_buf_push_i64(heap, INT64_MAX); assert(strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0 && keel_buf_clear(heap) == 0); keel_buf_push_str(heap, "heap");
+    keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_mem_push(outer); int64_t scoped = keel_buf_new();
+    const char* initial = keel_buf_as_str(scoped); assert(scoped && initial[0] == '\0' && keel_chunk_from_ptr(initial) == outer->chunk && keel_chunk_from_ptr((void*)(uintptr_t)scoped) == outer->chunk);
+    keel_buf_push_str(scoped, "prefix"); keel_buf_push_byte(scoped, ':'); keel_buf_push_i64(scoped, INT64_MIN); keel_mem_push(inner);
+    keel_chunk_mgr_stats_t inner_before = keel_chunk_mgr_stats(inner); keel_chunk_mgr_stats_t outer_before = keel_chunk_mgr_stats(outer); keel_buf_push_str(scoped, payload);
+    keel_buf_push_str(heap, payload); keel_buf_push_str(heap, keel_buf_as_str(heap)); const char* expanded = keel_buf_as_str(scoped);
+    const char* heap_text = keel_buf_as_str(heap); char expected_scoped[sizeof("prefix:-9223372036854775808") + sizeof(payload) - 1];
+    char expected_heap[2 * (sizeof("heap") + sizeof(payload) - 2) + 1]; (void)snprintf(expected_scoped, sizeof(expected_scoped), "prefix:-9223372036854775808%s", payload);
+    (void)snprintf(expected_heap, sizeof(expected_heap), "heap%sheap%s", payload, payload); assert(expanded != initial && strcmp(expanded, expected_scoped) == 0 && strcmp(heap_text, expected_heap) == 0);
+    assert(keel_chunk_mgr_stats(inner).used_bytes == inner_before.used_bytes && keel_chunk_mgr_stats(outer).used_bytes > outer_before.used_bytes &&
+           keel_chunk_validate((keel_managed_ref_t){(char*)expanded, outer->generation}) && !keel_chunk_validate((keel_managed_ref_t){(char*)heap_text, inner->generation}));
+    keel_buf_free(heap); keel_mem_pop(); keel_chunk_mgr_dispose(inner); assert(keel_buf_clear(scoped) == 0 && expanded[0] == '\0');
+    keel_buf_push_str(scoped, "reused"); keel_chunk_mgr_stats_t before_free = keel_chunk_mgr_stats(outer); keel_buf_free(scoped);
+    assert(strcmp(expanded, "reused") == 0 && keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes); uint64_t generation = outer->generation;
+    keel_mem_pop(); keel_chunk_mgr_dispose(outer); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)expanded, generation}) && checked_out_chunks() == baseline);
+}
+typedef struct { void* slot; TestSignal reading, stop_reading, writing, stop_writing; } SlabContender;
+static void contend_for_slab_slot(void* arg) {
+    SlabContender* contender = arg; assert(keel_borrow_read_begin(contender->slot)); signal_release(&contender->reading);
+    signal_acquire(&contender->stop_reading, 0); keel_borrow_read_end(contender->slot); assert(keel_borrow_write_begin(contender->slot));
+    signal_release(&contender->writing); signal_acquire(&contender->stop_writing, 0); keel_borrow_write_end(contender->slot);
+}
+
+static void test_slab_generations_and_borrows(void) {
+    size_t before = checked_out_chunks(); keel_pool_mgr_t* pool = keel_pool_mgr_create(30000); assert(pool); keel_managed_ref_t first = keel_pool_mgr_alloc_raw(pool);
+    assert(first.ptr && keel_pool_mgr_validate(pool, first)); assert(keel_pool_mgr_free_raw(pool, first) && !keel_pool_mgr_validate(pool, first)); keel_managed_ref_t current = keel_pool_mgr_alloc_raw(pool);
+    assert(current.ptr == first.ptr && current.generation == first.generation + 1 && !keel_pool_mgr_validate(pool, first) && !keel_pool_mgr_free_raw(pool, first));
+    assert(!keel_borrow_read_begin_ref(first) && !keel_borrow_write_begin_ref(first)); assert(keel_borrow_read_begin_ref(current) && !keel_borrow_write_begin_ref(current));
+    keel_borrow_read_end(current.ptr); assert(keel_borrow_write_begin_ref(current) && !keel_pool_mgr_free_raw(pool, current)); keel_borrow_write_end(current.ptr);
+    keel_managed_ref_t second = keel_pool_mgr_alloc_raw(pool); keel_managed_ref_t third = keel_pool_mgr_alloc_raw(pool); keel_pool_mgr_stats_t stats = keel_pool_mgr_stats(pool);
+    assert(stats.slab_count == 2 && stats.capacity == 4 && stats.live_objects == 3 && stats.total_reused == 1); SlabContender contender;
+    contender.slot = current.ptr; signal_init(&contender.reading); signal_init(&contender.stop_reading); signal_init(&contender.writing);
+    signal_init(&contender.stop_writing); keel_os_thread_t worker = start_thread(contend_for_slab_slot, &contender); signal_acquire(&contender.reading, 0);
+    assert(keel_borrow_read_begin(current.ptr) && !keel_borrow_write_begin(current.ptr) && !keel_pool_mgr_free_raw(pool, current) && !keel_pool_mgr_destroy(pool) && keel_pool_mgr_stats(pool).active_borrows == 2);
+    keel_borrow_read_end(current.ptr); signal_release(&contender.stop_reading); signal_acquire(&contender.writing, 0);
+    assert(!keel_borrow_read_begin(current.ptr) && !keel_borrow_write_begin(current.ptr) && keel_pool_mgr_stats(pool).active_borrows == 1);
+    assert(keel_borrow_write_begin(second.ptr)); keel_borrow_write_end(second.ptr); signal_release(&contender.stop_writing); keel_os_thread_join(worker);
+    assert(keel_pool_mgr_free_raw(pool, current) && keel_pool_mgr_free_raw(pool, second) && keel_pool_mgr_free_raw(pool, third) && keel_pool_mgr_stats(pool).live_objects == 0);
+    assert(keel_pool_mgr_destroy(pool) && checked_out_chunks() == before); signal_destroy(&contender.stop_writing);
+    signal_destroy(&contender.writing); signal_destroy(&contender.stop_reading); signal_destroy(&contender.reading);
+}
+static const uint64_t context_key = 17;
+static const uint64_t worker_timeout_ns = UINT64_C(10000000000);
+static bool same_thread(keel_os_thread_id_t a, keel_os_thread_id_t b) {
+#if defined(_WIN32)
+    return a == b;
+#else
+    return pthread_equal(a, b) != 0;
+#endif
+}
+typedef struct { TestSignal entered, leave; keel_os_thread_id_t id; } BlockedWorker;
+static void blocked_worker_init(BlockedWorker* worker) { signal_init(&worker->entered); signal_init(&worker->leave); }
+static void blocked_worker_destroy(BlockedWorker* worker) { signal_destroy(&worker->leave); signal_destroy(&worker->entered); }
+static void block_worker(void* arg) {
+    BlockedWorker* worker = arg; assert(!keel_ctx_get(context_key)); worker->id = keel_os_thread_id();
+    signal_release(&worker->entered); assert(signal_acquire(&worker->leave, worker_timeout_ns));
+}
+typedef struct { keel_ws_sched_t* scheduler; BlockedWorker original_worker; TestSignal migrated; keel_os_thread_id_t from, to; } ContextMigration;
+static void migrate_context(void* arg) {
+    ContextMigration* test = arg; keel_context_frame_t* original_frame = keel_current_frame(); keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_ctx_get(context_key)); int first = 1, second = 2;
+    keel_mem_push(outer); keel_ctx_push(context_key, &first); keel_mem_push(inner); keel_ctx_push(context_key, &second);
+    test->from = keel_os_thread_id(); assert(keel_ws_sched_spawn(test->scheduler, block_worker, &test->original_worker) == KEEL_SPAWN_OK); keel_coro_yield();
+    test->to = keel_os_thread_id(); assert(!same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_ctx_get(context_key) == &second); keel_ctx_pop(context_key);
+    keel_mem_pop(); assert(keel_mem_current() == outer && keel_ctx_get(context_key) == &first); keel_mem_pop(); keel_ctx_pop(context_key);
+    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_ctx_get(context_key)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->migrated);
+}
+typedef struct { keel_chunk_mgr_t* arena; int* allocation; } InheritedArena;
+static void allocate_in_inherited_arena(void* arg) {
+    InheritedArena* state = arg; assert(keel_mem_current() == state->arena); keel_managed_ref_t ref = keel_chunk_mgr_alloc(keel_mem_current(), sizeof(int));
+    assert(ref.ptr); state->allocation = ref.ptr; *state->allocation = 42;
+}
+
+static void test_os_task_inherited_arena(void) {
+    InheritedArena test = {keel_chunk_mgr_create(KEEL_CHUNK_SIZE), NULL}; keel_os_sched_t* scheduler = keel_os_sched_create(1); assert(test.arena && scheduler);
+    keel_mem_push(test.arena); assert(keel_os_sched_spawn(scheduler, allocate_in_inherited_arena, &test) == KEEL_SPAWN_OK); keel_mem_pop();
+    keel_os_sched_destroy(scheduler); assert(keel_chunk_mgr_stats(test.arena).live_objects == 1 && *test.allocation == 42); keel_chunk_mgr_dispose(test.arena);
+}
+static void check_virtual_root_arena(void* arg) {
+    (void)arg; void* root = keel_mem_current(); assert(root);
+    keel_coro_yield(); assert(keel_mem_current() == root);
+}
+
+static void test_migrating_context(void) {
+    uint64_t baseline = checked_out_chunks(); int value = 1; keel_ctx_push(context_key, &value); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_ctx_get(context_key) == &value);
+    BlockedWorker other_worker; blocked_worker_init(&other_worker); assert(keel_ws_sched_spawn(scheduler, block_worker, &other_worker) == KEEL_SPAWN_OK && signal_acquire(&other_worker.entered, worker_timeout_ns));
+    ContextMigration migration = {0}; blocked_worker_init(&migration.original_worker); signal_init(&migration.migrated); migration.scheduler = scheduler;
+    assert(keel_ws_sched_spawn(scheduler, migrate_context, &migration) == KEEL_SPAWN_OK && signal_acquire(&migration.original_worker.entered, worker_timeout_ns)); signal_release(&other_worker.leave);
+    assert(signal_acquire(&migration.migrated, worker_timeout_ns) && same_thread(migration.from, migration.original_worker.id) && same_thread(migration.to, other_worker.id));
+    signal_release(&migration.original_worker.leave); keel_ws_sched_destroy(scheduler); assert(keel_mem_current() == arena && keel_ctx_get(context_key) == &value); keel_mem_pop();
+    keel_ctx_pop(context_key); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
+    assert(checked_out_chunks() == baseline); scheduler = keel_ws_sched_create(2, 4); assert(scheduler && keel_ws_sched_spawn(scheduler, check_virtual_root_arena, NULL) == KEEL_SPAWN_OK);
+    keel_ws_sched_destroy(scheduler); assert(checked_out_chunks() == baseline + 1); keel_rt_domain_shutdown(); assert(checked_out_chunks() == baseline);
+    signal_destroy(&migration.migrated); blocked_worker_destroy(&migration.original_worker); blocked_worker_destroy(&other_worker);
+}
+static const uint8_t shared_utf8[] = "\xcf\x80shared\xf0\x9f\x99\x82" "Keel memory across CPU cores\xe6\xbc\xa2\xe5\xad\x97";
+typedef struct { keel_str_t owned; atomic_uint* start; } SharedStringWorker;
+static void clone_and_slice_string(void* arg) {
+    SharedStringWorker* worker = arg; keel_str_t owned = worker->owned; const size_t len = sizeof(shared_utf8) - 1;
+    while (!atomic_load_explicit(worker->start, memory_order_acquire)) keel_wait_spin_yield();
+    for (unsigned i = 0; i < 20000; ++i) {
+        keel_str_t clone = keel_str_retain(owned); bool sliced = false; keel_str_t large_slice = keel_str_slice(clone, 2, len - 6, &sliced);
+        assert(sliced && keel_str_len(large_slice) == len - 8 && keel_str_data(&large_slice) == keel_str_data(&owned) + 2); keel_str_release(clone); keel_str_t short_slice = keel_str_slice(owned, 0, 2, &sliced);
+        assert(sliced && keel_str_len(short_slice) == 2 && memcmp(keel_str_data(&short_slice), shared_utf8, 2) == 0 && memcmp(keel_str_data(&large_slice), shared_utf8 + 2, len - 8) == 0);
+        keel_str_release(large_slice); keel_str_release(short_slice);
+    }
+    keel_str_release(owned);
+}
+
+static void test_shared_root_string(void) {
+    const size_t len = sizeof(shared_utf8) - 1; bool ok = false; keel_str_t shared = keel_str_from_utf8(shared_utf8, len, &ok);
+    assert(ok && keel_str_len(shared) == len); keel_os_thread_t workers[4]; SharedStringWorker args[ARRAY_COUNT(workers)]; atomic_uint start = 0;
+    for (size_t i = 0; i < ARRAY_COUNT(workers); ++i) { args[i] = (SharedStringWorker){keel_str_retain(shared), &start}; workers[i] = start_thread(clone_and_slice_string, &args[i]); }
+    keel_str_release(shared); atomic_store_explicit(&start, 1, memory_order_release); join_threads(workers, ARRAY_COUNT(workers));
+}
+typedef struct { int order[5]; int64_t times[5]; size_t count; } TimerLog;
+typedef struct TimerRecord { keel_manual_clock_t* clock; int marker; TimerLog* log; struct TimerRecord* chained; } TimerRecord;
+static void record_timer(void* arg) {
+    TimerRecord* timer = arg; TimerLog* log = timer->log; assert(log->count < ARRAY_COUNT(log->order));
+    log->order[log->count] = timer->marker; log->times[log->count++] = keel_manual_clock_now(timer->clock);
+    if (timer->chained) assert(keel_manual_clock_schedule(timer->clock, 2, record_timer, timer->chained));
+}
+
+static void test_manual_clock_and_audit(void) {
+    keel_test_domain_t td; keel_test_domain_init(&td, 19); char err[384] = {0}; assert(keel_test_domain_audit(&td, err, ARRAY_COUNT(err)));
+    TimerLog log = {0}; const int expected_order[] = {1, 2, 3, 4, 5}; const int64_t expected_times[] = {5, 5, 7, 10, 10}; TimerRecord chained = {&td.clock, 3, &log, NULL};
+    TimerRecord first = {&td.clock, 1, &log, &chained}; TimerRecord second = {&td.clock, 2, &log, NULL}; TimerRecord fourth = {&td.clock, 4, &log, NULL}; TimerRecord fifth = {&td.clock, 5, &log, NULL};
+    assert(keel_manual_clock_schedule(&td.clock, 10, record_timer, &fourth) && keel_manual_clock_schedule(&td.clock, 5, record_timer, &first) &&
+           keel_manual_clock_schedule(&td.clock, 10, record_timer, &fifth) && keel_manual_clock_schedule(&td.clock, 5, record_timer, &second));
+    uint64_t cancelled = keel_manual_clock_schedule_timer(&td.clock, 6, record_timer, &fifth); assert(cancelled && keel_manual_clock_cancel(&td.clock, cancelled) && !keel_manual_clock_cancel(&td.clock, cancelled));
+    assert(!keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "pending_timers=4"));
+    assert(keel_manual_clock_advance(&td.clock, 4) == 0 && keel_manual_clock_advance(&td.clock, 9) == 5 && log.count == ARRAY_COUNT(expected_order) &&
+           memcmp(log.order, expected_order, sizeof(expected_order)) == 0 && memcmp(log.times, expected_times, sizeof(expected_times)) == 0 && keel_manual_clock_now(&td.clock) == 13);
+    for (int i = 0; i < 128; ++i) { assert(keel_manual_clock_schedule(&td.clock, 1, NULL, NULL) && keel_manual_clock_advance(&td.clock, 1) == 1); }
+    keel_allocator_t alloc = keel_test_domain_allocator(&td); keel_alloc_err_t allocation_error;
+    void* ptr = alloc.alloc(alloc.ctx, (keel_layout_t){48, 16}, &allocation_error); assert(ptr && allocation_error == KEEL_ALLOC_OK);
+    assert(alloc.try_resize(alloc.ctx, ptr, 48, 16, 32)); assert(!alloc.realloc(alloc.ctx, ptr, 32, 16, SIZE_MAX, &allocation_error) && allocation_error == KEEL_ALLOC_OOM);
+    assert(!keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "live_allocations=1 allocated_bytes=32")); ptr = alloc.realloc(alloc.ctx, ptr, 32, 16, 64, &allocation_error);
+    assert(ptr && allocation_error == KEEL_ALLOC_OK); alloc.free(alloc.ctx, ptr, 64, 16); ptr = alloc.realloc(alloc.ctx, NULL, 0, 16, 16, &allocation_error);
+    assert(ptr && !alloc.realloc(alloc.ctx, ptr, 16, 16, 0, &allocation_error) && allocation_error == KEEL_ALLOC_OK); keel_task_scope_t scope; keel_task_scope_init(&scope, &td.domain, 0, 0, 32);
+    assert(keel_task_budget_charge(&scope, 9) && !keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "budget_bytes=9")); assert(keel_task_budget_release(&scope, 9));
+    keel_ws_sched_t* scheduler = keel_ws_sched_create(1, 1); assert(scheduler); keel_test_domain_watch_scheduler(&td, scheduler); BlockedWorker outstanding;
+    blocked_worker_init(&outstanding); assert(keel_ws_sched_spawn(scheduler, block_worker, &outstanding) == KEEL_SPAWN_OK && signal_acquire(&outstanding.entered, worker_timeout_ns));
+    assert(!keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "scheduled_tasks=1 live_stacks=1")); char snapshot[1024] = {0};
+    keel_test_domain_audit_json(&td, snapshot, ARRAY_COUNT(snapshot)); assert(strstr(snapshot, "\"scheduled_tasks\":1,\"live_stacks\":1")); signal_release(&outstanding.leave);
+    assert(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 10000000000)); assert(keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && err[0] == '\0');
+    keel_test_domain_watch_scheduler(&td, NULL); keel_ws_sched_destroy(scheduler); keel_domain_shutdown(&td.domain); blocked_worker_destroy(&outstanding);
+}
+enum { audit_json_capacity = 16384 };
+static void allocation_audit_json(const keel_test_domain_t* td, char json[audit_json_capacity]) {
+    const size_t length = keel_test_domain_audit_json(td, json, audit_json_capacity); assert(length > 0 && length < audit_json_capacity && json[length - 1] == '}');
+}
+static char* save_track_alloc_env(void) {
+    const char* original = getenv("KEEL_TRACK_ALLOC");
+    if (!original) return NULL;
+    const size_t size = strlen(original) + 1; char* saved = malloc(size); assert(saved); memcpy(saved, original, size);
+    return saved;
+}
+enum { resource_site_capacity = sizeof("\"resource_id\":,") + 3 * sizeof(uintptr_t) };
+static void format_resource_site(char site[resource_site_capacity], const void* resource) { (void)snprintf(site, resource_site_capacity, "\"resource_id\":%" PRIuPTR ",", (uintptr_t)resource); }
+static void set_track_alloc_env(const char* category) {
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TRACK_ALLOC", category ? category : "") == 0);
+#else
+    assert((category ? setenv("KEEL_TRACK_ALLOC", category, 1) : unsetenv("KEEL_TRACK_ALLOC")) == 0);
+#endif
+}
+
+static void test_allocation_tracking_environment(void) {
+    char* saved = save_track_alloc_env(); keel_test_domain_t td = {0}; set_track_alloc_env("heap"); keel_test_domain_init(&td, 19);
+    keel_allocator_t allocator = keel_test_domain_allocator(&td); void* ptr = allocator.alloc(allocator.ctx, (keel_layout_t){16, 8}, NULL); char json[audit_json_capacity]; assert(ptr);
+    allocation_audit_json(&td, json); assert(strstr(json, "\"category\":\"heap\",\"bytes\":16")); allocator.free(allocator.ctx, ptr, 16, 8);
+    keel_domain_shutdown(&td.domain); set_track_alloc_env("iobuf"); keel_test_domain_init(&td, 19); allocation_audit_json(&td, json);
+    assert(strstr(json, "\"status\":\"partial\"") && strstr(json, "\"uninstrumented_iobuf\"") && !strstr(json, "\"uninstrumented_pin\"")); assert(keel_alloc_track_enable("all"));
+    keel_alloc_track_disable(); allocation_audit_json(&td, json); assert(strstr(json, "\"status\":\"partial\"") && strstr(json, "\"uninstrumented_iobuf\"") && strstr(json, "\"uninstrumented_pin\""));
+    keel_domain_shutdown(&td.domain); keel_alloc_track_reset(); set_track_alloc_env(saved); free(saved);
+}
+typedef struct { keel_island_t *parent, *child; void* root; } Adoption;
+static void adopt_tracked_island(void* arg) { Adoption* adoption = arg; assert(keel_island_adopt(adoption->parent, adoption->child) == adoption->root); }
+
+static void test_domain_resource_tracking(void) {
+    keel_test_domain_t td = {0}, other = {0}; keel_test_domain_init(&td, 23); keel_test_domain_init(&other, 23); assert(keel_alloc_track_enable("all"));
+    keel_context_frame_t* frame = keel_current_frame(); keel_domain_t* previous_domain = frame->domain; frame->domain = &td.domain;
+    keel_island_t* parent = keel_island_create(4 * KEEL_CHUNK_SIZE); keel_island_t* child = keel_island_create(4 * KEEL_CHUNK_SIZE); keel_cold_err_t cold = keel_cold_err_new("tracked", "cold error", 1);
+    keel_cold_err_t context = keel_cold_err_context(cold, "context", "more details", 2); assert(parent && child && cold && context); void* root = keel_chunk_mgr_alloc(child->chunk_mgr, KEEL_CHUNK_SIZE).ptr;
+    assert(root); keel_island_set_root(child, root); char child_site[resource_site_capacity], parent_site[resource_site_capacity], root_chunk_site[resource_site_capacity];
+    char cold_site[resource_site_capacity], context_site[resource_site_capacity]; format_resource_site(child_site, child); format_resource_site(parent_site, parent);
+    format_resource_site(root_chunk_site, keel_chunk_from_ptr(root)); format_resource_site(cold_site, (const void*)(uintptr_t)cold); format_resource_site(context_site, (const void*)(uintptr_t)context);
+    frame->domain = &other.domain; keel_chunk_mgr_t* cacheable = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(cacheable);
+    char cache_site[resource_site_capacity]; format_resource_site(cache_site, cacheable->chunk); char json[audit_json_capacity]; allocation_audit_json(&td, json);
+    assert(strstr(json, "\"clean\":false") && strstr(json, child_site) && strstr(json, parent_site) && strstr(json, root_chunk_site) &&
+           strstr(json, cold_site) && strstr(json, context_site) && !strstr(json, cache_site) && strstr(json, "\"category\":\"chunk\",\"bytes\":131072") && strstr(json, "\"category\":\"island\"") &&
+           strstr(json, "\"category\":\"cold_err\"") && !strstr(json, "\"uninstrumented_chunk\"") && !strstr(json, "\"uninstrumented_island\"") && !strstr(json, "\"uninstrumented_cold_err\""));
+    allocation_audit_json(&other, json); assert(strstr(json, cache_site) && !strstr(json, child_site) && !strstr(json, cold_site));
+    Adoption adoption = {parent, child, root}; keel_ws_sched_t* scheduler = keel_ws_sched_create(1, 1);
+    assert(scheduler && keel_ws_sched_spawn(scheduler, adopt_tracked_island, &adoption) == KEEL_SPAWN_OK && keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + UINT64_C(5000000000)));
+    keel_ws_sched_destroy(scheduler); allocation_audit_json(&td, json); assert(!strstr(json, child_site) && strstr(json, root_chunk_site) && strstr(json, "\"transferred\":true"));
+    keel_alloc_track_disable(); keel_chunk_mgr_dispose(cacheable); keel_cold_err_free(context); keel_island_release_frozen(keel_island_freeze(parent));
+    allocation_audit_json(&td, json); assert(strstr(json, "\"clean\":true")); allocation_audit_json(&other, json); assert(strstr(json, "\"clean\":true"));
+    keel_alloc_track_reset(); frame->domain = previous_domain; keel_domain_shutdown(&td.domain); keel_domain_shutdown(&other.domain);
+}
+
+static void test_public_test_domain_frame_binding(void) {
+    char* saved = save_track_alloc_env(); keel_alloc_track_disable(); keel_alloc_track_reset(); set_track_alloc_env("island");
+    keel_context_frame_t* frame = keel_current_frame(); keel_domain_t* previous_domain = frame->domain; const int64_t outer = keel_std_test_domain_create(31);
+    keel_test_domain_t* outer_td = (keel_test_domain_t*)(intptr_t)outer; assert(outer && frame->domain == &outer_td->domain); keel_island_t* island = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    assert(island); char island_site[resource_site_capacity]; format_resource_site(island_site, island); const char* json = keel_std_test_domain_audit_json(outer);
+    assert(strstr(json, "\"clean\":false") && strstr(json, island_site) && strstr(json, "\"category\":\"island\"") && !strstr(json, "\"uninstrumented_island\""));
+    const int64_t inner = keel_std_test_domain_create(32); keel_test_domain_t* inner_td = (keel_test_domain_t*)(intptr_t)inner; assert(inner && frame->domain == &inner_td->domain); keel_std_test_domain_destroy(inner);
+    assert(frame->domain == &outer_td->domain); keel_island_destroy(island); keel_std_test_domain_destroy(outer); assert(frame->domain == previous_domain);
+    keel_alloc_track_disable(); keel_alloc_track_reset(); set_track_alloc_env(saved); free(saved);
+}
+
+static void test_allocation_sites_and_audit_json(void) {
+    keel_alloc_track_disable(); keel_alloc_track_reset(); keel_test_domain_t td, other; keel_test_domain_init(&td, 42);
+    keel_test_domain_init(&other, 42); keel_allocator_t alloc = keel_test_domain_allocator(&td); keel_allocator_t other_alloc = keel_test_domain_allocator(&other);
+    void* untracked = alloc.alloc(alloc.ctx, (keel_layout_t){7, 8}, NULL); assert(untracked); keel_alloc_track_entry_t entry = {0};
+    keel_alloc_track_summary_t summary = {0}; assert(keel_alloc_track_snapshot(&summary, &entry, 1) == 0 && !summary.enabled_mask); char json[audit_json_capacity];
+    allocation_audit_json(&td, json); assert(strstr(json, "\"status\":\"partial\"") && strstr(json, "\"heap_sites\"") && strstr(json, "\"live_allocations\":1,\"allocated_bytes\":7"));
+    alloc.free(alloc.ctx, untracked, 7, 8); assert(keel_alloc_track_enable("heap") && !keel_alloc_track_enable("unknown")); keel_alloc_track_record(17, 3, KEEL_ALLOC_TRACK_CHUNK, 65536, 9);
+    void* block = alloc.alloc(alloc.ctx, (keel_layout_t){48, 16}, NULL); void* unrelated = other_alloc.alloc(other_alloc.ctx, (keel_layout_t){99, 16}, NULL);
+    assert(block && unrelated && keel_alloc_track_snapshot(&summary, NULL, 0) == 0 && summary.live_count == 2 && summary.enabled_mask == KEEL_ALLOC_TRACK_HEAP); td.live_objects = 2; td.open_handles = 3;
+    td.active_tasks = 4; keel_task_scope_t scope; keel_task_scope_init(&scope, &td.domain, 0, 0, 32); assert(keel_task_budget_charge(&scope, 9) && keel_manual_clock_schedule(&td.clock, 1, NULL, NULL));
+    assert(alloc.try_resize(alloc.ctx, block, 48, 16, 32)); keel_alloc_track_entry_t original[2] = {0}; assert(keel_alloc_track_snapshot(NULL, original, ARRAY_COUNT(original)) == ARRAY_COUNT(original));
+    entry = original[original[0].bytes == 32 ? 0 : 1]; assert(entry.resource_id == (uintptr_t)block && entry.generation && entry.create_site_pcs[0]); block = alloc.realloc(alloc.ctx, block, 32, 16, 256, NULL);
+    assert(block); keel_alloc_track_entry_t grown[2] = {0}; keel_alloc_track_snapshot(NULL, grown, ARRAY_COUNT(grown)); const keel_alloc_track_entry_t resized = grown[grown[0].bytes == 256 ? 0 : 1];
+    assert(resized.resource_id == (uintptr_t)block && resized.generation == entry.generation && resized.create_site_pcs[0] == entry.create_site_pcs[0]); allocation_audit_json(&td, json);
+    assert(strstr(json, "\"schema_version\":1") && strstr(json, "\"build_id\":") && strstr(json, "\"coverage\":") && strstr(json, "\"clean\":false,\"metrics\":{\"live_objects\":2,\"open_handles\":3,\"active_tasks\":4,"
+                        "\"scheduled_tasks\":0,\"live_stacks\":0,\"live_allocations\":1,"
+                        "\"allocated_bytes\":256,\"budget_bytes\":9,\"pending_timers\":1}") && strstr(json, "\"resource_id\":") && strstr(json, "\"generation\":") && strstr(json, "\"category\":\"heap\",\"bytes\":256") &&
+           strstr(json, "\"create_site_pcs\":[\"0x") && !strstr(json, "\"bytes\":99"));
+    char short_json[12] = {0}; assert(keel_test_domain_audit_json(&td, short_json, ARRAY_COUNT(short_json)) == strlen(json) && short_json[ARRAY_COUNT(short_json) - 1] == '\0'); assert(keel_alloc_track_enable("all"));
+    keel_alloc_track_record(17, 3, KEEL_ALLOC_TRACK_ISLAND, 65536, 9); keel_alloc_track_record(17, 4, KEEL_ALLOC_TRACK_PIN, 8, 11); keel_alloc_track_release(17, 2);
+    keel_alloc_track_transfer(17, 3, 23); keel_alloc_track_transfer(17, 2, 24); keel_alloc_track_disable(); keel_alloc_track_record(18, 1, KEEL_ALLOC_TRACK_ISLAND, 65536, 9);
+    keel_alloc_track_entry_t sites[4] = {0}; assert(keel_alloc_track_snapshot(&summary, sites, ARRAY_COUNT(sites)) == 4 && summary.transferred_count == 1 && !summary.enabled_mask);
+    for (size_t i = 0; i < ARRAY_COUNT(sites); ++i) {
+        const keel_alloc_track_entry_t* site = &sites[i];
+        if (site->resource_id != 17) continue;
+        assert(site->generation == 3 ? site->owner_task == 23 && site->create_owner_task == 9 : site->generation == 4 && site->owner_task == 11);
+    }
+    keel_alloc_track_release(17, 3); keel_alloc_track_release(17, 4); alloc.free(alloc.ctx, block, 256, 16); other_alloc.free(other_alloc.ctx, unrelated, 99, 16);
+    keel_alloc_track_snapshot(&summary, NULL, 0); assert(!summary.live_count && !summary.transferred_count); td.live_objects = td.open_handles = td.active_tasks = 0;
+    assert(keel_task_budget_release(&scope, 9) && keel_manual_clock_advance(&td.clock, 1) == 1); allocation_audit_json(&td, json); assert(strstr(json, "\"clean\":true")); assert(keel_alloc_track_enable("chunk"));
+    for (uint64_t i = 0; i < KEEL_ALLOC_TRACK_CAP; ++i) keel_alloc_track_record(i, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    keel_alloc_track_record(0, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0); keel_alloc_track_record(KEEL_ALLOC_TRACK_CAP, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0); keel_alloc_track_snapshot(&summary, NULL, 0);
+    assert(summary.live_count == KEEL_ALLOC_TRACK_CAP && summary.unattributed_count == 1); allocation_audit_json(&td, json); assert(strstr(json, "\"dropped\":1"));
+    allocation_audit_json(&td, json); assert(strstr(json, "\"unattributed_count\":1")); keel_alloc_track_release(0, 2); keel_alloc_track_record(KEEL_ALLOC_TRACK_CAP, 2, KEEL_ALLOC_TRACK_CHUNK, 1, 0);
+    for (uint64_t i = 1; i <= KEEL_ALLOC_TRACK_CAP; ++i) keel_alloc_track_release(i, 2);
+    keel_alloc_track_snapshot(&summary, NULL, 0); assert(!summary.live_count && summary.unattributed_count == 1); keel_alloc_track_reset(); keel_alloc_track_snapshot(&summary, NULL, 0);
+    assert(!summary.unattributed_count && summary.enabled_mask == KEEL_ALLOC_TRACK_CHUNK); keel_alloc_track_disable(); keel_domain_shutdown(&td.domain); keel_domain_shutdown(&other.domain);
+}
+typedef struct { int64_t payload, time; } SimDelivery;
+typedef struct { uint64_t hash; SimDelivery deliveries[4 + 2 * KEEL_SIM_MAX_EVENTS]; size_t delivery_count; uint64_t drops; } SimReplay;
+typedef struct { SimReplay* replay; keel_sim_universe_t* universe; } DeliveryContext;
+static void record_delivery(uint32_t src, uint32_t dst, int64_t payload, void* arg) {
+    (void)src; (void)dst; DeliveryContext* ctx = arg; SimReplay* replay = ctx->replay;
+    assert(replay->delivery_count < ARRAY_COUNT(replay->deliveries)); replay->deliveries[replay->delivery_count++] = (SimDelivery){payload, ctx->universe->now_ns};
+}
+static void send_sim_packet(DeliveryContext* ctx, uint32_t src, uint32_t dst, int64_t delay, int64_t jitter, int64_t payload) {
+    assert(keel_sim_net_send(ctx->universe, src, dst, delay, jitter, payload, record_delivery, ctx));
+}
+static SimReplay run_sim_replay(uint64_t seed, uint8_t committed_byte) {
+    keel_sim_storage_t* storage = calloc(1, sizeof(*storage)); assert(storage); keel_sim_storage_init(storage);
+    keel_sim_universe_t universe; keel_sim_universe_init(&universe, seed, 50); uint32_t sender = keel_sim_spawn_node(&universe, NULL).node_id;
+    uint32_t disk_node = keel_sim_spawn_node(&universe, storage).node_id; uint32_t peer = keel_sim_spawn_node(&universe, NULL).node_id; SimReplay replay = {0};
+    DeliveryContext context = {&replay, &universe}; assert(!keel_sim_net_send(&universe, UINT32_MAX, sender, 0, 0, 0, NULL, NULL)); keel_sim_net_partition(&universe, sender, disk_node, true);
+    assert(keel_sim_net_set_drop_rate(&universe, sender, peer, 1000000)); send_sim_packet(&context, sender, disk_node, 1, 0, -100); send_sim_packet(&context, disk_node, sender, 3, 0, 12);
+    send_sim_packet(&context, disk_node, sender, 3, 0, 13); send_sim_packet(&context, sender, peer, 4, 0, -200); send_sim_packet(&context, peer, sender, 10, 20, 20);
+    assert(keel_sim_run_until_idle(&universe) == 3 && universe.dropped_count == 2 && replay.delivery_count == 3 && replay.deliveries[0].payload == 12 &&
+           replay.deliveries[0].time == 3 && replay.deliveries[1].payload == 13 && replay.deliveries[1].time == 3 &&
+           replay.deliveries[2].payload == 20 && replay.deliveries[2].time >= 10 && replay.deliveries[2].time < 30);
+    keel_sim_net_partition(&universe, sender, disk_node, false); uint8_t committed[KEEL_SIM_PAGE_SIZE], dirty[KEEL_SIM_PAGE_SIZE]; uint8_t observed[KEEL_SIM_PAGE_SIZE] = {0}, zero[KEEL_SIM_PAGE_SIZE] = {0};
+    memset(committed, committed_byte, sizeof(committed)); memset(dirty, 0xb7, sizeof(dirty)); int log = keel_sim_storage_create(storage, "wal");
+    assert(log >= 0 && keel_sim_storage_write_page(storage, log, 0, committed)); keel_sim_storage_fsync_file(storage, log); keel_sim_storage_fsync_dir(storage);
+    assert(keel_sim_storage_write_page(storage, log, 0, dirty) && keel_sim_storage_write_page(storage, log, 1, dirty) &&
+           keel_sim_storage_read_page(storage, log, 0, observed) && memcmp(observed, dirty, sizeof(observed)) == 0);
+    int temporary = keel_sim_storage_create(storage, "temp"); assert(temporary >= 0 && keel_sim_storage_write_page(storage, temporary, 0, dirty)); keel_sim_storage_fsync_file(storage, temporary);
+    send_sim_packet(&context, sender, disk_node, 4, 0, -300); keel_sim_crash_node(&universe, disk_node); send_sim_packet(&context, disk_node, sender, 5, 0, -400); assert(keel_sim_reboot_node(&universe, disk_node));
+    assert(keel_sim_storage_file_exists(storage, "wal") && !keel_sim_storage_file_exists(storage, "temp") && keel_sim_storage_read_page(storage, log, 0, observed) && memcmp(observed, committed, sizeof(observed)) == 0 &&
+           keel_sim_storage_read_page(storage, log, 1, observed) && memcmp(observed, zero, sizeof(observed)) == 0 && !keel_sim_storage_read_page(storage, temporary, 0, observed));
+    send_sim_packet(&context, sender, disk_node, 2, 0, 40);
+    assert(keel_sim_run_until_idle(&universe) == 1 && replay.delivery_count > 0 && replay.deliveries[replay.delivery_count - 1].payload == 40 && universe.dropped_count == 4);
+    assert(keel_sim_net_set_drop_rate(&universe, peer, sender, 500000));
+    for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned i = 0; i < KEEL_SIM_MAX_EVENTS; ++i) send_sim_packet(&context, peer, sender, 1, 0, 1000 + i + round * KEEL_SIM_MAX_EVENTS);
+        assert(!keel_sim_net_send(&universe, peer, sender, 1, 0, 0, NULL, NULL)); size_t delivered = keel_sim_run_until_idle(&universe);
+        assert(delivered > 0 && delivered < KEEL_SIM_MAX_EVENTS && universe.event_count == 0);
+    }
+    replay.hash = keel_sim_trace_hash(&universe); replay.drops = universe.dropped_count; free(storage);
+    return replay;
+}
+static bool same_deliveries(const SimReplay* a, const SimReplay* b) {
+    if (a->delivery_count != b->delivery_count) return false;
+    for (size_t i = 0; i < a->delivery_count; ++i) { if (a->deliveries[i].payload != b->deliveries[i].payload || a->deliveries[i].time != b->deliveries[i].time) return false; }
+    return true;
+}
+
+static void test_deterministic_sim_replay(void) {
+    SimReplay first = run_sim_replay(2026, 0x51); SimReplay second = run_sim_replay(2026, 0x51); assert(first.hash && first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
+    assert(first.hash != run_sim_replay(2027, 0x51).hash); assert(first.hash != run_sim_replay(2026, 0x52).hash);
+}
+typedef struct { int handler_calls; const char *kind, *message; int64_t holding_lock; bool ran_after_trap; } TrapProbe;
+static const TrapProbe empty_trap_probe = {.holding_lock = -1};
+static int64_t isolate_handler(void* ctx, const char* kind, const char* msg, int64_t holding_lock) {
+    TrapProbe* probe = ctx; ++probe->handler_calls;
+    probe->kind = kind; probe->message = msg; probe->holding_lock = holding_lock;
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+static int64_t trap_boom(void* arg) { if (arg) ((TrapProbe*)arg)->ran_after_trap = false; keel_trap("boom"); if (arg) ((TrapProbe*)arg)->ran_after_trap = true; return 99; }
+static int64_t return_forty_two(void* arg) { (void)arg; return 42; }
+typedef struct { keel_chunk_mgr_t *outer, *inner; const int *outer_context, *inner_context; TrapProbe probe; } TrapScene;
+static int64_t push_scopes_then_trap(void* arg) { TrapScene* scene = arg; keel_mem_push(scene->inner); keel_ctx_push(context_key, scene->inner_context); return trap_boom(&scene->probe); }
+
+static void test_trap_isolation(void) {
+    int outer_value = 1, inner_value = 2; TrapScene scene = {.outer_context = &outer_value, .inner_context = &inner_value, .probe = empty_trap_probe};
+    scene.outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); scene.inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(scene.outer && scene.inner); keel_mem_push(scene.outer);
+    keel_ctx_push(context_key, scene.outer_context); int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler, &scene.probe, &trapped);
+    assert(result == 0 && trapped == 1); assert(!scene.probe.ran_after_trap && scene.probe.handler_calls == 1);
+    assert(scene.probe.kind && strcmp(scene.probe.kind, "RuntimeTrap") == 0 && scene.probe.message && strcmp(scene.probe.message, "boom") == 0 && scene.probe.holding_lock == 0);
+    assert(strcmp(keel_rt_last_trap_message(), "boom") == 0); assert(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer && keel_ctx_get(context_key) == scene.outer_context);
+    keel_ctx_pop(context_key); keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && !keel_ctx_get(context_key));
+    trapped = -1; assert(keel_rt_trap_try_call(return_forty_two, NULL, isolate_handler, &scene.probe, &trapped) == 42 && trapped == 0); trapped = -1;
+    assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, &trapped) == 0 && trapped == 1 && strcmp(keel_rt_last_trap_message(), "boom") == 0);
+    assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, NULL) == 0); keel_chunk_mgr_dispose(scene.inner); keel_chunk_mgr_dispose(scene.outer);
+}
+typedef struct { TrapProbe inner_probe, outer_probe; int64_t inner_result, inner_trapped; } NestScene;
+static int64_t nested_boundary(void* arg) { NestScene* nest = arg; nest->inner_result = keel_rt_trap_try_call(trap_boom, NULL, isolate_handler, &nest->inner_probe, &nest->inner_trapped); return 5; }
+static int64_t nested_boundary_then_trap(void* arg) { assert(nested_boundary(arg) == 5); keel_trap("outer trap"); return 99; }
+
+static void test_nested_trap_isolation(void) {
+    NestScene nest = {empty_trap_probe, empty_trap_probe, -1, -1}; int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(nested_boundary, &nest, isolate_handler, &nest.outer_probe, &trapped);
+    assert(result == 5 && trapped == 0 && nest.inner_result == 0 && nest.inner_trapped == 1); assert(nest.inner_probe.handler_calls == 1 && nest.outer_probe.handler_calls == 0);
+    NestScene mixed = {empty_trap_probe, empty_trap_probe, -1, -1}; int64_t results[] = {17, -1, 19}; keel_trap_info_t info = {0};
+    assert(!keel_rt_isolate_call(nested_boundary_then_trap, &mixed, NULL, NULL, &results[1], &info) && results[0] == 17 && results[1] == 0 &&
+           results[2] == 19 && info.kind == KEEL_TRAP_KIND_RUNTIME && info.message && strcmp(info.message, "outer trap") == 0 &&
+           mixed.inner_result == 0 && mixed.inner_trapped == 1 && mixed.inner_probe.handler_calls == 1);
+}
+
+static void test_err_mgr_scope(void) {
+    TrapProbe pushed = empty_trap_probe, boundary = empty_trap_probe; keel_err_mgr_push(isolate_handler, &pushed); int64_t trapped = -1;
+    assert(keel_rt_trap_try_call(trap_boom, NULL, isolate_handler, &boundary, &trapped) == 0 && trapped == 1 && pushed.handler_calls == 1 && boundary.handler_calls == 0);
+    keel_err_mgr_pop(); trapped = -1; assert(keel_rt_trap_try_call(trap_boom, NULL, isolate_handler, &boundary, &trapped) == 0 && trapped == 1 && pushed.handler_calls == 1 && boundary.handler_calls == 1);
+}
+static int nested_err_inner_calls;
+static int64_t inner_depth_handler(void* ctx, const char* kind, const char* message, int64_t holding_lock) {
+    (void)ctx; (void)kind;
+    (void)message; (void)holding_lock; ++nested_err_inner_calls;
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+static int64_t nested_err_depth_body(void* arg) { (void)arg; keel_err_mgr_push(inner_depth_handler, NULL); return trap_boom(NULL); }
+
+static void test_nested_err_depth_restore(void) {
+    nested_err_inner_calls = 0; TrapProbe outer_probe = empty_trap_probe, boundary_probe = empty_trap_probe; keel_err_mgr_push(isolate_handler, &outer_probe); int64_t trapped = -1;
+    assert(keel_rt_trap_try_call(nested_err_depth_body, NULL, isolate_handler, &boundary_probe, &trapped) == 0 && trapped == 1 &&
+           nested_err_inner_calls == 1 && outer_probe.handler_calls == 0 && boundary_probe.handler_calls == 0);
+    trapped = -1; assert(keel_rt_trap_try_call(trap_boom, NULL, isolate_handler, &boundary_probe, &trapped) == 0 && trapped == 1 && nested_err_inner_calls == 1 && outer_probe.handler_calls == 1); keel_err_mgr_pop();
+}
+
+#if !defined(_WIN32)
+static void expect_child_exit(pid_t pid, int code) { int status = 0; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == code); }
+static int lock_probe_fd = -1;
+static int64_t lock_probe_handler(void* ctx, const char* kind, const char* message, int64_t holding_lock) {
+    const char byte = holding_lock ? 'L' : 'N'; const int64_t action = isolate_handler(ctx, kind, message, holding_lock); (void)!write(lock_probe_fd, &byte, 1);
+    return action;
+}
+
+static void test_shared_write_lock_forces_abort(void) {
+    int fds[2]; assert(pipe(fds) == 0); const pid_t pid = fork(); assert(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]); lock_probe_fd = fds[1]; TrapProbe probe = empty_trap_probe; keel_rt_enter_shared_write_lock();
+        int64_t trapped = 0; keel_rt_trap_try_call(trap_boom, NULL, lock_probe_handler, &probe, &trapped); _exit(0);
+    }
+    close(fds[1]); char byte = 0; assert(read(fds[0], &byte, 1) == 1 && byte == 'L');
+    close(fds[0]); expect_child_exit(pid, 101);
+}
+static int64_t recursively_trapping_handler(void* ctx, const char* kind, const char* message, int64_t holding_lock) {
+    (void)ctx; (void)kind;
+    (void)message; (void)holding_lock; keel_trap("handler boom");
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static void test_recursive_trap_handler_aborts(void) {
+    const pid_t pid = fork(); assert(pid >= 0);
+    if (pid == 0) { int64_t trapped = 0; keel_rt_trap_try_call(trap_boom, NULL, recursively_trapping_handler, NULL, &trapped); _exit(0); }
+    expect_child_exit(pid, 101);
+}
+#endif
+static int64_t yield_inside_isolation(void* arg) { (void)arg; keel_coro_yield(); return 42; }
+static void suspend_inside_isolation_task(void* arg) {
+    TrapProbe probe = empty_trap_probe; int64_t trapped = -1; assert(keel_rt_trap_try_call(yield_inside_isolation, NULL, isolate_handler, &probe, &trapped) == 42 && trapped == 0 && probe.handler_calls == 0);
+    atomic_uint* completed = arg; atomic_store(completed, 1);
+}
+static void run_suspend_inside_isolation(void) {
+    atomic_uint completed = 0; keel_local_sched_t* scheduler = keel_local_sched_create(1); assert(scheduler); assert(keel_local_sched_spawn(scheduler, suspend_inside_isolation_task, &completed) == KEEL_SPAWN_OK);
+    assert(keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 5000000000)); keel_local_sched_destroy(scheduler); assert(atomic_load(&completed));
+}
+
+static void test_suspend_inside_isolation_succeeds(void) {
+#if !defined(_WIN32)
+    const pid_t pid = fork(); assert(pid >= 0);
+    if (pid == 0) { run_suspend_inside_isolation(); _exit(0); }
+    expect_child_exit(pid, 0);
+#else
+    run_suspend_inside_isolation();
+#endif
+}
+enum { bump_capacity = 4096, bump_alignment = 64 };
+typedef struct { unsigned char storage[bump_capacity + bump_alignment - 1]; int64_t used, limit; int allocs, destroys; } BumpState;
+static void* bump_alloc(void* state, int64_t size, int64_t align) {
+    BumpState* bump = state;
+    if (size <= 0) size = 1;
+    if (align <= 0) align = 1;
+    const int64_t base = (bump->used + align - 1) / align * align;
+    if (base > bump->limit || size > bump->limit - base) return NULL;
+    ++bump->allocs; bump->used = base + size; const size_t padding = (bump_alignment - (uintptr_t)bump->storage % bump_alignment) % bump_alignment;
+    return bump->storage + padding + base;
+}
+static void bump_destroy(void* state) { ++((BumpState*)state)->destroys; }
+static int64_t bump_used(void* state) { return ((BumpState*)state)->used; }
+static int64_t allocate_past_quota(void* arg) { (void)arg; return (int64_t)(uintptr_t)keel_arena_alloc(NULL, 4096); }
+
+static void test_custom_mem_manager(void) {
+    BumpState bump = {.limit = bump_capacity}; const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
+    assert(handle != 0 && (handle & 1) == 1 && keel_custom_mem_mgr_used(handle) == 0); void* active = (void*)(uintptr_t)handle; keel_mem_push(active);
+    assert(keel_mem_current() == active && keel_mem_has_scoped_arena()); int* numbers = keel_arena_alloc(NULL, sizeof(int) * 4); *numbers = 7; char* text = keel_rt_alloc_cstr(8);
+    strcpy(text, "custom"); const char* joined = keel_str_concat("cu", "stom!"); assert((uintptr_t)numbers % 16 == 0 && bump.allocs == 3 && *numbers == 7 && strcmp(text, "custom") == 0 && strcmp(joined, "custom!") == 0);
+    assert(keel_custom_mem_mgr_used(handle) == bump.used && keel_arena_used(active) == bump.used && keel_arena_live(active) == 0);
+    const int64_t remaining = bump.limit - bump.used; assert(!keel_rt_alloc_cstr((size_t)(remaining + 1))); TrapProbe probe = empty_trap_probe; int64_t trapped = -1;
+    assert(keel_rt_trap_try_call(allocate_past_quota, NULL, isolate_handler, &probe, &trapped) == 0 && trapped == 1 && probe.handler_calls == 1 && strcmp(keel_rt_last_trap_message(), "MemManager budget exceeded") == 0);
+    keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && keel_mem_current() != active); keel_custom_mem_mgr_destroy(handle); assert(bump.destroys == 1 && keel_custom_mem_mgr_used(handle) == -1);
+    keel_custom_mem_mgr_destroy(handle); assert(bump.destroys == 1); BumpState routed = {.limit = bump_capacity}; const int64_t arena_handle = keel_custom_mem_mgr_create(&routed, bump_alloc, bump_destroy, bump_used);
+    keel_arena_destroy((void*)(uintptr_t)arena_handle); assert(arena_handle != 0 && routed.destroys == 1 && keel_custom_mem_mgr_used(arena_handle) == -1);
+}
+
+static void test_custom_mem_collection_routing(void) {
+    BumpState bump = {.limit = bump_capacity}; const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used); assert(handle != 0); void* active = (void*)(uintptr_t)handle;
+    keel_mem_push(active); const int allocs_before = bump.allocs; int64_t bytes = keel_bytes_create(32); assert(bytes != 0 && bump.allocs > allocs_before && keel_bytes_is_arena_backed(bytes) == 1);
+    assert(keel_bytes_append_str(bytes, "custom bytes") == 1 && keel_bytes_len(bytes) == 12 && memcmp(keel_bytes_data(bytes), "custom bytes", 12) == 0);
+    const char* bytes_text = keel_bytes_to_str(bytes); assert(bytes_text && strcmp(bytes_text, "custom bytes") == 0); int64_t typed = keel_typed_buf_create(64, 64, 2);
+    assert(typed != 0 && keel_typed_buf_is_arena_backed(typed) == 1 && keel_typed_buf_data(typed) % 64 == 0); int64_t* values = (int64_t*)(uintptr_t)keel_typed_buf_data(typed); values[0] = 11; values[1] = 22;
+    keel_typed_buf_set_len(typed, 2); assert(keel_typed_buf_reserve(typed, 8) == 1 && ((int64_t*)(uintptr_t)keel_typed_buf_data(typed))[0] == 11 && ((int64_t*)(uintptr_t)keel_typed_buf_data(typed))[1] == 22);
+    int64_t buf = keel_buf_new(); assert(buf != 0); keel_buf_push_str(buf, "scoped"); keel_buf_push_i64(buf, 42);
+    assert(strcmp(keel_buf_as_str(buf), "scoped42") == 0); keel_buf_free(buf); keel_typed_buf_destroy(typed); keel_bytes_destroy(bytes);
+    assert(bump.destroys == 0); keel_mem_pop(); keel_custom_mem_mgr_destroy(handle); assert(keel_custom_mem_mgr_used(handle) == -1);
+}
+
+static void test_custom_mem_descriptor_reuse(void) {
+    BumpState bump = {.limit = bump_capacity}; const size_t baseline = keel_custom_mem_mgr_live_count();
+    for (unsigned iteration = 0; iteration < 20000; ++iteration) {
+        const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used); assert(handle != 0 && keel_custom_mem_mgr_live_count() == baseline + 1);
+        keel_custom_mem_mgr_destroy(handle); assert(keel_custom_mem_mgr_live_count() == baseline);
+    }
+    int64_t handles[64];
+    for (size_t i = 0; i < ARRAY_COUNT(handles); ++i) { handles[i] = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used); assert(handles[i] != 0); }
+    assert(keel_custom_mem_mgr_live_count() == baseline + ARRAY_COUNT(handles));
+    for (size_t i = 0; i < ARRAY_COUNT(handles); ++i) keel_custom_mem_mgr_destroy(handles[i]);
+    assert(keel_custom_mem_mgr_live_count() == baseline);
+}
+#define ISOLATED_OPERATION(name, operation)                                                                                                            \
+    static int64_t name(void* arg) {                                                                                                                   \
+        operation;                                                                                                                                     \
+        return 0;                                                                                                                                      \
+    }
+static void check_island_trap(keel_isolated_fn fn, void* arg, const char* message) {
+    int64_t trapped = 0; keel_rt_trap_try_call(fn, arg, NULL, NULL, &trapped); assert(trapped == 1 && strcmp(keel_rt_last_trap_message(), message) == 0);
+}
+typedef char ChunkHeaderFitsCacheLine[(sizeof(keel_chunk_hdr_t) <= 64) ? 1 : -1];
+typedef struct { keel_island_t* island; void* root; } RootUpdate;
+static void unpin_source_island(void* arg) { keel_island_unpin_mut(arg, 17); }
+static void read_frozen_root(void* arg) { keel_island_t* handle = arg; const unsigned char* value = keel_island_get_root(handle); assert(*value == 11); keel_island_release_frozen(handle); }
+static int64_t set_foreign_island_root(void* arg) { const RootUpdate* update = (const RootUpdate*)arg; keel_island_set_root(update->island, update->root); return 0; }
+ISOLATED_OPERATION(pin_island_from_other_fiber, keel_island_pin_mut((keel_island_t*)arg, 18))
+ISOLATED_OPERATION(unpin_island_from_other_fiber, keel_island_unpin_mut((keel_island_t*)arg, 18))
+ISOLATED_OPERATION(freeze_pinned_island, keel_island_freeze((keel_island_t*)arg))
+ISOLATED_OPERATION(destroy_pinned_island, keel_island_destroy((keel_island_t*)arg))
+static int64_t adopt_pinned_island(void* arg) { const Adoption* state = (const Adoption*)arg; keel_island_adopt(state->parent, state->child); return 0; }
+
+static void test_modal_islands(void) {
+    keel_mem_set_sanitize(true); keel_island_t* parent = keel_island_create(8 * KEEL_CHUNK_SIZE); keel_island_t* child = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    keel_island_t* source = keel_island_create(4 * KEEL_CHUNK_SIZE); assert(parent && child && source); RootUpdate foreign = {source, keel_chunk_mgr_alloc(child->chunk_mgr, sizeof(int)).ptr};
+    check_island_trap(set_foreign_island_root, &foreign, "island root must belong to its island"); keel_island_pin_mut(source, 17); keel_island_pin_mut(source, 17);
+    keel_managed_ref_t root = keel_chunk_mgr_alloc(source->chunk_mgr, 60 * 1024); keel_managed_ref_t later = keel_chunk_mgr_alloc(source->chunk_mgr, 60 * 1024); unsigned char* source_root = root.ptr;
+    unsigned char* source_later = later.ptr; *source_root = 11; *source_later = 12; keel_island_set_root(source, source_root);
+    assert(keel_island_is_pinned(source) && source->pin_depth == 2); check_island_trap(pin_island_from_other_fiber, source, "mutable island is pinned by another fiber");
+    check_island_trap(unpin_island_from_other_fiber, source, "invalid mutable island unpin"); check_island_trap(freeze_pinned_island, source, "operation requires an unpinned island");
+    check_island_trap(destroy_pinned_island, source, "operation requires an unpinned island"); keel_island_unpin_mut(source, 17); keel_os_thread_t resumed = start_thread(unpin_source_island, source);
+    keel_os_thread_join(resumed); assert(keel_island_freeze(source) == source && keel_island_is_frozen(source) && atomic_load(&source->island_refs) == 1 && keel_island_get_root(source) == root.ptr);
+    assert((keel_chunk_flags(keel_chunk_from_ptr(root.ptr)) & KEEL_CHUNK_FROZEN) && (keel_chunk_flags(keel_chunk_from_ptr(later.ptr)) & KEEL_CHUNK_FROZEN) && !keel_chunk_mgr_alloc(source->chunk_mgr, 16).ptr &&
+           !keel_borrow_write_begin(root.ptr));
+    assert(keel_island_import_frozen(parent, source) == root.ptr && keel_island_import_frozen(parent, source) == root.ptr && atomic_load(&source->island_refs) == 2 && parent->import_count == 1);
+    keel_island_import_frozen(child, source); keel_island_t* shared = keel_island_create(KEEL_CHUNK_SIZE); keel_island_import_frozen(shared, source); keel_island_freeze(shared);
+    keel_island_import_frozen(child, shared); keel_island_release_frozen(shared); assert(atomic_load(&source->island_refs) == 4); keel_managed_ref_t child_root = keel_chunk_mgr_alloc(child->chunk_mgr, 60 * 1024);
+    keel_managed_ref_t child_large = keel_chunk_mgr_alloc(child->chunk_mgr, 72 * 1024); keel_island_set_root(child, child_root.ptr); const uint64_t parent_id = keel_island_mgr_id(parent);
+    const int64_t parent_used = keel_chunk_mgr_stats(parent->chunk_mgr).used_bytes; const int64_t child_used = keel_chunk_mgr_stats(child->chunk_mgr).used_bytes; keel_island_pin_mut(child, 22);
+    Adoption adoption = {.parent = parent, .child = child}; check_island_trap(adopt_pinned_island, &adoption, "operation requires an unpinned island"); keel_island_unpin_mut(child, 22);
+    assert(keel_island_adopt(parent, child) == child_root.ptr && keel_chunk_from_ptr(child_root.ptr)->mgr_id == parent_id &&
+           keel_chunk_from_ptr(child_large.ptr)->mgr_id == parent_id && keel_chunk_validate(child_root) && keel_chunk_validate(child_large) &&
+           keel_chunk_mgr_stats(parent->chunk_mgr).used_bytes == parent_used + child_used && parent->import_count == 2 && atomic_load(&source->island_refs) == 3);
+    keel_os_thread_t reader = start_thread(read_frozen_root, keel_island_retain_frozen(source)); keel_os_thread_join(reader);
+    keel_island_release_frozen(source); assert(*source_root == 11 && *source_later == 12); keel_island_destroy(parent);
+    assert(!keel_chunk_validate(root) && !keel_chunk_validate(child_large) && *source_root == KEEL_MEM_POISON_BYTE &&
+           *source_later == KEEL_MEM_POISON_BYTE);
+    keel_chunk_pool_reclaim_idle(); keel_pool_mgr_t* pool = keel_pool_mgr_create(sizeof(int)); keel_managed_ref_t slot = keel_pool_mgr_alloc_raw(pool);
+    *(unsigned char*)slot.ptr = 7; assert(keel_pool_mgr_free_raw(pool, slot) && *(unsigned char*)slot.ptr == KEEL_MEM_POISON_BYTE); keel_pool_mgr_destroy(pool); keel_mem_set_sanitize(false);
+}
+
+static void test_modal_island_retirement(void) {
+    const bool sanitize_modes[] = {false, true};
+    for (size_t mode = 0; mode < ARRAY_COUNT(sanitize_modes); ++mode) {
+        const bool sanitize = sanitize_modes[mode]; keel_mem_set_sanitize(sanitize); keel_chunk_pool_reclaim_idle();
+        const keel_chunk_pool_stats_t before = keel_global_chunk_pool_stats(); const size_t before_large = keel_global_chunk_pool_large_count(); keel_island_t* islands[256] = {0};
+        for (size_t i = 0; i < ARRAY_COUNT(islands); ++i) {
+            keel_island_t* island = keel_island_create(4 * KEEL_CHUNK_SIZE);
+            assert(island && keel_chunk_mgr_alloc(island->chunk_mgr, 64).ptr && keel_chunk_mgr_alloc(island->chunk_mgr, 70000).ptr && keel_chunk_mgr_alloc(island->chunk_mgr, 70000).ptr); islands[i] = island;
+        }
+        assert(keel_global_chunk_pool_large_count() == before_large + 2 * ARRAY_COUNT(islands));
+        for (size_t i = 0; i < ARRAY_COUNT(islands); ++i) keel_island_destroy(islands[i]);
+        assert(keel_chunk_pool_cached_count() <= KEEL_CHUNK_POOL_CAP); assert(keel_global_chunk_pool_large_count() == before_large && checked_out_chunks() == before.checked_out);
+    }
+    keel_mem_set_sanitize(false); keel_chunk_pool_reclaim_idle();
+}
+typedef struct GcNode { struct GcNode* next; uint64_t value; } GcNode;
+typedef struct { char pad; GcNode value; } GcNodeAlignment;
+static const uint32_t gc_node_edges[] = {offsetof(GcNode, next)};
+static const keel_type_trace_info_t gc_node_trace = {
+    "GcNode", sizeof(GcNode), offsetof(GcNodeAlignment, value), 1, gc_node_edges, 0,
+};
+static GcNode* alloc_gc_node(keel_local_gc_t* gc) {
+    GcNode* node = keel_local_gc_alloc(gc, &gc_node_trace); assert(node && !node->next && !node->value); assert(keel_chunk_from_ptr(node)->mgr_id == keel_local_gc_mgr_id(gc));
+    return node;
+}
+
+static void test_local_gc_cycles_and_poisoning(void) {
+    const unsigned cycles = 10000; const size_t before = checked_out_chunks(); keel_local_gc_t* gc = keel_local_gc_create(KEEL_CHUNK_SIZE); assert(gc);
+    GcNode* a = alloc_gc_node(gc); GcNode* b = alloc_gc_node(gc); a->next = b; b->next = a;
+    a->value = 17; b->value = 23; keel_local_gc_set_root(gc, a, &gc_node_trace); keel_mem_set_sanitize(true);
+    GcNode* c = alloc_gc_node(gc); GcNode* d = alloc_gc_node(gc); assert(keel_chunk_from_ptr(a) == keel_chunk_from_ptr(d)); const keel_chunk_pool_stats_t warmed = keel_global_chunk_pool_stats();
+#if defined(__APPLE__) || defined(__linux__)
+    const mach_vm_size_t warmed_rss = resident_bytes();
+#endif
+    for (unsigned i = 0; i < cycles; ++i) {
+        c->next = d; d->next = c; keel_local_gc_collect(gc); assert(keel_local_gc_get_root(gc) == a && a->next == b && b->next == a && a->value == 17 && b->value == 23);
+        if (i == 0) { const unsigned char* retired = (const unsigned char*)c; for (size_t byte = 0; byte < sizeof(GcNode); ++byte) assert(retired[byte] == KEEL_MEM_POISON_BYTE); }
+        if (i + 1 < cycles) {
+            GcNode* first = alloc_gc_node(gc); GcNode* second = alloc_gc_node(gc);
+            assert((first == c && second == d) || (first == d && second == c)); c = first; d = second;
+        }
+    }
+    keel_local_gc_stats_t stats = keel_local_gc_stats(gc); const keel_chunk_pool_stats_t after = keel_global_chunk_pool_stats();
+    assert(stats.live_objects == 2 && stats.live_bytes == 2 * sizeof(GcNode) && stats.total_collections == cycles &&
+           stats.total_reclaimed_objects == 2 * cycles && stats.total_reclaimed_bytes == 2 * cycles * sizeof(GcNode) && stats.empty_chunks_returned == 0);
+    assert(after.checked_out == before + 1 && after.total_allocated == warmed.total_allocated);
+#if defined(__APPLE__) || defined(__linux__)
+    assert(resident_bytes() <= warmed_rss + 2 * 1024 * 1024);
+#endif
+    keel_local_gc_set_root(gc, NULL, NULL); keel_local_gc_collect(gc); stats = keel_local_gc_stats(gc); assert(stats.live_objects == 0 && stats.empty_chunks_returned == 1 && checked_out_chunks() == before);
+    assert(alloc_gc_node(gc)); keel_local_gc_destroy(gc); keel_mem_set_sanitize(false); assert(checked_out_chunks() == before);
+}
+
+static void test_local_gc_deep_graph(void) {
+    const unsigned nodes = 50000; const size_t before = checked_out_chunks();
+    keel_local_gc_t* gc = keel_local_gc_create(2 * nodes * sizeof(GcNode)); assert(gc); GcNode* head = NULL;
+    for (unsigned i = 1; i <= nodes; ++i) { GcNode* node = alloc_gc_node(gc); node->next = head; node->value = i; head = node; }
+    keel_local_gc_set_root(gc, head, &gc_node_trace); keel_local_gc_collect(gc); keel_local_gc_stats_t stats = keel_local_gc_stats(gc);
+    assert(stats.live_objects == nodes && stats.total_reclaimed_objects == 0 && keel_local_gc_get_root(gc) == head);
+    for (unsigned i = nodes; i != 0; --i) { assert(head && head->value == i); head = head->next; }
+    assert(!head); const size_t leased = checked_out_chunks() - before; keel_local_gc_set_root(gc, NULL, NULL); keel_local_gc_collect(gc);
+    stats = keel_local_gc_stats(gc); assert(stats.live_objects == 0 && stats.total_reclaimed_objects == nodes && leased > 1 && stats.empty_chunks_returned == leased);
+    keel_local_gc_destroy(gc); assert(checked_out_chunks() == before);
+}
+
+static void test_local_gc_exact_island_edges(void) {
+    typedef struct { const void *foreign_mut, *foreign_frozen, *boundary_frozen; const void *large_interior, *stack, *heap, *guarded, *interior; const void* declared_frozen; } Edges;
+    typedef struct { char pad; Edges value; } EdgesAlignment;
+    static const uint32_t offsets[] = {
+        offsetof(Edges, foreign_mut), offsetof(Edges, foreign_frozen), offsetof(Edges, boundary_frozen), offsetof(Edges, large_interior),
+        offsetof(Edges, stack),       offsetof(Edges, heap),           offsetof(Edges, guarded),         offsetof(Edges, interior),
+    };
+    static const keel_type_trace_info_t trace = {
+        "Edges", sizeof(Edges), offsetof(EdgesAlignment, value), ARRAY_COUNT(offsets), offsets, 1,
+    };
+    const size_t before = checked_out_chunks(); keel_local_gc_t* gc = keel_local_gc_create(KEEL_CHUNK_SIZE); keel_local_gc_t* foreign = keel_local_gc_create(KEEL_CHUNK_SIZE);
+    keel_island_t* source = keel_island_create(4 * KEEL_CHUNK_SIZE); keel_island_t* leaf = keel_island_create(KEEL_CHUNK_SIZE); assert(gc && foreign && source && leaf);
+    uint64_t* frozen = keel_chunk_mgr_alloc(source->chunk_mgr, sizeof(uint64_t)).ptr; const size_t aligned_size = 256; uint64_t* boundary = keel_chunk_mgr_alloc_aligned(source->chunk_mgr, aligned_size, KEEL_CHUNK_SIZE);
+    assert(frozen && boundary && (uintptr_t)boundary % KEEL_CHUNK_SIZE == 0); memset(boundary, 0, aligned_size); *boundary = keel_local_gc_mgr_id(gc); enum { large_size = 70000 };
+    unsigned char* large = keel_chunk_mgr_alloc(source->chunk_mgr, large_size).ptr; assert(large); const uint64_t manager_id = keel_local_gc_mgr_id(gc);
+    const unsigned char* large_base = (unsigned char*)keel_chunk_from_ptr(large); const size_t interior_boundary = (size_t)(large_base + KEEL_CHUNK_SIZE - large);
+    unsigned char expected[large_size] = {0}; memcpy(expected + interior_boundary, &manager_id, sizeof(manager_id)); memcpy(large, expected, ARRAY_COUNT(expected)); *frozen = 42;
+    keel_island_set_root(source, frozen); keel_island_freeze(leaf); keel_island_import_frozen(source, leaf); keel_island_freeze(source);
+    assert(keel_local_gc_import_frozen(gc, source) == frozen && keel_local_gc_import_frozen(gc, source) == frozen && atomic_load(&source->island_refs) == 2); keel_island_release_frozen(source);
+    Edges* root = keel_local_gc_alloc(gc, &trace); assert(root); keel_local_gc_set_root(gc, root, &trace); GcNode* foreign_node = alloc_gc_node(foreign);
+    keel_local_gc_set_root(foreign, foreign_node, &gc_node_trace); foreign_node->value = 21; foreign_node->next = alloc_gc_node(gc); uint64_t stack_value = 123;
+    uint64_t* heap_value = malloc(sizeof(*heap_value)); assert(heap_value); *heap_value = 456; const size_t mapping_size = 2 * KEEL_CHUNK_SIZE;
+#if defined(_WIN32)
+    void* mapping = VirtualAlloc(NULL, mapping_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); SYSTEM_INFO system_info;
+    GetSystemInfo(&system_info); const size_t page_size = system_info.dwPageSize; assert(mapping);
+#else
+    void* mapping = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); const long page_size = sysconf(_SC_PAGESIZE); assert(mapping != MAP_FAILED && page_size > 0);
+#endif
+    const uintptr_t aligned = ((uintptr_t)mapping + KEEL_CHUNK_SIZE - 1) & KEEL_CHUNK_MASK; unsigned char* guard = (unsigned char*)aligned;
+#if defined(_WIN32)
+    DWORD old_protection; assert(VirtualProtect(guard, page_size, PAGE_NOACCESS, &old_protection));
+#else
+    assert(mprotect(guard, (size_t)page_size, PROT_NONE) == 0);
+#endif
+    root->foreign_mut = foreign_node; root->foreign_frozen = frozen; root->boundary_frozen = boundary; root->large_interior = large + interior_boundary + 256;
+    root->stack = &stack_value; root->heap = heap_value; root->guarded = guard + KEEL_CHUNK_SIZE - 128; root->interior = (unsigned char*)alloc_gc_node(gc) + 1;
+    // Use a local address here to distinguish descriptor skipping from the ID filter.
+    root->declared_frozen = alloc_gc_node(gc); keel_local_gc_collect(gc); const keel_local_gc_stats_t stats = keel_local_gc_stats(gc);
+    assert(stats.live_objects == 1 && stats.total_reclaimed_objects == 3 && keel_local_gc_stats(foreign).live_objects == 1 &&
+           foreign_node->value == 21 && *frozen == 42 && *boundary == keel_local_gc_mgr_id(gc) && atomic_load(&leaf->island_refs) == 2);
+    assert(stack_value == 123 && *heap_value == 456 && memcmp(large, expected, ARRAY_COUNT(expected)) == 0); keel_local_gc_destroy(gc);
+    assert(atomic_load(&leaf->island_refs) == 1); keel_local_gc_destroy(foreign); keel_island_release_frozen(leaf); free(heap_value);
+#if defined(_WIN32)
+    assert(VirtualFree(mapping, 0, MEM_RELEASE));
+#else
+    assert(munmap(mapping, mapping_size) == 0);
+#endif
+    assert(checked_out_chunks() == before);
+}
+static void unpin_local_gc(void* arg) { keel_local_gc_unpin_mut(arg, 17); }
+ISOLATED_OPERATION(collect_pinned_local_gc, keel_local_gc_collect((keel_local_gc_t*)arg))
+ISOLATED_OPERATION(destroy_pinned_local_gc, keel_local_gc_destroy((keel_local_gc_t*)arg))
+ISOLATED_OPERATION(pin_gc_from_other_fiber, keel_local_gc_pin_mut((keel_local_gc_t*)arg, 18))
+ISOLATED_OPERATION(unpin_gc_from_other_fiber, keel_local_gc_unpin_mut((keel_local_gc_t*)arg, 18))
+static void test_local_gc_quiescence(void) {
+    keel_local_gc_t* gc = keel_local_gc_create(4 * sizeof(GcNode)); assert(gc); keel_local_gc_pin_mut(gc, 17);
+    keel_local_gc_pin_mut(gc, 17); GcNode* root = alloc_gc_node(gc); keel_local_gc_set_root(gc, root, &gc_node_trace);
+    for (unsigned i = 0; i < 3; ++i) alloc_gc_node(gc);
+    assert(!keel_local_gc_alloc(gc, &gc_node_trace)); keel_local_gc_maybe_collect(gc); check_island_trap(collect_pinned_local_gc, gc, "operation requires an unpinned island");
+    check_island_trap(destroy_pinned_local_gc, gc, "operation requires an unpinned island"); check_island_trap(pin_gc_from_other_fiber, gc, "mutable island is pinned by another fiber");
+    check_island_trap(unpin_gc_from_other_fiber, gc, "invalid mutable island unpin"); keel_local_gc_unpin_mut(gc, 17); assert(keel_local_gc_stats(gc).total_collections == 0 && keel_local_gc_stats(gc).live_objects == 4);
+    keel_os_thread_t resumed = start_thread(unpin_local_gc, gc); keel_os_thread_join(resumed); keel_local_gc_maybe_collect(gc); const keel_local_gc_stats_t stats = keel_local_gc_stats(gc);
+    assert(stats.total_collections == 1 && stats.live_objects == 1 && stats.total_reclaimed_objects == 3 && keel_local_gc_get_root(gc) == root); keel_local_gc_destroy(gc);
+}
+ISOLATED_OPERATION(set_gc_root_with_wrong_trace, keel_local_gc_set_root(arg, keel_local_gc_get_root(arg), &gc_node_trace))
+static void test_local_gc_layouts(void) {
+    static const keel_type_trace_info_t large = {"Large", 48 * 1024, 4096, 0, NULL, 0}; static const keel_type_trace_info_t aligned = {"Aligned", 16, 256, 0, NULL, 0};
+    static const keel_type_trace_info_t empty = {"Empty", 0, 1, 0, NULL, 0}; static const keel_type_trace_info_t too_big = {"TooBig", KEEL_CHUNK_SIZE, 8, 0, NULL, 0};
+    keel_local_gc_t* gc = keel_local_gc_create(2 * KEEL_CHUNK_SIZE); assert(gc); void* root = keel_local_gc_alloc(gc, &large);
+    void* a = keel_local_gc_alloc(gc, &aligned); void* b = keel_local_gc_alloc(gc, &aligned); void* zero = keel_local_gc_alloc(gc, &empty);
+    assert(root && (uintptr_t)root % large.align == 0 && a && (uintptr_t)a % aligned.align == 0 && b && (uintptr_t)b % aligned.align == 0 && a != b && zero && !keel_local_gc_alloc(gc, &too_big));
+    keel_local_gc_set_root(gc, root, &large); check_island_trap(set_gc_root_with_wrong_trace, gc, "local GC root must be a live object with its exact trace descriptor");
+    keel_local_gc_collect(gc); const keel_local_gc_stats_t stats = keel_local_gc_stats(gc);
+    assert(keel_local_gc_get_root(gc) == root && stats.live_bytes == large.size && stats.total_reclaimed_objects == 3 && stats.total_reclaimed_bytes == 2 * aligned.size + 1 && stats.empty_chunks_returned == 2);
+    keel_local_gc_destroy(gc);
+}
+
+#if !defined(_WIN32)
+static void test_chunk_quarantine(void) {
+    const pid_t child = fork(); assert(child >= 0);
+    if (child == 0) {
+        assert(setenv("KEEL_SANITIZE_QUARANTINE", "1", 1) == 0); keel_mem_set_sanitize(true); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        assert(arena != NULL); volatile unsigned char* old = keel_chunk_mgr_alloc(arena, 16).ptr; assert(old != NULL);
+        *old = 17; keel_chunk_mgr_dispose(arena); _exit(*old);
+    }
+    int status = 0; assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+}
+#endif
+static void test_json_string_runs(void) {
+    char text[24]; const int64_t address = (int64_t)(uintptr_t)text;
+    for (size_t pos = 0; pos < ARRAY_COUNT(text) - 1; ++pos) {
+        for (int byte = 0; byte < 128; ++byte) {
+            memset(text, 'a', sizeof(text)); text[ARRAY_COUNT(text) - 1] = '"'; text[pos] = (char)byte;
+            const int64_t expected = byte < 0x20 ? -2 : (int64_t)(byte == '"' || byte == '\\' ? pos : ARRAY_COUNT(text) - 1); assert(keel_json_scan_string_run(address, ARRAY_COUNT(text), 0) == expected);
+        }
+    }
+    memset(text, 'a', sizeof(text)); text[7] = (char)0xc3; text[8] = (char)0xa9; text[9] = '"';
+    assert(keel_json_scan_string_run(address, ARRAY_COUNT(text), 0) == 9); text[8] = 'x'; assert(keel_json_scan_string_run(address, ARRAY_COUNT(text), 0) == -2);
+    memset(text, 'a', sizeof(text)); assert(keel_json_scan_string_run(address, ARRAY_COUNT(text), 0) == -1);
+}
+
+int main(void) {
+    static void (*const tests[])(void) = {
+#if !defined(_WIN32)
+        test_chunk_quarantine,
+#endif
+        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_exhausted_scopes_leave_domain_capacity,
+        test_domain_shutdown, test_concurrent_allocator_audit, test_fatal_packet,
+        test_fatal_emission, test_private_arena_reuse, test_private_arena_promotion,
+        test_private_arena_thread_caches, test_cross_thread_arena_sharing, test_private_retirement_race,
+        test_chunk_and_budget_race, test_chunk_watermark_and_freeze, test_chunk_pool_idle_reclaim,
+        test_scoped_strings, test_json_string_runs, test_coroutine_scoped_arena_churn,
+        test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
+        test_slab_generations_and_borrows, test_os_task_inherited_arena, test_migrating_context,
+        test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
+        test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
+        test_deterministic_sim_replay, test_trap_isolation, test_nested_trap_isolation,
+        test_err_mgr_scope, test_nested_err_depth_restore,
+#if !defined(_WIN32)
+        test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
+#endif
+        test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
+        test_custom_mem_descriptor_reuse, test_modal_islands, test_modal_island_retirement,
+        test_local_gc_cycles_and_poisoning, test_local_gc_deep_graph, test_local_gc_exact_island_edges,
+        test_local_gc_quiescence, test_local_gc_layouts,
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();
+    return 0;
+}
