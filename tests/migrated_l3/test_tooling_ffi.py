@@ -1,6 +1,7 @@
 """Port tests/test_tooling_ffi.cpp to the public compiler and generated C ABI.
 
-Run with python3 test_tooling_ffi.py /path/to/keelc.
+Run with python3 test_tooling_ffi.py /path/to/keelc [--bootstrap /path/to/keelc-bootstrap].
+A sibling keelc-bootstrap is used by default when available.
 """
 
 import argparse
@@ -53,6 +54,8 @@ def lsp_responses(output):
 
 
 class ToolingFFI(unittest.TestCase):
+    bootstrap = None
+
     def setUp(self):
         temporary = TemporaryDirectory(prefix="keel-tooling-ffi-")
         self.addCleanup(temporary.cleanup)
@@ -64,9 +67,9 @@ class ToolingFFI(unittest.TestCase):
         path.write_text(content, encoding="utf-8", newline="\n")
         return path
 
-    def invoke(self, *args, status=0, cwd=None, input=None):
+    def invoke(self, *args, status=0, cwd=None, input=None, compiler=None):
         result = subprocess.run(
-            [self.compiler, *args], input=input, capture_output=True,
+            [compiler or self.compiler, *args], input=input, capture_output=True,
             encoding=None if isinstance(input, bytes) else "utf-8",
             cwd=cwd or self.root, timeout=60,
         )
@@ -336,28 +339,66 @@ int main(int argc, char **argv) {
                 self.assertIn(code, self.invoke("check", source, status=1).stderr)
 
     def test_native_pointer_ownership(self):
-        # Keel borrows strchr's return and releases malloc's allocation with free.
+        fixture = self.write("native-pointer.c", """#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+static int64_t *allocation;
+static size_t releases;
+static bool released_allocation;
+
+int64_t *ffi_allocate(size_t size) {
+    allocation = malloc(size);
+    if (allocation == NULL) abort();
+    return allocation;
+}
+
+void ffi_release(void *ptr) {
+    ++releases;
+    if (allocation != NULL && ptr == allocation) {
+        released_allocation = true;
+        free(allocation);
+        allocation = NULL;
+    }
+}
+
+bool ffi_release_verified(void) {
+    return releases == 1 && released_allocation;
+}
+""")
+        if os.name == "nt":
+            object_file = self.root / "native-pointer.obj"
+            # Let Keel's linker select the CRT.
+            command = ["cl", "/nologo", "/std:c11", "/Zl", "/c", fixture, f"/Fo{object_file}"]
+        else:
+            object_file = self.root / "native-pointer.o"
+            command = ["cc", "-std=c11", "-c", fixture, "-o", object_file]
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
         source = self.write("native-pointer.keel", """extern "c" fn strchr(s: String, byte: i32) -> *u8
-extern "c" fn malloc(size: usize) -> *mut i64
-extern "c" fn free(ptr: *mut void)
+extern "c" fn ffi_allocate(size: usize) -> *mut i64
+extern "c" fn ffi_release(ptr: *mut void)
+extern "c" fn ffi_release_verified() -> bool
 fn main() -> i64 {
     unsafe {
         let byte = strchr("foo", 102)
-        let memory = malloc(8)
+        let memory = ffi_allocate(8)
         *memory = 40
         *memory += 2
         let value = *memory
-        free(memory as *mut void)
+        ffi_release(memory as *mut void)
         let missing = Some(strchr("foo", 122))
         let tagged = match missing { .Some(_) => true, .None => false }
         let expected: u8 = 102
+        if !ffi_release_verified() { return 2 }
         if *byte == expected && value == 42 && tagged { 0 } else { 1 }
     }
 }
 """)
         for optimization in ("-O0", "-O3"):
             with self.subTest(optimization=optimization):
-                self.check("run", source, optimization)
+                self.check("run", source, optimization, f"--link-lib={object_file}")
 
     def test_extern_c_safety_and_metadata(self):
         unsafe_calls = self.write("unsafe-calls.keel", """extern "c" fn external()
@@ -708,9 +749,16 @@ fn blank_reason() {
             for d in errors
         ), errors)
 
-    @unittest.skip("No public ABI for running the Stage-0 shared-library compiler path")
     def test_stage0_shared_library(self):
-        """Stage-0 build status, both output files, and the runtime export declaration."""
+        if self.bootstrap is None:
+            self.skipTest("keelc-bootstrap is unavailable; pass --bootstrap to supply it")
+        library = self.root / shared_library_name("keel_demo_stage0")
+        header = self.root / "keel_demo_stage0.h"
+        self.check("build", "--shared", FIXTURES / "c_abi_shared_lib.keel",
+                   "-o", library, "--emit-c-header", header, compiler=self.bootstrap)
+        self.assertTrue(library.is_file(), library)
+        self.assertTrue(header.is_file(), header)
+        self.assertIn("int64_t keel_fib_runtime(int64_t n);", header.read_text(encoding="utf-8"))
 
     @unittest.skip("No public ABI for QueryEngine queries, publications, statistics, or cancellation")
     def test_query_engine(self):
@@ -752,6 +800,13 @@ fn blank_reason() {
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path, help="path to the public keelc executable")
+    parser.add_argument("--bootstrap", type=Path, help="path to the legacy keelc-bootstrap executable")
     options, unittest_args = parser.parse_known_args()
     ToolingFFI.compiler = options.compiler.resolve(strict=True)
+    bootstrap_name = "keelc-bootstrap.exe" if os.name == "nt" else "keelc-bootstrap"
+    bootstrap = options.bootstrap or options.compiler.with_name(bootstrap_name)
+    if bootstrap.is_file() and os.access(bootstrap, os.X_OK):
+        ToolingFFI.bootstrap = bootstrap.resolve()
+    elif options.bootstrap is not None:
+        parser.error(f"bootstrap is not an executable file: {bootstrap}")
     unittest.main(argv=[sys.argv[0], "-v", *unittest_args])
