@@ -1183,9 +1183,12 @@ pub fn build(mut b: Build) -> void {{
         run("C99 and Keel compilation and native link", compiler, "build", project,
             cache, "--release", "-o", binary, cwd=project)
 
-        scratch = project / "runtime tmp"
-        scratch.mkdir()
-        env = {**os.environ, "TMPDIR": str(scratch), "TMP": str(scratch), "TEMP": str(scratch)}
+        # On POSIX, the probe checks the caller's TMPDIR or the /tmp fallback.
+        env = None
+        if os.name == "nt":
+            scratch = project / "runtime tmp"
+            scratch.mkdir()
+            env = {**os.environ, "TMPDIR": str(scratch), "TMP": str(scratch), "TEMP": str(scratch)}
         result = run("runtime probe", binary, cwd=project, env=env)
         if SUCCESS not in result.stdout.splitlines():
             raise AssertionError(f"unexpected runtime output\n{result.stdout}{result.stderr}")
