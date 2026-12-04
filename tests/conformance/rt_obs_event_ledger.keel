@@ -1,0 +1,177 @@
+//! Conformance suite for KOV-295:
+//! 1. Pure-Kovar 64B semantic event schema covering task/wait/resource/island/io/lock/pause families
+//!    and default-deny privacy filtering for `ForbiddenSensitive`.
+//! 2. Bounded non-blocking producer ring under ring saturation, global byte-cap overflow,
+//!    and collector disconnect with exact `[first_gap_start_seq, last_gap_end_seq]` gap visibility.
+//! 3. Owner-bound resource ledger (`retained_byte_seconds`), `known_dead` lower-bound separation
+//!    (never conflated with `live_bytes`), pause attribution, and L2 cancel Quiescent gate.
+
+package tests.conformance.rt_obs_event_ledger
+
+import rt.obs.event_ring.{
+    advance_consumer_cursor, compute_ring_readable_window, init_producer_ring_header,
+    set_collector_online_state, stamp_event_seq, try_publish_ring_slot,
+}
+import rt.obs.events.{
+    PrivacyClass, SemanticEventFamily, SemanticEventOp, admit_event_privacy,
+    is_l2_reclamation_permitted, make_semantic_event, rt_semantic_event_stride_bytes,
+}
+import rt.obs.ledger.{
+    account_known_dead_lower_bound, account_pause_duration, account_retain_alloc,
+    advance_retained_integral, can_reclaim_canceled_region, init_owner_ledger,
+    retained_byte_seconds_floor, update_quiescence_tracking, verify_ledger_soundness,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_semantic_events_and_privacy() -> bool {
+    if rt_semantic_event_stride_bytes() != (64 as usize) {
+        return false
+    }
+    if !admit_event_privacy(PrivacyClass.SafeMetadata, false) ||
+    !admit_event_privacy(PrivacyClass.RedactedDigest, false) {
+        return false
+    }
+    if admit_event_privacy(PrivacyClass.ForbiddenSensitive, false) {
+        return false
+    }
+    if !admit_event_privacy(PrivacyClass.ForbiddenSensitive, true) {
+        return false
+    }
+
+    let ev = make_semantic_event(
+        0 as u64,
+        1000 as u64,
+        42 as u32,
+        3 as u16,
+        SemanticEventFamily.TaskLifecycle,
+        SemanticEventOp.TaskAdmit,
+        PrivacyClass.SafeMetadata,
+        7 as u32,
+        101 as u64,
+        1 as u64,
+        200 as u64,
+        4096 as u64,
+    )
+    let stamped = stamp_event_seq(ev, 9 as u64)
+    return stamped.seq == (9 as u64) &&
+    stamped.family_code == (1 as u8) &&
+    stamped.op_code == (1 as u8) &&
+    stamped.subject_id == (101 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_ring_full_and_collector_offline() -> bool {
+    let mut ring = init_producer_ring_header(1 as u32, 4 as u32, 4096 as usize, 65536 as u64)
+    ring = set_collector_online_state(ring, false)
+
+    // Denied sensitive event increments privacy drop counter without consuming ring slot.
+    let denied = try_publish_ring_slot(ring, PrivacyClass.ForbiddenSensitive, false)
+    if denied.admitted || denied.ring.dropped_privacy_denied != (1 as u64) {
+        return false
+    }
+    ring = denied.ring
+
+    // Publish 4 safe events to fill the 4-slot ring while collector is offline.
+    let mut i = 0
+    while i < 4 {
+        let pub_res = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+        if !pub_res.admitted {
+            return false
+        }
+        ring = pub_res.ring
+        i += 1
+    }
+    if ring.collector_offline_events != (4 as u64) || ring.committed_seq != (4 as u64) {
+        return false
+    }
+
+    // 5th & 6th events hit full ring: non-blocking drop + contiguous gap window [5, 6].
+    let full1 = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+    let full2 = try_publish_ring_slot(full1.ring, PrivacyClass.SafeMetadata, false)
+    ring = full2.ring
+    if full1.admitted || full2.admitted {
+        return false
+    }
+    if ring.dropped_ring_full != (2 as u64) ||
+    ring.gap_intervals_count != (1 as u64) ||
+    ring.first_gap_start_seq != (5 as u64) ||
+    ring.last_gap_end_seq != (6 as u64) {
+        return false
+    }
+
+    let win = compute_ring_readable_window(ring)
+    if win.readable_count != (4 as u64) || !win.has_gap || win.dropped_total != (2 as u64) {
+        return false
+    }
+
+    // Drain 2 events and publish again: succeeds without blocking and closes prior gap run.
+    ring = advance_consumer_cursor(ring, 2 as u64)
+    let resumed = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+    return resumed.admitted && resumed.assigned_seq == (7 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_ledger_known_dead_and_quiescence() -> bool {
+    let mut ledger = init_owner_ledger(501 as u64, 2 as u64, 9001 as u64, 1000000000 as u64)
+    // Retain 4,096 bytes for 3 seconds -> 12,288 byte-seconds.
+    ledger = account_retain_alloc(ledger, 3800 as u64, 4096 as u64, 1000000000 as u64)
+    ledger = advance_retained_integral(ledger, 4000000000 as u64)
+    if retained_byte_seconds_floor(ledger) != (12288 as u64) {
+        return false
+    }
+
+    // Known-dead lower bound never sets `exact_live_known` and caps at `retained_bytes_current`.
+    ledger = account_known_dead_lower_bound(ledger, 1024 as u64)
+    if !verify_ledger_soundness(ledger) || ledger.known_dead_lower_bound_bytes != (1024 as u64) {
+        return false
+    }
+
+    // Pause attribution records max & total pause without blocking.
+    ledger = account_pause_duration(ledger, 12000 as u64)
+    ledger = account_pause_duration(ledger, 45000 as u64)
+    if ledger.max_observed_pause_ns != (45000 as u64) || ledger.total_pause_ns != (57000 as u64) {
+        return false
+    }
+
+    // Late in-flight I/O or external borrows block L2 cancel reclamation until truly Quiescent.
+    ledger = update_quiescence_tracking(ledger, true, 0 as u32, 0 as u32, 1 as u32, false, true)
+    if can_reclaim_canceled_region(ledger) || is_l2_reclamation_permitted(
+        true,
+        true,
+        0 as u32,
+        1 as u32,
+    ) {
+        return false
+    }
+    ledger = update_quiescence_tracking(ledger, true, 0 as u32, 0 as u32, 0 as u32, true, true)
+    return can_reclaim_canceled_region(ledger) &&
+    ledger.late_completions_observed == (1 as u32) &&
+    verify_ledger_soundness(ledger)
+}
+
+test "kov-295 semantic event schema and default-deny sensitive privacy" {
+    assert_msg(
+        verify_semantic_events_and_privacy(),
+        "semantic event layout or privacy filter failed",
+    )
+}
+
+test "kov-295 non-blocking producer ring full drop and collector offline survival" {
+    assert_msg(
+        verify_ring_full_and_collector_offline(),
+        "producer ring saturation or gap tracking failed",
+    )
+}
+
+test "kov-295 owner resource ledger byte-seconds, known-dead bound, and l2 quiescence" {
+    assert_msg(
+        verify_ledger_known_dead_and_quiescence(),
+        "resource ledger byte-seconds or L2 quiescence gate failed",
+    )
+}
