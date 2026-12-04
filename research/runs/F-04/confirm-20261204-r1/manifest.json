@@ -1,0 +1,143 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "F-04",
+  "experiment_revision": 1,
+  "issue_id": "KOV-352",
+  "design_doc_ref": "https://linear.app/jihuayu/document/01共享语义缓存身份与编译资源基础设计-9ba587afa8dd",
+  "phase": "confirm",
+  "question": "在多 worktree 并发读写（1/4/16/32 客户端）、崩溃恢复与暂停发布者 GC 竞态约束下，既有纯 Kovar 松散校验索引 + 可恢复提交日志（A）能否满足需求，还是有充分净收益引入封口段+事务日志（B）、本地 SQLite WAL（C）或短驻 Broker？",
+  "falsifiable_hypothesis": "既有松散校验索引配合轻量提交日志与世代栅栏（A_loose_inproc）在 1-4 客户端常规工作流延迟最低且零外部依赖；封口段+追加日志+快照（B_segment_inproc）可显著降低大量小 AC 条目的磁盘块膨胀；本地 SQLite WAL（C）仅在 >=16 高并发混合争用时具备吞吐优势但引入约 250K LOC C 依赖与自举负担；若 A/B 未成端到端瓶颈则不引入外部数据库。",
+  "default_candidate": {
+    "id": "A_loose_inproc",
+    "summary": "现有纯 Kovar 松散校验 AC 索引 + 进程内 flock 单飞锁 + CRC32 提交日志与世代栅栏适配"
+  },
+  "alternatives": [
+    {
+      "id": "A_loose_broker",
+      "summary": "候选 A 存储 + 按需短驻本地 AF_UNIX Broker 串行化协调"
+    },
+    {
+      "id": "B_segment_inproc",
+      "summary": "密封只读段 + 追加 CRC32 事务日志 + 压缩快照索引（进程内）"
+    },
+    {
+      "id": "B_segment_broker",
+      "summary": "候选 B 存储 + 按需短驻本地 AF_UNIX Broker"
+    },
+    {
+      "id": "C_sqlite_wal_inproc",
+      "summary": "本机 SQLite3 WAL 模式（进程内连接，严禁网络文件系统）"
+    },
+    {
+      "id": "C_sqlite_wal_broker",
+      "summary": "本机 SQLite3 WAL 模式 + 按需短驻本地 AF_UNIX Broker"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_loose_inproc, A_loose_broker, B_segment_inproc, B_segment_broker, C_sqlite_wal_inproc, C_sqlite_wal_broker}",
+    "workload_id in {W1-c4-multi-worktree, W2-c16-high-contention}",
+    "session_event in {ev0_cold_populate_and_lookup, ev1_contended_publish_gc_and_recover}"
+  ],
+  "controlled_variables": [
+    "identical CAS blobs, action keys, contention ratio, and durability policy across all 6 candidates",
+    "randomized candidate execution order per session block",
+    "Stage A 4-kill-point crash recovery + paused-publisher GC race passed prior to performance measurement"
+  ],
+  "prototype_scope": "Isolated CacheIndexAdapter + ShortLivedUnixBroker prototype under research/f04_index_tx_broker/ evaluated in local POSIX scratch storage.",
+  "explicit_exclusions": [
+    "Does not test remote network databases (covered separately in R-25/F-08)",
+    "Prohibits SQLite WAL on NFS/SMB/SSHFS"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "filesystem": "local_posix_ext4_xfs"
+  },
+  "capability_subset": [
+    "lookup_publish_lease_gc_contract",
+    "monotonic_fencing_token",
+    "commit_journal_only_recovery",
+    "atomic_generation_retirement_gc"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 6,
+    "common_supported_cases": 6,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-04",
+    "ET-12"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "python_version": "3.11.2",
+    "sqlite_version": "3.40+",
+    "scratch_zone": "$HOME/.cache/kovar_e0_scratch/f04"
+  },
+  "cache_state_protocol": [
+    "cold_artifacts",
+    "cold_process_warm_artifacts",
+    "warm_daemon"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 12,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 6,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "time.perf_counter_ns around complete multi-client wave + recovery",
+    "scratch_allocated_bytes": "st_blocks * 512 across AC/segments/journal/SQLite WAL directory",
+    "os_read_write_bytes": "adapter logical read + write bytes recorded during session event"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204952,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "scratch_allocated_bytes",
+    "os_read_write_bytes",
+    "simultaneous_tree_peak_rss_kib"
+  ],
+  "correctness_gates": [
+    "orphan staged manifests quarantined and never resurrected across KP1..KP4",
+    "stale/retired producer leases deterministically rejected even if blob files exist on disk",
+    "SQLite WAL explicitly rejected on network filesystems"
+  ],
+  "preregistered_thresholds": {
+    "db_replacement_net_wall_ms_win_pct_min": 25.0,
+    "orphan_manifest_resurrection_max": 0,
+    "gc_retired_generation_leak_max": 0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_DISK_ENOSPC",
+      "description": "Scratch filesystem exhausted free space"
+    },
+    {
+      "code": "ENV_UNIX_SOCK_LIMIT",
+      "description": "OS file descriptor limit hit during 32-client burst"
+    }
+  ],
+  "stopping_rules": [
+    "Retain pure-Kovar adapter if SQLite WAL or broker does not clear >= 25% net latency win across realistic 1-4 worktree workloads after accounting for FFI/bootstrap cost"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/F-04/"
+}
