@@ -1,0 +1,118 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "H-05",
+  "experiment_revision": 1,
+  "issue_id": "KOV-344",
+  "design_doc_ref": "https://linear.app/jihuayu/document/03函数级热更新ui-状态保持与有界回收设计-13482ac54033",
+  "phase": "pilot",
+  "question": "当热更新涉及函数签名变更、互递归多函数 SCC 或常驻根状态结构体（UiStateRoot / ServiceState）布局演进时，裸 LLVMJITLink 多目标文件挂起解析 + 双缓冲不可变世代快照环能否在后端多线程 In-Flight 并发请求下实现零撕裂、零断连与亚毫秒热迁移？",
+  "falsifiable_hypothesis": "B_jitlink_batch_projected_uds 在 4 线程并发请求压测下实现 0 次世代撕裂（非原子对照触发 ABI 混调崩溃/撕裂）、100% 通过常驻结构体字段重排与默认值投影迁移、100% 静态拦截无默认值裸句柄破坏，且相对温重启/动态库捆绑基线将中位切换延迟降低 >= 90%。",
+  "default_candidate": {
+    "id": "A_warm_rebuild_json_restart",
+    "summary": "增量重链可执行文件并通过 JSON 状态快照导出/恢复完成进程温重启"
+  },
+  "alternatives": [
+    {
+      "id": "B_jitlink_batch_projected_uds",
+      "summary": "宿主裸 LLVMJITLink 多 .o Continuation 协同重定位 + UDS 单次提交 + 双缓冲世代快照环原子发布 + 编译期合成状态投影器"
+    },
+    {
+      "id": "C_clang_shared_bundle_reload",
+      "summary": "将受波及的多个 .o 重新打包为单个共享库加载"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_warm_rebuild_json_restart, B_jitlink_batch_projected_uds, C_clang_shared_bundle_reload}",
+    "workload_id in {H05-sig-change-6fn-scc-batch, H05-struct-schema-projected-migration}"
+  ],
+  "controlled_variables": [
+    "Identical multi-object mutual-recursion SCC and 16B->32B StateRoot migration semantics",
+    "4 concurrent pthread workers continuously dispatching in-flight requests during Stage A"
+  ],
+  "prototype_scope": "Multi-object LLVMJITLink continuation linker + Epoch Snapshot Ring C11 microkernel + 3-tier schema classifier under research/h05_batch_scc_state_migration/.",
+  "explicit_exclusions": [
+    "Non-default raw OS file descriptor / TLS socket synthesis remains fail-closed (Tier 3 warm restart)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "multi_object_scc_batch_jitlink",
+    "immutable_epoch_snapshot_ring",
+    "compiled_state_schema_projector",
+    "tier3_fail_closed_abi_gate"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 5,
+    "common_supported_cases": 5,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-02",
+    "ET-07",
+    "ET-11"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.2",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "warm_daemon"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.2,
+    "max_wall_minutes": 5,
+    "max_process_tree_rss_mib": 256,
+    "max_scratch_mib": 64,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end multi-object batch link/relocate + optional StateRoot projection + atomic epoch publish + live request verification",
+    "simultaneous_tree_peak_rss_kib": "Peak resident memory footprint during batch switch"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204344,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "M1: Multi-object mutual recursion and signature change link in 1 slab without ExecutionSession or ld -r",
+    "M2: 4-thread concurrent backend request pool observes 0 torn calls across 12 live ABI switches (negative control crashes/tears)",
+    "M3: Reordered + extended 16B->32B StateRoot preserves all live fields at new offsets",
+    "M4: Recompilation closure restricts 512-fn workspace to exact K=7 affected functions",
+    "M5: Non-default OS handle addition fails closed pre-UDS with E_HOTPATCH_NON_DEFAULT_RESOURCE_FIELD"
+  ],
+  "preregistered_thresholds": {
+    "wall_ms_reduction_pct_min": 90.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_UDS_BIND_CONFLICT",
+      "description": "AF_UNIX bind race"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_jitlink_batch_projected_uds if M1-M5 pass and confirm median wall_ms drops >= 90%"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/H-05/"
+}
