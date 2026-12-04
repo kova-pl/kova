@@ -46,6 +46,13 @@ typedef struct local_gc_chunk {
     struct local_gc_chunk* hash_next;
 } local_gc_chunk_t;
 
+#if defined(KEEL_NATIVE_ARENA_OBS)
+typedef struct {
+    keel_cleanup_node_t cleanup;
+    keel_local_gc_t* gc;
+} local_gc_scope_t;
+#endif
+
 struct keel_local_gc {
     uint64_t mgr_id;
     uint64_t budget_bytes;
@@ -64,7 +71,7 @@ struct keel_local_gc {
     size_t import_capacity;
     keel_local_gc_stats_t stats;
 #if defined(KEEL_NATIVE_ARENA_OBS)
-    keel_cleanup_node_t cleanup;
+    local_gc_scope_t* scope;
     bool collection_requested;
 #endif
 };
@@ -128,7 +135,8 @@ static void local_gc_return_chunk(keel_local_gc_t* gc, local_gc_chunk_t* chunk) 
 KEEL_WASM_ABI void keel_local_gc_destroy(keel_local_gc_t* gc) {
     if (!gc || !keel_mem_island_require_unpinned(gc->pin_depth)) return;
 #if defined(KEEL_NATIVE_ARENA_OBS)
-    if (gc->cleanup.armed) keel_cleanup_remove(&gc->cleanup);
+    /* A saved unwind mark can still name the scope's cleanup node. */
+    if (gc->scope) gc->scope->gc = NULL;
 #endif
     while (gc->chunks) {
         local_gc_chunk_t* chunk = gc->chunks;
@@ -150,13 +158,29 @@ KEEL_WASM_ABI void keel_local_gc_destroy(keel_local_gc_t* gc) {
 #if defined(KEEL_NATIVE_ARENA_OBS)
 static void local_gc_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
-    keel_local_gc_destroy(ctx);
+    local_gc_scope_t* scope = ctx;
+    keel_local_gc_t* gc = scope->gc;
+    if (gc) gc->scope = NULL;
+    free(scope);
+    keel_local_gc_destroy(gc);
 }
 
 keel_local_gc_t* keel_local_gc_create_scoped(int64_t budget_bytes) {
     keel_local_gc_t* gc = keel_local_gc_create(budget_bytes);
-    if (gc) keel_cleanup_push(&gc->cleanup, KEEL_CLEANUP_KIND_USING, local_gc_cleanup, gc);
+    if (!gc) return NULL;
+    local_gc_scope_t* scope = malloc(sizeof(*scope));
+    if (!scope) {
+        keel_local_gc_destroy(gc);
+        return NULL;
+    }
+    scope->gc = gc;
+    gc->scope = scope;
+    keel_cleanup_push(&scope->cleanup, KEEL_CLEANUP_KIND_USING, local_gc_cleanup, scope);
     return gc;
+}
+
+void keel_local_gc_unpin_mut_for_destroy(keel_local_gc_t* gc, uint64_t fiber_id) {
+    if (gc) keel_mem_island_unpin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id);
 }
 
 bool keel_local_gc_request_collect(keel_local_gc_t* gc) {
@@ -172,10 +196,6 @@ KEEL_WASM_ABI void keel_local_gc_pin_mut(keel_local_gc_t* gc, uint64_t fiber_id)
 
 KEEL_WASM_ABI void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
     if (gc && keel_mem_island_unpin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id)) {
-#if defined(KEEL_NATIVE_ARENA_OBS)
-        /* Cancellation cleanup can unpin a graph that is about to be destroyed. */
-        if (keel_task_exec_canceled(keel_task_current_exec())) return;
-#endif
         keel_local_gc_maybe_collect(gc);
     }
 }

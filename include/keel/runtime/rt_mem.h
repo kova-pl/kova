@@ -203,8 +203,12 @@ uint64_t keel_local_gc_reclaimed_objects(const keel_local_gc_t* gc);
 
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
 /* Register destruction on the current execution's cleanup chain. Register
- * resource releases and unpins above it. An explicit destroy detaches it. */
+ * resource releases and unpins above it. Explicit destruction releases the GC
+ * immediately. Its cleanup node remains a valid mark until unwound. */
 keel_local_gc_t* keel_local_gc_create_scoped(int64_t budget_bytes);
+/* Use in cleanup when the GC will be destroyed before it can be used again.
+ * Releases a mutable pin without running collection. */
+void keel_local_gc_unpin_mut_for_destroy(keel_local_gc_t* gc, uint64_t fiber_id);
 /* Coalesces requests until an unpinned maybe_collect or the final unpin. */
 bool keel_local_gc_request_collect(keel_local_gc_t* gc);
 #endif

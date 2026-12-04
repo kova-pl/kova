@@ -144,11 +144,39 @@ struct CancelCase {
     unsigned cleanup_step;
 };
 
+static void run_shielded_unpin_case(void* arg) {
+    const bool queued = *static_cast<bool*>(arg);
+    auto* gc = keel_local_gc_create((queued ? 4 : 2) * sizeof(Node));
+    auto* root = allocate(gc, 1);
+    keel_local_gc_set_root(gc, root, &node_trace);
+    keel_local_gc_pin_mut(gc, 31);
+    allocate(gc, 2);
+    if (queued) {
+        check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L1, gc) == KEEL_OBS_OK,
+              "queue collection below the budget threshold");
+    }
+
+    auto shield = keel_cancel_shield_enter(1'000'000'000);
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L2, nullptr) == KEEL_OBS_OK && !keel_task_is_canceled(),
+          "latch L2 during the shield");
+    if (!queued) {
+        check(!keel_local_gc_alloc_at(gc, &node_trace, 3, false), "fill the pinned GC budget");
+    }
+    keel_local_gc_unpin_mut(gc, 31);
+    check(keel_local_gc_stats(gc).total_collections == 1 && keel_local_gc_live_objects(gc) == 1 &&
+              keel_local_gc_get_root(gc) == root, "collect on the final unpin while L2 is shielded");
+    allocate(gc, 3);
+
+    keel_cancel_shield_leave(shield);
+    check(keel_task_is_canceled(), "deliver the sticky request after leaving the shield");
+    keel_local_gc_destroy(gc);
+}
+
 static void unpin_on_cancel(void* arg, keel_cleanup_reason_t reason) {
     auto& test = *static_cast<CancelCase*>(arg);
     check(reason == KEEL_CLEANUP_CANCEL && test.cleanup_step == 0 && test.imported->island_refs.load() == 2,
           "unpin cleanup runs before destruction");
-    keel_local_gc_unpin_mut(test.gc, 31);
+    keel_local_gc_unpin_mut_for_destroy(test.gc, 31);
     check(keel_local_gc_stats(test.gc).total_collections == 0, "skip a queued GC during cancel cleanup");
     ++test.cleanup_step;
 }
@@ -197,17 +225,35 @@ static void test_cancel_and_cleanup() {
     check(keel_island_freeze(island) == island, "freeze the cleanup fixture");
     CancelCase test{island, nullptr, 0};
     auto* scheduler = keel_local_sched_create(0);
-    check(scheduler && keel_local_sched_spawn(scheduler, run_cancel_case, &test) == KEEL_SPAWN_OK &&
+    bool threshold = false;
+    bool queued = true;
+    check(scheduler && keel_local_sched_spawn(scheduler, run_shielded_unpin_case, &threshold) == KEEL_SPAWN_OK &&
+              keel_local_sched_spawn(scheduler, run_shielded_unpin_case, &queued) == KEEL_SPAWN_OK &&
+              keel_local_sched_spawn(scheduler, run_cancel_case, &test) == KEEL_SPAWN_OK &&
               keel_local_sched_wait_idle(scheduler, 0) && test.cleanup_step == 2,
-          "run the cancellation case on a real task carrier");
+          "run shielded and cleanup cancellation cases on real task carriers");
     keel_local_sched_destroy(scheduler);
-    keel_island_release_frozen(island);
 
     auto* mark = keel_cleanup_top();
+    bool outer_ran = false;
+    keel_cleanup_node_t outer{}, destroy{};
+    keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, [](void* arg, keel_cleanup_reason_t) {
+        *static_cast<bool*>(arg) = true;
+    }, &outer_ran);
     auto* gc = keel_local_gc_create_scoped(KEEL_CHUNK_SIZE);
-    check(gc && keel_cleanup_top() != mark, "scoped creation registers a cleanup");
-    keel_local_gc_destroy(gc);
-    check(keel_cleanup_top() == mark, "normal explicit destruction detaches the cleanup");
+    auto* gc_mark = keel_cleanup_top();
+    check(gc && gc_mark != &outer && keel_local_gc_import_frozen(gc, island) == ref.ptr &&
+              island->island_refs.load() == 2, "save the scoped GC cleanup as an unwind mark");
+    keel_cleanup_push(&destroy, KEEL_CLEANUP_KIND_DEFER, [](void* arg, keel_cleanup_reason_t) {
+        keel_local_gc_destroy(static_cast<keel_local_gc_t*>(arg));
+    }, gc);
+    keel_cleanup_unwind_to(gc_mark, KEEL_CLEANUP_NORMAL);
+    check(keel_cleanup_top() == gc_mark && !outer_ran && island->island_refs.load() == 1,
+          "explicit destruction releases the import and preserves the active unwind mark");
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+    check(keel_cleanup_top() == mark && outer_ran && island->island_refs.load() == 1,
+          "unwind through the retained mark without destroying the GC twice");
+    keel_island_release_frozen(island);
 }
 
 static void test_sensitive_retention() {
