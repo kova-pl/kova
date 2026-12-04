@@ -1,0 +1,383 @@
+//! Stage-1 Windows `x86_64` zero-C-glue `dllimport` LLVM IR emitter and pure-text `.def`
+//! PE/COFF Short-Import Library (`.lib`) synthesizer for embedded `lld-link` (KOV-527).
+//!
+//! Eliminates all dependencies on Windows SDK headers/libraries, `ucrtbase.dll`, `msvcrt.dll`,
+//! `vcruntime*.dll`, and undocumented `ntdll.dll` syscalls (`E0927`).
+
+package stage1.lld_win_iat
+
+import std.collections.{Vec}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains, starts_with}
+
+pub struct Win32DefSummary {
+    pub dll_name: String,
+    pub export_count: i64,
+    pub first_symbol: String,
+    pub last_symbol: String,
+    pub policy_error: String,
+}
+
+fn is_ws_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13
+}
+
+fn trim_ascii_line(line: String) -> String {
+    let n = byte_len(line)
+    let mut start = 0
+    while start < n && is_ws_byte(byte_at(line, start)) {
+        start += 1
+    }
+    let mut limit = start
+    while limit < n && byte_at(line, limit) != 59 {
+        limit += 1
+    }
+    while limit > start && is_ws_byte(byte_at(line, limit - 1)) {
+        limit -= 1
+    }
+    if limit <= start {
+        return ""
+    }
+    return byte_slice(line, start, limit)
+}
+
+pub fn normalize_win32_dll_lower(name: String) -> String {
+    let n = byte_len(name)
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = byte_at(name, i)
+        let ch = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if ch == 97 {
+            out = out ++ "a"
+        } else if ch == 98 {
+            out = out ++ "b"
+        } else if ch == 99 {
+            out = out ++ "c"
+        } else if ch == 100 {
+            out = out ++ "d"
+        } else if ch == 101 {
+            out = out ++ "e"
+        } else if ch == 102 {
+            out = out ++ "f"
+        } else if ch == 103 {
+            out = out ++ "g"
+        } else if ch == 104 {
+            out = out ++ "h"
+        } else if ch == 105 {
+            out = out ++ "i"
+        } else if ch == 106 {
+            out = out ++ "j"
+        } else if ch == 107 {
+            out = out ++ "k"
+        } else if ch == 108 {
+            out = out ++ "l"
+        } else if ch == 109 {
+            out = out ++ "m"
+        } else if ch == 110 {
+            out = out ++ "n"
+        } else if ch == 111 {
+            out = out ++ "o"
+        } else if ch == 112 {
+            out = out ++ "p"
+        } else if ch == 113 {
+            out = out ++ "q"
+        } else if ch == 114 {
+            out = out ++ "r"
+        } else if ch == 115 {
+            out = out ++ "s"
+        } else if ch == 116 {
+            out = out ++ "t"
+        } else if ch == 117 {
+            out = out ++ "u"
+        } else if ch == 118 {
+            out = out ++ "v"
+        } else if ch == 119 {
+            out = out ++ "w"
+        } else if ch == 120 {
+            out = out ++ "x"
+        } else if ch == 121 {
+            out = out ++ "y"
+        } else if ch == 122 {
+            out = out ++ "z"
+        } else if ch >= 48 && ch <= 57 {
+            out = out ++ byte_slice("0123456789", ch - 48, ch - 47)
+        } else if ch == 45 {
+            out = out ++ "-"
+        } else if ch == 46 {
+            out = out ++ "."
+        } else if ch == 95 {
+            out = out ++ "_"
+        } else {
+            out = out ++ "?"
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn is_allowed_win32_iat_dll(dll_name: String) -> bool {
+    let lower = normalize_win32_dll_lower(dll_name)
+    return lower == "kernel32.dll" ||
+    lower == "api-ms-win-core-synch-l1-2-0.dll" ||
+    lower == "ws2_32.dll" ||
+    lower == "bcrypt.dll"
+}
+
+pub fn win32_iat_dll_violation_reason(dll_name: String) -> String {
+    let lower = normalize_win32_dll_lower(dll_name)
+    if byte_len(lower) == 0 {
+        return "E0927: empty Win32 IAT module name in `.def` definition"
+    }
+    if lower == "ntdll.dll" {
+        return "E0927: `ntdll.dll` undocumented internal syscalls are forbidden in pure-Kovar `rt.sys.windows`; bind only public ABI-stable Win32 DLLs"
+    }
+    if lower == "ucrtbase.dll" ||
+    lower == "ucrtbased.dll" ||
+    lower == "msvcrt.dll" ||
+    starts_with(lower, "vcruntime") ||
+    starts_with(lower, "api-ms-win-crt-") {
+        return "E0927: C runtime import `" ++ lower ++ "` is forbidden in zero-C-glue Kovar runtime"
+    }
+    if !is_allowed_win32_iat_dll(lower) {
+        return "E0927: unapproved Win32 DLL `" ++ lower ++
+        "` outside ABI-stable `rt.sys.windows` whitelist (`kernel32.dll`, `api-ms-win-core-synch-l1-2-0.dll`, `ws2_32.dll`, `bcrypt.dll`)"
+    }
+    return ""
+}
+
+pub fn parse_win32_def_summary(def_text: String) -> Win32DefSummary {
+    let total = byte_len(def_text)
+    let mut cursor = 0
+    let mut dll_name = ""
+    let mut in_exports = false
+    let mut count = 0
+    let mut first_sym = ""
+    let mut last_sym = ""
+
+    while cursor <= total {
+        let mut line_end = cursor
+        while line_end < total && byte_at(def_text, line_end) != 10 {
+            line_end += 1
+        }
+        let clean = trim_ascii_line(byte_slice(def_text, cursor, line_end))
+        if byte_len(clean) > 0 {
+            if starts_with(clean, "LIBRARY ") || starts_with(clean, "LIBRARY\t") {
+                dll_name = trim_ascii_line(byte_slice(clean, 8, byte_len(clean)))
+                in_exports = false
+            } else if clean == "EXPORTS" {
+                in_exports = true
+            } else if in_exports {
+                if count == 0 {
+                    first_sym = clean
+                }
+                last_sym = clean
+                count += 1
+            }
+        }
+        cursor = line_end + 1
+    }
+
+    let mut policy_err = win32_iat_dll_violation_reason(dll_name)
+    if byte_len(policy_err) == 0 && count == 0 {
+        policy_err = "E0927: Win32 `.def` for `" ++ dll_name ++ "` declares zero EXPORTS"
+    }
+    return Win32DefSummary {
+        dll_name: normalize_win32_dll_lower(dll_name),
+        export_count: count,
+        first_symbol: first_sym,
+        last_symbol: last_sym,
+        policy_error: policy_err,
+    }
+}
+
+pub fn collect_win32_def_exports(def_text: String) -> Vec[String] {
+    let exports = Vec[String].new()
+    let total = byte_len(def_text)
+    let mut cursor = 0
+    let mut in_exports = false
+    while cursor <= total {
+        let mut line_end = cursor
+        while line_end < total && byte_at(def_text, line_end) != 10 {
+            line_end += 1
+        }
+        let clean = trim_ascii_line(byte_slice(def_text, cursor, line_end))
+        if byte_len(clean) > 0 {
+            if starts_with(clean, "LIBRARY ") || starts_with(clean, "LIBRARY\t") {
+                in_exports = false
+            } else if clean == "EXPORTS" {
+                in_exports = true
+            } else if in_exports {
+                exports.push(clean)
+            }
+        }
+        cursor = line_end + 1
+    }
+    return exports
+}
+
+// --- LLVM 23 `dllimport` IR Emission ---
+
+pub fn emit_llvm_dllimport_decl(
+    symbol: String,
+    ret_llvm_ty: String,
+    params_llvm_sig: String,
+    noreturn_attr: bool,
+) -> String {
+    let tail = if noreturn_attr { " nounwind noreturn\n" } else { " nounwind\n" }
+    return "declare dllimport " ++ ret_llvm_ty ++ " @" ++ symbol ++ "(" ++ params_llvm_sig ++ ")" ++ tail
+}
+
+pub fn emit_win32_core_dllimport_llvm_ir() -> String {
+    return "; ModuleID = 'rt.sys.windows.iat'\n" ++
+    "target triple = \"x86_64-pc-windows-msvc\"\n\n" ++
+    emit_llvm_dllimport_decl("VirtualAlloc", "i64", "i64, i64, i32, i32", false) ++
+    emit_llvm_dllimport_decl("VirtualFree", "i32", "i64, i64, i32", false) ++
+    emit_llvm_dllimport_decl("VirtualProtect", "i32", "i64, i64, i32, i64", false) ++
+    emit_llvm_dllimport_decl("QueryPerformanceCounter", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("QueryPerformanceFrequency", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("CreateFileW", "i64", "i64, i32, i32, i64, i32, i32, i64", false) ++
+    emit_llvm_dllimport_decl("WriteFile", "i32", "i64, i64, i32, i64, i64", false) ++
+    emit_llvm_dllimport_decl("ReadFile", "i32", "i64, i64, i32, i64, i64", false) ++
+    emit_llvm_dllimport_decl("FlushFileBuffers", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("MoveFileExW", "i32", "i64, i64, i32", false) ++
+    emit_llvm_dllimport_decl("CloseHandle", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("GetLastError", "i32", "", false) ++
+    emit_llvm_dllimport_decl("GetCurrentProcessId", "i32", "", false) ++
+    emit_llvm_dllimport_decl("AddVectoredExceptionHandler", "i64", "i32, i64", false) ++
+    emit_llvm_dllimport_decl("RemoveVectoredExceptionHandler", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("ExitProcess", "void", "i32", true) ++
+    emit_llvm_dllimport_decl("WaitOnAddress", "i32", "i64, i64, i64, i32", false) ++
+    emit_llvm_dllimport_decl("WakeByAddressSingle", "void", "i64", false) ++
+    emit_llvm_dllimport_decl("WakeByAddressAll", "void", "i64", false) ++
+    emit_llvm_dllimport_decl("WSASocketW", "i64", "i32, i32, i32, i64, i32, i32", false) ++
+    emit_llvm_dllimport_decl(
+        "WSAIoctl",
+        "i32",
+        "i64, i32, i64, i32, i64, i32, i64, i64, i64",
+        false,
+    ) ++
+    emit_llvm_dllimport_decl("WSAGetLastError", "i32", "", false) ++
+    emit_llvm_dllimport_decl("closesocket", "i32", "i64", false) ++
+    emit_llvm_dllimport_decl("BCryptGenRandom", "i32", "i64, i64, i32, i32", false)
+}
+
+pub fn verify_win32_llvm_ir_zero_crt(ir_text: String) -> bool {
+    if !contains(ir_text, "target triple = \"x86_64-pc-windows-msvc\"") {
+        return false
+    }
+    if !contains(ir_text, "declare dllimport i64 @VirtualAlloc(") ||
+    !contains(ir_text, "declare dllimport i32 @WaitOnAddress(") ||
+    !contains(ir_text, "declare dllimport i32 @WSAIoctl(") ||
+    !contains(ir_text, "declare dllimport i32 @BCryptGenRandom(") ||
+    !contains(ir_text, "declare dllimport i64 @AddVectoredExceptionHandler(") {
+        return false
+    }
+    if contains(ir_text, "ucrtbase") ||
+    contains(ir_text, "msvcrt") ||
+    contains(ir_text, "vcruntime") ||
+    contains(ir_text, "NtCreate") ||
+    contains(ir_text, "Rtl") ||
+    contains(ir_text, "ntdll") {
+        return false
+    }
+    return true
+}
+
+// --- PE/COFF Short-Import Library (`IMPORT_OBJECT_HEADER` + `!<arch>\n`) Synthesis ---
+
+fn push_u16_le(out: Vec[u8], val: i64) -> void {
+    out.push((val & 255) as u8)
+    out.push(((val >> 8) & 255) as u8)
+}
+
+fn push_u32_le(out: Vec[u8], val: i64) -> void {
+    out.push((val & 255) as u8)
+    out.push(((val >> 8) & 255) as u8)
+    out.push(((val >> 16) & 255) as u8)
+    out.push(((val >> 24) & 255) as u8)
+}
+
+fn push_ascii_bytes(out: Vec[u8], text: String) -> void {
+    let n = byte_len(text)
+    let mut i = 0
+    while i < n {
+        out.push(byte_at(text, i) as u8)
+        i += 1
+    }
+}
+
+pub fn append_coff_archive_magic(out: Vec[u8]) -> void {
+    // Standard COFF/Unix archive signature: "!<arch>\n" (8 bytes).
+    push_ascii_bytes(out, "!<arch>\n")
+}
+
+pub fn build_coff_short_import_member_bytes(symbol: String, dll_name: String) -> Vec[u8] {
+    let out = Vec[u8].new()
+    let norm_dll = normalize_win32_dll_lower(dll_name)
+    let sym_len = byte_len(symbol)
+    let dll_len = byte_len(norm_dll)
+    let data_size = sym_len + 1 + dll_len + 1
+
+    // Microsoft PE/COFF IMPORT_OBJECT_HEADER (20 bytes):
+    //   Sig1          = 0x0000 (IMAGE_FILE_MACHINE_UNKNOWN)
+    //   Sig2          = 0xFFFF (IMPORT_OBJECT_HDR_SIG2)
+    //   Version       = 0x0000
+    //   Machine       = 0x8664 (IMAGE_FILE_MACHINE_AMD64)
+    //   TimeDateStamp = 0x00000000 (deterministic reproducible build)
+    //   SizeOfData    = len(symbol) + 1 + len(dll) + 1
+    //   OrdinalOrHint = 0x0000
+    //   TypeInfo      = (IMPORT_OBJECT_NAME << 2) | IMPORT_OBJECT_CODE = 0x0004
+    push_u16_le(out, 0x0000)
+    push_u16_le(out, 0xFFFF)
+    push_u16_le(out, 0x0000)
+    push_u16_le(out, 0x8664)
+    push_u32_le(out, 0)
+    push_u32_le(out, data_size)
+    push_u16_le(out, 0)
+    push_u16_le(out, 0x0004)
+
+    push_ascii_bytes(out, symbol)
+    out.push(0 as u8)
+    push_ascii_bytes(out, norm_dll)
+    out.push(0 as u8)
+    return out
+}
+
+pub fn verify_coff_short_import_member_bytes(
+    member: Vec[u8],
+    expected_symbol_len: i64,
+    expected_dll_len: i64,
+) -> bool {
+    let expected_data = expected_symbol_len + 1 + expected_dll_len + 1
+    if member.len() != 20 + expected_data {
+        return false
+    }
+    // Sig1 == 0x0000, Sig2 == 0xFFFF
+    if member.index_get(0) != (0x00 as u8) || member.index_get(1) != (0x00 as u8) {
+        return false
+    }
+    if member.index_get(2) != (0xFF as u8) || member.index_get(3) != (0xFF as u8) {
+        return false
+    }
+    // Machine == 0x8664 (AMD64 little-endian: 0x64, 0x86)
+    if member.index_get(6) != (0x64 as u8) || member.index_get(7) != (0x86 as u8) {
+        return false
+    }
+    // SizeOfData little-endian @ 12..15
+    let size_lo = (member.index_get(12) as i64) | ((member.index_get(13) as i64) << 8)
+    if size_lo != expected_data {
+        return false
+    }
+    // TypeInfo == 0x0004 @ 18..19
+    if member.index_get(18) != (0x04 as u8) || member.index_get(19) != (0x00 as u8) {
+        return false
+    }
+    // NUL terminators after symbol and after DLL name
+    if member.index_get(20 + expected_symbol_len) != (0 as u8) {
+        return false
+    }
+    if member.index_get(20 + expected_data - 1) != (0 as u8) {
+        return false
+    }
+    return true
+}
