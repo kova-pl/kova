@@ -222,6 +222,8 @@ class MigrationTests(unittest.TestCase):
                      'let joined = "+a" + "b"\n')
         self.rewrite('let joined = "a" /* + */ ++ "b"\n',
                      'let joined = "a" /* + */ + "b"\n')
+        self.rewrite('let joined = f"{\n    left\n}" ++ right\n',
+                     'let joined = f"{\n    left\n}" + right\n')
         self.rewrite('let joined = left+middle+++right\n',
                      'let joined = left+middle+ +right\n')
         self.rewrite('let joined = left++\t+right\r\n',
@@ -242,6 +244,17 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(output, source)
                 self.assertTrue(any(issue.rule == 'concatenation' for issue in issues),
                                 issues)
+    def test_line_leading_concatenation_is_left_intact_on_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'input.keel'
+            for source in (b'return a\n++ b\n', b'return a\r\n    ++ b\r\n',
+                           b'return a\r++ b\r', b'return a /* keep\n */ ++ b\n'):
+                with self.subTest(source=source):
+                    path.write_bytes(source)
+                    result = self.cli('--apply', path)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('ambiguous concatenation', result.stdout)
+                    self.assertEqual(path.read_bytes(), source)
     def test_excluded_fixture_with_concatenation_is_untouched(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

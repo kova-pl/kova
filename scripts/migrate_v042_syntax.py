@@ -831,6 +831,11 @@ class Migration:
                 self.note(issue_for('concatenation', 'ambiguous', token,
                                     '`++` operands are not adjacent expressions'))
                 continue
+            gap = self.source[left.end:token.start]
+            if '\n' in gap or '\r' in gap:
+                self.note(issue_for('concatenation', 'ambiguous', token,
+                                    '`++` must be on the same line as the end of its left operand'))
+                continue
             # Keep neighboring plus signs as separate tokens after the edit.
             left_plus = token.start > 0 and self.source[token.start - 1] == '+'
             right_plus = self.source.startswith('+', token.end)
