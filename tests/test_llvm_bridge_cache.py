@@ -1,0 +1,234 @@
+"""Exercise the cache CLI with a compiler that only writes test artifacts."""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+HEADER = Path("native/llvm_bridge/llvm_bridge.h")
+SOURCE = Path("native/llvm_bridge/emit.cpp")
+ARTIFACT = b"fake LLVM bridge artifact\n"
+FAKE_COMPILER = """\
+from pathlib import Path
+import sys
+import time
+
+assert Path("native/llvm_bridge/emit.cpp").is_file()
+output, flag = sys.argv[1:]
+with open("compiler.log", "a", encoding="utf-8") as log:
+    log.write(flag + "\\n")
+print("fake compiler ran")
+mode_path = Path("compiler-mode")
+mode = mode_path.read_text() if mode_path.exists() else ""
+if mode == "missing-output":
+    sys.exit(0)
+if mode == "fail":
+    Path(output).write_bytes(b"partial artifact")
+    sys.exit(7)
+Path(output).write_bytes(b"fake LLVM bridge artifact\\n")
+if mode == "change-source":
+    Path("native/llvm_bridge/emit.cpp").write_text("int emit() { return 3; }\\n")
+if mode == "wait":
+    Path("compiler-ready").touch()
+    deadline = time.monotonic() + 10
+    while not Path("release-compiler").exists():
+        if time.monotonic() >= deadline:
+            sys.exit("timed out waiting for the test")
+        time.sleep(0.01)
+"""
+
+
+class BridgeCacheTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="bridge cache test ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "checkout"
+        (self.root / HEADER).parent.mkdir(parents=True)
+        (self.root / HEADER).write_text("#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        (self.root / SOURCE).write_text("int emit() { return 1; }\n")
+        (self.root / "fake compiler.py").write_text(FAKE_COMPILER)
+        self.cache = self.root / ".cache/bridge"
+        self.output = self.root / "build/lib bridge.a"
+        self.command = [sys.executable, "-B", "fake compiler.py", "{output}", "-DVALUE=a b;*"]
+        self.toolchain = {"cxx": "fake 1", "llvm": "fake LLVM 23", "lld": "fake LLD 23"}
+        self.build_options = {"flags": ["-O2", "-DNDEBUG"]}
+        self.target = "arm64-apple-darwin"
+
+    def configuration_args(self, *, target=None, toolchain=None, build_options=None):
+        return [
+            "--target", target if target is not None else self.target,
+            "--toolchain", json.dumps(toolchain if toolchain is not None else self.toolchain),
+            "--build-options", json.dumps(
+                build_options if build_options is not None else self.build_options
+            ),
+        ]
+
+    def build(self, *, output=None, command=None, **changes):
+        return subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS / "build_llvm_bridge_cache.py"),
+                "--root", str(self.root), "--cache-dir", str(self.cache),
+                "--output", str(output or self.output),
+                *self.configuration_args(**changes),
+                "--command", json.dumps(command if command is not None else self.command),
+            ],
+            text=True, capture_output=True, check=False, timeout=20,
+        )
+
+    def key(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"^[0-9a-f]{64}\n$")
+        return result.stdout.strip()
+
+    def calls(self):
+        log = self.root / "compiler.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def assert_failed(self, result, diagnostic):
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(diagnostic, result.stderr)
+
+    def test_miss_publishes_verified_entry_and_hit_uses_zero_compiler_calls(self):
+        result = self.build()
+        key = self.key(result)
+        self.assertIn("fake compiler ran", result.stderr)
+        entry = self.cache / key
+        self.assertEqual((entry / "artifact").read_bytes(), ARTIFACT)
+        metadata = json.loads((entry / "metadata.json").read_text())
+        self.assertEqual(metadata["key"], key)
+        self.assertEqual(metadata["sha256"], hashlib.sha256(ARTIFACT).hexdigest())
+        self.assertEqual(self.output.read_bytes(), ARTIFACT)
+
+        expected = subprocess.check_output([
+            sys.executable, "-B", str(SCRIPTS / "check_cpp_loc_guard.py"),
+            "--root", str(self.root), "cache-key",
+            *self.configuration_args(build_options={
+                "command": self.command, "options": self.build_options,
+            }),
+        ], text=True, timeout=10).strip()
+        self.assertEqual(key, expected)
+
+        (self.root / "fake compiler.py").unlink()
+        restored = self.output.with_name("restored.a")
+        self.assertEqual(self.key(self.build(output=restored)), key)
+        self.assertEqual(restored.read_bytes(), ARTIFACT)
+        self.assertEqual(self.calls(), ["-DVALUE=a b;*"])
+
+    def test_five_input_classes_invalidate_the_cache(self):
+        keys = {self.key(self.build())}
+        for changes in (
+            {"target": "x86_64-unknown-linux-gnu"},
+            {"toolchain": self.toolchain | {"llvm": "fake LLVM 24"}},
+            {"build_options": {"flags": ["-DNDEBUG", "-O2"]}},
+        ):
+            with self.subTest(changes=changes):
+                key = self.key(self.build(**changes))
+                self.assertNotIn(key, keys)
+                keys.add(key)
+        for file, contents in (
+            (SOURCE, "int emit() { return 2; }\n"),
+            (HEADER, "#define KEEL_LLVM_BRIDGE_ABI_VERSION 2\n"),
+        ):
+            with self.subTest(file=file):
+                path = self.root / file
+                original = path.read_bytes()
+                path.write_text(contents)
+                key = self.key(self.build())
+                path.write_bytes(original)
+                self.assertNotIn(key, keys)
+                keys.add(key)
+        self.assertEqual(len(self.calls()), 6)
+
+    def test_compiler_command_changes_invalidate_the_cache(self):
+        original = self.key(self.build())
+        changed = self.command[:-1] + ["-DVALUE=changed"]
+        self.assertNotEqual(self.key(self.build(command=changed)), original)
+        self.assertEqual(self.calls(), [self.command[-1], changed[-1]])
+
+    def test_failed_or_missing_artifact_does_not_publish_and_can_retry(self):
+        mode = self.root / "compiler-mode"
+        mode.write_text("fail")
+        self.assert_failed(self.build(), "returned non-zero exit status 7")
+        self.assertFalse(self.output.exists())
+        self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
+
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"previous output")
+        mode.write_text("missing-output")
+        self.assert_failed(self.build(), "artifact")
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+        self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
+
+        mode.unlink()
+        self.key(self.build())
+        self.assertEqual(self.output.read_bytes(), ARTIFACT)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_source_change_during_compile_does_not_publish(self):
+        (self.root / "compiler-mode").write_text("change-source")
+        self.assert_failed(self.build(), "bridge inputs changed during compilation")
+        self.assertFalse(self.output.exists())
+        self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
+
+    def test_corrupt_entries_fail_without_compiling_or_replacing_output(self):
+        entry = self.cache / self.key(self.build())
+        metadata_path = entry / "metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        artifact_path = entry / "artifact"
+        self.output.write_bytes(b"previous output")
+        for path, replacement, diagnostic in (
+            (artifact_path, b"damaged LLVM bridge artifact\n", "SHA-256 mismatch"),
+            (artifact_path, None, "artifact"),
+            (metadata_path, b"{", "invalid bridge cache metadata"),
+            (metadata_path, None, "invalid bridge cache metadata"),
+            (metadata_path, json.dumps(metadata | {"key": "0" * 64}).encode(), "cache key"),
+            (metadata_path, json.dumps(metadata | {"schema": "unknown"}).encode(), "schema"),
+            (metadata_path, json.dumps(metadata | {"sha256": "0" * 64}).encode(), "SHA-256 mismatch"),
+        ):
+            with self.subTest(path=path.name, replacement=replacement):
+                original = path.read_bytes()
+                if replacement is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(replacement)
+                self.assert_failed(self.build(), diagnostic)
+                self.assertEqual(self.output.read_bytes(), b"previous output")
+                path.write_bytes(original)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_concurrent_requests_publish_only_one_complete_entry(self):
+        (self.root / "compiler-mode").write_text("wait")
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            first = pool.submit(self.build)
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.root / "compiler-ready").exists():
+                    self.assertLess(time.monotonic(), deadline, "compiler did not start")
+                    time.sleep(0.01)
+                self.assertFalse(self.output.exists())
+                self.assertFalse(any(
+                    path.is_dir() and not path.name.startswith(".") for path in self.cache.iterdir()
+                ))
+                outputs = [self.output.with_name(f"result-{i}.a") for i in range(4)]
+                waiters = [pool.submit(self.build, output=output) for output in outputs]
+            finally:
+                (self.root / "release-compiler").touch()
+            key = self.key(first.result())
+            self.assertEqual([self.key(waiter.result()) for waiter in waiters], [key] * 4)
+
+        self.assertEqual(self.calls(), [self.command[-1]])
+        self.assertEqual([path.name for path in self.cache.iterdir() if path.is_dir()], [key])
+        for output in [self.output, *outputs]:
+            self.assertEqual(output.read_bytes(), ARTIFACT)
+
+
+if __name__ == "__main__":
+    unittest.main()
