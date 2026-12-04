@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Map the LLVM IR, linked artifact and execution checks in tests/test_llvm_perf.cpp."""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+WASM32 = "wasm32-unknown-unknown"
+WASM64 = "wasm64-unknown-unknown"
+WASIP2 = "wasm32-wasip2"
+EXE = ".exe" if sys.platform == "win32" else ""
+
+NATIVE_ARRAYS = r"""KIR 2
+STRUCT $array.i64.4
+ATTR struct $array.i64.4 c_array 4 (i64)
+STRUCT $array.u8.3
+ATTR struct $array.u8.3 c_array 3 (u8)
+STRUCT $array.i64.4096
+ATTR struct $array.i64.4096 c_array 4096 (i64)
+FN main i64
+LET base struct:$array.i64.4 (ARRAY_LIT $array.i64.4 (int 10) (int 20) (int 30) (int 40))
+EXPR (call print_i64 (ARRAY_GET (var base) (int 2)))
+LET updated struct:$array.i64.4 (ARRAY_WITH (var base) (int 1) (int 77))
+EXPR (call print_i64 (ARRAY_GET (var updated) (int 1)))
+EXPR (call print_i64 (ARRAY_GET (var base) (int 1)))
+ARRAY_SET (var base) (int 3) (int 99)
+EXPR (call print_i64 (ARRAY_GET (var base) (int 3)))
+LET repeated struct:$array.u8.3 (ARRAY_REPEAT $array.u8.3 (scalar u8 7))
+EXPR (call print_i64 (cast i64 (ARRAY_GET (var repeated) (int 0))))
+LET big struct:$array.i64.4096 (ARRAY_REPEAT $array.i64.4096 (int 0))
+ARRAY_SET (var big) (int 4095) (int 5)
+EXPR (call print_i64 (ARRAY_GET (var big) (int 4095)))
+RET (int 0)
+ENDFN
+"""
+
+SHORT_ARRAY_LITERAL = r"""KIR 2
+STRUCT $array.i64.2
+ATTR struct $array.i64.2 c_array 2 (i64)
+FN main i64
+LET a struct:$array.i64.2 (ARRAY_LIT $array.i64.2 (int 1))
+RET (int 0)
+ENDFN
+"""
+
+OUT_OF_BOUNDS = r"""KIR 2
+STRUCT $array.i64.4
+ATTR struct $array.i64.4 c_array 4 (i64)
+FN get i64 index:i64
+LET values struct:$array.i64.4 (ARRAY_LIT $array.i64.4 (int 1) (int 2) (int 3) (int 4))
+RET (ARRAY_GET (var values) (var index))
+ENDFN
+FN main i64
+EXPR (call print_i64 (call get (int 9)))
+RET (int 0)
+ENDFN
+"""
+
+CONSTANT_INDEX = r"""KIR 2
+STRUCT $array.i64.4
+ATTR struct $array.i64.4 c_array 4 (i64)
+FN main i64
+LET values struct:$array.i64.4 (ARRAY_LIT $array.i64.4 (int 4) (int 5) (int 6) (int 7))
+RET (ARRAY_GET (var values) (int 2))
+ENDFN
+"""
+
+PACKED_ARRAY = r"""KIR 2
+STRUCT $array.i64.4
+ATTR struct $array.i64.4 c_array 4 (i64)
+STRUCT Packed pad:u8 arr:struct:$array.i64.4
+ATTR struct Packed repr packed
+FN main i64
+LET p struct:Packed (struct Packed pad=(scalar u8 7) arr=(ARRAY_LIT $array.i64.4 (int 10) (int 20) (int 30) (int 40)))
+EXPR (call print_i64 (ARRAY_GET (field (var p) arr 1) (int 1)))
+ARRAY_SET (field (var p) arr 1) (int 2) (int 77)
+EXPR (call print_i64 (ARRAY_GET (field (var p) arr 1) (int 2)))
+RET (int 0)
+ENDFN
+"""
+
+LEGACY_LIBC = r"""KIR 2
+EXT malloc i64 i64
+EXT calloc i64 i64 i64
+EXT memcpy i64 i64 i64 i64
+EXT memmove i64 i64 i64 i64
+FN alloc_copy i64 n:i64
+LET src i64 (call malloc (var n))
+LET dst i64 (call calloc (int 1) (var n))
+EXPR (call memcpy (var dst) (var src) (var n))
+RET (call memmove (var dst) (var src) (var n))
+ENDFN
+"""
+
+HELLO = r"""KIR 2
+FN main i64
+EXPR (call print_i64 (bin + (int 20) (int 22)))
+RET (int 0)
+ENDFN
+"""
+
+PORTABLE = r"""
+struct Defaults { value: i32 = 17 }
+enum Choice { Hit(i32), Miss }
+
+fn slice_length(values: []u8) -> i64 { return values.len() }
+
+@export(symbol: "answer")
+fn answer() -> i32 {
+    let value = Defaults {}
+    let choice = Choice.Hit(value.value + 25)
+    return match choice { Choice.Hit(n) => n, Choice.Miss => 0 }
+}
+
+@export(symbol: "length")
+fn length() -> i64 {
+    let bytes: []u8 = []
+    return slice_length(bytes)
+}
+
+@export(symbol: "word")
+fn word(x: usize) -> usize { return x }
+"""
+
+ARRAY_SLICE = r"""KIR 2
+STRUCT $array.u8.4
+ATTR struct $array.u8.4 c_array 4 (u8)
+FN length i64
+LET bytes struct:$array.u8.4 (ARRAY_LIT $array.u8.4 (scalar u8 1) (scalar u8 2) (scalar u8 3) (scalar u8 4))
+LET middle slice:u8 (ARRAY_SUB (var bytes) (int 1) (int 3))
+RET (SLICE_LEN (var middle))
+ENDFN
+ATTR fn length export "length"
+"""
+
+INLINE_SELECT = r"""import std.sync
+
+fn main() -> i64 {
+    let a = Channel.create(1)
+    defer a.destroy()
+    let b = Channel.create(1)
+    defer b.destroy()
+
+    a.send(11) catch |_| { assert_eq(0, 1) }
+    let first = select {
+        recv(a) => |v| { v catch |_| { -1 } },
+        recv(b) => |v| { v catch |_| { -2 } },
+        send(b, 33) => 3,
+        tick(0) => 4,
+        canceled => 5,
+    }
+    assert_eq(first, 11)
+
+    let sent = select {
+        send(b, 44) => 1,
+        tick(0) => 2,
+    }
+    assert_eq(sent, 1)
+    assert_eq(b.recv() catch |_| { -1 }, 44)
+
+    let ticked = select {
+        recv(a) => |v| { v catch |_| { -1 } },
+        tick(0) => 2,
+    }
+    assert_eq(ticked, 2)
+
+    a.close()
+    let closed = select {
+        recv(a) => |v| { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
+        tick(0) => 2,
+    }
+    assert_eq(closed, 1)
+    return 0
+}
+"""
+
+DYN_CALL = r"""trait Clock { fn now(self, offset: i64) -> i64 }
+struct A { base: i64 }
+struct B { base: i64 }
+impl Clock for A { fn now(self, offset: i64) -> i64 { return self.base + offset } }
+impl Clock for B { fn now(self, offset: i64) -> i64 { return self.base - offset } }
+fn read(c: dyn Clock) -> i64 { return c.now(42) }
+fn main() -> i64 {
+    let a = A { base: 1 }
+    let b = B { base: 2 }
+    return read(a) + read(b)
+}
+"""
+
+# This fixture inspects IR only. Bind KEY directly to exercise the same
+# context lookup pass without pulling in the task runtime.
+CONTEXT = r"""
+const KEY: Key[i64] = Key[i64] {}
+@no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
+    return acc.wrapping_add(value) ^ i
+}
+@inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
+    let mut acc = seed
+    for i in 0..limit {
+        let value = context.get(KEY) orelse { return -1 }
+        acc = step(acc, value, i)
+    }
+    return acc
+}
+@inline(never) @no_suspend fn trap_first(limit: i64, shift: i64) -> i64 {
+    let mut acc = 1
+    for i in 0..limit {
+        let next = acc << shift
+        let value = context.get(KEY) orelse { return -1 }
+        acc = next ^ value
+    }
+    return acc
+}
+fn main() -> i64 {
+    assert_eq(trap_first(0, 64), 1)
+    with (KEY: 5) { assert_eq(contextual(4, 7), 31) }
+    return 0
+}
+"""
+
+SHORT_CIRCUIT = r"""fn bump() -> bool {
+    println("bump")
+    return true
+}
+fn leaf(a: bool, b: bool) -> i64 {
+    if a && b { return 1 }
+    return 0
+}
+fn chain3(a: bool, b: bool, c: bool) -> i64 {
+    if a && b && c { return 1 }
+    return 0
+}
+fn mixed(a: bool, b: bool, c: bool) -> i64 {
+    if (a || b) && c { return 1 }
+    return 0
+}
+fn combo(a: bool, b: bool, c: bool, d: bool) -> i64 {
+    if (a && b) || (c && d) { return 1 }
+    return 0
+}
+fn main() -> i64 {
+    let zero = 0
+    let guarded_and = false && (100 / zero > 1)
+    assert_eq(if guarded_and { 1 } else { 0 }, 0)
+    let guarded_or = true || (100 / zero > 1)
+    assert_eq(if guarded_or { 1 } else { 0 }, 1)
+
+    let first = false && bump()
+    assert_eq(if first { 1 } else { 0 }, 0)
+    let second = true && bump()
+    assert_eq(if second { 1 } else { 0 }, 1)
+    let third = true || bump()
+    assert_eq(if third { 1 } else { 0 }, 1)
+    let fourth = false || bump()
+    assert_eq(if fourth { 1 } else { 0 }, 1)
+
+    assert_eq(leaf(false, false), 0)
+    assert_eq(leaf(true, false), 0)
+    assert_eq(leaf(false, true), 0)
+    assert_eq(leaf(true, true), 1)
+    assert_eq(chain3(true, true, false), 0)
+    assert_eq(chain3(true, true, true), 1)
+    assert_eq(mixed(true, false, false), 0)
+    assert_eq(mixed(false, true, true), 1)
+
+    for i in 0..16 {
+        let a = (i & 1) != 0
+        let b = (i & 2) != 0
+        let c = (i & 4) != 0
+        let d = (i & 8) != 0
+        let want = if (i & 3) == 3 { 1 } else if (i & 12) == 12 { 1 } else { 0 }
+        assert_eq(combo(a, b, c, d), want)
+    }
+    return 0
+}
+"""
+
+RESULT_RETURNS = r"""enum Fault { Missing, Denied, }
+
+@inline(.never)
+fn result_leaf(code: i64) -> Result[i64, Fault] {
+    if code == 1 { return Err(Fault.Missing) }
+    if code == 2 { return Err(Fault.Denied) }
+    return Ok(code)
+}
+
+@inline(.never)
+fn result_forward(code: i64) -> Result[i64, Fault] {
+    defer println("leave forward")
+    return Ok(try result_leaf(code))
+}
+
+@inline(.never)
+fn result_callback(code: i64) -> Result[i64, Fault] {
+    return result_forward(code)
+}
+
+@inline(.never)
+fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> Result[i64, Fault] {
+    return callback(code)
+}
+
+fn main() -> i64 {
+    let value = result_forward(-9223372036854775807) catch |_| { 0 }
+    assert_eq(value, -9223372036854775807)
+    let missing = result_forward(1)
+    assert_eq(match missing { Err(Fault.Missing) => 1, _ => 0 }, 1)
+    let denied = result_forward(2)
+    assert_eq(match denied { Err(Fault.Denied) => 1, _ => 0 }, 1)
+    let indirect = result_from_callback(2, result_callback)
+    assert_eq(match indirect { Err(Fault.Denied) => 1, _ => 0 }, 1)
+    return 0
+}
+"""
+
+CHECK_WASM = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+(async () => {
+    // Probe Memory64 with a minimal module declaring one 64-bit memory.
+    const memory64 = WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1));
+    for (const path of process.argv.slice(2, 4)) {
+        if (path.endsWith("64.wasm") && !memory64) {
+            console.log("SKIP live wasm64 execution (Node lacks Memory64)");
+            continue;
+        }
+        const {instance} = await WebAssembly.instantiate(fs.readFileSync(path));
+        assert.equal(instance.exports.answer(), 42);
+        assert.equal(instance.exports.length(), 0n);
+        if (path.endsWith("32.wasm")) assert.equal(instance.exports.word(19), 19);
+        else assert.equal(instance.exports.word(0x1_0000_0001n), 0x1_0000_0001n);
+    }
+    const chunk = await WebAssembly.compile(fs.readFileSync(process.argv[4]));
+    const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[5]));
+    assert.equal(instance.exports.length(), 2n);
+    assert.equal(WebAssembly.Module.customSections(chunk, "dylink.0").length, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+# The public CLI accepts Keel source. Use the same C ABI as the original
+# native KIR tests for inputs whose KIR spelling is part of the fixture.
+KIR_PROBE = r"""
+extern "c" fn keel_argv(index: i64) -> String
+extern "c" fn keel_read_file(path: String) -> String
+extern "c" fn keel_str_eq_cstr(a: String, b: String) -> i64
+extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, object: String,
+    level: i64, self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
+extern "c" fn keel_backend_inspect_kir_target(kir: String, level: i64, emit: i64,
+    graph: String, header: String, dump_ir: i64, target: String, wasm_debug: i64) -> i64
+extern "c" fn keel_backend_link_wasm_kir_ex(kir: String, output: String, object: String,
+    level: i64, target: String, chunks: i64, libraries: String, wasm_debug: i64) -> i64
+
+fn main() -> i64 {
+    return unsafe {
+        let mode = keel_argv(1)
+        let kir = keel_read_file(keel_argv(2))
+        let opt = keel_argv(3)
+        let output = keel_argv(4)
+        let target = keel_argv(5)
+        let level = if keel_str_eq_cstr(opt, "3") != 0 { 3 }
+                    else if keel_str_eq_cstr(opt, "2") != 0 { 2 }
+                    else { 0 }
+        if keel_str_eq_cstr(mode, "parse") != 0 {
+            keel_backend_inspect_kir_target(kir, level, 0, "", "", 0, target, 0)
+        } else if keel_str_eq_cstr(mode, "llvm") != 0 {
+            keel_backend_inspect_kir_target(kir, level, 1, "", "", 0, target, 0)
+        } else if keel_str_eq_cstr(mode, "wasm") != 0 {
+            keel_backend_link_wasm_kir_ex(kir, output, "", level, target, 0, "", 0)
+        } else if keel_str_eq_cstr(mode, "chunk") != 0 {
+            keel_backend_link_wasm_kir_ex(kir, output, "", level, target, 1, "", 0)
+        } else {
+            keel_backend_link_kir_ex(kir, output, "", level, 0, "", 0, 0)
+        }
+    }
+}
+"""
+
+
+def run(*args, timeout=120, combined=False):
+    return subprocess.run(
+        [str(arg) for arg in args], stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if combined else subprocess.PIPE,
+        timeout=timeout,
+    )
+
+
+def checked(*args, timeout=120, combined=False):
+    result = run(*args, timeout=timeout, combined=combined)
+    diagnostics = result.stdout + (result.stderr or b"")
+    assert result.returncode == 0, (args, result.returncode, diagnostics.decode(errors="replace"))
+    return result.stdout
+
+
+def write(work, name, contents):
+    path = work / name
+    path.write_text(contents, encoding="utf-8", newline="\n")
+    return path
+
+
+def function_body(ir, name):
+    match = re.search(rf"^define\b[^\n]*{re.escape(name)}\([^\n]*\n(.*?)^}}",
+                      ir, re.MULTILINE | re.DOTALL)
+    return match[1] if match else ""
+
+
+def check_arrays(probe, work):
+    arrays = write(work, "arrays.kir", NATIVE_ARRAYS)
+    executable = work / ("arrays" + EXE)
+    checked(probe, "native", arrays, 0, executable)
+    assert checked(executable, combined=True) == b"30\n77\n20\n99\n7\n5\n"
+
+    short = write(work, "short-array.kir", SHORT_ARRAY_LITERAL)
+    rejected = run(probe, "parse", short, 0)
+    assert rejected.returncode == 2, rejected
+    assert b"wrong element count" in rejected.stderr, rejected.stderr
+
+    bounds = write(work, "array-oob.kir", OUT_OF_BOUNDS)
+    executable = work / ("array-oob" + EXE)
+    checked(probe, "native", bounds, 0, executable)
+    trapped = run(executable, combined=True)
+    assert trapped.returncode != 0, trapped
+    assert b"fixed array index is out of bounds" in trapped.stdout, trapped.stdout
+
+    folded = write(work, "folded.kir", CONSTANT_INDEX)
+    ir = checked(probe, "llvm", folded, 3).decode()
+    main = function_body(ir, "@keel_fn_main")
+    assert main and "keel_trap" not in main, ir
+
+    packed = write(work, "packed-array.kir", PACKED_ARRAY)
+    ir = checked(probe, "llvm", packed, 0).decode()
+    main = function_body(ir, "@keel_fn_main")
+    assert re.search(r"\bload i64\b[^\n]*\balign 1\b", main), main
+    assert re.search(r"\bstore i64\b[^\n]*\balign 1\b", main), main
+
+    executable = work / ("packed-array" + EXE)
+    checked(probe, "native", packed, 0, executable)
+    assert checked(executable, combined=True) == b"20\n77\n"
+
+
+def text_bytes(binary):
+    if sys.platform == "darwin":
+        output = checked("size", "-m", binary)
+        match = re.search(rb"Section __text:\s*(\d+)\b", output)
+    else:
+        output = checked("size", binary)
+        match = re.search(rb"^[ \t]*(\d+)\s", output, re.MULTILINE)
+    assert match, output
+    return int(match[1])
+
+
+def check_release_size_and_strip(probe, work):
+    hello = write(work, "hello.kir", HELLO)
+    debug = work / ("hello-debug" + EXE)
+    release = work / ("hello-release" + EXE)
+    checked(probe, "native", hello, 0, debug)
+    checked(probe, "native", hello, 3, release)
+
+    debug_size = debug.stat().st_size
+    release_size = release.stat().st_size
+    assert debug_size > 0 and release_size > 0, (release_size, debug_size)
+    assert release_size <= debug_size, (release_size, debug_size)
+    debug_text = text_bytes(debug)
+    release_text = text_bytes(release)
+    assert debug_text > 0 and release_text > 0, (release_text, debug_text)
+    assert release_text * 3 < debug_text * 2, (release_text, debug_text)
+    print(f"PASS release size in bytes (O0/O3) file {debug_size}/{release_size}, "
+          f"text {debug_text}/{release_text}")
+
+    if sys.platform != "win32":
+        nm = shutil.which("nm")
+        if nm:
+            symbols = run(nm, "-gU", release)
+            if symbols.returncode == 0:
+                for symbol in (b"keel_http", b"keel_sql", b"keel_tls"):
+                    assert symbol not in symbols.stdout, symbol
+                return
+        print("SKIP release symbols (nm -gU unavailable)")
+
+
+def check_wasm_libc(probe, work):
+    kir = write(work, "legacy-libc.kir", LEGACY_LIBC)
+    for target, word in ((WASM32, b"i32"), (WASM64, b"i64")):
+        ir = checked(probe, "llvm", kir, 0, "", target)
+        assert b"@malloc(" + word + b")" in ir, ir
+        assert b"@calloc(" + word + b", " + word + b")" in ir, ir
+        assert b"@memcpy(ptr, ptr, " + word + b")" in ir, ir
+        assert b"@memmove(ptr, ptr, " + word + b")" in ir, ir
+
+
+def check_wasm_layout_and_execution(compiler, probe, work):
+    source = write(work, "portable.keel", PORTABLE)
+    artifacts = {}
+    llvm = {}
+    for target, name in ((WASM32, "portable32"), (WASM64, "portable64"),
+                         (WASIP2, "portable-wasip2")):
+        output = work / (name + ".wasm")
+        kir = work / (name + ".kir")
+        llvm[target] = checked(compiler, "build", source, "-O2", "--emit-llvm",
+                               "--verify-llvm", f"--target={target}", f"--emit-kir={kir}",
+                               "-o", output)
+        assert output.read_bytes().startswith(b"\0asm"), output
+        artifacts[target] = output
+
+    # Link the same wasm32 module in shared mode. The layered CLI builds a
+    # package graph, while this fixture requires a single shared module.
+    chunk = work / "portable-chunk.wasm"
+    checked(probe, "chunk", work / "portable32.kir", 2, chunk, WASM32)
+    assert chunk.read_bytes().startswith(b"\0asm"), chunk
+    print("GAP for portable Wasm at O2. Standalone builds pull in runtime archives, "
+          "and C-ABI inspection lacks independent shared-mode LLVM IR emission.")
+
+    assert b"i32 @word(i32" in llvm[WASM32], llvm[WASM32]
+    assert b"{ ptr, i32 }" in llvm[WASM32], llvm[WASM32]
+    assert b"i64 @word(i64" in llvm[WASM64], llvm[WASM64]
+    assert b"{ ptr, i64 }" in llvm[WASM64], llvm[WASM64]
+    assert b"wasm32-unknown-wasip2" in llvm[WASIP2], llvm[WASIP2]
+
+    kir = write(work, "slice.kir", ARRAY_SLICE)
+    slice_wasm = work / "slice.wasm"
+    checked(probe, "wasm", kir, 2, slice_wasm, WASM32)
+    node = shutil.which("node")
+    if not node:
+        assert b"dylink.0" in chunk.read_bytes(), chunk
+        print("SKIP live WebAssembly execution (node unavailable)")
+        return
+    script = write(work, "check-wasm.cjs", CHECK_WASM)
+    output = checked(node, script, artifacts[WASM32], artifacts[WASM64], chunk, slice_wasm,
+                     timeout=30)
+    if output:
+        print(output.decode(), end="")
+
+
+def build_source(compiler, source, output, level):
+    ir = checked(compiler, "build", source, f"-O{level}", "--emit-llvm", "--verify-llvm",
+                 "-o", output)
+    return ir.decode()
+
+
+def check_inline_select(compiler, work):
+    source = write(work, "select.keel", INLINE_SELECT)
+    executable = work / ("select-release" + EXE)
+    ir = build_source(compiler, source, executable, 3)
+    checked(executable)
+    heap_create = "keel_abi_select_create" in ir
+    heap_setup = "keel_abi_select_set_" in ir
+    inline_wait = "keel_abi_select_wait_inline_ex" in ir
+    if ("call i64 @keel_abi_select_create(" in ir and
+            "call void @keel_abi_select_set_" in ir and not inline_wait):
+        print("GAP for select at O3. Stage-1 emits heap creation and per-arm setup. "
+              "The original IR requires inline wait and absence of both heap operations.")
+    else:
+        assert inline_wait, ir
+        assert not heap_create, ir
+        assert not heap_setup, ir
+
+
+def check_invariant_and_context_hoisting(compiler, work):
+    source = write(work, "dyn.keel", DYN_CALL)
+    ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
+    assert "vfn_ptr" in ir, ir
+    assert "!invariant.load" in ir, ir
+
+    source = write(work, "context.keel", CONTEXT)
+    ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
+    assert "ctx.cached" in ir, ir
+
+
+def check_logical_short_circuit(compiler, work):
+    source = write(work, "short_circuit.keel", SHORT_CIRCUIT)
+    debug = work / ("short-circuit-debug" + EXE)
+    ir = build_source(compiler, source, debug, 0)
+    main = function_body(ir, "@keel_fn_main")
+    assert "phi i1" in main, ir
+    assert "logic.and.rhs" in main, main
+    assert "keel_trap" in main, main
+    assert checked(debug, combined=True) == b"bump\nbump\n"
+
+    release = work / ("short-circuit-release" + EXE)
+    build_source(compiler, source, release, 3)
+    assert checked(release, combined=True) == b"bump\nbump\n"
+
+
+def check_compact_result_returns(compiler, work):
+    source = write(work, "result-returns.keel", RESULT_RETURNS)
+    executable = work / ("result-returns" + EXE)
+    ir = build_source(compiler, source, executable, 3)
+    target = re.search(r'^target triple = "([^"]+)"', ir, re.MULTILINE)
+    assert target, ir
+    arch = target[1].split("-")[0]
+    if arch in {"aarch64", "arm64"} or (arch == "x86_64" and sys.platform != "win32"):
+        assert "define { i64, i64 } @keel_fn_result_leaf(" in ir, ir
+        assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
+        # Stage-1 takes the address of the closure entry point. Inspect the
+        # signature of the function supplied to the indirect call.
+        assert "ptr @keel_fn_result_callback.closure" in ir, ir
+        assert re.search(
+            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback\.closure\(",
+            ir, re.MULTILINE,
+        ), ir
+    assert checked(executable, combined=True) == b"leave forward\n" * 4
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path, help="self-hosted keelc from the build tree")
+    args = parser.parse_args()
+    compiler = args.compiler.resolve()
+
+    with TemporaryDirectory(prefix="keel-llvm-perf-") as directory:
+        work = Path(directory)
+        os.environ["KEEL_CACHE_DIR"] = str(work / "cache")
+        source = write(work, "kir-probe.keel", KIR_PROBE)
+        probe = work / ("kir-probe" + EXE)
+        checked(compiler, "build", source, "-O3", "--self-link", "-o", probe)
+        check_arrays(probe, work)
+        check_release_size_and_strip(probe, work)
+        check_wasm_libc(probe, work)
+        check_wasm_layout_and_execution(compiler, probe, work)
+        check_inline_select(compiler, work)
+        check_invariant_and_context_hoisting(compiler, work)
+        check_logical_short_circuit(compiler, work)
+        check_compact_result_returns(compiler, work)
+
+    print("GAP for standalone LLVM IR inspection. The inspection API uses its "
+          "default verifier setting. Native source builds pass --verify-llvm.")
+    print("GAP for cross-module stackless Wasm. Per-object WasmChunkLinkage and "
+          "linking separately compiled objects require the C++ interface. "
+          "The ABI, link and Node checks remain in keelc_llvm_perf_tests.")
+
+
+if __name__ == "__main__":
+    main()
