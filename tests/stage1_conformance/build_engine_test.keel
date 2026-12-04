@@ -1,0 +1,60 @@
+package keelc_stage1
+// Copy beside stage1/build_*.keel in a private source directory, then run
+// `keelc run build_engine_test.keel` with the self-hosted compiler.
+import build_dag
+import build_cas
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
+extern "c" fn keel_make_temp_dir(prefix: String) -> String
+extern "c" fn keel_remove_dir(path: String) -> i64
+fn engine_test_ok[T](result: Result[T, String]) -> T {
+    return match result { Ok(value) => value, Err(error) => { assert_msg(false, error); engine_test_ok(result) } }
+}
+fn engine_test_bytes(text: String) -> Bytes {
+    let bytes = Bytes.create() catch |_| { assert_msg(false, "allocation failed"); return engine_test_bytes(text) }
+    bytes.append_str(text) catch |_| { assert_msg(false, "allocation failed") }
+    return bytes
+}
+fn test_engine_cache_query(cache: BuildCas) {
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy()
+    assert_msg(!engine_test_ok(build_cache_lookup(cache, "query", upstreams)).is_some(), "cold query")
+    let calls = Vec[i64].new(); defer calls.destroy(); calls.push(0)
+    let execute: fn() -> Result[BuildActionOutput, String] = || {
+        calls.set(0, calls.index_get(0) + 1)
+        return Ok(BuildActionOutput { bytes: engine_test_bytes("query output"), used: Vec[BuildUsedSymbols].new() })
+    }
+    let first = engine_test_ok(build_cached_action(cache, "query", upstreams, execute)); first.bytes.destroy()
+    let hit = engine_test_ok(build_cache_lookup(cache, "query", upstreams)) orelse { assert_msg(false, "warm query"); return }
+    assert_msg(hit.hit && hit.cutoff == 0, "exact query"); hit.bytes.destroy(); assert_eq(calls.index_get(0), 1)
+    let changed = engine_test_ok(build_cache_lookup(cache, "changed", upstreams)); assert_msg(!changed.is_some(), "input invalidation")
+    let symbols = Vec[BuildSymbol].new(); defer symbols.destroy()
+    symbols.push(build_symbol(0, "answer", "fn answer() -> i64", false, false, ""))
+    let previous = engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v1")))
+    upstreams.push(previous)
+    let compile: fn() -> Result[BuildActionOutput, String] = || {
+        let used = Vec[BuildUsedSymbols].new()
+        used.push(BuildUsedSymbols { pkg: "lib", referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() })
+        return Ok(BuildActionOutput { bytes: engine_test_bytes("consumer"), used: used })
+    }
+    let consumer = engine_test_ok(build_cached_action(cache, "cutoff-query", upstreams, compile)); consumer.bytes.destroy()
+    upstreams.set(0, engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v2"))))
+    let exact_path = build_cache_path("ac", build_action_key("cutoff-query", upstreams))
+    assert_msg(!cache.fs.is_file(exact_path), "no promoted record")
+    let early = engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)) orelse { assert_msg(false, "semantic query"); return }
+    assert_eq(early.cutoff, 1); early.bytes.destroy()
+    assert_msg(!cache.fs.is_file(exact_path), "query must not publish")
+    engine_test_ok(cache.fs.write_all(build_cas_path(consumer.digest), "corrupt"))
+    assert_msg(!engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)).is_some(), "corrupt blob is a miss")
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(33554432); defer arena.destroy()
+    with (mem: arena) {
+        let root = unsafe { keel_make_temp_dir("stage1-build-engine-") }; assert_msg(root != "", "temporary cache")
+        defer { let _removed = unsafe { keel_remove_dir(root) } }
+        let cache = engine_test_ok(build_cas_open(root)); defer build_cas_close(cache)
+        test_engine_cache_query(cache)
+    }
+    println("build engine conformance PASS")
+    return 0
+}
