@@ -499,7 +499,41 @@ static void create_scratch(void) {
     }
 }
 
-static bool openssl_exit_code(const char* const argv[], int64_t* exit_code) {
+typedef struct {
+    int source_line;
+    int line;
+    const char* condition;
+    int call_line;
+    int64_t value;
+} exchange_failure_t;
+
+#define EXCHANGE_CHECK(failure, source, condition) \
+    do { \
+        if (!(condition)) { \
+            (failure) = (exchange_failure_t){source, __LINE__, #condition, 0, 0}; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+#define EXCHANGE_FIXTURE(failure, source, call, value, valid, description) \
+    do { \
+        if (!(valid)) { \
+            (failure) = (exchange_failure_t){source, __LINE__, description, call, value}; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+static void report_exchange_failure(const exchange_failure_t* failure) {
+    if (!failure->condition) return;
+    if (failure->call_line) {
+        fprintf(stderr, "Fixture call at C++:%d returned %" PRId64 "\n",
+                failure->call_line, failure->value);
+    }
+    report_failure(failure->source_line, failure->line, failure->condition);
+}
+
+static bool openssl_exit_code(const char* const argv[], int64_t* exit_code,
+                              exchange_failure_t* failure) {
     keel_process_output_t output = {0};
     /* This subprocess timeout is relative and separate from the handshake deadline. */
     if (keel_process_run(argv, 128 * 1024, UINT64_C(12000000000), NULL, &output) != 0) {
@@ -507,27 +541,33 @@ static bool openssl_exit_code(const char* const argv[], int64_t* exit_code) {
     }
 
     FILE* log = fopen(fixture[OPENSSL_LOG], "ab");
-    CHECK(0, log != NULL);
+    EXCHANGE_CHECK(*failure, 0, log != NULL);
     const keel_process_bytes_t* streams[] = {&output.stdout_bytes, &output.stderr_bytes};
     for (size_t i = 0; i < ARRAY_COUNT(streams); ++i) {
         if (streams[i]->len != 0) {
-            CHECK(0, fwrite(streams[i]->data, 1, streams[i]->len, log) == streams[i]->len);
+            EXCHANGE_CHECK(*failure, 0, fwrite(streams[i]->data, 1, streams[i]->len, log) == streams[i]->len);
         }
     }
-    CHECK(0, fclose(log) == 0);
+    const int close_status = fclose(log);
+    log = NULL;
+    EXCHANGE_CHECK(*failure, 0, close_status == 0);
 
-    const bool timed_out = output.timed_out;
-    const int32_t signal_num = output.signal_num;
+    EXCHANGE_CHECK(*failure, 367, !output.timed_out);
+    EXCHANGE_CHECK(*failure, 368, output.signal_num == 0);
     *exit_code = output.exit_code;
+
+cleanup:
+    if (log) (void)fclose(log);
     keel_process_output_destroy(&output);
-    CHECK(367, !timed_out);
-    CHECK(368, signal_num == 0);
-    return true;
+    return failure->condition == NULL;
 }
 
 static bool openssl_call(const char* const argv[]) {
+    exchange_failure_t failure = {0};
     int64_t exit_code;
-    return openssl_exit_code(argv, &exit_code) && exit_code == 0;
+    const bool ran = openssl_exit_code(argv, &exit_code, &failure);
+    if (failure.condition) fail(failure.source_line, failure.line, failure.condition);
+    return ran && exit_code == 0;
 }
 
 static const char* openssl_cli(void) {
@@ -645,39 +685,6 @@ static bool read_tls(int64_t stream, char* bytes, size_t size, uint64_t until) {
 enum { TRANSFER_SIZE = 8192 * sizeof(payload) };
 
 typedef struct {
-    int source_line;
-    int line;
-    const char* condition;
-    int call_line;
-    int64_t value;
-} exchange_failure_t;
-
-#define EXCHANGE_CHECK(failure, source, condition) \
-    do { \
-        if (!(condition)) { \
-            (failure) = (exchange_failure_t){source, __LINE__, #condition, 0, 0}; \
-            goto cleanup; \
-        } \
-    } while (0)
-
-#define EXCHANGE_FIXTURE(failure, source, call, value, valid, description) \
-    do { \
-        if (!(valid)) { \
-            (failure) = (exchange_failure_t){source, __LINE__, description, call, value}; \
-            goto cleanup; \
-        } \
-    } while (0)
-
-static void report_exchange_failure(const exchange_failure_t* failure) {
-    if (!failure->condition) return;
-    if (failure->call_line) {
-        fprintf(stderr, "Fixture call at C++:%d returned %" PRId64 "\n",
-                failure->call_line, failure->value);
-    }
-    report_failure(failure->source_line, failure->line, failure->condition);
-}
-
-typedef struct {
     int64_t listener;
     uint64_t until;
     const char* transfer;
@@ -753,9 +760,6 @@ cleanup:
         exit(EXIT_FAILURE);
     }
 }
-
-#undef EXCHANGE_FIXTURE
-#undef EXCHANGE_CHECK
 
 static void require_peer_cn(int64_t handle, const char* expected) {
     const size_t length = strlen(expected);
@@ -867,29 +871,44 @@ typedef struct {
     int64_t listener;
     uint64_t until;
     bool require_tls13;
+    exchange_failure_t server_failure;
 } tls12_case_t;
 
 static void serve_tls12_client(void* arg) {
-    const tls12_case_t* test = arg;
-    CHECK(623, keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)test->listener,
-                                    KEEL_REACTOR_READ, NULL, test->until) == KEEL_IO_OK);
-    const int64_t peer = SOCKET_AT(626, keel_tcp_accept(test->listener));
+    tls12_case_t* test = arg;
+    int64_t peer = -1;
+    int64_t stream = 0;
+    EXCHANGE_CHECK(test->server_failure, 623,
+                   keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)test->listener,
+                                        KEEL_REACTOR_READ, NULL, test->until) == KEEL_IO_OK);
+    peer = keel_tcp_accept(test->listener);
+    EXCHANGE_FIXTURE(test->server_failure, 53, 626, peer, peer >= 0, "open socket");
     const int64_t result = test->require_tls13
         ? keel_tls_accept_fd_ex(peer, fixture[LEAF], fixture[LEAF_KEY], NULL,
                                KEEL_TLS_VERSION_1_3, test->until)
         : keel_tls_accept_fd(peer, fixture[LEAF], fixture[LEAF_KEY], test->until);
     if (test->require_tls13 && result <= 0) {
-        CHECK(632, result == KEEL_TLS_HANDSHAKE_FAILED);
-        keel_tcp_close(peer);
-        return;
+        EXCHANGE_CHECK(test->server_failure, 632, result == KEEL_TLS_HANDSHAKE_FAILED);
+        goto cleanup;
     }
 
-    const int64_t stream = TLS_AT(635, result);
-    CHECK(636, !test->require_tls13);
+    EXCHANGE_FIXTURE(test->server_failure, 73, 635, result, result > 0, "TLS handshake");
+    stream = result;
+    peer = -1;
+    EXCHANGE_CHECK(test->server_failure, 636, !test->require_tls13);
     const char greeting[] = "legacy TLS 1.2\n";
-    CHECK(465, write_tls(stream, greeting, sizeof(greeting) - 1, test->until));
-    CHECK(638, keel_tls_close(stream, test->until) == KEEL_TLS_OK);
+    EXCHANGE_CHECK(test->server_failure, 465, write_tls(stream, greeting, sizeof(greeting) - 1, test->until));
+    const int32_t close_status = keel_tls_close(stream, test->until);
+    stream = 0;
+    EXCHANGE_CHECK(test->server_failure, 638, close_status == KEEL_TLS_OK);
+
+cleanup:
+    if (stream > 0) (void)keel_tls_close(stream, 1);
+    if (peer >= 0) keel_tcp_close(peer);
 }
+
+#undef EXCHANGE_FIXTURE
+#undef EXCHANGE_CHECK
 
 static void test_tls12_client(const char* openssl, bool require_tls13) {
     const int64_t listener = SOCKET_AT(617, keel_tcp_listen_addr("127.0.0.1", 0));
@@ -897,18 +916,24 @@ static void test_tls12_client(const char* openssl, bool require_tls13) {
     const int length = snprintf(address, sizeof(address), "127.0.0.1:%" PRId64,
                                 keel_net_local_port(listener));
     CHECK(0, length > 0 && (size_t)length < sizeof(address));
-    tls12_case_t test = {listener, deadline(), require_tls13};
+    tls12_case_t test = {listener, deadline(), require_tls13, {0}};
     const keel_os_thread_t server = start_thread(serve_tls12_client, &test);
 
     const char* argv[] = {
         openssl, "s_client", "-connect", address, "-tls1_2", "-ign_eof",
         "-CAfile", fixture[CA], "-verify_return_error", NULL,
     };
+    exchange_failure_t process_failure = {0};
     int64_t exit_code = 0;
-    const bool ran = openssl_exit_code(argv, &exit_code);
+    const bool ran = openssl_exit_code(argv, &exit_code, &process_failure);
     keel_os_thread_join(server);
-    CHECK(647, ran && (exit_code == 0) == !require_tls13);
     keel_tcp_close(listener);
+    if (test.server_failure.condition || process_failure.condition) {
+        report_exchange_failure(&test.server_failure);
+        report_exchange_failure(&process_failure);
+        exit(EXIT_FAILURE);
+    }
+    CHECK(647, ran && (exit_code == 0) == !require_tls13);
 }
 
 static void test_tls_timeout(void) {
