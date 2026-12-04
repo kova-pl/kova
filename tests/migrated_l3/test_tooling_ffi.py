@@ -67,11 +67,11 @@ class ToolingFFI(unittest.TestCase):
         path.write_text(content, encoding="utf-8", newline="\n")
         return path
 
-    def invoke(self, *args, status=0, cwd=None, input=None, compiler=None):
+    def invoke(self, *args, status=0, cwd=None, input=None, compiler=None, env=None):
         result = subprocess.run(
             [compiler or self.compiler, *args], input=input, capture_output=True,
             encoding=None if isinstance(input, bytes) else "utf-8",
-            cwd=cwd or self.root, timeout=60,
+            cwd=cwd or self.root, env=env, timeout=60,
         )
         details = (result.args, result.stdout, result.stderr)
         if status is None:
@@ -82,6 +82,11 @@ class ToolingFFI(unittest.TestCase):
 
     def check(self, *args, **kwargs):
         return self.invoke(*args, **kwargs).stdout
+
+    def require_bootstrap(self):
+        if self.bootstrap is None:
+            self.skipTest("keelc-bootstrap is unavailable; pass --bootstrap to supply it")
+        return self.bootstrap
 
     def test_public_cli_tools(self):
         self.assertIn("keelc 0.2.0 (stage1 self-hosted)", self.check("--version"))
@@ -337,6 +342,38 @@ int main(int argc, char **argv) {
             with self.subTest(name=name):
                 source = self.write(name + ".keel", program)
                 self.assertIn(code, self.invoke("check", source, status=1).stderr)
+
+    def test_native_libc_pointers(self):
+        # Keep the allocation live through -O3 so the native run must link both libc calls.
+        source = self.write("native-libc.keel", """extern "c" fn strchr(s: String, byte: i32) -> *u8
+extern "c" fn malloc(size: usize) -> *mut i64
+extern "c" fn free(ptr: *mut void)
+@inline(.never) fn increment(memory: *mut i64) -> i64 {
+    unsafe {
+        *memory += 2
+        return *memory
+    }
+}
+fn main() -> i64 {
+    unsafe {
+        let byte = strchr("foo", 102)
+        let memory = malloc(8)
+        *memory = 40
+        let value = increment(memory)
+        free(memory as *mut void)
+        let missing = Some(strchr("foo", 122))
+        let tagged = match missing { .Some(_) => true, .None => false }
+        let expected: u8 = 102
+        if *byte == expected && value == 42 && tagged { 0 } else { 1 }
+    }
+}
+""")
+        for optimization in ("-O0", "-O3"):
+            with self.subTest(optimization=optimization):
+                ir = self.check("check", source, "--emit-llvm", optimization)
+                for symbol in ("malloc", "free"):
+                    self.assertRegex(ir, rf"\bcall\b[^\n]*@{symbol}\(")
+                self.check("run", source, optimization)
 
     def test_native_pointer_ownership(self):
         fixture = self.write("native-pointer.c", """#include <stdbool.h>
@@ -659,8 +696,8 @@ float next(const Foo *foo);
         self.assertIn("bad.h:1:", self.invoke("bindgen", invalid, "-o", bindings, status=None).stderr)
         self.assertEqual(bindings.read_text(encoding="utf-8"), self.check("bindgen", header))
 
-    def semantic_tooling_source(self):
-        return self.write("tooling.keel", r'''//! Public API for "tooling".
+    def semantic_tooling_source(self, *, stage0=False):
+        program = r'''//! Public API for "tooling".
 //! Second paragraph.
 package tooling
 /// Request identifier.
@@ -686,7 +723,13 @@ fn private_check() -> i64 {
     legacy(7);
     unchanged + changed
 }
-''')
+'''
+        if stage0:
+            program = program.replace(
+                "    let _ignored = 9\n",
+                '    @allow(unused_variables, reason: "demo only") let ignored = 9\n',
+            )
+        return self.write("tooling.keel", program)
 
     def test_semantic_docs(self):
         source = self.semantic_tooling_source()
@@ -750,12 +793,11 @@ fn blank_reason() {
         ), errors)
 
     def test_stage0_shared_library(self):
-        if self.bootstrap is None:
-            self.skipTest("keelc-bootstrap is unavailable; pass --bootstrap to supply it")
+        bootstrap = self.require_bootstrap()
         library = self.root / shared_library_name("keel_demo_stage0")
         header = self.root / "keel_demo_stage0.h"
         self.check("build", "--shared", FIXTURES / "c_abi_shared_lib.keel",
-                   "-o", library, "--emit-c-header", header, compiler=self.bootstrap)
+                   "-o", library, "--emit-c-header", header, compiler=bootstrap)
         self.assertTrue(library.is_file(), library)
         self.assertTrue(header.is_file(), header)
         self.assertIn("int64_t keel_fib_runtime(int64_t n);", header.read_text(encoding="utf-8"))
@@ -776,25 +818,74 @@ fn blank_reason() {
         in snapshot keys, and cancellation without publication.
         """
 
-    @unittest.skip("Stage-1 emit-header includes the unused imported C record")
     def test_c_header_omits_unused_imported_record(self):
+        bootstrap = self.require_bootstrap()
         self.write("c_dependency.keel", "@repr(.c) pub struct DependencyOnly { value: u64 }\n")
         source = self.write("unqualified.keel", "import c_dependency\n@repr(.c) pub struct Local { n: u64 }\n")
         header = self.root / "unqualified.h"
-        self.check("emit-header", source, "-o", header)
-        self.assertNotIn("DependencyOnly", header.read_text(encoding="utf-8"))
+        self.check("emit-header", source, "-o", header, compiler=bootstrap)
+        declarations = header.read_text(encoding="utf-8")
+        self.assertIn("struct Local {", declarations)
+        self.assertNotIn("DependencyOnly", declarations)
 
-    @unittest.skip("The public doc command renders private fields of public structs")
     def test_public_docs_omit_private_struct_fields(self):
-        self.assertNotIn("hidden", self.check("doc", self.semantic_tooling_source()))
+        bootstrap = self.require_bootstrap()
+        # The legacy doc command also consults KEELC for semantic analysis.
+        docs = self.check("doc", self.semantic_tooling_source(stage0=True), compiler=bootstrap,
+                          env={**os.environ, "KEELC": str(bootstrap)})
+        self.assertIn("## Item", docs)
+        self.assertIn("| `count` | `i64` |", docs)
+        self.assertNotIn("hidden", docs)
+        self.assertNotIn("private_check", docs)
 
-    @unittest.skip("Stage-1 policy annotations reject the local lint rules unused_variables and unused_mut")
     def test_lint_policy_on_local_rules(self):
-        """Stage-0 suppression, deny, forbid, and reason validation on local lint rules."""
+        bootstrap = self.require_bootstrap()
+        source = self.semantic_tooling_source(stage0=True)
+        lint = self.check("lint", source, "--format=json", compiler=bootstrap)
+        for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
+            self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
 
-    @unittest.skip("Public inspect emits a semantic snapshot without the Stage-0 inspect envelope")
+        strict = self.write("strict.keel", """@forbid(unused_mut)
+@deny(unused_variables)
+package strict
+fn check() -> i64 {
+    @allow(unnecessary_mut, reason: "attempted override")
+    let mut unchanged = 1
+    let unused = 2
+    @allow(unused_variables) let another = 3
+    unchanged
+}
+""")
+        denied = self.check("lint", strict, "--format=json", status=1, compiler=bootstrap)
+        self.assertEqual(denied.count('"code":"E0809"'), 2, denied)
+        self.assertIn("E0806", denied)
+        self.assertIn("E0805", denied)
+
     def test_stage0_inspect_envelope(self):
-        """Legacy inspect kind and snapshot ID, and the separate context-key inventory."""
+        bootstrap = self.require_bootstrap()
+        source = self.semantic_tooling_source(stage0=True)
+        inspected = self.check("inspect", source, compiler=bootstrap)
+        self.assertEqual(self.check("inspect", source, compiler=bootstrap), inspected)
+        envelope = json.loads(inspected)
+        self.assertEqual(envelope["kind"], "inspect")
+        self.assertIsInstance(envelope["snapshot_id"], str)
+        self.assertTrue(envelope["snapshot_id"])
+        payload = envelope["payload"]
+        self.assertEqual(payload["package"], "tooling")
+        symbols = {symbol["name"]: symbol for symbol in payload["symbols"]}
+        self.assertIs(symbols["private_check"]["public"], False)
+        self.assertEqual(symbols["legacy"]["type"], "fn(i64) -> i64")
+        self.assertIn("tooling.REQUEST", [key["name"] for key in payload["context_keys"]])
+
+        dependency = self.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n")
+        consumer = self.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n")
+        output = self.check("inspect", consumer, status=1, compiler=bootstrap)
+        errors = json.loads(output)["payload"]["diagnostics"]
+        self.assertTrue(any(
+            d["code"] == "E0201" and Path(d["file"]) == dependency
+            and (d["line"], d["col"]) == (3, 22)
+            for d in errors
+        ), errors)
 
 
 if __name__ == "__main__":
@@ -807,6 +898,6 @@ if __name__ == "__main__":
     bootstrap = options.bootstrap or options.compiler.with_name(bootstrap_name)
     if bootstrap.is_file() and os.access(bootstrap, os.X_OK):
         ToolingFFI.bootstrap = bootstrap.resolve()
-    elif options.bootstrap is not None:
+    elif options.bootstrap is not None and bootstrap.exists():
         parser.error(f"bootstrap is not an executable file: {bootstrap}")
     unittest.main(argv=[sys.argv[0], "-v", *unittest_args])
