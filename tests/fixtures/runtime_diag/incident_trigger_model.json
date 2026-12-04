@@ -1,0 +1,131 @@
+{
+  "schema": "kov.incident-trigger-fixture-suite.v1",
+  "issue": "KOV-391",
+  "module": "stage1/diagnostics/incident_trigger_model.keel",
+  "scenarios": [
+    {
+      "id": "S01_happy_ready_export",
+      "description": "完整前后窗口命中、封包为 ready 并完成单次导出且释放引用",
+      "actions": [
+        { "op": "seed_event", "timestamp_ns": 600000000, "event_id": 1, "producer_id": 1, "seq_first": 1, "seq_last": 1, "base_bytes": 128, "detail_bytes": 256 },
+        { "op": "seed_event", "timestamp_ns": 950000000, "event_id": 2, "producer_id": 1, "seq_first": 2, "seq_last": 2, "base_bytes": 128, "detail_bytes": 256 },
+        { "op": "retained_floor", "timestamp_ns": 500000000 },
+        { "op": "arm", "fingerprint": 1001 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 10, "producer_id": 1, "seq_first": 10, "seq_last": 10, "fingerprint": 1001, "matched": true, "is_fatal": false, "pre_ns": 500000000, "post_ns": 200000000, "base_bytes": 128, "detail_bytes": 256, "initial_hits": 1 },
+        { "op": "post_event", "timestamp_ns": 1100000000, "session_id": 1, "session_epoch": 100, "event_id": 11, "producer_id": 1, "seq_first": 11, "seq_last": 11, "base_bytes": 128, "detail_bytes": 128 },
+        { "op": "tick", "timestamp_ns": 1200000000 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 },
+        { "op": "export_result", "session_id": 1, "session_epoch": 100, "success": true }
+      ],
+      "expected": {
+        "session_state": "ready",
+        "export_state": "exported",
+        "degraded_mask": 0,
+        "hit_count": 1,
+        "held_refs_total": 0
+      }
+    },
+    {
+      "id": "S02_same_timestamp_burst_coalesce",
+      "description": "同一虚拟时刻突发重复指纹触发合并计数且不延长后窗口截止时间",
+      "actions": [
+        { "op": "seed_event", "timestamp_ns": 900000000, "event_id": 1, "producer_id": 1, "seq_first": 1, "seq_last": 1, "base_bytes": 64, "detail_bytes": 64 },
+        { "op": "retained_floor", "timestamp_ns": 800000000 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 20, "producer_id": 1, "seq_first": 20, "seq_last": 20, "fingerprint": 2002, "matched": true, "is_fatal": false, "pre_ns": 200000000, "post_ns": 300000000, "base_bytes": 64, "detail_bytes": 64, "initial_hits": 1 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 21, "producer_id": 1, "seq_first": 21, "seq_last": 21, "fingerprint": 2002, "matched": true, "is_fatal": false, "pre_ns": 200000000, "post_ns": 300000000, "base_bytes": 64, "detail_bytes": 64, "initial_hits": 4 },
+        { "op": "trigger", "timestamp_ns": 1150000000, "event_id": 22, "producer_id": 1, "seq_first": 22, "seq_last": 22, "fingerprint": 2002, "matched": true, "is_fatal": false, "pre_ns": 200000000, "post_ns": 300000000, "base_bytes": 64, "detail_bytes": 64, "initial_hits": 5 },
+        { "op": "tick", "timestamp_ns": 1300000000 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 }
+      ],
+      "expected": {
+        "session_count": 1,
+        "session_state": "ready",
+        "post_deadline_ns": 1300000000,
+        "hit_count": 10,
+        "coalesced_triggers": 2
+      }
+    },
+    {
+      "id": "S03_cooldown_preserve_first_last_and_counts",
+      "description": "封包后冷却期内命中继续累计且不刷新冷却结束时间，冷却结束后允许新会话",
+      "actions": [
+        { "op": "seed_event", "timestamp_ns": 1000000000, "event_id": 1, "producer_id": 1, "seq_first": 1, "seq_last": 1, "base_bytes": 64, "detail_bytes": 0 },
+        { "op": "retained_floor", "timestamp_ns": 900000000 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 30, "producer_id": 1, "seq_first": 30, "seq_last": 30, "fingerprint": 3003, "matched": true, "is_fatal": false, "pre_ns": 100000000, "post_ns": 0, "base_bytes": 64, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 },
+        { "op": "trigger", "timestamp_ns": 3000000000, "event_id": 31, "producer_id": 1, "seq_first": 31, "seq_last": 31, "fingerprint": 3003, "matched": true, "is_fatal": false, "pre_ns": 0, "post_ns": 0, "base_bytes": 64, "detail_bytes": 0, "initial_hits": 2 },
+        { "op": "seed_event", "timestamp_ns": 6100000000, "event_id": 32, "producer_id": 1, "seq_first": 32, "seq_last": 32, "base_bytes": 64, "detail_bytes": 0 },
+        { "op": "trigger", "timestamp_ns": 6100000000, "event_id": 33, "producer_id": 1, "seq_first": 33, "seq_last": 33, "fingerprint": 3003, "matched": true, "is_fatal": false, "pre_ns": 0, "post_ns": 0, "base_bytes": 64, "detail_bytes": 0, "initial_hits": 1 }
+      ],
+      "expected": {
+        "session_count": 2,
+        "cooldown_total_hits": 4,
+        "cooldown_first_seen_ns": 1000000000,
+        "cooldown_last_seen_ns": 6100000000
+      }
+    },
+    {
+      "id": "S04_empty_event_source_never_ready",
+      "description": "无任何事件源记录时封包强制标记 no_events_available 降级，严禁伪装 ready",
+      "actions": [
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 40, "producer_id": 1, "seq_first": 40, "seq_last": 40, "fingerprint": 4004, "matched": true, "is_fatal": false, "pre_ns": 0, "post_ns": 0, "base_bytes": 0, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 }
+      ],
+      "expected": {
+        "session_state": "degraded",
+        "degraded_mask": 2
+      }
+    },
+    {
+      "id": "S05_insufficient_pre_window_and_seq_gap",
+      "description": "前窗口可用历史不足且存在序列丢包区间时保留真实时间段并标 pre_window_insufficient",
+      "actions": [
+        { "op": "retained_floor", "timestamp_ns": 800000000 },
+        { "op": "seed_event", "timestamp_ns": 850000000, "event_id": 50, "producer_id": 1, "seq_first": 20, "seq_last": 20, "base_bytes": 128, "detail_bytes": 0 },
+        { "op": "seed_gap", "producer_id": 1, "seq_first": 12, "seq_last": 19, "pre_ns": 700000000, "post_ns": 820000000 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 51, "producer_id": 1, "seq_first": 21, "seq_last": 21, "fingerprint": 5005, "matched": true, "is_fatal": false, "pre_ns": 500000000, "post_ns": 0, "base_bytes": 128, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 }
+      ],
+      "expected": {
+        "session_state": "degraded",
+        "degraded_mask": 1,
+        "missing_pre_ns": 300000000,
+        "actual_pre_start_ns": 850000000
+      }
+    },
+    {
+      "id": "S06_export_failure_bounded_retries",
+      "description": "导出重试耗尽后标记 export failed 并释放引用，但保留采集会话 ready 状态",
+      "actions": [
+        { "op": "seed_event", "timestamp_ns": 1000000000, "event_id": 60, "producer_id": 1, "seq_first": 1, "seq_last": 1, "base_bytes": 128, "detail_bytes": 0 },
+        { "op": "retained_floor", "timestamp_ns": 900000000 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 61, "producer_id": 1, "seq_first": 2, "seq_last": 2, "fingerprint": 6006, "matched": true, "is_fatal": false, "pre_ns": 100000000, "post_ns": 0, "base_bytes": 128, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "seal", "session_id": 1, "session_epoch": 100 },
+        { "op": "export_result", "session_id": 1, "session_epoch": 100, "success": false },
+        { "op": "export_result", "session_id": 1, "session_epoch": 100, "success": false },
+        { "op": "export_result", "session_id": 1, "session_epoch": 100, "success": false }
+      ],
+      "expected": {
+        "session_state": "ready",
+        "export_state": "failed",
+        "export_attempts": 3,
+        "held_refs_total": 0
+      }
+    },
+    {
+      "id": "S07_fatal_immediate_seal_and_shutdown",
+      "description": "fatal 信号跳过后窗口等待直接进入 sealing，实例关闭将其余会话提前降级封包",
+      "actions": [
+        { "op": "seed_event", "timestamp_ns": 950000000, "event_id": 70, "producer_id": 1, "seq_first": 1, "seq_last": 1, "base_bytes": 128, "detail_bytes": 0 },
+        { "op": "retained_floor", "timestamp_ns": 900000000 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 71, "producer_id": 1, "seq_first": 2, "seq_last": 2, "fingerprint": 7007, "matched": true, "is_fatal": true, "pre_ns": 100000000, "post_ns": 500000000, "base_bytes": 128, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "trigger", "timestamp_ns": 1000000000, "event_id": 72, "producer_id": 1, "seq_first": 3, "seq_last": 3, "fingerprint": 7008, "matched": true, "is_fatal": false, "pre_ns": 100000000, "post_ns": 500000000, "base_bytes": 128, "detail_bytes": 0, "initial_hits": 1 },
+        { "op": "shutdown", "timestamp_ns": 1050000000 }
+      ],
+      "expected": {
+        "session_count": 2,
+        "active_sessions": 0
+      }
+    }
+  ]
+}
