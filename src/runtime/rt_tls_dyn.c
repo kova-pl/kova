@@ -60,6 +60,7 @@ enum {
     SSL_FILETYPE_PEM = 1,
     SSL_CTRL_MODE = 33,
     SSL_CTRL_SET_TLSEXT_HOSTNAME = 55,
+    SSL_CTRL_SET_VERIFY_CERT_STORE = 106,
     SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
     SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
     /* ERR_PACK(ERR_LIB_SSL, 0, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). */
@@ -119,6 +120,9 @@ enum {
     X(void, X509_VERIFY_PARAM_set_hostflags, (X509_VERIFY_PARAM*, unsigned int)) \
     X(X509*, d2i_X509, (X509**, const unsigned char**, long)) \
     X(void, X509_free, (X509*)) \
+    X(X509_STORE*, X509_STORE_new, (void)) \
+    X(void, X509_STORE_free, (X509_STORE*)) \
+    X(int, X509_STORE_load_file, (X509_STORE*, const char*)) \
     X(int, X509_STORE_add_cert, (X509_STORE*, X509*)) \
     X(int, BIO_get_new_index, (void)) \
     X(BIO_METHOD*, BIO_meth_new, (int, const char*)) \
@@ -417,6 +421,17 @@ static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
     return loaded;
 }
 
+static bool tls_trust_client_certificates(SSL_CTX* ctx, const char* ca_file) {
+    X509_STORE* store = tls.X509_STORE_new();
+    if (!store) return false;
+    /* SSL_CTX_set0_verify_cert_store replaces any peer verification store
+     * and transfers ownership to ctx on success. */
+    if (tls.X509_STORE_load_file(store, ca_file) == 1 &&
+        tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_VERIFY_CERT_STORE, 0, store) == 1) return true;
+    tls.X509_STORE_free(store);
+    return false;
+}
+
 static bool tls_verify_hostname(SSL* ssl, const char* hostname) {
     unsigned char address[16];
     X509_VERIFY_PARAM* param = tls.SSL_get0_param(ssl);
@@ -488,7 +503,8 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
             tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
     }
     if (verify_peer) {
-        if (!tls_trust(ctx, ca_file)) goto fail;
+        bool loaded = server ? tls_trust_client_certificates(ctx, ca_file) : tls_trust(ctx, ca_file);
+        if (!loaded) goto fail;
         int mode = SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
         tls.SSL_CTX_set_verify(ctx, mode, NULL);
     }

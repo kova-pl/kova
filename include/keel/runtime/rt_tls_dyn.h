@@ -44,7 +44,8 @@ int64_t keel_tls_connect_fd_ex(int64_t fd, const char* hostname, const char* ca_
                                const char* cert_file, const char* key_file,
                                int32_t minimum_version, uint64_t deadline_ns);
 /* A non-NULL client_ca_file must name a PEM trust bundle and requires a client
- * certificate verified against that bundle. NULL disables client authentication. */
+ * certificate verified using only that bundle as the trust source. NULL
+ * disables client authentication. */
 int64_t keel_tls_accept_fd_ex(int64_t fd, const char* cert_file, const char* key_file,
                               const char* client_ca_file, int32_t minimum_version,
                               uint64_t deadline_ns);
