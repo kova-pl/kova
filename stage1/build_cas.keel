@@ -149,24 +149,28 @@ fn build_record_cutoff(record: String, upstreams: Vec[BuildBmeta]) -> i64 { let 
     }
     return verdict
 }
-// input_key must include source digests, toolchain, target, options, and all
-// non-bmeta dependencies. Upstreams are sorted here; callbacks run only on a
-// miss. The callback reports durable usage, and the caller owns result.bytes.
-// A cache record is published only after successful execution and CAS storage.
-
-pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta],
-    execute: fn() -> Result[BuildActionOutput, String]) -> Result[BuildCachedOutput, String] { let upstreams = Vec[BuildBmeta].new(); let mut i = 0
+fn build_action_upstreams(dependencies: Vec[BuildBmeta]) -> Result[Vec[BuildBmeta], String] {
+    let upstreams = Vec[BuildBmeta].new(); let mut i = 0
     while i < dependencies.len() { let upstream = dependencies.index_get(i)
-        if build_str_eq(upstream.pkg, "") || !build_digest_valid(upstream.semantic) || !build_digest_valid(upstream.link) { return Err("invalid upstream metadata") }
+        if build_str_eq(upstream.pkg, "") || !build_digest_valid(upstream.semantic) || !build_digest_valid(upstream.link) { upstreams.destroy(); return Err("invalid upstream metadata") }
         let mut j = upstreams.len(); upstreams.push(upstream)
         while j > 0 && build_less(upstream.pkg, upstreams.index_get(j - 1).pkg) { upstreams.set(j, upstreams.index_get(j - 1)); j -= 1 }
         upstreams.set(j, upstream); i += 1
     }
     i = 1
     while i < upstreams.len() {
-        if build_str_eq(upstreams.index_get(i - 1).pkg, upstreams.index_get(i).pkg) { return Err("duplicate upstream package") }
+        if build_str_eq(upstreams.index_get(i - 1).pkg, upstreams.index_get(i).pkg) { upstreams.destroy(); return Err("duplicate upstream package") }
         i += 1
     }
+    return Ok(upstreams)
+}
+// Read-only query: owns returned bytes, never executes or promotes records.
+// Missing or corrupt records/blobs are misses; invalid metadata is an error.
+pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta]) -> Result[Option[BuildCachedOutput], String] {
+    let upstreams = try build_action_upstreams(dependencies); defer upstreams.destroy()
+    return build_lookup_action(cache, input_key, upstreams, false)
+}
+fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildBmeta], promote: bool) -> Result[Option[BuildCachedOutput], String] {
     let key = build_action_key(input_key, upstreams); let early = build_blake3_hex("keel.stage1.early.v1:" ++ input_key)
     let exact = build_read_cache_text(cache, build_cache_path("ac", key)); let mut previous = ""; let mut cutoff = 0
     if !build_str_eq(exact, "") && build_record_cutoff_exact(exact, upstreams) { previous = exact }
@@ -180,17 +184,27 @@ pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec
         if build_digest_valid(digest) { let found = try build_cas_get(cache, digest)
             match found {
                 Some(bytes) => {
-                    if cutoff != 0 {
+                    if promote && cutoff != 0 {
                         let used = try build_read_usage(build_json_raw(previous, "used")); let record = build_action_record(digest, upstreams, used)
                         build_publish_record(cache, "ac", key, record) catch |error| { bytes.destroy(); return Err(error) }
                     }
-                    build_publish_record(cache, "early", early, key) catch |error| { bytes.destroy(); return Err(error) }
-                    return Ok(BuildCachedOutput { bytes: bytes, digest: digest, hit: true, cutoff: cutoff })
+                    if promote { build_publish_record(cache, "early", early, key) catch |error| { bytes.destroy(); return Err(error) } }
+                    return Ok(Some(BuildCachedOutput { bytes: bytes, digest: digest, hit: true, cutoff: cutoff }))
                 },
                 None => {},
             }
         }
     }
+    return Ok(None)
+}
+// input_key includes sources, toolchain, target, options and non-bmeta inputs.
+// Callbacks run only on a miss; successful results alone publish records.
+pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta],
+    execute: fn() -> Result[BuildActionOutput, String]) -> Result[BuildCachedOutput, String] {
+    let upstreams = try build_action_upstreams(dependencies); defer upstreams.destroy()
+    let found = try build_lookup_action(cache, input_key, upstreams, true)
+    match found { Some(output) => { return Ok(output) }, None => {} }
+    let key = build_action_key(input_key, upstreams); let early = build_blake3_hex("keel.stage1.early.v1:" ++ input_key)
     let output = try execute(); let digest = build_cas_put(cache, output.bytes) catch |error| { output.bytes.destroy(); return Err(error) }; let record = build_action_record(digest, upstreams, output.used)
     build_publish_record(cache, "ac", key, record) catch |error| { output.bytes.destroy(); return Err(error) }
     build_publish_record(cache, "early", early, key) catch |error| { output.bytes.destroy(); return Err(error) }
