@@ -92,12 +92,16 @@ class MigrationTests(unittest.TestCase):
                      'select {\n'
                      '    value = recv(channel) => /* gap */ { use(value) },\n'
                      '}\n')
-        self.unresolved('send(channel, value) => |v| { use(v) }\n')
+        output, issues = MIGRATION.migrate('send(channel, value) => |v| { use(v) }\n')
+        self.assertEqual(output, 'send(channel, value) => |v| { use(v) }\n')
+        self.assertEqual(issues, [])
     def test_string_and_slice_concatenation(self):
         self.rewrite('let joined = "left" ++ "right"\n',
                      'let joined = "left" + "right"\n')
         self.rewrite('let left: String = value\nlet joined = left ++ "right"\n',
                      'let left: String = value\nlet joined = left + "right"\n')
+        self.rewrite('fn f(text: String) { return text ++ "right" }\n',
+                     'fn f(text: String) { return text + "right" }\n')
         issues = self.unresolved('fn f(left: []u8, right: []u8) {\n'
                                  '    let joined = left ++ right\n}\n')
         self.assertEqual(issues[0].rule, 'concatenation')
@@ -133,6 +137,62 @@ class MigrationTests(unittest.TestCase):
                      '@test("one")\nfn check() {}\n')
         self.rewrite('@test(name: "one") pub fn check() {}\n',
                      '@test(name: "one")\npub fn check() {}\n')
+        self.rewrite('@inline @test("one") fn check() {}\n',
+                     '@inline @test("one")\nfn check() {}\n')
+        self.rewrite('@inline /* keep */ @test("one") fn check() {}\n',
+                     '@inline /* keep */ @test("one")\nfn check() {}\n')
+    def test_legacy_test_body_migrates_without_overlap(self):
+        output, issues = MIGRATION.migrate(
+            'test "body" { let value = maybe orelse 0 }\n')
+        self.assertEqual(output,
+                         '@test("body")\nfn body { let value = maybe ?? 0 }\n')
+        self.assertEqual(len(issues), 2, issues)
+        self.assertEqual(MIGRATION.migrate(output)[0], output)
+    def test_early_exit_after_prior_let_is_not_rebound(self):
+        issues = self.unresolved(
+            'fn f() -> i64 {\n let a = 0;\n return maybe orelse { return 0 }\n}\n')
+        self.assertEqual((issues[0].rule, issues[0].status, issues[0].line,
+                          issues[0].column), ('option_fallback', 'ambiguous', 3, 15))
+    def test_unparenthesized_fallback_chain_is_left_intact(self):
+        issues = self.unresolved('return a orelse b orelse 0\n')
+        self.assertEqual((issues[0].line, issues[0].column), (1, 10))
+        self.rewrite('return (a orelse b) orelse 0\n',
+                     'return (a ?? b) ?? 0\n')
+    def test_cross_function_name_collisions_require_review(self):
+        issues = self.unresolved(
+            'fn f() { let text: String = "x" }\n'
+            'fn g(left: []u8, right: []u8) { return left ++ right }\n')
+        self.assertEqual((issues[0].line, issues[0].column), (2, 45))
+        issues = self.unresolved(
+            'struct T {}\nfn f() { return mod.T::make() }\n')
+        self.assertEqual((issues[0].line, issues[0].column), (2, 22))
+    def test_catch_expression_handler_is_wrapped(self):
+        self.rewrite('fn f(res: Result[i32, E]) {\n res catch |e| e.code\n}\n',
+                     'fn f(res: Result[i32, E]) {\n res catch e { e.code }\n}\n')
+    def test_catch_binding_preserves_intervening_comments(self):
+        self.rewrite('let value = result catch | /*a*/ e /*b*/ | { 0 }\n',
+                     'let value = result catch  /*a*/ e /*b*/  { 0 }\n')
+    def test_receive_binding_preserves_intervening_comments(self):
+        self.rewrite('select {\n    recv(ch) => |v /*keep*/| { use(v) },\n}\n',
+                     'select {\n    v = recv(ch) => v /*keep*/ { use(v) },\n}\n')
+    def test_match_closure_is_not_a_receive_binding(self):
+        source = 'match x {\n    v => |v: i32| v,\n}\n'
+        output, issues = MIGRATION.migrate(source)
+        self.assertEqual(output, source)
+        self.assertEqual(issues, [])
+    def test_suffix_after_cast_is_reported(self):
+        issues = self.unresolved('let value = x? as i64\n', 'residual')
+        self.assertEqual((issues[0].line, issues[0].column, issues[0].text),
+                         (1, 14, '?'))
+    def test_template_hole_balances_adjacent_closing_braces(self):
+        source = 'let text = f"value {if cond { 1 } else { 2 }}"\nlet x = 1\n'
+        output, issues = MIGRATION.migrate(source)
+        self.assertEqual(output, source)
+        self.assertEqual(issues, [])
+    def test_trailing_import_token_is_handled(self):
+        output, issues = MIGRATION.migrate('import')
+        self.assertEqual(output, 'import')
+        self.assertEqual(issues, [])
     def test_c_abi_spelling(self):
         self.rewrite('extern "c" fn f() -> i64\n', 'extern "C" fn f() -> i64\n')
         self.rewrite('type Callback = extern "c" fn(i64) -> i64\n',
