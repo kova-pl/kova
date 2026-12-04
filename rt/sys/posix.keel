@@ -1,0 +1,674 @@
+//! Layer-0 POSIX (`Linux x86_64/aarch64` & `macOS aarch64`) raw OS syscall wrappers (KOV-526).
+//!
+//! Covers the 5 foundational OS primitive groups required by the pure-Kovar runtime:
+//! 1. Monotonic clock (`clock_gettime(CLOCK_MONOTONIC)`)
+//! 2. Anonymous virtual memory & physical page reclaim (`mmap`, `munmap`, `madvise(MADV_DONTNEED)`)
+//! 3. Credential-verified Unix domain control channel (`AF_UNIX`, `SO_PEERCRED` / `LOCAL_PEERCRED`)
+//! 4. Allocation-free atomic file durability (`openat`, `write`, `fsync`, `renameat`, `close`)
+//! 5. Minimal thread park/wake (`futex` on Linux / `__ulock_wait` & `__ulock_wake` on macOS)
+
+package rt.sys.posix
+
+import rt.arch.{
+    kovar_syscall6_darwin_aarch64, kovar_syscall6_linux_aarch64, kovar_syscall6_linux_x86_64,
+}
+import rt.sys.mod.{
+    HostOsKind, PeerCredResult, SysResult, decode_raw_syscall_ret, is_page_aligned, sys_err,
+}
+
+@repr(.u8)
+pub enum PosixSyscallOp {
+    ClockGettime,
+    Mmap,
+    Munmap,
+    Madvise,
+    Socket,
+    Bind,
+    Listen,
+    AcceptNonblock,
+    Getsockopt,
+    Sendto,
+    Recvfrom,
+    Openat,
+    Write,
+    Fsync,
+    Renameat,
+    Close,
+    ParkWait,
+    ParkWake,
+}
+
+@repr(.c)
+pub struct PosixTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+@repr(.c)
+pub struct LinuxUcred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+@repr(.c)
+pub struct DarwinXucredHead {
+    pub cr_version: u32,
+    pub cr_uid: u32,
+    pub cr_ngroups: i16,
+    pub cr_pad: i16,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> i64 {
+    match os {
+        .Linux => {
+            if arm64 {
+                match op {
+                    .ClockGettime => { return 113 }
+                    .Mmap => { return 222 }
+                    .Munmap => { return 215 }
+                    .Madvise => { return 233 }
+                    .Socket => { return 198 }
+                    .Bind => { return 200 }
+                    .Listen => { return 201 }
+                    .AcceptNonblock => { return 242 }
+                    .Getsockopt => { return 209 }
+                    .Sendto => { return 206 }
+                    .Recvfrom => { return 207 }
+                    .Openat => { return 56 }
+                    .Write => { return 64 }
+                    .Fsync => { return 82 }
+                    .Renameat => { return 38 }
+                    .Close => { return 57 }
+                    .ParkWait => { return 98 }
+                    .ParkWake => { return 98 }
+                }
+            }
+            match op {
+                .ClockGettime => { return 228 }
+                .Mmap => { return 9 }
+                .Munmap => { return 11 }
+                .Madvise => { return 28 }
+                .Socket => { return 41 }
+                .Bind => { return 49 }
+                .Listen => { return 50 }
+                .AcceptNonblock => { return 288 }
+                .Getsockopt => { return 55 }
+                .Sendto => { return 44 }
+                .Recvfrom => { return 45 }
+                .Openat => { return 257 }
+                .Write => { return 1 }
+                .Fsync => { return 74 }
+                .Renameat => { return 264 }
+                .Close => { return 3 }
+                .ParkWait => { return 202 }
+                .ParkWake => { return 202 }
+            }
+        }
+        .MacOs => {
+            // Darwin BSD syscall class = 0x2000000 (33554432).
+            let bsd_class: i64 = 33554432
+            match op {
+                .ClockGettime => { return -1 }
+                .Mmap => { return bsd_class + 197 }
+                .Munmap => { return bsd_class + 73 }
+                .Madvise => { return bsd_class + 75 }
+                .Socket => { return bsd_class + 97 }
+                .Bind => { return bsd_class + 104 }
+                .Listen => { return bsd_class + 106 }
+                .AcceptNonblock => { return bsd_class + 30 }
+                .Getsockopt => { return bsd_class + 118 }
+                .Sendto => { return bsd_class + 133 }
+                .Recvfrom => { return bsd_class + 29 }
+                .Openat => { return bsd_class + 463 }
+                .Write => { return bsd_class + 4 }
+                .Fsync => { return bsd_class + 95 }
+                .Renameat => { return bsd_class + 465 }
+                .Close => { return bsd_class + 6 }
+                .ParkWait => { return bsd_class + 515 }
+                .ParkWake => { return bsd_class + 516 }
+            }
+        }
+        _ => {
+            return -1
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+fn dispatch_posix_syscall6(
+    os: HostOsKind,
+    arm64: bool,
+    op: PosixSyscallOp,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> SysResult {
+    let nr = posix_syscall_number(os, arm64, op)
+    if nr < 0 {
+        // ENOSYS = 38 on Linux / 78 on Darwin; surface canonical ENOSYS(38) when unsupported.
+        return sys_err(38 as i32)
+    }
+    match os {
+        .Linux => {
+            if arm64 {
+                return decode_raw_syscall_ret(
+                    unsafe { kovar_syscall6_linux_aarch64(nr, a0, a1, a2, a3, a4, a5) },
+                )
+            }
+            return decode_raw_syscall_ret(
+                unsafe { kovar_syscall6_linux_x86_64(nr, a0, a1, a2, a3, a4, a5) },
+            )
+        }
+        .MacOs => {
+            if !arm64 {
+                return sys_err(38 as i32)
+            }
+            return decode_raw_syscall_ret(
+                unsafe { kovar_syscall6_darwin_aarch64(nr, a0, a1, a2, a3, a4, a5) },
+            )
+        }
+        _ => {
+            return sys_err(38 as i32)
+        }
+    }
+}
+
+// 1. Monotonic clock (`CLOCK_MONOTONIC = 1` on Linux).
+@no_alloc
+@no_suspend
+pub fn sys_clock_gettime_monotonic(os: HostOsKind, arm64: bool, ts_out_addr: usize) -> SysResult {
+    if ts_out_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.ClockGettime,
+        1,
+        ts_out_addr as i64,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+// 2. Anonymous virtual memory & physical page reclaim (`PROT_READ|PROT_WRITE = 3`).
+@no_alloc
+@no_suspend
+pub fn sys_mmap_anon(os: HostOsKind, arm64: bool, len: usize) -> SysResult {
+    if len == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    let prot_rw: i64 = 3
+    let flags: i64 = match os {
+        // Linux: MAP_PRIVATE(0x02) | MAP_ANONYMOUS(0x20) = 0x22 (34)
+        .Linux => 34,
+        // macOS: MAP_PRIVATE(0x0002) | MAP_ANON(0x1000) = 0x1002 (4098)
+        .MacOs => 4098,
+        _ => 0,
+    }
+    if flags == 0 {
+        return sys_err(38 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Mmap,
+        0,
+        len as i64,
+        prot_rw,
+        flags,
+        -1,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_munmap(
+    os: HostOsKind,
+    arm64: bool,
+    addr: usize,
+    len: usize,
+    page_size: usize,
+) -> SysResult {
+    if addr == (0 as usize) || len == (0 as usize) || !is_page_aligned(addr, page_size) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Munmap,
+        addr as i64,
+        len as i64,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_madvise_dontneed(
+    os: HostOsKind,
+    arm64: bool,
+    addr: usize,
+    len: usize,
+    page_size: usize,
+) -> SysResult {
+    if addr == (0 as usize) || len == (0 as usize) || !is_page_aligned(addr, page_size) {
+        return sys_err(22 as i32)
+    }
+    // MADV_DONTNEED = 4 on Linux; MADV_FREE_REUSABLE / MADV_DONTNEED = 4 on Darwin BSD.
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Madvise,
+        addr as i64,
+        len as i64,
+        4,
+        0,
+        0,
+        0,
+    )
+}
+
+// 3. Credential-authenticated AF_UNIX non-blocking control channel.
+@no_alloc
+@no_suspend
+pub fn sys_unix_socket_nonblock(os: HostOsKind, arm64: bool) -> SysResult {
+    // AF_UNIX = 1, SOCK_STREAM = 1; Linux SOCK_NONBLOCK(0x800) | SOCK_CLOEXEC(0x80000) = 526337.
+    let sock_type: i64 = match os {
+        .Linux => 526337,
+        .MacOs => 1,
+        _ => 0,
+    }
+    if sock_type == 0 {
+        return sys_err(38 as i32)
+    }
+    return dispatch_posix_syscall6(os, arm64, PosixSyscallOp.Socket, 1, sock_type, 0, 0, 0, 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_bind(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    sockaddr_addr: usize,
+    sockaddr_len: u32,
+) -> SysResult {
+    if fd < (0 as i32) || sockaddr_addr == (0 as usize) || sockaddr_len == (0 as u32) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Bind,
+        fd as i64,
+        sockaddr_addr as i64,
+        sockaddr_len as i64,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_listen(os: HostOsKind, arm64: bool, fd: i32, backlog: i32) -> SysResult {
+    if fd < (0 as i32) || backlog <= (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Listen,
+        fd as i64,
+        backlog as i64,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_accept_nonblock(os: HostOsKind, arm64: bool, fd: i32) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    let flags: i64 = match os {
+        .Linux => 526336,
+        _ => 0,
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.AcceptNonblock,
+        fd as i64,
+        0,
+        0,
+        flags,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_getsockopt_peercred(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    cred_out_addr: usize,
+    optlen_inout_addr: usize,
+) -> SysResult {
+    if fd < (0 as i32) || cred_out_addr == (0 as usize) || optlen_inout_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    // Linux: SOL_SOCKET = 1, SO_PEERCRED = 17; macOS: SOL_LOCAL = 0, LOCAL_PEERCRED = 1.
+    let level: i64 = match os {
+        .Linux => 1,
+        .MacOs => 0,
+        _ => -1,
+    }
+    let optname: i64 = match os {
+        .Linux => 17,
+        .MacOs => 1,
+        _ => -1,
+    }
+    if level < 0 {
+        return sys_err(38 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Getsockopt,
+        fd as i64,
+        level,
+        optname,
+        cred_out_addr as i64,
+        optlen_inout_addr as i64,
+        0,
+    )
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_linux_ucred(cred: LinuxUcred, sys_res: SysResult) -> PeerCredResult {
+    if sys_res.errno != (0 as i32) {
+        return PeerCredResult { uid: 0 as u32, gid: 0 as u32, pid: -1 as i32, errno: sys_res.errno }
+    }
+    return PeerCredResult { uid: cred.uid, gid: cred.gid, pid: cred.pid, errno: 0 as i32 }
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_recv_bounded(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    buf_addr: usize,
+    max_len: usize,
+) -> SysResult {
+    if fd < (0 as i32) || buf_addr == (0 as usize) || max_len == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    // MSG_DONTWAIT = 0x40 (Linux) / 0x80 (macOS).
+    let flags: i64 = match os {
+        .Linux => 64,
+        .MacOs => 128,
+        _ => 0,
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Recvfrom,
+        fd as i64,
+        buf_addr as i64,
+        max_len as i64,
+        flags,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_unix_send_bounded(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    buf_addr: usize,
+    len: usize,
+) -> SysResult {
+    if fd < (0 as i32) || buf_addr == (0 as usize) || len == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    // Linux: MSG_DONTWAIT(0x40) | MSG_NOSIGNAL(0x4000) = 16448.
+    let flags: i64 = match os {
+        .Linux => 16448,
+        .MacOs => 128,
+        _ => 0,
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Sendto,
+        fd as i64,
+        buf_addr as i64,
+        len as i64,
+        flags,
+        0,
+        0,
+    )
+}
+
+// 4. Allocation-free atomic file sink (`openat`, `write`, `fsync`, `renameat`, `close`).
+@no_alloc
+@no_suspend
+pub fn sys_openat_temp(
+    os: HostOsKind,
+    arm64: bool,
+    dirfd: i32,
+    path_cstr_addr: usize,
+    mode: u32,
+) -> SysResult {
+    if path_cstr_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    // Linux: O_WRONLY(1) | O_CREAT(0x40) | O_TRUNC(0x200) | O_CLOEXEC(0x80000) = 524865.
+    // macOS: O_WRONLY(1) | O_CREAT(0x200) | O_TRUNC(0x400) | O_CLOEXEC(0x1000000) = 16778753.
+    let flags: i64 = match os {
+        .Linux => 524865,
+        .MacOs => 16778753,
+        _ => 0,
+    }
+    if flags == 0 {
+        return sys_err(38 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Openat,
+        dirfd as i64,
+        path_cstr_addr as i64,
+        flags,
+        mode as i64,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_write(os: HostOsKind, arm64: bool, fd: i32, buf_addr: usize, len: usize) -> SysResult {
+    if fd < (0 as i32) || buf_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    if len == (0 as usize) {
+        return SysResult { value: 0, errno: 0 as i32 }
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Write,
+        fd as i64,
+        buf_addr as i64,
+        len as i64,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_fsync(os: HostOsKind, arm64: bool, fd: i32) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(os, arm64, PosixSyscallOp.Fsync, fd as i64, 0, 0, 0, 0, 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_renameat(
+    os: HostOsKind,
+    arm64: bool,
+    old_dirfd: i32,
+    old_path_cstr: usize,
+    new_dirfd: i32,
+    new_path_cstr: usize,
+) -> SysResult {
+    if old_path_cstr == (0 as usize) || new_path_cstr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(
+        os,
+        arm64,
+        PosixSyscallOp.Renameat,
+        old_dirfd as i64,
+        old_path_cstr as i64,
+        new_dirfd as i64,
+        new_path_cstr as i64,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_close(os: HostOsKind, arm64: bool, fd: i32) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_posix_syscall6(os, arm64, PosixSyscallOp.Close, fd as i64, 0, 0, 0, 0, 0)
+}
+
+// 5. Minimal park/wake (`futex` FUTEX_WAIT_PRIVATE=128 / FUTEX_WAKE_PRIVATE=129 on Linux;
+//    `__ulock_wait` / `__ulock_wake` UL_COMPARE_AND_WAIT=1 on macOS).
+@no_alloc
+@no_suspend
+pub fn sys_park_wait_u32(
+    os: HostOsKind,
+    arm64: bool,
+    word_addr: usize,
+    expected: u32,
+    timeout_ts_addr: usize,
+) -> SysResult {
+    if word_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    match os {
+        .Linux => {
+            return dispatch_posix_syscall6(
+                os,
+                arm64,
+                PosixSyscallOp.ParkWait,
+                word_addr as i64,
+                128,
+                expected as i64,
+                timeout_ts_addr as i64,
+                0,
+                0,
+            )
+        }
+        .MacOs => {
+            return dispatch_posix_syscall6(
+                os,
+                arm64,
+                PosixSyscallOp.ParkWait,
+                1,
+                word_addr as i64,
+                expected as i64,
+                0,
+                0,
+                0,
+            )
+        }
+        _ => {
+            return sys_err(38 as i32)
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_park_wake_u32(
+    os: HostOsKind,
+    arm64: bool,
+    word_addr: usize,
+    wake_all: bool,
+) -> SysResult {
+    if word_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    match os {
+        .Linux => {
+            let count: i64 = if wake_all { 2147483647 } else { 1 }
+            return dispatch_posix_syscall6(
+                os,
+                arm64,
+                PosixSyscallOp.ParkWake,
+                word_addr as i64,
+                129,
+                count,
+                0,
+                0,
+                0,
+            )
+        }
+        .MacOs => {
+            // UL_COMPARE_AND_WAIT(1) | ULF_WAKE_ALL(0x100) = 257.
+            let op_flags: i64 = if wake_all { 257 } else { 1 }
+            return dispatch_posix_syscall6(
+                os,
+                arm64,
+                PosixSyscallOp.ParkWake,
+                op_flags,
+                word_addr as i64,
+                0,
+                0,
+                0,
+                0,
+            )
+        }
+        _ => {
+            return sys_err(38 as i32)
+        }
+    }
+}
