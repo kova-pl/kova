@@ -1,0 +1,120 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "H-03",
+  "experiment_revision": 1,
+  "issue_id": "KOV-370",
+  "design_doc_ref": "https://github.com/jihuayu/keel/issues/141",
+  "phase": "confirm",
+  "question": "绕开 LLJIT / ExecutionSession / orc-rt，仅在宿主 keelc dev 进程使用裸 LLVMJITLink 双地址重定位并通过 AF_UNIX UDS 向 ~290 行纯 C11 零依赖微内核 keel_hotpatch_rt 推送连续 W^X Slab，能否在不污染目标 GUI 进程的前提下同时兼容自研后端与 LLVM 混合 .o、超距 GOT 跳岛、.eh_frame 展开与 SCC 回收，并将跨进程热更新延迟降低 >= 90%？",
+  "falsifiable_hypothesis": "B_jitlink_uds_microkernel 在目标进程保持 0 LLVM 映射与 0 RWX 页的前提下，100% 通过混合 .o 状态连续性、>4GiB 远地址 GOT 桩合成、实时 _Unwind_Backtrace 展开、H-04 SCC 归零 munmap 回收与守护进程 SIGKILL 隔离 6 项门禁，且相对 A_clang_shared_dlopen 基线中位端到端激活耗时（wall_ms）下降 >= 90%。",
+  "default_candidate": {
+    "id": "A_clang_shared_dlopen",
+    "summary": "每次编辑调用 clang -shared 生成临时动态库并在目标进程通过 dlopen/dlsym/dlclose 切换函数槽位"
+  },
+  "alternatives": [
+    {
+      "id": "B_jitlink_uds_microkernel",
+      "summary": "常驻 keelc dev 裸 LLVMJITLink 守护进程在宿主页对齐 WorkingMem 中完成重定位与 GOT/PLT 桩合成，经 AF_UNIX UDS 向零依赖 C11 keel_hotpatch_rt 提交连续 W^X Slab 与 .eh_frame"
+    },
+    {
+      "id": "C_jitlink_cold_oneshot_uds",
+      "summary": "每次热更新冷启动一次裸 LLVMJITLink 进程并通过 UDS 提交至同一 keel_hotpatch_rt 微内核（消融守护进程常驻收益）"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_clang_shared_dlopen, B_jitlink_uds_microkernel, C_jitlink_cold_oneshot_uds}",
+    "workload_id in {H03-native-elf64-leaf-patch, H03-llvm-hybrid-got-ehframe-patch}"
+  ],
+  "controlled_variables": [
+    "Identical target keel_ui_target C11 process preserving live keel_ui_state_root_t across reloads",
+    "Strict W^X page permissions (0 RWX pages) and identical STEP 1 post-commit execution check"
+  ],
+  "prototype_scope": "Two-process C++20 LLVMJITLink host daemon + 292-line C11 keel_hotpatch_rt microkernel under research/h03_jitlink_uds_hotpatch/.",
+  "explicit_exclusions": [
+    "Does not link LLJIT, ExecutionSession, or orc-rt into either process",
+    "Upstream LLVM 22 lacks COFF_aarch64 JITLink backend; Windows ARM64 remains explicitly gated"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "out_of_process_bare_jitlink",
+    "zero_llvm_c11_hotpatch_microkernel",
+    "far_address_got_plt_stub_synthesis",
+    "live_ehframe_unwind_and_scc_retire"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 6,
+    "common_supported_cases": 6,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-07",
+    "ET-11"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_jitlink_version": "22.1.2",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "warm_daemon"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.2,
+    "max_wall_minutes": 5,
+    "max_process_tree_rss_mib": 256,
+    "max_scratch_mib": 64,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end hot-patch link/relocate + UDS RESERVE/COMMIT + W^X mprotect + .eh_frame registration + live STEP execution verification",
+    "simultaneous_tree_peak_rss_kib": "Target/helper resident footprint attributable to hot-patch mechanism"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204970,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "P1: /proc/<ui_pid>/maps has 0 libLLVM/orc_rt mappings and keel_hotpatch_rt.c <= 300 LOC",
+    "P2: Sequential native ELF64 .o and Clang -O0 .o hot-patches preserve exact UiStateRoot state",
+    "P3: >4 GiB far-address mmap hint triggers clean 64-bit GOT/PLT stub synthesis without PC32 overflow",
+    "P4: Live _Unwind_Backtrace unwinds hot-patched frame and H-04 SCC release cleanly munmaps retired slab",
+    "P5: /proc/<ui_pid>/maps maintains 0 rwxp pages across all epochs",
+    "P6: Mid-flight SIGKILL of keelc_dev_jitlink_daemon rolls back uncommitted slab without crashing keel_ui_target"
+  ],
+  "preregistered_thresholds": {
+    "wall_ms_reduction_pct_min": 90.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_UDS_BIND_CONFLICT",
+      "description": "Transient AF_UNIX path collision"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_jitlink_uds_microkernel if P1-P6 all pass and confirm median wall_ms drops >= 90% vs A_clang_shared_dlopen"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/H-03/ and oracle report under research/h03_jitlink_uds_hotpatch/"
+}
