@@ -5,8 +5,12 @@ Run with python3 tests/migrated_l3/test_obsd_mtls.py [keel-obsd].
 By default keelc and libkeel_rt_obs_stub.a come from the daemon's build directory.
 
 The daemon CLI does not expose the listener's rejected counter. The tests
-check individual TLS alerts and audit exclusion. The pinned-directory test
-uses an audit file lock and lsof to synchronize the swap with the pending append.
+check individual TLS alerts during catalog exchanges and audit exclusion.
+The keelc CLI requires a client certificate and key for HTTPS. Its empty
+exit-1 response cannot distinguish unavailable from denied.
+
+The pinned-directory test uses an audit file lock and lsof to synchronize
+the swap with the pending append.
 """
 
 import argparse
@@ -29,7 +33,7 @@ import time
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -701,6 +705,7 @@ class ObsdMtlsTests(unittest.TestCase):
         self.json_response(self.obs(port, "overview", "--max-tokens", "8192"), "ok")
         baseline = audit.read_bytes()
 
+        request = catalog_request(2, 8192).encode()
         for certificate, alert in (
             ("untrusted", "ALERT_UNKNOWN_CA"),
             (None, "ALERT_CERTIFICATE_REQUIRED"),
@@ -710,9 +715,11 @@ class ObsdMtlsTests(unittest.TestCase):
                 context = self.certs.context(certificate)
                 with self.assertRaises(ssl.SSLError) as rejected:
                     with tls_client(port, context) as tls:
-                        # TLS 1.3 can report the server's alert after the client
-                        # handshake. Read it before sending application data.
-                        tls.recv(1)
+                        # The peer can close after sending its alert and before
+                        # the write. Still read to require the alert itself.
+                        with suppress(BrokenPipeError, ConnectionResetError):
+                            tls.sendall(request)
+                        receive_frame(tls)
                 self.assertNotIsInstance(rejected.exception, ssl.SSLCertVerificationError)
                 self.assertTrue((rejected.exception.reason or "").endswith(alert), rejected.exception)
         # The serial listener must have finished all three rejected exchanges.
@@ -924,7 +931,7 @@ if __name__ == "__main__":
     parser.add_argument("--keelc", type=Path, help="path to the built keelc client")
     parser.add_argument("--stub-library", type=Path, help="path to the built libkeel_rt_obs_stub.a")
     options, unittest_args = parser.parse_known_args()
-    ObsdMtlsTests.daemon_path = options.obsd
-    ObsdMtlsTests.compiler_path = options.keelc
+    ObsdMtlsTests.daemon_path = options.obsd.absolute() if options.obsd is not None else None
+    ObsdMtlsTests.compiler_path = options.keelc.absolute() if options.keelc is not None else None
     ObsdMtlsTests.stub_library = options.stub_library
     unittest.main(argv=[sys.argv[0], *unittest_args], verbosity=2)
