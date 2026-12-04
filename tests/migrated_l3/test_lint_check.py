@@ -1,0 +1,916 @@
+"""L3 migration of tests/test_lint_check.cpp through the public keelc CLI."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+ROOT = Path(__file__).resolve().parents[2]
+COMPILER = None
+BOOTSTRAP = None
+
+def canonical_path(path):
+    return Path(os.path.realpath(os.fspath(path))).as_posix()
+
+def warning_rules(document):
+    return {warning['rule'] for warning in document['warnings']}
+
+def find_named(document, key, name):
+    for item in document[key]:
+        if item['name'] == name:
+            return item
+    return None
+
+def find_rule(document, key, rule):
+    for item in document[key]:
+        if item['rule'] == rule:
+            return item
+    return None
+
+def find_warning(document, rule):
+    for warning in document['warnings']:
+        if warning['rule'] == rule:
+            return warning
+    return None
+
+def string_array_contains(values, needle):
+    return any((needle in item for item in values))
+ACK_MAIN = 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n'
+LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport helper\n\n@deprecated(since: "0.1", note: "use fresh")\npub fn legacy() -> String { return "old" }\n\npub fn main() -> i64 {\n    let mut counter = 0\n    let unused = 7\n    let text = "" ++ "hello"\n    if counter == 0 {\n        return 0\n        println("unreachable")\n    }\n    let shadow_me = 1\n    if shadow_me == 1 {\n        let shadow_me = 2\n        return shadow_me\n    }\n    let old = legacy()\n    println(text ++ old)\n    return counter\n}\n'
+SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String {{\n    let mut text = ""\n    let mut i = 0\n    while i < items {{\n        text = text ++ "x"\n        i = i + 1\n    }}\n    return text\n}}\n'
+AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nconst REQUEST: Key[i64] = Key[i64] {}\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.get(REQUEST) orelse 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure fn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
+LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
+
+class LintCheckMigrationTests(unittest.TestCase):
+    """Migrate test_lint_check.cpp assertions to observable subprocess contracts."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory(prefix='keel-lint-check-')
+        self.root = Path(self._directory.name)
+        self.fixture = self.root / 'fixture'
+        self.home = self.root / 'home'
+        self.tmp = self.root / 'tmp'
+        for directory in (self.fixture, self.home, self.tmp, self.home / '.cache'):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.base_env = dict(os.environ)
+        self.base_env.pop('KEEL_STD_DIR', None)
+        self.base_env['HOME'] = str(self.home)
+        self.base_env['TMPDIR'] = str(self.tmp)
+        self.base_env['XDG_CACHE_HOME'] = str(self.home / '.cache')
+
+    def tearDown(self):
+        self._directory.cleanup()
+
+    def env(self, **overrides):
+        environment = dict(self.base_env)
+        for name, value in overrides.items():
+            if value is None:
+                environment.pop(name, None)
+            else:
+                environment[name] = str(value)
+        return environment
+
+    def path(self, relative):
+        return self.fixture / relative
+
+    def write(self, relative, contents, base=None):
+        target = (self.fixture if base is None else Path(base)) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents.encode('utf-8'))
+        return target
+
+    def run_cli(self, arguments, compiler=None, cwd=None, env=None, timeout=120):
+        executable = compiler or COMPILER
+        self.assertTrue(executable, 'a keelc executable is required')
+        return subprocess.run([str(executable), *(str(argument) for argument in arguments)], capture_output=True, text=True, cwd=None if cwd is None else str(cwd), env=self.base_env if env is None else env, timeout=timeout)
+
+    def run_lint(self, *arguments, compiler=None, cwd=None, env=None, timeout=120):
+        return self.run_cli(['lint', *arguments], compiler=compiler, cwd=cwd, env=env, timeout=timeout)
+
+    def run_check(self, *arguments, compiler=None, cwd=None, env=None, timeout=120):
+        return self.run_cli(['check', *arguments], compiler=compiler, cwd=cwd, env=env, timeout=timeout)
+
+    def run_ai_context(self, *arguments, cwd=None, env=None, timeout=120):
+        return self.run_cli(['inspect', 'ai-context', *arguments], cwd=cwd, env=env, timeout=timeout)
+
+    def write_lint_project(self):
+        self.write('keel.mod', '.{name: "lintdemo"}\n')
+        self.write('src/main.keel', LINT_MAIN)
+        self.write('src/helper.keel', 'package lintdemo.helper\n\npub fn ping() -> i64 { return 1 }\n')
+
+    def write_ack_project(self):
+        self.write('keel.mod', '.{name: "ackdemo"}\n')
+        self.write('src/main.keel', ACK_MAIN)
+
+    def test_lint_detection_and_exit_codes(self):
+        """C++ 285-347: human/JSON rules, discovery, deny-warnings, and exit codes."""
+        self.write_lint_project()
+        main = self.path('src/main.keel')
+        human = self.run_lint(main)
+        self.assertEqual(human.returncode, 0, f'lint must treat warnings as success: {human.stderr}')
+        for expected in ('unused_imports', 'unused_variables', 'unused_mut', 'redundant_concat', 'unreachable_code', 'shadowed_binding', 'deprecated'):
+            self.assertIn(expected, human.stdout, f'human lint output is missing rule {expected}: {human.stdout}')
+        self.assertIn('warning[W0102]', human.stdout, 'human lint output must include W01xx rule codes')
+        self.assertIn('fixable:', human.stdout, 'human lint output must mark fixable warnings')
+        linted = self.run_lint(main, '--format=json')
+        self.assertEqual(linted.returncode, 0, f'JSON lint must keep warnings non-fatal: {linted.stderr}')
+        document = json.loads(linted.stdout)
+        self.assertEqual(document['error_count'], 0, 'unexpected lint errors')
+        rules = warning_rules(document)
+        for expected in ('unused_imports', 'unused_variables', 'unused_mut', 'redundant_concat', 'unreachable_code', 'shadowed_binding', 'deprecated'):
+            self.assertIn(expected, rules, f'JSON lint output is missing rule {expected}')
+        for warning in document['warnings']:
+            if warning['rule'] == 'unused_imports':
+                self.assertNotIn('std.io', warning['message'], 'virtual std.io import must not be reported as unused')
+        tree = self.run_lint('./...', '--format=json', cwd=self.fixture)
+        self.assertEqual(tree.returncode, 0, f'recursive lint discovery must keep warnings non-fatal: {tree.stderr}')
+        self.assertEqual(json.loads(tree.stdout)['checked'], 2, 'recursive lint discovery must find both project sources')
+        denied = self.run_lint(main, '--deny-warnings')
+        self.assertEqual(denied.returncode, 1, '--deny-warnings must fail on warnings')
+        broken = self.write('src/broken.keel', 'package lintdemo.broken\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
+        errors = self.run_lint(broken, '--format=json')
+        self.assertEqual(errors.returncode, 1, 'lint must fail on compiler errors')
+        self.assertIn('"E0202"', errors.stdout, 'lint JSON must expose Stage-1 compiler diagnostics')
+        self.assertEqual(self.run_lint(self.path('missing.keel')).returncode, 2, 'lint must return 2 for a missing target')
+        self.assertEqual(self.run_lint(main, '--bogus').returncode, 2, 'lint must return 2 for invalid arguments')
+
+    def test_split_stdlib_import_usage(self):
+        """C++ 349-395: relocated compiler and split stdlib import usage."""
+        relocated = self.path('bin') / Path(COMPILER).name
+        relocated.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(COMPILER, relocated)
+        main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
+        result = self.run_lint(main, '--format=json', compiler=relocated)
+        self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
+        self.assertNotIn('unused_imports', warning_rules(json.loads(result.stdout)), 'a member re-exported from a split stdlib module must count as a used import')
+        fixtures = ROOT / 'tests/fixtures'
+        for name in ('std_http_sse_test_demo.keel', 'std_sync_col_demo.keel', 'std_ux_core_demo.keel'):
+            demo = self.run_lint(fixtures / name, '--format=json', compiler=relocated)
+            self.assertEqual(demo.returncode, 0, f'split stdlib demo lint must succeed for {name}: {demo.stderr}')
+            self.assertNotIn('unused_imports', warning_rules(json.loads(demo.stdout)), f'split stdlib imports in {name} must not be reported as unused')
+        backend = self.run_lint(fixtures / 'std_ux_backend_demo.keel', '--format=json', compiler=relocated)
+        self.assertEqual(backend.returncode, 0, f'split stdlib backend demo lint must succeed: {backend.stderr}')
+        unused_imports = 0
+        for warning in json.loads(backend.stdout)['warnings']:
+            if warning['rule'] != 'unused_imports':
+                continue
+            unused_imports += 1
+            self.assertEqual(warning['message'], 'unused import `std.sync`', 'backend demo must not report used split imports as unused')
+        self.assertEqual(unused_imports, 1, 'backend demo must report one unused import')
+
+    def test_stdlib_root_resolution(self):
+        """C++ 397-498: compiler, configured, checkout, invalid, and symlinked std roots."""
+        for package in ('os', 'task'):
+            source = f'package std.{package}\npub struct Unrelated {{ borrowed: ref i64, bytes: []u8 }}\n'
+            self.write(f'std/{package}/{package}.keel', source)
+            self.write(f'std/{package}.keel', source)
+        project = self.fixture / 'tmp/project'
+        project.mkdir(parents=True, exist_ok=True)
+        relocated = self.fixture / 'install/bin' / Path(COMPILER).name
+        relocated.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(COMPILER, relocated)
+
+        def verify(environment, executable):
+            for package in ('os', 'task'):
+                source = self.write(f'tmp/project/{package}.keel', f'package std_root_test\nimport std.{package}\npub fn main() {{}}\n')
+                for command in ('check', 'lint'):
+                    result = self.run_cli([command, source, '--format=json'], compiler=executable, cwd=project, env=environment)
+                    diagnostics = result.stdout + result.stderr
+                    self.assertNotIn('E0901', diagnostics, f'compiler std.{package} must retain layout exemptions')
+                    self.assertNotIn('E0906', diagnostics, f'compiler std.{package} must retain layout exemptions')
+                    self.assertEqual(result.returncode, 0, f'std.{package} must resolve: {diagnostics}')
+        verify(self.env(KEEL_STD_DIR=''), relocated)
+        configured = self.fixture / 'configured-std'
+        shutil.copytree(ROOT / 'std', configured)
+        self.write('configured-std/root_probe.keel', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n')
+        configured_env = self.env(KEEL_STD_DIR=configured)
+        verify(configured_env, relocated)
+        probe = self.write('tmp/project/probe.keel', 'package configured_root_test\nimport std.root_probe\npub fn main() -> i64 { return value() }\n')
+        result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
+        self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
+        checkout = self.fixture / 'compiler-source'
+        self.write('compiler-source/CMakeLists.txt', 'project(keelc)\n')
+        self.write('compiler-source/stage1/runtime_abi.keel', 'package keelc_stage1\n')
+        entry = self.write('compiler-source/stage1/keelc_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
+        shutil.copytree(configured, checkout / 'std')
+        initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
+        self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)
+        (checkout / 'std/collections/vec.keel').unlink()
+        deleted = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
+        self.assertNotEqual(deleted.returncode, 0)
+        self.assertIn('cannot resolve imported module `vec`', deleted.stdout, 'a compiler checkout must not hide deleted std sources behind prebuilt std: ' + deleted.stdout + deleted.stderr)
+        missing = self.run_check(project / 'os.keel', '--format=json', compiler=relocated, cwd=project, env=self.env(KEEL_STD_DIR=self.fixture / 'missing-std'))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('E0151', missing.stdout, 'an invalid explicit std root must not fall back to ancestor or compiler std: ' + missing.stdout + missing.stderr)
+        if os.name != 'nt':
+            std_link = self.fixture / 'install/std'
+            if not std_link.exists():
+                os.symlink(ROOT / 'std', std_link, target_is_directory=True)
+            verify(self.env(KEEL_STD_DIR=''), relocated)
+            alias = self.fixture / 'std-alias'
+            if not alias.exists():
+                os.symlink(configured, alias, target_is_directory=True)
+            verify(self.env(KEEL_STD_DIR='../../std-alias/../std-alias'), relocated)
+        user = self.write('configured-std-extra/escape.keel', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
+        rejected = self.run_check(user, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('E0901', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
+        self.assertIn('E0906', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
+        if os.name != 'nt':
+            os.symlink(user, configured / 'escape.keel')
+            escape = self.write('tmp/project/escape.keel', 'package escaped_root_test\nimport std.escape\npub fn main() {}\n')
+            escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+            self.assertNotEqual(escaped.returncode, 0)
+            self.assertIn('E0901', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
+            self.assertIn('E0906', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
+
+    def test_stage1_cross_package_generic_static(self):
+        """C++ 500-505: cross-package generic static call trusts its trait contract."""
+        main = ROOT / 'tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel'
+        result = self.run_check(main)
+        self.assertEqual(result.returncode, 0, 'a cross-package T::combine[U](...) call must trust the trait contract: ' + result.stderr + result.stdout)
+
+    def test_stage1_private_static_type_access(self):
+        """C++ 507-517: reject private struct methods and enum variants through `::`."""
+        main = ROOT / 'tests/stage1_conformance/wfix_stage1_private_static_types/main.keel'
+        result = self.run_check(main)
+        diagnostics = result.stderr + result.stdout
+        self.assertEqual(result.returncode, 1, 'private types used through `::` must be rejected')
+        self.assertIn('E0211', diagnostics, f'private static type access must report E0211: {diagnostics}')
+        self.assertIn('HiddenStruct', diagnostics, 'both a private struct method and a private enum variant must be rejected')
+        self.assertIn('HiddenEnum', diagnostics, 'both a private struct method and a private enum variant must be rejected')
+
+    def test_stage1_generic_type_parameter_escapes(self):
+        """C++ 519-538: generic type parameters cannot escape expression syntax."""
+        source = ROOT / 'tests/stage1_conformance/wfix_stage1_generic_type_parameter_escape.keel'
+        result = self.run_check(source)
+        diagnostics = result.stderr + result.stdout
+        self.assertEqual(result.returncode, 1, 'generic type parameters must not escape through concrete expression syntax')
+        self.assertGreaterEqual(diagnostics.count('`T::method(...)`'), 3, 'T.inherent(), T.Red and T.secret() must each require a bounded static call: ' + diagnostics)
+        self.assertIn('cannot be constructed with a struct literal', diagnostics, 'T { ... } must be rejected for a generic type parameter')
+        self.assertNotIn('E0101', diagnostics, 'type-parameter escapes must not produce secondary parse errors')
+        self.assertNotIn('E0831', diagnostics, 'type-parameter escapes must not produce secondary parse errors')
+
+    def test_stage1_with_err_suspend_transitive(self):
+        """C++ 540-569: transitive suspension inside `with (err: ...)`."""
+        tests = ROOT / 'tests'
+        transitive = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_suspend_helpers.keel')
+        diagnostics = transitive.stderr + transitive.stdout
+        self.assertEqual(transitive.returncode, 1, 'suspension reachable through helpers or methods must be rejected inside with (err: ...)')
+        for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', 'send', 'sleep_ns'):
+            self.assertIn(f'suspendable function `{callee}`', diagnostics, f'{callee} must be reported as reachable suspension: {diagnostics}')
+        direct_select = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_direct_select.keel')
+        select_diagnostics = direct_select.stderr + direct_select.stdout
+        self.assertEqual(direct_select.returncode, 1)
+        self.assertIn('cannot use `select`', select_diagnostics, 'a direct select inside with (err: ...) must report E0220')
+        pure = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_pure_helpers.keel')
+        self.assertEqual(pure.returncode, 0, 'pure helpers and println must remain valid inside with (err: ...): ' + pure.stderr + pure.stdout)
+        managers = self.run_check(tests / 'fixtures/custom_managers_demo.keel')
+        self.assertEqual(managers.returncode, 0, 'manager calls used by custom_managers_demo must not be treated as coroutine suspension: ' + managers.stderr + managers.stdout)
+
+    def test_lint_fix(self):
+        """C++ 571-608: --fix rewrites fixable findings and preserves the rest."""
+        self.write_lint_project()
+        main = self.path('src/main.keel')
+        fixed = self.run_lint(main, '--fix', '--format=json')
+        self.assertEqual(fixed.returncode, 0, f'lint --fix must succeed when only warnings remain: {fixed.stderr}')
+        self.assertGreaterEqual(json.loads(fixed.stdout)['applied_fixes'], 4, 'lint --fix must report every applied edit')
+        rewritten = main.read_text()
+        self.assertNotIn('import std.math', rewritten, 'unused imports must be removed from disk')
+        self.assertIn('import std.io', rewritten, 'virtual std.io import must survive lint --fix')
+        self.assertNotIn('let mut counter', rewritten, 'unnecessary mut must be removed from disk')
+        self.assertNotIn('"" ++', rewritten, 'redundant concatenation must be removed from disk')
+        self.assertIn('_unused', rewritten, 'unused variables must be prefixed with an underscore')
+        checked = self.run_check(main)
+        self.assertEqual(checked.returncode, 0, 'auto-fixed source must still compile: ' + checked.stderr + checked.stdout)
+        again = self.run_lint(main, '--format=json')
+        self.assertEqual(again.returncode, 0, f'lint after --fix must still succeed: {again.stderr}')
+        rules = warning_rules(json.loads(again.stdout))
+        for gone in ('unused_imports', 'unused_variables', 'unused_mut', 'redundant_concat'):
+            self.assertNotIn(gone, rules, f'auto-fixed rule must disappear after --fix: {gone}')
+        self.assertTrue({'unreachable_code', 'shadowed_binding', 'deprecated'} <= rules, 'non-fixable warnings must remain after --fix')
+
+    def test_finding_ids_and_inline_allow(self):
+        """C++ 610-702: stable finding ids, line shifts, reasoned and bare @allow."""
+        self.write_ack_project()
+        main = self.path('src/main.keel')
+        initial = self.run_lint(main, '--format=json')
+        self.assertEqual(initial.returncode, 0, f'tail-latency lint must be a non-fatal warning: {initial.stderr}')
+        initial_document = json.loads(initial.stdout)
+        tail = find_warning(initial_document, 'W_TAIL_ALLOC_IN_LOOP')
+        self.assertIsNotNone(tail, f'expected W_TAIL_ALLOC_IN_LOOP: {initial.stdout}')
+        finding_id = tail['finding_id']
+        self.assertEqual(len(finding_id), 12, 'finding ids must be 12 hex characters')
+        self.assertEqual(tail['symbol'], 'build_batch', 'finding must be anchored to its function')
+        self.assertEqual(tail['category'], 'tail_latency', 'tail finding category is wrong')
+        self.assertEqual(tail['ack_status'], 'unacked', 'new tail finding must be unacked')
+        self.assertIn(finding_id, tail['ack_command'], 'ack_command must contain the stable finding id')
+        self.assertIn('with (mem: arena)', tail['ai_hint'], 'tail finding must carry the arena hint')
+        self.write('src/main.keel', 'package ackdemo.main\n\n// inserted comment that must not invalidate a confirmation\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        shifted = self.run_lint(main, '--format=json')
+        self.assertEqual(shifted.returncode, 0, f'shifted lint must still run: {shifted.stderr}')
+        shifted_document = json.loads(shifted.stdout)
+        shifted_tail = find_warning(shifted_document, 'W_TAIL_ALLOC_IN_LOOP')
+        self.assertIsNotNone(shifted_tail, 'shifted source must still report the tail finding')
+        self.assertEqual(shifted_tail['finding_id'], finding_id, 'finding id must survive inserting blank/comment lines above the function')
+        self.assertGreater(shifted_tail['line'], tail['line'], 'the shifted finding must report its new line number')
+        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "cold path bounded to eight items")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        allowed = self.run_lint(main, '--format=json')
+        self.assertEqual(allowed.returncode, 0, f'reasoned @allow must suppress the warning cleanly: {allowed.stderr}')
+        allowed_document = json.loads(allowed.stdout)
+        self.assertEqual(allowed_document['warning_count'], 0, 'reasoned @allow must leave no visible warnings')
+        self.assertEqual(allowed_document['acked_count'], 1, 'reasoned @allow must count as an inline acknowledgement')
+        self.assertNotIn('W_TAIL_ALLOC_IN_LOOP', warning_rules(allowed_document), 'reasoned @allow must keep the tail warning out of the default warning list')
+        allowed_denied = self.run_lint(main, '--deny-warnings')
+        self.assertEqual(allowed_denied.returncode, 0, 'inline-acked warnings must not fail --deny-warnings')
+        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP)\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        bare = self.run_lint(main, '--format=json')
+        self.assertEqual(bare.returncode, 0, f'bare @allow must remain a warning, not a hard error: {bare.stderr}')
+        bare_rules = warning_rules(json.loads(bare.stdout))
+        self.assertIn('W_ALLOW_MISSING_REASON', bare_rules, 'bare @allow must emit W_ALLOW_MISSING_REASON')
+        self.assertIn('W_TAIL_ALLOC_IN_LOOP', bare_rules, 'bare @allow must not suppress the underlying warning')
+        self.assertEqual(self.run_lint(main, '--deny-warnings').returncode, 1, 'bare @allow findings must still fail --deny-warnings')
+
+    def test_baseline_ack_workflow(self):
+        """C++ 704-794: ack ledger fields, deny/show behavior, and regressions."""
+        self.write_ack_project()
+        main = self.path('src/main.keel')
+        baseline_path = self.path('keel.baseline.json')
+        initial = self.run_lint(main, '--format=json')
+        initial_document = json.loads(initial.stdout)
+        finding_id = find_warning(initial_document, 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
+        self.assertTrue(finding_id, 'initial tail finding must have an id')
+        acked = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe', '--format=json')
+        self.assertEqual(acked.returncode, 0, f'keelc lint --ack must succeed: {acked.stderr}')
+        acked_document = json.loads(acked.stdout)
+        self.assertEqual(acked_document['acked_count'], 1, 'ack must report one acknowledged finding')
+        self.assertEqual(acked_document['warning_count'], 0, 'acked findings must leave the default warning list')
+        self.assertTrue(baseline_path.is_file(), 'ack must create keel.baseline.json')
+        ledger = json.loads(baseline_path.read_text())
+        self.assertEqual(ledger['schema_version'], 1, 'baseline schema_version must be 1')
+        self.assertEqual(len(ledger['entries']), 1, 'baseline must contain exactly one entry')
+        entry = ledger['entries'][0]
+        self.assertEqual(entry['id'], finding_id, 'baseline entry must keep the finding id')
+        self.assertEqual(entry['rule'], 'W_TAIL_ALLOC_IN_LOOP', 'baseline entry must record the rule')
+        self.assertEqual(entry['file'], 'src/main.keel', 'baseline entry must record the project-relative file')
+        self.assertEqual(entry['symbol'], 'build_batch', 'baseline entry must record the enclosing symbol')
+        self.assertEqual(entry['status'], 'confirmed_ok', 'baseline entry status must be confirmed_ok')
+        self.assertEqual(entry['reason'], 'reviewed safe', 'baseline entry must keep the confirmation reason')
+        self.assertEqual(len(entry['confirmed_at']), 10, 'baseline entry must record a YYYY-MM-DD date')
+        denied = self.run_lint(main, '--deny-warnings', '--format=json')
+        self.assertEqual(denied.returncode, 0, f'baseline-acked findings must not fail --deny-warnings: {denied.stderr}')
+        denied_document = json.loads(denied.stdout)
+        self.assertEqual(denied_document['warning_count'], 0, 'deny-warnings must not display acked findings by default')
+        self.assertEqual(denied_document['acked_count'], 1, 'deny-warnings must still count the baseline acknowledgement')
+        shown = self.run_lint(main, '--show-acked', '--format=json')
+        self.assertEqual(shown.returncode, 0, f'--show-acked must succeed: {shown.stderr}')
+        shown_warning = find_warning(json.loads(shown.stdout), 'W_TAIL_ALLOC_IN_LOOP')
+        self.assertIsNotNone(shown_warning, '--show-acked must include acked warnings')
+        self.assertEqual(shown_warning['ack_status'], 'acked_baseline', '--show-acked must report acked_baseline')
+        self.assertEqual(shown_warning['ack_reason'], 'reviewed safe', '--show-acked must report the baseline reason')
+        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n\npub fn second_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "y"\n        i = i + 1\n    }\n    return text\n}\n')
+        regressed = self.run_lint(main, '--deny-warnings', '--format=json')
+        self.assertEqual(regressed.returncode, 1, 'a new unacked warning must fail --deny-warnings')
+        regressed_document = json.loads(regressed.stdout)
+        self.assertEqual(regressed_document['acked_count'], 1, 'adding a new warning must not disturb the existing baseline entry')
+        self.assertEqual(regressed_document['warning_count'], 1, 'only the new unacked warning should be visible')
+        new_tail = find_warning(regressed_document, 'W_TAIL_ALLOC_IN_LOOP')
+        self.assertIsNotNone(new_tail)
+        self.assertNotEqual(new_tail['finding_id'], finding_id, 'the new warning must have its own finding id')
+
+    def test_baseline_stale_prune(self):
+        """C++ 795-828: stale baseline reporting and --update-baseline pruning."""
+        self.write_ack_project()
+        main = self.path('src/main.keel')
+        baseline_path = self.path('keel.baseline.json')
+        initial = self.run_lint(main, '--format=json')
+        finding_id = find_warning(json.loads(initial.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
+        acknowledged = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe')
+        self.assertEqual(acknowledged.returncode, 0, 'initial acknowledgement must succeed')
+        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> i64 {\n    return items\n}\n')
+        stale = self.run_lint(main, '--show-acked', '--format=json')
+        self.assertEqual(stale.returncode, 0, f'stale baseline detection must be non-fatal: {stale.stderr}')
+        stale_document = json.loads(stale.stdout)
+        self.assertEqual(stale_document['stale_baseline_count'], 1, 'removing the underlying code must make the baseline entry stale')
+        self.assertIn('W_STALE_BASELINE_ENTRY', warning_rules(stale_document), 'stale baseline entries must be reported with W_STALE_BASELINE_ENTRY')
+        pruned = self.run_lint(main, '--update-baseline', '--format=json')
+        self.assertEqual(pruned.returncode, 0, f'--update-baseline must prune cleanly: {pruned.stderr}')
+        self.assertEqual(json.loads(pruned.stdout)['stale_baseline_count'], 0, 'pruning must clear the stale baseline count')
+        self.assertEqual(json.loads(baseline_path.read_text())['entries'], [], 'pruned baseline must contain no stale entries')
+
+    def test_baseline_update_is_scoped(self):
+        """C++ 830-895: updating one source must preserve the sibling's ledger entry."""
+        self.write('keel.mod', '.{name: "scoped"}\n')
+        first = self.write('src/a.keel', SCOPED_TAIL.format(name='a'))
+        second = self.write('src/b.keel', SCOPED_TAIL.format(name='b'))
+        baseline_path = self.path('keel.baseline.json')
+        first_lint = self.run_lint(first, '--format=json')
+        second_lint = self.run_lint(second, '--format=json')
+        first_id = find_warning(json.loads(first_lint.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
+        second_id = find_warning(json.loads(second_lint.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
+        self.assertTrue(first_id and second_id and (first_id != second_id), 'scoped baseline fixtures need distinct findings')
+        self.assertEqual(self.run_lint(first, '--ack', first_id, '--reason', 'first reviewed').returncode, 0, 'acknowledging a.keel must succeed')
+        self.assertEqual(self.run_lint(second, '--ack', second_id, '--reason', 'second reviewed').returncode, 0, 'acknowledging b.keel must succeed')
+        updated = self.run_lint(first, '--update-baseline', '--format=json')
+        self.assertEqual(updated.returncode, 0, f'--update-baseline must succeed: {updated.stderr}')
+        updated_document = json.loads(updated.stdout)
+        self.assertEqual(updated_document['stale_baseline_count'], 0, "linting a.keel must not report b.keel's baseline as stale")
+        self.assertNotIn('W_STALE_BASELINE_ENTRY', warning_rules(updated_document), 'scoped update must not emit W_STALE_BASELINE_ENTRY for b.keel')
+        ledger = json.loads(baseline_path.read_text())
+        kept_first = False
+        kept_second = False
+        for entry in ledger['entries']:
+            if entry['id'] == first_id:
+                kept_first = True
+                self.assertEqual(entry['file'], 'src/a.keel', 'a.keel entry must stay scoped to src/a.keel')
+            if entry['id'] == second_id:
+                kept_second = True
+                self.assertEqual(entry['file'], 'src/b.keel', 'b.keel entry must stay scoped to src/b.keel')
+        self.assertTrue(kept_first and kept_second, 'linting a.keel --update-baseline must preserve b.keel entries')
+
+    def test_lint_does_not_mutate_source(self):
+        """C++ 897-930: lint preserves content, mtime, and inode."""
+        self.write('keel.mod', '.{name: "readonly"}\n')
+        main = self.write('src/main.keel', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        before_content = main.read_bytes()
+        before_stat = main.stat()
+        linted = self.run_lint(main, '--format=json')
+        self.assertEqual(linted.returncode, 0, f'read-only lint must succeed: {linted.stderr}')
+        self.assertEqual(main.read_bytes(), before_content, 'lint must not rewrite user source')
+        after_stat = main.stat()
+        self.assertEqual(after_stat.st_mtime_ns, before_stat.st_mtime_ns, 'lint must not touch source mtime')
+        if os.name != 'nt':
+            self.assertEqual(after_stat.st_ino, before_stat.st_ino, 'lint must not replace the user source inode')
+
+    def test_bare_anyerror_erasure(self):
+        """C++ 932-951: only the public bare AnyError boundary is hinted."""
+        source = ROOT / 'tests/issues/071_err_tree/boundary.keel'
+        linted = self.run_lint(source, '--ai-hints', '--format=json')
+        self.assertEqual(linted.returncode, 0, 'bare erasure must be a nonfatal AI hint: ' + linted.stderr + linted.stdout)
+        count = 0
+        for warning in json.loads(linted.stdout)['warnings']:
+            if warning['rule'] != 'bare_anyerror_erasure':
+                continue
+            count += 1
+            self.assertEqual(warning['code'], 'W0111')
+            self.assertTrue(warning['symbol'].endswith('bare'), 'the finding must identify only the public package boundary')
+            self.assertIn('.context_coded(', warning['ai_hint'], 'the finding must describe how to attach context')
+        self.assertEqual(count, 1, 'one boundary should erase a foreign error without context')
+        ordinary = self.run_lint(source, '--format=json')
+        self.assertEqual(ordinary.returncode, 0)
+        self.assertNotIn('bare_anyerror_erasure', warning_rules(json.loads(ordinary.stdout)), 'bare erasure should stay silent without --ai-hints')
+
+    def test_ai_hints_and_hard_error_immunity(self):
+        """C++ 953-1028: AI candidate hints and hard-error/baseline immunity."""
+        self.write('keel.mod', '.{name: "aidemo"}\n')
+        leaf = self.write('src/leaf.keel', 'package aidemo.leaf\n\npub fn add(left: i64, right: i64) -> i64 {\n    return left + right\n}\n')
+        hinted = self.run_lint(leaf, '--ai-hints', '--format=json')
+        self.assertEqual(hinted.returncode, 0, f'--ai-hints must keep hints non-fatal: {hinted.stderr}')
+        hinted_document = json.loads(hinted.stdout)
+        pure = find_warning(hinted_document, 'W_MISSING_PURE_CANDIDATE')
+        no_alloc = find_warning(hinted_document, 'W_MISSING_NO_ALLOC_CANDIDATE')
+        self.assertIsNotNone(pure, '--ai-hints must report W_MISSING_PURE_CANDIDATE')
+        self.assertIsNotNone(no_alloc, '--ai-hints must report W_MISSING_NO_ALLOC_CANDIDATE')
+        for warning in (pure, no_alloc):
+            self.assertEqual(warning['category'], 'ai_optimization', 'AI candidate category must be ai_optimization')
+            self.assertTrue(warning['ai_hint'], 'AI candidate must carry a rich ai_hint')
+            self.assertTrue(warning['suggested_annotation'], 'AI candidate must carry a suggested_annotation')
+            self.assertIn(warning['finding_id'], warning['ack_command'], 'AI candidate ack_command must contain its finding id')
+        self.assertEqual(pure['suggested_annotation'], '@pure', 'pure candidate must suggest @pure')
+        self.assertEqual(no_alloc['suggested_annotation'], '@no_alloc', 'no_alloc candidate must suggest @no_alloc')
+        self.assertIn('W_MISSING_PURE_CANDIDATE', warning_rules(hinted_document), 'AI hints must be visible when requested')
+        silent = self.run_lint(leaf, '--format=json')
+        silent_rules = warning_rules(json.loads(silent.stdout))
+        self.assertNotIn('W_MISSING_PURE_CANDIDATE', silent_rules)
+        self.assertNotIn('W_MISSING_NO_ALLOC_CANDIDATE', silent_rules, 'optimization candidates must stay silent without --ai-hints')
+        broken = self.write('src/broken.keel', 'package aidemo.broken\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "attempt to hide a hard error")\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
+        errors = self.run_lint(broken, '--format=json')
+        self.assertEqual(errors.returncode, 1, 'hard errors must fail even when wrapped in @allow')
+        error_document = json.loads(errors.stdout)
+        self.assertGreaterEqual(error_document['error_count'], 1, 'hard errors must remain in the error list')
+        self.assertIn('"E0202"', errors.stdout, '@allow must never suppress a hard E* diagnostic')
+        self.write('keel.baseline.json', '{\n  "schema_version": 1,\n  "entries": [\n    {\n      "id": "000000000001",\n      "rule": "E0202",\n      "file": "src/broken.keel",\n      "symbol": "broken",\n      "status": "confirmed_ok",\n      "reason": "attempt to hide a hard error",\n      "confirmed_at": "2026-11-26"\n    }\n  ]\n}\n')
+        baseline_errors = self.run_lint(broken, '--format=json')
+        self.assertEqual(baseline_errors.returncode, 1, 'a baseline entry must never suppress a hard error')
+        self.assertIn('"E0202"', baseline_errors.stdout, 'hard E* diagnostics must survive baseline matching')
+
+    def test_inspect_ai_context_json(self):
+        """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
+        self.write('keel.mod', '.{name: "demo"}\n')
+        main = self.write('src/main.keel', AI_CONTEXT_MAIN)
+        result = self.run_ai_context(main, '--format=json')
+        self.assertEqual(result.returncode, 0, 'inspect ai-context must succeed: ' + result.stderr + result.stdout)
+        document = json.loads(result.stdout)
+        self.assertEqual(document['schema_version'], 1, 'ai-context schema_version must be 1')
+        self.assertEqual(document['command'], 'inspect.ai-context', 'ai-context command name is wrong')
+        self.assertIn('main.keel', document['file'], 'ai-context must report the inspected file')
+        self.assertEqual(document['package'], 'demo.ai', 'ai-context must report the Stage-1 package')
+        self.assertTrue(string_array_contains(document['imports'], 'std.math'), 'ai-context must report Stage-1 imports')
+        symbols = document['symbols']
+        self.assertGreaterEqual(len(symbols), 4, 'ai-context must list file symbols')
+        big = find_named(document, 'symbols', 'BigPayload')
+        compute = find_named(document, 'symbols', 'compute')
+        helper = find_named(document, 'symbols', 'helper')
+        self.assertIsNotNone(big)
+        self.assertIsNotNone(compute)
+        self.assertIsNotNone(helper, 'ai-context must list BigPayload, compute, and helper')
+        self.assertEqual(big['kind'], 'struct', 'BigPayload must stay a struct symbol')
+        self.assertEqual(big['estimated_bytes'], 72, 'ai-context must estimate BigPayload at 72 bytes')
+        self.assertTrue(string_array_contains(helper['annotations'], '@pure'), 'ai-context must expose function annotations')
+        self.assertTrue(string_array_contains(compute['context_slots_touched'], 'context.REQUEST'), 'ai-context must detect context slots')
+        self.assertTrue(string_array_contains(compute['context_slots_touched'], 'with(mem: arena)'), 'ai-context must detect with(...) slots')
+        self.assertTrue(string_array_contains(compute['calls'], 'helper'), 'ai-context must expose direct callees')
+        self.assertTrue(any((site['kind'] == 'new' for site in compute['allocation_sites'])), 'ai-context must report managed allocation sites')
+        self.assertTrue(document['call_graph'], 'ai-context must forward Stage-1 call records')
+        self.assertTrue(document['context_uses'], 'ai-context must forward Stage-1 context records')
+        self.assertTrue(document['mgr_graph']['nodes'], 'ai-context must forward Stage-1 manager records')
+        self.assertTrue(string_array_contains(big['callers'], 'compute'))
+        self.assertTrue(string_array_contains(big['callers'], 'helper'), 'ai-context must expose in-file callers')
+        large = find_rule(document, 'findings', 'W_LARGE_VALUE_COPY')
+        self.assertIsNotNone(large, 'ai-context findings must include W_LARGE_VALUE_COPY')
+        self.assertEqual(large['category'], 'tail_latency', 'large value findings must be tail_latency')
+        self.assertEqual(len(large['finding_id']), 12, 'ai-context findings need stable finding ids')
+        self.assertIn('72', large['ai_hint'], 'large value ai_hint must include the estimated byte size')
+        self.assertIn(large['finding_id'], large['ack_command'], 'ai-context findings need an ack command')
+        self.assertEqual(large['suggested_annotation'], 'ref', 'large value findings should suggest a reference parameter')
+        self.assertEqual(document['acked_findings_count'], 0, 'fresh ai-context must report zero acked findings')
+        self.assertTrue(document['summary']['module_boundaries'], 'ai-context summary must describe module boundaries')
+        self.assertTrue(document['summary']['tail_latency_risks'], 'ai-context summary must list tail-latency risks')
+        filtered = self.run_ai_context(main, '--symbol', 'compute', '--format=json')
+        self.assertEqual(filtered.returncode, 0, f'ai-context --symbol must succeed: {filtered.stderr}')
+        filtered_document = json.loads(filtered.stdout)
+        self.assertEqual(len(filtered_document['symbols']), 1, 'ai-context --symbol must filter to one symbol')
+        self.assertEqual(filtered_document['symbols'][0]['name'], 'compute', 'ai-context --symbol must keep the requested symbol')
+        human = self.run_ai_context(main)
+        self.assertEqual(human.returncode, 0, f'ai-context human output must succeed: {human.stderr}')
+        self.assertIn('package: demo.ai', human.stdout)
+        self.assertIn('compute', human.stdout)
+        self.assertIn('findings:', human.stdout, 'ai-context human output must stay concise and informative')
+        finding_id = large['finding_id']
+        self.run_lint(main, '--ack', finding_id, '--reason', 'cold admin path')
+        self.assertTrue(self.path('keel.baseline.json').is_file(), 'acking an ai-context finding must create keel.baseline.json')
+        after_ack = self.run_ai_context(main, '--format=json')
+        self.assertEqual(after_ack.returncode, 0, f'ai-context after ack must succeed: {after_ack.stderr}')
+        self.assertGreaterEqual(json.loads(after_ack.stdout)['acked_findings_count'], 1, 'ai-context must count findings acknowledged through keel.baseline.json')
+
+    def test_ai_context_ack_argv_quotes_paths(self):
+        """C++ 1171-1220: structured ack argv and shell-quoted spaced paths."""
+        self.write('keel.mod', '.{name: "spacedemo"}\n')
+        main = self.write('dir with spaces/main.keel', 'package spacedemo.main\n\nstruct WidePayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: WidePayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
+        result = self.run_ai_context(main, '--format=json')
+        self.assertEqual(result.returncode, 0, 'ai-context with a spaced path must succeed: ' + result.stderr + result.stdout)
+        document = json.loads(result.stdout)
+        finding = find_rule(document, 'findings', 'W_LARGE_VALUE_COPY')
+        self.assertIsNotNone(finding, 'spaced fixture must report a large value finding')
+        argv = finding['ack_argv']
+        self.assertGreaterEqual(len(argv), 7, 'ai-context findings must expose a structured ack argv')
+        self.assertEqual(argv[0], 'keelc')
+        self.assertEqual(argv[1], 'lint', 'ack argv must start with `keelc lint`')
+        file_argument = argv[2]
+        self.assertIn('dir with spaces', file_argument, 'ack argv must keep the spaced path as one argument')
+        self.assertEqual(argv[3], '--ack')
+        self.assertEqual(argv[4], finding['finding_id'], 'ack argv must carry the finding id')
+        self.assertIn("'" + file_argument + "'", finding['ack_command'], 'ack command text must shell-quote paths containing spaces')
+        human = self.run_ai_context(main)
+        self.assertEqual(human.returncode, 0, f'human ai-context must succeed: {human.stderr}')
+        self.assertIn('ack: ', human.stdout)
+        self.assertIn("'" + file_argument + "'", human.stdout, 'human ai-context ack command must quote the spaced path: ' + human.stdout)
+
+    def test_large_value_copy_lint(self):
+        """C++ 1245-1294: large-value warning details and reasoned suppression."""
+        self.write('keel.mod', '.{name: "large"}\n')
+        main = self.write('src/main.keel', LARGE_VALUE_MAIN)
+        initial = self.run_lint(main, '--format=json')
+        self.assertEqual(initial.returncode, 0, f'large value copy must be a non-fatal warning: {initial.stderr}')
+        large = find_warning(json.loads(initial.stdout), 'W_LARGE_VALUE_COPY')
+        self.assertIsNotNone(large, f'expected W_LARGE_VALUE_COPY: {initial.stdout}')
+        self.assertIn('72', large['message'], 'W_LARGE_VALUE_COPY message must include the exact byte size')
+        self.assertIn('72', large['ai_hint'], 'W_LARGE_VALUE_COPY ai_hint must include the exact byte size')
+        self.assertEqual(large['category'], 'tail_latency', 'W_LARGE_VALUE_COPY must be a tail-latency finding')
+        self.write('src/main.keel', 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\n@allow(W_LARGE_VALUE_COPY, reason: "cold admin path")\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
+        allowed = self.run_lint(main, '--format=json')
+        self.assertEqual(allowed.returncode, 0, f'reasoned @allow must silence large value copies: {allowed.stderr}')
+        allowed_document = json.loads(allowed.stdout)
+        self.assertNotIn('W_LARGE_VALUE_COPY', warning_rules(allowed_document), 'reasoned @allow must remove W_LARGE_VALUE_COPY from visible warnings')
+        self.assertEqual(allowed_document['warning_count'], 0, 'reasoned @allow must leave no visible large-value warning')
+        self.assertEqual(allowed_document['acked_count'], 1, 'reasoned @allow must count as an inline acknowledgement')
+
+    def test_annotation_driven_lints(self):
+        """C++ 1296-1356: allocation and suspension inside negative-effect annotations."""
+        self.write('keel.mod', '.{name: "annotated"}\n')
+        alloc = self.write('src/alloc.keel', 'package demo.alloc\n\nimport std.collections\n\n@no_alloc\npub fn fast() -> i64 {\n    let values = Vec[i64].new()\n    return 0\n}\n')
+        alloc_result = self.run_lint(alloc, '--format=json')
+        alloc_warning = find_warning(json.loads(alloc_result.stdout), 'W_ALLOC_IN_NO_ALLOC')
+        self.assertIsNotNone(alloc_warning, 'expected W_ALLOC_IN_NO_ALLOC inside an @no_alloc function: ' + alloc_result.stdout)
+        self.assertEqual(alloc_warning['category'], 'tail_latency', 'allocation in @no_alloc must be a tail_latency finding')
+        self.assertEqual(alloc_warning['suggested_annotation'], '@no_alloc', 'allocation finding must suggest keeping @no_alloc')
+        suspend = self.write('src/suspend.keel', 'package demo.suspend\n\nimport std.sync\n\n@no_suspend\npub fn wait(channel: Channel) -> i64 {\n    let value = channel.recv()\n    return value\n}\n')
+        suspend_result = self.run_lint(suspend, '--format=json')
+        suspend_warning = find_warning(json.loads(suspend_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND')
+        self.assertIsNotNone(suspend_warning, 'expected W_SUSPEND_IN_NO_SUSPEND inside @no_suspend: ' + suspend_result.stdout)
+        self.assertEqual(suspend_warning['category'], 'tail_latency', 'suspend in @no_suspend must be a tail_latency finding')
+        self.assertEqual(suspend_warning['suggested_annotation'], '@no_suspend', 'suspend finding must suggest keeping @no_suspend')
+        query = self.write('src/query.keel', 'package demo.query\n\n@no_suspend\npub fn query(value: i64) -> i64 {\n    return value * 2\n}\n\n@no_suspend\npub fn caller(value: i64) -> i64 {\n    return query(value)\n}\n')
+        quiet_result = self.run_lint(query, '--format=json')
+        self.assertIsNone(find_warning(json.loads(quiet_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND'), 'a @no_suspend callee named like a suspendable operation must not be flagged: ' + quiet_result.stdout)
+
+    def test_check_recursive_targets(self):
+        """C++ 1358-1395: recursive, src/..., and post-`--` target routing."""
+        self.write('keel.mod', '.{name: "checkdemo"}\n')
+        self.write('src/main.keel', 'package checkdemo.main\npub fn main() -> i64 { return 0 }\n')
+        self.write('src/nested/bad.keel', 'package checkdemo.nested.bad\npub fn broken() -> i64 {\n    let value: i64 = "text"\n    return value\n}\n')
+        human = self.run_check('./...', cwd=self.fixture)
+        self.assertEqual(human.returncode, 1, './... must fail when a nested target is broken')
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', human.stdout, f'recursive check summary must count nested targets: {human.stdout}')
+        checked = self.run_check('./...', '--format=json', cwd=self.fixture)
+        self.assertEqual(checked.returncode, 1, 'recursive JSON check must propagate failures')
+        document = json.loads(checked.stdout)
+        self.assertEqual(document['checked'], 2)
+        self.assertEqual(document['passed'], 1)
+        self.assertEqual(document['failed'], 1, 'recursive JSON summary is inconsistent')
+        routed = self.run_check('src/...', cwd=self.fixture)
+        self.assertEqual(routed.returncode, 1)
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'keelc check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
+        after_separator = self.run_check('--', 'src/main.keel', 'src/nested/bad.keel', cwd=self.fixture)
+        self.assertEqual(after_separator.returncode, 1)
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', after_separator.stdout, 'check must keep routing multiple positionals after --: ' + after_separator.stdout + after_separator.stderr)
+
+    def test_check_explicit_targets(self):
+        """C++ 1397-1442: directory/files selection, JSON schema, paths, and lints."""
+        self.write('keel.mod', '.{name: "checkdemo"}\n')
+        first = self.write('sub/a.keel', 'package checkdemo.a\npub fn a() -> i64 { let unused: i64 = 42; return 0 }\n')
+        second = self.write('sub/b.keel', 'package checkdemo.b\npub fn b() -> i64 { return 1 }\n')
+        self.write('other/bad.keel', 'package checkdemo.bad\npub fn broken() -> i64 { return "text" }\n')
+        for inputs in (('sub',), ('sub/a.keel', 'sub/b.keel')):
+            human = self.run_check(*inputs, cwd=self.fixture)
+            self.assertEqual(human.returncode, 0)
+            self.assertIn('checked 2 target(s): 2 passed, 0 failed', human.stdout)
+            self.assertIn('checking sub/a.keel\n', human.stdout)
+            self.assertIn('checking sub/b.keel\n', human.stdout, 'check must run only the requested targets: ' + human.stdout + human.stderr)
+        checked = self.run_check('sub', '--format=json', cwd=self.fixture)
+        self.assertEqual(checked.returncode, 0, 'JSON check must ignore the broken sibling: ' + checked.stdout + checked.stderr)
+        document = json.loads(checked.stdout)
+        self.assertEqual(document['schema_version'], 1)
+        self.assertEqual(document['command'], 'check')
+        self.assertEqual(document['checked'], 2)
+        self.assertEqual(document['passed'], 2)
+        self.assertEqual(document['failed'], 0, 'JSON check must report its schema, command, and target counts')
+        targets = document['targets']
+        self.assertEqual(len(targets), 2)
+        self.assertEqual(targets[0]['path'], canonical_path(first))
+        self.assertEqual(targets[1]['path'], canonical_path(second), 'JSON check must report both requested targets')
+        for target in targets:
+            self.assertEqual(target['status'], 'pass')
+            self.assertIsInstance(target['diagnostics'], list)
+            self.assertIsInstance(target['lints'], list, 'JSON check must report diagnostic and lint arrays for each target')
+        self.assertTrue(any((lint['rule'] == 'unused_variables' for lint in targets[0]['lints'])), 'JSON check must keep target lints: ' + checked.stdout)
+
+    def test_check_all_targets(self):
+        """C++ 1444-1488: plain check versus --all-targets discovery and JSON counts."""
+        self.write('keel.mod', '.{name: "demo"}\n')
+        self.write('src/main.keel', 'package demo.main\npub fn main() -> i64 { return 0 }\n')
+        self.write('src/lib.keel', 'package demo\npub fn answer() -> i64 { return 42 }\n')
+        extra = self.write('src/extra.keel', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
+        self.write('tests/logic_test.keel', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
+        self.write('examples/sample.keel', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
+        normal = self.run_check(self.fixture, cwd=ROOT)
+        self.assertEqual(normal.returncode, 0, 'plain keelc check must only inspect the entry source')
+        all_targets = self.run_check(self.fixture, '--all-targets', cwd=ROOT)
+        self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.keel error')
+        self.assertIn('checked 5 target(s): 4 passed, 1 failed', all_targets.stdout, '--all-targets must discover bin, lib, tests, examples, and extra src files: ' + all_targets.stdout)
+        for expected in (self.path('src/main.keel'), self.path('src/lib.keel'), self.path('src/extra.keel'), self.path('tests/logic_test.keel'), self.path('examples/sample.keel')):
+            self.assertIn(canonical_path(expected), all_targets.stdout, f'--all-targets output is missing {expected}')
+        self.assertIn(canonical_path(extra), all_targets.stdout, 'the unreferenced failing target must be reported')
+        checked = self.run_check(self.fixture, '--all-targets', '--format=json', cwd=ROOT)
+        self.assertEqual(checked.returncode, 1, '--all-targets JSON must propagate the failure')
+        document = json.loads(checked.stdout)
+        self.assertEqual(document['checked'], 5)
+        self.assertEqual(document['failed'], 1, '--all-targets JSON summary is inconsistent')
+
+    def test_stage1_comptime_companion(self):
+        """C++ 1490-1527: stable .bmeta and refreshed executable comptime companion."""
+        producer = self.write('lib/api.keel', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 1 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
+        consumer = self.write('lib/main.keel', 'package consumer\nimport api\nfn main() -> i64 {\n    assert_eq(comptime answer(40), 42)\n    return 0\n}\n')
+        header_path = producer.parent / 'api.bmeta'
+        companion_path = producer.parent / 'api.comptime'
+
+        def export_header():
+            with header_path.open('w', encoding='utf-8') as output:
+                result = subprocess.run([COMPILER, 'check', str(producer), '--emit-bmeta'], stdout=output, stderr=subprocess.PIPE, text=True, cwd=str(self.fixture), env=self.base_env, timeout=120)
+            self.assertEqual(result.returncode, 0, 'Stage-1 could not export comptime metadata: ' + result.stderr)
+        export_header()
+        header = header_path.read_bytes()
+        companion = companion_path.read_bytes()
+        self.assertNotIn(b'comptime_body', header, 'the executable comptime body must be stored outside .bmeta')
+        self.write('lib/api.keel', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 2 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
+        export_header()
+        self.assertEqual(header_path.read_bytes(), header, 'changing a private comptime function must preserve the header')
+        self.assertNotEqual(companion_path.read_bytes(), companion, 'changing a private comptime function must refresh its executable asset')
+        producer.rename(self.fixture / 'producer.keel')
+        result = self.run_cli(['run', consumer], cwd=self.fixture)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_memory_sanitizer_cli(self):
+        """C++ 1529-1553: --sanitize=mem reaches run args and tests."""
+        main = self.write('main.keel', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\ntest "memory sanitizer flag reaches tests" {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")\n}\n')
+        run = self.run_cli(['run', main, '--sanitize=mem', '--', '--sanitize=mem'], cwd=self.fixture, timeout=240)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        test = self.run_cli(['test', main, '--sanitize=mem'], cwd=self.fixture, timeout=240)
+        self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+
+    def test_stage1_body_snapshot(self):
+        """C++ 1555-1628: body facts, sidecar refresh, manager graph, and pure-leaf lint."""
+        fixture = ROOT / 'tests/stage1_conformance/v1_p1_bmeta_snapshot.keel'
+        result = self.run_check(fixture, '--emit-sema-json', cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        snapshot = json.loads(result.stdout)
+        self.assertTrue(snapshot.get('body_facts_available'), 'Stage-1 must emit typed body facts')
+        dispatch = 'conformance.bmeta_snapshot.dispatch'
+        process = 'conformance.bmeta_snapshot.process'
+        for kind in ('direct', 'method', 'indirect', 'dyn'):
+            self.assertTrue(any((call['caller'] == dispatch and call['kind'] == kind for call in snapshot['call_graph'])), f'missing call kind {kind}')
+        for slot, operation in (('mem', 'bind'), ('REQUEST', 'bind'), ('REQUEST', 'read')):
+            self.assertTrue(any((use['function'] == process and use['slot'] == slot and (use['operation'] == operation) for use in snapshot['context_uses'])), f'missing context operation {slot}/{operation}')
+        self.assertTrue(any((fact['function'] == process and fact['may_allocate'] and fact['has_side_effects'] for fact in snapshot['inferred_effects'])), 'managed allocation and context reads must change inferred effects')
+        graph = snapshot['mgr_graph']
+
+        def node_id(name):
+            for node in graph['nodes']:
+                if node['name'] == name and node['function'] == process:
+                    return node['id']
+            return ''
+        mem = node_id('mem')
+        request = node_id('REQUEST')
+        self.assertTrue(mem and request)
+        self.assertTrue(any((edge['from'] == mem and edge['to'] == request for edge in graph['edges'])), 'mgr_graph must preserve nested scope hierarchy')
+        updated = self.root / 'updated'
+        updated.mkdir(parents=True, exist_ok=True)
+        source = fixture.read_text()
+        first = source.find('pub fn process()')
+        end = source.find('fn main()', first)
+        self.assertGreaterEqual(first, 0)
+        self.assertGreaterEqual(end, 0, 'missing body-cutoff fixture function')
+        source = source[:first] + 'fn additional_helper() -> i64 { return 43 }\npub fn process() -> i64 { return additional_helper() }\n\n' + source[end:]
+        modified = self.write('snapshot.keel', source, base=updated)
+
+        def invoke(path, flag):
+            output = self.run_check(path, flag, cwd=ROOT)
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            return output.stdout
+        self.assertEqual(invoke(fixture, '--emit-bmeta'), invoke(modified, '--emit-bmeta'), 'removing the nested manager scope and adding a private helper must preserve .bmeta')
+        updated_json = invoke(modified, '--emit-sema-json')
+        changed = json.loads(updated_json)
+        self.assertTrue(changed.get('body_facts_available'))
+        self.assertTrue(any((call['caller'] == process and call['callee'].endswith('.additional_helper') for call in changed['call_graph'])), 'a private implementation change must refresh the sidecar call graph')
+        self.assertFalse(any((node['function'] == process and node['kind'] == 'scope' for node in changed['mgr_graph']['nodes'])), 'a private implementation change must refresh the sidecar manager graph')
+        linted = self.run_lint(modified, '--ai-hints', '--format=json', cwd=ROOT)
+        self.assertEqual(linted.returncode, 0, linted.stdout + linted.stderr)
+        self.assertTrue(any((warning['rule'] == 'W_MISSING_PURE_CANDIDATE' and warning['symbol'] == 'additional_helper' for warning in json.loads(linted.stdout)['warnings'])), 'lint must use Stage-1 inferred effects for a newly introduced pure leaf')
+
+    def test_bmeta_body_cutoff(self):
+        """C++ 1630-1668: private implementation changes preserve .bmeta bytes."""
+        contracts = 'package api\npub const LIMIT: i64 = 4 + 5\npub struct Entry { pub count: i64 = LIMIT }\npub enum Choice { Empty, Count(i64) }\npub trait Read { type Item; fn read(self) -> Self.Item; }\npub fn fixed[const N: i64](values: [N]i64) -> i64 { return N }\npub fn refs(a: ref Entry, b: ref mut Entry, c: ref frozen Entry) -> i64 { return a.count }\n'
+
+        def run(executable):
+            result = self.run_check(self.path('api.keel'), '--emit-bmeta', compiler=executable, cwd=self.fixture)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+        self.write('api.keel', contracts + 'fn helper(n: i64) -> i64 { return n + 1 }\npub fn process(n: i64) -> i64 { return helper(n) }\n')
+        header = run(COMPILER)
+        if BOOTSTRAP:
+            self.assertEqual(header, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on header bytes')
+        self.write('api.keel', contracts + 'fn extra(n: i64) -> i64 { return n + 2 }\nfn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\nfn helper(n: i64) -> i64 { return extra(n) }\npub fn process(n: i64) -> i64 { print_i64(n); return n }\n')
+        self.assertEqual(run(COMPILER), header, 'private helpers, dyn instantiations, and body effects must leave metadata byte-identical')
+        if BOOTSTRAP:
+            self.assertEqual(run(BOOTSTRAP), header)
+        self.write('api.keel', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend @inline(.always) pub fn process(n: i64) -> i64 { return n }\n')
+        changed = run(COMPILER)
+        if BOOTSTRAP:
+            self.assertEqual(changed, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on explicit effects')
+        self.assertIn('"annotations":[{"name":"inline","args":[".","always"]}]', changed, 'explicit header annotations and their arguments must be serialized')
+        self.assertNotEqual(json.loads(changed)['semantic_fingerprint'], json.loads(header)['semantic_fingerprint'], 'an explicit effect annotation must invalidate the package fingerprint')
+
+    def test_check_raw_modes(self):
+        """C++ 1670-1705: semantic/syntax raw modes, manifest fetch, and concatenation."""
+        source = self.write('raw.keel', 'package raw\npub fn main() -> i64 { return 0 }\n')
+        semantic = self.run_check(source, '--emit-sema-json', cwd=self.fixture)
+        self.assertEqual(semantic.returncode, 0, '--emit-sema-json must succeed')
+        self.assertIn('"schema_version"', semantic.stdout, '--emit-sema-json must emit the Stage-1 snapshot')
+        syntax = self.run_check(source, '--syntax-only', cwd=self.fixture)
+        self.assertEqual(syntax.returncode, 0, '--syntax-only must succeed for valid source')
+        self.write('app/keel.mod', '{name: "app", paths: ["src"],\ndeps: .{mounted: .{package: "library", path: "../lib"}}}')
+        self.write('lib/keel.mod', '{name: "library", paths: ["src"]}')
+        self.write('lib/src/lib.keel', 'package library\npub fn answer() -> i64 { return 42 }\n')
+        first = self.write('app/src/first.keel', 'package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
+        second = self.write('app/src/second.keel', 'package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
+        fetch = self.run_cli(['fetch'], cwd=self.fixture / 'app')
+        self.assertEqual(fetch.returncode, 0, "could not fetch the fixture's local manifest dependency: " + fetch.stdout + fetch.stderr)
+        first_snapshot = self.run_check(first, '--emit-sema-json', cwd=ROOT)
+        second_snapshot = self.run_check(second, '--emit-sema-json', cwd=ROOT)
+        self.assertEqual(first_snapshot.returncode, 0)
+        self.assertEqual(second_snapshot.returncode, 0, 'single-target semantic snapshots must resolve the manifest alias: ' + first_snapshot.stdout + second_snapshot.stdout + first_snapshot.stderr + second_snapshot.stderr)
+        combined = self.run_check(first, second, '--emit-sema-json', cwd=ROOT)
+        self.assertEqual(combined.returncode, 0)
+        self.assertEqual(combined.stdout, first_snapshot.stdout + second_snapshot.stdout, 'multi-target semantic snapshots must match single-target checks: ' + combined.stdout + combined.stderr)
+
+    def test_check_watch(self):
+        """C++ 1963-2016: watch discovery excludes neighbors and repairs the target."""
+        self.write('keel.mod', '.{name: "watch"}\n')
+        untargeted = self.write('sub/untargeted.keel', 'package watch.untargeted\npub fn broken() -> i64 { return "text" }\n')
+        added = self.path('sub/added.keel')
+        ignored = self.path('other/ignored.keel')
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        source = self.write('sub/main.keel', 'package watch.main\npub fn main() -> i64 {\n    let value: i64 = "broken"\n    return value\n}\n')
+
+        def writer():
+            time.sleep(0.7)
+            ignored.write_text('package watch.ignored\npub fn broken() -> i64 { return "text" }\n')
+            added.write_text('package watch.added\npub fn added() -> i64 { return 1 }\n')
+            time.sleep(1.3)
+            source.write_text('package watch.main\npub fn main() -> i64 {\n    let value: i64 = 42\n    return value\n}\n')
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            watched = self.run_check(source, '--watch', '--watch-cycles=3', cwd=self.fixture, timeout=60)
+        finally:
+            thread.join(timeout=10)
+        self.assertEqual(watched.returncode, 0, 'watch must exit 0 after the edited target becomes clean: ' + watched.stderr + watched.stdout)
+        self.assertIn('[watch]', watched.stdout)
+        self.assertIn('changed:', watched.stdout, 'watch must delimit changed-file re-checks with a timestamp')
+        self.assertIn('0 passed, 1 failed', watched.stdout, f'watch must report the initial failing check: {watched.stdout}')
+
+        def displayed_path(text):
+            path = Path(text)
+            return canonical_path(path if path.is_absolute() else self.fixture / path)
+        observed = set()
+        for line in watched.stdout.splitlines():
+            if line.startswith('[watch]') and 'changed: ' in line:
+                observed.add(displayed_path(line.split('changed: ', 1)[1]))
+            elif line.startswith('checking '):
+                observed.add(displayed_path(line.removeprefix('checking ')))
+        self.assertIn(canonical_path(added), observed, f'watch must discover a newly created .keel file: {watched.stdout}')
+        self.assertNotIn(canonical_path(untargeted), observed)
+        self.assertNotIn(canonical_path(ignored), observed, 'watch must skip existing neighbors and files created in sibling directories: ' + watched.stdout)
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', watched.stdout)
+        self.assertIn('1 passed, 0 failed', watched.stdout, 'watch must re-check the discovered target and its repaired sibling')
+
+    def test_lint_symlink_dispatch(self):
+        """C++ 2018-2031: a symlinked keel binary still dispatches lint."""
+        if os.name == 'nt':
+            self.skipTest('symlinked compiler dispatch is Unix-only in the C++ baseline')
+        self.write_lint_project()
+        alias = self.path('keel')
+        try:
+            os.symlink(COMPILER, alias)
+        except OSError as error:
+            self.skipTest(f'could not create compiler symlink: {error}')
+        result = self.run_cli(['lint', self.path('src/main.keel')], compiler=alias, cwd=self.fixture)
+        self.assertEqual(result.returncode, 0, 'symlinked keel binary must still dispatch lint: ' + result.stdout + result.stderr)
+
+    @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public keelc CLI exposes these inputs or the resulting in-process snapshot fields.')
+    def test_check_stage1_result(self):
+        """Blocked in-process analyzer snapshot mapping (C++ 1707-1738)."""
+
+    @unittest.skip('blocked: test_check_stage1_result_validation (C++ 1740-1769) must feed malformed custom analyzer JSON and observe check_with_stage1 acceptance/rejection; the public CLI has no custom-analyzer registration or snapshot-validation surface.')
+    def test_check_stage1_result_validation(self):
+        """Blocked in-process analyzer validation mapping (C++ 1740-1769)."""
+
+    @unittest.skip('blocked: test_stage1_analyzer_arena_cleanup (C++ 1771-1827) observes request arena identity, managed-ref retirement, unique_ptr destruction, caller cleanup restoration, trap text, and exception propagation; none are observable through the public CLI.')
+    def test_stage1_analyzer_arena_cleanup(self):
+        """Blocked runtime arena/cleanup mapping (C++ 1771-1827)."""
+
+    @unittest.skip('blocked: test_stage1_analyzer_trap_cleanup_guard (C++ 1829-1915) inspects cleanup-node stack/heap release counts, trap reason, invalid pop exit status, and caller cleanup-chain restoration; these require direct runtime C ABI hooks.')
+    def test_stage1_analyzer_trap_cleanup_guard(self):
+        """Blocked runtime cleanup-guard mapping (C++ 1829-1915)."""
+
+    @unittest.skip('blocked: test_tracking_oom_runs_outer_rollbacks (C++ 1917-1961) injects a malloc failure and asserts ordered inner/outer rollback output plus the exact exit status 101; the public CLI cannot replace malloc or drive cleanup rollback.')
+    def test_tracking_oom_runs_outer_rollbacks(self):
+        """Blocked runtime OOM rollback mapping (C++ 1917-1961)."""
+
+def default_compiler():
+    candidate = ROOT / 'build/macos-arm64-release/keelc'
+    return str(candidate) if candidate.is_file() else ''
+
+def main():
+    parser = argparse.ArgumentParser(description='Migrated lint/check L3 tests')
+    parser.add_argument('compiler', nargs='?')
+    parser.add_argument('bootstrap', nargs='?')
+    arguments, remaining = parser.parse_known_args()
+    global COMPILER, BOOTSTRAP
+    compiler = arguments.compiler or default_compiler()
+    if not compiler:
+        parser.error('provide the path to keelc')
+    if not Path(compiler).is_file():
+        parser.error(f'compiler does not exist: {compiler}')
+    COMPILER = canonical_path(compiler)
+    BOOTSTRAP = canonical_path(arguments.bootstrap) if arguments.bootstrap else ''
+    if BOOTSTRAP and (not Path(BOOTSTRAP).is_file()):
+        parser.error(f'bootstrap compiler does not exist: {BOOTSTRAP}')
+    unittest.main(argv=[sys.argv[0], *remaining])
+if __name__ == '__main__':
+    main()
