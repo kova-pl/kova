@@ -1,9 +1,10 @@
 package keelc_stage1
 
 import obs_client
+import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.internal.rt.{keel_task_ambient_cancel}
+import std.mem.{__alloc_state, __free_state}
 import std.text.{byte_at, byte_len}
 
 // rt_tls_dyn.h: success alone transfers the TCP descriptor to the TLS handle.
@@ -16,8 +17,12 @@ extern "c" fn keel_tcp_listen_addr(host: String, port: i64) -> i64
 extern "c" fn keel_net_local_port(fd: i64) -> i64
 extern "c" fn keel_tcp_accept(fd: i64) -> i64
 extern "c" fn keel_tcp_close(fd: i64) -> void
-extern "c" fn keel_default_reactor() -> *mut void
-extern "c" fn keel_reactor_wait_fd(reactor: *mut void, fd: i64, events: u32, cancel: *mut void, deadline: u64) -> i32
+extern "c" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
+extern "c" fn keel_vthread_destroy(manager: i64) -> void
+extern "c" fn keel_vthread_scope_create(manager: i64, deadline: i64) -> i64
+extern "c" fn keel_vthread_scope_join(scope: i64) -> i64
+extern "c" fn keel_vthread_scope_destroy(scope: i64) -> void
+extern "c" fn keel_vscope_spawn(scope: i64, entry: extern "c" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
 
 pub enum ObsMtlsErr { BadConfig, Listen, Idle, Accept, Rejected, Identity, Io, Frame, Memory, }
 const OBS_MTLS_TLS13: i32 = 772 // KEEL_TLS_VERSION_1_3 (0x0304)
@@ -26,6 +31,7 @@ pub struct ObsMtlsListener { fd: Vec[i64], port: i64, config: ObsMtlsConfig, }
 // Aliases share the closed marker. Access is serialized; destroy once, after
 // the last alias. No certificate text or credentials are exposed to handlers.
 pub struct ObsMtlsSession { handle: Vec[i64], pub peer_cn: String, }
+struct ObsMtlsAcceptJob { fd: i64, stream: i64, }
 
 fn obs_mtls_c_text(text: String) -> bool {
     if byte_len(text) == 0 { return false }
@@ -52,16 +58,43 @@ pub fn obs_mtls_listener_close(listener: ObsMtlsListener) {
 pub fn obs_mtls_listener_destroy(listener: ObsMtlsListener) {
     obs_mtls_listener_close(listener); listener.fd.destroy()
 }
+fn obs_mtls_accept_fd(fd: i64, deadline: u64) -> i64 {
+    if deadline == 0 { return unsafe { keel_tcp_accept(fd) } }
+    if builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return -1 }
+    // TCP accept retries internally after EAGAIN. Its zero-deadline reactor
+    // waits inherit this scope's absolute deadline, including after a queued
+    // client resets. The scope also inherits the caller's cancellation.
+    let manager = unsafe { keel_vthread_isolated_create(1, 1) }
+    if manager == 0 { return -1 }
+    defer { unsafe { keel_vthread_destroy(manager) } }
+    let until = if deadline > 9223372036854775807 { 9223372036854775807 } else { builtin.lossy_to[i64](deadline) }
+    let state = __alloc_state(sizeof[ObsMtlsAcceptJob]())
+    if state == 0 { return -1 }
+    defer __free_state(state)
+    unsafe { ptr_store[ObsMtlsAcceptJob](state, 0, ObsMtlsAcceptJob { fd: fd, stream: -1 }) }
+    let scope = unsafe { keel_vthread_scope_create(manager, until) }
+    if scope == 0 { return -1 }
+    defer { unsafe { keel_vthread_scope_destroy(scope) } }
+    let accept: extern "c" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, address: i64, _result: *mut i64| {
+        let job = unsafe { ptr_load[ObsMtlsAcceptJob](address, 0) }
+        let socket = unsafe { keel_tcp_accept(job.fd) }
+        unsafe { ptr_store[ObsMtlsAcceptJob](address, 0, ObsMtlsAcceptJob { fd: job.fd, stream: socket }) }
+        return 0
+    }
+    if unsafe { keel_vscope_spawn(scope, accept, state) } != 0 { return -1 }
+    let _joined = unsafe { keel_vthread_scope_join(scope) }
+    return unsafe { ptr_load[ObsMtlsAcceptJob](state, 0) }.stream
+}
 pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMtlsSession, ObsMtlsErr] {
     let fd = listener.fd.index_get(0)
     if fd < 0 { return Err(ObsMtlsErr.Accept) }
     // An absolute deadline bounds accept and handshake together. Zero follows
     // the runtime convention of cancellation only, with no time limit.
-    let ready = unsafe { keel_reactor_wait_fd(keel_default_reactor(), fd, 1, keel_task_ambient_cancel(), deadline) }
-    if ready == 9 { return Err(ObsMtlsErr.Idle) }
-    if ready != 0 { return Err(ObsMtlsErr.Accept) }
-    let stream = unsafe { keel_tcp_accept(fd) }
-    if stream < 0 { return Err(ObsMtlsErr.Accept) }
+    let stream = obs_mtls_accept_fd(fd, deadline)
+    if stream < 0 {
+        if deadline != 0 && builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return Err(ObsMtlsErr.Idle) }
+        return Err(ObsMtlsErr.Accept)
+    }
     let config = listener.config
     let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, deadline) }
     if handle <= 0 { unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected) }

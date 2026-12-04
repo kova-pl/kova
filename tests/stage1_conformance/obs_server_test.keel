@@ -20,10 +20,8 @@ import std.text.{contains, byte_len}
 extern "c" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
 extern "c" fn keel_tls_connect_fd_ex(fd: i64, hostname: String, ca: String, cert: String, key: String, minimum: i32, deadline: u64) -> i64
 extern "c" fn keel_tls_connect_fd(fd: i64, hostname: String, ca: String, deadline: u64) -> i64
-extern "c" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
 extern "c" fn keel_vthread_join(manager: i64, deadline: i64) -> i64
-extern "c" fn keel_vthread_destroy(manager: i64) -> void
 
 struct ServerTestJob { server: ObsServer, deadline: u64, outcomes: Vec[ObsServerResult], }
 fn keel_vthread_entry(entry: i64, arg: i64) {
@@ -276,6 +274,14 @@ fn server_test_tls() {
     defer obs_server_destroy(server)
     assert_msg(obs_server_port(server) > 0, "ephemeral listen port")
     assert_msg(obs_server_serve_once(server, 1) == ObsServerResult.Idle, "expired accept deadline")
+    // With no client queued, accept must take its internal EAGAIN retry path.
+    // No ambient task deadline exists here: the supplied deadline must bound
+    // that retry and leave the listener usable by the next valid client.
+    let until = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 100000000
+    assert_msg(obs_server_serve_once(server, until) == ObsServerResult.Idle, "accept retry deadline")
+    let returned = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() })
+    assert_msg(returned >= until && returned < until + 2000000000, "accept retry returns at its deadline")
+    assert_eq(obs_server_active_sessions(server), 0)
     server_test_tls_case(server, dir, "client", true, OBS_OK, 0)
     for credential in ["untrusted", "none", "nocn"] { server_test_tls_case(server, dir, credential, false, OBS_DENIED, 0) }
     server_test_tls_case(server, dir, "unknown", true, OBS_DENIED, 0)
