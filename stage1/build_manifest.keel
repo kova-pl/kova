@@ -1,0 +1,590 @@
+package keelc_stage1
+
+import build_options
+import std.collections.{Vec}
+import std.internal.rt
+
+pub struct ManifestOption { name: String, value: BuildOptionValue, }
+pub struct ManifestDependency {
+    alias: String, package: String, version: String, fingerprint: u64,
+    path: String, url: String, git: String, rev: String, hash: String, lazy: bool,
+    workspace_alias: Option[String], options: Vec[ManifestOption],
+}
+pub struct BuildManifest {
+    name: String, version: String, fingerprint: u64, min_keel_version: String,
+    paths: Vec[String], capabilities: Vec[String], dependencies: Vec[String], links_native: String,
+    deps: Vec[ManifestDependency], build_deps: Vec[ManifestDependency], dev_deps: Vec[ManifestDependency],
+}
+pub struct ManifestEntry { name: String, value: String, }
+pub struct WorkspaceManifest {
+    members: Vec[String], min_keel_version: String, overrides: Vec[ManifestEntry],
+    registries: Vec[ManifestEntry], remote_cache_url: String, remote_cache_mode: String,
+    deps: Vec[ManifestDependency],
+}
+pub struct ModKovaManifest { package: Option[BuildManifest], workspace: Option[WorkspaceManifest], }
+
+// A bounded, data-only reader: no lexer/compiler dependency and no evaluation.
+// The temporary flat tree owns its vectors. Typed outputs own separate vectors.
+fn manifest_vec_destroy[T](values: Vec[T]) -> void { values.destroy() }
+struct ManifestNode { kind: i64, text: String, offset: i64, keys: Vec[String], children: Vec[i64], }
+struct ManifestReader { source: String, file: String, position: Vec[i64], nodes: Vec[ManifestNode], }
+fn manifest_reader(source: String, file: String) -> ManifestReader {
+    let position = Vec[i64].new(); position.push(0)
+    return ManifestReader { source: source, file: file, position: position, nodes: Vec[ManifestNode].new() }
+}
+fn manifest_reader_destroy(r: ManifestReader) -> void {
+    let mut i = 0
+    while i < r.nodes.len() { let n = r.nodes.index_get(i); manifest_vec_destroy(n.keys); manifest_vec_destroy(n.children); i += 1 }
+    manifest_vec_destroy(r.nodes); manifest_vec_destroy(r.position)
+}
+fn manifest_pos(r: ManifestReader) -> i64 { return r.position.index_get(0) }
+fn manifest_at(r: ManifestReader, delta: i64) -> i64 {
+    let i = manifest_pos(r) + delta
+    if i >= build_text_len(r.source) { return -1 }
+    return build_text_at(r.source, i)
+}
+fn manifest_advance(r: ManifestReader, count: i64) -> void { r.position.set(0, manifest_pos(r) + count) }
+fn manifest_error(r: ManifestReader, offset: i64, message: String) -> String {
+    let mut line = 1; let mut col = 1; let mut i = 0
+    while i < offset && i < build_text_len(r.source) {
+        if build_text_at(r.source, i) == 10 { line += 1; col = 1 } else { col += 1 }
+        i += 1
+    }
+    return r.file ++ f":{line}:{col}: " ++ message
+}
+fn manifest_skip(r: ManifestReader) -> Result[void, String] {
+    let mut more = true
+    while more {
+        let c = manifest_at(r, 0)
+        if c == 32 || c == 9 || c == 10 || c == 13 { manifest_advance(r, 1) }
+        else if c == 47 && manifest_at(r, 1) == 47 {
+            while manifest_at(r, 0) != -1 && manifest_at(r, 0) != 10 { manifest_advance(r, 1) }
+        } else if c == 47 && manifest_at(r, 1) == 42 {
+            let start = manifest_pos(r); manifest_advance(r, 2); let mut depth = 1
+            while depth > 0 {
+                if manifest_at(r, 0) == -1 { return Err(manifest_error(r, start, "unterminated comment")) }
+                if manifest_at(r, 0) == 47 && manifest_at(r, 1) == 42 { depth += 1; manifest_advance(r, 2) }
+                else if manifest_at(r, 0) == 42 && manifest_at(r, 1) == 47 { depth -= 1; manifest_advance(r, 2) }
+                else { manifest_advance(r, 1) }
+            }
+        } else { more = false }
+    }
+    return Ok(void)
+}
+fn manifest_take(r: ManifestReader, ch: i64) -> Result[bool, String] {
+    try manifest_skip(r)
+    if manifest_at(r, 0) != ch { return Ok(false) }
+    manifest_advance(r, 1); return Ok(true)
+}
+fn manifest_expect(r: ManifestReader, ch: i64, spelling: String) -> Result[void, String] {
+    if try manifest_take(r, ch) { return Ok(void) }
+    return Err(manifest_error(r, manifest_pos(r), "expected " ++ spelling))
+}
+fn manifest_letter(c: i64) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn manifest_digit(c: i64) -> bool { return c >= 48 && c <= 57 }
+fn manifest_word(r: ManifestReader) -> Result[String, String] {
+    try manifest_skip(r); let start = manifest_pos(r)
+    if !manifest_letter(manifest_at(r, 0)) { return Err(manifest_error(r, start, "expected identifier")) }
+    while manifest_letter(manifest_at(r, 0)) || manifest_digit(manifest_at(r, 0)) { manifest_advance(r, 1) }
+    let word = build_text_slice(r.source, start, manifest_pos(r))
+    if word == "gen" || word == "yield" { return Err(manifest_error(r, start, "invalid token")) }
+    return Ok(word)
+}
+fn manifest_string(r: ManifestReader) -> Result[String, String] {
+    try manifest_expect(r, 34, "string literal"); let start = manifest_pos(r) - 1
+    let out = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(out) } }
+    if out == 0 { return Err(manifest_error(r, start, "out of memory")) }
+    while manifest_at(r, 0) != 34 {
+        let mut c = manifest_at(r, 0)
+        if c == -1 || c == 10 { return Err(manifest_error(r, start, "unterminated string literal")) }
+        manifest_advance(r, 1)
+        if c == 92 {
+            c = manifest_at(r, 0)
+            if c == -1 { return Err(manifest_error(r, start, "unterminated string escape")) }
+            manifest_advance(r, 1)
+            if c == 110 { c = 10 } else if c == 114 { c = 13 } else if c == 116 { c = 9 } else if c == 48 { c = 0 }
+        }
+        unsafe { keel_buf_push_byte(out, c) }
+    }
+    manifest_advance(r, 1)
+    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) })
+}
+fn manifest_node(r: ManifestReader, kind: i64, text: String, offset: i64) -> i64 {
+    let id = r.nodes.len()
+    r.nodes.push(ManifestNode { kind: kind, text: text, offset: offset, keys: Vec[String].new(), children: Vec[i64].new() })
+    return id
+}
+fn manifest_value(r: ManifestReader, depth: i64) -> Result[i64, String] {
+    try manifest_skip(r); let start = manifest_pos(r)
+    if depth > 64 { return Err(manifest_error(r, start, "manifest nesting exceeds 64")) }
+    let mut c = manifest_at(r, 0)
+    if c == 46 {
+        manifest_advance(r, 1); try manifest_skip(r); c = manifest_at(r, 0)
+        if c != 123 {
+            let tag = try manifest_word(r)
+            if tag == "_" || (build_reserved_name(tag) && tag != "unsafe") { return Err(manifest_error(r, start, "expected enum tag")) }
+            let id = manifest_node(r, 5, tag, start)
+            if tag == "workspace" && try manifest_take(r, 40) {
+                let alias = try manifest_string(r); try manifest_expect(r, 41, ")")
+                r.nodes.set(id, ManifestNode { kind: 6, text: alias, offset: start,
+                    keys: r.nodes.index_get(id).keys, children: r.nodes.index_get(id).children })
+            }
+            return Ok(id)
+        }
+    }
+    if c == 123 || c == 91 {
+        let record = c == 123; let close = if record { 125 } else { 93 }
+        manifest_advance(r, 1); let id = manifest_node(r, if record { 0 } else { 1 }, "", start)
+        let node = r.nodes.index_get(id)
+        if try manifest_take(r, close) { return Ok(id) }
+        let mut done = false
+        while !done {
+            if record {
+                let key = try manifest_word(r); let mut i = 0
+                while i < node.keys.len() {
+                    if node.keys.index_get(i) == key { return Err(manifest_error(r, manifest_pos(r), "duplicate field `" ++ key ++ "`")) }
+                    i += 1
+                }
+                node.keys.push(key); try manifest_expect(r, 58, ":")
+            }
+            let child = try manifest_value(r, depth + 1); node.children.push(child)
+            if try manifest_take(r, close) { done = true }
+            else { try manifest_expect(r, 44, ","); if try manifest_take(r, close) { done = true } }
+        }
+        return Ok(id)
+    }
+    if c == 34 { let text = try manifest_string(r); return Ok(manifest_node(r, 2, text, start)) }
+    if c == 45 || manifest_digit(c) {
+        let negative = c == 45
+        if negative { manifest_advance(r, 1); try manifest_skip(r) }
+        let digits_start = manifest_pos(r)
+        if !manifest_digit(manifest_at(r, 0)) { return Err(manifest_error(r, start, "expected integer literal")) }
+        while manifest_letter(manifest_at(r, 0)) || manifest_digit(manifest_at(r, 0)) { manifest_advance(r, 1) }
+        let digits = build_text_slice(r.source, digits_start, manifest_pos(r))
+        return Ok(manifest_node(r, 3, if negative { "-" ++ digits } else { digits }, start))
+    }
+    let word = try manifest_word(r)
+    if word == "true" || word == "false" { return Ok(manifest_node(r, 4, word, start)) }
+    if word == "None" { return Ok(manifest_node(r, 7, "", start)) }
+    if word == "Some" {
+        try manifest_expect(r, 40, "("); let text = try manifest_string(r); try manifest_expect(r, 41, ")")
+        return Ok(manifest_node(r, 8, text, start))
+    }
+    return Err(manifest_error(r, start, "expected static data literal"))
+}
+fn manifest_require(r: ManifestReader, id: i64, kind: i64, expected: String) -> Result[ManifestNode, String] {
+    let n = r.nodes.index_get(id)
+    if n.kind != kind { return Err(manifest_error(r, n.offset, "expected " ++ expected)) }
+    return Ok(n)
+}
+fn manifest_text(r: ManifestReader, id: i64) -> Result[String, String] {
+    let node = try manifest_require(r, id, 2, "string literal"); return Ok(node.text)
+}
+fn manifest_version(r: ManifestReader, id: i64) -> Result[String, String] {
+    let text = try manifest_text(r, id)
+    if !build_version_valid(text) { return Err(manifest_error(r, r.nodes.index_get(id).offset, "expected version MAJOR.MINOR.PATCH")) }
+    return Ok(text)
+}
+fn manifest_hex_digit(c: i64) -> i64 {
+    if manifest_digit(c) { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+fn manifest_magnitude(text: String) -> Option[u64] {
+    let mut base: u64 = 10; let mut i = 0; let mut value: u64 = 0
+    if build_text_len(text) > 1 && build_text_at(text, 0) == 48 {
+        let c = build_text_at(text, 1)
+        if c == 120 || c == 88 { base = 16; i = 2 }
+        if c == 98 || c == 66 { base = 2; i = 2 }
+        if c == 111 || c == 79 { base = 8; i = 2 }
+    }
+    let mut digits = 0
+    while i < build_text_len(text) {
+        let c = build_text_at(text, i)
+        if c != 95 {
+            let d = manifest_hex_digit(c)
+            if d < 0 || builtin.lossy_to[u64](d) >= base { return None }
+            let digit = builtin.lossy_to[u64](d)
+            if value > (18446744073709551615 - digit) / base { return None }
+            value = value * base + digit; digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { return None }
+    return Some(value)
+}
+fn manifest_uint(r: ManifestReader, id: i64) -> Result[u64, String] {
+    let n = try manifest_require(r, id, 3, "integer literal")
+    let value = manifest_magnitude(n.text) orelse { return Err(manifest_error(r, n.offset, "invalid or overflowing integer literal")) }
+    if value == 0 { return Err(manifest_error(r, n.offset, "empty fingerprint")) }
+    return Ok(value)
+}
+fn manifest_scalar(r: ManifestReader, id: i64) -> Result[BuildOptionValue, String] {
+    let n = r.nodes.index_get(id)
+    if n.kind == 2 { return Ok(BuildOptionValue.Text(n.text)) }
+    if n.kind == 4 { return Ok(BuildOptionValue.Bool(n.text == "true")) }
+    if n.kind == 5 { return Ok(BuildOptionValue.Tag(n.text)) }
+    if n.kind == 3 {
+        let negative = build_text_starts(n.text, "-"); let mut start = if negative { 1 } else { 0 }
+        while start < build_text_len(n.text) && build_text_contains(" \t\r\n", build_text_slice(n.text, start, start + 1)) { start += 1 }
+        let magnitude = manifest_magnitude(build_text_slice(n.text, start, build_text_len(n.text))) orelse {
+            return Err(manifest_error(r, n.offset, "invalid or overflowing integer literal")) }
+        let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+        if magnitude > limit { return Err(manifest_error(r, n.offset, "option integer exceeds i64 range")) }
+        let mut value = builtin.lossy_to[i64](magnitude)
+        if negative && magnitude != 0 { value = -builtin.lossy_to[i64](magnitude - 1) - 1 }
+        return Ok(BuildOptionValue.Integer(value))
+    }
+    return Err(manifest_error(r, n.offset, "expected scalar option value"))
+}
+pub fn manifest_fingerprint_valid(name: String, fingerprint: u64) -> bool {
+    let mut hash: u64 = 2166136261; let mut i = 0
+    while i < build_text_len(name) {
+        hash = ((hash ^ builtin.lossy_to[u64](build_text_at(name, i))) * 16777619) & 4294967295; i += 1
+    }
+    return (fingerprint >> 32) != 0 && (fingerprint & 4294967295) == hash
+}
+fn manifest_path_valid(text: String, parent: bool, glob: bool) -> bool {
+    if text == "" || build_text_starts(text, "/") || build_text_ends(text, "/") || build_text_contains(text, "\\") || build_text_contains(text, ":") { return false }
+    let mut i = 0; let mut start = 0
+    while i <= build_text_len(text) {
+        if i == build_text_len(text) || build_text_at(text, i) == 47 {
+            let part = build_text_slice(text, start, i)
+            if (!parent && part == "..") || (build_text_contains(part, "*") && (!glob || part != "*")) { return false }
+            start = i + 1
+        } else if build_text_at(text, i) < 32 || build_text_at(text, i) == 127 { return false }
+        i += 1
+    }
+    return true
+}
+fn manifest_normal_path(text: String) -> String {
+    let mut result = ""; let mut start = 0; let mut i = 0
+    while i <= build_text_len(text) {
+        if i == build_text_len(text) || build_text_at(text, i) == 47 {
+            let part = build_text_slice(text, start, i)
+            if part != "" && part != "." { if result != "" { result = result ++ "/" }; result = result ++ part }
+            start = i + 1
+        }
+        i += 1
+    }
+    if result == "" { return "." }
+    // std::filesystem retains a directory separator for a final dot.
+    if build_text_ends(text, "/.") { return result ++ "/" }
+    return result
+}
+fn manifest_strings(r: ManifestReader, id: i64, paths: bool, glob: bool) -> Result[Vec[String], String] {
+    let n = try manifest_require(r, id, 1, "array"); let out = Vec[String].new(); let seen = Vec[String].new(); defer seen.destroy()
+    let mut success = false; defer { if !success { out.destroy() } }
+    let mut i = 0
+    while i < n.children.len() {
+        let child = n.children.index_get(i); let text = try manifest_text(r, child)
+        if text == "" || (paths && !manifest_path_valid(text, false, glob)) { return Err(manifest_error(r, r.nodes.index_get(child).offset, "invalid list entry `" ++ text ++ "`")) }
+        let key = if paths { manifest_normal_path(text) } else { text }; let mut j = 0
+        while j < seen.len() { if seen.index_get(j) == key { return Err(manifest_error(r, r.nodes.index_get(child).offset, "duplicate list entry `" ++ text ++ "`")) }; j += 1 }
+        seen.push(key); out.push(text); i += 1
+    }
+    success = true; return Ok(out)
+}
+fn manifest_options(r: ManifestReader, id: i64) -> Result[Vec[ManifestOption], String] {
+    let n = try manifest_require(r, id, 0, "options record"); let out = Vec[ManifestOption].new()
+    let mut success = false; defer { if !success { out.destroy() } }; let mut i = 0
+    while i < n.keys.len() { let value = try manifest_scalar(r, n.children.index_get(i))
+        out.push(ManifestOption { name: n.keys.index_get(i), value: value }); i += 1 }
+    success = true; return Ok(out)
+}
+fn manifest_lower_hex(text: String) -> bool {
+    let mut i = 0
+    while i < build_text_len(text) { let c = build_text_at(text, i)
+        if !manifest_digit(c) && !(c >= 97 && c <= 102) { return false }; i += 1 }
+    return true
+}
+fn manifest_hash(text: String) -> Option[String] {
+    if build_text_len(text) == 64 && manifest_lower_hex(text) { return Some("blake3-" ++ text) }
+    if (build_text_starts(text, "blake3-") || build_text_starts(text, "blake3:")) && build_text_len(text) == 71 &&
+        manifest_lower_hex(build_text_slice(text, 7, 71)) { return Some("blake3-" ++ build_text_slice(text, 7, 71)) }
+    return None
+}
+fn manifest_http(text: String, secure: bool) -> bool {
+    let mut start = 0
+    if build_text_starts(text, "https://") { start = 8 } else if !secure && build_text_starts(text, "http://") { start = 7 } else { return false }
+    let mut i = start; let mut authority_end = build_text_len(text)
+    while i < build_text_len(text) {
+        let c = build_text_at(text, i)
+        if c < 33 || c > 126 || c == 92 || c == 35 { return false }
+        if (c == 47 || c == 63) && authority_end == build_text_len(text) { authority_end = i }
+        if c == 37 {
+            if i + 2 >= build_text_len(text) { return false }
+            let hi = manifest_hex_digit(build_text_at(text, i + 1)); let lo = manifest_hex_digit(build_text_at(text, i + 2))
+            if hi < 0 || lo < 0 || hi * 16 + lo < 32 || hi * 16 + lo == 127 { return false }
+        }
+        i += 1
+    }
+    let authority = build_text_slice(text, start, authority_end)
+    if authority == "" || build_text_contains(authority, "@") { return false }
+    let mut port_start = build_text_len(authority)
+    if build_text_starts(authority, "[") {
+        i = 1
+        while i < build_text_len(authority) && build_text_at(authority, i) != 93 {
+            let c = build_text_at(authority, i)
+            if manifest_hex_digit(c) < 0 && c != 58 && c != 46 { return false }; i += 1
+        }
+        if i >= build_text_len(authority) || !build_text_contains(build_text_slice(authority, 1, i), ":") { return false }
+        port_start = i + 1
+    } else {
+        i = 0
+        while i < build_text_len(authority) && build_text_at(authority, i) != 58 {
+            let c = build_text_at(authority, i)
+            if !manifest_letter(c) && !manifest_digit(c) && c != 46 && c != 45 { return false }
+            if c == 95 { return false }; i += 1
+        }
+        let host = build_text_slice(authority, 0, i)
+        if host == "" || build_text_starts(host, ".") || build_text_contains(host, "..") { return false }
+        port_start = i
+    }
+    if port_start == build_text_len(authority) { return true }
+    if build_text_at(authority, port_start) != 58 { return false }
+    let port = build_cli_uint(build_text_slice(authority, port_start + 1, build_text_len(authority))) orelse { return false }
+    return port > 0 && port <= 65535
+}
+fn manifest_dep_new(alias: String) -> ManifestDependency {
+    return ManifestDependency { alias: alias, package: alias, version: "", fingerprint: 0, path: "", url: "", git: "", rev: "", hash: "",
+        lazy: false, workspace_alias: None, options: Vec[ManifestOption].new() }
+}
+pub fn manifest_dependency_destroy(dep: ManifestDependency) -> void { manifest_vec_destroy(dep.options) }
+fn manifest_deps_destroy(deps: Vec[ManifestDependency]) -> void {
+    let mut i = 0
+    while i < deps.len() { manifest_dependency_destroy(deps.index_get(i)); i += 1 }
+    deps.destroy()
+}
+// refs: 0=legacy concrete, 1=member, 2=workspace pool.
+fn manifest_dependency(r: ManifestReader, alias: String, id: i64, refs: i64) -> Result[ManifestDependency, String] {
+    let n = r.nodes.index_get(id); let mut dep = manifest_dep_new(alias)
+    let mut success = false; defer { if !success { manifest_dependency_destroy(dep) } }
+    let mut concrete = false
+    if refs != 0 && ((n.kind == 5 && n.text == "workspace") || n.kind == 6) {
+        dep.workspace_alias = Some(if n.kind == 6 { n.text } else { alias })
+    } else {
+        let record = try manifest_require(r, id, 0, "dependency record"); let mut i = 0
+        while i < record.keys.len() {
+            let key = record.keys.index_get(i); let child = record.children.index_get(i)
+            if key == "workspace" && refs != 0 { dep.workspace_alias = Some(try manifest_text(r, child)) }
+            else if key == "options" { let parsed = try manifest_options(r, child); manifest_vec_destroy(dep.options); dep.options = parsed }
+            else {
+                concrete = true
+                if key == "package" { dep.package = try manifest_text(r, child) }
+                else if key == "version" { dep.version = try manifest_version(r, child) }
+                else if key == "fingerprint" { dep.fingerprint = try manifest_uint(r, child) }
+                else if key == "lazy" { let boolean = try manifest_require(r, child, 4, "boolean literal"); dep.lazy = boolean.text == "true" }
+                else if key == "path" { dep.path = try manifest_text(r, child)
+                    if !manifest_path_valid(dep.path, true, false) { return Err(manifest_error(r, n.offset, "invalid dependency path")) } }
+                else if key == "url" { dep.url = try manifest_text(r, child); if dep.url == "" { return Err(manifest_error(r, n.offset, "empty URL")) } }
+                else if key == "git" { dep.git = try manifest_text(r, child); if dep.git == "" { return Err(manifest_error(r, n.offset, "empty Git URL")) } }
+                else if key == "rev" { dep.rev = try manifest_text(r, child); if dep.rev == "" { return Err(manifest_error(r, n.offset, "empty Git revision")) } }
+                else if key == "hash" { dep.hash = try manifest_text(r, child); if dep.hash == "" { return Err(manifest_error(r, n.offset, "empty hash")) } }
+                else { return Err(manifest_error(r, r.nodes.index_get(child).offset, "unknown dependency field `" ++ key ++ "`")) }
+            }
+            i += 1
+        }
+    }
+    if dep.workspace_alias.is_some() {
+        let inherited = dep.workspace_alias orelse { return Err("missing workspace alias") }
+        if refs == 2 { return Err(manifest_error(r, n.offset, "workspace pool entries must be concrete")) }
+        if !build_name_valid(alias) || !build_name_valid(inherited) { return Err(manifest_error(r, n.offset, "invalid workspace dependency alias")) }
+        if concrete { return Err(manifest_error(r, n.offset, "workspace reference `" ++ alias ++ "` may only specify options")) }
+        dep.package = ""; success = true; return Ok(dep)
+    }
+    if !build_name_valid(alias) || !build_name_valid(dep.package) ||
+        (dep.fingerprint != 0 && !manifest_fingerprint_valid(dep.package, dep.fingerprint)) { return Err(manifest_error(r, n.offset, "invalid dependency identity for `" ++ alias ++ "`")) }
+    let mut sources = 0
+    if dep.path != "" { sources += 1 }; if dep.url != "" { sources += 1 }; if dep.git != "" { sources += 1 }
+    if sources > 1 || (dep.git == "") != (dep.rev == "") || (sources == 0 && dep.version == "") ||
+        ((dep.url != "" || dep.git != "") && dep.hash == "") { return Err(manifest_error(r, n.offset, "invalid source for dependency `" ++ alias ++ "`")) }
+    if dep.url != "" && !manifest_http(dep.url, false) { return Err(manifest_error(r, n.offset, "invalid dependency URL")) }
+    if dep.git != "" {
+        let url = if build_text_starts(dep.git, "git+") { build_text_slice(dep.git, 4, build_text_len(dep.git)) } else { dep.git }
+        if !manifest_http(url, true) || build_text_contains(url, "?") ||
+            (build_text_len(dep.rev) != 40 && build_text_len(dep.rev) != 64) || !manifest_lower_hex(dep.rev) { return Err(manifest_error(r, n.offset, "invalid Git URL or full lowercase commit hash")) }
+    }
+    if dep.hash != "" { dep.hash = manifest_hash(dep.hash) orelse { return Err(manifest_error(r, n.offset, "invalid BLAKE3 hash")) } }
+    success = true; return Ok(dep)
+}
+fn manifest_dependencies(r: ManifestReader, id: i64, refs: i64) -> Result[Vec[ManifestDependency], String] {
+    let n = try manifest_require(r, id, 0, "dependency map"); let out = Vec[ManifestDependency].new()
+    let mut success = false; defer { if !success { manifest_deps_destroy(out) } }; let mut i = 0
+    while i < n.keys.len() { let dep = try manifest_dependency(r, n.keys.index_get(i), n.children.index_get(i), refs); out.push(dep); i += 1 }
+    success = true; return Ok(out)
+}
+fn manifest_new() -> BuildManifest {
+    return BuildManifest { name: "", version: "0.1.0", fingerprint: 0, min_keel_version: "0.1.0", paths: Vec[String].new(),
+        capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
+        build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new() }
+}
+pub fn build_manifest_destroy(m: BuildManifest) -> void {
+    manifest_vec_destroy(m.paths); manifest_vec_destroy(m.capabilities); manifest_vec_destroy(m.dependencies)
+    manifest_deps_destroy(m.deps); manifest_deps_destroy(m.build_deps); manifest_deps_destroy(m.dev_deps)
+}
+fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildManifest, String] {
+    let n = try manifest_require(r, id, 0, "package record"); let mut m = manifest_new()
+    let mut success = false; defer { if !success { build_manifest_destroy(m) } }; let mut i = 0
+    while i < n.keys.len() {
+        let key = n.keys.index_get(i); let child = n.children.index_get(i)
+        if key == "name" { m.name = try manifest_text(r, child) }
+        else if key == "version" { m.version = try manifest_version(r, child) }
+        else if key == "keel" { m.min_keel_version = try manifest_version(r, child) }
+        else if key == "fingerprint" { m.fingerprint = try manifest_uint(r, child) }
+        else if key == "paths" { let parsed = try manifest_strings(r, child, true, false); manifest_vec_destroy(m.paths); m.paths = parsed }
+        else if key == "dependencies" { let parsed = try manifest_strings(r, child, false, false); manifest_vec_destroy(m.dependencies); m.dependencies = parsed }
+        else if key == "deps" { let parsed = try manifest_dependencies(r, child, refs); manifest_deps_destroy(m.deps); m.deps = parsed }
+        else if key == "build_deps" { let parsed = try manifest_dependencies(r, child, refs); manifest_deps_destroy(m.build_deps); m.build_deps = parsed }
+        else if key == "dev_deps" { let parsed = try manifest_dependencies(r, child, refs); manifest_deps_destroy(m.dev_deps); m.dev_deps = parsed }
+        else if key == "links_native" {
+            let v = r.nodes.index_get(child)
+            if v.kind == 7 { m.links_native = "" } else if v.kind == 8 { m.links_native = v.text } else { m.links_native = try manifest_text(r, child) }
+        } else if key == "capabilities" {
+            let list = try manifest_require(r, child, 1, "capabilities array"); let mut j = 0
+            while j < list.children.len() {
+                let tag = try manifest_require(r, list.children.index_get(j), 5, "capability tag")
+                if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" ++ tag.text ++ "|") { return Err(manifest_error(r, tag.offset, "invalid capability")) }
+                let mut k = 0
+                while k < m.capabilities.len() { if m.capabilities.index_get(k) == tag.text { return Err(manifest_error(r, tag.offset, "duplicate capability")) }; k += 1 }
+                m.capabilities.push(tag.text); j += 1
+            }
+        } else { return Err(manifest_error(r, r.nodes.index_get(child).offset, "unknown field `" ++ key ++ "`")) }
+        i += 1
+    }
+    if !build_name_valid(m.name) { return Err(manifest_error(r, n.offset, "missing or invalid package name")) }
+    if m.fingerprint != 0 && !manifest_fingerprint_valid(m.name, m.fingerprint) { return Err(manifest_error(r, n.offset, "fingerprint checksum mismatch")) }
+    success = true; return Ok(m)
+}
+fn manifest_workspace_new() -> WorkspaceManifest {
+    return WorkspaceManifest { members: Vec[String].new(), min_keel_version: "0.1.0", overrides: Vec[ManifestEntry].new(),
+        registries: Vec[ManifestEntry].new(), remote_cache_url: "", remote_cache_mode: "", deps: Vec[ManifestDependency].new() }
+}
+pub fn workspace_manifest_destroy(w: WorkspaceManifest) -> void {
+    manifest_vec_destroy(w.members); manifest_vec_destroy(w.overrides); manifest_vec_destroy(w.registries); manifest_deps_destroy(w.deps)
+}
+fn manifest_workspace(r: ManifestReader, id: i64, pool: bool) -> Result[WorkspaceManifest, String] {
+    let n = try manifest_require(r, id, 0, "workspace record"); let mut w = manifest_workspace_new(); let mut members = false
+    let mut success = false; defer { if !success { workspace_manifest_destroy(w) } }; let mut i = 0
+    while i < n.keys.len() {
+        let key = n.keys.index_get(i); let child = n.children.index_get(i)
+        if key == "members" { let parsed = try manifest_strings(r, child, true, true); manifest_vec_destroy(w.members); w.members = parsed; members = true }
+        else if key == "keel" { w.min_keel_version = try manifest_version(r, child) }
+        else if key == "deps" && pool { let parsed = try manifest_dependencies(r, child, 2); manifest_deps_destroy(w.deps); w.deps = parsed }
+        else if key == "overrides" || key == "registries" {
+            let entries = try manifest_require(r, child, 0, "workspace entries"); let mut j = 0
+            while j < entries.keys.len() {
+                let value = try manifest_text(r, entries.children.index_get(j)); let entry = ManifestEntry { name: entries.keys.index_get(j), value: value }
+                if key == "overrides" {
+                    if !manifest_path_valid(value, true, false) { return Err(manifest_error(r, entries.offset, "invalid workspace override")) }
+                    w.overrides.push(entry)
+                } else {
+                    if !build_text_starts(value, "sparse+") || !build_text_ends(value, "/") || build_text_contains(value, "?") ||
+                        !manifest_http(build_text_slice(value, 7, build_text_len(value)), true) { return Err(manifest_error(r, entries.offset, "invalid sparse registry URL")) }
+                    w.registries.push(entry)
+                }
+                j += 1
+            }
+        } else if key == "remote_cache" {
+            let remote = try manifest_require(r, child, 0, "remote cache record"); let mut j = 0
+            while j < remote.keys.len() {
+                let property = remote.keys.index_get(j); let value_id = remote.children.index_get(j)
+                if property == "url" { w.remote_cache_url = try manifest_text(r, value_id) }
+                else if property == "mode" { let tag = try manifest_require(r, value_id, 5, "cache mode tag"); w.remote_cache_mode = tag.text }
+                else { return Err(manifest_error(r, remote.offset, "unknown remote cache field `" ++ property ++ "`")) }
+                j += 1
+            }
+            if !build_text_starts(w.remote_cache_url, "grpcs://") || build_text_len(w.remote_cache_url) <= 8 || w.remote_cache_mode == "" {
+                return Err(manifest_error(r, remote.offset, "remote cache requires a grpcs:// URL and a mode")) }
+        } else { return Err(manifest_error(r, r.nodes.index_get(child).offset, "unknown field `" ++ key ++ "`")) }
+        i += 1
+    }
+    if !members { return Err(manifest_error(r, n.offset, "missing members array")) }
+    success = true; return Ok(w)
+}
+fn manifest_end(r: ManifestReader) -> Result[void, String] {
+    try manifest_skip(r)
+    if manifest_at(r, 0) != -1 { return Err(manifest_error(r, manifest_pos(r), "unexpected trailing data")) }
+    return Ok(void)
+}
+pub fn parse_keel_mod(source: String) -> Result[BuildManifest, String] {
+    let r = manifest_reader(source, "keel.mod"); defer manifest_reader_destroy(r)
+    let id = try manifest_value(r, 0); try manifest_end(r); return manifest_package(r, id, 0)
+}
+pub fn parse_manifest(source: String) -> Result[BuildManifest, String] { return parse_keel_mod(source) }
+pub fn parse_keel_work(source: String) -> Result[WorkspaceManifest, String] {
+    let r = manifest_reader(source, "keel.work"); defer manifest_reader_destroy(r)
+    let id = try manifest_value(r, 0); try manifest_end(r); return manifest_workspace(r, id, false)
+}
+pub fn mod_kova_manifest_destroy(m: ModKovaManifest) -> void {
+    match m.package { Some(p) => { build_manifest_destroy(p) }, None => {} }
+    match m.workspace { Some(w) => { workspace_manifest_destroy(w) }, None => {} }
+}
+pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
+    let r = manifest_reader(source, "mod.kova"); defer manifest_reader_destroy(r)
+    let mut out = ModKovaManifest { package: None, workspace: None }; let mut success = false
+    defer { if !success { mod_kova_manifest_destroy(out) } }
+    try manifest_skip(r)
+    while manifest_at(r, 0) != -1 {
+        let mut word = try manifest_word(r); let mut binding = ""; let mut typed = false
+        if word == "pub" { word = try manifest_word(r)
+            if word != "const" { return Err(manifest_error(r, manifest_pos(r), "expected const declaration")) } }
+        if word == "const" {
+            binding = try manifest_word(r)
+            if binding != "mod" && binding != "workspace" { return Err(manifest_error(r, manifest_pos(r), "expected mod or workspace declaration")) }
+            typed = try manifest_take(r, 58)
+            if !typed { try manifest_expect(r, 61, "=") }
+            word = try manifest_word(r)
+        }
+        if word != "Mod" && word != "Workspace" { return Err(manifest_error(r, manifest_pos(r), "expected Mod or Workspace literal")) }
+        let is_mod = word == "Mod"
+        if binding != "" && binding != (if is_mod { "mod" } else { "workspace" }) { return Err(manifest_error(r, manifest_pos(r), "manifest type does not match its declaration")) }
+        if typed {
+            try manifest_expect(r, 61, "="); try manifest_skip(r)
+            if manifest_letter(manifest_at(r, 0)) { let literal_type = try manifest_word(r)
+                if literal_type != word { return Err(manifest_error(r, manifest_pos(r), "manifest type does not match its declaration")) } }
+        }
+        let id = try manifest_value(r, 0)
+        if is_mod {
+            if out.package.is_some() { return Err(manifest_error(r, manifest_pos(r), "duplicate Mod declaration")) }
+            out.package = Some(try manifest_package(r, id, 1))
+        } else {
+            if out.workspace.is_some() { return Err(manifest_error(r, manifest_pos(r), "duplicate Workspace declaration")) }
+            out.workspace = Some(try manifest_workspace(r, id, true))
+        }
+        let _semi = try manifest_take(r, 59); try manifest_skip(r)
+    }
+    if !out.package.is_some() && !out.workspace.is_some() { return Err(manifest_error(r, 0, "expected at least one manifest declaration")) }
+    success = true; return Ok(out)
+}
+// Paths remain relative to the workspace root. Returned option storage is
+// independent, and member keys replace pool defaults without mutating the pool.
+pub fn inherit_workspace_dependency(dep: ManifestDependency, workspace: WorkspaceManifest) -> Result[ManifestDependency, String] {
+    let alias = dep.workspace_alias orelse { return Err("invalid or missing workspace dependency alias") }
+    if !build_name_valid(alias) { return Err("invalid or missing workspace dependency alias") }
+    if dep.package != "" || dep.version != "" || dep.fingerprint != 0 || dep.path != "" || dep.url != "" ||
+        dep.git != "" || dep.rev != "" || dep.hash != "" || dep.lazy { return Err("workspace reference may only specify options") }
+    let mut i = 0
+    while i < workspace.deps.len() {
+        let entry = workspace.deps.index_get(i)
+        if entry.alias == alias {
+            if entry.workspace_alias.is_some() { return Err("workspace pool entry must be concrete") }
+            let mut resolved = entry; resolved.alias = dep.alias; resolved.options = Vec[ManifestOption].new()
+            let mut j = 0
+            while j < entry.options.len() { resolved.options.push(entry.options.index_get(j)); j += 1 }
+            j = 0
+            while j < dep.options.len() {
+                let value = dep.options.index_get(j); let mut k = 0; let mut found = false
+                while k < resolved.options.len() {
+                    if resolved.options.index_get(k).name == value.name { resolved.options.set(k, value); found = true }
+                    k += 1
+                }
+                if !found { resolved.options.push(value) }; j += 1
+            }
+            return Ok(resolved)
+        }
+        i += 1
+    }
+    return Err("missing workspace dependency `" ++ alias ++ "`")
+}
