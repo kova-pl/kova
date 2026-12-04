@@ -1,0 +1,114 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "N-06",
+  "experiment_revision": 1,
+  "issue_id": "KOV-362",
+  "design_doc_ref": "https://linear.app/jihuayu/document/02原生-debug-后端abi-与函数级增量设计-81af5b804b79",
+  "phase": "confirm",
+  "question": "FunctionArtifact 在磁盘与缓存中应当直接存为标准 ELF64 `.o` + 轻量 sidecar（B），还是自定义容器在链接前转 `.o`（C），且相比 LLVM `-O0` 分片编译（A）能带来多大的增量「编译+链接」净提速？",
+  "falsifiable_hypothesis": "标准 ELF64 `.o` 直出 + sidecar（B_direct_elf64_obj_plus_sidecar）在 64 函数模块修改 4 函数的增量编译+链接链路中，相比 LLVM `-O0`（A）将端到端耗时降低 >= 40%，且避免自定义容器链接期全量解包物化（C）的额外磁盘写放大。",
+  "default_candidate": {
+    "id": "A_llvm_ir_clang_o0_baseline",
+    "summary": "LLVM -O0 基线：对 4 个变更函数生成 LLVM IR 并调用 clang++-22 -O0 -c 生成 .o，与其余 60 个缓存 .o 链接可执行文件"
+  },
+  "alternatives": [
+    {
+      "id": "B_direct_elf64_obj_plus_sidecar",
+      "summary": "原生直出标准可链接 ELF64 .o + .fmeta 元数据 sidecar，链接器零转换直接消费缓存与新 .o"
+    },
+    {
+      "id": "C_custom_envelope_unpack_at_link",
+      "summary": "缓存仅存自定义 FunctionArtifact 容器，链接前将 64 个函数容器物化为临时 .o 后调用链接器"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_llvm_ir_clang_o0_baseline, B_direct_elf64_obj_plus_sidecar, C_custom_envelope_unpack_at_link}",
+    "workload_id in {N06-64fns-edit4-compile-and-link}"
+  ],
+  "controlled_variables": [
+    "identical 64-function native x86_64 module linked into a verified runnable ELF64 executable",
+    "identical system linker invocation across all 3 candidates"
+  ],
+  "prototype_scope": "Zero-dependency ELF64 .o emitter, bidirectional C/LLVM cross-link verifier, and incremental link benchmark under research/n06_elf64_container/.",
+  "explicit_exclusions": [
+    "Mach-O / COFF object writers (deferred to G5 after ELF64 validation)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "llvm": "22.1.8"
+  },
+  "capability_subset": [
+    "elf64_et_rel_writer",
+    "rela_plt32",
+    "sysv64_hidden_sret",
+    "incremental_link"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 64,
+    "common_supported_cases": 64,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-02"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "clang_linker": "22.1.8"
+  },
+  "cache_state_protocol": [
+    "warm_daemon"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "end-to-end latency to recompile 4 modified functions + link 64-function executable + verify exit status 0",
+    "os_write_bytes": "intermediate object/envelope bytes written prior to final link"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204962,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "os_write_bytes",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "Bidirectional C <-> Kovar ELF64 cross-link passes R_X86_64_PLT32 call, 24B HiddenSret, and signed overflow trap checks",
+    "Every incremental wave produces a valid executable exiting with status 0"
+  ],
+  "preregistered_thresholds": {
+    "wall_ms_reduction_vs_llvm_o0_pct_min": 40.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_LINKER_FAILED",
+      "description": "Host linker missing"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_direct_elf64_obj_plus_sidecar if G2 cross-link passes and wall_ms drops >= 40% vs A"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/N-06/"
+}
