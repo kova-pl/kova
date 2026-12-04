@@ -60,3 +60,18 @@
 ## 6. 结论与 `v0.5.1` 演进衔接
 
 实验充分证实：**宿主常驻裸 `LLVMJITLink` + 跨 UDS `292` 行零依赖 `keel_hotpatch_rt` 微内核**在不向 `keel-ui` 目标进程引入任何 LLVM 依赖的前提下，把跨进程混合后端热更新激活延迟压缩至 **`0.25–0.34 ms`**（超越预设 `-90%` 门禁达 `-98.73% ~ -99.04%`），并天然统一了自研极速 Debug 后端 `.o` 与 LLVM 兜底 `.o` 的重定位与栈展开契约，正式采纳为 `v0.5.1` 开发态热更新目标架构。
+
+
+## 7. 架构锁定裁决与 `07 §10` 产品实施 `TaskSpec`（2026-12-04 拍板）
+
+- **正式裁决**：锁定本方案（宿主侧常驻裸 `LLVMJITLink` + 目标侧 `~300` 行零依赖 `keel_hotpatch_rt` 跨 UDS 微内核）作为 `v0.5.1` `keelc dev` 热补丁装载的唯一主路线，正式替代原「目标进程内手写多平台重定位加载器」备选方案（[`#133`](https://github.com/jihuayu/keel/pull/133) `KOV-345` 保留为同进程延迟下界对照记录）。
+- **机器可读收据草案**：`research/h03_jitlink_uds_hotpatch/capability_receipt_draft.json`
+
+### 产品落地 `TaskSpec`（供 `v0.5.1` 实施阶段排期）
+
+- **目标写集（`write_set`）**：
+  - 宿主守护侧：`src/codegen/hotpatch_jitlink_host.{hpp,cpp}`、`CMakeLists.txt`（仅给 `keel_codegen` 追加 `JITLink`、`OrcTargetProcess`、`OrcShared` 组件，严禁引入 `OrcJIT` / `orc-rt`）；
+  - 目标微内核侧：`runtime/hotpatch/keel_hotpatch_rt.{h,c}`（仅在 `--dev-hotpatch` 模式下链接进开发态目标可执行文件，Release 构建 `0` 字节注入）。
+- **明确非目标（`explicit_non_goals`）**：不在目标 GUI 进程链接任何 LLVM/C++ 库；不在 `COFF_aarch64` 上游就绪前自行手写 Windows ARM64 JITLink 后端（Windows ARM64 固定走双缓冲 `.dll` 回退）。
+- **默认参数与灰度开关（`rollout_flag`）**：`keelc dev --hotpatch-engine=jitlink-uds`（支持 `KEEL_DISABLE_UDS_HOTPATCH=1` 一键回退）。
+- **失败与取消语义**：`keelc dev` 重定位报错、ABI 不兼容或守护进程异常断开时，微内核自动执行 `drop_client_and_rollback` 释放未提交 `PROT_NONE` 预留页，保持旧世代 `DevCtx` 函数表继续无损服务 UI 事件。
