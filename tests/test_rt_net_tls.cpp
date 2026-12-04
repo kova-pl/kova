@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_net_public.h"
+#include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_tls_dyn.h"
 
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <atomic>
@@ -341,32 +343,35 @@ struct Scratch {
     }
 };
 
-// Inputs are fixed arguments or paths in the private scratch directory.
-std::string quote(std::string_view text) {
-#if defined(_WIN32)
-    return "\"" + std::string(text) + "\"";
-#else
-    std::string result = "'";
-    for (char byte : text) {
-        if (byte == '\'') result += "'\\''";
-        else result += byte;
+std::optional<int64_t> openssl_exit_code(const std::string& program, const fs::path& log,
+                                         std::initializer_list<std::string> arguments) {
+    std::vector<const char*> argv{program.c_str()};
+    for (const auto& argument : arguments) argv.push_back(argument.c_str());
+    argv.push_back(nullptr);
+
+    keel_process_output_t output{};
+    // Keep the subprocess deadline independent of the server's handshake deadline.
+    if (keel_process_run(argv.data(), 128 * 1024, 12'000'000'000ULL, nullptr, &output) != 0) {
+        return std::nullopt;
     }
-    return result + "'";
-#endif
+    std::ofstream details(log, std::ios::binary | std::ios::app);
+    for (const auto* bytes : {&output.stdout_bytes, &output.stderr_bytes}) {
+        if (bytes->len != 0) {
+            details.write(reinterpret_cast<const char*>(bytes->data), static_cast<std::streamsize>(bytes->len));
+        }
+    }
+    const bool timed_out = output.timed_out;
+    const auto signal = output.signal_num;
+    const auto exit_code = output.exit_code;
+    keel_process_output_destroy(&output);
+    require(!timed_out, "TLS test subprocess timed out");
+    require(signal == 0, "TLS test subprocess terminated by a signal");
+    return exit_code;
 }
 
 bool openssl_call(const std::string& program, const fs::path& log,
-                  std::initializer_list<std::string_view> arguments) {
-    // Start with a quoted executable. The leading command token on Windows
-    // also keeps cmd.exe from stripping a pair of quotes around later paths.
-#if defined(_WIN32)
-    std::string command = "call " + quote(program);
-#else
-    std::string command = quote(program);
-#endif
-    for (auto argument : arguments) command += " " + quote(argument);
-    command += " >> " + quote(log.string()) + " 2>&1";
-    return std::system(command.c_str()) == 0;
+                  std::initializer_list<std::string> arguments) {
+    return openssl_exit_code(program, log, arguments) == 0;
 }
 
 std::string openssl_cli(const fs::path& log) {
@@ -624,11 +629,12 @@ void test_tls12_client(const Certificates& certs, const std::string& openssl, co
             server_failure = std::current_exception();
         }
     });
-    const bool connected = openssl_call(openssl, log, {"s_client", "-connect", address, "-tls1_2", "-ign_eof",
-                                                        "-CAfile", certs.ca, "-verify_return_error"});
+    const auto exit_code = openssl_exit_code(openssl, log, {"s_client", "-connect", address, "-tls1_2", "-ign_eof",
+                                                             "-CAfile", certs.ca, "-verify_return_error"});
     server.join();
     if (server_failure) std::rethrow_exception(server_failure);
-    require(connected == !require_tls13, "TLS 1.2 client observes the selected protocol floor");
+    require(exit_code.has_value() && (*exit_code == 0) == !require_tls13,
+            "TLS 1.2 client observes the selected protocol floor");
 }
 
 void test_tls_timeout(const Certificates& certs) {
