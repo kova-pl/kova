@@ -6,6 +6,8 @@
  * arm_waker and create_ws include their respective non-null checks.
  * ACQUIRE maps to the timed semaphore take, WAIT_UNTIL to eventually, and
  * PUMP_UNTIL to pump_until. ReclaimRace uses a two-way semaphore barrier.
+ * test_wait_arbitration retains the sequentially consistent winner count
+ * and checks the winning arm and result after both contenders join.
  * freeze_task covers freeze_task, frozen_sibling_task and local_freeze_task.
  * Each keeps its own canary and the WS scale case also checks the stack alias.
  *
@@ -14,6 +16,7 @@
  *      -I include tests/rt_c99/test_rt_carrier_sched.c \
  *      build/macos-arm64-release/libkeel_rt.a -pthread -o /tmp/carrier-sched-c99
  *   /tmp/carrier-sched-c99
+ * With MSVC, use /std:c11 /experimental:c11atomics as in the runtime build.
  */
 #if !defined(_WIN32)
 #if !defined(_POSIX_C_SOURCE)
@@ -45,6 +48,7 @@
 #endif
 #include <fenv.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,11 +64,22 @@
 
 #define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
-/* Use the native compiler's atomics for test-owned C99 scalars. Keep the
- * original acquire, release, relaxed, and sequentially consistent orders. */
+/* Preserve the C++ test's memory orders on both compiler paths. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TEST_ATOMIC(type) _Atomic type
+#define TEST_ORDER_ACQUIRE memory_order_acquire
+#define TEST_ORDER_RELEASE memory_order_release
+#define TEST_ORDER_RELAXED memory_order_relaxed
+#define TEST_ORDER_SEQ_CST memory_order_seq_cst
+#define LOAD(value, order) atomic_load_explicit(&(value), TEST_ORDER_##order)
+#define STORE(value, next, order) atomic_store_explicit(&(value), (next), TEST_ORDER_##order)
+#define INCREMENT(ptr, order) atomic_fetch_add_explicit((ptr), 1, TEST_ORDER_##order)
+#else
+#define TEST_ATOMIC(type) type
 #define LOAD(value, order) __atomic_load_n(&(value), __ATOMIC_##order)
 #define STORE(value, next, order) __atomic_store_n(&(value), (next), __ATOMIC_##order)
 #define INCREMENT(ptr, order) __atomic_fetch_add((ptr), 1, __ATOMIC_##order)
+#endif
 static const uint64_t second_ns = UINT64_C(1000000000);
 static const bool freeze_supported = KEEL_CORO_FREEZE_SUPPORTED;
 #define SPAWNED(kind, sched, fn, arg) (keel_##kind##_sched_spawn((sched), (fn), (arg)) == KEEL_SPAWN_OK)
@@ -156,7 +171,7 @@ static void test_raw_carrier_smoke(void) {
     keel_os_thread_join(notifier); semaphore_destroy(&notify.attempted); drop_waker(current); keel_waker_release(stale);
     keel_wait_op_t wait; CHECK(keel_wait_op_init(&wait)); CHECK(keel_wait_op_park(&wait, after_ms(1)) == KEEL_WAIT_TIMED_OUT); keel_wait_op_destroy(&wait);
 }
-typedef struct { keel_wait_op_t* op; unsigned* winners; size_t index; } wait_contender_t;
+typedef struct { keel_wait_op_t* op; TEST_ATOMIC(unsigned)* winners; size_t index; } wait_contender_t;
 static void contend_for_wait(void* arg) { wait_contender_t* contender = arg;
     size_t index = contender->index; if (keel_wait_op_try_complete(contender->op, KEEL_WAIT_COMPLETED, index, index + 100))
         INCREMENT(contender->winners, SEQ_CST);
@@ -166,7 +181,7 @@ static void test_wait_arbitration(void) {
     keel_wait_op_t op; CHECK(keel_wait_op_init(&op)); keel_carrier_wait_queue_t queue; keel_carrier_wait_queue_init(&queue);
     keel_carrier_wait_node_t first = {NULL, NULL, NULL, &op, 0, NULL, 0}; keel_carrier_wait_node_t second = {NULL, NULL, NULL, &op, 1, NULL, 0};
     keel_carrier_wait_queue_push(&queue, &first); keel_carrier_wait_queue_push(&queue, &second); CHECK(queue.head == &first && queue.tail == &second && queue.count == 2);
-    unsigned winners = 0; wait_contender_t first_arm = {&op, &winners, 0}; wait_contender_t second_arm = {&op, &winners, 1};
+    TEST_ATOMIC(unsigned) winners = 0; wait_contender_t first_arm = {&op, &winners, 0}; wait_contender_t second_arm = {&op, &winners, 1};
     keel_os_thread_t a = start_thread(contend_for_wait, &first_arm); keel_os_thread_t b = start_thread(contend_for_wait, &second_arm);
     CHECK(keel_wait_op_park(&op, after_seconds(2)) == KEEL_WAIT_COMPLETED); keel_os_thread_join(a); keel_os_thread_join(b);
     CHECK(LOAD(winners, SEQ_CST) == 1 && op.winning_arm < 2 && op.result == op.winning_arm + 100); CHECK(keel_carrier_wait_queue_remove(&queue, &second) &&
@@ -305,7 +320,7 @@ static void deadline_task(void* arg) {
 static void test_scheduler_deadlines(void) {
     TEST_DEADLINE(ws, keel_ws_sched_create(1, 1), true); TEST_DEADLINE(local, keel_local_sched_create(1), true); TEST_DEADLINE(os, keel_os_sched_create(1), false);
 }
-typedef struct { test_semaphore_t parking; bool waiter_done, stop, notified; } DeadlineStarvation;
+typedef struct { test_semaphore_t parking; TEST_ATOMIC(bool) waiter_done, stop; bool notified; } DeadlineStarvation;
 static void signal_park(void* arg, keel_switch_stage_t stage) {
     if (stage == KEEL_SWITCH_BEFORE_PARK) semaphore_release(arg);
 }
@@ -343,14 +358,14 @@ static void cancel_recycled_task(void* arg) { Lease* lease = arg;
 static void run_recycled_task(keel_local_sched_t* local, Lease* lease) {
     CHECK(SPAWNED(local, local, cancel_recycled_task, lease) && IDLE(local, local, 2));
 }
-static void visit_recycled_task(void* arg) { INCREMENT((size_t*)arg, SEQ_CST); }
+static void visit_recycled_task(void* arg) { INCREMENT((TEST_ATOMIC(size_t)*)arg, SEQ_CST); }
 
 static void test_recycled_fiber_lifetime(void) {
     if (!keel_stack_can_cache_locally(NULL)) return;
     keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); Lease first = {0}, second = {.retain_waker = true}, third = {0};
     run_recycled_task(local, &first); run_recycled_task(local, &second); CHECK(first.record == second.record && first.stack == second.stack);
     run_recycled_task(local, &third); CHECK(second.record != third.record && keel_carrier_waker_phase(second.stale) == KEEL_CARRIER_DONE); keel_waker_wake(second.stale);
-    const size_t burst = 10000; size_t visits = 0;
+    const size_t burst = 10000; TEST_ATOMIC(size_t) visits = 0;
     for (size_t i = 0; i < burst; ++i) SPAWN(local, local, visit_recycled_task, &visits);
     CHECK(IDLE(local, local, 10) && LOAD(visits, SEQ_CST) == burst); const keel_stack_stats_t idle = keel_local_sched_stack_stats(local);
     CHECK(idle.live_stacks == 0 && idle.cached_stacks <= 64 + KEEL_EXEC_CACHE_CAPACITY); CHECK(keel_local_sched_reclaim_idle_stacks(local) == idle.cached_stacks);
@@ -388,7 +403,7 @@ typedef enum {
 enum { park_rounds = 10000, park_cases = 4, park_episodes = park_rounds * park_cases };
 typedef struct {
     bool coroutine; test_semaphore_t published, acknowledged; keel_carrier_waker_t sent; WakePoint point;
-    unsigned resumed, observed_switches; bool observing;
+    TEST_ATOMIC(unsigned) resumed; unsigned observed_switches; bool observing;
 } ParkStress;
 static void stress_publish(ParkStress* stress, bool wait_for_ack) {
     keel_waker_retain(stress->sent); semaphore_release(&stress->published); if (wait_for_ack) ACQUIRE(&stress->acknowledged);
@@ -442,7 +457,7 @@ static void hold_worker(void* arg) { BlockWorker* worker = arg;
 }
 typedef struct {
     keel_ws_sched_t* scheduler; BlockWorker owner_blocker; keel_os_thread_id_t original, resumed; keel_context_frame_t* task_frame;
-    unsigned restored_roots; keel_domain_t domain; keel_chunk_mgr_t mem_mgr; keel_cancel_state_t cancel;
+    TEST_ATOMIC(unsigned) restored_roots; keel_domain_t domain; keel_chunk_mgr_t mem_mgr; keel_cancel_state_t cancel;
 } Migration;
 
 /* Keep the first root observed on each worker, as the C++ TLS does. */
@@ -617,9 +632,9 @@ static bool all_workers_sleeping(keel_ws_sched_t* ws) {
             return false; }
     return true;
 }
-static void visit_idle_worker(void* arg) { INCREMENT((uint64_t*)arg, SEQ_CST); }
+static void visit_idle_worker(void* arg) { INCREMENT((TEST_ATOMIC(uint64_t)*)arg, SEQ_CST); }
 static void produce_idle_work(void* arg) { keel_ws_sched_t* ws = arg;
-    uint64_t visits = 0;
+    TEST_ATOMIC(uint64_t) visits = 0;
     for (uint64_t i = 1; i <= 128; ++i) { WAIT_UNTIL(all_workers_sleeping(ws));
         SPAWN(ws, ws, visit_idle_worker, &visits); CHECK(IDLE(ws, ws, 10) && LOAD(visits, SEQ_CST) == i); }
 }
@@ -636,7 +651,7 @@ static void destroy_channels(keel_mpmc_chan_t* ping, keel_mpmc_chan_t* pong) {
     keel_mpmc_chan_destroy(ping); keel_mpmc_chan_destroy(pong);
 }
 enum { pingpong_pairs = 4, pingpong_rounds = 20000 };
-typedef struct { keel_mpmc_chan_t *ping, *pong; unsigned rounds; } PingPong;
+typedef struct { keel_mpmc_chan_t *ping, *pong; TEST_ATOMIC(unsigned) rounds; } PingPong;
 static void pingpong_initiator(void* arg) { PingPong* pair = arg;
     for (unsigned i = 0; i < pingpong_rounds; ++i) { CHECK(SEND(pair->ping, i + 1, 0) == KEEL_WAIT_OK);
         int64_t value = 0; CHECK(RECV(pair->pong, &value, 0) == KEEL_WAIT_OK && value == (int64_t)(i + 1)); INCREMENT(&pair->rounds, RELAXED);
@@ -661,7 +676,7 @@ static void test_ws_pingpong_wake_stress(void) {
         destroy_channels(pair->ping, pair->pong); }
 }
 enum { destroy_race_tasks = 4, destroy_race_rounds = 100 };
-typedef struct { test_semaphore_t armed; keel_carrier_waker_t waker; bool resumed; } DestroyRace;
+typedef struct { test_semaphore_t armed; keel_carrier_waker_t waker; TEST_ATOMIC(bool) resumed; } DestroyRace;
 static void destroy_race_task(void* arg) { DestroyRace* race = arg;
     keel_carrier_waker_t waker = arm_waker(); race->waker = waker; keel_waker_retain(waker); semaphore_release(&race->armed);
     bool notified = keel_coro_park_with_waker(waker, after_seconds(10)); drop_waker(waker); CHECK(notified); STORE(race->resumed, true, RELEASE);
@@ -692,8 +707,8 @@ static void test_wake_vs_destroy(void) {
     }
 }
 typedef struct {
-    keel_mpmc_chan_t *ping, *pong; bool stop; unsigned pings, yields; keel_completion_t never;
-    bool deadline_done, deadline_timed_out;
+    keel_mpmc_chan_t *ping, *pong; TEST_ATOMIC(bool) stop; TEST_ATOMIC(unsigned) pings, yields; keel_completion_t never;
+    TEST_ATOMIC(bool) deadline_done, deadline_timed_out;
 } RunNextFairness;
 static const uint64_t fairness_wait_ns = 50000000;
 static uint64_t fairness_deadline(void) { return keel_monotonic_now_ns() + fairness_wait_ns; }
@@ -783,7 +798,7 @@ static void test_runtime_stack_profiles(void) {
 }
 #endif
 enum { freeze_tasks = 5000, local_freeze_tasks = 1000 };
-typedef struct { keel_completion_t* gate; uint64_t index, canary; unsigned* resumed; bool check_alias; } FreezeTask;
+typedef struct { keel_completion_t* gate; uint64_t index, canary; TEST_ATOMIC(unsigned)* resumed; bool check_alias; } FreezeTask;
 static void freeze_task(void* arg) { FreezeTask* task = arg;
     volatile uint64_t local = task->canary ^ task->index; volatile uint64_t* local_ptr = &local; CHECK(COMPLETED(task->gate));
     CHECK(*local_ptr == (task->canary ^ task->index));
@@ -797,7 +812,7 @@ static keel_ws_sched_t* create_freezing_ws(size_t workers) {
 
 static void test_ws_freeze_scale(void) {
     keel_ws_sched_t* ws = create_freezing_ws(4); keel_completion_t gate; keel_completion_init(&gate); FreezeTask* tasks = calloc(freeze_tasks, sizeof(*tasks));
-    CHECK(tasks); unsigned resumed = 0;
+    CHECK(tasks); TEST_ATOMIC(unsigned) resumed = 0;
     for (unsigned i = 0; i < freeze_tasks; ++i) {
         tasks[i] = (FreezeTask){&gate, i, UINT64_C(0x5a5a000000000000), &resumed, true}; SPAWN(ws, ws, freeze_task, &tasks[i]);
     }
@@ -822,9 +837,9 @@ static void test_pin_freeze_promotion(void) {
     CHECK(IDLE(ws, ws, 10) && task.resumed); CHECK(keel_ws_sched_stack_stats(ws).pin_promotions >= 1); DRAINED_DESTROY(ws, ws, 1);
 }
 static void mark_carrier_park(void* arg, keel_switch_stage_t stage) {
-    if (stage == KEEL_SWITCH_BEFORE_PARK) STORE(*(bool*)arg, true, RELEASE);
+    if (stage == KEEL_SWITCH_BEFORE_PARK) STORE(*(TEST_ATOMIC(bool)*)arg, true, RELEASE);
 }
-typedef struct { keel_completion_t gate; bool parked; unsigned* resumed; } PinnedHomeTask;
+typedef struct { keel_completion_t gate; TEST_ATOMIC(bool) parked; TEST_ATOMIC(unsigned)* resumed; } PinnedHomeTask;
 static void pinned_home_task(void* arg) { PinnedHomeTask* task = arg;
     volatile uint64_t local = UINT64_C(0x6161000000000000); volatile uint64_t* local_ptr = &local; keel_carrier_set_switch_observer(mark_carrier_park, &task->parked);
     size_t winner = KEEL_SELECT_NO_ARM; keel_wait_status_t status = wait_for_completion_or_deadline(&task->gate, after_seconds(30), &winner); clear_switch_observer();
@@ -832,7 +847,7 @@ static void pinned_home_task(void* arg) { PinnedHomeTask* task = arg;
 }
 
 static void test_frozen_sibling_waits_for_pinned_home_ws(void) {
-    keel_ws_sched_t* ws = create_freezing_ws(1); keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); unsigned resumed = 0;
+    keel_ws_sched_t* ws = create_freezing_ws(1); keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0;
     FreezeTask sibling = {&sibling_gate, 7, UINT64_C(0x5151000000000000), &resumed, false}; SPAWN(ws, ws, freeze_task, &sibling);
     WAIT_UNTIL(keel_ws_sched_stack_stats(ws).freeze_count >= 1); PinnedHomeTask pinned = {.resumed = &resumed}; keel_completion_init(&pinned.gate);
     SPAWN(ws, ws, pinned_home_task, &pinned); WAIT_UNTIL(LOAD(pinned.parked, ACQUIRE)); keel_ws_worker_stats_t before = {0};
@@ -851,7 +866,7 @@ static double cpu_ms(const struct rusage* usage) {
 
 static void test_frozen_sibling_waits_for_pinned_home_local(void) {
     keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); keel_local_sched_set_freeze(local, true);
-    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); unsigned resumed = 0;
+    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0;
     FreezeTask sibling = {&sibling_gate, 9, UINT64_C(0x5151000000000000), &resumed, false}; SPAWN(local, local, freeze_task, &sibling);
     PUMP_UNTIL(local, keel_local_sched_stack_stats(local).freeze_count >= 1); PinnedHomeTask pinned = {.resumed = &resumed}; keel_completion_init(&pinned.gate);
     SPAWN(local, local, pinned_home_task, &pinned); PUMP_UNTIL(local, LOAD(pinned.parked, ACQUIRE)); keel_completion_signal(&sibling_gate);
@@ -865,7 +880,7 @@ static void test_frozen_sibling_waits_for_pinned_home_local(void) {
     keel_completion_signal(&pinned.gate); CHECK(IDLE(local, local, 10)); CHECK(LOAD(resumed, RELAXED) == 2); DRAINED_DESTROY(local, local, 2);
 }
 enum { yield_pairs = 2, yield_rounds = 50 };
-typedef struct { keel_mpmc_chan_t *ping, *pong; bool initiator; unsigned* done; } YieldPingPong;
+typedef struct { keel_mpmc_chan_t *ping, *pong; bool initiator; TEST_ATOMIC(unsigned)* done; } YieldPingPong;
 static void check_yield_locals(const volatile uint64_t* locals, uint64_t seed) {
     for (unsigned i = 0; i < 8; ++i) CHECK(locals[i] == (seed ^ i));
 }
@@ -886,7 +901,7 @@ static void yield_pingpong_task(void* arg) { YieldPingPong* task = arg;
 
 static void test_freeze_yield_channel_race(void) {
     keel_ws_sched_t* ws = create_freezing_ws(1); YieldPingPong tasks[yield_pairs * 2] = {0}; keel_mpmc_chan_t* ping[yield_pairs] = {0};
-    keel_mpmc_chan_t* pong[yield_pairs] = {0}; unsigned done = 0;
+    keel_mpmc_chan_t* pong[yield_pairs] = {0}; TEST_ATOMIC(unsigned) done = 0;
     for (unsigned i = 0; i < yield_pairs; ++i) { create_channels(&ping[i], &pong[i], 0);
         tasks[i * 2] = (YieldPingPong){ping[i], pong[i], true, &done}; tasks[i * 2 + 1] = (YieldPingPong){ping[i], pong[i], false, &done};
         CHECK(SPAWNED(ws, ws, yield_pingpong_task, &tasks[i * 2]) && SPAWNED(ws, ws, yield_pingpong_task, &tasks[i * 2 + 1]));
@@ -898,7 +913,7 @@ typedef struct { test_semaphore_t* release; volatile uint64_t sentinel; volatile
 static int64_t stack_offload_probe(void* arg) { StackOffloadCall* call = arg;
     CHECK(!keel_current_carrier().hooks->is_coro); if (call->release) ACQUIRE(call->release); call->result = 42; return 42;
 }
-typedef struct { keel_offload_pool_t* pool; test_semaphore_t* release; bool parked, done; } OffloadFreezeTask;
+typedef struct { keel_offload_pool_t* pool; test_semaphore_t* release; TEST_ATOMIC(bool) parked, done; } OffloadFreezeTask;
 static void offload_freeze_task(void* arg) { OffloadFreezeTask* task = arg;
     StackOffloadCall call = {.release = task->release, .sentinel = UINT64_C(0x1919000000000000)}; keel_carrier_set_switch_observer(mark_carrier_park, &task->parked);
     int64_t result = -1; keel_io_err_t status = keel_offload_pool_run(task->pool, stack_offload_probe, &call, NULL, &result); clear_switch_observer();
@@ -907,7 +922,7 @@ static void offload_freeze_task(void* arg) { OffloadFreezeTask* task = arg;
 
 static void test_offload_pin_in_freeze_mode(void) {
     keel_offload_pool_t* pool = keel_offload_pool_create(1, 1); keel_ws_sched_t* ws = keel_ws_sched_create(1, 0); CHECK(pool && ws); keel_ws_sched_set_freeze(ws, true);
-    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); unsigned resumed = 0; FreezeTask siblings[2] = {
+    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0; FreezeTask siblings[2] = {
         {&sibling_gate, 1, UINT64_C(0x5151000000000000), &resumed, false}, {&sibling_gate, 2, UINT64_C(0x5151000000000000), &resumed, false},
     };
     for (size_t i = 0; i < ARRAY_COUNT(siblings); ++i) SPAWN(ws, ws, freeze_task, &siblings[i]);
@@ -921,7 +936,7 @@ static void test_offload_pin_in_freeze_mode(void) {
 static void test_local_freeze_scale(void) {
     keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); keel_local_sched_set_freeze(local, true);
     keel_completion_t gate; keel_completion_init(&gate); FreezeTask* tasks = calloc(local_freeze_tasks, sizeof(*tasks)); CHECK(tasks);
-    unsigned resumed = 0;
+    TEST_ATOMIC(unsigned) resumed = 0;
     for (unsigned i = 0; i < local_freeze_tasks; ++i) {
         tasks[i] = (FreezeTask){&gate, i, UINT64_C(0x1234000000000000), &resumed, false}; SPAWN(local, local, freeze_task, &tasks[i]);
     }
@@ -932,7 +947,7 @@ static void test_local_freeze_scale(void) {
     DRAINED_DESTROY(local, local, local_freeze_tasks); free(tasks);
 }
 enum { channel_freeze_tasks = 500 };
-typedef struct { keel_mpmc_chan_t* channel; uint64_t index; unsigned* resumed; } ChannelFreezeTask;
+typedef struct { keel_mpmc_chan_t* channel; uint64_t index; TEST_ATOMIC(unsigned)* resumed; } ChannelFreezeTask;
 static void channel_freeze_task(void* arg) { ChannelFreezeTask* task = arg;
     volatile uint64_t local = UINT64_C(0x0f0f000000000000) ^ task->index; volatile uint64_t* local_ptr = &local; int64_t received = -1;
     CHECK(RECV(task->channel, &received, 0) == KEEL_WAIT_OK); CHECK(received >= 1 && received <= (int64_t)channel_freeze_tasks);
@@ -941,7 +956,7 @@ static void channel_freeze_task(void* arg) { ChannelFreezeTask* task = arg;
 
 static void test_channel_freeze(void) {
     keel_mpmc_chan_t* channel = keel_mpmc_chan_create(channel_freeze_tasks); CHECK(channel != NULL); keel_ws_sched_t* ws = create_freezing_ws(4);
-    ChannelFreezeTask* tasks = calloc(channel_freeze_tasks, sizeof(*tasks)); CHECK(tasks); unsigned resumed = 0;
+    ChannelFreezeTask* tasks = calloc(channel_freeze_tasks, sizeof(*tasks)); CHECK(tasks); TEST_ATOMIC(unsigned) resumed = 0;
     for (unsigned i = 0; i < channel_freeze_tasks; ++i) { tasks[i] = (ChannelFreezeTask){channel, i, &resumed};
         SPAWN(ws, ws, channel_freeze_task, &tasks[i]); }
     WAIT_FOR(30 * second_ns, keel_ws_sched_stack_stats(ws).freeze_count >= channel_freeze_tasks);
