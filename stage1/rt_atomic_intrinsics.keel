@@ -1,0 +1,309 @@
+//! Stage-1 `rt.atomic` LLVM 23 atomic instruction lowering & zero-C-symbol verifier (KOV-525).
+//!
+//! Recognizes the 17 `__kovar_llvm_atomic_*` intrinsics declared in `package rt.atomic`,
+//! rejects unauthorized declarations outside `rt.atomic` (`E0926`), emits KIR metadata,
+//! and lowers directly to LLVM 23 `load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`,
+//! and `fence` instructions with zero C runtime symbols.
+
+package stage1.rt_atomic_intrinsics
+
+import std.text.scan.{byte_at, byte_len, starts_with}
+
+pub fn is_rt_atomic_intrinsic_symbol(symbol: String) -> bool {
+    return starts_with(symbol, "__kovar_llvm_atomic_")
+}
+
+pub fn rt_atomic_llvm_op_kind(symbol: String) -> String {
+    if symbol == "__kovar_llvm_atomic_load_u32_relaxed" {
+        return "load_atomic_i32_monotonic"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u32_acquire" {
+        return "load_atomic_i32_acquire"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u32_seq_cst" {
+        return "load_atomic_i32_seq_cst"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_relaxed" {
+        return "load_atomic_i64_monotonic"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_acquire" {
+        return "load_atomic_i64_acquire"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_seq_cst" {
+        return "load_atomic_i64_seq_cst"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_relaxed" {
+        return "store_atomic_i32_monotonic"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_release" {
+        return "store_atomic_i32_release"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_seq_cst" {
+        return "store_atomic_i32_seq_cst"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_relaxed" {
+        return "store_atomic_i64_monotonic"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_release" {
+        return "store_atomic_i64_release"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_seq_cst" {
+        return "store_atomic_i64_seq_cst"
+    }
+    if symbol == "__kovar_llvm_atomic_fetch_add_u64_acq_rel" {
+        return "atomicrmw_add_i64_acq_rel"
+    }
+    if symbol == "__kovar_llvm_atomic_fetch_sub_u32_acq_rel" {
+        return "atomicrmw_sub_i32_acq_rel"
+    }
+    if symbol == "__kovar_llvm_atomic_cmpxchg_u64_acq_rel" {
+        return "cmpxchg_i64_acq_rel_acquire"
+    }
+    if symbol == "__kovar_llvm_atomic_cmpxchg_u32_acq_rel" {
+        return "cmpxchg_i32_acq_rel_acquire"
+    }
+    if symbol == "__kovar_llvm_atomic_fence_acq_rel" {
+        return "fence_acq_rel"
+    }
+    return ""
+}
+
+pub fn emit_rt_atomic_fn_llvm_ir(symbol: String) -> String {
+    if symbol == "__kovar_llvm_atomic_load_u32_relaxed" {
+        return "define internal i32 @__kovar_llvm_atomic_load_u32_relaxed(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i32, ptr %ptr monotonic, align 4\n" ++
+        "  ret i32 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u32_acquire" {
+        return "define internal i32 @__kovar_llvm_atomic_load_u32_acquire(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i32, ptr %ptr acquire, align 4\n" ++
+        "  ret i32 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u32_seq_cst" {
+        return "define internal i32 @__kovar_llvm_atomic_load_u32_seq_cst(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i32, ptr %ptr seq_cst, align 4\n" ++
+        "  ret i32 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_relaxed" {
+        return "define internal i64 @__kovar_llvm_atomic_load_u64_relaxed(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i64, ptr %ptr monotonic, align 8\n" ++
+        "  ret i64 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_acquire" {
+        return "define internal i64 @__kovar_llvm_atomic_load_u64_acquire(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i64, ptr %ptr acquire, align 8\n" ++
+        "  ret i64 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_load_u64_seq_cst" {
+        return "define internal i64 @__kovar_llvm_atomic_load_u64_seq_cst(i64 %addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %val = load atomic i64, ptr %ptr seq_cst, align 8\n" ++
+        "  ret i64 %val\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_relaxed" {
+        return "define internal void @__kovar_llvm_atomic_store_u32_relaxed(i64 %addr, i32 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i32 %val, ptr %ptr monotonic, align 4\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_release" {
+        return "define internal void @__kovar_llvm_atomic_store_u32_release(i64 %addr, i32 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i32 %val, ptr %ptr release, align 4\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u32_seq_cst" {
+        return "define internal void @__kovar_llvm_atomic_store_u32_seq_cst(i64 %addr, i32 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i32 %val, ptr %ptr seq_cst, align 4\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_relaxed" {
+        return "define internal void @__kovar_llvm_atomic_store_u64_relaxed(i64 %addr, i64 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i64 %val, ptr %ptr monotonic, align 8\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_release" {
+        return "define internal void @__kovar_llvm_atomic_store_u64_release(i64 %addr, i64 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i64 %val, ptr %ptr release, align 8\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_store_u64_seq_cst" {
+        return "define internal void @__kovar_llvm_atomic_store_u64_seq_cst(i64 %addr, i64 %val) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  store atomic i64 %val, ptr %ptr seq_cst, align 8\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_fetch_add_u64_acq_rel" {
+        return "define internal i64 @__kovar_llvm_atomic_fetch_add_u64_acq_rel(i64 %addr, i64 %delta) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %prev = atomicrmw add ptr %ptr, i64 %delta acq_rel, align 8\n" ++
+        "  ret i64 %prev\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_fetch_sub_u32_acq_rel" {
+        return "define internal i32 @__kovar_llvm_atomic_fetch_sub_u32_acq_rel(i64 %addr, i32 %delta) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %prev = atomicrmw sub ptr %ptr, i32 %delta acq_rel, align 4\n" ++
+        "  ret i32 %prev\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_cmpxchg_u64_acq_rel" {
+        return "define internal i1 @__kovar_llvm_atomic_cmpxchg_u64_acq_rel(i64 %addr, i64 %exp, i64 %des, i64 %out_addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %pair = cmpxchg ptr %ptr, i64 %exp, i64 %des acq_rel acquire, align 8\n" ++
+        "  %old = extractvalue { i64, i1 } %pair, 0\n" ++
+        "  %ok = extractvalue { i64, i1 } %pair, 1\n" ++
+        "  %has_out = icmp ne i64 %out_addr, 0\n" ++
+        "  br i1 %has_out, label %write_old, label %done\n" ++
+        "write_old:\n" ++
+        "  %out_ptr = inttoptr i64 %out_addr to ptr\n" ++
+        "  store i64 %old, ptr %out_ptr, align 8\n" ++
+        "  br label %done\n" ++
+        "done:\n" ++
+        "  ret i1 %ok\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_cmpxchg_u32_acq_rel" {
+        return "define internal i1 @__kovar_llvm_atomic_cmpxchg_u32_acq_rel(i64 %addr, i32 %exp, i32 %des, i64 %out_addr) alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  %ptr = inttoptr i64 %addr to ptr\n" ++
+        "  %pair = cmpxchg ptr %ptr, i32 %exp, i32 %des acq_rel acquire, align 4\n" ++
+        "  %old = extractvalue { i32, i1 } %pair, 0\n" ++
+        "  %ok = extractvalue { i32, i1 } %pair, 1\n" ++
+        "  %has_out = icmp ne i64 %out_addr, 0\n" ++
+        "  br i1 %has_out, label %write_old, label %done\n" ++
+        "write_old:\n" ++
+        "  %out_ptr = inttoptr i64 %out_addr to ptr\n" ++
+        "  store i32 %old, ptr %out_ptr, align 4\n" ++
+        "  br label %done\n" ++
+        "done:\n" ++
+        "  ret i1 %ok\n" ++
+        "}\n"
+    }
+    if symbol == "__kovar_llvm_atomic_fence_acq_rel" {
+        return "define internal void @__kovar_llvm_atomic_fence_acq_rel() alwaysinline nounwind {\n" ++
+        "entry:\n" ++
+        "  fence acq_rel\n" ++
+        "  ret void\n" ++
+        "}\n"
+    }
+    return ""
+}
+
+pub fn emit_rt_atomic_module_llvm_ir() -> String {
+    return "; ModuleID = 'rt.atomic.intrinsics'\n" ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u32_relaxed") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u32_acquire") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u32_seq_cst") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u64_relaxed") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u64_acquire") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_load_u64_seq_cst") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u32_relaxed") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u32_release") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u32_seq_cst") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u64_relaxed") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u64_release") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_store_u64_seq_cst") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_fetch_add_u64_acq_rel") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_fetch_sub_u32_acq_rel") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_cmpxchg_u64_acq_rel") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_cmpxchg_u32_acq_rel") ++
+    emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_fence_acq_rel")
+}
+
+fn contains_ascii_substr(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let mut i = 0
+    while i + nlen <= hlen {
+        let mut ok = true
+        let mut j = 0
+        while j < nlen {
+            if byte_at(haystack, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn verify_rt_atomic_llvm_ir_no_c_deps(ir_text: String) -> bool {
+    if !contains_ascii_substr(ir_text, "load atomic i32") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "load atomic i64") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "store atomic i32") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "store atomic i64") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "atomicrmw add ptr") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "atomicrmw sub ptr") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "cmpxchg ptr") {
+        return false
+    }
+    if !contains_ascii_substr(ir_text, "fence acq_rel") {
+        return false
+    }
+    if contains_ascii_substr(ir_text, "declare ") {
+        return false
+    }
+    if contains_ascii_substr(ir_text, "keel_atomic_") {
+        return false
+    }
+    return true
+}

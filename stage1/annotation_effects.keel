@@ -5,6 +5,7 @@ import state
 import lexer
 import move_flow
 import kinds
+import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
 
 // Argument slices allow intrinsic and schema checks to share the same
 // named-argument grammar, including either spelling of its separator.
@@ -418,9 +419,22 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let name = svec_get(st.fn_names, id)
     let signature_name = kir_function_name(st, name)
     let prefix = "ATTR fn " ++ signature_name ++ " "
-    if external && is_extern_c(ivec_get(st.fn_flags, id)) &&
-        str_eq(package_name(st, ivec_get(st.fn_positions, id)), "std.math") {
+    let fn_flags = ivec_get(st.fn_flags, id)
+    let fn_pos = ivec_get(st.fn_positions, id)
+    let defining_pkg = package_name(st, fn_pos)
+    if external && is_extern_c(fn_flags) && str_eq(defining_pkg, "std.math") {
         emit_line(st, prefix ++ "wasm_math_intrinsic")
+    }
+    if is_rt_atomic_intrinsic_symbol(name) {
+        let atomic_op = rt_atomic_llvm_op_kind(name)
+        if !external || !is_extern_c(fn_flags) || !str_eq(defining_pkg, "rt.atomic") || str_eq(atomic_op, "") {
+            report_error_at(st, fn_pos, "E0926", "unauthorized or unknown `rt.atomic` LLVM intrinsic `" ++ name ++ "`")
+        } else {
+            emit_line(st, "; @rt-atomic-intrinsic " ++ signature_name ++ " " ++ atomic_op)
+        }
+    }
+    if has_decl_flag(fn_flags, 128) {
+        emit_line(st, prefix ++ "no_suspend")
     }
     let hint = function_annotation(st, id, "inline")
     if hint != 0 {

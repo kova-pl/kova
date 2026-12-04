@@ -1,0 +1,204 @@
+//! Conformance suite for KOV-525:
+//! 1. Top-level `rt.*` package loading and strict one-way DAG reverse-import blocking (`E0925`).
+//! 2. `rt.atomic` LLVM 23 atomic instruction lowering (`load atomic`, `store atomic`,
+//!    `atomicrmw`, `cmpxchg`, `fence`) with zero external C symbol dependencies.
+//! 3. `@no_suspend` / `@no_alloc` / `@repr(.c)` static contracts and `G1` `max_hits` atomic slot claim.
+
+package tests.conformance.rt_atomic_nosuspend
+
+import std.text.scan.{byte_len}
+
+import rt.atomic.{
+    AtomicU32, AtomicU64, AtomicUsize, CmpXchgU64Result, MemoryOrder, memory_order_code,
+    model_apply_cmpxchg_u64, model_claim_hit_budget, model_cmpxchg_u64, valid_cmpxchg_orders,
+    valid_load_order, valid_rmw_order, valid_store_order,
+}
+import stage1.rt_atomic_intrinsics.{
+    emit_rt_atomic_fn_llvm_ir, emit_rt_atomic_module_llvm_ir, is_rt_atomic_intrinsic_symbol,
+    rt_atomic_llvm_op_kind, verify_rt_atomic_llvm_ir_no_c_deps,
+}
+import stage1.rt_pkg_policy.{is_rt_layer0_package, is_rt_package_name, rt_import_violation_reason}
+
+fn verify_rt_dag_policy() -> bool {
+    if !is_rt_package_name("rt") || !is_rt_package_name("rt.atomic") ||
+    !is_rt_package_name("rt.obs.ring") {
+        return false
+    }
+    if is_rt_package_name("std.rt") || is_rt_package_name("runtime") {
+        return false
+    }
+    if !is_rt_layer0_package("rt.atomic") || !is_rt_layer0_package("rt.arch") ||
+    !is_rt_layer0_package("rt.sys.posix") {
+        return false
+    }
+    if is_rt_layer0_package("rt.obs.ring") || is_rt_layer0_package("rt.sched") {
+        return false
+    }
+
+    // Upper packages may depend downward on `rt.*`.
+    if byte_len(rt_import_violation_reason("std.sync", "rt.atomic")) != 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("stage1.diagnostics", "rt.obs.wire")) != 0 {
+        return false
+    }
+    // Layer-1 `rt.*` may import Layer-0 `rt.*`.
+    if byte_len(rt_import_violation_reason("rt.obs.ring", "rt.atomic")) != 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.obs.incident_sink", "rt.sys.posix")) != 0 {
+        return false
+    }
+
+    // Reverse imports from `rt.*` into `std.*`, `stage1.*`, `keelc_stage1`, `x.*`, or user code must be rejected (`E0925`).
+    if byte_len(rt_import_violation_reason("rt.atomic", "std.collections")) == 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.obs.wire", "std.json")) == 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.sys.windows", "stage1.lld_win_iat")) == 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.obs.ring", "keelc_stage1")) == 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.sys", "x.pg")) == 0 {
+        return false
+    }
+    // Layer-0 `rt.{atomic, arch, sys}` must not import higher `rt.*` subsystems.
+    if byte_len(rt_import_violation_reason("rt.atomic", "rt.obs.ring")) == 0 {
+        return false
+    }
+    if byte_len(rt_import_violation_reason("rt.sys.posix", "rt.sched")) == 0 {
+        return false
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_memory_order_contracts() -> bool {
+    if memory_order_code(MemoryOrder.Relaxed) != 0 {
+        return false
+    }
+    if memory_order_code(MemoryOrder.Acquire) != 2 {
+        return false
+    }
+    if memory_order_code(MemoryOrder.Release) != 3 {
+        return false
+    }
+    if memory_order_code(MemoryOrder.AcqRel) != 4 {
+        return false
+    }
+    if memory_order_code(MemoryOrder.SeqCst) != 5 {
+        return false
+    }
+
+    if !valid_load_order(MemoryOrder.Relaxed) || !valid_load_order(MemoryOrder.Acquire) ||
+    !valid_load_order(MemoryOrder.SeqCst) {
+        return false
+    }
+    if valid_load_order(MemoryOrder.Release) || valid_load_order(MemoryOrder.AcqRel) {
+        return false
+    }
+
+    if !valid_store_order(MemoryOrder.Relaxed) || !valid_store_order(MemoryOrder.Release) ||
+    !valid_store_order(MemoryOrder.SeqCst) {
+        return false
+    }
+    if valid_store_order(MemoryOrder.Acquire) || valid_store_order(MemoryOrder.AcqRel) {
+        return false
+    }
+
+    if !valid_rmw_order(MemoryOrder.AcqRel) {
+        return false
+    }
+    if !valid_cmpxchg_orders(MemoryOrder.AcqRel, MemoryOrder.Acquire) {
+        return false
+    }
+    if valid_cmpxchg_orders(MemoryOrder.Acquire, MemoryOrder.SeqCst) {
+        return false
+    }
+    if valid_cmpxchg_orders(MemoryOrder.AcqRel, MemoryOrder.Release) {
+        return false
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn invoke_nosuspend_callback(cb: @pure @no_alloc @no_suspend fn(u64) -> u64, x: u64) -> u64 {
+    return cb(x)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn step_seq(v: u64) -> u64 {
+    return v + (1 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_atomic_cells_and_g1_claim() -> bool {
+    let c32 = AtomicU32 { value: 7 as u32 }
+    let csz = AtomicUsize { value: 64 as usize }
+    if c32.value != (7 as u32) || csz.value != (64 as usize) {
+        return false
+    }
+
+    // G1 `max_hits = 1` single-winner claim transition.
+    let initial = AtomicU64 { value: 1 as u64 }
+    let first: CmpXchgU64Result = model_claim_hit_budget(initial)
+    if !first.exchanged || first.old_value != (1 as u64) {
+        return false
+    }
+    let drained = model_apply_cmpxchg_u64(initial, 1 as u64, 0 as u64)
+    if drained.value != (0 as u64) {
+        return false
+    }
+    let second: CmpXchgU64Result = model_claim_hit_budget(drained)
+    if second.exchanged || second.old_value != (0 as u64) {
+        return false
+    }
+    let race_loser = model_cmpxchg_u64(drained, 1 as u64, 0 as u64)
+    if race_loser.exchanged || race_loser.old_value != (0 as u64) {
+        return false
+    }
+    return invoke_nosuspend_callback(step_seq, 41 as u64) == (42 as u64)
+}
+
+fn verify_llvm_atomic_emission() -> bool {
+    if !is_rt_atomic_intrinsic_symbol("__kovar_llvm_atomic_cmpxchg_u64_acq_rel") {
+        return false
+    }
+    if is_rt_atomic_intrinsic_symbol("keel_atomic_i64_load") {
+        return false
+    }
+    if rt_atomic_llvm_op_kind("__kovar_llvm_atomic_fetch_add_u64_acq_rel") !=
+    "atomicrmw_add_i64_acq_rel" {
+        return false
+    }
+    if byte_len(emit_rt_atomic_fn_llvm_ir("__kovar_llvm_atomic_unknown")) != 0 {
+        return false
+    }
+    let full_ir = emit_rt_atomic_module_llvm_ir()
+    return verify_rt_atomic_llvm_ir_no_c_deps(full_ir)
+}
+
+test "rt_pkg_dag_policy_and_reverse_import_rejection" {
+    assert_msg(verify_rt_dag_policy(), "rt.* DAG policy")
+}
+
+test "rt_atomic_memory_order_and_g1_slot_claim" {
+    assert_msg(verify_memory_order_contracts(), "memory order contracts")
+    assert_msg(verify_atomic_cells_and_g1_claim(), "G1 atomic slot claim")
+}
+
+test "rt_atomic_llvm_ir_direct_instructions_zero_c_symbols" {
+    assert_msg(verify_llvm_atomic_emission(), "LLVM 23 atomic IR zero C symbols")
+}
