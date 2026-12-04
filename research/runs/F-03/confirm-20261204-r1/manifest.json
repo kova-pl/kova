@@ -1,0 +1,134 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "F-03",
+  "experiment_revision": 1,
+  "issue_id": "KOV-351",
+  "design_doc_ref": "https://linear.app/jihuayu/document/01共享语义缓存身份与编译资源基础设计-9ba587afa8dd",
+  "phase": "confirm",
+  "question": "如何在保持并发编辑、racy-clean、符号链接与缺失文件负依赖 100% 正确性的前提下，最小化增量动作输入发现的读源字节数、元数据调用与发现耗时？",
+  "falsifiable_hypothesis": "在可证明 stat(dev,ino,size,mtime_ns,ctime_ns) 不变性的本地 POSIX 文件系统上，带批量目录扫描与 racy-clean 防护的内容哈希索引（D）及受控快照（B）在计入快照/索引维护成本后，仍可将双事件会话累计读源字节降低 >= 60% 且保持零错误命中；无法证明不变性的网络文件系统自动回退完整哈希（A）。",
+  "default_candidate": {
+    "id": "A_full_content_hash",
+    "summary": "每次动作冻结输入集合并对全部命中的正则源文件执行一致性全量内容 SHA-256 哈希与目录列表摘要"
+  },
+  "alternatives": [
+    {
+      "id": "B_controlled_snapshot_event_gen",
+      "summary": "受控只读内容寻址快照 + 事件世代提示 + racy-clean/watcher-overflow 守护（含快照建立成本）"
+    },
+    {
+      "id": "C_git_object_bridge_verified",
+      "summary": "Git 索引对象桥接并逐项核验工作树未脏及非 racy-clean，脏项回退全量哈希"
+    },
+    {
+      "id": "D_batch_dir_scan_guarded_index",
+      "summary": "批量 scandir 目录扫描 + 守护型 (dev,ino,size,mtime_ns,ctime_ns,link_target) 内容索引 + 负查找目录摘要"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_full_content_hash, B_controlled_snapshot_event_gen, C_git_object_bridge_verified, D_batch_dir_scan_guarded_index}",
+    "workload_id in {C2-f03-small-25files, C5-f03-multipkg-96files}",
+    "session_event in {ev0_cold_init_plus_warm_noop, ev1_single_file_edit_ET01}"
+  ],
+  "controlled_variables": [
+    "identical source file contents and edit trajectory per session block",
+    "randomized candidate execution order per session block",
+    "Stage A 8-fault correctness gate passed with zero false cache hits prior to performance runs"
+  ],
+  "prototype_scope": "Isolated InputSnapshotStore research prototype under research/f03_input_discovery/ operating on real multi-worktree Git repositories in $HOME/.cache/kovar_e0_scratch.",
+  "explicit_exclusions": [
+    "Does not replace Kovar production WorkspaceHashIndex in src/build/ directly in this research PR",
+    "Does not assume OS kernel fanotify root privileges"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "filesystem": "local_posix_ext4_xfs"
+  },
+  "capability_subset": [
+    "frozen_input_set",
+    "racy_clean_guard",
+    "confined_symlink_resolution",
+    "negative_directory_observation"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 8,
+    "common_supported_cases": 8,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-06",
+    "ET-09"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "python_version": "3.11.2",
+    "scratch_zone": "$HOME/.cache/kovar_e0_scratch/f03"
+  },
+  "cache_state_protocol": [
+    "cold_artifacts",
+    "cold_process_warm_artifacts",
+    "new_worktree_shared_cas"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 4,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "time.perf_counter_ns around complete session step including snapshot/index persistence",
+    "os_read_write_bytes": "exact logical bytes read by discovery/git bridge + index/snapshot bytes persisted",
+    "scratch_allocated_bytes": "deduplicated st_blocks * 512 across candidate state directory"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204951,
+  "primary_metric": "os_read_bytes",
+  "guardrail_metrics": [
+    "wall_ms",
+    "scratch_allocated_bytes",
+    "simultaneous_tree_peak_rss_kib"
+  ],
+  "correctness_gates": [
+    "zero false cache hits across all 8 deterministic fault injection scenarios (FI-01..FI-08)",
+    "100% input_tree_digest agreement with A_full_content_hash on every paired session event"
+  ],
+  "preregistered_thresholds": {
+    "primary_os_read_bytes_reduction_pct_min": 50.0,
+    "wall_ms_Including_snapshot_setup_not_worse_than_pct": 10.0,
+    "false_cache_hit_max": 0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_DISK_ENOSPC",
+      "description": "Scratch filesystem exhausted free blocks during run"
+    },
+    {
+      "code": "ENV_EXT_FS_CONTENTION",
+      "description": "External VM host IO stall exceeding 5s"
+    }
+  ],
+  "stopping_rules": [
+    "Immediate veto of any candidate producing false_cache_hit > 0 in Stage A or Stage B/C",
+    "Freeze candidate parameters after pilot before running confirm"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/F-03/"
+}

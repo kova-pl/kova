@@ -1,0 +1,126 @@
+{
+  "schema_version": "kovar.research.f03-filesystem-matrix.v1",
+  "issue_id": "KOV-351",
+  "stage_a_fault_summary": {
+    "total_fault_runs": 80,
+    "passing_candidates": [
+      "A_full_content_hash",
+      "B_controlled_snapshot_event_gen",
+      "C_git_object_bridge_verified",
+      "D_batch_dir_scan_guarded_index"
+    ],
+    "vetoed_candidates": {
+      "X_unverified_stat_mtime_only": [
+        "local_posix_ext4_xfs:FI-01_same_size_same_mtime_overwrite",
+        "local_posix_ext4_xfs:FI-04_watcher_queue_overflow",
+        "simulated_network_nfs_smb:FI-01_same_size_same_mtime_overwrite",
+        "simulated_network_nfs_smb:FI-04_watcher_queue_overflow"
+      ]
+    },
+    "external_symlink_escape_blocked": true
+  },
+  "single_factor_ablation_c5_96files": {
+    "A_full_content_hash": {
+      "cold_wall_ms": 4.8707,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 398,
+      "warm_edit_wall_ms": 4.7916,
+      "warm_edit_bytes_read": 2364948,
+      "warm_edit_metadata_ops": 398,
+      "snapshot_extra_bytes": 0
+    },
+    "ABL_1_batch_dir_only": {
+      "cold_wall_ms": 4.689,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 302,
+      "warm_edit_wall_ms": 4.6128,
+      "warm_edit_bytes_read": 2364949,
+      "warm_edit_metadata_ops": 302,
+      "snapshot_extra_bytes": 0
+    },
+    "ABL_2_content_index_only": {
+      "cold_wall_ms": 5.0156,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 398,
+      "warm_edit_wall_ms": 1.5487,
+      "warm_edit_bytes_read": 24667,
+      "warm_edit_metadata_ops": 208,
+      "snapshot_extra_bytes": 16384
+    },
+    "ABL_3_ro_snapshot_only": {
+      "cold_wall_ms": 12.4865,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 398,
+      "warm_edit_wall_ms": 6.2914,
+      "warm_edit_bytes_read": 2364951,
+      "warm_edit_metadata_ops": 398,
+      "snapshot_extra_bytes": 2781184
+    },
+    "D_batch_dir_scan_guarded_index": {
+      "cold_wall_ms": 4.6811,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 302,
+      "warm_edit_wall_ms": 1.051,
+      "warm_edit_bytes_read": 24673,
+      "warm_edit_metadata_ops": 112,
+      "snapshot_extra_bytes": 16384
+    },
+    "B_controlled_snapshot_event_gen": {
+      "cold_wall_ms": 12.0722,
+      "cold_bytes_read": 2364918,
+      "cold_metadata_ops": 302,
+      "warm_edit_wall_ms": 2.7127,
+      "warm_edit_bytes_read": 24674,
+      "warm_edit_metadata_ops": 112,
+      "snapshot_extra_bytes": 2797568
+    }
+  },
+  "supported_filesystems": [
+    {
+      "filesystem": "Linux local ext4 / xfs / btrfs",
+      "stat_invariance_provable": true,
+      "recommended_mode": "D_batch_dir_scan_guarded_index (default) + B event_gen when warm daemon active",
+      "required_guards": [
+        "st_ctim + st_mtim + st_ino + st_dev + st_size",
+        "20ms racy-clean window re-hash",
+        "lstat + confined readlink digest",
+        "sorted directory negative-lookup digest",
+        "pre/post read stat consistency retry"
+      ],
+      "recovery_policy": "Any stat mismatch, watcher IN_Q_OVERFLOW, or corrupt index header falls back to A_full_content_hash."
+    },
+    {
+      "filesystem": "macOS APFS",
+      "stat_invariance_provable": true,
+      "recommended_mode": "D_batch_dir_scan_guarded_index + explicit NFC/casefold collision diagnostic",
+      "required_guards": [
+        "st_mtimespec/st_ctimespec nanosecond check",
+        "20ms racy-clean window",
+        "NFC/NFD and casefold collision detector",
+        "FSEvents kFSEventStreamEventFlagMustScanSubDirs overflow fallback"
+      ],
+      "recovery_policy": "Subtree rescan via D on MustScanSubDirs; full hash A on volume remount."
+    },
+    {
+      "filesystem": "Windows local NTFS / ReFS",
+      "stat_invariance_provable": true,
+      "recommended_mode": "D_batch_dir_scan_guarded_index (using GetFileInformationByHandleEx 100ns FileBasicInfo, NOT 1s _wstat64)",
+      "required_guards": [
+        "Replace current _wstat64 1-second st_mtime truncation (step_dag.cpp:1363) with 100ns ChangeTime + FileId_128",
+        "Case-insensitive collision check",
+        "Reparse-point / junction confinement check"
+      ],
+      "recovery_policy": "If 100ns FileId API unavailable (FAT32/exFAT), mandatory fallback to A_full_content_hash."
+    },
+    {
+      "filesystem": "Network / Virtual FS (NFSv3/v4, SMB/CIFS, SSHFS, non-dax virtiofs)",
+      "stat_invariance_provable": false,
+      "recommended_mode": "A_full_content_hash (mandatory conservative fallback)",
+      "required_guards": [
+        "Detect magic fstype via statfs/GetVolumeInformation",
+        "Disable stat/mtime/watcher skip"
+      ],
+      "recovery_policy": "Always execute A_full_content_hash; never persist local stat skip assumptions."
+    }
+  ]
+}
