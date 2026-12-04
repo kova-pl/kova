@@ -10,6 +10,9 @@ enum {
     LOCAL_GC_SMALL_CLASSES = LOCAL_GC_SMALL_MAX / 8,
     LOCAL_GC_LARGE_CLASS = LOCAL_GC_SMALL_CLASSES + 8, /* 64 KiB, one slot */
     LOCAL_GC_CLASS_COUNT = LOCAL_GC_LARGE_CLASS + 1,
+    LOCAL_GC_CLASS_MASK = 0x7f,
+    LOCAL_GC_SENSITIVE = 0x80,
+    LOCAL_GC_SITE_SHIFT = 8,
 };
 
 typedef struct {
@@ -17,6 +20,11 @@ typedef struct {
     uint32_t size_class;
     uint32_t mark_epoch;
 } local_gc_object_t;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(local_gc_object_t) == 16, "local GC object header size");
+#endif
+_Static_assert(LOCAL_GC_LARGE_CLASS <= LOCAL_GC_CLASS_MASK, "local GC size classes must fit");
 
 typedef struct local_gc_slot {
     /* Freelist link when free, intrusive mark stack link during collection. */
@@ -51,11 +59,14 @@ struct keel_local_gc {
     uint32_t pin_depth;
     uint32_t mark_epoch;
     void* root;
-    const keel_type_trace_info_t* root_trace;
     keel_island_t** imports;
     size_t import_count;
     size_t import_capacity;
     keel_local_gc_stats_t stats;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    keel_cleanup_node_t cleanup;
+    bool collection_requested;
+#endif
 };
 
 KEEL_WASM_ABI keel_local_gc_t* keel_local_gc_create(int64_t budget_bytes) {
@@ -116,6 +127,9 @@ static void local_gc_return_chunk(keel_local_gc_t* gc, local_gc_chunk_t* chunk) 
 
 KEEL_WASM_ABI void keel_local_gc_destroy(keel_local_gc_t* gc) {
     if (!gc || !keel_mem_island_require_unpinned(gc->pin_depth)) return;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    if (gc->cleanup.armed) keel_cleanup_remove(&gc->cleanup);
+#endif
     while (gc->chunks) {
         local_gc_chunk_t* chunk = gc->chunks;
         gc->chunks = chunk->next;
@@ -133,12 +147,35 @@ KEEL_WASM_ABI void keel_local_gc_destroy(keel_local_gc_t* gc) {
     free(gc);
 }
 
+#if defined(KEEL_NATIVE_ARENA_OBS)
+static void local_gc_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    keel_local_gc_destroy(ctx);
+}
+
+keel_local_gc_t* keel_local_gc_create_scoped(int64_t budget_bytes) {
+    keel_local_gc_t* gc = keel_local_gc_create(budget_bytes);
+    if (gc) keel_cleanup_push(&gc->cleanup, KEEL_CLEANUP_KIND_USING, local_gc_cleanup, gc);
+    return gc;
+}
+
+bool keel_local_gc_request_collect(keel_local_gc_t* gc) {
+    if (!gc) return false;
+    gc->collection_requested = true;
+    return true;
+}
+#endif
+
 KEEL_WASM_ABI void keel_local_gc_pin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
     if (gc) keel_mem_island_pin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id);
 }
 
 KEEL_WASM_ABI void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
     if (gc && keel_mem_island_unpin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id)) {
+#if defined(KEEL_NATIVE_ARENA_OBS)
+        /* Cancellation cleanup can unpin a graph that is about to be destroyed. */
+        if (keel_task_exec_canceled(keel_task_current_exec())) return;
+#endif
         keel_local_gc_maybe_collect(gc);
     }
 }
@@ -180,9 +217,11 @@ static local_gc_slot_t* local_gc_slot_at(local_gc_chunk_t* chunk, uint32_t index
     return (local_gc_slot_t*)((unsigned char*)chunk + offset - sizeof(local_gc_slot_t));
 }
 
-KEEL_WASM_ABI void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* trace) {
+KEEL_WASM_ABI void* keel_local_gc_alloc_at(keel_local_gc_t* gc, const keel_type_trace_info_t* trace,
+                                          uint32_t site_id, bool sensitive) {
     if (!gc || !trace || !is_pow2(trace->align) || trace->align >= KEEL_CHUNK_SIZE ||
-        trace->size >= KEEL_CHUNK_SIZE || (trace->ref_mut_count && !trace->ref_mut_offsets)) return NULL;
+        trace->size >= KEEL_CHUNK_SIZE || (trace->ref_mut_count && !trace->ref_mut_offsets) ||
+        site_id > KEEL_LOCAL_GC_SITE_MAX) return NULL;
     size_t size = trace->size ? trace->size : 1;
     if (size > gc->budget_bytes - gc->stats.live_bytes) return NULL;
 
@@ -221,7 +260,8 @@ KEEL_WASM_ABI void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_tra
         }
         slot = local_gc_slot_at(chunk, chunk->slot_count++);
     }
-    slot->object = (local_gc_object_t){.trace = trace, .size_class = size_class};
+    uint32_t attribution = sensitive ? LOCAL_GC_SENSITIVE : site_id << LOCAL_GC_SITE_SHIFT;
+    slot->object = (local_gc_object_t){.trace = trace, .size_class = size_class | attribution};
     void* payload = slot + 1;
     memset(payload, 0, size);
     ++chunk->header.live_objects;
@@ -229,6 +269,10 @@ KEEL_WASM_ABI void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_tra
     ++gc->stats.live_objects;
     gc->stats.live_bytes += size;
     return payload;
+}
+
+KEEL_WASM_ABI void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* trace) {
+    return keel_local_gc_alloc_at(gc, trace, 0, false);
 }
 
 static local_gc_slot_t* local_gc_find_slot(const keel_local_gc_t* gc, const void* ptr) {
@@ -244,7 +288,8 @@ static local_gc_slot_t* local_gc_find_slot(const keel_local_gc_t* gc, const void
     offset -= chunk->first_payload;
     if (offset % chunk->stride || offset / chunk->stride >= chunk->slot_count) return NULL;
     local_gc_slot_t* slot = local_gc_slot_at(chunk, (uint32_t)(offset / chunk->stride));
-    return slot->object.trace && slot->object.size_class == chunk->size_class ? slot : NULL;
+    return slot->object.trace && (slot->object.size_class & LOCAL_GC_CLASS_MASK) == chunk->size_class
+        ? slot : NULL;
 }
 
 KEEL_WASM_ABI void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const keel_type_trace_info_t* root_trace) {
@@ -259,7 +304,6 @@ KEEL_WASM_ABI void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const
         return;
     }
     gc->root = root;
-    gc->root_trace = root_trace;
 }
 
 KEEL_WASM_ABI void* keel_local_gc_get_root(const keel_local_gc_t* gc) { return gc ? gc->root : NULL; }
@@ -276,28 +320,31 @@ static void local_gc_push(local_gc_slot_t** work, local_gc_slot_t* slot, uint32_
     *work = slot;
 }
 
+static bool local_gc_read_edge(const local_gc_slot_t* slot, uint32_t i, void** child) {
+    const keel_type_trace_info_t* trace = slot->object.trace;
+    uint32_t offset = trace->ref_mut_offsets[i];
+    if (offset > trace->size || trace->size - offset < sizeof(*child)) return false;
+    memcpy(child, (const unsigned char*)(slot + 1) + offset, sizeof(*child));
+    return true;
+}
+
 static bool local_gc_mark(keel_local_gc_t* gc, uint32_t epoch) {
     if (!gc->root) return true;
     local_gc_slot_t* work = NULL;
     local_gc_push(&work, (local_gc_slot_t*)gc->root - 1, epoch);
-    const keel_type_trace_info_t* trace = gc->root_trace;
     while (work) {
         local_gc_slot_t* slot = work;
         work = slot->next;
-        const unsigned char* payload = (const unsigned char*)(slot + 1);
-        for (uint32_t i = 0; i < trace->ref_mut_count; ++i) {
-            uint32_t offset = trace->ref_mut_offsets[i];
-            if (offset > trace->size || trace->size - offset < sizeof(void*)) {
+        for (uint32_t i = 0; i < slot->object.trace->ref_mut_count; ++i) {
+            void* child;
+            if (!local_gc_read_edge(slot, i, &child)) {
                 keel_trap(KEEL_RT_TRAP_TEXT("local GC trace offset exceeds object size"));
                 return false;
             }
-            void* child;
-            memcpy(&child, payload + offset, sizeof(child));
             if (!child) continue;
             local_gc_slot_t* next = local_gc_find_slot(gc, child);
             if (next && next->object.mark_epoch != epoch) local_gc_push(&work, next, epoch);
         }
-        if (work) trace = work->object.trace;
     }
     return true;
 }
@@ -343,8 +390,7 @@ static void local_gc_sweep(keel_local_gc_t* gc, uint32_t epoch) {
     }
 }
 
-KEEL_WASM_ABI void keel_local_gc_collect(keel_local_gc_t* gc) {
-    if (!gc || !keel_mem_island_require_unpinned(gc->pin_depth)) return;
+static uint32_t local_gc_next_epoch(keel_local_gc_t* gc) {
     if (++gc->mark_epoch == 0) {
         /* Clear old marks before reusing the first nonzero epoch. */
         for (local_gc_chunk_t* chunk = gc->chunks; chunk; chunk = chunk->next) {
@@ -354,12 +400,21 @@ KEEL_WASM_ABI void keel_local_gc_collect(keel_local_gc_t* gc) {
         }
         gc->mark_epoch = 1;
     }
-    if (!local_gc_mark(gc, gc->mark_epoch)) return;
+    return gc->mark_epoch;
+}
+
+KEEL_WASM_ABI void keel_local_gc_collect(keel_local_gc_t* gc) {
+    if (!gc || !keel_mem_island_require_unpinned(gc->pin_depth)) return;
+    uint32_t epoch = local_gc_next_epoch(gc);
+    if (!local_gc_mark(gc, epoch)) return;
 #if !defined(KEEL_WASM_MINIMAL)
     const uint64_t previously_reclaimed = gc->stats.total_reclaimed_objects;
 #endif
-    local_gc_sweep(gc, gc->mark_epoch);
+    local_gc_sweep(gc, epoch);
     ++gc->stats.total_collections;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    gc->collection_requested = false;
+#endif
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_local_gc_collections, 1);
     keel_perf_count(KEEL_PERF_local_gc_reclaimed_objects,
@@ -368,10 +423,99 @@ KEEL_WASM_ABI void keel_local_gc_collect(keel_local_gc_t* gc) {
 }
 
 KEEL_WASM_ABI void keel_local_gc_maybe_collect(keel_local_gc_t* gc) {
-    if (gc && !gc->pin_depth && gc->stats.live_bytes > gc->budget_bytes - gc->budget_bytes / 4) {
-        keel_local_gc_collect(gc);
+    if (!gc || gc->pin_depth) return;
+    bool due = gc->stats.live_bytes > gc->budget_bytes - gc->budget_bytes / 4;
+#if defined(KEEL_NATIVE_ARENA_OBS)
+    due |= gc->collection_requested;
+#endif
+    if (due) keel_local_gc_collect(gc);
+}
+
+#if defined(KEEL_NATIVE_ARENA_OBS)
+typedef struct {
+    local_gc_slot_t* slot;
+    uint32_t next_edge;
+} local_gc_path_frame_t;
+
+static void local_gc_record_path(keel_obs_gc_retention_t* out, const local_gc_path_frame_t* path,
+                                 size_t depth) {
+    out->truncated = depth > KEEL_MEM_GC_ROOT_DEPTH;
+    out->depth = out->truncated ? KEEL_MEM_GC_ROOT_DEPTH : (uint8_t)depth;
+    for (uint32_t i = 0; i < out->depth; ++i) {
+        uint32_t packed = path[depth - i - 1].slot->object.size_class;
+        out->site_ids[i] = packed >> LOCAL_GC_SITE_SHIFT;
+        if (packed & LOCAL_GC_SENSITIVE) out->redacted_mask |= (uint8_t)(1u << i);
     }
 }
+
+keel_obs_status_t keel_obs_gc_retention(keel_local_gc_t* gc, uint32_t site_id,
+                                       keel_obs_gc_retention_t* out) {
+    if (!out) return KEEL_OBS_BAD_REQUEST;
+    *out = (keel_obs_gc_retention_t){0};
+    if (!gc || !site_id || site_id > KEEL_LOCAL_GC_SITE_MAX) return KEEL_OBS_BAD_REQUEST;
+    if (gc->pin_depth) return KEEL_OBS_PARTIAL;
+    if (!gc->root) return KEEL_OBS_OK;
+
+    uint32_t epoch = local_gc_next_epoch(gc);
+    local_gc_path_frame_t short_path[KEEL_MEM_GC_ROOT_DEPTH];
+    local_gc_path_frame_t* path = short_path;
+    size_t capacity = KEEL_MEM_GC_ROOT_DEPTH;
+    size_t depth = 0;
+    local_gc_slot_t* next = (local_gc_slot_t*)gc->root - 1;
+    keel_obs_gc_retention_t result = {0};
+    keel_obs_status_t status = KEEL_OBS_OK;
+
+    /* Keep the current DFS ancestry. The collection's intrusive links stay
+     * available to the collector, including the links of free slots. */
+    while (next || depth) {
+        if (next) {
+            if (depth == capacity) {
+                if (capacity > SIZE_MAX / 2 / sizeof(*path)) {
+                    status = KEEL_OBS_UNAVAILABLE;
+                    break;
+                }
+                size_t bytes = 2 * capacity * sizeof(*path);
+                bool on_stack = path == short_path;
+                local_gc_path_frame_t* larger = realloc(on_stack ? NULL : path, bytes);
+                if (!larger) {
+                    status = KEEL_OBS_UNAVAILABLE;
+                    break;
+                }
+                if (on_stack) memcpy(larger, short_path, sizeof(short_path));
+                path = larger;
+                capacity *= 2;
+            }
+            next->object.mark_epoch = epoch;
+            path[depth++] = (local_gc_path_frame_t){.slot = next};
+            if ((next->object.size_class >> LOCAL_GC_SITE_SHIFT) == site_id) {
+                uint32_t size = next->object.trace->size;
+                ++result.reachable_objects;
+                result.reachable_bytes += size ? size : 1;
+                if (!result.depth) local_gc_record_path(&result, path, depth);
+            }
+            next = NULL;
+        }
+
+        local_gc_path_frame_t* frame = &path[depth - 1];
+        if (frame->next_edge == frame->slot->object.trace->ref_mut_count) {
+            --depth;
+            continue;
+        }
+        void* child;
+        if (!local_gc_read_edge(frame->slot, frame->next_edge++, &child)) {
+            status = KEEL_OBS_UNAVAILABLE;
+            break;
+        }
+        if (child) {
+            local_gc_slot_t* slot = local_gc_find_slot(gc, child);
+            if (slot && slot->object.mark_epoch != epoch) next = slot;
+        }
+    }
+    if (path != short_path) free(path);
+    if (status == KEEL_OBS_OK) *out = result;
+    return status;
+}
+#endif
 
 KEEL_WASM_ABI keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc) {
     return gc ? gc->stats : (keel_local_gc_stats_t){0};

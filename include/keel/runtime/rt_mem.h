@@ -182,6 +182,11 @@ void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id);
  * budget defaults to 64 KiB. Allocations are zeroed and must fit one chunk.
  * Returns NULL on an invalid layout, exhausted budget or allocation failure. */
 void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* trace);
+/* A zero site ID is unattributed. Sensitive allocations discard the supplied
+ * site ID. Other IDs must fit in 24 bits. */
+#define KEEL_LOCAL_GC_SITE_MAX UINT32_C(0xffffff)
+void* keel_local_gc_alloc_at(keel_local_gc_t* gc, const keel_type_trace_info_t* trace,
+                             uint32_t site_id, bool sensitive);
 /* A non-null root must be a live allocation with this exact descriptor.
  * Pass NULL for both arguments of the root pair to clear it. */
 void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const keel_type_trace_info_t* root_trace);
@@ -195,6 +200,14 @@ keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc);
 uint64_t keel_local_gc_used_bytes(const keel_local_gc_t* gc);
 uint64_t keel_local_gc_live_objects(const keel_local_gc_t* gc);
 uint64_t keel_local_gc_reclaimed_objects(const keel_local_gc_t* gc);
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+/* Register destruction on the current execution's cleanup chain. Register
+ * resource releases and unpins above it. An explicit destroy detaches it. */
+keel_local_gc_t* keel_local_gc_create_scoped(int64_t budget_bytes);
+/* Coalesces requests until an unpinned maybe_collect or the final unpin. */
+bool keel_local_gc_request_collect(keel_local_gc_t* gc);
+#endif
 
 typedef struct keel_pool_mgr keel_pool_mgr_t;
 typedef struct {
