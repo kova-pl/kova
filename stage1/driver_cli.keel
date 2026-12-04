@@ -72,6 +72,10 @@ fn driver_compile_command(command: String) -> bool {
     return command == "check" || command == "build" || command == "run" || command == "test" || command == "emit-header"
 }
 
+pub fn driver_command_known(command: String) -> bool {
+    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp"
+}
+
 fn driver_value_option(name: String) -> bool {
     return name == "-o" || name == "--format" || name == "--emit-c-header" ||
         name == "--global-cache-dir" || name == "--target" || name == "--emit-kir" ||
@@ -121,6 +125,7 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
 }
 
 fn driver_validate_plan(plan: DriverCommandPlan) {
+    if plan.action == "help" { return }
     let target = driver_option(plan, "--target") orelse { "" }
     let chunks = driver_option(plan, "--wasm-chunks") orelse { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
@@ -155,12 +160,56 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
     if plan.command == "emit-header" && (!plan.output_specified || plan.inputs.is_empty()) { driver_bad(plan, -1, "emit-header requires a source and -o <header>") }
 }
 
+// These tools share the driver's diagnostics and delimiter rules. Keep the
+// original operands as well, for callers which still use the host adapter.
+fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCommandPlan {
+    let mut i = 2; let mut operands = false
+    while i < argv.len() {
+        let at = i; let arg = argv.index_get(i); plan.program_args.push(arg); i += 1
+        if contains(arg, "\0") { driver_bad(plan, at, "NUL byte in argument"); break }
+        if !operands && arg == "--" { operands = true; continue }
+        if operands || !starts_with(arg, "-") {
+            if arg == "" { driver_bad(plan, at, "empty target path") }
+            plan.inputs.push(arg); continue
+        }
+        let mut name = arg; let mut value = "true"; let mut equal = -1; let mut p = 0
+        while p < byte_len(arg) { if byte_at(arg, p) == 61 { equal = p; break }; p += 1 }
+        if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
+        let valued = name == "--format" || (name == "-o" && plan.command == "doc")
+        let allowed = name == "--help" || name == "-h" ||
+            (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
+            (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json")) ||
+            (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json"))
+        if !allowed || (!valued && equal >= 0) { driver_bad(plan, at, "unknown option: " ++ arg); break }
+        if valued && equal < 0 {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") { driver_bad(plan, at, "missing value for " ++ name); break }
+            value = argv.index_get(i); plan.program_args.push(value); i += 1
+        }
+        if !driver_valid_value(plan.command, name, value) { driver_bad(plan, at, "invalid value for " ++ name) }
+        plan.options.push(DriverOption { name: name, value: value })
+        if name == "-o" { plan.output = value; plan.output_specified = true }
+        if name == "--json" || name == "--format" { plan.json_diagnostics = true }
+        if name == "--help" || name == "-h" { plan.action = "help" }
+    }
+    if plan.action == "help" { return plan }
+    if plan.command == "lsp" && !plan.inputs.is_empty() { driver_bad(plan, -1, "lsp takes no operands") }
+    if plan.command == "fmt" {
+        if plan.inputs.is_empty() && !driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "fmt requires a file, directory or --stdin") }
+        if !plan.inputs.is_empty() && driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "--stdin cannot be combined with paths") }
+    }
+    return plan
+}
+
 pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
     let mut plan = driver_plan_new(argv.len())
     if argv.len() < 2 { driver_bad(plan, -1, "expected a command"); return plan }
     let first = argv.index_get(1)
-    if first == "help" || first == "--help" || first == "-h" { plan.action = "help"; return plan }
-    if first == "--version" { plan.action = "version"; return plan }
+    if first == "help" || first == "--help" || first == "-h" || first == "--version" {
+        plan.action = if first == "--version" { "version" } else { "help" }
+        if first == "help" && argv.len() == 3 && driver_command_known(argv.index_get(2)) { plan.command = argv.index_get(2) }
+        else if argv.len() != 2 { driver_bad(plan, 2, "unexpected argument to " ++ first) }
+        return plan
+    }
     let mut i = 2
     plan.command = first
     if ends_with(first, ".keel") || starts_with(first, "--emit-analysis=") || starts_with(first, "--analysis-filter=") { plan.command = "build"; i = 1 }
@@ -168,6 +217,7 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
         // Host tools have their own grammars. Preserve argv without interpreting
         // their operands as compiler flags (including options following `--`).
         plan.action = "tool"
+        if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" { return driver_parse_tool(plan, argv) }
         while i < argv.len() { plan.program_args.push(argv.index_get(i)); i += 1 }
         return plan
     }
