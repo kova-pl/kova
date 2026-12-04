@@ -53,7 +53,6 @@
 #include <string.h>
 
 #if !defined(_WIN32)
-#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -522,11 +521,7 @@ static void test_v2_golden_wire(void) {
 typedef void (*crash_fixture_fn)(const char* path);
 
 static int run_crash_child(crash_fixture_fn body, uint8_t* wire, size_t size) {
-    const char* tmpdir = getenv("TMPDIR");
-    char path[PATH_MAX];
-    const int length = snprintf(path, sizeof(path), "%s/keel-rt-debug-XXXXXX",
-                                tmpdir && *tmpdir ? tmpdir : "/tmp");
-    require(length >= 0 && (size_t)length < sizeof(path), "crash output path is too long");
+    char path[] = "/tmp/keel-rt-debug-XXXXXX";
     int fd = mkstemp(path);
     require(fd >= 0 && close(fd) == 0, "could not create crash output");
     pid_t child = fork();
