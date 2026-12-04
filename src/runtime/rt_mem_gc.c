@@ -116,6 +116,20 @@ static bool local_gc_reserve_chunk(keel_local_gc_t* gc) {
     return true;
 }
 
+static local_gc_slot_t* local_gc_slot_at(local_gc_chunk_t* chunk, uint32_t index) {
+    size_t offset = chunk->first_payload + index * chunk->stride;
+    return (local_gc_slot_t*)((unsigned char*)chunk + offset - sizeof(local_gc_slot_t));
+}
+
+static void local_gc_scrub_sensitive_payload(local_gc_slot_t* slot) {
+    const keel_type_trace_info_t* trace = slot->object.trace;
+    if (!trace || !(slot->object.size_class & LOCAL_GC_SENSITIVE)) return;
+    size_t size = trace->size ? trace->size : 1;
+    /* Keep the scrub observable even when the backing storage is released. */
+    volatile unsigned char* bytes = (volatile unsigned char*)(slot + 1);
+    for (size_t i = 0; i < size; ++i) bytes[i] = 0;
+}
+
 static void local_gc_return_chunk(keel_local_gc_t* gc, local_gc_chunk_t* chunk) {
     size_t bucket = local_gc_chunk_bucket(chunk, gc->chunk_bucket_count);
     local_gc_chunk_t** link = &gc->chunk_buckets[bucket];
@@ -141,6 +155,9 @@ KEEL_WASM_ABI void keel_local_gc_destroy(keel_local_gc_t* gc) {
     while (gc->chunks) {
         local_gc_chunk_t* chunk = gc->chunks;
         gc->chunks = chunk->next;
+        for (uint32_t i = 0; i < chunk->slot_count; ++i) {
+            local_gc_scrub_sensitive_payload(local_gc_slot_at(chunk, i));
+        }
         local_gc_return_chunk(gc, chunk);
     }
 #if defined(KEEL_WASM_LEAN_MEM)
@@ -230,11 +247,6 @@ static local_gc_chunk_t* local_gc_add_chunk(keel_local_gc_t* gc, uint32_t size_c
     gc->chunks = chunk;
     gc->current[size_class] = chunk;
     return chunk;
-}
-
-static local_gc_slot_t* local_gc_slot_at(local_gc_chunk_t* chunk, uint32_t index) {
-    size_t offset = chunk->first_payload + index * chunk->stride;
-    return (local_gc_slot_t*)((unsigned char*)chunk + offset - sizeof(local_gc_slot_t));
 }
 
 KEEL_WASM_ABI void* keel_local_gc_alloc_at(keel_local_gc_t* gc, const keel_type_trace_info_t* trace,
@@ -384,6 +396,7 @@ static void local_gc_sweep(keel_local_gc_t* gc, uint32_t epoch) {
             if (trace) {
                 if (slot->object.mark_epoch == epoch) continue;
                 size_t size = trace->size ? trace->size : 1;
+                local_gc_scrub_sensitive_payload(slot);
 #if !defined(KEEL_WASM_LEAN_MEM)
                 if (poison) memset(slot + 1, KEEL_MEM_POISON_BYTE, size);
 #endif

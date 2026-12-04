@@ -291,10 +291,45 @@ static void test_sensitive_retention() {
     keel_local_gc_destroy(gc);
 }
 
+static void test_sensitive_payload_reuse(bool sweep) {
+    keel_mem_set_sanitize(false);
+    check(keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L0, nullptr) == KEEL_OBS_OK &&
+              keel_global_chunk_pool_stats().cached_chunks == 0, "start with empty chunk caches");
+
+    static constexpr keel_type_trace_info_t secret_trace{"Secret", 257, 256, 0, nullptr, 0};
+    auto* gc = keel_local_gc_create(KEEL_CHUNK_SIZE);
+    void* secret = keel_local_gc_alloc_at(gc, &secret_trace, 1, true);
+    check(secret, "allocate a sensitive GC payload");
+    std::memset(secret, 0x5a, secret_trace.size);
+    const auto secret_address = reinterpret_cast<uintptr_t>(secret);
+    const auto chunk_address = reinterpret_cast<uintptr_t>(keel_chunk_from_ptr(secret));
+
+    if (sweep) {
+        keel_local_gc_collect(gc);
+        check(keel_local_gc_stats(gc).empty_chunks_returned == 1, "sweep returns the sensitive chunk");
+    }
+    keel_local_gc_destroy(gc);
+
+    auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    constexpr size_t arena_size = 4096;
+    auto* bytes = static_cast<const unsigned char*>(keel_chunk_mgr_alloc(arena, arena_size).ptr);
+    check(bytes && reinterpret_cast<uintptr_t>(keel_chunk_from_ptr(bytes)) == chunk_address,
+          "the arena reuses the exact GC chunk");
+    const auto arena_address = reinterpret_cast<uintptr_t>(bytes);
+    check(secret_address >= arena_address && secret_address - arena_address <= arena_size - secret_trace.size,
+          "the arena allocation covers the entire former sensitive payload");
+    const unsigned char zeros[secret_trace.size]{};
+    check(std::memcmp(bytes + (secret_address - arena_address), zeros, sizeof(zeros)) == 0,
+          sweep ? "sweep scrubs the payload before arena reuse" : "destroy scrubs the payload before arena reuse");
+    keel_chunk_mgr_destroy(arena);
+}
+
 int main() {
     test_slow_leak();
     test_reclaim_pools_and_schedule_gc();
     test_cancel_and_cleanup();
     test_sensitive_retention();
+    test_sensitive_payload_reuse(false);
+    test_sensitive_payload_reuse(true);
     keel_obs_mem_reclaim(KEEL_OBS_MEM_RECLAIM_L0, nullptr);
 }
