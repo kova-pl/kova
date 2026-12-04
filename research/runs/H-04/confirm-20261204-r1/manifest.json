@@ -1,0 +1,114 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "H-04",
+  "experiment_revision": 1,
+  "issue_id": "KOV-372",
+  "design_doc_ref": "https://linear.app/jihuayu/document/03函数级热更新ui-状态保持与有界回收设计-13482ac54033",
+  "phase": "confirm",
+  "question": "如何形式化证明状态与代码两层寿命分离既消除 view->state->guard->view 自保活泄漏又杜绝提前卸载 UAF，并在长会话后台任务并发下确定最优 CodeUnit 回收粒度？",
+  "falsifiable_hypothesis": "两层寿命协议（StateRoot 仅持 CodeEpochGuard 而不持 ViewRef）在穷举状态机下零自保活死锁且零提前卸载；在此基础上，按 CodeUnit/SCC 粒度计数（B_scc_code_unit_rc）相比整代绑定（A_epoch_bundle_rc）与全局静默回收（C_global_quiescent_gc_only），在含重叠后台任务的 120 次 UI 热刷会话中可将峰值滞留代码内存降低 >= 35%，且簿记耗时不增加超过 0.5ms。",
+  "default_candidate": {
+    "id": "A_epoch_bundle_rc",
+    "summary": "两层寿命分离，每 CodeEpoch 作为整体持有其可达 CodeUnit 集合"
+  },
+  "alternatives": [
+    {
+      "id": "B_scc_code_unit_rc",
+      "summary": "保持完全相同的状态析构顺序，将代码持有细化至 CodeUnit / 强连通分量（SCC）引用计数"
+    },
+    {
+      "id": "C_global_quiescent_gc_only",
+      "summary": "仅在全部后台任务与视图全局静默时批量回收旧代代码"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_epoch_bundle_rc, B_scc_code_unit_rc, C_global_quiescent_gc_only}",
+    "workload_id in {H04-pure-ui-120reloads, H04-bg-tasks-plus-120reloads}"
+  ],
+  "controlled_variables": [
+    "Stage A exhaustive BFS model check passed prior to granularity benchmark",
+    "40 SCCs x 32 KiB = 1,280 KiB active baseline code footprint across 120 hot reloads"
+  ],
+  "prototype_scope": "Exhaustive BFS lifetime verifier + 120-reload reclamation granularity simulator under research/h04_state_code_lifetime/.",
+  "explicit_exclusions": [
+    "Never trades lifetime safety for reclamation speed"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "two_layer_state_code_split",
+    "scc_code_unit_rc",
+    "panic_safe_drop_unwind"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 3,
+    "common_supported_cases": 3,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-07",
+    "ET-11"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "ui_long_session"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.15,
+    "max_wall_minutes": 5,
+    "max_process_tree_rss_mib": 256,
+    "max_scratch_mib": 32,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "simultaneous_tree_peak_rss_kib": "peak retained live CodeUnit memory in KiB across 120 hot reloads",
+    "wall_ms": "reclamation reference-counting bookkeeping latency across 120 reloads"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204972,
+  "primary_metric": "simultaneous_tree_peak_rss_kib",
+  "guardrail_metrics": [
+    "wall_ms",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "Buggy cyclic model deterministically reproduces self-keepalive counterexample",
+    "Corrected two-layer model passes exhaustive BFS with 0 safety violations and 0 liveness leaks",
+    "Final retained CodeUnit KiB after session drain equals exact single-generation footprint (1280 KiB)"
+  ],
+  "preregistered_thresholds": {
+    "peak_retained_code_reduction_pct_min": 30.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_CLOCK_SKEW",
+      "description": "Monotonic timer anomaly"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_scc_code_unit_rc if peak retained code drops >= 30% under overlapping tasks with sub-ms bookkeeping"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/H-04/"
+}
