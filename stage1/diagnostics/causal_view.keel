@@ -1,0 +1,600 @@
+//! Offline physical stack snapshot, causal task DAG builder, and bounded phase-duration
+//! attribution consuming KOV-386 shared contracts (KOV-393).
+//!
+//! Safety & attribution invariants (Doc 01 & Doc 02 §3–§5):
+//! - Separates point-in-time `PhysicalStackSnapshot` from logical causal DAG edges
+//!   (`spawned_by`, `suspended_at`, `resumed_by`, `joined_by`, `cancelled_by`).
+//! - Never synthesizes causal edges from adjacent timestamps or shared `span_parent_id`.
+//! - Never sums parallel sibling branch waits as request wall-clock duration.
+//! - Cross-epoch homonym functions (`symbol` equal, `code_epoch` or `body_revision` different)
+//!   are never silently merged.
+//! - Cross-clock-domain or negative intervals yield `unknown` duration (`duration_valid = false`),
+//!   and graph gaps forbid claiming an unconditional critical path.
+
+package stage1.diagnostics.causal_view
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.scan.{byte_len}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
+    EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    encode_result_envelope_json, result_status_name, runtime_result_schema_v1,
+}
+
+pub enum CausalRelationKind {
+    SpawnedBy,
+    SuspendedAt,
+    ResumedBy,
+    JoinedBy,
+    CancelledBy,
+}
+
+pub fn causal_relation_name(kind: CausalRelationKind) -> String {
+    return match kind {
+        CausalRelationKind.SpawnedBy => "spawned_by",
+        CausalRelationKind.SuspendedAt => "suspended_at",
+        CausalRelationKind.ResumedBy => "resumed_by",
+        CausalRelationKind.JoinedBy => "joined_by",
+        CausalRelationKind.CancelledBy => "cancelled_by",
+    }
+}
+
+pub enum TaskPhaseKind {
+    Running,
+    Runnable,
+    ResourceWait,
+    ExternalWait,
+    Cleanup,
+    Unknown,
+}
+
+pub fn task_phase_name(phase: TaskPhaseKind) -> String {
+    return match phase {
+        TaskPhaseKind.Running => "running",
+        TaskPhaseKind.Runnable => "runnable",
+        TaskPhaseKind.ResourceWait => "resource_wait",
+        TaskPhaseKind.ExternalWait => "external_wait",
+        TaskPhaseKind.Cleanup => "cleanup",
+        TaskPhaseKind.Unknown => "unknown",
+    }
+}
+
+pub struct PhysicalFrame {
+    pub symbol: String,
+    pub body_revision: String,
+    pub code_epoch: String,
+    pub site_id: i64,
+    pub inline_unrecoverable_reason: String,
+}
+
+impl PhysicalFrame {
+    // Homonym functions across different CodeEpochs or BodyRevisions never merge!
+    pub fn same_code_identity(self, other: PhysicalFrame) -> bool {
+        return self.symbol == other.symbol &&
+        self.body_revision == other.body_revision &&
+        self.code_epoch == other.code_epoch
+    }
+}
+
+pub struct PhysicalStackSnapshot {
+    pub task: EntityRef,
+    pub worker_id: i64,
+    pub captured_at_ns: i64,
+    pub clock_domain: String,
+    pub frames: Vec[PhysicalFrame],
+    pub truncated: bool,
+    pub truncation_reason: String,
+}
+
+impl PhysicalStackSnapshot {
+    pub fn destroy(self) -> void {
+        self.frames.destroy()
+    }
+}
+
+pub struct CausalEventInput {
+    pub event_id: String,
+    pub relation: CausalRelationKind,
+    pub from_entity: EntityRef,
+    pub to_entity: EntityRef,
+    pub suspend_epoch: i64,
+    pub worker_id: i64,
+    pub timestamp_ns: i64,
+    pub clock_domain: String,
+    pub code_epoch: String,
+    pub span_parent_id: String,
+}
+
+pub struct PhaseIntervalInput {
+    pub interval_id: String,
+    pub task: EntityRef,
+    pub phase: TaskPhaseKind,
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub start_clock_domain: String,
+    pub end_clock_domain: String,
+    pub worker_id: i64,
+    pub code_epoch: String,
+    pub parallel_group_id: String,
+}
+
+pub struct CausalViewLimits {
+    pub max_dag_edges: i64,
+    pub max_stack_depth: i64,
+    pub max_unroll_depth: i64,
+    pub max_scan_units: i64,
+    pub max_output_bytes: i64,
+}
+
+impl CausalViewLimits {
+    pub fn default_v1() -> CausalViewLimits {
+        return CausalViewLimits {
+            max_dag_edges: 256,
+            max_stack_depth: 64,
+            max_unroll_depth: 32,
+            max_scan_units: 4096,
+            max_output_bytes: 32768,
+        }
+    }
+}
+
+pub struct VerifiedCausalEdge {
+    pub event_id: String,
+    pub relation: CausalRelationKind,
+    pub from_entity: EntityRef,
+    pub to_entity: EntityRef,
+    pub worker_id: i64,
+    pub code_epoch: String,
+    pub cross_worker_resume: bool,
+    pub late_after_cancel: bool,
+}
+
+pub struct PhaseAttributionSummary {
+    pub running_ns: i64,
+    pub runnable_ns: i64,
+    pub resource_wait_ns: i64,
+    pub external_wait_ns: i64,
+    pub cleanup_ns: i64,
+    pub unknown_intervals: i64,
+    pub critical_path_wall_ns: i64,
+    pub raw_parallel_wait_sum_ns: i64,
+    pub unconditional_critical_path_valid: bool,
+}
+
+pub struct CausalViewReport {
+    pub status: ResultStatus,
+    pub reason: String,
+    pub root_subject: EntityRef,
+    pub accepted_edges: Vec[VerifiedCausalEdge],
+    pub deduplicated_wakeups: i64,
+    pub rejected_stale_generations: i64,
+    pub cycle_detected: bool,
+    pub out_of_order_detected: bool,
+    pub distinct_epoch_homonyms: i64,
+    pub stack_truncated: bool,
+    pub inline_mapping_gaps: i64,
+    pub phase_summary: PhaseAttributionSummary,
+    pub gaps: Vec[String],
+    pub work_units_used: i64,
+    pub envelope_json: String,
+}
+
+impl CausalViewReport {
+    pub fn destroy(self) -> void {
+        self.accepted_edges.destroy()
+        self.gaps.destroy()
+    }
+}
+
+fn edge_creates_cycle(
+    edges: Vec[VerifiedCausalEdge],
+    from_e: EntityRef,
+    to_e: EntityRef,
+    max_steps: i64,
+) -> bool {
+    if from_e.matches_exact(to_e) {
+        return true
+    }
+    // Bounded reachability from `to_e` back to `from_e`
+    let frontier = Vec[EntityRef].create()
+    let seen = Vec[EntityRef].create()
+    frontier.push(to_e)
+    seen.push(to_e)
+    let mut steps: i64 = 0
+    let mut found = false
+    while frontier.len() > 0 && steps < max_steps {
+        let cur = frontier.pop() orelse { break }
+        let mut i = 0
+        while i < edges.len() {
+            steps += 1
+            let e = edges.index_get(i)
+            if e.from_entity.matches_exact(cur) {
+                if e.to_entity.matches_exact(from_e) {
+                    found = true
+                    break
+                }
+                let mut already = false
+                let mut si = 0
+                while si < seen.len() {
+                    if seen.index_get(si).matches_exact(e.to_entity) {
+                        already = true
+                        break
+                    }
+                    si += 1
+                }
+                if !already {
+                    seen.push(e.to_entity)
+                    frontier.push(e.to_entity)
+                }
+            }
+            i += 1
+        }
+        if found {
+            break
+        }
+    }
+    frontier.destroy()
+    seen.destroy()
+    return found
+}
+
+pub fn build_causal_view_and_phases(
+    root_subject: EntityRef,
+    build_id: String,
+    active_code_epoch: String,
+    events: Vec[CausalEventInput],
+    intervals: Vec[PhaseIntervalInput],
+    stack_opt: Option[PhysicalStackSnapshot],
+    dropped_events: i64,
+    limits: CausalViewLimits,
+) -> CausalViewReport {
+    let accepted = Vec[VerifiedCausalEdge].create()
+    let gaps = Vec[String].create()
+    let mut work: i64 = 1
+    let mut dedup_wakes: i64 = 0
+    let mut stale_gens: i64 = 0
+    let mut cycle_detected = false
+    let mut out_of_order = false
+    let mut stack_truncated = false
+    let mut inline_gaps: i64 = 0
+    let mut homonym_count: i64 = 0
+
+    // 1. Inspect point-in-time physical stack separately from logical causal DAG.
+    match stack_opt {
+        Some(stk) => {
+            if stk.truncated || stk.frames.len() > limits.max_stack_depth {
+                stack_truncated = true
+                gaps.push("physical_stack_truncated")
+            }
+            let bound = if stk.frames.len() < limits.max_stack_depth {
+                stk.frames.len()
+            } else {
+                limits.max_stack_depth
+            }
+            let mut fi = 0
+            while fi < bound {
+                work += 1
+                let f = stk.frames.index_get(fi)
+                if byte_len(f.inline_unrecoverable_reason) > 0 {
+                    inline_gaps += 1
+                    gaps.push(f"unrecoverable_frame_mapping:{f.inline_unrecoverable_reason}")
+                }
+                if f.code_epoch != active_code_epoch {
+                    gaps.push(f"historical_code_epoch_frame:{f.code_epoch}")
+                }
+                let mut fj = 0
+                while fj < fi {
+                    let prev = stk.frames.index_get(fj)
+                    if prev.symbol == f.symbol && !prev.same_code_identity(f) {
+                        homonym_count += 1
+                    }
+                    fj += 1
+                }
+                fi += 1
+            }
+        },
+        None => { gaps.push("physical_stack_not_captured") },
+    }
+
+    // 2. Build bounded causal DAG from explicit semantic relation events only
+    //    (never from adjacent timestamps or shared span_parent_id!).
+    let consumed_suspend_epochs = Vec[i64].create()
+    let cancelled_tasks = Vec[EntityRef].create()
+    let last_suspend_worker_ids = Vec[i64].create()
+    let last_suspend_tasks = Vec[EntityRef].create()
+
+    let mut prev_ts: i64 = -1
+    let mut ei = 0
+    while ei < events.len() {
+        work += 1
+        if work > limits.max_scan_units {
+            gaps.push("causal_scan_budget_exceeded")
+            break
+        }
+        if accepted.len() >= limits.max_dag_edges {
+            gaps.push("causal_dag_edge_limit_truncated")
+            break
+        }
+        let ev = events.index_get(ei)
+        if prev_ts >= 0 && ev.timestamp_ns < prev_ts {
+            out_of_order = true
+            gaps.push("out_of_order_event_sequence")
+        }
+        prev_ts = ev.timestamp_ns
+
+        // Reject stale generation relative to root_subject if same slot
+        if ev.from_entity.same_slot(root_subject) && !ev.from_entity.matches_exact(root_subject) {
+            stale_gens += 1
+            gaps.push("stale_generation_event_ignored")
+            ei += 1
+            continue
+        }
+
+        let rel_name = causal_relation_name(ev.relation)
+        if rel_name == "suspended_at" {
+            last_suspend_tasks.push(ev.from_entity)
+            last_suspend_worker_ids.push(ev.worker_id)
+        }
+
+        // Deduplicate repeated wakeups for the same suspend_epoch
+        if rel_name == "resumed_by" && ev.suspend_epoch > 0 {
+            let mut dup = false
+            let mut si = 0
+            while si < consumed_suspend_epochs.len() {
+                if consumed_suspend_epochs.index_get(si) == ev.suspend_epoch {
+                    dup = true
+                    break
+                }
+                si += 1
+            }
+            if dup {
+                dedup_wakes += 1
+                ei += 1
+                continue
+            }
+            consumed_suspend_epochs.push(ev.suspend_epoch)
+        }
+
+        if rel_name == "cancelled_by" {
+            cancelled_tasks.push(ev.to_entity)
+        }
+
+        let mut late_after_cancel = false
+        if rel_name == "joined_by" || rel_name == "resumed_by" {
+            let mut ci = 0
+            while ci < cancelled_tasks.len() {
+                if cancelled_tasks.index_get(ci).matches_exact(ev.from_entity) {
+                    late_after_cancel = true
+                    break
+                }
+                ci += 1
+            }
+        }
+
+        let mut cross_worker = false
+        if rel_name == "resumed_by" {
+            let mut li = 0
+            while li < last_suspend_tasks.len() {
+                if last_suspend_tasks.index_get(li).matches_exact(ev.to_entity) &&
+                last_suspend_worker_ids.index_get(li) != ev.worker_id {
+                    cross_worker = true
+                }
+                li += 1
+            }
+        }
+
+        if edge_creates_cycle(accepted, ev.from_entity, ev.to_entity, limits.max_unroll_depth) {
+            cycle_detected = true
+            gaps.push(f"cycle_edge_rejected:{ev.event_id}")
+            ei += 1
+            continue
+        }
+
+        accepted.push(VerifiedCausalEdge {
+            event_id: ev.event_id,
+            relation: ev.relation,
+            from_entity: ev.from_entity,
+            to_entity: ev.to_entity,
+            worker_id: ev.worker_id,
+            code_epoch: ev.code_epoch,
+            cross_worker_resume: cross_worker,
+            late_after_cancel: late_after_cancel,
+        })
+        ei += 1
+    }
+
+    consumed_suspend_epochs.destroy()
+    cancelled_tasks.destroy()
+    last_suspend_worker_ids.destroy()
+    last_suspend_tasks.destroy()
+
+    // 3. Attribute phase durations safely (parallel groups take max, never naive sum for wall-clock!).
+    let mut running_ns: i64 = 0
+    let mut runnable_ns: i64 = 0
+    let mut resource_wait_ns: i64 = 0
+    let mut external_wait_ns: i64 = 0
+    let mut cleanup_ns: i64 = 0
+    let mut unknown_intervals: i64 = 0
+    let mut serial_wall_ns: i64 = 0
+    let mut raw_parallel_sum_ns: i64 = 0
+
+    let group_names = Vec[String].create()
+    let group_max_ns = Vec[i64].create()
+
+    let mut pi = 0
+    while pi < intervals.len() {
+        work += 1
+        if work > limits.max_scan_units {
+            gaps.push("phase_scan_budget_exceeded")
+            break
+        }
+        let iv = intervals.index_get(pi)
+        // Cross-clock-domain or negative duration -> Unknown, never invent exact milliseconds!
+        if byte_len(iv.start_clock_domain) == 0 ||
+        iv.start_clock_domain != iv.end_clock_domain ||
+        iv.end_ns < iv.start_ns {
+            unknown_intervals += 1
+            gaps.push(f"clock_unaligned_or_negative_duration:{iv.interval_id}")
+            pi += 1
+            continue
+        }
+        let dur = iv.end_ns - iv.start_ns
+        match iv.phase {
+            TaskPhaseKind.Running => { running_ns += dur },
+            TaskPhaseKind.Runnable => { runnable_ns += dur },
+            TaskPhaseKind.ResourceWait => { resource_wait_ns += dur },
+            TaskPhaseKind.ExternalWait => { external_wait_ns += dur },
+            TaskPhaseKind.Cleanup => { cleanup_ns += dur },
+            TaskPhaseKind.Unknown => {
+                unknown_intervals += 1
+                gaps.push(f"unknown_phase_interval:{iv.interval_id}")
+            },
+        }
+
+        if byte_len(iv.parallel_group_id) > 0 {
+            raw_parallel_sum_ns += dur
+            let mut gi = 0
+            let mut matched = false
+            while gi < group_names.len() {
+                if group_names.index_get(gi) == iv.parallel_group_id {
+                    matched = true
+                    if dur > group_max_ns.index_get(gi) {
+                        let mut gm = group_max_ns
+                        gm.index_set(gi, dur)
+                    }
+                    break
+                }
+                gi += 1
+            }
+            if !matched {
+                group_names.push(iv.parallel_group_id)
+                group_max_ns.push(dur)
+            }
+        } else {
+            serial_wall_ns += dur
+        }
+        pi += 1
+    }
+
+    let mut parallel_crit_ns: i64 = 0
+    let mut gi = 0
+    while gi < group_max_ns.len() {
+        parallel_crit_ns += group_max_ns.index_get(gi)
+        gi += 1
+    }
+    group_names.destroy()
+    group_max_ns.destroy()
+
+    if dropped_events > 0 {
+        gaps.push("dropped_events_invalidate_unconditional_critical_path")
+    }
+
+    let has_any_gap = gaps.len() > 0 ||
+    dropped_events > 0 ||
+    unknown_intervals > 0 ||
+    cycle_detected ||
+    out_of_order ||
+    stack_truncated
+
+    let summary = PhaseAttributionSummary {
+        running_ns: running_ns,
+        runnable_ns: runnable_ns,
+        resource_wait_ns: resource_wait_ns,
+        external_wait_ns: external_wait_ns,
+        cleanup_ns: cleanup_ns,
+        unknown_intervals: unknown_intervals,
+        critical_path_wall_ns: serial_wall_ns + parallel_crit_ns,
+        raw_parallel_wait_sum_ns: raw_parallel_sum_ns,
+        unconditional_critical_path_valid: !has_any_gap,
+    }
+
+    let status = if has_any_gap { ResultStatus.Partial } else { ResultStatus.Ok }
+    let reason = if cycle_detected {
+        "cycle_input_quarantined"
+    } else if has_any_gap {
+        "partial_causal_or_clock_coverage"
+    } else {
+        "ok"
+    }
+
+    let shards = Vec[ShardSampleMeta].create()
+    let env_missing = Vec[String].create()
+    let mut mi = 0
+    while mi < gaps.len() {
+        env_missing.push(gaps.index_get(mi))
+        mi += 1
+    }
+    let dropped = Vec[DroppedRange].create()
+    if dropped_events > 0 {
+        dropped.push(DroppedRange {
+            shard_id: 0,
+            start_seq: 0,
+            end_seq: dropped_events,
+            dropped_count: dropped_events,
+            reason: "causal_window_gap",
+        })
+    }
+    let queries = Vec[String].create()
+    queries.push("why_waiting")
+
+    let mut sb = JsonBuilder.create()
+    sb.begin_object()
+    sb.field_i64("accepted_edges", accepted.len())
+    sb.field_i64("critical_path_wall_ns", summary.critical_path_wall_ns)
+    sb.field_i64("raw_parallel_wait_sum_ns", summary.raw_parallel_wait_sum_ns)
+    sb.field_bool("unconditional_critical_path_valid", summary.unconditional_critical_path_valid)
+    sb.field_i64("distinct_epoch_homonyms", homonym_count)
+    sb.end_object()
+    let data_json = sb.finish()
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: if reason == "ok" { "" } else { reason },
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: root_subject,
+        build_id: build_id,
+        code_epoch: active_code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: summary.critical_path_wall_ns,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: env_missing,
+            dropped_ranges: dropped,
+            truncation: if stack_truncated { "result_budget" } else { "none" },
+        },
+        data_summary_json: data_json,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: work,
+            copied_bytes: accepted.len() * 96,
+            charged_attempts: 1,
+        },
+    }
+    let env_json = encode_result_envelope_json(env)
+    env.destroy()
+
+    return CausalViewReport {
+        status: status,
+        reason: reason,
+        root_subject: root_subject,
+        accepted_edges: accepted,
+        deduplicated_wakeups: dedup_wakes,
+        rejected_stale_generations: stale_gens,
+        cycle_detected: cycle_detected,
+        out_of_order_detected: out_of_order,
+        distinct_epoch_homonyms: homonym_count,
+        stack_truncated: stack_truncated,
+        inline_mapping_gaps: inline_gaps,
+        phase_summary: summary,
+        gaps: gaps,
+        work_units_used: work,
+        envelope_json: env_json,
+    }
+}
