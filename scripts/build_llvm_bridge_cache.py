@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build or restore a single LLVM bridge artifact on macOS and Linux.
 
-Pass the compiler command as a JSON array. It runs from the source root, with
-{output} replaced by a private artifact path. The command template is hashed
-along with the supplied target, toolchain identities and effective build
-options. Include relevant environment settings and external dependencies in
-those objects.
+Pass the compiler command as a JSON array. It runs from a read-only snapshot
+root containing native/llvm_bridge, with {output} replaced by a private
+artifact path. Use paths relative to that root for bridge inputs and absolute
+paths for files outside the snapshot. The command template is hashed along
+with the supplied target, toolchain identities and effective build options.
+Include relevant environment settings and external dependencies in those objects.
 
 A successful run prints the cache key. A damaged entry stops the build with
 an error and must be removed before retrying. On failure any existing output
@@ -18,12 +19,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 
-from check_cpp_loc_guard import BRIDGE_DIR, ROOT, bridge_cache_key
+from check_cpp_loc_guard import BRIDGE_DIR, ROOT, bridge_cache_key, raise_walk_error
 
 
 ENTRY_SCHEMA = "keel-llvm-bridge-artifact-v1"
@@ -46,13 +48,33 @@ def artifact_digest(artifact, destination=None):
     return digest.hexdigest()
 
 
-def publish_entry(cache, entry, root, key, configuration, command):
+def snapshot_bridge_inputs(root, snapshot, configuration):
+    bridge = root / BRIDGE_DIR
+    if bridge.resolve() != bridge:
+        raise ValueError(f"bridge directory must not be a symbolic link: {bridge}")
+
+    def copy_regular_file(source, destination):
+        if not stat.S_ISREG(os.lstat(source).st_mode):
+            raise ValueError(f"bridge input must be a regular file: {source}")
+        shutil.copy(source, destination)
+
+    shutil.copytree(bridge, snapshot / BRIDGE_DIR, symlinks=True, copy_function=copy_regular_file)
+    # The fingerprint helper rejects any symlinks copied into the snapshot.
+    key = bridge_cache_key(snapshot, **configuration)
+    for directory, _, files in os.walk(snapshot, topdown=False, onerror=raise_walk_error):
+        for name in [*files, "."]:
+            path = Path(directory, name)
+            path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
+    return key
+
+
+def publish_entry(cache, entry, root, snapshot, key, configuration, command):
     with tempfile.TemporaryDirectory(dir=cache, prefix=f".{key}.") as directory:
         staging = Path(directory)
         artifact = staging / ARTIFACT
         subprocess.run(
             [arg.replace("{output}", str(artifact)) for arg in command],
-            cwd=root, stdout=sys.stderr, check=True,
+            cwd=snapshot, stdout=sys.stderr, check=True,
         )
         digest = artifact_digest(artifact)
         if bridge_cache_key(root, **configuration) != key:
@@ -64,7 +86,7 @@ def publish_entry(cache, entry, root, key, configuration, command):
         staging.rename(entry)
 
 
-def install_entry(entry, output, key):
+def install_entry(entry, output, root, key, configuration):
     metadata_path = entry / METADATA
     try:
         if not stat.S_ISREG(metadata_path.lstat().st_mode):
@@ -87,7 +109,14 @@ def install_entry(entry, output, key):
             digest = artifact_digest(entry / ARTIFACT, destination)
             if digest != metadata["sha256"]:
                 raise ValueError(f"bridge cache SHA-256 mismatch: {entry / ARTIFACT}")
-        staging.replace(output)
+        locks = output.parent / ".llvm-bridge-locks"
+        locks.mkdir(exist_ok=True)
+        # Keep the lock inode stable across artifact replacements and cache keys.
+        with (locks / output.name).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if bridge_cache_key(root, **configuration) != key:
+                raise ValueError("bridge inputs changed before installation")
+            staging.replace(output)
 
 
 def build_or_restore(root, cache, output, *, target, toolchain, build_options, command):
@@ -114,22 +143,24 @@ def build_or_restore(root, cache, output, *, target, toolchain, build_options, c
         "toolchain": toolchain,
         "build_options": {"options": build_options, "command": command},
     }
-    key = bridge_cache_key(root, **configuration)
     cache.mkdir(parents=True, exist_ok=True)
-    entry = cache / key
-    # Keep the lock file so waiters always lock the same inode.
-    with (cache / f"{key}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if bridge_cache_key(root, **configuration) != key:
-            raise ValueError("bridge inputs changed while acquiring cache lock")
-        try:
-            mode = entry.lstat().st_mode
-        except FileNotFoundError:
-            publish_entry(cache, entry, root, key, configuration, command)
-        else:
-            if not stat.S_ISDIR(mode):
-                raise ValueError(f"expected a bridge cache entry directory: {entry}")
-        install_entry(entry, output, key)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".bridge-inputs-") as directory:
+        snapshot = Path(directory)
+        key = snapshot_bridge_inputs(root, snapshot, configuration)
+        entry = cache / key
+        # Keep the lock file so waiters always lock the same inode.
+        with (cache / f"{key}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if bridge_cache_key(root, **configuration) != key:
+                raise ValueError("bridge inputs changed while acquiring cache lock")
+            try:
+                mode = entry.lstat().st_mode
+            except FileNotFoundError:
+                publish_entry(cache, entry, root, snapshot, key, configuration, command)
+            else:
+                if not stat.S_ISDIR(mode):
+                    raise ValueError(f"expected a bridge cache entry directory: {entry}")
+            install_entry(entry, output, root, key, configuration)
     return key
 
 

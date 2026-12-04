@@ -21,25 +21,38 @@ from pathlib import Path
 import sys
 import time
 
-assert Path("native/llvm_bridge/emit.cpp").is_file()
+source = Path("native/llvm_bridge/emit.cpp")
+assert source.is_file()
+checkout = Path(__file__).resolve().parent
+live_source = checkout / source
 output, flag = sys.argv[1:]
-with open("compiler.log", "a", encoding="utf-8") as log:
+with (checkout / "compiler.log").open("a", encoding="utf-8") as log:
     log.write(flag + "\\n")
 print("fake compiler ran")
-mode_path = Path("compiler-mode")
+mode_path = checkout / "compiler-mode"
 mode = mode_path.read_text() if mode_path.exists() else ""
 if mode == "missing-output":
     sys.exit(0)
 if mode == "fail":
     Path(output).write_bytes(b"partial artifact")
     sys.exit(7)
-Path(output).write_bytes(b"fake LLVM bridge artifact\\n")
+if mode == "source-content":
+    Path(output).write_bytes(source.read_bytes())
+elif mode == "edit-and-restore":
+    original = live_source.read_bytes()
+    live_source.write_text("int emit() { return 2; }\\n")
+    try:
+        Path(output).write_bytes(source.read_bytes())
+    finally:
+        live_source.write_bytes(original)
+else:
+    Path(output).write_bytes(b"fake LLVM bridge artifact\\n")
 if mode == "change-source":
-    Path("native/llvm_bridge/emit.cpp").write_text("int emit() { return 3; }\\n")
+    live_source.write_text("int emit() { return 3; }\\n")
 if mode == "wait":
-    Path("compiler-ready").touch()
+    (checkout / "compiler-ready").touch()
     deadline = time.monotonic() + 10
-    while not Path("release-compiler").exists():
+    while not (checkout / "release-compiler").exists():
         if time.monotonic() >= deadline:
             sys.exit("timed out waiting for the test")
         time.sleep(0.01)
@@ -57,7 +70,9 @@ class BridgeCacheTests(unittest.TestCase):
         (self.root / "fake compiler.py").write_text(FAKE_COMPILER)
         self.cache = self.root / ".cache/bridge"
         self.output = self.root / "build/lib bridge.a"
-        self.command = [sys.executable, "-B", "fake compiler.py", "{output}", "-DVALUE=a b;*"]
+        self.command = [
+            sys.executable, "-B", str(self.root / "fake compiler.py"), "{output}", "-DVALUE=a b;*",
+        ]
         self.toolchain = {"cxx": "fake 1", "llvm": "fake LLVM 23", "lld": "fake LLD 23"}
         self.build_options = {"flags": ["-O2", "-DNDEBUG"]}
         self.target = "arm64-apple-darwin"
@@ -179,6 +194,20 @@ class BridgeCacheTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
 
+    def test_transient_source_edit_cannot_poison_cache(self):
+        original = (self.root / SOURCE).read_bytes()
+        (self.root / "compiler-mode").write_text("edit-and-restore")
+
+        key = self.key(self.build())
+        self.assertEqual((self.root / SOURCE).read_bytes(), original)
+        self.assertEqual((self.cache / key / "artifact").read_bytes(), original)
+        self.assertEqual(self.output.read_bytes(), original)
+
+        self.output.unlink()
+        self.assertEqual(self.key(self.build()), key)
+        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(self.calls(), [self.command[-1]])
+
     def test_source_change_while_acquiring_lock_rejects_stale_cache_hit(self):
         with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
             import build_llvm_bridge_cache as bridge_cache
@@ -202,6 +231,48 @@ class BridgeCacheTests(unittest.TestCase):
 
         self.assertEqual(self.output.read_bytes(), b"previous output")
         self.assertEqual(self.calls(), [self.command[-1]])
+
+    def test_stale_restore_cannot_replace_newer_output(self):
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            import build_llvm_bridge_cache as bridge_cache
+
+        (self.root / "compiler-mode").write_text("source-content")
+        original_key = self.key(self.build())
+        newer_source = b"int emit() { return 2; }\n"
+        artifact_digest = bridge_cache.artifact_digest
+        bridge_cache_key = bridge_cache.bridge_cache_key
+
+        def install_newer_output_after_copy(artifact, destination):
+            digest = artifact_digest(artifact, destination)
+            self.assertEqual(artifact, self.cache / original_key / "artifact")
+            (self.root / SOURCE).write_bytes(newer_source)
+            self.assertNotEqual(self.key(self.build()), original_key)
+            self.assertEqual(self.output.read_bytes(), newer_source)
+            return digest
+
+        def check_key_under_output_lock(root, **configuration):
+            if root == self.root and (root / SOURCE).read_bytes() == newer_source:
+                lock_path = self.output.parent / ".llvm-bridge-locks" / self.output.name
+                with lock_path.open("a") as contender:
+                    with self.assertRaises(BlockingIOError):
+                        bridge_cache.fcntl.flock(
+                            contender, bridge_cache.fcntl.LOCK_EX | bridge_cache.fcntl.LOCK_NB,
+                        )
+            return bridge_cache_key(root, **configuration)
+
+        with (
+            patch.object(bridge_cache, "artifact_digest", install_newer_output_after_copy),
+            patch.object(bridge_cache, "bridge_cache_key", check_key_under_output_lock),
+        ):
+            with self.assertRaisesRegex(ValueError, "bridge inputs changed before installation"):
+                bridge_cache.build_or_restore(
+                    self.root, self.cache, self.output, target=self.target,
+                    toolchain=self.toolchain, build_options=self.build_options,
+                    command=self.command,
+                )
+
+        self.assertEqual(self.output.read_bytes(), newer_source)
+        self.assertEqual(self.calls(), [self.command[-1]] * 2)
 
     def test_corrupt_entries_fail_without_compiling_or_replacing_output(self):
         entry = self.cache / self.key(self.build())
