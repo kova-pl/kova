@@ -1,0 +1,169 @@
+//! Conformance and deterministic interleaving tests for KOV-390 (`stage1.obs_capture_session`).
+
+package tests.conformance.obs_capture_session
+
+import stage1.obs_capture_session.{
+    CaptureSessionLimits, OpenSessionPlan, begin_arming, close_or_cancel_session,
+    complete_in_flight_writers, confirm_worker_armed, finalize_arming_window,
+    mark_collector_disconnected, on_candidate_event, open_capture_session, poll_session_envelope,
+    session_state_name, terminal_reason_name, underlying_lease_state_name,
+}
+import stage1.obs_runtime_contract.{result_status_name}
+
+fn base_plan(key: String) -> OpenSessionPlan {
+    return OpenSessionPlan {
+        idempotency_key: key,
+        process_incarnation: "inc-cap-1",
+        build_id: "build-8bea5cd6",
+        code_epoch: "epoch-1",
+        site_id: 13,
+        worker_count: 4,
+        max_hits: 1,
+        ttl_ns: 10000,
+        require_all_workers_armed: false,
+        attempt_budget: 100,
+        capture_byte_budget: 1024,
+        export_byte_budget: 4096,
+        requests_multi_lease_fanout: false,
+    }
+}
+
+test "max_hits=1 simultaneous hits never over-deliver; completed + partial coexist with unarmed worker" {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut s = open_capture_session(None, base_plan("inv-1"), 1000, limits)
+    assert_msg(session_state_name(s.state) == "Validated", "initial Validated")
+
+    s = begin_arming(s)
+    // Event before worker armed must be ignored!
+    s = on_candidate_event(s, 0, 1, 1010, true, 64, 99, 1, false)
+    assert_eq(s.records.len(), 0)
+    assert_eq(s.pre_arm_ignored, 1)
+
+    // Arm workers 0, 1, 2 (leave worker 3 unarmed -> partial coverage!)
+    s = confirm_worker_armed(s, 0)
+    s = confirm_worker_armed(s, 1)
+    s = confirm_worker_armed(s, 2)
+    s = finalize_arming_window(s)
+    assert_msg(session_state_name(s.state) == "Armed", "transitions to Armed")
+
+    // Event on unarmed worker 3 ignored
+    s = on_candidate_event(s, 3, 1, 1020, true, 64, 88, 1, false)
+    assert_eq(s.records.len(), 0)
+
+    // Simultaneous hits on worker 1 (with writer still in-flight) and worker 2:
+    // Worker 1 claims slot 1 -> enters Draining; Worker 2 cannot claim slot 2!
+    s = on_candidate_event(s, 1, 1, 1050, true, 64, 500, 7, true)
+    assert_eq(s.records.len(), 1)
+    assert_msg(session_state_name(s.state) == "Draining", "enters Draining while writer in flight")
+    assert_msg(s.retirement_pending, "retirement_pending while writer in flight")
+
+    // Interleaved hit on worker 2 during Draining must NOT claim a second slot!
+    s = on_candidate_event(s, 2, 1, 1051, true, 64, 600, 8, false)
+    assert_eq(s.records.len(), 1)
+
+    // Complete in-flight writer -> transitions Draining -> Closed(completed), reclaims slot!
+    s = complete_in_flight_writers(s)
+    assert_msg(session_state_name(s.state) == "Closed", "Draining -> Closed after quiescence")
+    assert_msg(
+        terminal_reason_name(s.terminal_reason) == "completed",
+        "terminal_reason = completed",
+    )
+    assert_msg(!s.retirement_pending, "retirement_pending cleared after quiescence")
+    assert_msg(
+        underlying_lease_state_name(s.lease_state) == "reclaimed",
+        "underlying lease reclaimed",
+    )
+
+    let polled = poll_session_envelope(s)
+    // Completed + Partial co-exist because worker 3 was never armed!
+    assert_msg(result_status_name(polled.status) == "partial", "completed + partial coexist")
+    polled.session.destroy()
+}
+
+test "retirement_pending blocks premature slot reuse on timeout/cancel; idempotent open/close & stale gen" {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut s = open_capture_session(None, base_plan("inv-2"), 2000, limits)
+    let orig_exp = s.expires_at_ns
+
+    // Duplicate open with same idempotency_key at t=2500 does NOT extend expires_at_ns!
+    s = open_capture_session(Some(s), base_plan("inv-2"), 2500, limits)
+    assert_eq(s.expires_at_ns, orig_exp)
+
+    s = confirm_worker_armed(s, 0)
+    s = finalize_arming_window(s)
+
+    // Stale generation write rejected
+    s = on_candidate_event(s, 0, 999, 2600, true, 64, 1, 1, false)
+    assert_eq(s.stale_gen_rejected, 1)
+    assert_eq(s.records.len(), 0)
+
+    // Claim slot with writer still in-flight, then force timeout/cancel close:
+    // Session closes eligibility, but `retirement_pending` MUST remain true and block new session open!
+    s = on_candidate_event(s, 0, 1, 2700, true, 64, 42, 2, true)
+    s = close_or_cancel_session(s, true, true)
+    assert_msg(session_state_name(s.state) == "Closed", "session state Closed")
+    assert_msg(s.retirement_pending, "physical slot still retirement_pending (never force-freed!)")
+    assert_msg(s.reserved_pool_bytes > 0, "retirement_pending continues accounting reserved bytes")
+
+    // Duplicate close is idempotent and still preserves retirement_pending
+    s = close_or_cancel_session(s, false, false)
+    assert_msg(s.retirement_pending, "duplicate close keeps retirement_pending")
+
+    // Opening a new session while retirement_pending is true must be rejected with CAP_BUSY!
+    let s_busy = open_capture_session(Some(s), base_plan("inv-3"), 3000, limits)
+    assert_msg(session_state_name(s_busy.state) == "Rejected", "new open blocked until quiescent")
+    s_busy.destroy()
+}
+
+test "empty result disambiguates unmatched predicate vs budget exhaustion; unsupported fanout rejected" {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut fanout_plan = base_plan("inv-fanout")
+    fanout_plan.requests_multi_lease_fanout = true
+    let s_fan = open_capture_session(None, fanout_plan, 100, limits)
+    assert_msg(
+        session_state_name(s_fan.state) == "Rejected",
+        "multi-lease fanout rejected in v0.5.1",
+    )
+    s_fan.destroy()
+
+    // Case A: All 4 workers armed, 2 unmatched events, TTL expires -> predicate unmatched in window
+    let mut s_unmatched = open_capture_session(None, base_plan("inv-empty-ok"), 1000, limits)
+    s_unmatched = confirm_worker_armed(s_unmatched, 0)
+    s_unmatched = confirm_worker_armed(s_unmatched, 1)
+    s_unmatched = confirm_worker_armed(s_unmatched, 2)
+    s_unmatched = confirm_worker_armed(s_unmatched, 3)
+    s_unmatched = finalize_arming_window(s_unmatched)
+    s_unmatched = on_candidate_event(s_unmatched, 0, 1, 1100, false, 64, 1, 1, false)
+    s_unmatched = on_candidate_event(s_unmatched, 1, 1, 20000, false, 64, 1, 1, false)
+    let p_unmatched = poll_session_envelope(s_unmatched)
+    assert_msg(
+        p_unmatched.empty_disambiguation == "zero_captures_predicate_unmatched_in_window",
+        "full coverage empty window disambiguated",
+    )
+    p_unmatched.session.destroy()
+
+    // Case B: Attempt budget = 1 exhausted + collector disconnect -> budget shortfall / unavailable
+    let mut tight_plan = base_plan("inv-tight")
+    tight_plan.attempt_budget = 1
+    let mut s_tight = open_capture_session(None, tight_plan, 1000, limits)
+    s_tight = confirm_worker_armed(s_tight, 0)
+    s_tight = finalize_arming_window(s_tight)
+    s_tight = on_candidate_event(s_tight, 0, 1, 1100, false, 64, 1, 1, false)
+    s_tight = on_candidate_event(s_tight, 0, 1, 1200, true, 64, 1, 1, false)
+    assert_msg(
+        terminal_reason_name(s_tight.terminal_reason) == "budget_exhausted",
+        "attempt budget exhausted before second eval",
+    )
+    let p_tight = poll_session_envelope(s_tight)
+    assert_msg(
+        p_tight.empty_disambiguation == "zero_captures_due_to_budget_or_partial_coverage",
+        "budget exhaustion empty result disambiguated",
+    )
+    let s_disc = mark_collector_disconnected(p_tight.session)
+    let p_disc = poll_session_envelope(s_disc)
+    assert_msg(
+        result_status_name(p_disc.status) == "unavailable",
+        "collector disconnect -> unavailable",
+    )
+    p_disc.session.destroy()
+}
