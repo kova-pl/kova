@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -177,6 +178,30 @@ class BridgeCacheTests(unittest.TestCase):
         self.assert_failed(self.build(), "bridge inputs changed during compilation")
         self.assertFalse(self.output.exists())
         self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
+
+    def test_source_change_while_acquiring_lock_rejects_stale_cache_hit(self):
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            import build_llvm_bridge_cache as bridge_cache
+
+        key = self.key(self.build())
+        self.output.write_bytes(b"previous output")
+        flock = bridge_cache.fcntl.flock
+
+        def change_source_before_lock_acquisition(lock, operation):
+            self.assertEqual(Path(lock.name), self.cache / f"{key}.lock")
+            (self.root / SOURCE).write_text("int emit() { return 2; }\n")
+            flock(lock, operation)
+
+        with patch.object(bridge_cache.fcntl, "flock", change_source_before_lock_acquisition):
+            with self.assertRaisesRegex(ValueError, "bridge inputs changed while acquiring cache lock"):
+                bridge_cache.build_or_restore(
+                    self.root, self.cache, self.output, target=self.target,
+                    toolchain=self.toolchain, build_options=self.build_options,
+                    command=self.command,
+                )
+
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+        self.assertEqual(self.calls(), [self.command[-1]])
 
     def test_corrupt_entries_fail_without_compiling_or_replacing_output(self):
         entry = self.cache / self.key(self.build())

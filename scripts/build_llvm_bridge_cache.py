@@ -120,6 +120,8 @@ def build_or_restore(root, cache, output, *, target, toolchain, build_options, c
     # Keep the lock file so waiters always lock the same inode.
     with (cache / f"{key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if bridge_cache_key(root, **configuration) != key:
+            raise ValueError("bridge inputs changed while acquiring cache lock")
         try:
             mode = entry.lstat().st_mode
         except FileNotFoundError:
