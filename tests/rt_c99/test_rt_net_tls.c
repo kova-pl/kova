@@ -56,8 +56,12 @@
 
 static const char payload[] = {0, 1, 0, 'K', 'E', 'E', 'L', 0};
 
-static void fail(int source_line, int line, const char* condition) {
+static void report_failure(int source_line, int line, const char* condition) {
     fprintf(stderr, "test_rt_net_tls.c:%d (C++:%d): %s\n", line, source_line, condition);
+}
+
+static void fail(int source_line, int line, const char* condition) {
+    report_failure(source_line, line, condition);
     exit(EXIT_FAILURE);
 }
 
@@ -617,51 +621,96 @@ static void create_certificates(const char* openssl) {
     creating_certificates = false;
 }
 
-static void write_tls(int64_t stream, const char* bytes, size_t size, uint64_t until) {
+static bool write_tls(int64_t stream, const char* bytes, size_t size, uint64_t until) {
     while (size != 0) {
         const int64_t count = keel_tls_write(stream, bytes, (int64_t)size, until);
-        CHECK(465, count > 0 && (uint64_t)count <= size);
+        if (count <= 0 || (uint64_t)count > size) return false;
         bytes += (size_t)count;
         size -= (size_t)count;
     }
+    return true;
 }
 
-static void read_tls(int64_t stream, char* bytes, size_t size, uint64_t until) {
+static bool read_tls(int64_t stream, char* bytes, size_t size, uint64_t until) {
     size_t position = 0;
     while (position < size) {
         const size_t remaining = size - position;
         const int64_t count = keel_tls_read(stream, bytes + position, (int64_t)remaining, until);
-        CHECK(475, count > 0 && (uint64_t)count <= remaining);
+        if (count <= 0 || (uint64_t)count > remaining) return false;
         position += (size_t)count;
     }
+    return true;
 }
 
 enum { TRANSFER_SIZE = 8192 * sizeof(payload) };
+
+typedef struct {
+    int source_line;
+    int line;
+    const char* condition;
+    int call_line;
+    int64_t value;
+} exchange_failure_t;
+
+#define EXCHANGE_CHECK(failure, source, condition) \
+    do { \
+        if (!(condition)) { \
+            (failure) = (exchange_failure_t){source, __LINE__, #condition, 0, 0}; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+#define EXCHANGE_FIXTURE(failure, source, call, value, valid, description) \
+    do { \
+        if (!(valid)) { \
+            (failure) = (exchange_failure_t){source, __LINE__, description, call, value}; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+static void report_exchange_failure(const exchange_failure_t* failure) {
+    if (!failure->condition) return;
+    if (failure->call_line) {
+        fprintf(stderr, "Fixture call at C++:%d returned %" PRId64 "\n",
+                failure->call_line, failure->value);
+    }
+    report_failure(failure->source_line, failure->line, failure->condition);
+}
 
 typedef struct {
     int64_t listener;
     uint64_t until;
     const char* transfer;
     bool trusted;
+    exchange_failure_t server_failure;
 } tls_case_t;
 
 static void serve_tls_case(void* arg) {
-    const tls_case_t* test = arg;
-    const int64_t peer = SOCKET_AT(491, keel_tcp_accept(test->listener));
-    const int64_t result = keel_tls_accept_fd(peer, fixture[LEAF], fixture[LEAF_KEY], test->until);
+    tls_case_t* test = arg;
+    int64_t peer = keel_tcp_accept(test->listener);
+    int64_t stream = 0;
+    EXCHANGE_FIXTURE(test->server_failure, 53, 491, peer, peer >= 0, "open socket");
+    stream = keel_tls_accept_fd(peer, fixture[LEAF], fixture[LEAF_KEY], test->until);
+    if (stream > 0) peer = -1;
     if (!test->trusted) {
-        CHECK(494, result == KEEL_TLS_HANDSHAKE_FAILED);
-        keel_tcp_close(peer);
-        return;
+        EXCHANGE_CHECK(test->server_failure, 494, stream == KEEL_TLS_HANDSHAKE_FAILED);
+        goto cleanup;
     }
 
-    const int64_t stream = TLS_AT(497, result);
-    CHECK(498, keel_tls_peer_cn(stream, NULL, 0) == KEEL_TLS_VERIFICATION_FAILED);
+    EXCHANGE_FIXTURE(test->server_failure, 73, 497, stream, stream > 0, "TLS handshake");
+    EXCHANGE_CHECK(test->server_failure, 498,
+                   keel_tls_peer_cn(stream, NULL, 0) == KEEL_TLS_VERIFICATION_FAILED);
     char received[TRANSFER_SIZE];
-    read_tls(stream, received, sizeof(received), test->until);
-    CHECK(500, memcmp(received, test->transfer, sizeof(received)) == 0);
-    write_tls(stream, test->transfer, sizeof(received), test->until);
-    CHECK(502, keel_tls_close(stream, test->until) == KEEL_TLS_OK);
+    EXCHANGE_CHECK(test->server_failure, 475, read_tls(stream, received, sizeof(received), test->until));
+    EXCHANGE_CHECK(test->server_failure, 500, memcmp(received, test->transfer, sizeof(received)) == 0);
+    EXCHANGE_CHECK(test->server_failure, 465, write_tls(stream, test->transfer, sizeof(received), test->until));
+    const int32_t close_status = keel_tls_close(stream, test->until);
+    stream = 0;
+    EXCHANGE_CHECK(test->server_failure, 502, close_status == KEEL_TLS_OK);
+
+cleanup:
+    if (stream > 0) (void)keel_tls_close(stream, 1);
+    if (peer >= 0) keel_tcp_close(peer);
 }
 
 static void test_tls_case(const char* host, const char* ca_file, bool trusted) {
@@ -672,30 +721,41 @@ static void test_tls_case(const char* host, const char* ca_file, bool trusted) {
     for (size_t i = 0; i < sizeof(transfer); i += sizeof(payload)) {
         memcpy(transfer + i, payload, sizeof(payload));
     }
-    tls_case_t test = {listener, until, transfer, trusted};
+    tls_case_t test = {listener, until, transfer, trusted, {0}};
     const keel_os_thread_t server = start_thread(serve_tls_case, &test);
 
-    const int64_t result = keel_tls_connect_fd(client, host, ca_file, until);
+    exchange_failure_t client_failure = {0};
+    const int64_t stream = keel_tls_connect_fd(client, host, ca_file, until);
     if (trusted) {
-        const int64_t stream = TLS_AT(510, result);
-        CHECK(511, keel_tls_read(stream, NULL, 0, until) == 0 &&
-                   keel_tls_write(stream, NULL, 0, until) == 0);
-        CHECK(514, keel_tls_read(stream, NULL, 1, until) == KEEL_TLS_IO_FAILED &&
-                   keel_tls_write(stream, NULL, 1, until) == KEEL_TLS_IO_FAILED);
-        write_tls(stream, transfer, sizeof(transfer), until);
+        EXCHANGE_FIXTURE(client_failure, 73, 510, stream, stream > 0, "TLS handshake");
+        EXCHANGE_CHECK(client_failure, 511, keel_tls_read(stream, NULL, 0, until) == 0 &&
+                       keel_tls_write(stream, NULL, 0, until) == 0);
+        EXCHANGE_CHECK(client_failure, 514, keel_tls_read(stream, NULL, 1, until) == KEEL_TLS_IO_FAILED &&
+                       keel_tls_write(stream, NULL, 1, until) == KEEL_TLS_IO_FAILED);
+        EXCHANGE_CHECK(client_failure, 465, write_tls(stream, transfer, sizeof(transfer), until));
         char received[TRANSFER_SIZE];
-        read_tls(stream, received, sizeof(received), until);
-        CHECK(518, memcmp(received, transfer, sizeof(received)) == 0);
+        EXCHANGE_CHECK(client_failure, 475, read_tls(stream, received, sizeof(received), until));
+        EXCHANGE_CHECK(client_failure, 518, memcmp(received, transfer, sizeof(received)) == 0);
         char byte = 0;
-        CHECK(520, keel_tls_read(stream, &byte, 1, until) == 0);
-        (void)keel_tls_close(stream, until);
+        EXCHANGE_CHECK(client_failure, 520, keel_tls_read(stream, &byte, 1, until) == 0);
     } else {
-        CHECK(523, result == KEEL_TLS_VERIFICATION_FAILED);
+        EXCHANGE_CHECK(client_failure, 523, stream == KEEL_TLS_VERIFICATION_FAILED);
     }
+
+cleanup:
+    if (stream > 0) (void)keel_tls_close(stream, client_failure.condition ? 1 : until);
+    else keel_tcp_close(client);
     keel_os_thread_join(server);
-    if (!trusted) keel_tcp_close(client);
     keel_tcp_close(listener);
+    if (client_failure.condition || test.server_failure.condition) {
+        report_exchange_failure(&client_failure);
+        report_exchange_failure(&test.server_failure);
+        exit(EXIT_FAILURE);
+    }
 }
+
+#undef EXCHANGE_FIXTURE
+#undef EXCHANGE_CHECK
 
 static void require_peer_cn(int64_t handle, const char* expected) {
     const size_t length = strlen(expected);
@@ -735,7 +795,7 @@ static void serve_mtls_case(void* arg) {
     const int64_t stream = TLS_AT(557, result);
     CHECK(558, test->expected_cn != NULL);
     require_peer_cn(stream, test->expected_cn);
-    write_tls(stream, verified, sizeof(verified) - 1, test->until);
+    CHECK(465, write_tls(stream, verified, sizeof(verified) - 1, test->until));
     CHECK(561, keel_tls_close(stream, test->until) == KEEL_TLS_OK);
 }
 
@@ -754,7 +814,7 @@ static void test_mtls_case(const char* client_ca, const char* cert, const char* 
         const int64_t stream = TLS_AT(570, result);
         require_peer_cn(stream, "localhost");
         char received[sizeof(verified) - 1];
-        read_tls(stream, received, sizeof(received), until);
+        CHECK(475, read_tls(stream, received, sizeof(received), until));
         CHECK(572, memcmp(received, verified, sizeof(received)) == 0);
         (void)keel_tls_close(stream, 1);
     } else if (result > 0) {
@@ -827,7 +887,7 @@ static void serve_tls12_client(void* arg) {
     const int64_t stream = TLS_AT(635, result);
     CHECK(636, !test->require_tls13);
     const char greeting[] = "legacy TLS 1.2\n";
-    write_tls(stream, greeting, sizeof(greeting) - 1, test->until);
+    CHECK(465, write_tls(stream, greeting, sizeof(greeting) - 1, test->until));
     CHECK(638, keel_tls_close(stream, test->until) == KEEL_TLS_OK);
 }
 
