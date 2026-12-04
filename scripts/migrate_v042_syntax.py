@@ -32,6 +32,7 @@ OPERATORS = (
     '..=', '..', '.',
 )
 SINGLE = set('{}()[];,:.?+-*/%&|^!~=<>@')
+DELIMITERS = {'(': ')', '[': ']', '{': '}'}
 TAGS = {'f', 'sql', 'cmd', 'log'}
 DISCOVERY = {'test', 'fuzz', 'bench'}
 LEGACY_WORDS = {'orelse'} | DISCOVERY
@@ -151,7 +152,7 @@ def quoted_end(source, start, template=False):
             return i + 1
         if not template and ch in '\r\n':
             raise ReviewRequired('unterminated quoted literal')
-        if template and source.startswith('{{', i):
+        if template and source[i:i + 2] in ('{{', '}}'):
             i += 2
             continue
         if template and ch == '{':
@@ -160,7 +161,7 @@ def quoted_end(source, start, template=False):
         i += 1
     raise ReviewRequired('unterminated quoted literal')
 def template_hole_end(source, start):
-    depth = 1
+    delimiters = ['}']
     i = start
     while i < len(source):
         if source.startswith('//', i):
@@ -171,22 +172,25 @@ def template_hole_end(source, start):
             i = comment_end(source, i)
             continue
         ch = source[i]
-        if ch == '{':
-            depth += 1
+        if ch in DELIMITERS:
+            delimiters.append(DELIMITERS[ch])
             i += 1
-        elif ch == '}':
-            depth -= 1
+        elif ch in DELIMITERS.values():
+            if ch != delimiters.pop():
+                raise ReviewRequired('unbalanced delimiter in template interpolation')
             i += 1
-            if not depth:
+            if not delimiters:
                 return i
         elif ch in ('"', "'"):
-            tagged = re.match(r'(?:f|sql|cmd|log)"', source[i:])
-            if tagged:
-                i = quoted_end(source, i + tagged.end() - 1, template=True)
-            else:
-                i = quoted_end(source, i)
+            i = quoted_end(source, i)
         else:
-            i += 1
+            ident = IDENT.match(source, i)
+            if ident is None:
+                i += 1
+                continue
+            i = ident.end()
+            if ident.group() in TAGS and source[i:i + 1] == '"':
+                i = quoted_end(source, i, template=True)
     raise ReviewRequired('unterminated template interpolation')
 def lex(source):
     tokens = []
@@ -236,15 +240,13 @@ def lex(source):
         tokens.append(Token(source[start:i], start, i, line, column, kind))
     return tokens
 def pairs(tokens):
-    opening = {'(': ')', '[': ']', '{': '}'}
-    closing = {')', ']', '}'}
     stack = []
     match = {}
     for index, token in enumerate(tokens):
-        if token.text in opening:
+        if token.text in DELIMITERS:
             stack.append((index, token.text))
-        elif token.text in closing:
-            if not stack or opening[stack[-1][1]] != token.text:
+        elif token.text in DELIMITERS.values():
+            if not stack or DELIMITERS[stack[-1][1]] != token.text:
                 raise ReviewRequired(
                     'unbalanced delimiters on line {}'.format(token.line))
             start, _ = stack.pop()
@@ -320,16 +322,18 @@ def _brace_depths(tokens):
         elif token.text == '}':
             depth -= 1
     return depths
-def _delimiter_depths(tokens):
-    depth = 0
+def _delimiter_context(tokens):
+    stack = []
     depths = []
-    for token in tokens:
-        depths.append(depth)
-        if token.text in ('(', '[', '{'):
-            depth += 1
-        elif token.text in (')', ']', '}'):
-            depth -= 1
-    return depths
+    parents = []
+    for index, token in enumerate(tokens):
+        depths.append(len(stack))
+        parents.append(stack[-1] if stack else None)
+        if token.text in DELIMITERS:
+            stack.append(index)
+        elif token.text in DELIMITERS.values():
+            stack.pop()
+    return depths, parents
 def _contains_comment(source, start, end):
     text = source[start:end]
     return '//' in text or '/*' in text
@@ -339,55 +343,41 @@ def _line_indent(source, offset):
     while cursor < len(source) and source[cursor] in ' \t':
         cursor += 1
     return source[line_start:cursor]
-def _extent_end(tokens, matches, index):
-    cursor = index + 1
-    while cursor < len(tokens):
-        token = tokens[cursor]
-        if token.text == ',':
-            break
-        if token.text in ('(', '[', '{'):
-            close = matches.get(cursor)
-            if close is None:
-                return None
-            cursor = close + 1
-            continue
-        if token.text in (')', ']', '}'):
-            break
-        cursor += 1
-    return cursor
-def _function_bounds(tokens, matches):
-    bounds = {}
+def _line_break(source, offset):
+    newline = source.find('\n', offset)
+    if newline < 0:
+        newline = source.rfind('\n', 0, offset)
+    return '\r\n' if newline > 0 and source[newline - 1] == '\r' else '\n'
+def _function_parameters(tokens, matches):
+    parameters = {}
     for index, token in enumerate(tokens):
-        if token.kind != 'ident' or token.text != 'fn':
+        if token.text != 'fn' or index + 2 >= len(tokens):
             continue
-        cursor = index + 1
-        while cursor < len(tokens) and tokens[cursor].kind == 'ident':
+        if tokens[index + 1].kind != 'ident' or tokens[index + 1].text in ('mut', 'move'):
+            continue
+        opening = index + 2
+        if tokens[opening].text == '[':
+            opening = matches[opening] + 1
+        if opening >= len(tokens) or tokens[opening].text != '(':
+            continue
+        cursor = matches[opening] + 1
+        if cursor < len(tokens) and tokens[cursor].text == '->':
             cursor += 1
-        if cursor < len(tokens) and tokens[cursor].text == '(':
-            close = matches.get(cursor)
-            if close is None:
-                continue
-            cursor = close + 1
+            while cursor < len(tokens):
+                word = tokens[cursor].text
+                if word in ('{', ';', '}', 'fn', 'extern', 'let', 'const', '@',
+                            'pub', 'type', 'struct', 'enum', 'trait', 'impl', 'import'):
+                    break
+                if word in ('(', '['):
+                    cursor = matches[cursor]
+                cursor += 1
         if cursor < len(tokens) and tokens[cursor].text == '{':
-            close = matches.get(cursor)
-            if close is not None:
-                bounds[cursor] = close
-    return bounds
-def _function_starts(tokens, bounds, depths):
-    starts = {}
-    for opening in bounds:
-        depth = depths[opening]
-        for cursor in range(opening - 1, -1, -1):
-            token = tokens[cursor]
-            if (depths[cursor] == depth and token.kind == 'ident'
-                    and token.text == 'fn'):
-                starts[opening] = cursor
-                break
-    return starts
-def _declaration_spans(tokens, matches, keyword, name_offset=1):
+            parameters[cursor] = opening
+    return parameters
+def _declaration_spans(tokens, matches, depths, keyword, name_offset=1):
     spans = []
     for index, token in enumerate(tokens):
-        if token.kind != 'ident' or token.text != keyword:
+        if token.kind != 'ident' or token.text != keyword or depths[index] != 0:
             continue
         name_index = index + name_offset
         name = tokens[name_index] if name_index < len(tokens) else None
@@ -410,13 +400,15 @@ class Migration:
         self.source = source
         self.tokens = lex(source)
         self.pairs = pairs(self.tokens)
-        self.depths = _delimiter_depths(self.tokens)
-        self.function_bounds = _function_bounds(self.tokens, self.pairs)
-        self.function_starts = _function_starts(self.tokens, self.function_bounds,
-                                                self.depths)
-        self.type_spans = _declaration_spans(self.tokens, self.pairs, 'struct')
-        self.type_spans += _declaration_spans(self.tokens, self.pairs, 'enum')
-        self.type_spans += _declaration_spans(self.tokens, self.pairs, 'trait')
+        self.depths, self.parents = _delimiter_context(self.tokens)
+        self.function_parameters = _function_parameters(self.tokens, self.pairs)
+        self.type_spans = []
+        for kind in ('struct', 'enum', 'trait'):
+            self.type_spans.extend(_declaration_spans(self.tokens, self.pairs, self.depths, kind))
+        self.identifiers = {}
+        for index, token in enumerate(self.tokens):
+            if token.kind == 'ident':
+                self.identifiers.setdefault(token.text, []).append(index)
         self.import_aliases = self._import_aliases()
         self.issues = []
         self.edits = []
@@ -523,14 +515,21 @@ class Migration:
             used.add(function)
             indent = _line_indent(self.source, token.start)
             annotation = '@{}({})'.format(kind, name.text)
-            header_end = (modifier.end if kind == 'test.sim' else token.end)
-            # Replace only the two syntax tokens. Comments between them stay in
-            # place; plain whitespace is collapsed for the canonical spelling.
-            self.edit(token.start, header_end, '@{}('.format(kind))
+            header_end = token.end
+            if kind == 'test.sim':
+                self.edit(token.start, token.start, '@')
+                for left, right in ((token, dot), (dot, modifier)):
+                    if not _contains_comment(self.source, left.end, right.start):
+                        self.edit(left.end, right.start, '')
+                self.edit(modifier.end, modifier.end, '(')
+                header_end = modifier.end
+            else:
+                self.edit(token.start, token.end, '@{}('.format(kind))
             if not _contains_comment(self.source, header_end, name.start):
                 self.edit(header_end, name.start, '')
             self.edit(name.start, name.end,
-                      '{})\n{}fn {}'.format(name.text, indent, function))
+                      '{}){}{}fn {}'.format(name.text, _line_break(self.source, name.end),
+                                             indent, function))
             self.note(issue_for('declarations', 'rewrite', token,
                                 'legacy discovery block becomes an annotated named function',
                                 annotation))
@@ -567,31 +566,78 @@ class Migration:
                                     'legacy catch binding is not a single identifier'))
                 continue
             handler = self.next_token(index + 3)
-            expression_handler = handler is not None and handler.text != '{'
-            if expression_handler:
-                close_handler = _extent_end(self.tokens, self.pairs, index + 3)
-                if close_handler is None or close_handler == index + 3:
+            if handler is None:
+                self.note(issue_for('error_binding', 'ambiguous', token,
+                                    'legacy catch binding has no handler'))
+                continue
+            close_handler = None
+            if handler.text != '{':
+                close_handler = self._catch_handler_end(index + 4)
+                if close_handler is None:
                     self.note(issue_for('error_binding', 'ambiguous', token,
                                         'expression catch handler boundary requires review'))
                     continue
             replacement = 'catch' if name.text == '_' else 'catch ' + name.text
-            if self._binder_trivia(pipe.start, close.start):
-                self.edit(pipe.start, pipe.end, '')
+            if self._binder_trivia(token.end, close.start) or token.line != close.line:
+                separator = ' ' if token.end == pipe.start and pipe.end == name.start else ''
+                self.edit(pipe.start, pipe.end, separator if name.text != '_' else '')
                 self.edit(close.start, close.end, '')
                 if name.text == '_':
                     self.edit(name.start, name.end, '')
             else:
                 self.edit(token.start, close.end, replacement)
-            if expression_handler:
+            if close_handler is not None:
                 handler_end = self.tokens[close_handler - 1].end
-                self.edit(handler.start, handler.start, '{ ')
+                separator = ' ' if close.end == handler.start and name.text != '_' else ''
+                self.edit(handler.start, handler.start, separator + '{ ')
                 self.edit(handler_end, handler_end, ' }')
-                self.note(issue_for('error_binding', 'rewrite', token,
-                                    'expression catch handler is wrapped in a block',
-                                    replacement + ' { ... }'))
+                replacement += ' { ... }'
             self.note(issue_for('error_binding', 'rewrite', token,
                                 'legacy catch binding uses pipe delimiters',
                                 replacement))
+    def _catch_handler_end(self, start):
+        """Recognize an operand with postfix steps and ordinary binary operators."""
+        binary = {'+', '-', '*', '/', '%', '++', '&', '|', '^', '<<', '>>',
+                  '<', '<=', '>', '>=', '==', '!=', '&&', '||'}
+        operand = True
+        cursor = start
+        while cursor < len(self.tokens):
+            token = self.tokens[cursor]
+            if operand:
+                if token.text in ('-', '+', '!', '~', '*', '&', 'try'):
+                    cursor += 1
+                    continue
+                if token.text in ('(', '['):
+                    cursor = self.pairs[cursor]
+                elif (not self._operand_end(token) or token.text in
+                      (')', ']', '}', 'if', 'match', 'select', 'unsafe', 'new', 'with',
+                       'let', 'return', 'break', 'continue', 'defer', 'errdefer')):
+                    return None
+                operand = False
+            elif token.text in ('.', '?.', '::'):
+                member = self.next_token(cursor)
+                if member is None or member.kind != 'ident':
+                    return None
+                cursor += 1
+            elif token.text in ('(', '['):
+                if self._line_between(self.tokens[cursor - 1], token):
+                    return None
+                cursor = self.pairs[cursor]
+            elif token.text == '?':
+                pass
+            elif token.text in ('as', '{'):
+                return None
+            elif (token.text in (')', ']', '}', ',', ';', 'catch', 'orelse', '??', 'else')
+                  or self._line_between(self.tokens[cursor - 1], token)):
+                break
+            elif token.text in binary:
+                operand = True
+            else:
+                return None
+            cursor += 1
+        return None if operand else cursor
+    def _line_between(self, left, right):
+        return '\n' in self.source[left.end:right.start]
     def _select_bindings(self):
         for index, token in enumerate(self.tokens):
             if token.text != '=>' or token.kind != 'symbol':
@@ -613,13 +659,16 @@ class Migration:
                                     'legacy select binding is not on a recv arm'))
                 continue
             operation = self.tokens[opening - 1]
+            before_operation = self.previous_token(opening - 1)
+            if before_operation is not None and before_operation.text == '=':
+                self.note(issue_for('select_receive', 'ambiguous', token,
+                                    'receive arm already has a binding before `recv`'))
+                continue
             if name.text != '_':
                 self.edit(operation.start, operation.start, name.text + ' = ')
-            if self._binder_trivia(pipe.start, close.start):
-                self.edit(pipe.start, pipe.end, '')
-                self.edit(close.start, close.end, '')
-                if name.text == '_':
-                    self.edit(name.start, name.end, '')
+            if self._binder_trivia(pipe.start, close.start) or pipe.line != close.line:
+                for binder in (pipe, name, close):
+                    self.edit(binder.start, binder.end, '')
             else:
                 binder_start = pipe.start
                 while binder_start > self.tokens[index].end and self.source[binder_start - 1] in ' \t':
@@ -632,20 +681,13 @@ class Migration:
                                 'legacy receive binding is retired; the receive result is the arm value',
                                 '{} = recv(...) =>'.format(name.text)))
     def _inside_select_arm(self, index):
-        open_index = -1
-        for cursor, token in enumerate(self.tokens[:index + 1]):
-            if token.text == '{':
-                open_index = cursor
-        if open_index < 0:
+        opening = self.parents[index]
+        if opening is None or self.tokens[opening].text != '{':
             return False
-        previous = self.previous_token(open_index)
-        if previous is None or previous.kind != 'ident' or previous.text != 'select':
-            return False
-        close = self.pairs.get(open_index)
-        if close is None or index >= close:
-            return False
-        return True
-        return False
+        keyword = self.previous_token(opening)
+        if keyword is not None and keyword.text == 'biased':
+            keyword = self.previous_token(opening - 1)
+        return keyword is not None and keyword.text == 'select'
     def _select_receiver(self, index):
         close = self.previous_token(index)
         if close is None or close.text != ')':
@@ -658,34 +700,33 @@ class Migration:
             return None
         return opening
     def _declaration_layout(self):
-        moved = set()
+        visited = set()
         for index, token in enumerate(self.tokens):
-            if token.text != '@' or token.kind != 'symbol':
+            if token.text != '@' or index in visited:
                 continue
-            name = self.next_token(index)
-            if name is None or name.kind != 'ident' or name.text not in DISCOVERY:
+            stack = []
+            cursor = index
+            while cursor < len(self.tokens) and self.tokens[cursor].text == '@':
+                close = _annotation_close(self.tokens, self.pairs, cursor)
+                if close is None:
+                    break
+                visited.add(cursor)
+                stack.append((self.tokens[cursor + 1], close))
+                cursor = close + 1
+            if (cursor >= len(self.tokens) or self.tokens[cursor].kind != 'ident'
+                    or not any(name.text in DISCOVERY for name, _ in stack)):
                 continue
-            close = _annotation_close(self.tokens, self.pairs, index)
-            if close is None:
-                continue
-            if any(self.tokens[close].start <= token.start < end
-                   for start, end in moved):
-                continue
-            subject = self.next_token(close)
-            if subject is None or subject.kind != 'ident':
-                continue
-            if subject.line != self.tokens[close].line:
-                continue
-            gap_start = self.tokens[close].end
-            gap_end = subject.start
-            if '\n' in self.source[gap_start:gap_end] or '\r' in self.source[gap_start:gap_end]:
-                continue
-            indent = _line_indent(self.source, self.tokens[index].start)
-            self.edit(gap_start, gap_end, '\n' + indent)
-            moved.add((self.tokens[close].end, subject.start))
-            self.note(issue_for('declarations', 'rewrite', name,
-                                'discovery annotation must occupy its own line',
-                                '@' + name.text))
+            indent = _line_indent(self.source, token.start)
+            for name, close in stack:
+                end = self.tokens[close].end
+                subject = self.tokens[close + 1]
+                gap = self.source[end:subject.start]
+                if '\n' in gap or '\r' in gap:
+                    continue
+                split = end + len(gap.rstrip(' \t'))
+                self.edit(split, subject.start, _line_break(self.source, end) + indent)
+                self.note(issue_for('declarations', 'rewrite', name,
+                                    'annotation must occupy its own line', '@' + name.text))
     def _extern_abi(self):
         for index, token in enumerate(self.tokens):
             if token.kind != 'ident' or token.text != 'extern':
@@ -728,16 +769,12 @@ class Migration:
                 self.note(issue_for('associated_access', 'ambiguous', token,
                                     'associated access receiver resolves inside a type declaration'))
                 continue
-            function = self._enclosing_function(self.tokens[index].start)
             before_left = self.tokens[index - 2] if index >= 2 else None
-            if (function is not None and before_left is not None
-                    and before_left.text == '.'):
+            if before_left is not None and before_left.text in ('.', '?.', '::'):
                 self.note(issue_for('associated_access', 'ambiguous', token,
                                     'dotted receiver requires resolution before associated access'))
                 continue
-            if function is not None and self._function_shadows(
-                    self.tokens[function[0]].start, self.tokens[function[1]].end,
-                    left.text, left.start):
+            if self._binding_at(index - 1, include_outer=True) is not None:
                 self.note(issue_for('associated_access', 'ambiguous', token,
                                     'associated access receiver name is shadowed in scope'))
                 continue
@@ -748,7 +785,7 @@ class Migration:
     def _import_aliases(self):
         aliases = set()
         for index, token in enumerate(self.tokens):
-            if token.kind != 'ident' or token.text != 'import':
+            if token.kind != 'ident' or token.text != 'import' or self.depths[index] != 0:
                 continue
             name = self.next_token(index)
             if name is None or name.kind != 'ident':
@@ -766,44 +803,6 @@ class Migration:
             if start <= offset < end:
                 return name
         return None
-    def _enclosing_function(self, offset):
-        for opening, close in self.function_bounds.items():
-            if self.tokens[opening].start <= offset < self.tokens[close].end:
-                return opening, close
-        return None
-    def _function_shadows(self, start, end, name, use_offset):
-        opening = self._enclosing_function(use_offset)
-        paren_start = None
-        if opening is not None:
-            cursor = opening[0] - 1
-            if cursor >= 0 and self.tokens[cursor].text == ')':
-                paren_start = self.pairs.get(cursor)
-        if paren_start is not None:
-            for index in range(paren_start + 1, opening[0]):
-                token = self.tokens[index]
-                following = self.next_token(index)
-                if (token.kind == 'ident' and token.text == name and
-                        (self.previous_token(index).text in ('(', ',') if self.previous_token(index) else False) and
-                        following is not None and following.text == ':'):
-                    return True
-                after = self.next_token(index + 1)
-                if (token.kind == 'ident' and token.text == 'mut' and
-                        following is not None and following.kind == 'ident'
-                        and after is not None and after.text == ':'):
-                    return True
-        for index, token in enumerate(self.tokens):
-            if token.start < start or token.start >= use_offset:
-                continue
-            if token.kind != 'ident' or token.text != name:
-                continue
-            previous = self.previous_token(index)
-            following = self.next_token(index)
-            if (paren_start is not None and index == paren_start - 1):
-                return True
-            if (previous is not None and previous.text == 'let') or (
-                    following is not None and following.text == ':'):
-                return True
-        return False
     def _concatenation(self):
         for index, token in enumerate(self.tokens):
             if token.text != '++' or token.kind != 'symbol':
@@ -818,122 +817,164 @@ class Migration:
                 self.note(issue_for('concatenation', 'ambiguous', token,
                                     '`++` operands are not adjacent expressions'))
                 continue
-            left_string = self._is_string_operand(left)
-            right_string = self._is_string_operand(right)
-            if left_string and right_string:
+            left_kind = self._concat_operand_kind(index - 1, left=True)
+            right_kind = self._concat_operand_kind(index + 1, left=False)
+            if left_kind == right_kind == 'string':
                 self.edit(token.start, token.end, '+')
                 self.note(issue_for('concatenation', 'rewrite', token,
                                     'String concatenation uses `+`', '+'))
                 continue
-            if self._visible_binding_kind(left) == 'slice' or \
-                    self._visible_binding_kind(right) == 'slice':
+            if 'slice' in (left_kind, right_kind):
                 self.note(issue_for('concatenation', 'ambiguous', token,
                                     'slice `++` migrates to `.concat()`'))
                 continue
             self.note(issue_for('concatenation', 'ambiguous', token,
                                 '`++` operand type requires String/slice resolution'))
-    def _is_string_operand(self, token):
-        if token.kind in ('string', 'template'):
-            return True
-        return token.kind == 'ident' and self._visible_binding_kind(token) == 'string'
+    def _concat_operand_kind(self, index, *, left):
+        token = self.tokens[index]
+        if left:
+            adjacent = self.previous_token(index)
+            qualifiers = {'.', '?.', '::', 'as', 'try', 'move', 'ref', '*', '&', '!', '~'}
+        else:
+            adjacent = self.next_token(index)
+            qualifiers = {'.', '?.', '::', 'as', '(', '[', '?', '{'}
+        if adjacent is not None and adjacent.text in qualifiers:
+            return None
+        if token.kind == 'string' or (token.kind == 'template' and token.text.startswith('f"')):
+            return 'string'
+        return self._binding_at(index)
     def _operand_end(self, token):
         return token.kind in ('ident', 'number', 'string', 'char', 'template') or \
             token.text in (')', ']', '}')
     def _operand_start(self, token):
         return token.kind in ('ident', 'number', 'string', 'char', 'template') or \
             token.text in ('(', '[')
-    def _visible_binding_kind(self, operand):
-        if operand.kind != 'ident':
-            return None
-        name = operand.text
-        visible = None
-        function = self._enclosing_function(operand.start)
-        scope_start = (self.tokens[self.function_starts[function[0]]].start
-                       if function is not None else 0)
-        for index, token in enumerate(self.tokens):
-            if token.start >= operand.start:
-                break
-            if function is not None and not (
-                    scope_start <= token.start <
-                    self.tokens[function[1]].end):
+    def _binding_at(self, use, *, include_outer=False):
+        # Infer operand types from this block only. For associated access, a
+        # binding in any enclosing block is also evidence of possible shadowing.
+        scopes = {None}
+        parameters = set()
+        containers = set()
+        scope = self.parents[use]
+        while scope is not None:
+            containers.add(scope)
+            if self.tokens[scope].text == '{':
+                if not include_outer:
+                    scopes.clear()
+                scopes.add(scope)
+                if scope in self.function_parameters:
+                    parameters.add(self.function_parameters[scope])
+                if not include_outer:
+                    break
+            scope = self.parents[scope]
+        type_parameters = {self.pairs[opening - 1] for opening in parameters
+                           if self.tokens[opening - 1].text == ']'}
+        string_type_shadowed = type_parameters and any(
+            self.parents[index] in type_parameters for index in self.identifiers.get('String', ()))
+        binding_context = scopes | containers
+        for index in reversed(self.identifiers.get(self.tokens[use].text, ())):
+            if index >= use:
                 continue
-            if token.kind != 'ident':
+            following = self.next_token(index)
+            if following is None:
                 continue
             previous = self.previous_token(index)
-            following = self.next_token(index)
-            if (token.text == name and previous is not None and
-                    previous.text == 'let'):
-                kind = self._binding_kind(index - 1, name)
-                if kind is not None:
-                    visible = kind
-                else:
-                    visible = None
-            elif (token.text == name and previous is not None and
-                  previous.text in ('(', ',') and following is not None and
-                  following.text == ':'):
-                visible = self._parameter_kind(index)
-            elif (token.text == 'mut' and previous is not None and
-                  previous.text in ('(', ',') and following is not None and
-                  following.kind == 'ident' and
-                  self.next_token(index + 1) is not None and
-                  self.next_token(index + 1).text == ':' and
-                  following.text == name):
-                visible = self._parameter_kind(index + 1)
-            elif token.text == name and following is not None and following.text == '=':
-                visible = None
-        return visible
-    def _binding_kind(self, index, expected=None):
-        cursor = index + 1
-        if cursor >= len(self.tokens):
-            return None
-        if self.tokens[cursor].text == 'mut':
-            cursor += 1
-        if cursor >= len(self.tokens) or self.tokens[cursor].kind != 'ident':
-            return None
-        if expected is not None and self.tokens[cursor].text != expected:
-            return None
-        cursor += 1
-        if cursor >= len(self.tokens):
-            return None
-        if self.tokens[cursor].text == ':':
-            cursor += 1
-            if cursor < len(self.tokens) and self.tokens[cursor].text == '[':
-                return 'slice'
-            if cursor < len(self.tokens) and self.tokens[cursor].kind == 'ident':
-                return 'string' if self.tokens[cursor].text == 'String' else None
-            return None
-        if self.tokens[cursor].text == '=':
-            value = self.next_token(cursor)
-            if value is not None and value.kind in ('string', 'template'):
-                return 'string'
+            if previous is not None and previous.text in ('mut', 'move'):
+                previous = self.previous_token(index - 1)
+            parent = self.parents[index]
+            if parent in parameters and previous is not None and previous.text in ('(', ','):
+                kind = self._declared_binding_kind(index) if following.text == ':' else None
+                return 'unknown' if string_type_shadowed and kind == 'string' else kind or 'unknown'
+            if parent in type_parameters:
+                return 'unknown'
+            if parent in scopes and previous is not None and previous.text in ('let', 'const'):
+                kind = self._local_binding_kind(index, use) if not include_outer else None
+                return 'unknown' if string_type_shadowed and kind == 'string' else kind or 'unknown'
+            if parent in binding_context and (following.text in ('=', '=>', 'in', '|') or
+                    previous is not None and previous.text in ('|', 'for', 'catch')):
+                return 'unknown'
+            if parent not in scopes and self._in_let_pattern(index, scopes):
+                return 'unknown'
         return None
-    def _parameter_kind(self, name_index):
-        cursor = name_index + 2
-        if cursor >= len(self.tokens):
+    def _in_let_pattern(self, index, scopes):
+        opening = self.parents[index]
+        while opening is not None and self.parents[opening] not in scopes:
+            opening = self.parents[opening]
+        if opening is None:
+            return False
+        cursor = opening - 1
+        while cursor >= 0 and self.parents[cursor] == self.parents[opening]:
+            token = self.tokens[cursor]
+            if token.text in ('=', ';', '=>') or self._line_between(token, self.tokens[cursor + 1]):
+                break
+            if token.text == 'let':
+                return True
+            cursor -= 1
+        return False
+    def _local_binding_kind(self, index, use):
+        cursor = index + 1
+        while cursor < use and self.parents[cursor] == self.parents[index]:
+            if self.tokens[cursor].text in ('=', ';'):
+                break
+            if self.tokens[cursor].text in ('(', '['):
+                cursor = self.pairs[cursor]
+                if cursor >= use:
+                    return None
+            if self._line_between(self.tokens[cursor], self.tokens[cursor + 1]):
+                return None
+            cursor += 1
+        if cursor >= use or self.tokens[cursor].text != '=' or cursor + 1 >= use:
             return None
-        if self.tokens[cursor].text == '[':
-            return 'slice'
-        if self.tokens[cursor].kind == 'ident' and self.tokens[cursor].text == 'String':
+        start = cursor + 1
+        cursor = start
+        while cursor < use:
+            token = self.tokens[cursor]
+            if token.text in DELIMITERS:
+                cursor = self.pairs[cursor]
+                if cursor >= use:
+                    return None
+                token = self.tokens[cursor]
+            if token.text == ';':
+                break
+            following = self.tokens[cursor + 1]
+            if self._starts_new_statement(token, following):
+                cursor += 1
+                break
+            cursor += 1
+        else:
+            return None
+        if self.tokens[index + 1].text == ':':
+            return self._declared_binding_kind(index)
+        value = self.tokens[start]
+        if cursor == start + 1 and (value.kind == 'string' or
+                value.kind == 'template' and value.text.startswith('f"')):
             return 'string'
         return None
+    def _declared_binding_kind(self, index):
+        start = index + 2
+        if start + 1 >= len(self.tokens):
+            return None
+        first, second = self.tokens[start:start + 2]
+        if first.text == 'String' and second.text in ('=', ',', ')'):
+            return 'string'
+        if first.text == '[' and second.text == ']':
+            return 'slice'
+        return None
+    def _starts_new_statement(self, left, right):
+        return (left.text not in ('as', 'catch', 'orelse', 'try', 'else')
+                and self._operand_end(left) and self._line_between(left, right)
+                and right.text not in ('.', '?.', '(', '[', 'as', '?',
+                                       'catch', 'orelse', '??', 'else', '{'))
     def _fallbacks(self):
-        converted = []
         reported_chains = set()
         for index, token in enumerate(self.tokens):
-            if token.kind != 'ident' or token.text != 'orelse':
+            if token.kind != 'ident' or token.text != 'orelse' or index in reported_chains:
                 continue
             chain = self._orelse_chain(index)
-            if chain is not None:
-                first, close = chain
-                if first not in reported_chains:
-                    reported_chains.add(first)
-                    self.note(issue_for('option_fallback', 'ambiguous',
-                                        token,
-                                        'unparenthesized `orelse` chain requires review to preserve left-associativity'))
-                converted.append((self.tokens[first].start,
-                                  self.tokens[close].end))
-                continue
-            if any(start <= token.start < end for start, end in converted):
+            if len(chain) > 1:
+                reported_chains.update(chain)
+                self.note(issue_for('option_fallback', 'ambiguous', token,
+                                    'unparenthesized `orelse` chain requires review to preserve left-associativity'))
                 continue
             block = self.next_token(index)
             if block is not None and block.text == '{':
@@ -943,13 +984,11 @@ class Migration:
                                         '`orelse` fallback block is unbalanced'))
                     continue
                 if self._fallback_exits(index + 1, close):
-                    if self._rewrite_fallback_guard(index):
-                        converted.append((token.start, self.tokens[close].end))
+                    self._rewrite_fallback_guard(index)
                     continue
             self.edit(token.start, token.end, '??')
             self.note(issue_for('option_fallback', 'rewrite', token,
                                 '`orelse` value fallback becomes `??`', '??'))
-            converted.append((token.start, token.end))
     def _orelse_chain(self, index):
         depth = self.depths[index]
         operators = [index]
@@ -959,37 +998,14 @@ class Migration:
             if self.depths[cursor] < depth or (
                     self.depths[cursor] == depth and token.text in (',', ';', '}')):
                 break
-            if (self.depths[cursor] == depth and token.kind == 'ident' and
-                    token.text in ('let', 'return', 'break', 'continue')):
-                break
-            if (self.depths[cursor] == depth and token.kind == 'ident'
-                    and token.text == 'orelse'):
-                operators.append(cursor)
+            if self.depths[cursor] == depth:
+                if token.text in ('let', 'return', 'break', 'continue') or (
+                        cursor > index + 1 and self._starts_new_statement(self.tokens[cursor - 1], token)):
+                    break
+                if token.text in ('orelse', 'catch', '??'):
+                    operators.append(cursor)
             cursor += 1
-        if len(operators) == 1:
-            return None
-        operands = []
-        start = index - 1
-        while start >= 0 and self.tokens[start].text == ')':
-            opening = self.pairs.get(start)
-            if opening is None:
-                break
-            operands.append(start)
-            start = opening - 1
-        # Locate the expression start at this delimiter level.
-        while start >= 0:
-            token = self.tokens[start]
-            if self.depths[start] < depth or (
-                    self.depths[start] == depth and token.text in (',', ';', '}', '=')):
-                break
-            start -= 1
-        start += 1
-        if start >= len(self.tokens) or self.tokens[start].text in ('(', '['):
-            if not operands:
-                return None
-        if len(operands) > 1:
-            return None
-        return start, cursor - 1
+        return operators
     def _fallback_exits(self, opening, close):
         for token in self.tokens[opening + 1:close]:
             if token.kind == 'ident' and token.text in ('return', 'break', 'continue'):
@@ -1009,6 +1025,13 @@ class Migration:
         if not self._same_initializer(eq_index, index):
             self.note(issue_for('option_fallback', 'ambiguous', self.tokens[index],
                                 'early-exit `orelse` is not in the let initializer'))
+            return False
+        close = self.pairs[index + 1]
+        following = self.next_token(close)
+        if (following is not None and following.text not in (';', '}')
+                and not self._starts_new_statement(self.tokens[close], following)):
+            self.note(issue_for('option_fallback', 'ambiguous', self.tokens[index],
+                                'early-exit `orelse` does not end the let initializer'))
             return False
         lhs = self.tokens[let_index + 1:eq_index]
         if not lhs:
@@ -1039,6 +1062,8 @@ class Migration:
         boundary = self.depths[start]
         cursor = start + 1
         while cursor < stop:
+            if self._starts_new_statement(self.tokens[cursor - 1], self.tokens[cursor]):
+                return False
             if self.tokens[cursor].text in ('(', '[', '{'):
                 opening_close = self.pairs.get(cursor)
                 if opening_close is None:
@@ -1078,7 +1103,8 @@ class Migration:
             if self.depths[start] == depth and token.text == ';':
                 return None
             if self.depths[start] == depth and token.kind == 'ident' and token.text == 'let':
-                return start
+                previous = self.previous_token(start)
+                return start if previous is None or previous.text not in ('if', 'while') else None
             start -= 1
         return None
     def _binding_equals(self, start, stop):
@@ -1101,35 +1127,12 @@ class Migration:
             if token.text != '?' or token.kind != 'symbol':
                 continue
             previous = self.previous_token(index)
-            following = self.next_token(index)
-            if previous is None:
+            if previous is None or not self._operand_end(previous):
                 self.note(issue_for('propagation_suffix', 'ambiguous', token,
                                     'postfix `?` has no operand to propagate'))
                 continue
-            if not self._suffix_shape(index, previous, following):
-                continue
-            if previous.kind in ('string', 'char', 'template'):
-                continue
-            if previous.text == 'try':
-                continue
-            if previous.text in ('(', '[', '{', ',', ';', '=', '->', '=>'):
-                self.note(issue_for('propagation_suffix', 'ambiguous', token,
-                                    'standalone `?` is not a postfix propagation suffix'))
-                continue
             self.note(issue_for('propagation_suffix', 'residual', token,
                                 'postfix `?` remains; replace with prefix `try` or a let-else guard'))
-    def _suffix_shape(self, index, previous, following):
-        if not self._operand_end(previous):
-            return False
-        if following is None:
-            return True
-        gap = self.source[self.tokens[index].end:following.start]
-        if '\n' in gap or '\r' in gap:
-            return True
-        return following.text in ('.', '?.', '(', '[', ',', ';', ')', ']', '}',
-                                  ':', '+', '-', '*', '/', '%', '&', '|', '^',
-                                  '<<', '>>', '==', '!=', '<', '<=', '>', '>=',
-                                  '&&', '||', '=>', 'as')
 def migrate(source):
     return Migration(source).run()
 def iter_keel_files(paths, exclusions=None):
