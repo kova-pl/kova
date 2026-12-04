@@ -1,0 +1,115 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "H-02",
+  "experiment_revision": 1,
+  "issue_id": "KOV-345",
+  "design_doc_ref": "https://linear.app/jihuayu/document/03函数级热更新ui-状态保持与有界回收设计-13482ac54033",
+  "phase": "pilot",
+  "question": "在保持内存态 UI StateRoot 不丢失与严格 W^X 前提下，原生 ELF64 进程内热补丁装载器（B）相比 clang -shared + dlopen（A）和完整重链重启快照恢复（C）能将单函数热更新生效延迟压低多少？",
+  "falsifiable_hypothesis": "原生 ELF64 直出 + 进程内 W^X 重定位装载（B_native_elf64_inproc_wx_loader）可将单函数 edit->active 生效延迟压至 < 2.0 ms（较 clang dlopen 基线 A 降低 >= 90%），同时 100% 拦截不兼容 ABI 签名变更。",
+  "default_candidate": {
+    "id": "A_clang_dlopen_shared_lib",
+    "summary": "传统热重载基线：用 clang++-22 -shared -fPIC -O0 将变更函数编译为 .so 并通过 dlopen/dlsym 热替换"
+  },
+  "alternatives": [
+    {
+      "id": "B_native_elf64_inproc_wx_loader",
+      "summary": "原生直出 ELF64 .o + 宿主进程内 W^X 重定位与 14B 跳转岛装载（零外部链接器调用）"
+    },
+    {
+      "id": "C_full_relink_restart_snapshot",
+      "summary": "变更函数重编 + 可执行文件重链 + 状态序列化重启恢复"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_clang_dlopen_shared_lib, B_native_elf64_inproc_wx_loader, C_full_relink_restart_snapshot}",
+    "workload_id in {H02-single-fn-stateful-hotpatch}"
+  ],
+  "controlled_variables": [
+    "identical stateful counter transition (1000 -> 1000 + host_scale_bonus(delta * multiplier))",
+    "strict W^X page permissions (never simultaneous PROT_WRITE | PROT_EXEC)"
+  ],
+  "prototype_scope": "C++20 stateful ELF64 W^X hot-patch loader daemon and turnaround benchmark under research/h02_d3_hotpatch_loader/.",
+  "explicit_exclusions": [
+    "Struct layout schema migration across epochs (explicitly rejected by ABI guard; requires full rebuild)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "llvm": "22.1.8"
+  },
+  "capability_subset": [
+    "elf64_inproc_rela_loader",
+    "wx_mprotect",
+    "abs64_jump_island",
+    "abi_signature_guard"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 3,
+    "common_supported_cases": 3,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-11"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "clang": "22.1.8"
+  },
+  "cache_state_protocol": [
+    "ui_long_session"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "end-to-end single-function edit -> compile/emit -> load/relocate -> active execution latency",
+    "os_write_bytes": "patch artifact bytes written to disk per hot-reload event"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204345,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "os_write_bytes",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "In-memory UiStateRoot survives consecutive hot-patches with exact state continuity",
+    "ABI-mutating patches fail closed with ABI_SIGNATURE_MISMATCH_REQUIRES_FULL_REBUILD"
+  ],
+  "preregistered_thresholds": {
+    "wall_ms_reduction_vs_dlopen_pct_min": 90.0,
+    "wx_patch_latency_ms_max": 2.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_WX_MPROTECT_BLOCKED",
+      "description": "SELinux/seccomp blocks mprotect RX"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_native_elf64_inproc_wx_loader if wall_ms drops >= 90% vs A and median latency < 2.0 ms"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/H-02/"
+}
