@@ -1,0 +1,721 @@
+"""Black-box migration of tests/test_pipeline.cpp.
+
+The original suite mixes public CLI contracts with in-process compiler API
+checks.  This migration keeps the public contracts on the existing ``keelc``
+entry point and records the API-only checks in ``ObservabilityGapsTests`` so
+that missing coverage is explicit rather than silently dropped.
+
+Run with the release compiler after building it:
+
+    python3 -m unittest tests/migrated_l3/test_pipeline.py
+
+Set ``KEELC`` to a compiler path to override the preset build-tree lookup.
+"""
+from __future__ import annotations
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+BUILD = ROOT / 'build' / 'macos-arm64-release'
+SUFFIX = '.exe' if sys.platform == 'win32' else ''
+COMPILER: Path | None = None
+
+def compiler() -> Path:
+    global COMPILER
+    if COMPILER is not None:
+        return COMPILER
+    configured = os.environ.get('KEELC')
+    candidates = [Path(configured)] if configured else []
+    candidates.extend([BUILD / f'keelc{SUFFIX}', BUILD / 'stage1-bin' / f'keelc{SUFFIX}'])
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            COMPILER = candidate.resolve()
+            return COMPILER
+    raise AssertionError(f'missing built compiler; run cmake --preset macos-arm64-release and cmake --build --preset macos-arm64-release first ({BUILD})')
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8', newline='\n')
+    return path
+
+def read(path: Path) -> str:
+    return path.read_text(encoding='utf-8')
+
+class Case(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix='keel-pipeline-py-')
+        self.work = Path(self.tmp.name)
+        self.env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.work / 'home'), 'XDG_CACHE_HOME': str(self.work / 'home' / '.cache')}
+        Path(self.env['HOME']).mkdir()
+        Path(self.env['XDG_CACHE_HOME']).mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def invoke(self, args, cwd=None, env=None, timeout=180):
+        result = subprocess.run([str(compiler()), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, text=True, capture_output=True, timeout=timeout)
+        return result
+
+    def ok(self, args, cwd=None, env=None):
+        result = self.invoke(args, cwd, env)
+        self.assertEqual(result.returncode, 0, f'{result.stdout}{result.stderr}')
+        return result
+
+    def diagnostics(self, path: Path) -> tuple[subprocess.CompletedProcess, dict]:
+        result = self.invoke(['check', path, '--format=json'])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.strip().count('\n'), 0, result.stdout)
+        return (result, json.loads(result.stdout))
+
+    def diagnostic_codes(self, path: Path) -> set[str]:
+        _, report = self.diagnostics(path)
+        return {item['code'] for item in report['diagnostics']}
+
+    def source(self, name: str, text: str) -> Path:
+        return write(self.work / name, text)
+
+    def mkdir(self, name: str) -> Path:
+        path = self.work / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def project(self, name: str, main: str | None=None) -> Path:
+        root = self.work / name
+        self.ok(['init', root, '--bin'])
+        if main is not None:
+            write(root / 'src' / 'main.keel', main)
+        return root
+
+    def build_and_run(self, path: Path, args=(), env=None, cwd=None):
+        binary = self.work / f'{path.stem}{SUFFIX}'
+        objects = self.work / f"{path.stem}-{path.suffix.lstrip('.') or 'src'}.o"
+        kir = self.work / f'{path.stem}.kir'
+        result = self.ok(['build', path, '-o', binary, f'--keep-obj={objects}', f'--emit-kir={kir}'], env=env, cwd=cwd)
+        self.assertIsFile(binary)
+        self.assertIsFile(objects)
+        self.assertIsFile(kir)
+        self.assertIn('KIR', read(kir))
+        run = subprocess.run([str(binary), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, input='', text=True, capture_output=True, timeout=120)
+        return (run, result)
+
+    def emit_llvm(self, path: Path, level: int | None=None, env=None) -> str:
+        args = ['check', path, '--emit-llvm']
+        if level is not None:
+            args.append(f'-O{level}')
+        return self.ok(args, env=env).stdout
+
+    def bmeta(self, path: Path) -> dict:
+        result = self.ok(['check', path, '--emit-bmeta'])
+        return json.loads(result.stdout)
+
+    def sema_json(self, path: Path) -> dict:
+        result = self.ok(['check', path, '--emit-sema-json'])
+        return json.loads(result.stdout)
+
+    def assertIsFile(self, path: Path) -> None:
+        self.assertTrue(path.is_file(), f'missing artifact {path}')
+
+class PhaseEvidenceTests(Case):
+
+    def test_valid_pipeline_emits_parse_ir_llvm_kir_object_and_executable(self) -> None:
+        source = self.source('hello.keel', 'fn main() -> i64 { println("Hello, World!"); return 0 }\n')
+        syntax = self.ok(['check', source, '--syntax-only'])
+        self.assertEqual(syntax.stdout, '')
+        typed = self.invoke(['check', source, '--format=json'])
+        self.assertEqual(typed.returncode, 0, f'{typed.stdout}{typed.stderr}')
+        self.assertEqual(json.loads(typed.stdout)['error_count'], 0)
+        ir = self.ok(['check', source, '--dump-ir'])
+        self.assertIn('fn main() -> i64', ir.stdout)
+        llvm = self.ok(['check', source, '--emit-llvm'])
+        self.assertTrue(llvm.stdout.startswith('; ModuleID = '), llvm.stdout[:120])
+        self.assertIn('define ', llvm.stdout)
+        run, build = self.build_and_run(source)
+        self.assertEqual((run.returncode, run.stdout), (0, 'Hello, World!\n'))
+        self.assertEqual(build.stderr, '')
+
+    def test_example_programs_compile_link_and_run(self) -> None:
+        expected = {'hello.keel': {'stdout': 'Hello, World!\n', 'contains': ()}, 'order_demo.keel': {'stdout': None, 'contains': ('VIP total: 130', '[defer] 1. flush audit log\n[defer] 2. release request arena')}, 'full_features_demo.keel': {'stdout': None, 'contains': ('order total with context: 112', 'matched OrderErr.NotFound payload: 404')}}
+        for name, assertion in expected.items():
+            run, _ = self.build_and_run(ROOT / 'examples' / name)
+            self.assertEqual(run.returncode, 0, f'{name}: {run.stderr}')
+            if assertion['stdout'] is not None:
+                self.assertEqual(run.stdout, assertion['stdout'])
+            for text in assertion['contains']:
+                self.assertIn(text, run.stdout, name)
+        main = ROOT / 'examples' / 'multifile_app' / 'main.keel'
+        run, _ = self.build_and_run(main)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for text in ('tenant: acme', 'heap order + tenant: 227', '=== Multi-File Demo Passed ==='):
+            self.assertIn(text, run.stdout)
+
+    def test_parse_failure_stops_before_sema_and_leaves_no_artifacts(self) -> None:
+        source = self.source('parse.keel', 'fn broken(\n')
+        binary = self.work / 'parse-bin'
+        objects = self.work / 'parse.o'
+        kir = self.work / 'parse.kir'
+        result = self.invoke(['build', source, '-o', binary, f'--keep-obj={objects}', f'--emit-kir={kir}'])
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stderr, 'parse\\.keel:2:1: error\\[E0101\\]')
+        self.assertFalse(binary.exists())
+        self.assertFalse(objects.exists())
+        self.assertFalse(kir.exists())
+
+    def test_sema_failure_stops_after_parse_and_leaves_no_artifacts(self) -> None:
+        source = self.source('type.keel', 'fn main() -> i64 { return true }\n')
+        syntax = self.ok(['check', source, '--syntax-only'])
+        self.assertEqual(syntax.stdout, '')
+        run, report = self.diagnostics(source)
+        self.assertEqual(report['error_count'], 1)
+        diagnostic = report['diagnostics'][0]
+        self.assertEqual(diagnostic['code'], 'E0202')
+        self.assertEqual((diagnostic['file'], diagnostic['line'], diagnostic['col']), ('type.keel', 1, 27))
+        self.assertIn('expected i64, found bool', diagnostic['message'])
+        binary = self.work / 'type-bin'
+        result = self.invoke(['build', source, '-o', binary])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('error[E0202]', result.stderr)
+        self.assertFalse(binary.exists())
+
+    def test_check_does_not_step_into_codegen(self) -> None:
+        source = self.source('typed.keel', 'fn main() -> i64 { return 42 }\n')
+        for args in (['check', source, '--syntax-only'], ['check', source]):
+            result = self.ok(args)
+            self.assertEqual(result.stdout, '')
+        llvm = self.ok(['check', source, '--emit-llvm']).stdout
+        self.assertIn('define ', llvm)
+
+    def test_project_default_dag_builds_and_ejects(self) -> None:
+        root = self.project('hello_pkg')
+        manifest = read(root / 'keel.mod')
+        self.assertIn('name: "hello_pkg"', manifest)
+        self.assertIn('fingerprint:', manifest)
+        self.ok(['build', root, '--eject-build'])
+        ejected = read(root / 'build.keel')
+        self.assertIn('b.add_exe', ejected)
+        run = self.ok(['run', root])
+        self.assertEqual(run.stdout, 'Hello from hello_pkg!\n')
+        self.assertEqual(run.returncode, 0)
+
+class FormatterCliTests(Case):
+
+    def test_formatter_exit_codes_and_non_writing_failures(self) -> None:
+        source = self.source('source.keel', 'fn sample()->i64{1}')
+        original = read(source)
+        check = self.invoke(['fmt', '--check', source])
+        self.assertEqual(check.returncode, 1)
+        self.assertEqual(read(source), original)
+        self.ok(['fmt', source])
+        self.assertNotEqual(read(source), original)
+        self.ok(['fmt', '--check', source])
+        broken = self.source('broken.keel', 'fn broken(')
+        result = self.invoke(['fmt', broken])
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(read(broken), 'fn broken(')
+        self.assertEqual(self.invoke(['fmt', '--check', str(source) + '.missing']).returncode, 2)
+
+class FailureLocationTests(Case):
+
+    def test_sema_fixture_diagnostics_preserve_codes_and_locations(self) -> None:
+        for fixture, codes in {'unhandled_result': {'E0203', 'E0711'}, 'move_and_pure': {'E0208', 'E0209'}}.items():
+            path = ROOT / 'tests' / 'fail' / f'{fixture}.keel'
+            self.assertEqual(self.diagnostic_codes(path), codes)
+        fixture = self.source('ptr.keel', 'fn load(address: i64) -> i64 { return ptr_load[i64](address, 0) }\nfn store(address: i64, value: i64) { ptr_store[i64](address, 0, value) }\n')
+        _, report = self.diagnostics(fixture)
+        e0223 = [item for item in report['diagnostics'] if item['code'] == 'E0223']
+        self.assertEqual(len(e0223), 2)
+        self.assertEqual({item['line'] for item in e0223}, {1, 2})
+        safe = self.source('ptr_safe.keel', 'fn load(address: i64) -> i64 { return unsafe { ptr_load[i64](address, 0) } }\n')
+        result = self.invoke(['check', safe, '--format=json'])
+        self.assertEqual(result.returncode, 0, f'{result.stdout}{result.stderr}')
+        self.assertEqual(json.loads(result.stdout)['error_count'], 0)
+
+    def test_enum_alias_patterns_cover_the_underlying_enum(self) -> None:
+        source = self.source('enum_alias_match.keel', 'enum Choice { A, B }\ntype Alias = Choice\nfn choose(c: Choice) -> i64 { return match c { Alias.A => 1, Alias.B => 2 } }\n')
+        result = self.invoke(['check', source, '--format=json'])
+        self.assertNotEqual(result.returncode, 0)
+        codes = {item['code'] for item in json.loads(result.stdout)['diagnostics']}
+        self.assertIn('E0844', codes)
+
+    def test_hardening_fixture_diagnostics_preserve_site_text(self) -> None:
+        for fixture, code, sites in (('collection_escape', 'E0905', {'return HashMap'}), ('isolate_alias', 'E0903', {'mutate_ref(c)'}), ('isolate_alias', 'E0911', {'iso(|| -> i64 { n })', 'let f = iso[i64]', 'std.err.isolate[[]i64]'}), ('error_manager_suspend', 'E0912', {'pub fn decide'}), ('index_store', 'E0908', set())):
+            path = ROOT / 'tests' / 'stage1_conformance' / f'v1_hardening_s0_{fixture}.keel'
+            _, report = self.diagnostics(path)
+            items = [item for item in report['diagnostics'] if item['code'] == code]
+            self.assertTrue(items, (fixture, code))
+            lines = read(path).splitlines()
+            found = {lines[item['line'] - 1] for item in items}
+            for site in sites:
+                self.assertIn(site, '\n'.join(found), (fixture, code, site))
+
+class FixtureExecutionTests(Case):
+
+    def run_fixture(self, stem: str) -> subprocess.CompletedProcess:
+        source = ROOT / 'tests' / 'stage1_conformance' / f'{stem}.keel'
+        result = self.invoke(['run', source, '--', *()])
+        expected = read(source.with_suffix('.stdout'))
+        self.assertEqual(result.returncode, 0, f'{source.name}: {result.stderr}')
+        self.assertEqual(result.stdout, expected, source.name)
+        return result
+
+    def test_cleanup_bounds_and_cancel_exit_fixtures(self) -> None:
+        self.run_fixture('v1_p1_s0_cleanup')
+        self.run_fixture('v1_p1_s0_bounds')
+        negative = ROOT / 'tests' / 'stage1_conformance' / 'v1_p1_s0_neg_bounds.keel'
+        self.assertIn('E0913', self.diagnostic_codes(negative))
+
+    def test_isolate_calls_fixture_failure_is_explicit(self) -> None:
+        source = ROOT / 'tests' / 'stage1_conformance' / 'v1_hardening_s0_isolate_calls.keel'
+        result = self.invoke(['run', source])
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stderr, 'isolate_calls\\.keel:4:4: error\\[E0200\\]')
+
+class ExampleExecutionTests(Case):
+
+    def test_dyn_trait_example_runs_in_debug_and_release(self) -> None:
+        source = ROOT / 'examples' / 'dyn_trait_demo.keel'
+        for args in ((), ('-O3',)):
+            binary = self.work / f'dyn{len(args)}{SUFFIX}'
+            self.ok(['build', source, '-o', binary, *args])
+            run = subprocess.run([str(binary)], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('dyn Trait vtable dispatch passed!', run.stdout)
+
+    def test_ffi_example_and_rejections(self) -> None:
+        source = ROOT / 'examples' / 'ffi_demo.keel'
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('FFI extern "c" + @repr(c) + unsafe passed!', run.stdout)
+        outside_unsafe = self.source('ffi_bad.keel', 'extern "c" fn labs(x: i64) -> i64\nfn main() -> i64 { return labs(-5) }\n')
+        self.assertIn('E0224', self.diagnostic_codes(outside_unsafe))
+        bad_repr = self.source('repr_bad.keel', '@repr(c)\nstruct BadC { x: Option[i64] }\n')
+        self.assertIn('E0225', self.diagnostic_codes(bad_repr))
+
+    def test_test_runner_and_virtual_thread_demo(self) -> None:
+        result = self.ok(['test', ROOT / 'examples' / 'test_suite_demo.keel'])
+        self.assertIn('[PASS] basic arithmetic', result.stdout)
+        self.assertIn('[PASS] wrapping overflow safety', result.stdout)
+        source = ROOT / 'tests' / 'fixtures' / 'runtime_vthread' / 'vthread_demo.keel'
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, 'isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1\nlocal: count=200 checksum=20100 spawned=2 completed=2 active=0\n')
+
+class LlvmContractTests(Case):
+    OPTIMIZATION_FIXTURE = 'fn square(n: i64) -> i64 { return n * n }\nfn main() -> i64 { return square(6) + 6 }\n\nextern "c" fn keel_str_byte_len(text: String) -> i64\n\nfn sum_bytes(text: String) -> i64 {\n    let length = unsafe { keel_str_byte_len(text) }\n    let mut sum = 0\n    for i in 0..length { sum += text[i] as i64 }\n    return sum\n}\n'
+
+    def test_optimization_levels_preserve_abi_adapter_and_folding(self) -> None:
+        source = self.source('optimization.keel', self.OPTIMIZATION_FIXTURE)
+        for level in (0, 2, 3):
+            llvm = self.emit_llvm(source, level)
+            self.assertIn('keel.abi.fingerprint', llvm)
+            self.assertNotIn('call i64 @keel_str_byte_len(', llvm)
+            self.assertIn('extractvalue', llvm)
+            self.assertEqual('call i64 @keel.foreign.abi.keel_str_byte_len(' in llvm, level == 0, f'O{level} foreign adapter')
+            if level == 0:
+                self.assertIn('call i64 @keel_fn_square', llvm)
+                self.assertIn('llvm.smul.with.overflow', llvm)
+            else:
+                self.assertNotIn('call i64 @keel_fn_square', llvm)
+                self.assertIn('ret i64 42', llvm)
+
+    def test_constant_arrays_pool_immutable_storage_and_run(self) -> None:
+        source = self.source('constant_arrays.keel', '@inline(never)\nfn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\n@inline(never)\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
+        debug = self.emit_llvm(source, 0)
+        release = self.emit_llvm(source, 3)
+        read_debug = self.function_body(debug, 'keel_fn_read_at')
+        read_release = self.function_body(release, 'keel_fn_read_at')
+        self.assertIn('alloca [4 x i64]', read_debug)
+        self.assertIn('private unnamed_addr constant [4 x i64] [i64 13, i64 22, i64 17, i64 91]', release)
+        self.assertIn('getelementptr', read_release)
+        self.assertIn('@.keel.array', read_release)
+        self.assertNotIn('alloca', read_release)
+        self.assertNotIn('memcpy', read_release)
+        self.assertNotIn('load [4 x i64]', read_release)
+        for level in (0, 3):
+            binary = self.work / f'constant-arrays-{level}{SUFFIX}'
+            self.ok(['build', source, f'-O{level}', '-o', binary])
+            run = subprocess.run([str(binary)], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    @staticmethod
+    def function_body(llvm: str, name: str) -> str:
+        marker = f'@{name}('
+        for match in re.finditer(re.escape(marker), llvm):
+            start = llvm.rfind('\n', 0, match.start()) + 1
+            if llvm[start:].startswith('define '):
+                end = llvm.find('\n}', match.end())
+                return llvm[start:end if end >= 0 else len(llvm)]
+        return ''
+
+class ProgramExecutionTests(Case):
+
+    def test_explicit_aggregate_layout_runs(self) -> None:
+        source = self.source('layout.keel', '@align(32)\n@repr(.packed)\nstruct Packed { left: u8, right: i64 }\nstruct Envelope { flag: u8, body: Packed }\nstruct Fields { first: u8, @align(16) second: u8, third: u8 }\n@repr(.transparent)\nstruct Wrap { value: i64 }\nfn main() -> i64 {\n    assert_eq(sizeof[Packed](), 32)\n    assert_eq(sizeof[Envelope](), 64)\n    assert_eq(sizeof[Fields](), 32)\n    assert_eq(sizeof[Wrap](), 8)\n    let x = Packed { left: 4, right: 123 }\n    let y = new Packed { ..x }\n    assert_eq(y.right, 123)\n    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }\n    assert_eq((first as i64) + (second as i64) + (third as i64), 6)\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual((run.returncode, run.stdout), (0, ''))
+
+    def test_tail_call_expression_cleanup_order(self) -> None:
+        source = self.source('tail.keel', 'fn finish(n: i64) -> i64 { println("tail"); return n }\nfn relay(n: i64) -> i64 {\n    let value = if @likely(n == 0) { defer println("cleanup"); n + 1 } else { n }\n    @must_tail return finish(value)\n}\nfn main() -> i64 {\n    assert_eq(relay(0), 1)\n    assert_eq(relay(2), 2)\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, 'cleanup\ntail\ntail\n')
+    TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len, 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len, 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
+
+    def test_tagged_template_rendering_and_log_hole_counts(self) -> None:
+        source = self.source('templates.keel', self.TEMPLATE)
+        disabled, _ = self.build_and_run(source)
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        self.assertIn('{12} 1.2 -0.0 "a\\"b" 界', disabled.stdout)
+        self.assertIn('SELECT x FROM t WHERE name = $1 AND id = $2', disabled.stdout)
+        self.assertIn("a'; b\ngit\na'; b", disabled.stdout)
+        self.assertIn('nan inf', disabled.stdout)
+        self.assertTrue(disabled.stdout.endswith('calls=2\n'), disabled.stdout)
+        self.assertNotIn('event=', disabled.stdout)
+        enabled_env = {**self.env, 'KEEL_LOG': '1'}
+        enabled, _ = self.build_and_run(source, env=enabled_env)
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertTrue(enabled.stdout.endswith('9\n8\nevent=9 8\ncalls=4\n'), enabled.stdout)
+        for name, program, code in (('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'), ('alloc', '@no_alloc fn f() { let s = f"text" }', 'E0834'), ('sql-comment', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0835'), ('sql-empty', 'fn f() { let x = sql" " }', 'E0835'), ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0836')):
+            path = self.source(f'template-{name}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), name)
+
+    def test_structural_patterns_execute_and_diagnose(self) -> None:
+        source = self.source('patterns.keel', 'struct Point { x: i64, y: i64 }\nenum Shape { Left(i64), Right(i64) }\n@unique\nstruct Ticket { value: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Holder { ticket: Ticket }\n@no_suspend\nfn no() -> bool { return false }\nfn packet(data: []u8) -> i64 {\n    return match data {\n        [magic: 4, ver, len: 2, ..rest] =>\n            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len,\n        [] => 0,\n        [head, .., last] => (head as i64) + (last as i64),\n        [_] => 1,\n    }\n}\nfn main() -> i64 {\n    let p = Point { x: 5, y: 6 }\n    let Point { x: a, y } = p\n    assert_eq(a + y, 11)\n    let value = match Shape.Right(7) {\n        Shape.Left(n) | Shape.Right(n) => n,\n    };\n    assert_eq(value, 7)\n    let candidate = Holder { ticket: Ticket { value: 43 } }\n    let guarded = match candidate {\n        Holder { ticket: move first } if no() => { first.destroy(); 0 },\n        Holder { ticket: move next } => { let n = next.value; next.destroy(); n },\n    };\n    assert_eq(guarded, 43)\n    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]\n    assert_eq(packet(data), 14)\n    if let [first, .., last] = "AZ" {\n        assert_eq((first as i64) + (last as i64), 155)\n    } else { return 1 }\n    let suffix = match "abcdef" {\n        [left: 2, ..middle, end: 2] => left ++ middle ++ end,\n        _ => "missing",\n    };\n    println(suffix)\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, 'abcdef\n')
+        cases = (('or-arity', 'E0840', 'enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(a) | .B(b) => {}, _ => {} } }'), ('or-types', 'E0840', 'enum E { A(i64), B(bool) } fn f(x: E) { match x { .A(a) | .B(a) => {}, _ => {} } }'), ('or-move', 'E0840', 'enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(move a) | .B(a) => {}, _ => {} } }'), ('struct-unknown', 'E0841', 'struct S { n: i64 } fn f(x: S) { match x { S { unknown, .. } => {} } }'), ('struct-missing', 'E0841', 'struct S { n: i64, b: i64 } fn f(x: S) { match x { S { n } => {} } }'), ('slice-rest', 'E0842', 'fn f(x: String) { match x { [..a, ..b] => {}, _ => {} } }'), ('byte-width-string', 'E0843', 'fn f(x: String) { match x { [head: 0, ..] => {}, _ => {} } }'), ('byte-width-slice', 'E0843', 'fn f(x: []i64) { match x { [head: 2, ..] => {}, _ => {} } }'), ('literal-type', 'E0844', 'fn f(x: bool) { match x { 0 => {}, _ => {} } }'), ('guard-move', 'E0845', 'fn f(x: bool) { match x { b if move b => {}, _ => {} } }'), ('guard-mutation', 'E0845', 'fn f(x: bool) { match x { mut b if { b = false; b } => {}, _ => {} } }'), ('guard-call', 'E0845', 'fn slow() -> bool { return true } fn f(x: bool) { match x { _ if slow() => {}, _ => {} } }'), ('exhaustive-bool', 'E0846', 'fn f(x: bool) { match x { true => {}, false if true => {} } }'), ('exhaustive-string', 'E0846', 'fn f(x: String) { match x { [_, ..] => {} } }'), ('unreachable-catchall', 'E0847', 'fn f(x: bool) { match x { _ => {}, true if true => {} } }'), ('unreachable-or', 'E0847', 'fn f(x: bool) { match x { false | true => {}, _ => {} } }'), ('unreachable-union', 'E0847', 'enum A { First } enum B { Second } fn f(x: A | B) { match x { A.First => {}, B.Second => {}, _ => {} } }'))
+        expected_messages = {'exhaustive-bool': 'missing witness: false', 'exhaustive-string': 'missing witness: []'}
+        for name, code, program in cases:
+            path = self.source(f'pattern-{name}.keel', program + '\n')
+            _, report = self.diagnostics(path)
+            items = [item for item in report['diagnostics'] if item['code'] == code]
+            self.assertTrue(items, name)
+            if name in expected_messages:
+                self.assertIn(expected_messages[name], '\n'.join((item['message'] for item in items)), name)
+
+    def test_const_generic_diagnostics_and_execution(self) -> None:
+        cases = (('E0870', 'struct A[const N: f64] { n: i64 }'), ('E0871', 'fn f(x: [2 + 1]i64) {}'), ('E0871', 'struct Bad[const N: usize] { data: [N + 1]i64 }'), ('E0871', 'fn f[const N: usize]() {}; fn g() { f[1 + 2]() }'), ('E0872', 'fn f[const N: usize]() {}; fn g(n: usize) { f[n]() }'), ('E0872', 'const N: bool = true; fn f(x: [N]i64) {}'), ('E0873', 'fn f(x: [-1]i64) {}'), ('E0873', 'fn f(x: [18446744073709551616]i64) {}'), ('E0874', 'fn same[const N: usize](a: [N]i64, b: [N]i64) {}\nfn f(a: [4]i64, b: [5]i64) { same(a, b) }'), ('E0875', 'fn pick[const N: usize](x: i64) -> i64 { x }\nfn id(x: i64) -> i64 { x }\nfn f() { let pick: [1]fn(i64) -> i64 = [id]; let x = pick[0](1) }'))
+        for index, (code, program) in enumerate(cases):
+            path = self.source(f'const-error-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+        source = self.source('const-generics.keel', 'const FOUR: usize = 4\nstruct FixedBuf[T, const N: usize] { data: [N]T }\nfn head[T, const N: usize](values: [N]T) -> T { return values[0] }\nfn size[const N: usize](x: i64) -> i64 { return (N as i64) + x }\nfn array_size[const N: usize]() -> i64 { return sizeof[[N]i64]() }\nfn increment(x: i64) -> i64 { return x + 1 }\nfn main() -> i64 {\n    let mut a: [4]i64 = [7, 8, 9, 10]\n    a[0] = 42\n    let fixed: FixedBuf[i64, FOUR] = FixedBuf[i64, 4] { data: a }\n    assert_eq(head(fixed.data), 42)\n    assert_eq(head[i64, FOUR]([1, 2, 3, 4]), 1)\n    let table: [1]fn(i64) -> i64 = [increment]\n    let i = 0\n    assert_eq(table[i](41), 42)\n    assert_eq(size[FOUR](38), size[4](38))\n    assert_eq(size[5](37), 42)\n    assert_eq(array_size[4](), 32)\n    assert_eq(array_size[5](), 40)\n    assert_eq(sizeof[FixedBuf[i64, FOUR]](), 32)\n    assert_eq(a.len, 4)\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_native_select_abi_and_execution(self) -> None:
+        for code, program in (('E0850', 'fn f() { select {} }'), ('E0851', 'fn f() { select { recv(true) => void } }'), ('E0852', 'fn f() { select { send(false, true) => void } }'), ('E0853', 'fn f() { select { tick(false) => void } }'), ('E0854', 'fn f() { select { tick(0) => 0, canceled => false } }')):
+            path = self.source(f'select-error-{code}-{len(program)}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+        source = self.source('select.keel', 'import std.sync\n\nfn pick(ch: Channel) -> i64 {\n    return select {\n        recv(ch) => |value| { value catch |error| {\n            match error { SyncErr.Closed => 17, _ => 23 }\n        } },\n        tick(0) => 31,\n        canceled => 37,\n    }\n}\n\nfn main() {\n    let ch = Channel.create(1)\n    assert_eq(select { send(ch, 42) => 1, tick(0) => 2 }, 1)\n    assert_eq(pick(ch), 42)\n    ch.close()\n    assert_eq(pick(ch), 17)\n    ch.destroy()\n    assert_eq(select { tick(0) => 1, tick(0) => 2 }, 1)\n}\n')
+        llvm = self.emit_llvm(source)
+        self.assertTrue(llvm.startswith('; ModuleID = '), llvm[:120])
+        for name in ('create', 'set_recv', 'set_send', 'set_tick', 'set_canceled', 'wait', 'status', 'value', 'destroy'):
+            self.assertIn(f'@keel_abi_select_{name}(', llvm, name)
+
+    def test_generic_channels_round_trip_scalars_and_aggregates(self) -> None:
+        source = self.source('channels.keel', 'import std.sync\n\nstruct Small { first: i32, second: u16 }\nstruct Data { value: i64 }\n\nfn main() {\n    let legacy: Channel = Channel[i64].create(2)\n    defer legacy.destroy()\n    legacy.send(-42) catch |_| { assert_eq(0, 1) }\n    assert_eq(legacy.try_recv() orelse 0, -42)\n\n    let bits = Channel[bool].create(1)\n    defer bits.destroy()\n    bits.send(true) catch |_| { assert_eq(0, 1) }\n    assert_eq(if bits.try_recv() orelse false { 1 } else { 0 }, 1)\n\n    let numbers = Channel[f64].create(1)\n    defer numbers.destroy()\n    numbers.send(-1.5) catch |_| { assert_eq(0, 1) }\n    assert_eq(if (numbers.try_recv() orelse 0.0) == -1.5 { 1 } else { 0 }, 1)\n\n    let small = Channel[Small].create(1)\n    defer small.destroy()\n    small.send(Small { first: -7, second: 49 }) catch |_| { assert_eq(0, 1) }\n    let item = small.try_recv() orelse Small { first: 0, second: 0 }\n    assert_eq((item.first as i64) + (item.second as i64), 42)\n\n    let references = Channel[ref Data].create(1)\n    defer references.destroy()\n    let data = new Data { value: 42 }\n    references.send(data) catch |_| { assert_eq(0, 1) }\n    let received = references.try_recv() orelse data\n    assert_eq(received.value, 42)\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        llvm = self.emit_llvm(source)
+        self.assertNotIn('call ptr @malloc(', llvm)
+
+class EffectAndOwnershipTests(Case):
+    RESOURCE = '@unique\nstruct Ticket { n: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Pair { ticket: Ticket }\nenum Payload { Has(Ticket), Empty }\n'
+
+    def assert_codes(self, name: str, program: str, *codes: str) -> None:
+        path = self.source(name + '.keel', program)
+        observed = self.diagnostic_codes(path)
+        for code in codes:
+            self.assertIn(code, observed, (name, sorted(observed)))
+
+    def test_wave1_effect_diagnostics_and_runtime(self) -> None:
+        for index, (code, program) in enumerate((('E0209', 'fn work() {}; @pure fn wrapper() { work() }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0209', 'const ID: Key[i64] = Key[i64] {}; @pure fn f() { let n = context.get(ID) }'), ('E0219', 'fn work() {}; @no_alloc fn f() { work() }'), ('E0219', 'struct S { n: i64 }; @no_alloc fn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" ++ "b" }'), ('E0220', 'fn work() {}; @no_suspend fn f() { work() }'), ('E0220', 'extern "c" fn work(); @no_suspend fn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) }; @no_suspend fn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend fn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() {}\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
+            self.assert_codes(f'effect-{index}', program + '\n', code)
+        source = self.source('effects.keel', '@pure\n@no_alloc\n@no_suspend\nfn plus(n: i64) -> i64 { return n + 1 }\n@no_suspend\nfn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }\nfn main() -> i64 {\n    let callback: @no_suspend fn(i64) -> i64 = plus\n    let weaker: fn(i64) -> i64 = callback\n    assert_eq(run(plus), 42)\n    assert_eq(callback(2), 3)\n    assert_eq(weaker(10), 11)\n    println("effect contracts")\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, 'effect contracts\n')
+
+    def test_wave1_ownership_diagnostics(self) -> None:
+        resource = self.RESOURCE
+        cases = (('E0709', resource + 'fn f() { let h = Ticket { n: 1 } }'), ('E0709', resource + 'fn f() {\n    let mut h = Pair { ticket: Ticket { n: 1 } }\n    h = Pair { ticket: Ticket { n: 2 } }\n}'), ('E0713', resource + 'fn f() { let h = Ticket { n: 1 }; let duplicate = h }'), ('E0713', resource + 'fn f() { let h = Payload.Has(Ticket { n: 1 }); let duplicate = h }'), ('E0714', resource + 'fn f() { let h = new Pair { ticket: Ticket { n: 1 } } }'), ('E0715', resource + 'fn f(h: Ticket) { let same = h == h }'), ('E0715', 'struct N { x: f64 }; enum V { N(N) }; fn f(a: V) { let same = a != a }'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    if flag { h.destroy() }\n    let code = h.n\n}'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    while flag { h.destroy() }\n}'), ('E0208', resource + 'fn f() {\n    let h = Ticket { n: 1 }\n    defer h.destroy()\n    h.destroy()\n}'), ('E0709', resource + 'fn f() {\n    let mut pair = Pair { ticket: Ticket { n: 1 } }\n    pair.ticket = Ticket { n: 2 }\n    pair.ticket.destroy()\n}'), ('E0208', resource + 'fn f() {\n    let pair = Pair { ticket: Ticket { n: 1 } }\n    let ticket = move pair.ticket\n    let n = pair.ticket.n\n    ticket.destroy()\n}'), ('E0713', resource + 'enum GenericPayload[T] { Held(T), Empty }\nfn f() {\n    let original = GenericPayload[Ticket].Held(Ticket { n: 1 })\n    let copy = original\n}'), ('E0715', 'enum Payload[T] { Held(T), Empty }\nfn f(x: Payload[f64]) { let same = x == x }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail(); let duplicate = pending }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn drain(r: Result[i64, E]) { let v = r catch |e| { 0 } }; fn f() { let pending = fail(); drain(pending) }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { fail(); }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let _ = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f(flag: bool) {\n    let pending = fail()\n    if flag { return }\n    let value = pending catch |err| 0\n}'), ('E0712', '@view struct View { n: i64 }; fn f() -> View { return View { n: 1 } }'), ('E0712', '@view struct View { n: i64 }; fn f() { let v = new View { n: 1 } }'), ('E0712', '@view struct View { n: i64 }; struct Stored { v: Option[View] }'), ('E0712', '@view struct View { n: i64 }; enum Stored { Held(View) }'), ('E0712', '@view struct View { n: i64 }; fn f() -> fn() -> i64 { let v = View { n: 1 }; let cb = || v.n; return cb }'))
+        for index, (code, program) in enumerate(cases):
+            self.assert_codes(f'ownership-{index}', program + '\n', code)
+
+    def test_wave1_trait_completeness_diagnostics_and_runtime(self) -> None:
+        for index, (code, program) in enumerate((('E0721', 'package p\nstruct T {}\ntype Alias = T\ntrait Show { fn show(self) }\nimpl Show for T { fn show(self) {} }\nimpl Show for Alias { fn show(self) {} }'), ('E0722', 'struct T {}; trait Iter { type Item }; impl Iter for T {}'), ('E0723', 'struct T {}; trait Show { fn show(self) }; impl Show for T {}'), ('E0724', 'struct T {}; trait Iter { type Item }; impl Iter for T { type Item = void }'), ('E0724', 'struct T {}\ntrait Mark {}\ntrait Iter { type Item: Mark }\nimpl Iter for T { type Item = i64 }'), ('E0724', 'struct T {}\ntrait Show { @no_suspend @pure fn show(self, value: i64) -> i64 }\nimpl Show for T { @pure fn show(self, value: i64) -> i64 { return value } }'), ('E0724', 'struct T {}\ntrait Show { fn show(self, value: bool) -> i64 }\nimpl Show for T { fn show(self, value: i64) -> i64 { return value } }'))):
+            self.assert_codes(f'trait-{index}', program + '\n', code)
+        source = self.source('traits.keel', 'package wave.traits\nstruct Entry { n: i64 }\ntrait Iterate {\n    type Item\n    @no_suspend\n    fn next(self) -> Self.Item\n    @pure\n    fn offset(self, by: i64) -> i64\n}\nimpl Iterate for Entry {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn next(self) -> Self.Item { return self.n }\n    @pure\n    @no_suspend\n    fn offset(self, by: i64) -> i64 { return self.n + by }\n}\n@pure\nfn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }\nfn main() -> i64 {\n    let entry = Entry { n: 40 }\n    assert_eq(entry.next(), 40)\n    assert_eq(abstract(entry), 42)\n    println("coherent traits")\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, 'coherent traits\n')
+
+    def test_dynamic_trait_diagnostics(self) -> None:
+        cases = (('E0880', 'trait Draw { fn draw(self) -> i64 }\nstruct Widget { n: i64 }\nfn f(w: Widget) { let d: dyn Draw = w }'), ('E0880', 'trait Draw { fn draw(self) -> i64 }\nstruct Widget { n: i64 }\nimpl Draw for Widget { fn draw(self) -> i64 { 1 } }\nimpl Draw for Widget { fn draw(self) -> i64 { 2 } }\nfn f(w: Widget) { let d: dyn Draw = w }'), ('E0881', 'trait Base { fn base(self) -> i64 }\ntrait Draw: Base { fn draw(self) -> i64 }\nstruct Widget { n: i64 }\nimpl Draw for Widget { fn draw(self) -> i64 { 1 } }\nfn f(w: Widget) { let d: dyn Draw = w }'), ('E0882', 'trait Iter { type Item; fn next(self) -> Option[Self.Item] }; fn f(x: dyn Iter) {}'), ('E0883', 'trait Iter { type Item; fn next(self) -> Self.Item }\nstruct X { n: i64 }\nimpl Iter for X { type Item = i64; fn next(self) -> i64 { self.n } }\nfn f(x: X) { let d: dyn Iter[Item = String] = x }'))
+        for index, (code, program) in enumerate(cases):
+            self.assert_codes(f'dyn-{index}', program + '\n', code)
+        self.assert_codes('dyn-associated-mismatch', 'trait Iter { type Item; fn next(self) -> Self.Wrong }; fn f(x: dyn Iter[Item = i64]) {}\n', 'E0724')
+
+    def test_spawn_rejects_borrowed_capture_inputs(self) -> None:
+        source = self.source('spawn-invalid.keel', 'import std.task\nimport std.mem\n@view\nstruct View { n: i64 }\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr, view: View) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" ++ " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
+        _, report = self.diagnostics(source)
+        counts = {}
+        for item in report['diagnostics']:
+            counts[item['code']] = counts.get(item['code'], 0) + 1
+        self.assertEqual(counts.get('E0712'), 1)
+        self.assertEqual(counts.get('E0707'), 3)
+        self.assertIn('E0202', counts)
+
+class AdditionalContractTests(Case):
+
+    def test_try_in_defer_current_diagnostic(self) -> None:
+        source = self.source('try-in-defer.keel', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = try fallible() }\n    return Ok(void)\n}\n')
+        self.assertIn('E0205', self.diagnostic_codes(source))
+
+    def test_placement_and_context_diagnostic_matrix(self) -> None:
+        for index, (code, program) in enumerate((('E0730', 'fn f() { with (io: 1) {} }'), ('E0731', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: true) {} }'), ('E0732', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: 0, ID: 1) {} }'), ('E0733', 'fn f() { let id = 1; let x = context.get(id) }'), ('E0733', 'fn f() { let id = 1; with (id: 1) {} }'))):
+            path = self.source(f'placement-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+
+    def test_effects_of_diagnostics(self) -> None:
+        for index, (code, program) in enumerate((('E0914', '@effects_of(value) fn invalid(value: i64) {}'), ('E0914', '@effects_of(no_such_parameter) fn invalid[T](f: fn(T)) {}'), ('E0914', '@effects_of(f) fn invalid(mut f: fn()) {}'), ('E0914', '@no_alloc\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_alloc\nfn f() { run(|| { let r = new 42 }) }'), ('E0914', 'fn work() {}\n@no_suspend\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_suspend\nfn f() { run(work) }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { println("independent"); callback() }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@pure\nfn f() { let alias = run; alias(|| {}) }'))):
+            path = self.source(f'effects-of-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+
+    def test_dynamic_trait_runtime_contract(self) -> None:
+        source = self.source('dynamic-traits.keel', 'trait Stable { fn marker(self) -> i64 }\ntrait Counter: Stable {\n    type Item\n    @no_suspend\n    @no_alloc\n    fn current(self) -> Self.Item\n    fn step(mut self, by: Item) -> Self.Item\n}\nstruct IntCounter { n: i64 }\nimpl Stable for IntCounter { fn marker(self) -> i64 { 7 } }\nimpl Counter for IntCounter {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn current(self) -> i64 { self.n }\n    fn step(mut self, by: i64) -> i64 { self.n += by; self.n }\n}\n@no_suspend\n@no_alloc\nfn read(d: dyn Counter[Item = i64]) -> i64 { d.current() }\nfn boxed() -> dyn Counter[Item = i64] { return IntCounter { n: 37 } }\nfn main() {\n    assert_eq(sizeof[dyn Counter[Item = i64]](), 16)\n    assert_eq(sizeof[Option[dyn Counter[Item = i64]]](), 16)\n    let mut d = boxed()\n    assert_eq(d.step(5), 42)\n    assert_eq(read(d), 42)\n    let present: Option[dyn Counter[Item = i64]] = Some(IntCounter { n: 42 })\n    assert_eq(match present { Some(value) => read(value), None => 0 }, 42)\n    let missing: Option[dyn Counter[Item = i64]] = None\n    assert_eq(match missing { Some(value) => read(value), None => 12 }, 12)\n    let choose = missing orelse d\n    assert_eq(read(choose), 42)\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual((run.returncode, run.stdout), (0, ''))
+
+    def test_generic_trait_heads_diagnostics_and_runtime(self) -> None:
+        for index, (code, program) in enumerate((('E0721', 'package coherence\nstruct Pair[A, B] {}\ntrait Check {}\nimpl[T] Check for Pair[T, T] {}\nimpl Check for Pair[i64, i64] {}'), ('E0723', 'struct Box[T] {}\ntrait Check { fn check(self) }\nimpl[T] Check for Box[T] {}'))):
+            path = self.source(f'generic-trait-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+
+class AnnotationContractTests(Case):
+
+    def test_comptime_and_annotation_diagnostics(self) -> None:
+        cases = (('E0809', '@preview("simd_v1")\nfn preview_fn() -> void {}'), ('E0800', '@unknown_magic\nfn bad_anno() -> void {}'), ('E0801', '@inline struct S {}'), ('E0801', '@view fn f() {}'), ('E0802', '@cold @hot fn f() {}'), ('E0803', '@annotation(targets: [.fn]) struct Tag { count: i64 } @Tag(count: false) fn f() {}'), ('E0804', '@annotation(targets: [.fn]) @unique struct Tag {}'), ('E0805', '@allow(must_use, reason: " ") fn f() {}'), ('E0806', '@forbid(must_use) fn f() { @allow(must_use, reason: "why") return }'), ('E0807', '@deny(E0711) fn f() {}'), ('E0808', '@forbid(unknown) fn f() {}'), ('E0815', '@repr(.u8) struct S {}'), ('E0816', '@align(3) struct S {}'), ('E0817', '@export(abi: .cpp) fn f() {}'), ('E0827', '@derive(Unregistered) struct S {}'), ('E0810', 'const A = comptime B; const B = comptime A;'), ('E0811', 'fn f() { let value = comptime println(1) }'), ('E0814', 'comptime fn parse(s: String) -> Result[i64, String] { return Err(s) }\nconst BAD = comptime parse("invalid input");'), ('E0813', 'const OVERFLOW = comptime (-9223372036854775808 / -1);'), ('E0812', 'comptime fn inf_loop() -> i64 { while true {} return 0 }\nconst X = comptime inf_loop();'))
+        for index, (code, program) in enumerate(cases):
+            path = self.source(f'annot-{index}.keel', program + '\n')
+            _, report = self.diagnostics(path)
+            codes = {item['code'] for item in report['diagnostics']}
+            self.assertIn(code, codes, program)
+            if code == 'E0814':
+                self.assertIn('invalid input', '\n'.join((item['message'] for item in report['diagnostics'])))
+
+    def test_codegen_annotation_directives_and_rejections(self) -> None:
+        source = self.source('attributes.keel', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@align(32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@inline\nfn hint() {}\n@inline(.never)\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@inline(.always)\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
+        llvm = self.check_llvm(source)
+        for directive in ('inlinehint', 'alwaysinline', 'noinline', 'cold', 'hot', '@fast_flag', 'musttail call', 'branch_weights', 'align 32', 'type <{ i8, i64 }>', '@point_roundtrip', '@float_roundtrip', '@positional_export', '@named_export', '@string_abi_export', '%enum.Tiny = type { i8, [0 x i8] }'):
+            self.assertIn(directive, llvm, directive)
+        for index, (code, program) in enumerate((('E0815', '@repr(.transparent) struct Pair { a: i64, b: i64 }'), ('E0817', '@export fn f(x: Option[i64]) {}'), ('E0818', '@export(symbol: "same") fn f() {} @export(symbol: "same") fn g() {}'), ('E0817', '@export(name: "a", symbol: "b") fn f() {}'), ('E0817', '@export("") fn f() {}'), ('E0817', '@export("not-valid") fn f() {}'), ('E0818', '@export("dup") fn f() {} @export("dup") fn g() {}'), ('E0819', 'fn f() -> i64 { @must_tail return 1 }'), ('E0819', 'fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }'))):
+            path = self.source(f'invalid-attribute-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+
+    def test_annotation_recipe_diagnostics_and_runtime(self) -> None:
+        for index, (code, program) in enumerate((('E0820', 'struct S { @validate(non_empty) x: i64 }'), ('E0820', 'struct S { @validate(min_len: 8, max_len: 2) x: String }'), ('E0821', '@invariant(self.x) struct S { x: i64 }'), ('E0822', 'enum E { @error("bad {0:X}") A(String) }'), ('E0822', 'enum E { @error("missing {name}") A(i64) }'), ('E0800', '@cli struct C {}'), ('E0800', '@config struct C {}'), ('E0800', 'struct C { @arg field: i64 }'), ('E0827', '@derive(Cli) struct C {}'), ('E0827', '@derive(copy_from) struct S {}'), ('E0826', '@derive(Debug) struct S { next: ref S }'), ('E0827', '@derive(Unsupported) struct S {}'))):
+            path = self.source(f'recipe-{index}.keel', program + '\n')
+            self.assertIn(code, self.diagnostic_codes(path), program)
+        source = self.source('recipes.keel', '@annotation(targets: [.fn], repeatable: true)\nstruct Audited { count: i64 = 1, description: String }\n@Audited(description: "recipe fixture")\n@Audited(1 + 1, "second")\nfn audited() {}\n@invariant(self.minimum < 0)\nstruct Config {\n    @validate(min: 2, max: 10)\n    minimum: i64,\n    @validate(non_empty, min_len: 3)\n    label: String,\n}\nenum Fault {\n    @error("invalid value {0:X}")\n    Invalid(i64),\n    @error("path {path:?}")\n    Missing { path: String },\n    Other,\n}\nfn main() -> i64 {\n    let invalid = Config { minimum: 1, label: "" }\n    match invalid.validate() {\n        Ok => { return 1 },\n        Err(message) => { print_str(message) },\n    };\n    println(Fault.Invalid(42).error_message())\n    println(Fault.Other.error_message())\n    return 0\n}\n')
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(run.stdout.startswith('minimum violates min\nlabel violates non_empty\nlabel violates min_len\nstruct invariant failed\n'), run.stdout)
+        self.assertIn('invalid value 2A\nFault.Other\n', run.stdout)
+
+    def test_annotation_governance_public_diagnostics(self) -> None:
+        source = self.source('policy.keel', '@deny(must_use) package policy\n@deprecated(since: "1.0", note: "use the new API", replace_with: "next")\nfn old() {}\n@must_use("read the computed value")\nfn required() -> i64 { return 2 }\n@must_use("handle this aggregate")\nstruct Important { n: i64 }\nfn result() -> Important { return Important { n: 4 } }\nfn warnings() { old(); }\n@allow(deprecated, reason: "migration")\nfn exempt() { old(); }\nfn statement_exempt() { @allow(deprecated, reason: "migration") old(); }\nfn ignored() { required(); }\nfn ignored_type() { result(); }\n@allow(must_use, reason: "legacy caller")\nfn suppressed() { required(); }\n@forbid(deprecated)\nfn forbidden() { old(); }\n')
+        result = self.invoke(['check', source, '--format=json'])
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads(result.stdout)
+        self.assertEqual(sum((item['code'] == 'E0809' for item in report['diagnostics'])), 3)
+        deprecated = [item for item in report['diagnostics'] if item['code'] == 'deprecated']
+        self.assertEqual(len(deprecated), 1)
+        self.assertEqual(deprecated[0]['severity'], 'warning')
+        self.assertIn('since 1.0', deprecated[0]['message'])
+
+    def check_llvm(self, path: Path) -> str:
+        return self.emit_llvm(path)
+
+class MetadataContractTests(Case):
+
+    def test_wave1_metadata_json_contract(self) -> None:
+        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source { type Item; @no_suspend fn read(self) -> Self.Item }\nimpl Source for Box { type Item = i64; @no_suspend fn read(self) -> i64 { return self.ticket.id } }\npub const Z: Key[i64] = Key[i64] {}\npub const A: Key[i64] = Key[i64] {}\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
+        original = self.bmeta(source)
+        commented = self.source('wave1-api-comment.keel', '// comment\n' + read(source))
+        self.assertEqual(self.bmeta(source), self.bmeta(commented))
+        copy = self.source('wave1-api-copy.keel', read(source))
+        self.assertEqual(self.bmeta(source), self.bmeta(copy))
+        summary = original['summary']
+        self.assertEqual([item['name'] for item in summary['fns']], ['strong', 'weak'])
+        strong = summary['fns'][0]
+        self.assertEqual(strong['effect_mask'], 5)
+        self.assertEqual(strong['params'], ['@no_alloc fn(i64)->i64'])
+        trait = summary['traits'][0]
+        self.assertEqual(trait['methods'][0]['effect_mask'], 1)
+        self.assertEqual(trait['methods'][0]['params'], ['Self'])
+        self.assertEqual(summary['impls'][0]['trait'], 'api.Source')
+        self.assertEqual(summary['impls'][0]['type'], 'api.Box')
+        self.assertEqual(len(summary['structs']), 3)
+        self.assertTrue(all((item['owner'] == 'api' for item in summary['structs'])))
+        self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Ticket'))['unique'])
+        self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Window'))['view'])
+        keys = summary['keys']
+        self.assertEqual([item['name'] for item in keys], ['A', 'Z'])
+        self.assertEqual(keys[0]['payload'], 'i64')
+        self.assertNotEqual(keys[0]['id'], keys[1]['id'])
+
+    def test_annotation_metadata_and_consumer_defaults(self) -> None:
+        source = self.source('producer.keel', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
+        first = self.bmeta(source)
+        second = self.bmeta(source)
+        self.assertEqual(first, second)
+        self.assertEqual(first['summary']['required_features'], ['target_layout'])
+        answer = first['summary']['fns'][0]
+        self.assertTrue(answer['comptime'])
+        self.assertEqual(answer['must_use'], 'preserve answer')
+        self.assertEqual(answer['deprecated'], {'note': 'old API', 'since': '1.0'})
+        self.assertNotIn('body', answer)
+        self.assertNotIn('comptime_body', answer)
+        marker = next((item for item in first['summary']['structs'] if item['name'] == 'Marker'))
+        self.assertEqual(marker['annotation_schema']['targets'], ['fn'])
+        self.assertTrue(marker['annotation_schema']['repeatable'])
+        self.assertEqual(marker['annotation_schema']['fields'][1]['default'], '3')
+        write(self.work / 'producer.bmeta', json.dumps(first['summary'], separators=(',', ':')) + '\n')
+        consumer = self.source('consumer.keel', 'package consumer\nimport producer\n@Marker(name: "imported")\n@producer.Marker(name: "qualified", retries: 2)\nfn main() -> i64 { return 0 }\n')
+        run, _ = self.build_and_run(consumer)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_dynamic_trait_metadata_contract(self) -> None:
+        source = self.source('dyn-api.keel', 'package dyn_api\npub trait Parent { fn parent(self) -> bool }\npub trait Reader: Parent {\n    @no_alloc\n    fn size(self) -> i64\n    type Item\n    @no_suspend\n    @no_alloc\n    fn read(mut self, n: i64) -> Option[Self.Item]\n}\npub type View = dyn Reader[Item = i64]\npub fn get(mut source: View) -> Option[i64] { source.read(1) }\n')
+        metadata = self.bmeta(source)
+        self.assertEqual(metadata, self.bmeta(source))
+        aliases = metadata['summary']['aliases']
+        self.assertEqual(aliases[0]['target'], 'dyn Reader[Item=i64]')
+        traits = metadata['summary']['traits']
+        self.assertEqual(traits[1]['name'], 'Reader')
+        self.assertEqual(traits[1]['supertraits'], ['Parent'])
+        self.assertEqual(traits[1]['associated_types'], [{'name': 'Item'}])
+        self.assertEqual([item['name'] for item in traits[1]['methods']], ['read', 'size'])
+        read_slot = traits[1]['methods'][0]
+        self.assertEqual(read_slot['slot'], 1)
+        self.assertEqual(read_slot['ret'], 'Option[Self.Item]')
+        self.assertEqual(read_slot['param_mut'], [True, False])
+        self.assertEqual(read_slot['effect_mask'], 3)
+
+    def test_sema_json_preserves_public_types_and_references(self) -> None:
+        source = self.source('sema-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\ntrait Show { fn show(self) -> String }\npub enum Fault { Bad(i64), Missing { name: String } }\npub fn f(x: Ticket) -> i64 { return x.id }\n')
+        report = self.sema_json(source)
+        self.assertEqual(report['schema_version'], 1)
+        names = {(item['qualified_name'], item['type']) for item in report['symbols']}
+        self.assertIn(('api.Ticket', 'Ticket'), names)
+        self.assertIn(('api.Ticket.id', 'i64'), names)
+        self.assertIn(('api.Show.show', 'fn(dyn Show) -> String'), names)
+        self.assertIn(('api.Fault', 'Fault'), names)
+        self.assertIn(('api.f', 'fn(Ticket) -> i64'), names)
+        references = {(item['name'], item['target_kind'], item['type']) for item in report['references']}
+        self.assertIn(('Ticket', 'struct', 'Ticket'), references)
+        self.assertIn(('x', 'local', 'Ticket'), references)
+        self.assertIn(('id', 'field', 'i64'), references)
+        self.assertEqual(report['diagnostics'], [])
+        self.assertEqual(report['inferred_effects'][0]['function'], 'api.f')
+        self.assertFalse(report['inferred_effects'][0]['may_allocate'])
+
+class Phase0CliTests(Case):
+
+    def test_option_rejections_and_observability_json(self) -> None:
+        source = self.source('case_test.keel', 'extern "c" fn keel_env_get(name: String) -> String\n\ntest "observability environment" {\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")\n    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")\n}\n')
+        for index, args in enumerate((['build', source, '--release-symbols=full'], ['test', source, '--seed=18446744073709551616'], ['test', source, '--track-alloc='], ['test', source, '--sanitize=quarantine'])):
+            result = self.invoke(args)
+            self.assertEqual(result.returncode, 2, f'{args}: {result.stderr}')
+        result = self.ok(['test', source, '--sim', '--seed=18446744073709551615', '--shrink', '--track-alloc=cold_err', '--sanitize=mem,quarantine', '--json'])
+        report = json.loads(result.stdout)
+        self.assertEqual(report['schema_version'], 1)
+        self.assertEqual(report['data']['exit_code'], 0)
+        self.assertIn('[PASS] observability environment', report['data']['output'])
+
+    def test_release_symbols_line_tables_builds_executable(self) -> None:
+        source = self.source('symbols.keel', 'fn main() -> i64 { return 0 }\n')
+        binary = self.work / f'symbols{SUFFIX}'
+        self.ok(['build', source, '-O3', '--release-symbols=line-tables', '-o', binary])
+        self.assertIsFile(binary)
+        run = subprocess.run([str(binary)], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+class ObservabilityGapsTests(unittest.TestCase):
+    """Public CLI gaps plus an exact original-assertion register.
+
+    ``FUNCTION_GAPS`` records whole groups whose public boundary is insufficient
+    (or whose only supported input is a private helper). ``ASSERTION_GAPS``
+    records each original assertion site that has no equivalent public
+    observation. All other original ``check``/``expect_*`` sites are covered by
+    the classes above or by the executable evidence of the same CLI command.
+    """
+    FUNCTION_GAPS = {'test_phase0_cli': ['keelc-bootstrap presence and both-compiler parity', 'debug crash packet repair report internals', 'minimal WASM micro archive member and exit-hook exclusion'], 'test_issue22_build_options_and_links_native': ['TargetTriple field parsing and validate_links_native_unique'], 'test_issue21_step_dag_and_lazypath': ['StepDag prune/schedule order, UpdateSourceFiles guard and cycle internals'], 'test_issue9_dual_track_and_type_metadata': ['in-process checker metadata cross-check between optimized levels'], 'test_tir_last_use_storage_reuse': ['TIR storage-reuse annotation identity'], 'test_issue8_tir_mgr_graph_and_policy': ['in-process manager graph node/edge and policy expression checks'], 'test_issue7_comptime_and_annotations': ['comptime reflection/evaluator internals and lazy unused division'], 'test_annotation_codegen': ['single-module directive identity beyond the public emit-llvm fixture'], 'test_annotation_recipes': ['generated @derive(Debug) method (Stage-1 reports E0201)', 'recipe expansion order and generated declaration identities'], 'test_llvm_constant_arrays': ['in-process array fixture type-check and emitted-function presence'], 'test_wave1_trait_orphan_rule': ['merged multi-package orphan/impl identity checks'], 'test_try_in_defer': ['E0216 try-in-defer; Stage-1 currently diagnoses E0205 for the same source'], 'test_issue4_visibility_and_bmeta': ['private-fn-body/comment bmeta fingerprint equality', 'merged multi-package AST mutation helpers and cross-package E0211/E0212 pair'], 'test_issue3_scalars_and_canonical_error_unions': ['TypePool scalar classifiers, error-union canonicalization and compatibility'], 'test_m1_m2_closure_e2e': ['64-hex semantic_hash_hex (public .bmeta exposes only the 16-hex fingerprint)', 'BmetaReader/comptime meta.builder/static SQL symbols', 'BuildEvalDomain GraphKey and std.net host-escape rejection'], 'test_virtual_thread_ffi': ['legacy_spawn_arena output (shared-cache lock unavailable in this sandbox)'], 'test_minver_resolver_and_v1_v2_coexistence': ['MinVer resolver selection and version-family coexistence internals'], 'test_sparse_registry_lockfile_and_cap_audit': ['sparse registry parser and capability-escalation audit internals'], 'test_context_slot_monomorphic_devirt_release_aot': ['ContextDevirtAnalysis closed-world/direct-target internals'], 'test_context_slot_types_and_override_folding': ['in-process context-slot type and override-fold checks'], 'test_llvm_integer_range_proofs': ['range-proof instruction selection, exact trap-mode assertions and input parity'], 'test_llvm_selected_aggregate_call': ['selected aggregate call LLVM shape'], 'test_llvm_context_loop_hoisting': ['context lookup hoisting LLVM shape'], 'test_target_abi_descriptor': ['TargetAbiDescriptor fingerprint and descriptor fields'], 'test_kir_backend_c_abi': ['public KIR C ABI compile/object preservation and execution'], 'test_capturing_spawn': ['successful spawned-closure output (Stage-1 reports E0203 for its mutable capture)', 'two of the original five E0707 borrowed-capture sites'], 'test_kir_spawn_closure': ['.kir is not accepted as public compiler input'], 'test_generic_channels': ['boxed large/String/reference channel transfers across tasks and cleanup branches'], 'test_kir_channel_slots': ['.kir is not accepted as public compiler input'], 'test_restricted_const_generics': ['one explicit-instantiation case reports E0871+E0872 rather than E0871 alone'], 'test_dynamic_trait_contract': ['Self.Wrong associated-type projection reports E0724 instead of E0883'], 'test_dynamic_trait_metadata': ['import-mutation E0891 witness; public emit-bmeta exposes the valid contract only'], 'test_wave1_metadata': ['legacy/truncated BmetaReader parsing and E0220/E0720/E0721 import diagnostics'], 'test_wave1_trait_completeness': ['merged-package trait coherence internals beyond the public diagnostic matrix'], 'test_wave1_generic_trait_heads': ['nested Box[Option[T]]/Box[Option[i64]] overlap is accepted by Stage-1', 'generic associated-type runtime (`-> T.Value`) is rejected with E0101'], 'test_wave1_value_and_ownership_runtime': ['shared runtime output; Stage-1 rejects its ref allocations (E0908) and moved pair use (E0208)'], 'test_modal_activations': ['isolate_alias E0911 sites not reported by Stage-1', 'collection_escape E0905 sites outer.push(s), map.insert(1, s), cell.set(99)'], 'test_modal_reference_storage': ['E0903/E0916 site matrix and runtime transfer output'], 'test_nested_mutable_projections': ['projected write-back runtime fixture'], 'test_wave1_placement_and_context_errors': ['fixture-driven E0730-E0733 matrix; same codes are checked from generated sources'], 'test_p1_isolation': ['isolate_calls success (Stage-1 E0200 duplicate `isolate`)', 'isolate_alias handle.destroy() now diagnoses E0910, not original E0911', 'isolate_explicit, negative-modal body and both inline E0911/E0912 sites'], 'test_p1_effect_forwarding': ['effects_of runtime output and one already-covered metadata site'], 'test_typed_error_manager': ['typed error evidence runtime output and V1 decision/slot internals', 'error_manager_suspend suspendable() now diagnoses E0209, not original E0912'], 'test_annotation_bmeta': ['BmetaReader/import internals for malformed metadata extensions'], 'test_p1_field_reflection': ['reflection runtime output, E0915 matrix and comptime private-field witness'], 'test_p1_stack_evidence': ['stack-evidence frame alloca/push/pop LLVM shape and suspended-trap output'], 'test_wave1_placement_and_context': ['placement/context runtime output'], 'test_p1_cleanup': ['sticky-cancellation fixture stdout (Stage-1 E0200 duplicate `Handle`)', 'cancel_exit output (shared-cache lock unavailable)'], 'test_p1_definition_bounds': ['E0913 multi-site definition-bound matrix'], **{name: ['.kir is not accepted as public compiler input'] for name in ('test_kir_v2_wave1_reference_extensions', 'test_kir_v2_structs_and_scalars', 'test_kir_v2_fixed_width_scalars', 'test_kir_v2_fixed_width_intops', 'test_kir_v2_scalar_traps', 'test_kir_v2_match', 'test_kir_v2_defers_and_loops', 'test_kir_v2_try_catch_and_context', 'test_kir_v2_branch_blocks', 'test_kir_v2_match_expression_blocks', 'test_kir_v2_with_expression_blocks', 'test_kir_v2_traits')}, 'test_kir_deserialization_errors': ['.kir is not accepted as public compiler input']}
+    ASSERTION_GAPS = [(124, 'check_bench_envelope', 'in-process benchmark JSON envelope internals'), (128, 'check_bench_envelope', 'in-process benchmark JSON envelope internals'), (133, 'check_bench_envelope', 'in-process benchmark counter internals'), (146, 'check_bench_envelope', 'in-process benchmark latency internals'), (150, 'check_bench_envelope', 'in-process benchmark PMU internals'), (202, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (220, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (223, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (225, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (226, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (242, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (244, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (249, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (254, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (260, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (265, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (273, 'test_phase0_cli', 'in-process benchmark/crash-packet/archive internals'), (207, 'test_phase0_cli', 'benchmark fixture build internals'), (310, 'compile_and_run_keel', 'phase failure branches'), (318, 'compile_and_run_keel', 'phase failure branches'), (326, 'compile_and_run_keel', 'phase failure branches'), (327, 'compile_and_run_keel', 'phase failure branches'), (339, 'compile_and_run_keel', 'phase failure branches'), (343, 'compile_and_run_keel', 'phase failure branches'), (508, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (509, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (510, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (514, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (527, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (531, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (534, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (542, 'test_issue22_build_options_and_links_native', 'BuildOptions/TargetTriple/links_native internals'), (559, 'test_issue21_step_dag_and_lazypath', 'StepDag prune/guard/cycle internals'), (561, 'test_issue21_step_dag_and_lazypath', 'StepDag prune/guard/cycle internals'), (569, 'test_issue21_step_dag_and_lazypath', 'StepDag prune/guard/cycle internals'), (578, 'test_issue21_step_dag_and_lazypath', 'StepDag prune/guard/cycle internals'), (588, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (594, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (602, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (603, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (604, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (609, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (610, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (616, 'test_issue9_dual_track_and_type_metadata', 'in-process metadata LLVM comparison'), (647, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (651, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (653, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (656, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (657, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (664, 'test_tir_last_use_storage_reuse', 'TIR storage-reuse annotations'), (698, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (701, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (712, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (713, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (715, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (722, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (727, 'test_issue8_tir_mgr_graph_and_policy', 'manager graph policy internals'), (766, 'test_issue7_comptime_and_annotations', 'comptime reflection/evaluator internals'), (792, 'test_issue7_comptime_and_annotations', 'comptime reflection/evaluator internals'), (868, 'test_annotation_codegen', 'single-module annotation directive identity'), (1135, 'test_annotation_recipes', 'generated derive/method identity'), (1136, 'test_annotation_recipes', 'generated derive/method identity'), (1138, 'test_annotation_recipes', 'generated derive/method identity'), (1161, 'test_annotation_recipes', 'generated derive/method identity'), (1194, 'test_annotation_governance', 'governance diagnostic identity details'), (1197, 'test_annotation_governance', 'governance diagnostic identity details'), (1219, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1221, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1223, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1226, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1228, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1231, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1256, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1260, 'test_annotation_bmeta', 'BmetaReader/import internals'), (1244, 'test_annotation_bmeta', 'metadata-default consumer executes in-process only'), (1284, 'test_wave1_trait_orphan_rule', 'merged-package orphan identity'), (1332, 'test_try_in_defer', 'E0216 try-in-defer; Stage-1 currently diagnoses E0205 for the same source'), (1374, 'test_issue4_visibility_and_bmeta', 'merged-package visibility/bmeta identity'), (1375, 'test_issue4_visibility_and_bmeta', 'merged-package visibility/bmeta identity'), (1393, 'test_issue4_visibility_and_bmeta', 'merged-package visibility/bmeta identity'), (1394, 'test_issue4_visibility_and_bmeta', 'merged-package visibility/bmeta identity'), (1399, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1400, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1401, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1403, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1410, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1411, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1412, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1438, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1439, 'test_issue3_scalars_and_canonical_error_unions', 'TypePool scalar/error-union internals'), (1460, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1463, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1464, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1485, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1486, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1487, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1488, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1490, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1491, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1505, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1507, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1508, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1513, 'test_m1_m2_closure_e2e', 'builder/GraphKey/static-SQL internals'), (1588, 'test_virtual_thread_ffi', 'pure virtual-thread fixture output'), (1589, 'test_virtual_thread_ffi', 'legacy_spawn_arena output'), (1595, 'test_virtual_thread_ffi', 'legacy_spawn_arena output'), (1603, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1617, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1618, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1620, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1621, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1622, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1631, 'test_minver_resolver_and_v1_v2_coexistence', 'MinVer resolver internals'), (1637, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1638, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1645, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1657, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1665, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1670, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1672, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1677, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1686, 'test_sparse_registry_lockfile_and_cap_audit', 'sparse registry/cap-audit internals'), (1718, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1720, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1724, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1725, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1726, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1727, 'test_context_slot_monomorphic_devirt_release_aot', 'ContextDevirtAnalysis internals'), (1787, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1794, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1795, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1799, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1808, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1817, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1818, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1820, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1823, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1829, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1832, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1836, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1841, 'test_context_slot_types_and_override_folding', 'context-slot internals'), (1910, 'emit_and_link_optimization_fixture', 'helper failure branch only'), (1917, 'emit_and_link_optimization_fixture', 'helper failure branch only'), (2041, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2053, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2056, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2058, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2062, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2078, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2081, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2084, 'test_llvm_integer_range_proofs', 'range-proof instruction/trap mode'), (2135, 'test_llvm_selected_aggregate_call', 'selected aggregate LLVM shape'), (2148, 'test_llvm_selected_aggregate_call', 'selected aggregate LLVM shape'), (2156, 'test_llvm_selected_aggregate_call', 'selected aggregate LLVM shape'), (2158, 'test_llvm_selected_aggregate_call', 'selected aggregate LLVM shape'), (2235, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2247, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2250, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2255, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2263, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2265, 'test_llvm_context_loop_hoisting', 'context lookup hoisting LLVM shape'), (2275, 'test_target_abi_descriptor', 'TargetAbiDescriptor fields/fingerprint'), (2276, 'test_target_abi_descriptor', 'TargetAbiDescriptor fields/fingerprint'), (2277, 'test_target_abi_descriptor', 'TargetAbiDescriptor fields/fingerprint'), (2279, 'test_target_abi_descriptor', 'TargetAbiDescriptor fields/fingerprint'), (2327, 'test_kir_backend_c_abi', 'KIR C ABI compile/object/execution'), (2328, 'test_kir_backend_c_abi', 'KIR C ABI compile/object/execution'), (2330, 'test_kir_backend_c_abi', 'KIR C ABI compile/object/execution'), (2344, 'run_kir_v2', 'KIR runner helper'), (2350, 'run_kir_v2', 'KIR runner helper'), (2354, 'run_kir_v2', 'KIR runner helper'), (2355, 'run_kir_v2', 'KIR runner helper'), (2539, 'test_capturing_spawn', 'successful spawned-closure fixture output'), (2572, 'test_capturing_spawn', 'two missing E0707 borrowed-capture sites'), (2577, 'test_capturing_spawn', 'two missing E0707 borrowed-capture sites'), (2654, 'test_generic_channels', 'boxed large/String/ref channel branches'), (2658, 'test_generic_channels', 'boxed large/String/ref channel branches'), (2665, 'test_generic_channels', 'boxed large/String/ref channel branches'), (2729, 'test_generic_channels', 'boxed large/String/ref channel branches'), (2965, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2967, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2971, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2973, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2978, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2987, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (2993, 'test_dynamic_trait_metadata', 'imported dynamic-contract validation internals'), (3108, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3116, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3117, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3118, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3119, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3125, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3130, 'test_wave1_trait_completeness', 'merged-package trait coherence internals'), (3170, 'test_wave1_generic_trait_heads', 'generic overlap diagnostics beyond the generated pair case'), (3177, 'test_wave1_generic_trait_heads', 'nested Box[Option[T]]/Box[Option[i64]] overlap'), (3184, 'test_wave1_generic_trait_heads', 'missing generic trait method diagnostics'), (3186, 'test_wave1_generic_trait_heads', 'generic trait method signature helper'), (3215, 'test_wave1_generic_trait_heads', 'associated-type generic trait runtime (E0101)'), (3418, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3420, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3425, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3427, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3428, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3429, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3430, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3431, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3432, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3434, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3437, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3452, 'test_modal_activations', 'missing hardening sites/fixture runtime'), (3457, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3458, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3459, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3460, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3461, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3462, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3463, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3464, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3465, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3466, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3467, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3468, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3469, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3470, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3471, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3474, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3480, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3493, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3499, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3504, 'test_modal_reference_storage', 'E0903/E0916 site matrix'), (3507, 'test_modal_reference_storage', 'E0902 viewpoints fixture'), (3514, 'test_modal_reference_storage', 'E0902 projections fixture'), (3520, 'test_modal_reference_storage', 'frozen_view hardening fixture'), (3521, 'test_modal_reference_storage', 'outer_view hardening fixture'), (3522, 'test_modal_reference_storage', 'index_store hardening fixture'), (3547, 'test_modal_reference_storage', 'managed reference runtime transfer output'), (3559, 'test_nested_mutable_projections', 'projection write-back runtime'), (3562, 'test_nested_mutable_projections', 'projection write-back runtime'), (3568, 'test_nested_mutable_projections', 'projection write-back runtime'), (3586, 'test_nested_mutable_projections', 'projection write-back runtime'), (3627, 'test_p1_cleanup', 'canceled fixture stdout'), (3632, 'test_p1_cleanup', 'canceled fixture stdout'), (3638, 'test_p1_cleanup', 'canceled fixture stdout'), (3649, 'test_p1_cleanup', 'canceled fixture stdout'), (3658, 'test_p1_cleanup', 'canceled fixture stdout'), (3640, 'test_p1_cleanup', 'E0910 using-double-use diagnostic variant'), (3674, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3676, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3677, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3681, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3703, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3704, 'test_p1_definition_bounds', 'multi-site E0913 matrix'), (3717, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3719, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3720, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3721, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3726, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3728, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3734, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3745, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3753, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3758, 'test_p1_isolation', 'missing E0911 sites/E0910 substitution'), (3773, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3776, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3777, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3778, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3779, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3780, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3784, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3789, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3792, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3796, 'test_p1_effect_forwarding', 'effects_of metadata/remaining sites'), (3808, 'test_typed_error_manager', 'typed error runtime/evidence internals'), (3823, 'test_typed_error_manager', 'typed error runtime/evidence internals'), (3827, 'test_typed_error_manager', 'typed error runtime/evidence internals'), (3835, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3838, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3842, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3846, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3854, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3859, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3863, 'test_p1_field_reflection', 'reflection runtime/private witness'), (3914, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (3918, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (3923, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (3925, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (3930, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (3936, 'test_p1_stack_evidence', 'stack-evidence LLVM frame shape'), (4008, 'test_wave1_placement_and_context', 'placement/context runtime'), (4660, 'test_kir_deserialization_errors', 'no equivalent public observation'), (4661, 'test_kir_deserialization_errors', 'no equivalent public observation')]
+    COVERED = {'test_formatter_cli_exit_codes': 4, 'test_sema_rejects_unhandled_result_and_immutable_assign': 3, 'test_sema_rejects_move_pure_and_trait_bounds': 4, 'test_sema_enum_alias_match_exhaustiveness': 1, 'test_stage0_ptr_intrinsics_require_unsafe': 2, 'test_hello_world_llvm': 2, 'test_order_demo_llvm': 3, 'test_full_features_demo_llvm': 3, 'test_multifile_arena_app_llvm': 4, 'test_issue20_manifest_and_default_dag': 8, 'test_tail_call_after_expression_cleanup': 1, 'test_explicit_aggregate_layout': 1, 'test_stage0_template_execution': 8, 'test_structural_patterns': 3, 'test_issue7_comptime_and_annotations': 8, 'test_annotation_codegen': 3, 'test_annotation_recipes': 4, 'test_annotation_governance': 1, 'test_llvm_optimization_levels': 7, 'test_llvm_constant_arrays': 5, 'test_restricted_const_generics': 16, 'test_dynamic_trait_contract': 11, 'test_wave1_metadata': 13, 'test_wave1_value_and_ownership_runtime': 1, 'test_wave1_placement_and_context_errors': 10, 'test_phase0_cli': 5, 'test_annotation_bmeta': 1, 'test_native_select': 8, 'test_dyn_trait_vtable_dispatch': 2, 'test_ffi_extern_c_and_unsafe': 4, 'test_keelc_test_runner': 1, 'test_wave1_trait_completeness': 1, 'test_wave1_effect_contracts': 15, 'test_wave1_ownership_errors': 25, 'test_typed_error_manager': 1}
+    HELPER_OWNERS = {'check_bench_envelope', 'compile_and_run_keel', 'emit_and_link_optimization_fixture', 'run_kir_v2'}
+
+    def test_gap_register_is_source_anchored_and_complete(self) -> None:
+        source = read(ROOT / 'tests' / 'test_pipeline.cpp')
+        functions = set(re.findall('^void (test_[A-Za-z0-9_]+)\\(', source, re.MULTILINE))
+        self.assertEqual(len(functions), 84)
+        self.assertLessEqual(set(self.FUNCTION_GAPS) | set(self.COVERED), functions)
+        self.assertLessEqual(set(self.FUNCTION_GAPS), functions)
+        for name, checks in self.FUNCTION_GAPS.items():
+            self.assertRegex(source, f'void {name}\\(')
+            self.assertTrue(checks, name)
+        owners = functions | self.HELPER_OWNERS
+        self.assertEqual(len(self.ASSERTION_GAPS), 291)
+        self.assertEqual(len({line for line, _, _ in self.ASSERTION_GAPS}), 291)
+        for line, owner, why in self.ASSERTION_GAPS:
+            self.assertTrue(1 <= line <= len(source.splitlines()), line)
+            self.assertIn(owner, owners)
+            self.assertIn(self.assertion_kind(source.splitlines()[line - 1]), {'check', 'expect'}, (line, owner))
+            self.assertTrue(why)
+        sites = self.assertion_sites(source)
+        gaps = {line for line, _, _ in self.ASSERTION_GAPS}
+        unclassified = {line for line, owner in sites.items() if line not in gaps and owner not in self.COVERED and (owner not in self.HELPER_OWNERS)}
+        self.assertFalse(unclassified, sorted(unclassified))
+        self.assertEqual(len(gaps - set(sites)), 0)
+        self.assertLessEqual(set(self.COVERED), functions)
+        self.assertLessEqual(set(self.COVERED), set(sites.values()))
+
+    @staticmethod
+    def assertion_kind(line: str) -> str | None:
+        if re.match('^\\s*(?:void|fn)\\s+check\\(', line):
+            return None
+        if re.search('(?<![.>])\\bcheck\\(', line):
+            return 'check'
+        if re.search('\\bexpect_[A-Za-z0-9_]+\\(', line):
+            return 'expect'
+        return None
+
+    @classmethod
+    def assertion_sites(cls, source: str) -> dict[int, str]:
+        lines = source.splitlines()
+        starts = (('check_bench_envelope', re.compile('^void check_bench_envelope\\(')), ('compile_and_run_keel', re.compile('^std::string compile_and_run_keel\\(')), ('emit_and_link_optimization_fixture', re.compile('^std::string emit_and_link_optimization_fixture\\(')), ('run_kir_v2', re.compile('^void run_kir_v2\\(')))
+        boundaries = []
+        for index, line in enumerate(lines, 1):
+            match = re.match('^void (test_[A-Za-z0-9_]+)\\(', line)
+            if match:
+                boundaries.append((index, match.group(1)))
+            for name, pattern in starts:
+                if pattern.match(line):
+                    boundaries.append((index, name))
+        boundaries.sort()
+        owners = {}
+        for position, (start, name) in enumerate(boundaries):
+            end = boundaries[position + 1][0] if position + 1 < len(boundaries) else len(lines) + 1
+            for line_number in range(start, end):
+                owners[line_number] = name
+        return {line_number: owners[line_number] for line_number, line in enumerate(lines, 1) if line_number in owners and cls.assertion_kind(line) is not None}
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
