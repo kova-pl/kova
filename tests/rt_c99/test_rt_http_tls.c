@@ -36,8 +36,9 @@
  * - test_timeout, test_keep_alive_idle_timeout and the trusted TLS server
  *   share expect_timeout. test_drain_deadline and
  *   test_managed_wait_readable_shutdown retain shutdown checks in order.
- * - Scratch and issue_certs map to create_scratch and issue_certs, with
- *   the same ephemeral CA pair and localhost certificate extensions.
+ * - Scratch, shell_path and issue_certs map to create_scratch,
+ *   append_openssl_path and issue_certs. OpenSSL runs from the launch directory
+ *   with quoted scratch paths, the same CA pair and localhost extensions.
  * - test_https -> serve_https and test_https, with the trusted, wrong CA
  *   and wrong hostname calls in main. test_idle_https_shutdown ->
  *   serve_managed_https and test_idle_https_shutdown, including clean EOF
@@ -671,34 +672,56 @@ static void create_scratch(void) {
     require(atexit(cleanup_scratch) == 0, "register TLS scratch cleanup");
 }
 
-static void run_openssl(const char* cli, const char* args) {
-    /* The filenames in args are fixed. Quote the only variable path once. */
-    char command[4 * PATH_CAPACITY + 512];
-    char* end = command;
-#ifdef _WIN32
-    const int prefix = snprintf(command, sizeof(command), "cd /d \"%s\"", scratch_dir);
-    require(prefix >= 0 && (size_t)prefix < sizeof(command), "format TLS scratch path for OpenSSL");
+static char* append_openssl_path(char* end, size_t remaining, const char* option, const char* path) {
+    const int prefix = snprintf(end, remaining, " %s ", option);
+    require(prefix >= 0 && (size_t)prefix < remaining, "format OpenSSL path argument");
+    require(remaining - (size_t)prefix >= 4 * strlen(path) + 3, "quote OpenSSL path argument");
     end += prefix;
+#ifdef _WIN32
+    const char quote = '"';
 #else
-    memcpy(end, "cd '", 4);
-    end += 4;
-    for (const char* byte = scratch_dir; *byte; ++byte) {
+    const char quote = '\'';
+#endif
+    *end++ = quote;
+    for (const char* byte = path; *byte; ++byte) {
+#ifndef _WIN32
         if (*byte == '\'') {
             memcpy(end, "'\\''", 4);
             end += 4;
-        } else {
-            *end++ = *byte;
+            continue;
         }
-    }
-    *end++ = '\'';
 #endif
-    const size_t remaining = sizeof(command) - (size_t)(end - command);
-    const int length = snprintf(end, remaining, " && %s %s >> openssl.log 2>&1", cli, args);
-    require(length >= 0 && (size_t)length < remaining, "format OpenSSL command");
-    if (system(command) == 0) return;
+        *end++ = *byte;
+    }
+    *end++ = quote;
+    *end = '\0';
+    return end;
+}
+
+typedef struct {
+    const char* option;
+    const char* name;
+} openssl_file_t;
+
+static void run_openssl(const char* cli, const char* args, const openssl_file_t* files) {
+    /* Signing uses five file arguments, plus the log redirection. */
+    char command[6 * (4 * PATH_CAPACITY + 2) + 512];
+    const int prefix = snprintf(command, sizeof(command), "%s %s", cli, args);
+    require(prefix >= 0 && (size_t)prefix < sizeof(command), "format OpenSSL command");
+    char* end = command + prefix;
+    const char* limit = command + sizeof(command);
 
     char path[PATH_CAPACITY];
+    for (; files->name; ++files) {
+        scratch_path(path, sizeof(path), files->name);
+        end = append_openssl_path(end, (size_t)(limit - end), files->option, path);
+    }
     scratch_path(path, sizeof(path), "openssl.log");
+    end = append_openssl_path(end, (size_t)(limit - end), ">>", path);
+    require((size_t)(limit - end) >= sizeof(" 2>&1"), "format OpenSSL log redirection");
+    memcpy(end, " 2>&1", sizeof(" 2>&1"));
+    if (system(command) == 0) return;
+
     FILE* log = fopen(path, "r");
     if (log) {
         char line[512];
@@ -732,12 +755,17 @@ static void issue_certs(certs_t* certs) {
     require(wrote != EOF && closed == 0, "write test server extensions");
 
     run_openssl(cli, "req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=KeelHTTP "
-                     "-addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.pem");
+                     "-addext basicConstraints=critical,CA:TRUE",
+                (const openssl_file_t[]){{"-keyout", "ca.key"}, {"-out", "ca.pem"}, {0}});
     run_openssl(cli, "req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=KeelOther "
-                     "-addext basicConstraints=critical,CA:TRUE -keyout other.key -out other.pem");
-    run_openssl(cli, "req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr");
-    run_openssl(cli, "x509 -req -set_serial 1 -days 1 -in server.csr -CA ca.pem "
-                     "-CAkey ca.key -extfile server.ext -out server.pem");
+                     "-addext basicConstraints=critical,CA:TRUE",
+                (const openssl_file_t[]){{"-keyout", "other.key"}, {"-out", "other.pem"}, {0}});
+    run_openssl(cli, "req -new -newkey rsa:2048 -nodes -subj /CN=localhost",
+                (const openssl_file_t[]){{"-keyout", "server.key"}, {"-out", "server.csr"}, {0}});
+    run_openssl(cli, "x509 -req -set_serial 1 -days 1",
+                (const openssl_file_t[]){{"-in", "server.csr"}, {"-CA", "ca.pem"},
+                                         {"-CAkey", "ca.key"}, {"-extfile", "server.ext"},
+                                         {"-out", "server.pem"}, {0}});
     scratch_path(certs->ca, sizeof(certs->ca), "ca.pem");
     scratch_path(certs->other, sizeof(certs->other), "other.pem");
     scratch_path(certs->cert, sizeof(certs->cert), "server.pem");
