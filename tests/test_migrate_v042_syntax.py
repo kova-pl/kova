@@ -46,19 +46,47 @@ class MigrationTests(unittest.TestCase):
                      'let Some(value): i64 = maybe else { return -1 }\n')
         self.rewrite('let mut value = maybe orelse { break }\n',
                      'let Some(mut value) = maybe else { break }\n')
+    def test_typed_mutable_orelse_preserves_annotation_and_trivia(self):
         self.rewrite('let mut value: i64 = maybe orelse { return -1 }\n',
-                     'let Some(mut value): i64 = maybe else { return -1 }\n')
-        self.rewrite('let /* bind */ mut /* gap */ value /* type */: i64 /* eq */ = '
-                     '/* init */ maybe orelse { /* fallback */ return -1 }\n',
-                     'let /* bind */ Some(mut /* gap */ value) /* type */: i64 /* eq */ = '
-                     '/* init */ maybe else { /* fallback */ return -1 }\n')
+                     'let Some(orelse_payload_1) = maybe else { return -1 }\n'
+                     'let mut value: i64 = orelse_payload_1\n')
+        self.rewrite('    let /* bind */ mut /* gap */ value /* type */: i64 /* eq */ = '
+                     '/* init */ maybe orelse { /* fallback */ return -1 }\r\n',
+                     '    let /* bind */ Some(orelse_payload_1) /* eq */ = '
+                     '/* init */ maybe else { /* fallback */ return -1 }\r\n'
+                     '    let mut /* gap */ value /* type */: i64 = orelse_payload_1\r\n')
+    def test_typed_mutable_orelse_uses_fresh_payload_names(self):
+        self.rewrite('let orelse_payload_1 = 0\n'
+                     'let mut value: i64 = maybe orelse { return -1 }; '
+                     'let mut other: i64 = maybe orelse { return -1 }; use(value, other)\n',
+                     'let orelse_payload_1 = 0\n'
+                     'let Some(orelse_payload_2) = maybe else { return -1 }; '
+                     'let mut value: i64 = orelse_payload_2; '
+                     'let Some(orelse_payload_3) = maybe else { return -1 }; '
+                     'let mut other: i64 = orelse_payload_3; use(value, other)\n')
+    def test_typed_mutable_orelse_passes_stage1_check(self):
+        compiler = os.environ.get('KEELC')
+        if not compiler:
+            self.skipTest('set KEELC to run the Stage 1 check')
+        source = ('fn f(value: i64) -> i64 {\n'
+                  '    let mut checked: i64 = value.checked_add(1) orelse { return -1 }\n'
+                  '    let mut _: i64 = value.checked_add(2) orelse { return -2 }; checked += 2\n'
+                  '    return checked\n}\n')
+        output, issues = MIGRATION.migrate(source)
+        self.assertTrue(all(issue.status == 'rewrite' for issue in issues), issues)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'typed_guard.keel'
+            path.write_text(output)
+            result = subprocess.run([compiler, 'check', path], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     def test_mutable_discard_orelse_is_idempotent(self):
         self.rewrite('let mut _ = maybe orelse { return -1 }\n',
                      'let Some(_) = maybe else { return -1 }\n')
         self.rewrite('let /* bind */ mut /* gap */\n_ /* type */: i64 = '
                      'maybe orelse { return -1 }\n',
-                     'let /* bind */ Some( /* gap */\n_) /* type */: i64 = '
-                     'maybe else { return -1 }\n')
+                     'let /* bind */ Some(orelse_payload_1) = maybe else { return -1 }\n'
+                     'let mut /* gap */\n_ /* type */: i64 = orelse_payload_1\n')
         self.rewrite('let mut _value = maybe orelse { return -1 }\n',
                      'let Some(mut _value) = maybe else { return -1 }\n')
     def test_guard_failure_block_rewrites_independently(self):

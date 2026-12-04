@@ -409,6 +409,7 @@ class Migration:
         for index, token in enumerate(self.tokens):
             if token.kind == 'ident':
                 self.identifiers.setdefault(token.text, []).append(index)
+        self.guard_payload_index = 0
         self.import_aliases = self._import_aliases()
         self.issues = []
         self.edits = []
@@ -1050,7 +1051,7 @@ class Migration:
             self.note(issue_for('option_fallback', 'ambiguous', self.tokens[index],
                                 'early-exit `orelse` needs a refutable `Some`/`Ok` binding'))
             return False
-        pattern, annotation = binding
+        pattern, typed_binding = binding
         let_token = self.tokens[let_index]
         equals = self.tokens[eq_index]
         prefix = self.source[let_token.start:lhs[0].start]
@@ -1061,11 +1062,19 @@ class Migration:
         if gap and all(ch in ' \t' for ch in gap):
             gap = ' '
         self.edit(let_token.start, self.tokens[eq_index + 1].start,
-                  prefix + pattern + annotation + before_equals + '=' + gap)
+                  prefix + pattern + before_equals + '=' + gap)
         self.edit(self.tokens[index].start, self.tokens[index].end, 'else')
+        replacement = prefix + pattern + ' = ... else { ... }'
+        if typed_binding:
+            end = self.tokens[close]
+            if following is not None and not self._line_between(end, following):
+                separator = '; '
+            else:
+                separator = _line_break(self.source, end.end) + _line_indent(self.source, let_token.start)
+            self.edit(end.end, end.end, separator + typed_binding)
+            replacement += separator + typed_binding
         self.note(issue_for('option_fallback', 'rewrite', self.tokens[index],
-                            'early-exit `orelse` becomes a let-else guard',
-                            prefix + pattern + annotation + ' = ... else { ... }'))
+                            'early-exit `orelse` becomes a let-else guard', replacement))
         return True
     def _same_initializer(self, start, stop):
         boundary = self.depths[start]
@@ -1101,12 +1110,21 @@ class Migration:
             if len(lhs) >= 3:
                 annotation = self.source[lhs[0].end:lhs[-1].end]
             binding = self.source[first.start:lhs[0].end]
+            if mutable and annotation:
+                # The annotation belongs on a plain let after the guard.
+                # Check the source text because template holes are opaque to lex().
+                while True:
+                    self.guard_payload_index += 1
+                    payload = 'orelse_payload_{}'.format(self.guard_payload_index)
+                    if payload not in self.source:
+                        break
+                return 'Some({})'.format(payload), 'let {}{} = {}'.format(binding, annotation, payload)
             if mutable and lhs[0].text == '_':
                 gap = self.source[first.end:lhs[0].start]
                 if gap and all(ch in ' \t' for ch in gap):
                     gap = ''
                 binding = gap + self.source[lhs[0].start:lhs[0].end]
-            return 'Some({})'.format(binding), annotation
+            return 'Some({}){}'.format(binding, annotation), ''
         if not mutable and lhs[0].kind == 'ident' and lhs[0].text in ('Some', 'Ok'):
             return text, ''
         return None
