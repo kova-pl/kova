@@ -1,0 +1,120 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "N-07",
+  "experiment_revision": 1,
+  "issue_id": "KOV-363",
+  "design_doc_ref": "https://linear.app/jihuayu/document/02原生-debug-后端abi-与函数级增量设计-81af5b804b79",
+  "phase": "confirm",
+  "question": "在 512 函数带完整调试符号的 CLI 增量构建中，分阶段评估完整链接（A: ld.bfd + 内联 DWARF）、现有快链（B: ld.gold + Split DWARF .dwo）、预留段空隙原地 pwrite 免链接器 ELF64 增量补丁（C: 槽内直覆写 + 段尾 Slop 池 JMP rel32 扩容）以及运行时 UDS 热装载器（D），C 能否在零调试退化与崩溃安全前提下突破系统链接器重写整文件的物理瓶颈？",
+  "falsifiable_hypothesis": "C_inplace_elf_pwrite_split_dwarf 在槽内覆写与体积增长跳入段尾 Slop 池两类场景中均产出合法可运行 ELF64 二进制并保持 llvm-dwarfdump Split DWARF (.dwo) 完整有效，prepare 阶段越界/超容 100% 无损拒绝；相对 A 与 B 链接耗时下降 >= 95%，写入字节下降 >= 99%。",
+  "default_candidate": {
+    "id": "A_full_link_inline_dwarf_bfd",
+    "summary": "平台传统完整链接（ld.bfd + 全量内联 DWARF 合并重写可执行文件）"
+  },
+  "alternatives": [
+    {
+      "id": "B_fast_link_split_dwarf_gold",
+      "summary": "快速系统链接器（ld.gold）+ 原生 Split DWARF (.dwo 调试信息零搬运)"
+    },
+    {
+      "id": "C_inplace_elf_pwrite_split_dwarf",
+      "summary": "预留 0xCC 函数槽位 + 段尾 Slop 池 JMP rel32 原地 pwrite 免链接器 ELF64 增量补丁 + Split DWARF"
+    },
+    {
+      "id": "D_uds_jitlink_runtime_loader",
+      "summary": "运行中长驻进程 AF_UNIX UDS 热补丁装载（独立运行时消费类别，不替代磁盘可执行文件交付）"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_full_link_inline_dwarf_bfd, B_fast_link_split_dwarf_gold, C_inplace_elf_pwrite_split_dwarf, D_uds_jitlink_runtime_loader}",
+    "workload_id in {N07-cli-inc-512fn-inslot-edit, N07-cli-inc-512fn-grown-fn-slop}"
+  ],
+  "controlled_variables": [
+    "Identical 16-package / 512-function x86_64 ELF64 program with full local variable & subprogram DWARF info preserved via .dwo"
+  ],
+  "prototype_scope": "C11 two-phase (prepare/publish) ELF64 in-place pwrite binary patcher, JMP rel32 tail-slop trampoline, llvm-dwarfdump Split DWARF verifier, and 4-consumer benchmark under research/n07_inplace_elf_patch_split_dwarf/.",
+  "explicit_exclusions": [
+    "Consumer A/B/C (disk AOT executable) and D (live process loader) are adjudicated independently per N-07 contract."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "inplace_elf64_pwrite",
+    "tail_slop_jmp_rel32",
+    "split_dwarf_dwo_zero_copy",
+    "prepare_publish_rollback"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 512,
+    "common_supported_cases": 512,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-02",
+    "ET-11"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.2",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "cold_process_warm_artifacts"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 128,
+    "max_variant_count": 4,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "Monotonic link/patch completion wall_ms",
+    "os_write_bytes": "Actual bytes written to update executable artifact on disk"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204963,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "Patched ELF64 executable runs natively and returns exact expected exit codes (42 -> 77 -> 113)",
+    "Prepare-phase failure (slop exhaustion or >2GiB rel32 overflow) leaves existing binary SHA-256 untouched",
+    "llvm-dwarfdump validates DW_TAG_skeleton_unit in executable and DW_TAG_subprogram in .dwo sidecar"
+  ],
+  "preregistered_thresholds": {
+    "link_critical_path_improvement_min_pct": 20.0,
+    "cold_link_degradation_max_pct": 10.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_FS_LOCK",
+      "description": "ETXTBSY or transient filesystem lock"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B (Split DWARF + fast linker) for cold/topological rebuilds and C (in-place pwrite) for dev incremental builds, falling back to B automatically when tail-slop fills"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/N-07/"
+}
