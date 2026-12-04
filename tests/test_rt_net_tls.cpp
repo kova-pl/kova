@@ -389,6 +389,10 @@ struct Certificates {
     std::string other_ca;
     std::string leaf;
     std::string key;
+    std::string client_chain;
+    std::string client_key;
+    std::string untrusted_client;
+    std::string untrusted_key;
 };
 
 Certificates create_certificates(const fs::path& directory, const fs::path& log, const std::string& openssl) {
@@ -399,14 +403,22 @@ Certificates create_certificates(const fs::path& directory, const fs::path& log,
     const auto other_ca_key = (directory / "other-ca-key.pem").string();
     const auto leaf = (directory / "localhost.pem").string();
     const auto key = (directory / "localhost-key.pem").string();
-    const auto csr = (directory / "localhost.csr").string();
+    const auto issuer = (directory / "client-issuer.pem").string();
+    const auto issuer_key = (directory / "client-issuer-key.pem").string();
+    const auto client = (directory / "client.pem").string();
+    const auto client_key = (directory / "client-key.pem").string();
+    const auto client_chain = (directory / "client-chain.pem").string();
+    const auto untrusted = (directory / "untrusted-client.pem").string();
+    const auto untrusted_key = (directory / "untrusted-client-key.pem").string();
     std::ofstream script(conf);
     script << "[req]\ndistinguished_name=dn\n[dn]\n[ca]\n"
               "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
               "subjectKeyIdentifier=hash\n"
               "[server]\nbasicConstraints=critical,CA:FALSE\n"
               "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
-              "subjectAltName=DNS:localhost,IP:127.0.0.1\n";
+              "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+              "[client]\nbasicConstraints=critical,CA:FALSE\n"
+              "keyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n";
     script.close();
     require(script.good(), "write OpenSSL config");
     const auto make_ca = [&](const std::string& cert, const std::string& private_key, const char* subject) {
@@ -416,13 +428,30 @@ Certificates create_certificates(const fs::path& directory, const fs::path& log,
     };
     make_ca(ca, ca_key, "/CN=Keel Test CA");
     make_ca(other_ca, other_ca_key, "/CN=Keel Other CA");
-    require(openssl_call(openssl, log, {"req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
-                                       "-config", conf, "-subj", "/CN=localhost", "-keyout", key, "-out", csr}),
-            "create leaf CSR");
-    require(openssl_call(openssl, log, {"x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
-                                       "-set_serial", "2", "-days", "1", "-sha256", "-extfile", conf,
-                                       "-extensions", "server", "-out", leaf}), "sign leaf certificate");
-    return {ca, other_ca, leaf, key};
+    const auto make_signed = [&](const std::string& cert, const std::string& private_key,
+                                 const char* subject, const char* extensions, const char* serial,
+                                 const std::string& signing_ca, const std::string& signing_key) {
+        const auto csr = cert + ".csr";
+        require(openssl_call(openssl, log, {"req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                                           "-config", conf, "-subj", subject, "-keyout", private_key,
+                                           "-out", csr}), "generate test CSR");
+        require(openssl_call(openssl, log, {"x509", "-req", "-in", csr, "-CA", signing_ca,
+                                           "-CAkey", signing_key, "-set_serial", serial, "-days", "1",
+                                           "-sha256", "-extfile", conf, "-extensions", extensions,
+                                           "-out", cert}), "sign test certificate");
+    };
+    make_signed(leaf, key, "/CN=localhost", "server", "2", ca, ca_key);
+    make_signed(issuer, issuer_key, "/CN=Keel Client Issuer", "ca", "3", ca, ca_key);
+    make_signed(client, client_key, "/CN=keel-client", "client", "2", issuer, issuer_key);
+    make_signed(untrusted, untrusted_key, "/CN=keel-untrusted", "client", "2", other_ca, other_ca_key);
+
+    std::ifstream client_pem(client, std::ios::binary);
+    std::ifstream issuer_pem(issuer, std::ios::binary);
+    std::ofstream chain_pem(client_chain, std::ios::binary);
+    chain_pem << client_pem.rdbuf() << issuer_pem.rdbuf();
+    chain_pem.close();
+    require(chain_pem.good(), "write leaf-first client certificate chain");
+    return {ca, other_ca, leaf, key, client_chain, client_key, untrusted, untrusted_key};
 }
 
 void write_tls(int64_t stream, std::string_view bytes, uint64_t until) {
@@ -461,6 +490,8 @@ void test_tls_case(const Certificates& certs, const char* host, const char* ca_f
                 return;
             }
             TlsConnection stream(result, peer);
+            require(keel_tls_peer_cn(stream.handle, nullptr, 0) == KEEL_TLS_VERIFICATION_FAILED,
+                    "legacy server has no verified client identity");
             require(read_tls(stream.handle, transfer.size(), until) == transfer, "server binary TLS payload");
             write_tls(stream.handle, transfer, until);
             require(stream.close(until) == KEEL_TLS_OK, "server close_notify");
@@ -488,6 +519,116 @@ void test_tls_case(const Certificates& certs, const char* host, const char* ca_f
     }
     server.join();
     if (server_failure) std::rethrow_exception(server_failure);
+}
+
+void require_peer_cn(int64_t handle, std::string_view expected) {
+    const auto length = static_cast<int64_t>(expected.size());
+    require(keel_tls_peer_cn(handle, nullptr, 0) == length, "query verified peer CN size");
+    std::string name(expected.size() + 1, '?');
+    require(keel_tls_peer_cn(handle, name.data(), length) == KEEL_TLS_BAD_CONFIG &&
+                name == std::string(name.size(), '?'), "undersized peer CN buffer remains untouched");
+    require(keel_tls_peer_cn(handle, name.data(), length + 1) == length &&
+                name.back() == '\0' && std::string_view(name.data(), expected.size()) == expected,
+            "copy the verified leaf CN with a NUL terminator");
+}
+
+void test_mtls_case(const Certificates& certs, const char* client_ca, const char* cert, const char* key,
+                    std::string_view expected_cn) {
+    Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+    const auto port = keel_net_local_port(listener.fd);
+    Socket client(keel_tcp_connect_addr("127.0.0.1", port));
+    const auto until = deadline();
+    std::exception_ptr server_failure;
+    std::jthread server([&] {
+        try {
+            Socket peer(keel_tcp_accept(listener.fd));
+            const auto result = keel_tls_accept_fd_ex(peer.fd, certs.leaf.c_str(), certs.key.c_str(),
+                                                      client_ca, KEEL_TLS_VERSION_1_3, until);
+            if (expected_cn.empty() && result <= 0) {
+                require(result == KEEL_TLS_VERIFICATION_FAILED, "server rejected client verification");
+                require(keel_net_local_port(peer.fd) == port, "failed mTLS leaves socket owned by caller");
+                return;
+            }
+            TlsConnection stream(result, peer);
+            require(!expected_cn.empty(), "server accepted an unauthorized client certificate");
+            require_peer_cn(stream.handle, expected_cn);
+            write_tls(stream.handle, "verified", until);
+            require(stream.close(until) == KEEL_TLS_OK, "mTLS server close_notify");
+        } catch (...) {
+            server_failure = std::current_exception();
+        }
+    });
+
+    const auto result = keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), cert, key,
+                                               KEEL_TLS_VERSION_1_3, until);
+    if (!expected_cn.empty()) {
+        TlsConnection stream(result, client);
+        require_peer_cn(stream.handle, "localhost");
+        require(read_tls(stream.handle, 8, until) == "verified", "data after mutual verification");
+    } else if (result > 0) {
+        // The TLS 1.3 client can finish locally before receiving the rejection alert.
+        TlsConnection stream(result, client);
+        char byte;
+        require(keel_tls_read(stream.handle, &byte, 1, until) == KEEL_TLS_IO_FAILED,
+                "client receives a TLS 1.3 rejection before any application data");
+    } else {
+        require(result == KEEL_TLS_HANDSHAKE_FAILED, "client observes the server's handshake rejection");
+    }
+    server.join();
+    if (server_failure) std::rethrow_exception(server_failure);
+}
+
+void test_mtls_bad_config(const Certificates& certs) {
+    Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+    const auto port = keel_net_local_port(listener.fd);
+    Socket client(keel_tcp_connect_addr("127.0.0.1", port));
+    Socket peer(keel_tcp_accept(listener.fd));
+    const auto until = deadline();
+    require(keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), certs.client_chain.c_str(),
+                                   nullptr, KEEL_TLS_VERSION_1_3, until) == KEEL_TLS_BAD_CONFIG,
+            "client config requires the certificate chain and key together");
+    require(keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), certs.client_chain.c_str(),
+                                   certs.untrusted_key.c_str(), KEEL_TLS_VERSION_1_3, until) == KEEL_TLS_BAD_CONFIG,
+            "reject mismatched client private key");
+    require(keel_tls_accept_fd_ex(peer.fd, certs.leaf.c_str(), certs.key.c_str(), "", KEEL_TLS_VERSION_1_3,
+                                  until) == KEEL_TLS_BAD_CONFIG, "require an explicit nonempty client trust path");
+    require(keel_tls_accept_fd_ex(peer.fd, certs.leaf.c_str(), certs.key.c_str(), nullptr, 0,
+                                  until) == KEEL_TLS_BAD_CONFIG, "reject invalid minimum TLS version");
+}
+
+void test_tls12_client(const Certificates& certs, const std::string& openssl, const fs::path& log,
+                       bool require_tls13) {
+    Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+    const auto address = "127.0.0.1:" + std::to_string(keel_net_local_port(listener.fd));
+    const auto until = deadline();
+    std::exception_ptr server_failure;
+    std::jthread server([&] {
+        try {
+            require(keel_reactor_wait_fd(keel_default_reactor(), static_cast<intptr_t>(listener.fd),
+                                         KEEL_REACTOR_READ, nullptr, until) == KEEL_IO_OK,
+                    "TLS 1.2 test client connects before the deadline");
+            Socket peer(keel_tcp_accept(listener.fd));
+            const auto result = require_tls13
+                ? keel_tls_accept_fd_ex(peer.fd, certs.leaf.c_str(), certs.key.c_str(), nullptr,
+                                        KEEL_TLS_VERSION_1_3, until)
+                : keel_tls_accept_fd(peer.fd, certs.leaf.c_str(), certs.key.c_str(), until);
+            if (require_tls13 && result <= 0) {
+                require(result == KEEL_TLS_HANDSHAKE_FAILED, "TLS 1.3 minimum rejects TLS 1.2 ClientHello");
+                return;
+            }
+            TlsConnection stream(result, peer);
+            require(!require_tls13, "a TLS 1.2-only client bypassed the explicit TLS 1.3 minimum");
+            write_tls(stream.handle, "legacy TLS 1.2\n", until);
+            require(stream.close(until) == KEEL_TLS_OK, "legacy server close_notify");
+        } catch (...) {
+            server_failure = std::current_exception();
+        }
+    });
+    const bool connected = openssl_call(openssl, log, {"s_client", "-connect", address, "-tls1_2", "-ign_eof",
+                                                        "-CAfile", certs.ca, "-verify_return_error"});
+    server.join();
+    if (server_failure) std::rethrow_exception(server_failure);
+    require(connected == !require_tls13, "TLS 1.2 client observes the selected protocol floor");
 }
 
 void test_tls_timeout(const Certificates& certs) {
@@ -531,6 +672,14 @@ void test_tls() {
     test_tls_case(certs, "localhost", nullptr, true);
     test_tls_case(certs, "localhost", certs.other_ca.c_str(), false);
     set_test_env("SSL_CERT_FILE", saved);
+    test_mtls_bad_config(certs);
+    test_mtls_case(certs, certs.ca.c_str(), certs.client_chain.c_str(), certs.client_key.c_str(), "keel-client");
+    test_mtls_case(certs, certs.ca.c_str(), nullptr, nullptr, {});
+    test_mtls_case(certs, certs.ca.c_str(), certs.untrusted_client.c_str(), certs.untrusted_key.c_str(), {});
+    test_mtls_case(certs, certs.other_ca.c_str(), certs.untrusted_client.c_str(), certs.untrusted_key.c_str(),
+                   "keel-untrusted");
+    test_tls12_client(certs, openssl, log, false);
+    test_tls12_client(certs, openssl, log, true);
     test_tls_timeout(certs);
 }
 

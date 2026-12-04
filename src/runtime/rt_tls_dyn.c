@@ -42,6 +42,9 @@ typedef struct ssl_st SSL;
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_method_st SSL_METHOD;
 typedef struct x509_st X509;
+typedef struct X509_name_st X509_NAME;
+typedef struct X509_name_entry_st X509_NAME_ENTRY;
+typedef struct asn1_string_st ASN1_STRING;
 typedef struct x509_store_st X509_STORE;
 typedef struct x509_store_ctx_st X509_STORE_CTX;
 typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
@@ -49,8 +52,8 @@ typedef struct bio_st BIO;
 typedef struct bio_method_st BIO_METHOD;
 
 enum {
-    TLS1_2_VERSION = 0x0303,
     SSL_VERIFY_PEER = 1,
+    SSL_VERIFY_FAIL_IF_NO_PEER_CERT = 2,
     SSL_ERROR_WANT_READ = 2,
     SSL_ERROR_WANT_WRITE = 3,
     SSL_ERROR_ZERO_RETURN = 6,
@@ -59,6 +62,10 @@ enum {
     SSL_CTRL_SET_TLSEXT_HOSTNAME = 55,
     SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
     SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
+    /* ERR_PACK(ERR_LIB_SSL, 0, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). */
+    SSL_MISSING_PEER_CERT_ERROR = (20 << 23) | 199,
+    X509_V_OK = 0,
+    NID_commonName = 13,
     X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 4,
     BIO_TYPE_SOURCE_SINK = 0x0400,
     BIO_CTRL_FLUSH = 11,
@@ -89,6 +96,7 @@ enum {
     X(long, SSL_ctrl, (SSL*, int, long, void*)) \
     X(X509_VERIFY_PARAM*, SSL_get0_param, (SSL*)) \
     X(long, SSL_get_verify_result, (const SSL*)) \
+    X(X509*, SSL_get0_peer_certificate, (const SSL*)) \
     X(int, SSL_connect, (SSL*)) \
     X(int, SSL_accept, (SSL*)) \
     X(int, SSL_read_ex, (SSL*, void*, size_t, size_t*)) \
@@ -99,6 +107,13 @@ enum {
 #define TLS_CRYPTO_SYMBOLS(X) \
     X(unsigned int, OPENSSL_version_major, (void)) \
     X(void, ERR_clear_error, (void)) \
+    X(unsigned long, ERR_peek_last_error, (void)) \
+    X(void, CRYPTO_free, (void*, const char*, int)) \
+    X(X509_NAME*, X509_get_subject_name, (const X509*)) \
+    X(int, X509_NAME_get_index_by_NID, (const X509_NAME*, int, int)) \
+    X(X509_NAME_ENTRY*, X509_NAME_get_entry, (const X509_NAME*, int)) \
+    X(ASN1_STRING*, X509_NAME_ENTRY_get_data, (const X509_NAME_ENTRY*)) \
+    X(int, ASN1_STRING_to_UTF8, (unsigned char**, const ASN1_STRING*)) \
     X(int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM*, const char*, size_t)) \
     X(int, X509_VERIFY_PARAM_set1_ip_asc, (X509_VERIFY_PARAM*, const char*)) \
     X(void, X509_VERIFY_PARAM_set_hostflags, (X509_VERIFY_PARAM*, unsigned int)) \
@@ -129,6 +144,7 @@ static struct {
 typedef struct {
     int64_t fd;
     SSL* ssl;
+    bool peer_verified;
     bool failed;
 } tls_stream_t;
 
@@ -401,7 +417,7 @@ static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
     return loaded;
 }
 
-static bool tls_peer(SSL* ssl, const char* hostname) {
+static bool tls_verify_hostname(SSL* ssl, const char* hostname) {
     unsigned char address[16];
     X509_VERIFY_PARAM* param = tls.SSL_get0_param(ssl);
     if (TLS_INET_PTON(AF_INET, hostname, address) == 1 || TLS_INET_PTON(AF_INET6, hostname, address) == 1) {
@@ -414,7 +430,7 @@ static bool tls_peer(SSL* ssl, const char* hostname) {
 
 static int tls_no_password(char* buffer, int size, int writing, void* userdata) {
     (void)buffer; (void)size; (void)writing; (void)userdata;
-    return 0; /* Server keys are unencrypted PEM; never prompt on a carrier. */
+    return 0; /* Keys are unencrypted PEM; never prompt on a carrier. */
 }
 
 static keel_tls_status_t tls_ready(uint64_t deadline) {
@@ -440,11 +456,17 @@ static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uin
     return KEEL_TLS_IO_FAILED;
 }
 
-static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* ca_or_key,
-                              uint64_t deadline, bool server) {
+static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_file,
+                             const char* cert_file, const char* key_file,
+                             int32_t minimum_version, uint64_t deadline, bool server) {
     keel_tls_status_t status = keel_tls_backend_status();
     if (status != KEEL_TLS_OK) return status;
-    if (fd < 0 || !name_or_cert || !name_or_cert[0] || (server && (!ca_or_key || !ca_or_key[0]))) {
+    bool has_cert = cert_file && cert_file[0];
+    bool has_key = key_file && key_file[0];
+    bool verify_peer = !server || ca_file != NULL;
+    if (fd < 0 || has_cert != has_key ||
+        (server ? (!has_cert || (ca_file && !ca_file[0])) : (!hostname || !hostname[0])) ||
+        (minimum_version != KEEL_TLS_VERSION_1_2 && minimum_version != KEEL_TLS_VERSION_1_3)) {
         return KEEL_TLS_BAD_CONFIG;
     }
     status = tls_ready(deadline);
@@ -457,19 +479,21 @@ static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* c
     tls.ERR_clear_error();
     SSL_CTX* ctx = tls.SSL_CTX_new(server ? tls.TLS_server_method() : tls.TLS_client_method());
     status = KEEL_TLS_BAD_CONFIG;
-    if (!ctx || tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL) != 1) goto fail;
+    if (!ctx || tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, minimum_version, NULL) != 1) goto fail;
     tls.SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE, NULL);
-    if (server) {
+    if (has_cert) {
         tls.SSL_CTX_set_default_passwd_cb(ctx, tls_no_password);
-        if (tls.SSL_CTX_use_certificate_chain_file(ctx, name_or_cert) != 1 ||
-            tls.SSL_CTX_use_PrivateKey_file(ctx, ca_or_key, SSL_FILETYPE_PEM) != 1 ||
+        if (tls.SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1 ||
+            tls.SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1 ||
             tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
-    } else {
-        if (!tls_trust(ctx, ca_or_key)) goto fail;
-        tls.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    }
+    if (verify_peer) {
+        if (!tls_trust(ctx, ca_file)) goto fail;
+        int mode = SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
+        tls.SSL_CTX_set_verify(ctx, mode, NULL);
     }
     stream->ssl = tls.SSL_new(ctx);
-    if (!stream->ssl || (!server && !tls_peer(stream->ssl, name_or_cert))) goto fail;
+    if (!stream->ssl || (!server && !tls_verify_hostname(stream->ssl, hostname))) goto fail;
     BIO* bio = tls.BIO_new(tls.socket_method);
     if (!bio) goto fail;
     tls.BIO_set_data(bio, stream);
@@ -482,11 +506,18 @@ static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* c
         tls.ERR_clear_error();
         int result = server ? tls.SSL_accept(stream->ssl) : tls.SSL_connect(stream->ssl);
         if (result == 1) {
+            if (verify_peer && (!tls.SSL_get0_peer_certificate(stream->ssl) ||
+                                tls.SSL_get_verify_result(stream->ssl) != X509_V_OK)) {
+                status = KEEL_TLS_VERIFICATION_FAILED;
+                break;
+            }
+            stream->peer_verified = verify_peer;
             tls.SSL_CTX_free(ctx);
             return (int64_t)(intptr_t)stream;
         }
         int error = tls.SSL_get_error(stream->ssl, result);
-        if (!server && tls.SSL_get_verify_result(stream->ssl) != 0) {
+        if (verify_peer && (tls.SSL_get_verify_result(stream->ssl) != X509_V_OK ||
+                            (server && tls.ERR_peek_last_error() == SSL_MISSING_PEER_CERT_ERROR))) {
             status = KEEL_TLS_VERIFICATION_FAILED;
             break;
         }
@@ -506,11 +537,59 @@ fail:
 }
 
 int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_file, uint64_t deadline_ns) {
-    return tls_handshake(fd, hostname, ca_file, deadline_ns, false);
+    return keel_tls_connect_fd_ex(fd, hostname, ca_file, NULL, NULL, KEEL_TLS_VERSION_1_2, deadline_ns);
 }
 
 int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_file, uint64_t deadline_ns) {
-    return tls_handshake(fd, cert_file, key_file, deadline_ns, true);
+    return keel_tls_accept_fd_ex(fd, cert_file, key_file, NULL, KEEL_TLS_VERSION_1_2, deadline_ns);
+}
+
+int64_t keel_tls_connect_fd_ex(int64_t fd, const char* hostname, const char* ca_file,
+                               const char* cert_file, const char* key_file,
+                               int32_t minimum_version, uint64_t deadline_ns) {
+    return tls_handshake(fd, hostname, ca_file, cert_file, key_file, minimum_version, deadline_ns, false);
+}
+
+int64_t keel_tls_accept_fd_ex(int64_t fd, const char* cert_file, const char* key_file,
+                              const char* client_ca_file, int32_t minimum_version,
+                              uint64_t deadline_ns) {
+    return tls_handshake(fd, NULL, client_ca_file, cert_file, key_file, minimum_version, deadline_ns, true);
+}
+
+int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
+    if (handle <= 0 || (output ? capacity <= 0 : capacity != 0) || (uint64_t)capacity > SIZE_MAX) {
+        return KEEL_TLS_BAD_CONFIG;
+    }
+    const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+    if (stream->failed || !stream->peer_verified || tls.SSL_get_verify_result(stream->ssl) != X509_V_OK) {
+        return KEEL_TLS_VERIFICATION_FAILED;
+    }
+    const X509* cert = tls.SSL_get0_peer_certificate(stream->ssl);
+    if (!cert) return KEEL_TLS_VERIFICATION_FAILED;
+    const X509_NAME* subject = tls.X509_get_subject_name(cert);
+    if (!subject) return 0;
+    int index = tls.X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (index < 0 || tls.X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0) return 0;
+    const X509_NAME_ENTRY* entry = tls.X509_NAME_get_entry(subject, index);
+    const ASN1_STRING* value = entry ? tls.X509_NAME_ENTRY_get_data(entry) : NULL;
+    if (!value) return 0;
+
+    unsigned char* utf8 = NULL;
+    int length = tls.ASN1_STRING_to_UTF8(&utf8, value);
+    int64_t result = 0;
+    if (length > 0 && utf8 && !memchr(utf8, '\0', (size_t)length)) {
+        result = length;
+        if (output) {
+            if (capacity <= length) {
+                result = KEEL_TLS_BAD_CONFIG;
+            } else {
+                memcpy(output, utf8, (size_t)length);
+                output[length] = '\0';
+            }
+        }
+    }
+    tls.CRYPTO_free(utf8, NULL, 0);
+    return result;
 }
 
 static int64_t tls_transfer(int64_t handle, char* output, const char* input, int64_t length, uint64_t deadline) {

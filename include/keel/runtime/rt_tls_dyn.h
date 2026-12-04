@@ -17,16 +17,47 @@ typedef enum {
     KEEL_TLS_TIMED_OUT = -7,
 } keel_tls_status_t;
 
+typedef enum {
+    KEEL_TLS_VERSION_1_2 = 0x0303,
+    KEEL_TLS_VERSION_1_3 = 0x0304,
+} keel_tls_version_t;
+
 int32_t keel_tls_backend_status(void);
 
 /* Upgrade a connected TCP socket. Only success transfers ownership of fd.
  * On failure the caller must close fd; handshake bytes may have been exchanged.
  * Empty or NULL ca_file uses the default trust sources. Deadlines are absolute
- * monotonic ns (zero means none), combined with the current cancellation scope. */
+ * monotonic ns (zero means none), combined with the current cancellation scope.
+ * These entry points use a TLS 1.2 minimum and authenticate the server only. */
 int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_file,
                             uint64_t deadline_ns);
 int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_file,
                            uint64_t deadline_ns);
+
+/* Same socket ownership, trust and deadline rules. Pass a keel_tls_version_t
+ * value for minimum_version. The optional client certificate chain and key
+ * must be supplied together. Certificate chains are leaf-first PEM files and
+ * keys are unencrypted PEM files. Client hostname or IP verification is always
+ * enabled. With TLS 1.3, connect can complete before the server accepts the
+ * client certificate. A rejection can surface on the next I/O. */
+int64_t keel_tls_connect_fd_ex(int64_t fd, const char* hostname, const char* ca_file,
+                               const char* cert_file, const char* key_file,
+                               int32_t minimum_version, uint64_t deadline_ns);
+/* A non-NULL client_ca_file must name a PEM trust bundle and requires a client
+ * certificate verified against that bundle. NULL disables client authentication. */
+int64_t keel_tls_accept_fd_ex(int64_t fd, const char* cert_file, const char* key_file,
+                              const char* client_ca_file, int32_t minimum_version,
+                              uint64_t deadline_ns);
+
+/* Read the verified leaf certificate's unique, nonempty subject common name as
+ * UTF-8, using caller-owned storage. Returns its byte length excluding NUL, or
+ * zero if the verified leaf has no usable common name. Use NULL and capacity
+ * zero to query the length. For a copy, capacity must include room for NUL.
+ * Returns KEEL_TLS_VERIFICATION_FAILED for an unverified peer or after a
+ * failed I/O, and KEEL_TLS_BAD_CONFIG for invalid arguments or insufficient
+ * space. No bytes are written unless a name is copied. Use only with a live,
+ * serialized handle. */
+int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity);
 
 /* Serialize all operations on a handle. I/O returns actual progress, or a
  * negative status. Read returns zero on close_notify or a zero-length request.
