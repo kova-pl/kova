@@ -1,0 +1,205 @@
+package keelc_stage1
+
+import driver_cli
+import driver_check
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{starts_with, byte_slice, byte_len}
+
+extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "c" fn keel_fs_os_last_err() -> i64
+extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+
+pub struct DriverToolDiagnostic {
+    file: String, code: String, severity: String, message: String, rule: String,
+    offset: i64, length: i64, line: i64, col: i64,
+}
+pub struct DriverFmtOptions { check: bool, diff: bool, }
+pub struct DriverFmtReport {
+    status: i64, changed: Vec[String], diagnostics: Vec[DriverToolDiagnostic], output: String,
+}
+pub struct DriverLintReport { status: i64, files: Vec[String], diagnostics: Vec[DriverToolDiagnostic], }
+
+pub fn driver_tool_error(file: String, message: String) -> DriverToolDiagnostic {
+    return DriverToolDiagnostic { file: file, code: "E0000", severity: "error", message: message,
+        rule: "", offset: 0, length: 0, line: 1, col: 1 }
+}
+
+// Shared check discovery supplies canonical deduplication, stable byte order,
+// and the native tools' five ignored directory names. Keep independent inputs
+// after an I/O error; empty directories are valid for fmt/doc.
+pub fn driver_tool_sources(inputs: Vec[String], errors: Vec[DriverToolDiagnostic]) -> Vec[String] {
+    let files = Vec[String].new(); let mut i = 0
+    while i < inputs.len() { let input = inputs.index_get(i); i += 1
+        driver_add_source_input(input, files) catch |error| { errors.push(driver_tool_error(input, error)) }
+    }
+    files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    return files
+}
+
+// OsFs exposes an error sentinel separately from the returned String. Empty
+// source is valid and must never be mistaken for a failed read.
+pub fn driver_tool_read(path: String) -> Result[String, String] {
+    let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
+    if fs == 0 { return Err("cannot open parent of `" ++ path ++ "`") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let text = unsafe { keel_fs_os_read_string(fs, path_basename(path), 9223372036854775807) }
+    if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read `" ++ path ++ "`") }
+    return Ok(text)
+}
+
+pub fn driver_tool_write(path: String, text: String) -> Result[void, String] {
+    let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
+    if fs == 0 { return Err("cannot open parent of `" ++ path ++ "`") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    if unsafe { keel_fs_os_write_atomic(fs, path_basename(path), text) } != 0 {
+        return Err("cannot replace `" ++ path ++ "`")
+    }
+    return Ok(void)
+}
+
+// Bind format to fmt_format_source at the entry point. Keeping the callback at
+// this boundary also permits a formatter worker without loading the frontend.
+pub fn driver_format_source(source: String, format: fn(String) -> String) -> Result[String, String] {
+    let result = format(source)
+    if starts_with(result, "KEELFMT1\n") { return Ok(byte_slice(result, 9, byte_len(result))) }
+    if starts_with(result, "KEELFMTE1\n") { return Err(byte_slice(result, 10, byte_len(result))) }
+    return Err("invalid formatter response")
+}
+
+// A single full-file unified hunk is also valid for a newline-only change.
+fn driver_diff_body(text: String, prefix: String) -> String {
+    let mut output = ""; let mut begin = 0; let mut i = 0
+    while i < str_len(text) {
+        if str_at(text, i) == 10 { output = output ++ prefix ++ str_slice(text, begin, i + 1); begin = i + 1 }; i += 1
+    }
+    if begin < str_len(text) { output = output ++ prefix ++ str_slice(text, begin, str_len(text)) ++ "\n\\ No newline at end of file\n" }
+    return output
+}
+
+fn driver_line_count(text: String) -> i64 {
+    let mut count = 0; let mut i = 0
+    while i < str_len(text) { if str_at(text, i) == 10 { count += 1 }; i += 1 }
+    if str_len(text) > 0 && str_at(text, str_len(text) - 1) != 10 { count += 1 }
+    return count
+}
+
+pub fn driver_format_diff(path: String, before: String, after: String) -> String {
+    if before == after { return "" }
+    let old = driver_line_count(before); let next_count = driver_line_count(after)
+    return "--- " ++ path ++ "\n+++ " ++ path ++ "\n@@ -" ++ (if old == 0 { "0" } else { "1" }) ++ "," ++ i64_text(old) ++
+        " +" ++ (if next_count == 0 { "0" } else { "1" }) ++ "," ++ i64_text(next_count) ++ " @@\n" ++
+        driver_diff_body(before, "-") ++ driver_diff_body(after, "+")
+}
+
+pub fn driver_format_paths(inputs: Vec[String], options: DriverFmtOptions,
+    format: fn(String) -> String) -> DriverFmtReport {
+    let mut report = DriverFmtReport { status: 0, changed: Vec[String].new(), diagnostics: Vec[DriverToolDiagnostic].new(), output: "" }
+    if inputs.is_empty() { report.diagnostics.push(driver_tool_error("", "fmt requires a file or directory")) }
+    let files = driver_tool_sources(inputs, report.diagnostics); defer files.destroy()
+    let mut i = 0
+    while i < files.len() { let path = files.index_get(i); i += 1
+        let source = driver_tool_read(path) catch |error| { report.diagnostics.push(driver_tool_error(path, error)); continue }
+        let formatted = driver_format_source(source, format) catch |error| { report.diagnostics.push(driver_tool_error(path, error)); continue }
+        if source == formatted { continue }
+        report.changed.push(path)
+        if options.diff { report.output = report.output ++ driver_format_diff(path, source, formatted) }
+        if options.check { report.output = report.output ++ path ++ "\n" }
+        else { driver_tool_write(path, formatted) catch |error| { report.diagnostics.push(driver_tool_error(path, error)) } }
+    }
+    report.status = if !report.diagnostics.is_empty() { 2 } else if options.check && !report.changed.is_empty() { 1 } else { 0 }
+    return report
+}
+
+pub fn driver_fmt_report_destroy(report: DriverFmtReport) { let changed = report.changed; let diagnostics = report.diagnostics; changed.destroy(); diagnostics.destroy() }
+pub fn driver_lint_report_destroy(report: DriverLintReport) { let files = report.files; let diagnostics = report.diagnostics; files.destroy(); diagnostics.destroy() }
+
+fn driver_read_finding(cursor: JsonCursor, fallback: String) -> Result[DriverToolDiagnostic, JsonDecodeErr] {
+    try cursor.expect_object_start(); let mut item = driver_tool_error(fallback, "")
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "file" { item.file = try cursor.read_string() }
+        else if field == "code" { item.code = try cursor.read_string() }
+        else if field == "rule" { item.rule = try cursor.read_string() }
+        else if field == "severity" { item.severity = try cursor.read_string() }
+        else if field == "message" { item.message = try cursor.read_string() }
+        else if field == "offset" { item.offset = try cursor.read_i64() }
+        else if field == "length" { item.length = try cursor.read_i64() }
+        else if field == "line" { item.line = try cursor.read_i64() }
+        else if field == "col" { item.col = try cursor.read_i64() }
+        else { try cursor.skip_value() }
+    }
+    if item.file == "" { item.file = fallback }
+    else { item.file = driver_graph_path(path_dirname(fallback), item.file) }
+    return Ok(item)
+}
+
+fn driver_same_finding(a: DriverToolDiagnostic, b: DriverToolDiagnostic) -> bool {
+    return a.file == b.file && a.offset == b.offset && a.length == b.length && a.code == b.code &&
+        (a.rule == b.rule || a.rule == "" || b.rule == "") && a.message == b.message && a.severity == b.severity
+}
+
+fn driver_push_finding(items: Vec[DriverToolDiagnostic], item: DriverToolDiagnostic) {
+    let mut i = 0
+    while i < items.len() { if driver_same_finding(items.index_get(i), item) {
+            if item.rule != "" { items.set(i, item) }; return
+        }; i += 1 }
+    items.push(item)
+}
+
+fn driver_read_findings(snapshot: String, path: String, items: Vec[DriverToolDiagnostic]) -> Result[void, JsonDecodeErr] {
+    let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start(); let mut found = false
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "diagnostics" || field == "lints" {
+            found = true; try cursor.expect_array_start()
+            while try cursor.next_array_elem() { let item = try driver_read_finding(cursor, path)
+                // The semantic engine already provides the rules and fix data.
+                // Compiler warnings represented by a lint are emitted once.
+                if field == "lints" || item.severity == "error" || item.severity == "warning" { driver_push_finding(items, item) }
+            }
+        } else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof()
+    if !found { return Err(JsonDecodeErr.InvalidSyntax) }; return Ok(void)
+}
+
+pub fn driver_collect_lint(snapshot: String, path: String, items: Vec[DriverToolDiagnostic]) -> Result[void, String] {
+    let parsed = Vec[DriverToolDiagnostic].new(); defer parsed.destroy()
+    driver_read_findings(snapshot, path, parsed) catch |_| { return Err("invalid lint snapshot") }
+    let mut i = 0
+    while i < parsed.len() { driver_push_finding(items, parsed.index_get(i)); i += 1 }
+    return Ok(void)
+}
+
+pub fn driver_lint_paths(inputs: Vec[String], deny_warnings: bool,
+    analyze: fn(String) -> Result[String, String]) -> DriverLintReport {
+    let errors = Vec[DriverToolDiagnostic].new()
+    let requested = Vec[String].new(); defer requested.destroy()
+    if inputs.is_empty() { requested.push(".") } else { let mut i = 0
+        while i < inputs.len() { requested.push(inputs.index_get(i)); i += 1 }
+    }
+    let files = driver_tool_sources(requested, errors)
+    let mut report = DriverLintReport { status: 0, files: files, diagnostics: errors }; let mut i = 0
+    if files.is_empty() && errors.is_empty() { errors.push(driver_tool_error("", "no .keel targets found")) }
+    while i < files.len() { let path = files.index_get(i); i += 1
+        let snapshot = analyze(path) catch |error| { errors.push(driver_tool_error(path, error)); continue }
+        let findings = Vec[DriverToolDiagnostic].new()
+        driver_collect_lint(snapshot, path, findings) catch |error| { errors.push(driver_tool_error(path, error)) }
+        let root = driver_find_project_root(path); let mut f = 0
+        while f < findings.len() { let item = findings.index_get(f); f += 1
+            if item.severity == "error" || item.file == path || (root != "" && starts_with(item.file, root ++ "/")) {
+                driver_push_finding(errors, item)
+            }
+        }; findings.destroy()
+    }
+    errors.sort_by(|a: DriverToolDiagnostic, b: DriverToolDiagnostic| {
+        if a.file != b.file { return driver_string_less(a.file, b.file) }
+        if a.line != b.line { return a.line < b.line }; if a.col != b.col { return a.col < b.col }
+        if a.code != b.code { return driver_string_less(a.code, b.code) }; return driver_string_less(a.message, b.message)
+    })
+    i = 0
+    while i < errors.len() { let item = errors.index_get(i); i += 1
+        if item.severity == "error" || (deny_warnings && item.severity == "warning") { report.status = 1 }
+    }
+    return report
+}
