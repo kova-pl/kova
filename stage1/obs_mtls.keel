@@ -1,0 +1,132 @@
+package keelc_stage1
+
+import obs_client
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.internal.rt.{keel_task_ambient_cancel}
+import std.text.{byte_at, byte_len}
+
+// rt_tls_dyn.h: success alone transfers the TCP descriptor to the TLS handle.
+extern "c" fn keel_tls_accept_fd_ex(fd: i64, cert: String, key: String, ca: String, minimum: i32, deadline: u64) -> i64
+extern "c" fn keel_tls_peer_cn(handle: i64, output: *mut u8, capacity: i64) -> i64
+extern "c" fn keel_tls_read(handle: i64, output: *mut u8, length: i64, deadline: u64) -> i64
+extern "c" fn keel_tls_write(handle: i64, input: *mut u8, length: i64, deadline: u64) -> i64
+extern "c" fn keel_tls_close(handle: i64, deadline: u64) -> i32
+extern "c" fn keel_tcp_listen_addr(host: String, port: i64) -> i64
+extern "c" fn keel_net_local_port(fd: i64) -> i64
+extern "c" fn keel_tcp_accept(fd: i64) -> i64
+extern "c" fn keel_tcp_close(fd: i64) -> void
+extern "c" fn keel_default_reactor() -> *mut void
+extern "c" fn keel_reactor_wait_fd(reactor: *mut void, fd: i64, events: u32, cancel: *mut void, deadline: u64) -> i32
+
+pub enum ObsMtlsErr { BadConfig, Listen, Idle, Accept, Rejected, Identity, Io, Frame, Memory, }
+const OBS_MTLS_TLS13: i32 = 772 // KEEL_TLS_VERSION_1_3 (0x0304)
+pub struct ObsMtlsConfig { pub cert: String, pub key: String, pub client_ca: String, }
+pub struct ObsMtlsListener { fd: Vec[i64], port: i64, config: ObsMtlsConfig, }
+// Aliases share the closed marker. Access is serialized; destroy once, after
+// the last alias. No certificate text or credentials are exposed to handlers.
+pub struct ObsMtlsSession { handle: Vec[i64], pub peer_cn: String, }
+
+fn obs_mtls_c_text(text: String) -> bool {
+    if byte_len(text) == 0 { return false }
+    for i in 0..byte_len(text) { if byte_at(text, i) == 0 { return false } }
+    return true
+}
+pub fn obs_mtls_listen(host: String, port: i64, config: ObsMtlsConfig) -> Result[ObsMtlsListener, ObsMtlsErr] {
+    if !obs_mtls_c_text(host) || port < 0 || port > 65535 || !obs_mtls_c_text(config.cert) ||
+        !obs_mtls_c_text(config.key) || !obs_mtls_c_text(config.client_ca) { return Err(ObsMtlsErr.BadConfig) }
+    let socket = unsafe { keel_tcp_listen_addr(host, port) }
+    if socket < 0 { return Err(ObsMtlsErr.Listen) }
+    let actual_port = unsafe { keel_net_local_port(socket) }
+    if actual_port <= 0 { unsafe { keel_tcp_close(socket) }; return Err(ObsMtlsErr.Listen) }
+    let state = Vec[i64].new(); state.push(socket)
+    return Ok(ObsMtlsListener { fd: state, port: actual_port, config: config })
+}
+pub fn obs_mtls_port(listener: ObsMtlsListener) -> i64 { return listener.port }
+pub fn obs_mtls_listener_close(listener: ObsMtlsListener) {
+    let fd = listener.fd.index_get(0)
+    if fd >= 0 {
+        let _closed = listener.fd.set(0, -1); unsafe { keel_tcp_close(fd) }
+    }
+}
+pub fn obs_mtls_listener_destroy(listener: ObsMtlsListener) {
+    obs_mtls_listener_close(listener); listener.fd.destroy()
+}
+pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMtlsSession, ObsMtlsErr] {
+    let fd = listener.fd.index_get(0)
+    if fd < 0 { return Err(ObsMtlsErr.Accept) }
+    // An absolute deadline bounds accept and handshake together. Zero follows
+    // the runtime convention of cancellation only, with no time limit.
+    let ready = unsafe { keel_reactor_wait_fd(keel_default_reactor(), fd, 1, keel_task_ambient_cancel(), deadline) }
+    if ready == 9 { return Err(ObsMtlsErr.Idle) }
+    if ready != 0 { return Err(ObsMtlsErr.Accept) }
+    let stream = unsafe { keel_tcp_accept(fd) }
+    if stream < 0 { return Err(ObsMtlsErr.Accept) }
+    let config = listener.config
+    let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, deadline) }
+    if handle <= 0 { unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected) }
+    // A verified certificate with no unique, usable CN cannot authorize an
+    // application identity. The runtime copies into our bounded storage.
+    let name = Bytes.owned_with_capacity(4097) catch |_| {
+        let _closed = unsafe { keel_tls_close(handle, 1) }; return Err(ObsMtlsErr.Memory)
+    }
+    defer name.destroy()
+    let size = unsafe { keel_tls_peer_cn(handle, name.as_mut_ptr(), 4097) }
+    if size <= 0 || size > 4096 {
+        let _closed = unsafe { keel_tls_close(handle, 1) }; return Err(ObsMtlsErr.Identity)
+    }
+    name.set_len(size)
+    let cn = name.to_str() catch |_| {
+        let _closed = unsafe { keel_tls_close(handle, 1) }; return Err(ObsMtlsErr.Identity)
+    }
+    let state = Vec[i64].new(); state.push(handle)
+    return Ok(ObsMtlsSession { handle: state, peer_cn: cn })
+}
+pub fn obs_mtls_session_close(session: ObsMtlsSession) {
+    let handle = session.handle.index_get(0)
+    if handle > 0 {
+        let _closed = session.handle.set(0, 0)
+        // Immediate abort guarantees cleanup even on a failed or canceled I/O.
+        let _status = unsafe { keel_tls_close(handle, 1) }
+    }
+}
+pub fn obs_mtls_session_destroy(session: ObsMtlsSession) {
+    obs_mtls_session_close(session); session.handle.destroy()
+}
+fn obs_mtls_transfer(session: ObsMtlsSession, bytes: Bytes, start: i64, end: i64, writing: bool, deadline: u64) -> bool {
+    let handle = session.handle.index_get(0)
+    if handle <= 0 { return false }
+    let mut offset = start
+    while offset < end {
+        let pointer = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
+        let count = if writing { unsafe { keel_tls_write(handle, pointer, end - offset, deadline) } }
+            else { unsafe { keel_tls_read(handle, pointer, end - offset, deadline) } }
+        if count <= 0 || count > end - offset { obs_mtls_session_close(session); return false }
+        offset += count
+    }
+    return true
+}
+// Each connection carries one bounded Wire exchange, matching the native
+// listener. Returned payloads belong to the caller; partial frames close TLS.
+pub fn obs_mtls_receive(session: ObsMtlsSession, deadline: u64) -> Result[ObsFrame, ObsMtlsErr] {
+    let wire = Bytes.owned_with_capacity(32) catch |_| { obs_mtls_session_close(session); return Err(ObsMtlsErr.Memory) }
+    defer wire.destroy()
+    wire.set_len(32)
+    if !obs_mtls_transfer(session, wire, 0, 32, false, deadline) { return Err(ObsMtlsErr.Io) }
+    let size = obs_read_le(wire, 8, 4)
+    if size > 65536 || obs_read_le(wire, 0, 4) != 1396854603 || obs_read_le(wire, 4, 2) != 1 {
+        obs_mtls_session_close(session); return Err(ObsMtlsErr.Frame)
+    }
+    let length = builtin.lossy_to[i64](size)
+    wire.reserve(length) catch |_| { obs_mtls_session_close(session); return Err(ObsMtlsErr.Memory) }
+    wire.set_len(32 + length)
+    if !obs_mtls_transfer(session, wire, 32, 32 + length, false, deadline) { return Err(ObsMtlsErr.Io) }
+    let frame = obs_decode_frame(wire) orelse { obs_mtls_session_close(session); return Err(ObsMtlsErr.Frame) }
+    return Ok(frame)
+}
+pub fn obs_mtls_send(session: ObsMtlsSession, frame: ObsFrame, deadline: u64) -> Result[void, ObsMtlsErr] {
+    let wire = obs_encode_frame(frame) orelse { obs_mtls_session_close(session); return Err(ObsMtlsErr.Frame) }
+    defer wire.destroy()
+    if !obs_mtls_transfer(session, wire, 0, wire.len(), true, deadline) { return Err(ObsMtlsErr.Io) }
+    return Ok(void)
+}
