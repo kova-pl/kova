@@ -1,0 +1,100 @@
+package keelc_stage1
+
+// Standalone harness: copy this file and stage1/driver_{lsp,c_bindgen}.keel
+// into a private source directory; `keelc check driver_lsp_test.keel` and
+// `keelc run driver_lsp_test.keel`. --header prints the C99 fixture for
+// `cc -std=c99 -pedantic-errors -x c -fsyntax-only -`.
+import driver_lsp
+import std.collections.{Vec}
+import std.json.{json_get_raw, json_get_i64, json_get_string}
+import std.text.{byte_len, byte_slice, contains}
+
+fn test_raw(json: String, path: String) -> String {
+    return (json_get_raw(json, path) catch |_| { assert_msg(false, "valid JSON"); return "" }) orelse { "" }
+}
+fn test_error(json: String, code: i64) {
+    assert_msg((json_get_i64(json, "error.code") catch |_| { return }) == Some(code), "JSON-RPC error code")
+}
+fn test_query(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
+    if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+        assert_eq(documents.len(), 1); return Ok("[]")
+    }
+    if method == "textDocument/hover" {
+        assert_msg(documents.index_get(0).text == "new é😀", "latest overlay supplied to semantic hook")
+        assert_msg(test_raw(params, "position.character") == "7", "UTF-16 position preserved")
+        return Ok("{\"contents\":\"hover\"}")
+    }
+    if method == "textDocument/definition" { return Err("analysis failed\n\"") }
+    if method == "textDocument/formatting" { return Ok("invalid JSON") }
+    if method == "textDocument/semanticTokens/full" { return Ok("{\"data\":[]}") }
+    return Ok("[]")
+}
+fn test_frame(body: String) -> String {
+    return lsp_encode_frame(body) catch |_| { assert_msg(false, "encode"); return "" }
+}
+fn test_protocol() {
+    let body = "{\"text\":\"é😀\"}"; let wire = test_frame(body)
+    assert_msg(contains(wire, f"Content-Length: {byte_len(body)}\r\n\r\n"), "UTF-8 byte length")
+    for i in 0..byte_len(wire) {
+        let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch |_| { assert_msg(false, "valid partial frame"); return }
+        assert_msg(short.is_none(), "partial frame needs more input")
+    }
+    let frame = (lsp_decode_frame(wire ++ test_frame("{}")) catch |_| { return }) orelse { assert_msg(false, "decode"); return }
+    assert_msg(frame.body == body, "body round trip"); assert_eq(frame.consumed, byte_len(wire))
+    let mixed = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch |_| { return }) orelse { return }
+    assert_msg(mixed.body == "{}", "case insensitive headers and optional content type")
+    for invalid in ["X: y\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1x\r\n\r\n",
+        "Content-Length: 67108865\r\n\r\n", "Content-Length: 999999999999999999999999999999\r\n\r\n",
+        "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}", "Content-Length:\r\n\r\n",
+        "bad header\r\n\r\n", "Content-Length : 2\r\n\r\n{}", "Content-Length: 2\nX: y\r\n\r\n{}"] {
+        assert_msg(lsp_decode_frame(invalid).is_err(), "malformed frame rejected")
+    }
+    let zero = (lsp_decode_frame(test_frame("")) catch |_| { return }) orelse { return }
+    assert_msg(zero.body == "", "zero length frame reaches JSON parse error")
+}
+fn test_routes() {
+    let server = lsp_server_new(); defer lsp_server_destroy(server)
+    test_error(lsp_dispatch(server, "{", test_query), -32700)
+    for invalid in ["[]", "null", "{}", "{\"jsonrpc\":\"1.0\",\"method\":\"initialize\",\"id\":1}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":true}"] {
+        test_error(lsp_dispatch(server, invalid, test_query), -32600)
+    }
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
+    assert_msg(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
+    let initialized = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
+    assert_msg(test_raw(initialized, "id") == "\"a\\\"b\"", "string id exact spelling")
+    assert_msg(test_raw(initialized, "result.capabilities.textDocumentSync") == "1", "full synchronization")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
+    let opened = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\",\"version\":1,\"text\":\"old\"}}}", test_query)
+    assert_msg(test_raw(opened, "params.diagnostics") == "[]", "open publishes diagnostics")
+    let changed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
+    assert_msg(test_raw(changed, "params.diagnostics") == "[]", "change publishes diagnostics")
+    let stale = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
+    assert_msg(stale == "" && server.documents.index_get(0).version == 2, "stale version ignored")
+    let hover = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
+    assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
+    for method in ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
+        "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"] {
+        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" ++ method ++ "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query)
+        assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
+    }
+    for method in ["textDocument/definition", "textDocument/formatting"] {
+        test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" ++ method ++ "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query), -32603)
+    }
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
+    let closed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query)
+    assert_msg(test_raw(closed, "params.diagnostics") == "[]" && server.documents.is_empty(), "close clears overlays and diagnostics")
+    assert_msg(test_raw(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
+    let _exit = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown")
+    let early = lsp_server_new(); defer lsp_server_destroy(early)
+    let _early = lsp_dispatch(early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(67108864); defer arena.destroy()
+    with (mem: arena) { test_protocol(); test_routes() }
+    return 0
+}

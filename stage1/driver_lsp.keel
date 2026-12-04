@@ -1,0 +1,209 @@
+package keelc_stage1
+
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower}
+
+pub const LSP_MAX_BODY: i64 = 67108864
+pub const LSP_MAX_HEADER: i64 = 8192
+pub struct LspFrame { body: String, consumed: i64, }
+
+// None means incomplete input. An error is terminal: there is no reliable
+// resynchronization point after a malformed Content-Length header.
+pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
+    let end = find_byte_offset(input, "\r\n\r\n", 0) orelse {
+        if byte_len(input) > LSP_MAX_HEADER { return Err("LSP header too large") }
+        return Ok(None)
+    }
+    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+    let mut at = 0; let mut length = -1
+    while at <= end {
+        let next = find_byte_offset(input, "\r\n", at) orelse { return Err("invalid LSP header") }
+        let line = byte_slice(input, at, next)
+        let colon = find_byte_offset(line, ":", 0) orelse { return Err("invalid LSP header") }
+        if colon == 0 { return Err("empty LSP header name") }
+        for i in 0..colon {
+            let ch = byte_at(line, i)
+            if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45) {
+                return Err("invalid LSP header name")
+            }
+        }
+        for i in colon + 1..byte_len(line) {
+            let ch = byte_at(line, i)
+            if ch != 9 && (ch < 32 || ch > 126) { return Err("invalid LSP header value") }
+        }
+        if to_lower(byte_slice(line, 0, colon)) == "content-length" {
+            if length >= 0 { return Err("duplicate Content-Length") }
+            let value = trim_ascii(byte_slice(line, colon + 1, byte_len(line)))
+            if value == "" { return Err("empty Content-Length") }
+            length = 0
+            for i in 0..byte_len(value) {
+                let digit = byte_at(value, i) - 48
+                if digit < 0 || digit > 9 || length > (LSP_MAX_BODY - digit) / 10 {
+                    return Err("invalid Content-Length")
+                }
+                length = length * 10 + digit
+            }
+        }
+        at = next + 2
+    }
+    if length < 0 { return Err("missing Content-Length") }
+    let consumed = end + 4 + length
+    if byte_len(input) < consumed { return Ok(None) }
+    return Ok(Some(LspFrame { body: byte_slice(input, end + 4, consumed), consumed: consumed }))
+}
+
+pub fn lsp_encode_frame(body: String) -> Result[String, String] {
+    let length = byte_len(body)
+    if length > LSP_MAX_BODY { return Err("LSP body too large") }
+    return Ok(f"Content-Length: {length}\r\n\r\n" ++ body)
+}
+
+pub struct LspDocument { uri: String, version: i64, text: String, }
+pub struct LspServer { flags: Vec[bool], documents: Vec[LspDocument], }
+pub fn lsp_server_new() -> LspServer {
+    let flags = Vec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
+    return LspServer { flags: flags, documents: Vec[LspDocument].new() }
+}
+pub fn lsp_server_destroy(server: LspServer) { server.flags.destroy(); server.documents.destroy() }
+pub fn lsp_exited(server: LspServer) -> bool { return server.flags.index_get(2) }
+pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.flags.index_get(1) { 0 } else { 1 } }
+
+fn lsp_quote(text: String) -> String {
+    let mut builder = JsonBuilder.create(); builder.begin_array(); builder.elem_str(text)
+    builder.end_array(); let result = builder.finish(); builder.close()
+    return byte_slice(result, 1, byte_len(result) - 1)
+}
+fn lsp_error(id: String, code: i64, message: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ f",\"error\":{{\"code\":{code},\"message\":" ++ lsp_quote(message) ++ "}}"
+}
+fn lsp_reply(id: String, result: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"result\":" ++ result ++ "}"
+}
+fn lsp_raw(json: String, path: String) -> String {
+    return (json_get_raw(json, path) catch |_| { return "" }) orelse { "" }
+}
+fn lsp_string(json: String, path: String) -> Option[String] {
+    return json_get_string(json, path) catch |_| { return None }
+}
+fn lsp_integer(json: String, path: String) -> Option[i64] {
+    return json_get_i64(json, path) catch |_| { return None }
+}
+fn lsp_document_index(server: LspServer, uri: String) -> i64 {
+    for i in 0..server.documents.len() { if server.documents.index_get(i).uri == uri { return i } }
+    return -1
+}
+fn lsp_publish(uri: String, diagnostics: String) -> String {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" ++
+        lsp_quote(uri) ++ ",\"diagnostics\":" ++ diagnostics ++ "}}"
+}
+fn lsp_query_method(method: String) -> bool {
+    return method == "textDocument/hover" || method == "textDocument/definition" ||
+        method == "textDocument/references" || method == "textDocument/completion" ||
+        method == "textDocument/signatureHelp" || method == "textDocument/documentSymbol" ||
+        method == "workspace/symbol" || method == "textDocument/prepareRename" ||
+        method == "textDocument/rename" || method == "textDocument/codeAction" ||
+        method == "textDocument/semanticTokens/full" || method == "textDocument/inlayHint" ||
+        method == "textDocument/formatting"
+}
+fn lsp_capabilities() -> String {
+    return "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":1," ++
+        "\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true," ++
+        "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]}," ++
+        "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}," ++
+        "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true," ++
+        "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":true," ++
+        "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"decorator\"]," ++
+        "\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"deprecated\"]},\"full\":true}," ++
+        "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"keelc\",\"version\":\"0.2.0\"}}"
+}
+
+// The semantic/formatter adapter receives validated JSON params and all live
+// overlays (UTF-16 positions remain in params). It returns a JSON result;
+// didOpen/didChange return a diagnostics array. Storage is borrowed for the
+// duration of the call. No compiler subprocess or native LSP service is used.
+pub fn lsp_dispatch(server: LspServer, body: String,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+    if lsp_exited(server) { return "" }
+    let root = json_get_path(body, "$") catch |_| { return lsp_error("null", -32700, "Parse error") }
+    let id = lsp_raw(body, "id"); let request = id != ""
+    let method = lsp_string(body, "method") orelse { return lsp_error("null", -32600, "Invalid Request") }
+    let first = byte_at(id, 0)
+    if byte_at(root.raw(), 0) != 123 || lsp_string(body, "jsonrpc") != Some("2.0") || method == "" ||
+        (request && id != "null" && first != 34 && first != 45 && (first < 48 || first > 57)) {
+        return lsp_error("null", -32600, "Invalid Request")
+    }
+    if method == "exit" && !request { server.flags.set(2, true); return "" }
+    if !server.flags.index_get(0) {
+        if method == "initialize" && request {
+            server.flags.set(0, true); return lsp_reply(id, lsp_capabilities())
+        }
+        return if request { lsp_error(id, -32002, "Server not initialized") } else { "" }
+    }
+    if server.flags.index_get(1) { return if request { lsp_error(id, -32600, "Server shut down") } else { "" } }
+    if method == "initialize" && request { return lsp_error(id, -32600, "Server already initialized") }
+    if method == "shutdown" && request { server.flags.set(1, true); return lsp_reply(id, "null") }
+    let params = lsp_raw(body, "params")
+    if request {
+        if !lsp_query_method(method) { return lsp_error(id, -32601, "Method not found") }
+        if byte_at(params, 0) != 123 { return lsp_error(id, -32602, "Invalid params") }
+        if method != "workspace/symbol" && lsp_string(params, "textDocument.uri").is_none() {
+            return lsp_error(id, -32602, "Invalid params")
+        }
+        let result = query(method, params, server.documents) catch |error| { return lsp_error(id, -32603, error) }
+        let _valid = json_get_path(result, "$") catch |_| { return lsp_error(id, -32603, "Invalid query result") }
+        return lsp_reply(id, result)
+    }
+    if method != "textDocument/didOpen" && method != "textDocument/didChange" && method != "textDocument/didClose" { return "" }
+    let uri = lsp_string(params, "textDocument.uri") orelse { return "" }
+    if uri == "" { return "" }
+    let index = lsp_document_index(server, uri)
+    if method == "textDocument/didClose" {
+        if index < 0 { return "" }
+        server.documents.remove(index); return lsp_publish(uri, "[]")
+    }
+    let version = lsp_integer(params, "textDocument.version") orelse { return "" }
+    if method == "textDocument/didOpen" {
+        if index >= 0 { return "" }
+        let text = lsp_string(params, "textDocument.text") orelse { return "" }
+        server.documents.push(LspDocument { uri: uri, version: version, text: text })
+    } else {
+        if index < 0 || version <= server.documents.index_get(index).version { return "" }
+        let changes = JsonCursor.create(lsp_raw(params, "contentChanges"))
+        changes.expect_array_start() catch |_| { return "" }
+        let mut text = server.documents.index_get(index).text; let mut count = 0
+        while changes.next_array_elem() catch |_| { return "" } {
+            let change = changes.read_raw_value() catch |_| { return "" }
+            if lsp_raw(change, "range") != "" { return "" }
+            text = lsp_string(change, "text") orelse { return "" }; count += 1
+        }
+        if count == 0 { return "" }
+        server.documents.set(index, LspDocument { uri: uri, version: version, text: text })
+    }
+    let diagnostics = query(method, params, server.documents) catch |_| { return "" }
+    let valid = json_get_path(diagnostics, "$") catch |_| { return "" }
+    if byte_at(valid.raw(), 0) != 91 { return "" }
+    return lsp_publish(uri, diagnostics)
+}
+
+// Transport adapters read a nonempty chunk or EOF and write a complete frame.
+// They can wrap stdio or an in-memory stream without changing the protocol.
+pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -> bool,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Result[i64, String] {
+    let server = lsp_server_new(); defer lsp_server_destroy(server); let mut pending = ""
+    while true {
+        let chunk = (try read()) orelse {
+            if pending != "" { return Err("truncated LSP frame") }
+            return Ok(lsp_exit_status(server))
+        }
+        if chunk == "" { return Err("empty LSP read") }; pending = pending ++ chunk
+        while true {
+            let frame = (try lsp_decode_frame(pending)) orelse { break }
+            pending = byte_slice(pending, frame.consumed, byte_len(pending))
+            let reply = lsp_dispatch(server, frame.body, query)
+            if reply != "" && !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") }
+            if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
+        }
+    }
+    return Ok(1)
+}
