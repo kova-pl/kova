@@ -775,7 +775,7 @@ class Migration:
                 self.note(issue_for('associated_access', 'ambiguous', token,
                                     'dotted receiver requires resolution before associated access'))
                 continue
-            if self._binding_at(index - 1, include_outer=True) is not None:
+            if self._has_binding_at(index - 1):
                 self.note(issue_for('associated_access', 'ambiguous', token,
                                     'associated access receiver name is shadowed in scope'))
                 continue
@@ -805,61 +805,47 @@ class Migration:
                 return name
         return None
     def _concatenation(self):
+        prefix = {'+', '-', '!', '~', '*', '&', 'try', 'move'}
+        statement_words = {'as', 'break', 'catch', 'const', 'continue', 'defer',
+                           'else', 'enum', 'errdefer', 'extern', 'fn', 'for',
+                           'impl', 'import', 'in', 'let', 'mut', 'orelse',
+                           'package', 'pub', 'return', 'struct', 'trait', 'type', 'while'}
         for index, token in enumerate(self.tokens):
             if token.text != '++' or token.kind != 'symbol':
                 continue
             left = self.previous_token(index)
+            if left is not None and left.text == '?':
+                left = self.previous_token(index - 1)
+            right_index = index
             right = self.next_token(index)
+            while right is not None and right.text in prefix:
+                right_index += 1
+                right = self.next_token(right_index)
             if left is None or right is None:
                 self.note(issue_for('concatenation', 'ambiguous', token,
-                                    '`++` lacks both operands'))
+                                    '`++` needs a left and right operand'))
                 continue
-            if not (self._operand_end(left) and self._operand_start(right)):
+            if (left.text in statement_words or left.text in prefix or
+                    right.text in statement_words or not self._operand_end(left) or
+                    not self._operand_start(right)):
                 self.note(issue_for('concatenation', 'ambiguous', token,
                                     '`++` operands are not adjacent expressions'))
                 continue
-            left_kind = self._concat_operand_kind(index - 1, left=True)
-            right_kind = self._concat_operand_kind(index + 1, left=False)
-            if left_kind == right_kind == 'string':
-                self._replace_concatenation(index)
-                continue
-            if 'slice' in (left_kind, right_kind):
-                self.note(issue_for('concatenation', 'ambiguous', token,
-                                    'slice `++` migrates to `.concat()`'))
-                continue
-            self.note(issue_for('concatenation', 'ambiguous', token,
-                                '`++` operand type requires String/slice resolution'))
-    def _replace_concatenation(self, index):
-        token = self.tokens[index]
-        left_plus = token.start > 0 and self.source[token.start - 1] == '+'
-        right_plus = token.end < len(self.source) and self.source[token.end] == '+'
-        replacement = (' ' if left_plus else '') + '+'
-        replacement += ' ' if right_plus else ''
-        self.edit(token.start, token.end, replacement)
-        self.note(issue_for('concatenation', 'rewrite', token,
-                            'String concatenation uses `+`', replacement))
-    def _concat_operand_kind(self, index, *, left):
-        token = self.tokens[index]
-        if left:
-            adjacent = self.previous_token(index)
-            qualifiers = {'.', '?.', '::', 'as', 'try', 'move', 'ref', '*', '&', '!', '~'}
-        else:
-            adjacent = self.next_token(index)
-            qualifiers = {'.', '?.', '::', 'as', '(', '[', '?', '{'}
-        if adjacent is not None and adjacent.text in qualifiers:
-            return None
-        if token.kind == 'string' or (token.kind == 'template' and token.text.startswith('f"')):
-            return 'string'
-        return self._binding_at(index)
+            # Keep neighboring plus signs as separate tokens after the edit.
+            left_plus = token.start > 0 and self.source[token.start - 1] == '+'
+            right_plus = self.source.startswith('+', token.end)
+            replacement = (' ' if left_plus else '') + '+' + (' ' if right_plus else '')
+            self.edit(token.start, token.end, replacement)
+            self.note(issue_for('concatenation', 'rewrite', token,
+                                'binary `++` becomes `+`', replacement))
     def _operand_end(self, token):
         return token.kind in ('ident', 'number', 'string', 'char', 'template') or \
             token.text in (')', ']', '}')
     def _operand_start(self, token):
         return token.kind in ('ident', 'number', 'string', 'char', 'template') or \
-            token.text in ('(', '[')
-    def _binding_at(self, use, *, include_outer=False):
-        # Infer operand types from this block only. For associated access, a
-        # binding in any enclosing block is also evidence of possible shadowing.
+            token.text in ('(', '[', '{', '.', '@', '|', '||')
+    def _has_binding_at(self, use):
+        # Any enclosing binding can shadow an associated access receiver.
         scopes = {None}
         parameters = set()
         containers = set()
@@ -867,18 +853,12 @@ class Migration:
         while scope is not None:
             containers.add(scope)
             if self.tokens[scope].text == '{':
-                if not include_outer:
-                    scopes.clear()
                 scopes.add(scope)
                 if scope in self.function_parameters:
                     parameters.add(self.function_parameters[scope])
-                if not include_outer:
-                    break
             scope = self.parents[scope]
         type_parameters = {self.pairs[opening - 1] for opening in parameters
                            if self.tokens[opening - 1].text == ']'}
-        string_type_shadowed = type_parameters and any(
-            self.parents[index] in type_parameters for index in self.identifiers.get('String', ()))
         binding_context = scopes | containers
         for index in reversed(self.identifiers.get(self.tokens[use].text, ())):
             if index >= use:
@@ -891,19 +871,17 @@ class Migration:
                 previous = self.previous_token(index - 1)
             parent = self.parents[index]
             if parent in parameters and previous is not None and previous.text in ('(', ','):
-                kind = self._declared_binding_kind(index) if following.text == ':' else None
-                return 'unknown' if string_type_shadowed and kind == 'string' else kind or 'unknown'
+                return True
             if parent in type_parameters:
-                return 'unknown'
+                return True
             if parent in scopes and previous is not None and previous.text in ('let', 'const'):
-                kind = self._local_binding_kind(index, use) if not include_outer else None
-                return 'unknown' if string_type_shadowed and kind == 'string' else kind or 'unknown'
+                return True
             if parent in binding_context and (following.text in ('=', '=>', 'in', '|') or
                     previous is not None and previous.text in ('|', 'for', 'catch')):
-                return 'unknown'
+                return True
             if parent not in scopes and self._in_let_pattern(index, scopes):
-                return 'unknown'
-        return None
+                return True
+        return False
     def _in_let_pattern(self, index, scopes):
         opening = self.parents[index]
         while opening is not None and self.parents[opening] not in scopes:
@@ -919,55 +897,6 @@ class Migration:
                 return True
             cursor -= 1
         return False
-    def _local_binding_kind(self, index, use):
-        cursor = index + 1
-        while cursor < use and self.parents[cursor] == self.parents[index]:
-            if self.tokens[cursor].text in ('=', ';'):
-                break
-            if self.tokens[cursor].text in ('(', '['):
-                cursor = self.pairs[cursor]
-                if cursor >= use:
-                    return None
-            if self._line_between(self.tokens[cursor], self.tokens[cursor + 1]):
-                return None
-            cursor += 1
-        if cursor >= use or self.tokens[cursor].text != '=' or cursor + 1 >= use:
-            return None
-        start = cursor + 1
-        cursor = start
-        while cursor < use:
-            token = self.tokens[cursor]
-            if token.text in DELIMITERS:
-                cursor = self.pairs[cursor]
-                if cursor >= use:
-                    return None
-                token = self.tokens[cursor]
-            if token.text == ';':
-                break
-            following = self.tokens[cursor + 1]
-            if self._starts_new_statement(token, following):
-                cursor += 1
-                break
-            cursor += 1
-        else:
-            return None
-        if self.tokens[index + 1].text == ':':
-            return self._declared_binding_kind(index)
-        value = self.tokens[start]
-        if cursor == start + 1 and (value.kind == 'string' or
-                value.kind == 'template' and value.text.startswith('f"')):
-            return 'string'
-        return None
-    def _declared_binding_kind(self, index):
-        start = index + 2
-        if start + 1 >= len(self.tokens):
-            return None
-        first, second = self.tokens[start:start + 2]
-        if first.text == 'String' and second.text in ('=', ',', ')'):
-            return 'string'
-        if first.text == '[' and second.text == ']':
-            return 'slice'
-        return None
     def _starts_new_statement(self, left, right):
         return (left.text not in ('as', 'catch', 'orelse', 'try', 'else')
                 and self._operand_end(left) and self._line_between(left, right)

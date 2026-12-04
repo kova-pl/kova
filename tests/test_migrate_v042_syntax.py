@@ -109,13 +109,15 @@ class MigrationTests(unittest.TestCase):
                                  '    let value = x?\n'
                                  '    return Ok(value)\n}\n', 'residual')
         self.assertEqual((issues[0].line, issues[0].column), (2, 18))
-        output, issues = MIGRATION.migrate('let value = a +++ b\n')
-        self.assertEqual(output, 'let value = a +++ b\n')
-        self.assertTrue(any(issue.rule == 'concatenation' for issue in issues))
     def test_residual_legacy_suffix_is_exact(self):
         source = 'fn f(x: Result[i64, i64]) -> Result[i64, i64] {\n    return Ok(x?)\n}\n'
         issues = self.unresolved(source, 'residual')
         self.assertEqual((issues[0].line, issues[0].column, issues[0].text), (2, 16, '?'))
+    def test_concatenation_migrates_beside_a_residual_suffix(self):
+        output, issues = MIGRATION.migrate('return left?++right\n')
+        self.assertEqual(output, 'return left?+right\n')
+        self.assertEqual([(issue.text, issue.status) for issue in issues],
+                         [('?', 'residual'), ('++', 'rewrite')])
     def test_catch_binding(self):
         self.rewrite('let value = result catch |error| { return error }\n',
                      'let value = result catch error { return error }\n')
@@ -140,7 +142,7 @@ class MigrationTests(unittest.TestCase):
         output, issues = MIGRATION.migrate('send(channel, value) => |v| { use(v) }\n')
         self.assertEqual(output, 'send(channel, value) => |v| { use(v) }\n')
         self.assertEqual(issues, [])
-    def test_string_and_slice_concatenation(self):
+    def test_string_concatenation(self):
         self.rewrite('let joined = "left" ++ "right"\n',
                      'let joined = "left" + "right"\n')
         self.rewrite('let joined = "left"++"right"\n',
@@ -151,11 +153,6 @@ class MigrationTests(unittest.TestCase):
                      'let left: String = value\nlet joined = left + "right"\n')
         self.rewrite('fn f(text: String) { return text ++ "right" }\n',
                      'fn f(text: String) { return text + "right" }\n')
-        issues = self.unresolved('fn f(left: []u8, right: []u8) {\n'
-                                 '    let joined = left ++ right\n}\n')
-        self.assertEqual(issues[0].rule, 'concatenation')
-        self.assertEqual(issues[0].status, 'ambiguous')
-        self.assertEqual((issues[0].line, issues[0].column), (2, 23))
     def test_associated_access_requires_a_local_declaration(self):
         self.rewrite('struct Type {}\nreturn Type::method()\n',
                      'struct Type {}\nreturn Type.method()\n')
@@ -218,14 +215,6 @@ class MigrationTests(unittest.TestCase):
         self.unresolved('return make_getter()() orelse b orelse 0\n')
         self.rewrite('return (a orelse b) orelse 0\n',
                      'return (a ?? b) ?? 0\n')
-    def test_cross_function_name_collisions_require_review(self):
-        issues = self.unresolved(
-            'fn f() { let left: String = "x"; let right: String = "y" }\n'
-            'fn g(left: []u8, right: []u8) { return left ++ right }\n')
-        self.assertEqual((issues[0].line, issues[0].column), (2, 45))
-        issues = self.unresolved(
-            'struct T {}\nfn f() { return mod.T::make() }\n')
-        self.assertEqual((issues[0].line, issues[0].column), (2, 22))
     def test_binary_concatenation_operator_boundaries(self):
         self.rewrite('let joined = "a"++"b"++"c"\n',
                      'let joined = "a"+"b"+"c"\n')
@@ -233,16 +222,21 @@ class MigrationTests(unittest.TestCase):
                      'let joined = "+a" + "b"\n')
         self.rewrite('let joined = "a" /* + */ ++ "b"\n',
                      'let joined = "a" /* + */ + "b"\n')
+        self.rewrite('let joined = left+middle+++right\n',
+                     'let joined = left+middle+ +right\n')
+        self.rewrite('let joined = left++\t+right\r\n',
+                     'let joined = left+\t+right\r\n')
+        self.rewrite('let joined = left++/* + */+right\n',
+                     'let joined = left+/* + */+right\n')
         source = ('// "a" ++ "b"\n'
                   '/* "a" ++ "b" */\n'
                   'let text = "a ++ b"\n'
                   "let character = '+'\n")
         self.assertEqual(MIGRATION.migrate(source), (source, []))
     def test_nonbinary_concatenation_forms_are_not_rewritten(self):
-        for source in ('return "a" ++\n',
-                       'return "a" +++ "b"\n',
-                       'return "a" ++ ++ "b"\n',
-                       'return "a" ++ -"b"\n'):
+        for source in ('++value\n', 'return ++value\n', 'return value++\n',
+                       'return value+++\n', 'return value++++other\n',
+                       'return value++=other\n', 'let a = value++\nlet b = other\n'):
             with self.subTest(source=source):
                 output, issues = MIGRATION.migrate(source)
                 self.assertEqual(output, source)
@@ -251,14 +245,17 @@ class MigrationTests(unittest.TestCase):
     def test_excluded_fixture_with_concatenation_is_untouched(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            excluded = root / 'tests' / 'negative' / 'concat.keel'
-            excluded.parent.mkdir(parents=True)
-            original = b'let joined = "a" ++ "b"\r\n'
-            excluded.write_bytes(original)
-            result = MIGRATION.run('apply', [root / 'tests'])
-            self.assertEqual(result, 0)
-            self.assertEqual(MIGRATION.run('apply', [root / 'tests']), 0)
-            self.assertEqual(excluded.read_bytes(), original)
+            excluded = (root / 'negative' / 'concat.keel',
+                        root / 'frozen' / 'concat.keel', root / 'concat_neg_case.keel')
+            original = b'let joined = left() ++ right\r\n'
+            for path in excluded:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(original)
+            result = self.cli('--apply', root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '')
+            for path in excluded:
+                self.assertEqual(path.read_bytes(), original)
     def test_combined_rewrites_are_idempotent(self):
         source = ('let mut value = maybe orelse { return -1 }\n'
                   'let joined = "a" ++ "b"\n')
@@ -273,28 +270,30 @@ class MigrationTests(unittest.TestCase):
     def test_file_apply_of_combined_rewrites_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'input.keel'
-            path.write_text('let mut value = maybe orelse { return -1 }\n'
-                            'let joined = "a" ++ "b"\n')
-            expected = (b'let Some(mut value) = maybe else { return -1 }\n'
-                        b'let joined = "a" + "b"\n')
-            self.assertEqual(MIGRATION.run('apply', [path]), 0)
+            path.write_bytes(b'let mut value: i64 = maybe orelse { return -1 }\r\n'
+                             b'let joined = left()++items[0] ++\r\n'
+                             b'    "++" // keep ++\r\n')
+            expected = (b'let Some(orelse_payload_1) = maybe else { return -1 }\r\n'
+                        b'let mut value: i64 = orelse_payload_1\r\n'
+                        b'let joined = left()+items[0] +\r\n'
+                        b'    "++" // keep ++\r\n')
+            first = self.cli('--apply', path)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertEqual(path.read_bytes(), expected)
-            self.assertEqual(MIGRATION.run('apply', [path]), 0)
+            second = self.cli('--apply', path)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertEqual(second.stdout, '')
             self.assertEqual(path.read_bytes(), expected)
-    def test_concatenation_checks_the_operand_and_its_block(self):
-        self.rewrite('fn f() {\n { let text = "x"; text ++ "y" }\n}\n',
-                     'fn f() {\n { let text = "x"; text + "y" }\n}\n')
+    def test_concatenation_uses_expression_tokens_without_type_resolution(self):
         for source in (
-                'fn f(text: []u8) {\n { let text = "x" }\n return text ++ "y"\n}\n',
-                'fn f(text: String, obj: Obj) { return obj.text ++ "y" }\n',
-                'fn f(text: String, obj: Obj) { return "x" ++ obj.text }\n',
-                'fn f(text: String) { return "x" ++ text.get() }\n',
-                'fn f(text: String) { use(|text: []u8| text ++ "y") }\n',
+                'return left ++ right\n',
+                'return obj.text ++ items[0]\n',
+                'return (obj.text) ++ render() ++ { suffix }\n',
+                'return left ++ -right\n',
                 'fn f[String](text: String, other: String) { return text ++ other }\n',
-                'fn f(text: String) { let Some(text) = v else { return }; text ++ "y" }\n'):
+                'fn f(left: []u8, right: []u8) { return left ++ right }\n'):
             with self.subTest(source=source):
-                issue, = self.unresolved(source)
-                self.assertEqual(issue.text, '++')
+                self.rewrite(source, source.replace('++', '+'))
     def test_associated_access_checks_top_level_receiver_and_parameter_shadowing(self):
         issue, = self.unresolved('struct T {}\nreturn mod.T::make()\n')
         self.assertEqual((issue.line, issue.column, issue.text), (2, 13, '::'))
