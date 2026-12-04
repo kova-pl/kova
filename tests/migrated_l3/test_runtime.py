@@ -679,22 +679,24 @@ static void test_rt_sim_universe_net_and_storage(void) {
     run_sim(20261125ULL, &log2, &t2);
     CHECK(t1 == t2 && log1.count == 2 && log2.count == 2 &&
           log1.payloads[0] == log2.payloads[0] && log1.payloads[1] == log2.payloads[1]);
-    keel_sim_storage_t st;
-    keel_sim_storage_init(&st);
-    int fd1 = keel_sim_storage_create(&st, "wal.log");
-    keel_sim_storage_create(&st, "unsynced.tmp");
+    keel_sim_storage_t* st = malloc(sizeof(*st));
+    CHECK(st != NULL);
+    keel_sim_storage_init(st);
+    int fd1 = keel_sim_storage_create(st, "wal.log");
+    keel_sim_storage_create(st, "unsynced.tmp");
     uint8_t page_a[KEEL_SIM_PAGE_SIZE], page_b[KEEL_SIM_PAGE_SIZE], rd[KEEL_SIM_PAGE_SIZE];
     memset(page_a, 0xAA, sizeof(page_a));
     memset(page_b, 0xBB, sizeof(page_b));
-    CHECK(keel_sim_storage_write_page(&st, fd1, 0, page_a));
-    keel_sim_storage_fsync_file(&st, fd1);
-    keel_sim_storage_fsync_dir(&st);  // makes wal.log & unsynced.tmp durable
-    keel_sim_storage_create(&st, "lost_after_crash.log");  // NOT dir-fsync'd!
-    CHECK(keel_sim_storage_write_page(&st, fd1, 0, page_b));
-    keel_sim_storage_crash_and_reboot(&st);
-    CHECK(keel_sim_storage_file_exists(&st, "wal.log"));
-    CHECK(!keel_sim_storage_file_exists(&st, "lost_after_crash.log"));
-    CHECK(keel_sim_storage_read_page(&st, fd1, 0, rd) && rd[0] == 0xAA && rd[4095] == 0xAA);
+    CHECK(keel_sim_storage_write_page(st, fd1, 0, page_a));
+    keel_sim_storage_fsync_file(st, fd1);
+    keel_sim_storage_fsync_dir(st);  // makes wal.log & unsynced.tmp durable
+    keel_sim_storage_create(st, "lost_after_crash.log");  // NOT dir-fsync'd!
+    CHECK(keel_sim_storage_write_page(st, fd1, 0, page_b));
+    keel_sim_storage_crash_and_reboot(st);
+    CHECK(keel_sim_storage_file_exists(st, "wal.log"));
+    CHECK(!keel_sim_storage_file_exists(st, "lost_after_crash.log"));
+    CHECK(keel_sim_storage_read_page(st, fd1, 0, rd) && rd[0] == 0xAA && rd[4095] == 0xAA);
+    free(st);
 }
 
 static void test_rt_std_alloc_and_chunk_pool(void) {
@@ -924,13 +926,15 @@ static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
     keel_fs_t vfs = keel_mountfs_as_fs(&mnt);
     CHECK(vfs.read_bounded(vfs.ctx, (keel_path_view_t){"assets/ver.txt", 14}, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 4);
     CHECK(vfs.write_atomic(vfs.ctx, vfs.read_only, (keel_path_view_t){"assets/x", 8}, hello, 7) == KEEL_IO_READ_ONLY);
-    keel_sim_storage_t st;
-    keel_sim_storage_init(&st);
-    keel_simfs_t sfs = {&st};
+    keel_sim_storage_t* st = malloc(sizeof(*st));
+    CHECK(st != NULL);
+    keel_sim_storage_init(st);
+    keel_simfs_t sfs = {st};
     keel_fs_t sf = keel_simfs_as_fs(&sfs);
     CHECK(sf.write_atomic(sf.ctx, sf.read_only, (keel_path_view_t){"state.bin", 9}, hello, 7) == KEEL_IO_OK);
-    keel_sim_storage_crash_and_reboot(&st);
+    keel_sim_storage_crash_and_reboot(st);
     CHECK(sf.read_bounded(sf.ctx, (keel_path_view_t){"state.bin", 9}, buf, 7, &n) == KEEL_IO_OK && memcmp(buf, "keel-fs", 7) == 0);
+    free(st);
     keel_memfs_destroy(&mfs);
 }
 typedef struct { keel_atomic_i64_t counter; keel_mutex_t mutex; int64_t guarded_sum; } ThreadState;
@@ -1159,6 +1163,13 @@ def run(stage, *command, cwd, env=None):
 
 
 def verify_runtime(compiler):
+    env = None
+    if os.name != "nt":
+        # Resolve relative TMPDIR from the caller's cwd before launching in the project.
+        tmpdir = os.environ.get("TMPDIR")
+        if tmpdir and not os.path.isabs(tmpdir):
+            env = {**os.environ, "TMPDIR": os.path.join(os.getcwd(), tmpdir)}
+
     with TemporaryDirectory(prefix="keel-runtime-") as directory:
         project = Path(directory).resolve()
         source = project / "main.keel"
@@ -1179,12 +1190,10 @@ pub fn build(mut b: Build) -> void {{
 
         cache = f"--global-cache-dir={project / 'cache'}"
         binary = project / ("probe.exe" if os.name == "nt" else "probe")
-        run("Keel frontend", compiler, "check", source, cache, cwd=project)
+        run("Keel frontend", compiler, "check", source, cache, cwd=project, env=env)
         run("C99 and Keel compilation and native link", compiler, "build", project,
-            cache, "--release", "-o", binary, cwd=project)
+            cache, "--release", "-o", binary, cwd=project, env=env)
 
-        # On POSIX, the probe checks the caller's TMPDIR or the /tmp fallback.
-        env = None
         if os.name == "nt":
             scratch = project / "runtime tmp"
             scratch.mkdir()
