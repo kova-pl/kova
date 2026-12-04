@@ -1,0 +1,627 @@
+"""Black-box migration of tests/test_cgu_codegen.cpp.
+
+Run with the build's public keelc and, optionally, its linker response file.
+The Keel probe passes fixtures to the existing KIR C ABI so malformed and
+legacy KIR, backend status codes, and per-link timings remain observable.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
+
+PROBE = """\
+extern "c" fn keel_argv(index: i64) -> String
+extern "c" fn keel_read_file(path: String) -> String
+extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String,
+    header: String, dump: i64, target: String, debug: i64) -> i64
+extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, obj: String, opt: i64,
+    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
+extern "c" fn keel_backend_link_shared_kir_ex(kir: String, output: String, obj: String, opt: i64,
+    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
+extern "c" fn keel_backend_link_wasm_kir(kir: String, output: String, obj: String, opt: i64,
+    target: String, chunks: i64, libraries: String) -> i64
+extern "c" fn keel_backend_last_timings_json() -> String
+extern "c" fn keel_host_frontend_digest(text: String) -> String
+extern "c" fn keel_host_semantic_id_64(fingerprint: String, name: String) -> u64
+
+fn main() -> i64 {
+    let mode = unsafe { keel_argv(1) }
+    let input = unsafe { keel_argv(2) }
+    let arg = unsafe { keel_argv(3) }
+    if mode == "identity" {
+        let id = unsafe { keel_host_semantic_id_64(input, arg) }
+        println(f"{id}")
+        println(unsafe { keel_host_frontend_digest(input ++ "::" ++ arg) })
+        return 0
+    }
+    let kir = unsafe { keel_read_file(input) }
+    let extra = unsafe { keel_argv(4) }
+    if mode == "inspect" || mode == "inspect-opt" {
+        let opt: i64 = if mode == "inspect-opt" { 2 } else { 0 }
+        return unsafe { keel_backend_inspect_kir_target(kir, opt, 1, "", "", 0, arg, 0) }
+    }
+    let status = unsafe {
+        if mode == "wasm" {
+            keel_backend_link_wasm_kir(kir, arg, "", 0, extra, 0, "")
+        } else if mode == "shared" {
+            keel_backend_link_shared_kir_ex(kir, arg, "", 0, 0, "", 0, 0)
+        } else if mode == "release" {
+            keel_backend_link_kir_ex(kir, arg, extra, 2, 0, "", 1, 0)
+        } else {
+            let retain: i64 = if mode == "debug" { 1 } else { 0 }
+            keel_backend_link_kir_ex(kir, arg, extra, 0, 0, "", 0, retain)
+        }
+    }
+    println(unsafe { keel_backend_last_timings_json() })
+    return status
+}
+"""
+
+MODAL_SOURCE = """\
+enum Choice { Value(i64), Empty }
+fn query(a: ref Choice, b: ref mut Choice, c: ref frozen Choice, optional: Option[ref Choice]) -> i64 {
+    return match a { Choice.Value(n) => n, Choice.Empty => 0 }
+}
+fn overwrite(value: ref mut Choice, alias: ref mut Choice) -> i64 {
+    return match *value {
+        Choice.Value(n) => { *alias = Choice.Empty; n },
+        Choice.Empty => 0,
+    }
+}
+"""
+
+CLEANUP_SOURCE = """\
+struct Resource { id: i64 }
+impl Resource { fn destroy(self) { print_i64(self.id) } }
+fn release(consume: bool) -> Result[void, i64] {
+    using let resource = Resource { id: 1 }
+    errdefer print_i64(2)
+    if consume { resource.destroy(); return Err(3) }
+    return Ok(void)
+}
+fn normal() { errdefer print_i64(9) }
+"""
+
+CLEANUP_WORD = "EXT keel_cleanup_push void i64 i32 i64 i64\n"
+CLEANUP_TYPED = "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64\n"
+CLEANUP_CALLBACKS = """\
+FN cleanup void context:i64 reason:i32
+ENDFN
+FN main i64
+EXPR (call keel_cleanup_push (int 0) (scalar i32 1) (FN_ADDR (fnptr:((i64),(i32)):(void)) cleanup) (int 0))
+EXPR (call keel_cleanup_push (int 0) (scalar i32 3) (int 0) (int 0))
+RET (int 0)
+ENDFN
+"""
+
+SOURCE_LOCATIONS = """\
+KIR 2
+; ordinary comments are ignored
+; @file 0 "alpha.keel"
+; @note ignored
+; @loc 0 3 5
+FN main i64
+; @loc 0 7 9
+LET x i64 (int 41)
+; @loc 0 8 3
+EXPR (call print_i64 (bin + (var x) (int 1)))
+RET (int 0)
+ENDFN
+"""
+
+HOST_ENTRIES = """\
+KIR 2
+FN stage1_analyze_snapshot str entry:str overlay:i64 lints:i64
+RET (var entry)
+ENDFN
+FN stage1_analyzer_available i64
+RET (int 1)
+ENDFN
+FN stage1_format_source str source:str path:str
+RET (var source)
+ENDFN
+FN main i64
+RET (int 0)
+ENDFN
+"""
+
+MISMATCHED_HOST_ENTRIES = """\
+KIR 2
+FN stage1_analyze_snapshot str entry:str overlay:u64 lints:i64
+RET (var entry)
+ENDFN
+FN stage1_format_source void
+ENDFN
+FN main i64
+RET (int 0)
+ENDFN
+"""
+
+TRAIT_DISPATCH = """\
+KIR 2
+STRUCT Widget n:i64
+TRAIT Hidden get()->i64
+TRAIT Published get()->i64
+ATTR trait Hidden private
+ATTR trait Published public
+VTABLE widget_hidden Hidden Widget get
+VTABLE widget_pub Published Widget get
+FN get i64 self:heap:Widget
+RET (int 42)
+ENDFN
+FN private_call i64 value:dyn:Hidden
+RET (dyn_call Hidden 0 i64 (var value))
+ENDFN
+FN public_call i64 value:dyn:Published
+RET (dyn_call Published 0 i64 (var value))
+ENDFN
+FN marker i64
+RET (int 0)
+ENDFN
+ATTR fn marker export "open_world_marker"
+"""
+
+
+def synthetic_kir(mutate=False):
+    lines = ["KIR 2"]
+    for function in range(200):
+        lines.append(f"FN helper_{function} i64 x:i64")
+        for step in range(50):
+            operand = "x" if step == 0 else f"v{step - 1}"
+            value = step + 1
+            if mutate and function == 97 and step == 0:
+                value += 1
+            lines.append(f"LET v{step} i64 (bin + (var {operand}) (int {value}))")
+        if function < 199:
+            lines.append(f"RET (call helper_{function + 1} (var v49))")
+        else:
+            lines.append("RET (var v49)")
+        lines.append("ENDFN")
+    lines.extend([
+        "FN main i64",
+        "LET result i64 (call helper_0 (int 1))",
+        "EXPR (call print_i64 (var result))",
+        "RET (int 0)",
+        "ENDFN",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def located_kir(path, shift_line=False):
+    lines = ["KIR 2", f'; @file 0 "{path}"']
+    for function in range(64):
+        line = 1000 + function * 10
+        statement = line + (5 if shift_line and function == 7 else 2)
+        lines.extend([
+            f"; @loc 0 {line} 1",
+            f"FN helper_{function} i64 x:i64",
+            f"; @loc 0 {statement} 2",
+            f"LET v i64 (bin + (var x) (int {function + 1}))",
+        ])
+        if function < 63:
+            lines.append(f"RET (call helper_{function + 1} (var v))")
+        else:
+            lines.append("RET (var v)")
+        lines.append("ENDFN")
+    lines.extend(["FN main i64", "RET (call helper_0 (int 1))", "ENDFN"])
+    return "\n".join(lines) + "\n"
+
+
+def context_kir(main_type, leaf_type):
+    return f"""\
+KIR 2
+FN main i64
+EXPR (ctx_get 917 {main_type})
+RET (call context_leaf)
+ENDFN
+FN context_leaf i64
+EXPR (ctx_get 917 {leaf_type})
+RET (int 0)
+ENDFN
+"""
+
+
+def invoke(*args, cwd, env, timeout=120, combined=False):
+    return subprocess.run(
+        args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if combined else subprocess.PIPE, timeout=timeout,
+    )
+
+
+def transcript(result):
+    return (
+        f"{result.args} exited {result.returncode}\n"
+        f"{result.stdout.decode(errors='replace')}"
+        f"{(result.stderr or b'').decode(errors='replace')}"
+    )
+
+
+def llvm_assembler(build_dir):
+    # CMake can find Homebrew LLVM even when its tools are off PATH.
+    cache = build_dir / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            if line.startswith("LLVM_DIR:"):
+                llvm_dir = Path(line.split("=", 1)[1]).resolve()
+                name = "llvm-as.exe" if sys.platform == "win32" else "llvm-as"
+                executable = llvm_dir / "../../../bin" / name
+                if executable.is_file():
+                    return executable.resolve()
+    return shutil.which("llvm-as")
+
+
+class CguCodegenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory(prefix="keel-cgu-")
+        cls.addClassCleanup(directory.cleanup)
+        cls.suite = Path(directory.name).resolve()
+        cls.env = dict(os.environ)
+        for name in ("KEEL_CGU_COUNT", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM"):
+            cls.env.pop(name, None)
+        cls.env.update(
+            KEEL_BACKEND_RSP=str(cls.backend_rsp),
+            KEEL_CACHE_DIR=str(cls.suite / "cache"),
+            KEEL_CGU_CACHE="1",
+            KEEL_FRONTEND_CACHE="0",
+            KEEL_GLOBAL_CACHE_DIR=str(cls.suite / "global-cache"),
+            TMPDIR=str(cls.suite),
+            TMP=str(cls.suite),
+            TEMP=str(cls.suite),
+        )
+        source = cls.suite / "probe.keel"
+        source.write_text(PROBE, encoding="utf-8")
+        cls.probe = cls.suite / ("probe" + cls.compiler.suffix)
+        result = invoke(cls.compiler, "build", source, "--self-link", "--opt=2", "-o", cls.probe,
+                        cwd=cls.suite, env=cls.env, timeout=300)
+        if result.returncode:
+            raise AssertionError(transcript(result))
+
+    def setUp(self):
+        self.work = self.suite / self._testMethodName
+        self.work.mkdir()
+        self.env = dict(
+            type(self).env, KEEL_GLOBAL_CACHE_DIR=str(self.work / "global-cache"),
+            KEEL_CACHE_DIR=str(self.work / "cache"),
+            TMPDIR=str(self.work), TMP=str(self.work), TEMP=str(self.work),
+        )
+
+    def command(self, *args, status=0, cgu_count=None, combined=False):
+        env = self.env
+        if cgu_count is not None:
+            env = dict(env, KEEL_CGU_COUNT=str(cgu_count))
+        result = invoke(*args, cwd=self.work, env=env, combined=combined)
+        self.assertEqual(result.returncode, status, transcript(result))
+        return result
+
+    def write(self, name, source):
+        path = self.work / name
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def inspect(self, kir, target="", *, optimized=False, diagnostic=None):
+        path = self.write("inspect.kir", kir)
+        mode = "inspect-opt" if optimized else "inspect"
+        result = self.command(self.probe, mode, path, target, "",
+                              status=2 if diagnostic else 0)
+        if diagnostic:
+            self.assertIn("kir deserialize error:", result.stderr.decode(), transcript(result))
+            self.assertIn(diagnostic, result.stderr.decode(), transcript(result))
+        else:
+            self.verify_llvm(result.stdout)
+        return result.stdout.decode()
+
+    def verify_llvm(self, llvm):
+        path = self.work / "emitted.ll"
+        path.write_bytes(llvm)
+        self.command(self.assembler, "--disable-output", path)
+
+    def source_llvm(self, path):
+        result = self.command(self.compiler, "check", path, "--emit-llvm", "--opt=0")
+        self.verify_llvm(result.stdout)
+        return result.stdout.decode()
+
+    def build(self, kir, name, *, mode="native", extra="", cgu_count=None, status=0):
+        path = self.write("link.kir", kir)
+        suffix = ".exe" if sys.platform == "win32" and mode in ("native", "debug", "release") else ""
+        output = self.work / (name + suffix)
+        result = self.command(self.probe, mode, path, output, extra, status=status, cgu_count=cgu_count)
+        if status == 0:
+            self.assertTrue(output.is_file(), transcript(result))
+        return output, json.loads(result.stdout), result.stderr.decode()
+
+    def run_binary(self, output):
+        result = self.command(output, combined=True)
+        return result.returncode, result.stdout
+
+    def all_misses(self, stats, minimum):
+        self.assertGreaterEqual(stats["cgu_total"], minimum, stats)
+        self.assertEqual((stats["cgu_hits"], stats["cgu_misses"]), (0, stats["cgu_total"]), stats)
+
+    def all_hits(self, stats, total):
+        self.assertEqual((stats["cgu_total"], stats["cgu_hits"], stats["cgu_misses"]),
+                         (total, total, 0), stats)
+
+    def one_miss(self, stats, total):
+        self.assertEqual((stats["cgu_total"], stats["cgu_hits"], stats["cgu_misses"]),
+                         (total, total - 1, 1), stats)
+
+    def test_modal_reference_llvm(self):
+        path = self.write("modal.keel", MODAL_SOURCE)
+        self.command(self.compiler, "check", path, "--syntax-only")
+        self.command(self.compiler, "check", path)
+        llvm = self.source_llvm(path)
+        self.assertRegex(
+            llvm, r"@keel_fn_query\(ptr nonnull %a(?:\.\d+)?, ptr nonnull %b(?:\.\d+)?, "
+                  r"ptr nonnull %c(?:\.\d+)?, ptr %optional(?:\.\d+)?\)",
+        )
+        self.assertRegex(llvm, r"load ptr, [^\n]*!nonnull")
+        self.assertNotIn("RefCell", llvm)
+        self.assertNotIn("keel_chunk_mgr_validate", llvm)
+        self.assertRegex(llvm, r"%match\.snapshot\d* = alloca %enum\.Choice")
+        self.assertRegex(llvm, r"store %enum\.Choice [^\n]+, ptr %match\.snapshot")
+        self.assertRegex(llvm, r"extractvalue %enum\.Choice [^\n]+, 0")
+        self.assertRegex(llvm, r"getelementptr [^\n]+%enum\.Choice, ptr %match\.snapshot\d*, i32 0, i32 1")
+
+    def test_cleanup_llvm(self):
+        path = self.write("cleanup.keel", CLEANUP_SOURCE)
+        self.command(self.compiler, "check", path)
+        llvm = self.source_llvm(path)
+        for marker in (
+            "alloca { ptr, ptr, ptr, i32, i32 }",
+            "call void @keel_cleanup_push",
+            "call void @keel_cleanup_disarm",
+            "call void @keel_cleanup_unwind_to",
+        ):
+            self.assertIn(marker, llvm)
+        self.assertRegex(llvm, r"call (?:zeroext )?i1 @keel_task_is_canceled\(")
+        thunks = re.findall(r'^define void @"[^"]*\.cleanup\.[^"]+"\([^\n]*\) #(\d+)',
+                            llvm, flags=re.MULTILINE)
+        self.assertTrue(thunks, "expected cleanup thunks")
+        for group in set(thunks):
+            self.assertRegex(llvm, rf"attributes #{group} = {{[^}}]*\bnounwind\b")
+        self.assertNotIn("landingpad", llvm)
+        self.assertNotIn("@malloc(", llvm)
+
+    def test_cleanup_kir_compatibility(self):
+        for declarations in (CLEANUP_WORD + CLEANUP_TYPED, CLEANUP_TYPED + CLEANUP_WORD):
+            with self.subTest(declarations=declarations):
+                llvm = self.inspect("KIR 2\n" + declarations + CLEANUP_CALLBACKS)
+                self.assertIn("declare void @keel_cleanup_push(i64, i32, i64, i64)", llvm)
+                self.assertIn("ptrtoint (ptr @keel_fn_cleanup to i64)", llvm)
+
+        for body, diagnostic in (
+            (CLEANUP_WORD + CLEANUP_WORD, "duplicate function"),
+            (CLEANUP_WORD + CLEANUP_TYPED.replace("((i64),(i32))", "((i32),(i32))"), "duplicate function"),
+            (CLEANUP_TYPED + CLEANUP_CALLBACKS, "expected"),
+        ):
+            with self.subTest(body=body):
+                self.inspect("KIR 2\n" + body, diagnostic=diagnostic)
+
+    def test_kir_source_locations(self):
+        llvm = self.inspect(SOURCE_LOCATIONS)
+        (file_id,) = re.findall(r'!(\d+) = !DIFile\(filename: "alpha\.keel"', llvm)
+        (scope,) = re.findall(rf'!(\d+) = distinct !DISubprogram\(name: "main", [^\n]*file: !{file_id}, line: 3,', llvm)
+        locations = re.findall(rf'!DILocation\(line: (\d+), column: (\d+), scope: !{scope}\)', llvm)
+        statements = {(line, column) for line, column in locations if line != "3"}
+        self.assertEqual(statements, {("7", "9"), ("8", "3")}, locations)
+        # Without statement markers the emitted instructions inherit the
+        # declaration location, including its column.
+        declaration_only = SOURCE_LOCATIONS.replace("; @loc 0 7 9\n", "").replace("; @loc 0 8 3\n", "")
+        self.assertIn("!DILocation(line: 3, column: 5,", self.inspect(declaration_only))
+        output, _, _ = self.build(SOURCE_LOCATIONS, "loc-exec")
+        self.assertEqual(self.run_binary(output), (0, b"42\n"))
+
+    def test_host_entry_symbols(self):
+        nm = shutil.which("llvm-nm") or shutil.which("nm")
+        if nm is None:
+            self.skipTest("Object symbol inspection requires llvm-nm or nm")
+        analyzer = "keel_fn_stage1_analyze_snapshot"
+        probe = "keel_fn_stage1_analyzer_available"
+        formatter = "keel_fn_stage1_format_source"
+        for name, kir, expected, absent in (
+            ("host-entry", HOST_ENTRIES,
+             {analyzer, probe, formatter, analyzer + ".value", formatter + ".value"}, set()),
+            ("host-entry-mismatched", MISMATCHED_HOST_ENTRIES,
+             {analyzer, formatter}, {analyzer + ".value", formatter + ".value"}),
+        ):
+            with self.subTest(name=name):
+                obj = self.work / (name + ".o")
+                self.build(kir, name, mode="release", extra=obj)
+                defined_only = "-U" if sys.platform == "darwin" else "--defined-only"
+                symbols = self.command(nm, "-g", defined_only, obj).stdout.decode()
+                names = {line.split()[-1].lstrip("_") for line in symbols.splitlines() if line.split()}
+                self.assertTrue(expected <= names, (expected - names, symbols))
+                self.assertFalse(absent & names, symbols)
+
+    def test_cgu_locations_key(self):
+        base = "/tmp/workspace-a/src/module.keel"
+        moved = "/tmp/workspace-b/src/module.keel"
+        _, cold, _ = self.build(located_kir(base), "located-base", mode="debug")
+        self.all_misses(cold, 2)
+        _, relocated, _ = self.build(located_kir(moved), "located-relocated", mode="debug")
+        self.all_hits(relocated, cold["cgu_total"])
+        _, shifted, _ = self.build(located_kir(base, shift_line=True), "located-shifted", mode="debug")
+        self.one_miss(shifted, cold["cgu_total"])
+
+    def test_cgu_context_slot_types(self):
+        conflict = context_kir("bool", "i64")
+        for stage, warm_type in (("cold", "i64"), ("partial", "bool"), ("all-hit", None)):
+            with self.subTest(cache=stage):
+                output, _, error = self.build(conflict, stage, cgu_count=2, status=2)
+                self.assertIn("kir deserialize error:", error)
+                self.assertIn("expected bool, got i64", error)
+                self.assertFalse(output.exists())
+                if warm_type is not None:
+                    _, warmup, _ = self.build(
+                        context_kir(warm_type, warm_type), "valid-" + warm_type, cgu_count=2,
+                    )
+                    self.all_misses(warmup, 2)
+
+    def test_wasm_cgu_cache(self):
+        kir = "KIR 2\nFN main i64\nRET (call part0)\nENDFN\n" + "".join(
+            f"FN part{i} i64\nRET (int 42)\nENDFN\n" for i in range(16)
+        )
+        _, native, _ = self.build(kir, "target-native")
+        self.all_misses(native, 2)
+        total = native["cgu_total"]
+        for target in WASM_TARGETS:
+            with self.subTest(target=target):
+                output, cold, _ = self.build(kir, target + ".wasm", mode="wasm", extra=target)
+                self.all_misses(cold, total)
+                self.assertEqual(cold["cgu_total"], total, cold)
+                output.unlink()
+                output, warm, _ = self.build(kir, target + ".wasm", mode="wasm", extra=target)
+                self.all_hits(warm, total)
+                self.assertEqual(output.read_bytes()[:4], b"\0asm")
+
+    def test_semantic_ids(self):
+        def signed(value):
+            return int.from_bytes(value.to_bytes(8, "big"), "big", signed=True)
+
+        def identity(fingerprint, name):
+            value, digest = self.command(self.probe, "identity", fingerprint, name).stdout.decode().splitlines()
+            return int(value), digest
+
+        widget = 'STRUCT widget.Item value:i64\nATTR struct widget.Item package_fingerprint "widget-fp"\n'
+        spare = "STRUCT spare.Other value:i32\n"
+        first = self.inspect(
+            'KIR 2\nPACKAGE "caller"\n' + widget + spare + """
+CTX_SLOT first "widget-fp" "widget.slot"
+CTX_KEY first i64
+FN value i64
+RET (CTX_ID first)
+ENDFN
+""", WASM_TARGETS[0])
+        second = self.inspect(
+            'KIR 2\nPACKAGE "callee"\n' + spare + widget + """
+FN value i64
+RET (CTX_ID other)
+ENDFN
+CTX_KEY other i64
+CTX_SLOT other "widget-fp" "widget.slot"
+""", WASM_TARGETS[0])
+        type_id, digest = identity("widget-fp", "widget.Item")
+        self.assertEqual(type_id, int(digest[:16], 16))
+        self.assertGreater(type_id, 2**32 - 1)
+        other_id, _ = identity("other-fp", "widget.Item")
+        self.assertNotEqual(type_id, other_id)
+        slot_id, _ = identity("widget-fp", "widget.slot")
+        for llvm in (first, second):
+            self.assertIn(f"i64 8, i64 8, i64 {signed(type_id)}", llvm)
+            self.assertIn(f"ret i64 {signed(slot_id)}", llvm)
+
+    def test_open_world_dispatch(self):
+        # The export opens the world for the inspection ABI, which emits a
+        # module rather than returning the chunk analysis summary.
+        for kir, private_is_direct in (
+            (TRAIT_DISPATCH, True),
+            (TRAIT_DISPATCH.replace("ATTR trait Hidden private\n", ""), False),
+        ):
+            with self.subTest(private_trait=private_is_direct):
+                llvm = self.inspect(kir, optimized=True)
+                for name, is_direct in (("private_call", private_is_direct), ("public_call", False)):
+                    (body,) = re.findall(rf"^define [^\n]*@keel_fn_{name}\([^\n]*\n(.*?)^}}",
+                                         llvm, flags=re.MULTILINE | re.DOTALL)
+                    if is_direct:
+                        self.assertIn("ret i64 42", body)
+                        self.assertNotRegex(body, r"\bcall\b")
+                    else:
+                        self.assertRegex(body, r"\bcall i64 %")
+
+    def test_parallel_cache_and_execution(self):
+        original = synthetic_kir()
+        mutated = synthetic_kir(mutate=True)
+        single_exe, single, _ = self.build(original, "single", extra=self.work / "single.o")
+        self.assertEqual(single["cgu_total"], 0, single)
+        single_run = self.run_binary(single_exe)
+        self.assertTrue(single_run[1], single_run)
+
+        sharded_exe, cold, _ = self.build(original, "sharded")
+        self.all_misses(cold, 8)
+        self.assertEqual(self.run_binary(sharded_exe), single_run)
+
+        _, warm, _ = self.build(original, "sharded")
+        total = cold["cgu_total"]
+        self.all_hits(warm, total)
+        relocated = original.replace("KIR 2\n", 'KIR 2\n; @file 0 "/tmp/other-workspace/src/module.keel"\n', 1)
+        _, moved, _ = self.build(relocated, "relocated")
+        self.all_hits(moved, total)
+
+        changed_exe, changed, _ = self.build(mutated, "mutated")
+        changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
+        self.one_miss(changed, total)
+        self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
+        changed_run = self.run_binary(changed_exe)
+        self.assertEqual(changed_run, self.run_binary(changed_single))
+        self.assertNotEqual(changed_run[1], single_run[1])
+
+    def test_sharded_shared_library(self):
+        library, stats, _ = self.build(synthetic_kir(), "sharded_lib", mode="shared", cgu_count=4)
+        self.assertGreaterEqual(stats["cgu_total"], 2, stats)
+        if sys.platform == "darwin":
+            symbols = self.command("nm", "-gU", library).stdout.decode()
+            self.assertNotIn("_main", symbols)
+            self.assertNotIn("_keel_fn_", symbols)
+        elif sys.platform != "win32":
+            symbols = self.command("nm", "-D", "--defined-only", library).stdout.decode()
+            self.assertNotIn("main", symbols)
+            self.assertNotIn("keel_fn_", symbols)
+
+    def test_default_debug_cache(self):
+        kir = synthetic_kir()
+        _, cold, _ = self.build(kir, "debug-default", mode="debug")
+        self.all_misses(cold, 8)
+        executable, warm, _ = self.build(kir, "debug-default", mode="debug")
+        self.all_hits(warm, cold["cgu_total"])
+        if sys.platform == "darwin":
+            debug_map = self.command("nm", "-ap", executable).stdout.decode()
+            objects = [Path(line.split(" OSO ", 1)[1].strip())
+                       for line in debug_map.splitlines() if " OSO " in line]
+            self.assertGreaterEqual(len(objects), 2, debug_map)
+            for obj in objects:
+                self.assertTrue((self.work / obj).is_file(), obj)
+
+    @unittest.skip("The compiler exposes emitted DWARF, not the raw KIR location table. "
+                   "Exact file-table size, stored numeric file ID and raw instruction count are unobservable.")
+    def test_raw_kir_location_table(self):
+        pass
+
+    @unittest.skip("The inspection ABI exposes optimized dispatch in LLVM, but does not return "
+                   "the analysis summary's open_world, closed_world, target count or monomorphic target map.")
+    def test_raw_devirtualization_summary(self):
+        pass
+
+    @unittest.skip("The public compiler uses Stage-1. Stage-0 parser and checker behavior, "
+                   "its pattern.enum spelling and zeroext on its cancellation call require the legacy frontend.")
+    def test_stage0_specific_codegen(self):
+        pass
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("backend_rsp", type=Path, nargs="?")
+    parser.add_argument("--llvm-as", type=Path, help="LLVM assembler from the compiler's LLVM build")
+    args = parser.parse_args()
+    CguCodegenTests.compiler = args.compiler.resolve()
+    CguCodegenTests.backend_rsp = (
+        args.backend_rsp or os.environ.get("KEEL_BACKEND_RSP") or
+        args.compiler.absolute().with_name("keel_backend_libs.rsp")
+    )
+    CguCodegenTests.backend_rsp = Path(CguCodegenTests.backend_rsp).resolve()
+    assembler = args.llvm_as or llvm_assembler(CguCodegenTests.backend_rsp.parent)
+    if assembler is None:
+        parser.error("LLVM verification requires llvm-as. Supply --llvm-as if LLVM is off PATH.")
+    CguCodegenTests.assembler = Path(assembler).resolve()
+    unittest.main(argv=[sys.argv[0]], verbosity=2)
