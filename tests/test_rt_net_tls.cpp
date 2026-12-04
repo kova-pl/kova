@@ -588,10 +588,21 @@ void test_mtls_bad_config(const Certificates& certs) {
     const auto port = keel_net_local_port(listener.fd);
     Socket client(keel_tcp_connect_addr("127.0.0.1", port));
     Socket peer(keel_tcp_accept(listener.fd));
+    const std::pair<const char*, const char*> invalid_credentials[]{
+        {"", nullptr},
+        {nullptr, ""},
+        {"", ""},
+        {certs.client_chain.c_str(), nullptr},
+        {nullptr, certs.client_key.c_str()},
+        {certs.client_chain.c_str(), ""},
+        {"", certs.client_key.c_str()},
+    };
+    for (const auto& [cert, key] : invalid_credentials) {
+        require(keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), cert, key,
+                                       KEEL_TLS_VERSION_1_3, 1) == KEEL_TLS_BAD_CONFIG,
+                "reject missing or empty client credential paths before checking the deadline");
+    }
     const auto until = deadline();
-    require(keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), certs.client_chain.c_str(),
-                                   nullptr, KEEL_TLS_VERSION_1_3, until) == KEEL_TLS_BAD_CONFIG,
-            "client config requires the certificate chain and key together");
     require(keel_tls_connect_fd_ex(client.fd, "localhost", certs.ca.c_str(), certs.client_chain.c_str(),
                                    certs.untrusted_key.c_str(), KEEL_TLS_VERSION_1_3, until) == KEEL_TLS_BAD_CONFIG,
             "reject mismatched client private key");

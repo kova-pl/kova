@@ -476,10 +476,11 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
                              int32_t minimum_version, uint64_t deadline, bool server) {
     keel_tls_status_t status = keel_tls_backend_status();
     if (status != KEEL_TLS_OK) return status;
-    bool has_cert = cert_file && cert_file[0];
-    bool has_key = key_file && key_file[0];
+    bool has_cert = cert_file != NULL;
+    bool has_key = key_file != NULL;
     bool verify_peer = !server || ca_file != NULL;
     if (fd < 0 || has_cert != has_key ||
+        (has_cert && !cert_file[0]) || (has_key && !key_file[0]) ||
         (server ? (!has_cert || (ca_file && !ca_file[0])) : (!hostname || !hostname[0])) ||
         (minimum_version != KEEL_TLS_VERSION_1_2 && minimum_version != KEEL_TLS_VERSION_1_3)) {
         return KEEL_TLS_BAD_CONFIG;

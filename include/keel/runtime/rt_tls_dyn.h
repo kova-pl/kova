@@ -35,11 +35,11 @@ int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_fi
                            uint64_t deadline_ns);
 
 /* Same socket ownership, trust and deadline rules. Pass a keel_tls_version_t
- * value for minimum_version. The optional client certificate chain and key
- * must be supplied together. Certificate chains are leaf-first PEM files and
- * keys are unencrypted PEM files. Client hostname or IP verification is always
- * enabled. With TLS 1.3, connect can complete before the server accepts the
- * client certificate. A rejection can surface on the next I/O. */
+ * value for minimum_version. Pass NULL for both client credential paths to
+ * omit them, or supply two nonempty paths. Certificate chains are leaf-first
+ * PEM files and keys are unencrypted PEM files. Hostname or IP verification
+ * is always enabled. With TLS 1.3, connect can complete before the server
+ * accepts the client certificate. A rejection can surface on the next I/O. */
 int64_t keel_tls_connect_fd_ex(int64_t fd, const char* hostname, const char* ca_file,
                                const char* cert_file, const char* key_file,
                                int32_t minimum_version, uint64_t deadline_ns);
