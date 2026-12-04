@@ -1,0 +1,1029 @@
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#elif !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "keel/runtime/rt_obs_stub.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        abort(); \
+    } \
+} while (0)
+
+#define ABI_CHECK(name, expr) typedef char check_##name[(expr) ? 1 : -1]
+ABI_CHECK(wire_header_size, sizeof(keel_obs_wire_hdr_t) == 32);
+ABI_CHECK(wire_request_id_offset, offsetof(keel_obs_wire_hdr_t, request_id) == 16);
+ABI_CHECK(wire_crc_offset, offsetof(keel_obs_wire_hdr_t, crc32) == 28);
+ABI_CHECK(predicate_instruction_size, sizeof(keel_obs_pred_insn_t) == 16);
+ABI_CHECK(predicate_immediate_offset, offsetof(keel_obs_pred_insn_t, imm) == 8);
+ABI_CHECK(event_record_size, sizeof(keel_obs_event_rec_t) == 64);
+ABI_CHECK(event_fields_offset, offsetof(keel_obs_event_rec_t, fields) == 40);
+ABI_CHECK(entity_async_sites_offset, offsetof(keel_obs_entity_snap_t, async_sites) == 52);
+ABI_CHECK(entity_async_sites_size, sizeof(((keel_obs_entity_snap_t){0}).async_sites) == 16);
+#undef ABI_CHECK
+
+#define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+enum {
+    open_prefix = offsetof(keel_obs_open_req_t, plan),
+    page_prefix = offsetof(keel_obs_page_t, records),
+    default_ttl = 500,
+    site = KEEL_OBS_TASK_PARK,
+};
+static const int64_t sentinel = INT64_C(0x436172644e756d21);
+
+/* Keep the clock counters independent of the lock used for thread handshakes
+ * so reading the clock does not serialize the producer and consumer. */
+#ifdef _WIN32
+typedef HANDLE test_thread_t;
+typedef DWORD test_thread_id_t;
+typedef DWORD (WINAPI *test_thread_fn)(void *);
+#define TEST_THREAD_ENTRY DWORD WINAPI
+static SRWLOCK test_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE test_changed = CONDITION_VARIABLE_INIT;
+
+static void lock_test_state(void) { AcquireSRWLockExclusive(&test_lock); }
+static void unlock_test_state(void) { ReleaseSRWLockExclusive(&test_lock); }
+static void wait_for_state_change(void) {
+    CHECK(SleepConditionVariableSRW(&test_changed, &test_lock, INFINITE, 0));
+}
+static void signal_state_change(void) { WakeConditionVariable(&test_changed); }
+static void yield_thread(void) { SwitchToThread(); }
+static test_thread_id_t current_thread(void) { return GetCurrentThreadId(); }
+static bool same_thread(test_thread_id_t a, test_thread_id_t b) { return a == b; }
+
+static uint64_t load_counter(uint64_t *value) {
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)value, 0, 0);
+}
+
+static void add_counter(uint64_t *value, uint64_t amount) {
+    InterlockedExchangeAdd64((volatile LONG64 *)value, (LONG64)amount);
+}
+
+static test_thread_t start_thread(test_thread_fn fn, void *context) {
+    test_thread_t thread = CreateThread(NULL, 0, fn, context, 0, NULL);
+    CHECK(thread != NULL);
+    return thread;
+}
+
+static void join_thread(test_thread_t thread) {
+    CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    CHECK(CloseHandle(thread));
+}
+#else
+typedef pthread_t test_thread_t;
+typedef pthread_t test_thread_id_t;
+typedef void *(*test_thread_fn)(void *);
+#define TEST_THREAD_ENTRY void *
+static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t test_changed = PTHREAD_COND_INITIALIZER;
+
+static void lock_test_state(void) { CHECK(pthread_mutex_lock(&test_lock) == 0); }
+static void unlock_test_state(void) { CHECK(pthread_mutex_unlock(&test_lock) == 0); }
+static void wait_for_state_change(void) {
+    CHECK(pthread_cond_wait(&test_changed, &test_lock) == 0);
+}
+static void signal_state_change(void) { CHECK(pthread_cond_signal(&test_changed) == 0); }
+static void yield_thread(void) { sched_yield(); }
+static test_thread_id_t current_thread(void) { return pthread_self(); }
+static bool same_thread(test_thread_id_t a, test_thread_id_t b) { return pthread_equal(a, b); }
+
+static uint64_t load_counter(uint64_t *value) {
+    return __atomic_load_n(value, __ATOMIC_RELAXED);
+}
+
+static void add_counter(uint64_t *value, uint64_t amount) {
+    __atomic_fetch_add(value, amount, __ATOMIC_RELAXED);
+}
+
+static test_thread_t start_thread(test_thread_fn fn, void *context) {
+    test_thread_t thread;
+    CHECK(pthread_create(&thread, NULL, fn, context) == 0);
+    return thread;
+}
+
+static void join_thread(test_thread_t thread) {
+    CHECK(pthread_join(thread, NULL) == 0);
+}
+#endif
+
+typedef struct {
+    uint64_t now;
+    uint64_t reads;
+    test_thread_id_t paused_thread;
+    bool pause_enabled;
+    bool thread_registered;
+    bool entered;
+    bool resume;
+} test_clock_t;
+
+static uint64_t read_clock(void *context) {
+    test_clock_t *clock = context;
+    const uint64_t now = load_counter(&clock->now);
+    add_counter(&clock->reads, 1);
+    if (clock->pause_enabled) {
+        lock_test_state();
+        if (clock->thread_registered && same_thread(clock->paused_thread, current_thread())) {
+            clock->entered = true;
+            signal_state_change();
+            while (!clock->resume)
+                wait_for_state_change();
+        }
+        unlock_test_state();
+    }
+    return now;
+}
+
+static uint64_t clock_reads(test_clock_t *clock) {
+    return load_counter(&clock->reads);
+}
+
+static void advance_clock(test_clock_t *clock, uint64_t ns) {
+    add_counter(&clock->now, ns);
+}
+
+static keel_obs_config_t config_for(test_clock_t *clock) {
+    keel_obs_config_t config = {0};
+    for (size_t i = 0; i < KEEL_OBS_TOKEN_BYTES; ++i)
+        config.auth.token[i] = (uint8_t)(i + 97);
+    for (size_t i = 0; i < KEEL_OBS_BUILD_ID_BYTES; ++i)
+        config.auth.build_id[i] = (uint8_t)(i + 201);
+    config.worker_count = 2;
+    config.ring_capacity = 8;
+    config.attempts_per_worker = 32;
+    config.page_units_per_worker = 32;
+    config.probe_units = 8;
+    config.soft_pressure = 2;
+    config.hard_pressure = 4;
+    config.max_ttl_ns = 1000;
+    config.budget_window_ns = 10;
+    config.cooldown_ns = 100;
+    config.probe_window_ns = 20;
+    config.clock = read_clock;
+    config.clock_ctx = clock;
+    return config;
+}
+
+static keel_obs_stub_t *init_stub(const keel_obs_config_t *config) {
+    keel_obs_stub_t *stub = keel_obs_init(config);
+    CHECK(stub);
+    return stub;
+}
+
+typedef struct {
+    keel_obs_payload_t body;
+    uint32_t len;
+    keel_obs_opcode_t op;
+} request_t;
+
+static keel_obs_status_t call_request(keel_obs_stub_t *stub, request_t *req) {
+    return keel_obs_request(stub, (uint16_t)req->op, &req->body, &req->len);
+}
+
+static const keel_obs_pred_insn_t predicate[] = {
+    {KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 0, 0},
+    {KEEL_OBS_PRED_RET, 0, 0, 0, 0, 0},
+};
+
+static request_t open_request(const keel_obs_config_t *cfg, uint64_t key,
+                              uint64_t ttl, uint32_t target) {
+    request_t req = {.len = open_prefix + sizeof(predicate), .op = KEEL_OBS_OP_OPEN_LEASE};
+    req.body.open.auth = cfg->auth;
+    memcpy(req.body.open.idempotency_key, &key, sizeof(key));
+    req.body.open.ttl_ns = ttl;
+    req.body.open.site_id = target;
+    req.body.open.count = ARRAY_COUNT(predicate);
+    memcpy(req.body.open.plan, predicate, sizeof(predicate));
+    return req;
+}
+
+static request_t poll_request(const keel_obs_config_t *cfg, uint64_t id,
+                              uint32_t worker, uint32_t limit) {
+    request_t req = {.len = sizeof(keel_obs_poll_req_t), .op = KEEL_OBS_OP_POLL_RING};
+    req.body.poll = (keel_obs_poll_req_t){cfg->auth, id, worker, limit};
+    return req;
+}
+
+static request_t close_request(const keel_obs_config_t *cfg, uint64_t id) {
+    request_t req = {.len = sizeof(keel_obs_close_req_t), .op = KEEL_OBS_OP_CLOSE_LEASE};
+    req.body.close = (keel_obs_close_req_t){cfg->auth, id};
+    return req;
+}
+
+static request_t overview_request(const keel_obs_config_t *cfg) {
+    request_t req = {.len = sizeof(keel_obs_auth_t), .op = KEEL_OBS_OP_OVERVIEW};
+    req.body.auth = cfg->auth;
+    return req;
+}
+
+static keel_obs_lease_t open_lease(keel_obs_stub_t *stub, const keel_obs_config_t *cfg,
+                                  uint64_t key, uint64_t ttl, uint32_t target) {
+    request_t req = open_request(cfg, key, ttl, target);
+    CHECK(call_request(stub, &req) == KEEL_OBS_OK);
+    CHECK(req.len == sizeof(keel_obs_lease_t));
+    return req.body.lease;
+}
+
+static keel_obs_event_rec_t event(uint64_t id, int64_t scalar, int64_t private_value,
+                                  uint32_t target) {
+    return (keel_obs_event_rec_t){
+        .entity_id = id,
+        .request_tag = 22,
+        .generation = 31,
+        .site_id = target,
+        .fields = {scalar, 42, private_value},
+    };
+}
+
+static keel_obs_event_rec_t task_event(uint64_t id, int64_t scalar) {
+    return event(id, scalar, sentinel, site);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static size_t resident_memory_bytes(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (size_t)info.phys_footprint;
+#else
+    FILE *file = fopen("/proc/self/statm", "r");
+    if (!file)
+        return 0;
+    unsigned long total = 0, resident = 0;
+    const int matched = fscanf(file, "%lu %lu", &total, &resident);
+    fclose(file);
+    if (matched != 2)
+        return 0;
+    return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+#endif
+}
+#endif
+
+static void wire_abi_and_crc(void) {
+    const keel_obs_wire_hdr_t header = {
+        KEEL_OBS_WIRE_MAGIC, KEEL_OBS_WIRE_VERSION, KEEL_OBS_OP_POLL_RING,
+        9, 0, UINT64_C(0x0102030405060708), 0, 0xdeadbeefu,
+    };
+    CHECK(keel_obs_wire_crc32(&header, "123456789") == 0x8c463d9du);
+    const uint8_t prefix[] = {0x4b, 0x4f, 0x42, 0x53, 1, 0, 7, 0};
+    CHECK(memcmp(&header, prefix, sizeof(prefix)) == 0);
+    for (uint32_t i = 0; i < KEEL_OBS_TIER0_COUNT; ++i) {
+        const keel_obs_tier0_site_t *anchor = &keel_obs_tier0_sites[i];
+        CHECK(anchor->site_id == i + 1 && anchor->event_kind == i + 1);
+        CHECK((anchor->allowed_field_mask & ~anchor->sensitive_mask) != 0);
+        CHECK((anchor->sensitive_mask & 4) != 0);
+    }
+}
+
+static void valid_predicates(void) {
+    const struct {
+        keel_obs_pred_opcode_t op;
+        int64_t a;
+        int64_t b;
+        bool result;
+    } cases[] = {
+        {KEEL_OBS_PRED_EQ, 1, 1, true}, {KEEL_OBS_PRED_EQ, 1, 2, false},
+        {KEEL_OBS_PRED_NE, -1, 1, true}, {KEEL_OBS_PRED_NE, 1, 1, false},
+        {KEEL_OBS_PRED_LT, -1, 0, true}, {KEEL_OBS_PRED_LT, 0, 0, false},
+        {KEEL_OBS_PRED_LE, 1, 1, true}, {KEEL_OBS_PRED_LE, 2, 1, false},
+        {KEEL_OBS_PRED_GT, 0, -1, true}, {KEEL_OBS_PRED_GT, 0, 0, false},
+        {KEEL_OBS_PRED_GE, 1, 1, true}, {KEEL_OBS_PRED_GE, 1, 2, false},
+        {KEEL_OBS_PRED_AND, 1, 2, true}, {KEEL_OBS_PRED_AND, 0, 2, false},
+        {KEEL_OBS_PRED_OR, 0, 2, true}, {KEEL_OBS_PRED_OR, 0, 0, false},
+        {KEEL_OBS_PRED_NOT, 0, 2, true}, {KEEL_OBS_PRED_NOT, 1, 0, false},
+        {KEEL_OBS_PRED_BITAND, 1, 3, true}, {KEEL_OBS_PRED_BITAND, 1, 2, false},
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX] = {
+            [0] = {KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 0, 0},
+            [1] = {KEEL_OBS_PRED_CONST_I64, 1, 0, 0, 0, cases[i].b},
+            [2] = {(uint8_t)cases[i].op, 2, 0, 1, 0, 0},
+            [KEEL_OBS_PRED_MAX - 1] = {KEEL_OBS_PRED_RET, 0, 2, 0, 0, 0},
+        };
+        const keel_obs_scalars_t scalars = {{cases[i].a, 0, sentinel}};
+        CHECK(keel_obs_pred_verify(plan, ARRAY_COUNT(plan), 1, 0));
+        CHECK(keel_obs_pred_eval(plan, ARRAY_COUNT(plan), scalars) == cases[i].result);
+    }
+}
+
+static uint32_t next_random(uint32_t *rng) {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    return *rng;
+}
+
+static void malformed_predicates(void) {
+    uint32_t rng = 0x6e2b0d9du;
+    for (uint32_t iteration = 0; iteration < 100000; ++iteration) {
+        keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX] = {0};
+        uint32_t count = 4 + next_random(&rng) % (KEEL_OBS_PRED_MAX - 3);
+        for (uint32_t i = 0; i < count - 1; ++i) {
+            const uint8_t dst = (uint8_t)(next_random(&rng) % 14);
+            plan[i] = (keel_obs_pred_insn_t){KEEL_OBS_PRED_CONST_I64, dst, 0, 0, 0,
+                                             next_random(&rng)};
+        }
+        plan[0].dst = 0;
+        plan[count - 1] = (keel_obs_pred_insn_t){KEEL_OBS_PRED_RET, 0, 0, 0, 0, 0};
+        keel_obs_pred_insn_t *insn = &plan[1 + next_random(&rng) % (count - 2)];
+        const keel_obs_pred_insn_t *input = plan;
+        switch (iteration % 12) {
+        case 0: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 2, 0}; break;
+        case 1: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 1, 0}; break;
+        case 2: insn->op = (uint8_t)(14 + next_random(&rng) % 242); break;
+        case 3: insn->dst = (uint8_t)(16 + next_random(&rng) % 240); break;
+        case 4: insn->src1 = (uint8_t)(16 + next_random(&rng) % 240); break;
+        case 5: count = 33 + next_random(&rng) % 0xffff0000u; break;
+        case 6: plan[count - 1].op = KEEL_OBS_PRED_CONST_I64; break;
+        case 7: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_NOT, 0, 15, 0, 0, 0}; break;
+        case 8: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_EQ, 0, 0, 15, 0, 0}; break;
+        case 9: insn->op = KEEL_OBS_PRED_RET; break;
+        case 10:
+            *insn = (keel_obs_pred_insn_t){
+                KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 3 + next_random(&rng) % 100, 0,
+            };
+            break;
+        case 11:
+            if (next_random(&rng) & 1)
+                input = NULL;
+            else
+                count = 0;
+            break;
+        }
+        CHECK(!keel_obs_pred_verify(input, count, 5, 4));
+    }
+}
+
+static bool contains_bytes(const void *buffer, size_t len, const void *token, size_t token_len) {
+    const unsigned char *bytes = buffer;
+    for (size_t i = 0; i + token_len <= len; ++i) {
+        if (memcmp(bytes + i, token, token_len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void sensitive_fields_are_double_blind(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.ring_capacity = 512;
+    cfg.attempts_per_worker = 600;
+    cfg.page_units_per_worker = 600;
+    enum { expected_hits = 256 };
+    keel_obs_event_rec_t baseline[expected_hits];
+    const int64_t private_values[] = {sentinel, -sentinel};
+    for (size_t value_index = 0; value_index < ARRAY_COUNT(private_values); ++value_index) {
+        const int64_t private_value = private_values[value_index];
+        keel_obs_stub_t *stub = init_stub(&cfg);
+        request_t denied = open_request(&cfg, 1, default_ttl, KEEL_OBS_ISOLATE_FAULT);
+        denied.body.open.plan[0].field_idx = 1;
+        CHECK(call_request(stub, &denied) == KEEL_OBS_BAD_REQUEST);
+        denied = open_request(&cfg, 1, default_ttl, KEEL_OBS_ISOLATE_FAULT);
+        denied.body.open.plan[0].field_idx = 2;
+        CHECK(call_request(stub, &denied) == KEEL_OBS_BAD_REQUEST);
+
+        const keel_obs_lease_t lease = open_lease(stub, &cfg, 1, default_ttl, KEEL_OBS_ISOLATE_FAULT);
+        uint32_t hits = 0;
+        for (uint32_t i = 0; i < 512; ++i) {
+            keel_obs_event_rec_t rec = event(i, i % 2, private_value, KEEL_OBS_ISOLATE_FAULT);
+            rec.fields[1] = private_value;
+            const keel_obs_emit_result_t result = keel_obs_emit(stub, 0, rec);
+            CHECK(result == (i % 2 ? KEEL_OBS_EMIT_RECORDED : KEEL_OBS_EMIT_FILTERED));
+            hits += result == KEEL_OBS_EMIT_RECORDED;
+        }
+        CHECK(hits == expected_hits);
+
+        keel_obs_event_rec_t actual[expected_hits];
+        for (uint32_t i = 0; i < hits; i += KEEL_OBS_PAGE_MAX) {
+            request_t poll = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+            CHECK(call_request(stub, &poll) == (i + KEEL_OBS_PAGE_MAX == hits
+                                                  ? KEEL_OBS_OK : KEEL_OBS_PARTIAL));
+            const keel_obs_page_t *page = &poll.body.page;
+            CHECK(page->count == KEEL_OBS_PAGE_MAX && page->dropped == 0);
+            for (uint32_t j = 0; j < page->count; ++j) {
+                const keel_obs_event_rec_t *rec = &page->records[j];
+                CHECK(rec->fields[0] == 1 && rec->fields[1] == 0 && rec->fields[2] == 0);
+                CHECK(rec->entity_id == 2 * (i + j) + 1);
+                actual[i + j] = *rec;
+            }
+            CHECK(!contains_bytes(page, poll.len, &private_value, sizeof(private_value)));
+        }
+        if (value_index == 0)
+            memcpy(baseline, actual, sizeof(baseline));
+        else
+            CHECK(memcmp(actual, baseline, hits * sizeof(actual[0])) == 0);
+        keel_obs_destroy(stub);
+    }
+}
+
+static void miss_storm_and_pool(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_config_t missing_auth = cfg;
+    memset(missing_auth.auth.build_id, 0, sizeof(missing_auth.auth.build_id));
+    CHECK(!keel_obs_init(&missing_auth));
+    missing_auth = cfg;
+    memset(missing_auth.auth.token, 0, sizeof(missing_auth.auth.token));
+    CHECK(!keel_obs_init(&missing_auth));
+    cfg.pool_bytes = 1024;
+    CHECK(!keel_obs_init(&cfg));
+    cfg.pool_bytes = KEEL_OBS_MAX_POOL_BYTES + 1;
+    CHECK(!keel_obs_init(&cfg));
+    cfg.pool_bytes = 64 * 1024;
+    cfg.ring_capacity = 1u << 31;
+    CHECK(!keel_obs_init(&cfg));
+    cfg.ring_capacity = 8;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 11, default_ttl, site);
+    const uint64_t reads = clock_reads(&clock);
+    for (uint32_t worker = 0; worker < cfg.worker_count; ++worker) {
+        for (uint32_t i = 0; i < 100000; ++i) {
+            CHECK(keel_obs_emit(stub, worker, task_event(i, 0)) ==
+                  (i < cfg.attempts_per_worker ? KEEL_OBS_EMIT_FILTERED
+                                               : KEEL_OBS_EMIT_THROTTLED));
+        }
+    }
+    CHECK(clock_reads(&clock) == reads + cfg.worker_count * cfg.attempts_per_worker);
+    request_t poll = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &poll) == KEEL_OBS_OK);
+    CHECK(poll.len == page_prefix && poll.body.page.count == 0 && poll.body.page.dropped == 0);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_DEGRADED);
+    CHECK(keel_obs_emit(stub, 0, task_event(1, 1)) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(keel_obs_health(stub, cfg.soft_pressure) == KEEL_OBS_OPEN);
+    keel_obs_destroy(stub);
+}
+
+static void drop_newest_and_page_budget(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.ring_capacity = 4;
+    cfg.attempts_per_worker = 8;
+    cfg.page_units_per_worker = 5;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 21, default_ttl, site);
+    for (uint32_t i = 0; i < 8; ++i)
+        CHECK(keel_obs_emit(stub, 0, task_event(i, 1)) ==
+              (i < 4 ? KEEL_OBS_EMIT_RECORDED : KEEL_OBS_EMIT_DROPPED));
+    CHECK(keel_obs_emit(stub, 0, task_event(8, 1)) == KEEL_OBS_EMIT_THROTTLED);
+
+    request_t first = poll_request(&cfg, lease.lease_id, 0, 2);
+    CHECK(call_request(stub, &first) == KEEL_OBS_PARTIAL);
+    CHECK(first.len == page_prefix + 2 * sizeof(keel_obs_event_rec_t));
+    CHECK(first.body.page.count == 2 && first.body.page.dropped == 4);
+    CHECK(first.body.page.records[0].entity_id == 0 && first.body.page.records[1].entity_id == 1);
+
+    request_t second = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &second) == KEEL_OBS_PARTIAL);
+    CHECK(second.body.page.count == 1 && second.body.page.records[0].entity_id == 2);
+    request_t exhausted = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &exhausted) == KEEL_OBS_PARTIAL && exhausted.len == 0);
+
+    for (uint32_t i = 0; i < cfg.page_units_per_worker; ++i) {
+        request_t empty = poll_request(&cfg, lease.lease_id, 1, KEEL_OBS_PAGE_MAX);
+        CHECK(call_request(stub, &empty) == KEEL_OBS_OK);
+        CHECK(empty.len == page_prefix && empty.body.page.count == 0);
+    }
+    request_t no_units = poll_request(&cfg, lease.lease_id, 1, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &no_units) == KEEL_OBS_PARTIAL && no_units.len == 0);
+    keel_obs_destroy(stub);
+}
+
+static void breaker_transitions(void) {
+    test_clock_t clock = {.now = 1000};
+    const keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t initial = open_lease(stub, &cfg, 31, default_ttl, site);
+    CHECK(keel_obs_health(stub, cfg.soft_pressure) == KEEL_OBS_DEGRADED);
+    request_t degraded = open_request(&cfg, 32, default_ttl, site);
+    CHECK(call_request(stub, &degraded) == KEEL_OBS_DENIED);
+    CHECK(keel_obs_health(stub, cfg.soft_pressure) == KEEL_OBS_OPEN);
+    request_t details = overview_request(&cfg);
+    CHECK(call_request(stub, &details) == KEEL_OBS_OK);
+    CHECK(details.body.overview.disabled_gen == 1);
+    CHECK(details.body.overview.cooldown_until_ns == 1100);
+    CHECK(details.body.overview.breaker_state == KEEL_OBS_OPEN);
+    request_t retired = poll_request(&cfg, initial.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &retired) == KEEL_OBS_EXPIRED);
+
+    advance_clock(&clock, cfg.cooldown_ns - 1);
+    for (uint32_t key = 31; key <= 33; ++key) {
+        request_t during = open_request(&cfg, key, default_ttl, site);
+        CHECK(call_request(stub, &during) == KEEL_OBS_BREAKER_OPEN);
+    }
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_OPEN);
+    advance_clock(&clock, 1);
+    request_t still_open = open_request(&cfg, 32, default_ttl, site);
+    CHECK(call_request(stub, &still_open) == KEEL_OBS_BREAKER_OPEN);
+    CHECK(keel_obs_health(stub, cfg.soft_pressure) == KEEL_OBS_OPEN);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_HALF_OPEN);
+    const keel_obs_lease_t probe = open_lease(stub, &cfg, 32, default_ttl, site);
+    CHECK(probe.expires_mono_ns == 1100 + cfg.probe_window_ns);
+    CHECK(keel_obs_emit(stub, 1, task_event(99, 1)) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(keel_obs_emit(stub, 0, task_event(1, 1)) == KEEL_OBS_EMIT_RECORDED);
+    request_t another_probe = open_request(&cfg, 33, default_ttl, site);
+    CHECK(call_request(stub, &another_probe) == KEEL_OBS_DENIED);
+    advance_clock(&clock, cfg.probe_window_ns - 1);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_HALF_OPEN);
+    advance_clock(&clock, 1);
+    keel_obs_worker_tick(stub, 0);
+    request_t after_probe = open_request(&cfg, 33, default_ttl, site);
+    CHECK(call_request(stub, &after_probe) == KEEL_OBS_DENIED);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_CLOSED);
+
+    CHECK(keel_obs_health(stub, cfg.hard_pressure) == KEEL_OBS_OPEN);
+    advance_clock(&clock, cfg.cooldown_ns);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_HALF_OPEN);
+    open_lease(stub, &cfg, 33, default_ttl, site);
+    for (uint32_t i = 0; i < cfg.probe_units / 2; ++i)
+        CHECK(keel_obs_emit(stub, 0, task_event(i, 0)) == KEEL_OBS_EMIT_FILTERED);
+    CHECK(keel_obs_emit(stub, 0, task_event(44, 0)) == KEEL_OBS_EMIT_THROTTLED);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_OPEN);
+    details = overview_request(&cfg);
+    CHECK(call_request(stub, &details) == KEEL_OBS_OK);
+    CHECK(details.body.overview.disabled_gen == 3);
+    CHECK(details.body.overview.cooldown_until_ns == clock.now + cfg.cooldown_ns);
+    keel_obs_destroy(stub);
+}
+
+static void lease_ttl_and_rate_limit(void) {
+    test_clock_t clock = {.now = 1000};
+    const keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t original = open_lease(stub, &cfg, 41, 50, site);
+    advance_clock(&clock, 49);
+    const keel_obs_lease_t retry = open_lease(stub, &cfg, 41, 999, site);
+    CHECK(retry.lease_id == original.lease_id && retry.expires_mono_ns == 1050);
+    CHECK(keel_obs_emit(stub, 1, task_event(1, 1)) == KEEL_OBS_EMIT_RECORDED);
+    advance_clock(&clock, 1);
+    keel_obs_worker_tick(stub, 0);
+    const uint64_t reads = clock_reads(&clock);
+    CHECK(keel_obs_emit(stub, 1, task_event(2, 1)) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(clock_reads(&clock) == reads);
+    request_t stale = open_request(&cfg, 41, 999, site);
+    CHECK(call_request(stub, &stale) == KEEL_OBS_EXPIRED);
+    CHECK(stale.len == sizeof(keel_obs_lease_t) && stale.body.lease.lease_id == original.lease_id);
+    CHECK(stale.body.lease.expires_mono_ns == original.expires_mono_ns);
+
+    const keel_obs_lease_t fresh = open_lease(stub, &cfg, 42, default_ttl, site);
+    request_t poll = poll_request(&cfg, fresh.lease_id, 1, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &poll) == KEEL_OBS_OK && poll.body.page.count == 0);
+    request_t close = close_request(&cfg, fresh.lease_id);
+    CHECK(call_request(stub, &close) == KEEL_OBS_OK);
+    request_t churn = open_request(&cfg, 43, default_ttl, site);
+    CHECK(call_request(stub, &churn) == KEEL_OBS_DENIED);
+    advance_clock(&clock, cfg.budget_window_ns);
+    CHECK(open_lease(stub, &cfg, 43, default_ttl, site).lease_id == fresh.lease_id + 1);
+
+    clock.now = UINT64_MAX;
+    request_t failed_clock = open_request(&cfg, 44, default_ttl, site);
+    CHECK(call_request(stub, &failed_clock) == KEEL_OBS_UNAVAILABLE);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_OPEN);
+    keel_obs_destroy(stub);
+}
+
+static void finite_idempotency_history(void) {
+    test_clock_t clock = {.now = 1000};
+    const keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    for (uint32_t i = 1; i <= KEEL_OBS_MAX_LEASE_KEYS; ++i) {
+        const keel_obs_lease_t lease = open_lease(stub, &cfg, i, default_ttl, site);
+        CHECK(lease.lease_id == i);
+        request_t close = close_request(&cfg, lease.lease_id);
+        CHECK(call_request(stub, &close) == KEEL_OBS_OK);
+        advance_clock(&clock, cfg.budget_window_ns);
+    }
+    request_t full = open_request(&cfg, KEEL_OBS_MAX_LEASE_KEYS + 1, default_ttl, site);
+    CHECK(call_request(stub, &full) == KEEL_OBS_DENIED);
+    request_t old = open_request(&cfg, 1, default_ttl, site);
+    CHECK(call_request(stub, &old) == KEEL_OBS_EXPIRED);
+    CHECK(old.body.lease.lease_id == 1 && old.body.lease.expires_mono_ns == 1500);
+    keel_obs_destroy(stub);
+}
+
+typedef struct {
+    keel_obs_stub_t *stub;
+    uint32_t attempts;
+    bool done;
+} ring_producer_t;
+
+static TEST_THREAD_ENTRY produce_ring(void *context) {
+    ring_producer_t *producer = context;
+    for (uint32_t i = 1; i <= producer->attempts; ++i) {
+        const keel_obs_emit_result_t result = keel_obs_emit(producer->stub, 0, task_event(i, 1));
+        CHECK(result == KEEL_OBS_EMIT_RECORDED || result == KEEL_OBS_EMIT_DROPPED);
+    }
+    lock_test_state();
+    producer->done = true;
+    unlock_test_state();
+    return 0;
+}
+
+static void concurrent_ring(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.attempts_per_worker = 150000;
+    cfg.page_units_per_worker = 1000000;
+    cfg.ring_capacity = 32;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 51, default_ttl, site);
+    ring_producer_t producer = {.stub = stub, .attempts = cfg.attempts_per_worker};
+    test_thread_t thread = start_thread(produce_ring, &producer);
+
+    uint64_t last = 0;
+    uint32_t seen = 0;
+    for (;;) {
+        lock_test_state();
+        const bool finished = producer.done;
+        unlock_test_state();
+        request_t poll = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+        const keel_obs_status_t status = call_request(stub, &poll);
+        CHECK(status == KEEL_OBS_OK || status == KEEL_OBS_PARTIAL);
+        CHECK(poll.len >= page_prefix);
+        const keel_obs_page_t *page = &poll.body.page;
+        for (uint32_t j = 0; j < page->count; ++j) {
+            const keel_obs_event_rec_t *rec = &page->records[j];
+            CHECK(rec->entity_id > last && rec->worker_id == 0 && rec->site_id == site);
+            CHECK(rec->generation == 31 && rec->request_tag == 22 && rec->event_kind == site);
+            CHECK(rec->fields[0] == 1 && rec->fields[1] == 42 && rec->fields[2] == 0);
+            last = rec->entity_id;
+        }
+        seen += page->count;
+        if (page->count == 0) {
+            if (finished) {
+                CHECK(seen > 0 && seen + page->dropped == cfg.attempts_per_worker);
+                break;
+            }
+            yield_thread();
+        }
+    }
+    join_thread(thread);
+    keel_obs_destroy(stub);
+}
+
+typedef struct {
+    keel_obs_stub_t *stub;
+    test_clock_t *clock;
+} paused_producer_t;
+
+static TEST_THREAD_ENTRY produce_in_flight(void *context) {
+    paused_producer_t *producer = context;
+    lock_test_state();
+    producer->clock->paused_thread = current_thread();
+    producer->clock->thread_registered = true;
+    unlock_test_state();
+    CHECK(keel_obs_emit(producer->stub, 0, task_event(222, 1)) == KEEL_OBS_EMIT_RECORDED);
+    return 0;
+}
+
+static void in_flight_plan_reuse(void) {
+    test_clock_t clock = {.now = 1000, .pause_enabled = true};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.ring_capacity = 32768;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    CHECK(keel_obs_emit(stub, 0, task_event(111, 1)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub, 0);
+    CHECK(clock_reads(&clock) == 0);
+    const keel_obs_lease_t old = open_lease(stub, &cfg, 61, default_ttl, site);
+    paused_producer_t producer = {.stub = stub, .clock = &clock};
+    test_thread_t thread = start_thread(produce_in_flight, &producer);
+    lock_test_state();
+    while (!clock.entered)
+        wait_for_state_change();
+    unlock_test_state();
+
+    request_t close = close_request(&cfg, old.lease_id);
+    CHECK(call_request(stub, &close) == KEEL_OBS_OK);
+    request_t blocked = open_request(&cfg, 62, default_ttl, site);
+    advance_clock(&clock, cfg.budget_window_ns);
+    CHECK(call_request(stub, &blocked) == KEEL_OBS_UNAVAILABLE);
+    lock_test_state();
+    clock.resume = true;
+    signal_state_change();
+    unlock_test_state();
+    join_thread(thread);
+    clock.pause_enabled = false;
+    const uint64_t reads = clock_reads(&clock);
+    CHECK(keel_obs_emit(stub, 0, task_event(333, 1)) == KEEL_OBS_EMIT_INACTIVE);
+    keel_obs_worker_tick(stub, 0);
+    CHECK(clock_reads(&clock) == reads);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_CLOSED);
+
+    const keel_obs_lease_t fresh = open_lease(stub, &cfg, 62, default_ttl, site);
+    CHECK(fresh.lease_id == old.lease_id + 1);
+    request_t page = poll_request(&cfg, fresh.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &page) == KEEL_OBS_OK && page.body.page.count == 0);
+    CHECK(keel_obs_emit(stub, 1, task_event(444, 1)) == KEEL_OBS_EMIT_RECORDED);
+    page = poll_request(&cfg, fresh.lease_id, 1, KEEL_OBS_PAGE_MAX);
+    CHECK(call_request(stub, &page) == KEEL_OBS_OK && page.body.page.count == 1);
+    CHECK(page.body.page.records[0].entity_id == 444);
+    keel_obs_destroy(stub);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static void ring_reservation_and_release(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    const size_t slack = 1024 * 1024;
+    const size_t ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    const size_t before = resident_memory_bytes();
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const size_t idle = resident_memory_bytes();
+    CHECK(idle <= before + slack);
+
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 63, default_ttl, site);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+    request_t close = close_request(&cfg, lease.lease_id);
+    CHECK(call_request(stub, &close) == KEEL_OBS_OK);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    advance_clock(&clock, cfg.budget_window_ns);
+    const keel_obs_lease_t reused = open_lease(stub, &cfg, 64, default_ttl, site);
+    CHECK(reused.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+    keel_obs_destroy(stub);
+}
+
+static void expired_lease_reclaimed_by_health(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.worker_count = 32;
+    cfg.ring_capacity = 2048;
+    const size_t slack = 1024 * 1024;
+    const size_t ring_bytes = cfg.worker_count * cfg.ring_capacity * sizeof(keel_obs_event_rec_t);
+
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const size_t idle = resident_memory_bytes();
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 71, 500, site);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+
+    // No worker events or client requests may run before the health sample.
+    advance_clock(&clock, 500);
+    CHECK(keel_obs_health(stub, 0) == KEEL_OBS_CLOSED);
+    CHECK(resident_memory_bytes() <= idle + slack);
+
+    advance_clock(&clock, cfg.budget_window_ns);
+    const keel_obs_lease_t fresh = open_lease(stub, &cfg, 72, default_ttl, site);
+    CHECK(fresh.lease_id == lease.lease_id + 1);
+    CHECK(resident_memory_bytes() >= idle + ring_bytes - slack);
+    keel_obs_destroy(stub);
+}
+#endif
+
+#ifndef _WIN32
+typedef struct {
+    char directory[32];
+    char path[64];
+    keel_obs_stub_t *stub;
+    int listener;
+} test_socket_t;
+
+static test_socket_t init_test_socket(const keel_obs_config_t *cfg) {
+    test_socket_t server = {.directory = "/tmp/keel-obs-test.XXXXXXXX", .stub = init_stub(cfg)};
+    CHECK(mkdtemp(server.directory));
+    CHECK(snprintf(server.path, sizeof(server.path), "%s/control.sock", server.directory) > 0);
+    server.listener = keel_obs_listen(server.stub, server.path);
+    CHECK(server.listener >= 0);
+    struct stat info = {0};
+    CHECK(lstat(server.path, &info) == 0 && S_ISSOCK(info.st_mode));
+    CHECK((info.st_mode & 0777) == 0600);
+    return server;
+}
+
+static void destroy_test_socket(test_socket_t *server) {
+    keel_obs_destroy(server->stub);
+    CHECK(access(server->path, F_OK) != 0);
+    CHECK(rmdir(server->directory) == 0);
+}
+
+static int connect_client(const test_socket_t *server) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    memcpy(address.sun_path, server->path, strlen(server->path) + 1);
+    CHECK(connect(fd, (const struct sockaddr *)&address, sizeof(address)) == 0);
+    return fd;
+}
+
+static int serve(const test_socket_t *server) {
+    struct pollfd ready = {server->listener, POLLIN, 0};
+    CHECK(poll(&ready, 1, 2000) == 1);
+    return keel_obs_serve_once(server->stub);
+}
+
+static keel_obs_wire_hdr_t make_header(const request_t *req) {
+    keel_obs_wire_hdr_t hdr = {
+        KEEL_OBS_WIRE_MAGIC, KEEL_OBS_WIRE_VERSION, (uint16_t)req->op,
+        req->len, 0, UINT64_C(0x2fabc77c210), 0, 0,
+    };
+    hdr.crc32 = keel_obs_wire_crc32(&hdr, &req->body);
+    return hdr;
+}
+
+static void send_request(int fd, const keel_obs_wire_hdr_t *hdr, const request_t *req) {
+    CHECK(write(fd, hdr, 5) == 5);
+    const unsigned char *tail = (const unsigned char *)hdr + 5;
+    CHECK(write(fd, tail, sizeof(*hdr) - 5) == (ssize_t)(sizeof(*hdr) - 5));
+    if (req->len)
+        CHECK(write(fd, &req->body, req->len) == (ssize_t)req->len);
+}
+
+static keel_obs_status_t receive_reply(int fd, const keel_obs_wire_hdr_t *request,
+                                       request_t *req) {
+    keel_obs_wire_hdr_t hdr = {0};
+    CHECK(recv(fd, &hdr, sizeof(hdr), MSG_WAITALL) == (ssize_t)sizeof(hdr));
+    CHECK(hdr.magic == KEEL_OBS_WIRE_MAGIC && hdr.version == KEEL_OBS_WIRE_VERSION);
+    CHECK(hdr.opcode == request->opcode && hdr.request_id == request->request_id);
+    CHECK(hdr.flags == 0 && hdr.payload_len <= sizeof(req->body));
+    if (hdr.payload_len)
+        CHECK(recv(fd, &req->body, hdr.payload_len, MSG_WAITALL) == (ssize_t)hdr.payload_len);
+    CHECK(hdr.crc32 == keel_obs_wire_crc32(&hdr, &req->body));
+    char byte;
+    CHECK(read(fd, &byte, 1) == 0);
+    CHECK(close(fd) == 0);
+    req->len = hdr.payload_len;
+    return (keel_obs_status_t)hdr.status;
+}
+
+static keel_obs_status_t exchange_with_header(const test_socket_t *server, request_t *req,
+                                               const keel_obs_wire_hdr_t *hdr) {
+    const int fd = connect_client(server);
+    send_request(fd, hdr, req);
+    CHECK(serve(server) == 0);
+    return receive_reply(fd, hdr, req);
+}
+
+static keel_obs_status_t exchange(const test_socket_t *server, request_t *req) {
+    const keel_obs_wire_hdr_t hdr = make_header(req);
+    return exchange_with_header(server, req, &hdr);
+}
+
+static void live_socket_round_trip(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    // Exercise CLOCK_MONOTONIC in the socket test. The deterministic TTL
+    // boundaries are covered separately by lease_ttl_and_rate_limit.
+    cfg.clock = NULL;
+    cfg.max_ttl_ns = UINT64_C(2000000000);
+    const uint64_t ttl = UINT64_C(1000000000);
+    test_socket_t server = init_test_socket(&cfg);
+    CHECK(keel_obs_serve_once(server.stub) == -1);
+
+    request_t manifest = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    CHECK(exchange(&server, &manifest) == KEEL_OBS_OK);
+    CHECK(manifest.len == sizeof(keel_obs_manifest_t));
+    CHECK(memcmp(manifest.body.manifest.build_id, cfg.auth.build_id,
+                 sizeof(cfg.auth.build_id)) == 0);
+    CHECK(memcmp(manifest.body.manifest.sites, keel_obs_tier0_sites,
+                 sizeof(keel_obs_tier0_sites)) == 0);
+
+    request_t details = overview_request(&cfg);
+    CHECK(exchange(&server, &details) == KEEL_OBS_OK);
+    CHECK(details.len == sizeof(keel_obs_overview_t));
+    CHECK(details.body.overview.breaker_state == KEEL_OBS_CLOSED);
+    CHECK(details.body.overview.worker_count == cfg.worker_count);
+
+    request_t wrong_build = open_request(&cfg, 71, ttl, site);
+    wrong_build.body.open.auth.build_id[0] ^= 1;
+    CHECK(exchange(&server, &wrong_build) == KEEL_OBS_DENIED && wrong_build.len == 0);
+    request_t wrong_token = open_request(&cfg, 71, ttl, site);
+    wrong_token.body.open.auth.token[KEEL_OBS_TOKEN_BYTES - 1] ^= 1;
+    CHECK(exchange(&server, &wrong_token) == KEEL_OBS_DENIED && wrong_token.len == 0);
+
+    request_t good = open_request(&cfg, 71, ttl, site);
+    CHECK(exchange(&server, &good) == KEEL_OBS_OK && good.len == sizeof(keel_obs_lease_t));
+    const keel_obs_lease_t lease = good.body.lease;
+    request_t retry = open_request(&cfg, 71, ttl * 2, site);
+    CHECK(exchange(&server, &retry) == KEEL_OBS_OK);
+    CHECK(retry.body.lease.lease_id == lease.lease_id);
+    CHECK(retry.body.lease.expires_mono_ns == lease.expires_mono_ns);
+    CHECK(keel_obs_emit(server.stub, 0, task_event(123, 1)) == KEEL_OBS_EMIT_RECORDED);
+    request_t page = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(exchange(&server, &page) == KEEL_OBS_OK);
+    CHECK(page.len == page_prefix + sizeof(keel_obs_event_rec_t));
+    CHECK(page.body.page.count == 1 && page.body.page.dropped == 0);
+    CHECK(page.body.page.records[0].entity_id == 123 && page.body.page.records[0].fields[2] == 0);
+
+    request_t close = close_request(&cfg, lease.lease_id);
+    CHECK(exchange(&server, &close) == KEEL_OBS_OK && close.len == 0);
+    request_t stale = poll_request(&cfg, lease.lease_id, 0, KEEL_OBS_PAGE_MAX);
+    CHECK(exchange(&server, &stale) == KEEL_OBS_EXPIRED && stale.len == 0);
+
+    request_t malformed = overview_request(&cfg);
+    keel_obs_wire_hdr_t hdr = make_header(&malformed);
+    hdr.crc32 ^= 1;
+    CHECK(exchange_with_header(&server, &malformed, &hdr) == KEEL_OBS_BAD_REQUEST &&
+          malformed.len == 0);
+    hdr = make_header(&malformed);
+    hdr.payload_len = KEEL_OBS_WIRE_MAX_PAYLOAD + 1;
+    CHECK(exchange_with_header(&server, &malformed, &hdr) == KEEL_OBS_BAD_REQUEST);
+    hdr = make_header(&malformed);
+    hdr.flags = 1;
+    hdr.crc32 = keel_obs_wire_crc32(&hdr, NULL);
+    CHECK(exchange_with_header(&server, &malformed, &hdr) == KEEL_OBS_BAD_REQUEST);
+    destroy_test_socket(&server);
+}
+
+static void socket_peer_policy_and_cooldown(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    {
+        test_socket_t allowed = init_test_socket(&cfg);
+        CHECK(keel_obs_health(allowed.stub, cfg.hard_pressure) == KEEL_OBS_OPEN);
+        for (uint32_t key = 81; key <= 82; ++key) {
+            const pid_t child = fork();
+            CHECK(child >= 0);
+            if (child == 0) {
+                int fd = connect_client(&allowed);
+                request_t req = open_request(&cfg, key, default_ttl, site);
+                const keel_obs_wire_hdr_t hdr = make_header(&req);
+                send_request(fd, &hdr, &req);
+                CHECK(receive_reply(fd, &hdr, &req) == KEEL_OBS_BREAKER_OPEN);
+                _exit(0);
+            }
+            CHECK(serve(&allowed) == 0);
+            int status;
+            CHECK(waitpid(child, &status, 0) == child);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+        destroy_test_socket(&allowed);
+    }
+    cfg.peer_uid_configured = true;
+    cfg.peer_uid = (uint32_t)geteuid() ^ 1u;
+    test_socket_t denied = init_test_socket(&cfg);
+    // The same client can connect through the 0600 pathname, but the kernel
+    // UID differs from trusted policy. The server closes before reading a frame.
+    int fd = connect_client(&denied);
+    CHECK(serve(&denied) == -1);
+    char byte;
+    CHECK(read(fd, &byte, 1) == 0);
+    CHECK(close(fd) == 0);
+    destroy_test_socket(&denied);
+}
+#endif
+
+int main(void) {
+    const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {
+        {"wire ABI, golden CRC and 28 Tier-0 sites", wire_abi_and_crc},
+        {"all predicate opcodes and 32-op limit", valid_predicates},
+        {"100,000 malformed predicate plans", malformed_predicates},
+        {"double-blind sensitive fields and ring bytes", sensitive_fields_are_double_blind},
+        {"200,000 miss attempts and pool cap", miss_storm_and_pool},
+        {"DROP_NEWEST and empty/partial page accounting", drop_newest_and_page_budget},
+        {"four breaker states and fixed probe quota", breaker_transitions},
+        {"immutable TTL, worker reclamation and reservation rate", lease_ttl_and_rate_limit},
+        {"bounded idempotency history", finite_idempotency_history},
+        {"150,000 concurrent SPSC attempts", concurrent_ring},
+        {"plan reuse while a worker is in flight", in_flight_plan_reuse},
+#if defined(__APPLE__) || defined(__linux__)
+        {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},
+        {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
+#endif
+#ifndef _WIN32
+        {"live 0600 UDS framing and RPCs", live_socket_round_trip},
+        {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},
+#endif
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        cases[i].run();
+        printf("PASS %s\n", cases[i].name);
+    }
+    printf("%zu test groups passed\n", ARRAY_COUNT(cases));
+    return 0;
+}
