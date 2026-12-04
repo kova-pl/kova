@@ -61,7 +61,8 @@ KOVAR_SYM(kovar_coro_switch_aapcs):
 KOVAR_SYM(kovar_coro_entry_aapcs):
     mov     x0, x20
     blr     x19
-    br      x21
+    blr     x21
+    brk     #0x1
 
     .p2align 2
     .globl KOVAR_SYM(kovar_syscall6_linux_aarch64)

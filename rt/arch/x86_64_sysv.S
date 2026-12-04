@@ -51,7 +51,8 @@ KOVAR_SYM(kovar_coro_entry_sysv):
     movq    %r13, %rdi
     callq   *%r12
     movq    %rax, %rdi
-    jmpq    *%r14
+    callq   *%r14
+    ud2
 
     .p2align 4
     .globl KOVAR_SYM(kovar_syscall6_linux_x86_64)
