@@ -4,6 +4,7 @@
 
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
 #define KEEL_NATIVE_ARENA_OBS 1
+#include "keel/runtime/rt_obs_stub.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -13,8 +14,6 @@ enum {
     KEEL_MEM_PC_SLOTS = 2048,
     KEEL_MEM_PC_OVERFLOW = KEEL_MEM_PC_SLOTS + 1,
     KEEL_MEM_MAX_START_OFFSET = 512,
-    /* Limit for reporting a path back to gc->root. */
-    KEEL_MEM_GC_ROOT_DEPTH = 8,
 };
 
 typedef enum {

@@ -166,7 +166,8 @@ typedef struct keel_exec_rec keel_exec_rec_t;
 
 /* The borrowed current execution is NULL on a raw OS thread. Callers that
  * cancel from another thread must keep the execution alive until the call
- * returns. Cancellation is permanent and wakes interruptible waits. */
+ * returns. Cancellation is permanent and wakes interruptible waits. The
+ * owner delivers it at a cancellation boundary and unwinds its own cleanups. */
 keel_exec_rec_t* keel_task_current_exec(void);
 bool keel_task_is_canceled(void);
 void keel_task_cancel_current(void);

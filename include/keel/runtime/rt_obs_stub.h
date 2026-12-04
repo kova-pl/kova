@@ -40,6 +40,40 @@ typedef enum {
     KEEL_OBS_BREAKER_OPEN = 6
 } keel_obs_status_t;
 
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+struct keel_local_gc;
+#define KEEL_MEM_GC_ROOT_DEPTH 8u
+
+typedef struct {
+    uint64_t reachable_objects;
+    uint64_t reachable_bytes;
+    uint32_t site_ids[KEEL_MEM_GC_ROOT_DEPTH];
+    uint8_t depth;
+    uint8_t redacted_mask; /* Bit i identifies a sensitive, zeroed site_ids[i]. */
+    uint8_t truncated;
+    uint8_t reserved[5];
+} keel_obs_gc_retention_t;
+
+/* Owner-only query at GC quiescence. Count reachable objects at one public
+ * allocation site and report one path from a matching object toward gc->root.
+ * A zero depth on success means there is no match. Results contain only counts
+ * and semantic site IDs. The query can use scratch space proportional to depth. */
+keel_obs_status_t keel_obs_gc_retention(struct keel_local_gc* gc, uint32_t site_id,
+                                       keel_obs_gc_retention_t* out);
+
+typedef enum {
+    KEEL_OBS_MEM_RECLAIM_L0,
+    KEEL_OBS_MEM_RECLAIM_L1,
+    KEEL_OBS_MEM_RECLAIM_L2,
+} keel_obs_mem_reclaim_level_t;
+
+/* Trusted, in-process owner operation. L0 releases shared and owner-local
+ * idle chunks. L1 queues a collection on gc. L2 requests sticky cancellation
+ * of the current task, which must exit through its cleanup chain. Only L1
+ * consumes the gc argument. */
+keel_obs_status_t keel_obs_mem_reclaim(keel_obs_mem_reclaim_level_t level, struct keel_local_gc* gc);
+#endif
+
 typedef enum {
     KEEL_OBS_CLOSED = 0,
     KEEL_OBS_DEGRADED = 1,
