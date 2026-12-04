@@ -70,6 +70,42 @@ fn test_engine_planning() {
     engine_test_error(build_engine_new("c", "native", false, "", "none", false), "target")
     engine_test_error(build_engine_new("c", "wasm32-wasi", false, "-O1", "none", false), "optimization")
 }
+fn test_engine_lazy_requirements(cache: BuildCas) {
+    let consumer = engine_test_manifest("{name: \"lazy_consumer\", deps: {local: {package: \"app\", path: \"app\", lazy: true, " ++
+        "fingerprint: 0x123456781f6a832c, options: {enabled: true}}}}")
+    let producer = engine_test_manifest("{name: \"app\"}")
+    defer build_manifest_destroy(consumer); defer build_manifest_destroy(producer)
+    let options = build_options_new(); defer build_options_destroy(options)
+    let producer_options = build_options_new(); defer build_options_destroy(producer_options)
+    engine_test_void(build_feature_declare(producer_options, "enabled", false))
+    let engine = engine_test_ok(build_engine_new("compiler-v1", "wasm32-wasi", false, "", "none", false)); defer build_engine_destroy(engine)
+    let consumer_id = engine_test_ok(build_engine_add(engine, consumer, options, build_blake3_hex("lazy-consumer"), false))
+    let missing = engine_test_ok(build_engine_plan(engine, "lazy_consumer")); defer build_plan_destroy(missing)
+    assert_eq(missing.order.len(), 1)
+    let producer_id = engine_test_ok(build_engine_add(engine, producer, producer_options, build_blake3_hex("lazy-producer"), false))
+    let inactive = engine_test_ok(build_engine_plan(engine, "lazy_consumer")); defer build_plan_destroy(inactive)
+    assert_eq(inactive.order.len(), 1)
+    let calls = Vec[i64].new(); defer calls.destroy()
+    let execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String] = |step: BuildEngineStep, deps: Vec[BuildEngineResult]| {
+        if step.manifest.name == "lazy_consumer" { assert_eq(deps.len(), 1); assert_eq(deps.index_get(0).step, producer_id) }
+        calls.push(if step.manifest.name == "app" { producer_id } else { consumer_id })
+        return Ok(BuildEngineArtifact { bytes: engine_test_bytes(step.manifest.name),
+            bmeta: engine_test_summary(step.manifest.name, "fn answer() -> i64", "unused", false), used: Vec[BuildUsedSymbols].new() })
+    }
+    engine_test_void(build_engine_depend(engine, consumer_id, producer_id))
+    engine_test_error(build_engine_plan(engine, "lazy_consumer"), "dependency fingerprint mismatch for `app`")
+    engine_test_error(build_engine_run(engine, cache, "lazy_consumer", execute), "dependency fingerprint mismatch for `app`")
+    assert_eq(calls.len(), 0)
+    let mut step = engine.steps.index_get(producer_id); step.manifest.fingerprint = consumer.deps.index_get(0).fingerprint; engine.steps.set(producer_id, step)
+    engine_test_error(build_engine_plan(engine, "lazy_consumer"), "dependency option conflict for `app.enabled`")
+    engine_test_error(build_engine_run(engine, cache, "lazy_consumer", execute), "dependency option conflict for `app.enabled`")
+    assert_eq(calls.len(), 0)
+    engine_test_void(build_option_apply(producer_options, "enabled", BuildOptionValue.Bool(true)))
+    let active = engine_test_ok(build_engine_plan(engine, "lazy_consumer")); defer build_plan_destroy(active)
+    assert_eq(active.order.len(), 2); assert_eq(active.order.index_get(0), producer_id); assert_eq(active.order.index_get(1), consumer_id)
+    let results = engine_test_ok(build_engine_run(engine, cache, "lazy_consumer", execute)); defer build_engine_results_destroy(results)
+    assert_eq(calls.len(), 2); assert_eq(calls.index_get(0), producer_id); assert_eq(calls.index_get(1), consumer_id)
+}
 fn test_engine_keys() {
     let package = engine_test_manifest("{name: \"keys\"}"); defer build_manifest_destroy(package)
     let options = build_options_new(); defer build_options_destroy(options)
@@ -243,7 +279,7 @@ fn main() -> i64 {
         defer { let _removed = unsafe { keel_remove_dir(root) } }
         let cache = engine_test_ok(build_cas_open(root)); defer build_cas_close(cache)
         test_engine_cache_query(cache)
-        test_engine_manifests(); test_engine_planning(); test_engine_keys()
+        test_engine_manifests(); test_engine_planning(); test_engine_lazy_requirements(cache); test_engine_keys()
         test_engine_execution(cache, root)
     }
     println("build engine conformance PASS")
