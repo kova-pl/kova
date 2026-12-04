@@ -1,0 +1,432 @@
+//! Pure-Kovar finite deterministic Diagnostic Playbook recipes, fixed dispatcher,
+//! instance-cumulative budget quota, and step-by-step auditable receipts (KOV-400).
+//!
+//! Hard boundaries:
+//!   1. Whitelist-only loop-free steps (`QueryOverview`, `SnapshotSlice`, `BoundedCaptureRequest`,
+//!      `IncidentRefRequest`, `RuleExplainWhy`, `EmitSwarmHandoff`); any shell/eval or memory
+//!      `release`/`free` operation is deterministically rejected (`FORBIDDEN_PLAYBOOK_OPERATION`).
+//!   2. Instance-scoped cumulative budget (`InstancePlaybookQuota`): creating a new `plan_id`
+//!      NEVER refreshes or resets the instance's work/byte/capture/notification quota.
+//!   3. Missing capability reports `Unsupported` step receipt; missing evidence yields `"unknown"`
+//!      conclusion rather than claiming an issue is resolved; LLM output never enters observed facts.
+
+package stage1.diagnostics.diagnostic_playbook
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+import stage1.obs_runtime_contract.{ResultStatus, result_status_name}
+
+pub enum PlaybookRecipeKind {
+    SlowWaitTriage,
+    PostCancelRetentionTriage,
+    CleanupNotQuiescentTriage,
+}
+
+pub enum PlaybookStepOp {
+    QueryOverview,
+    SnapshotSlice,
+    BoundedCaptureRequest,
+    IncidentRefRequest,
+    RuleExplainWhy,
+    EmitSwarmHandoff,
+    ForbiddenShellOrEval,
+    ForbiddenMemoryFree,
+}
+
+pub struct PlaybookStepSpec {
+    pub op: PlaybookStepOp,
+    pub target_incarnation: String,
+    pub estimated_units: i64,
+    pub estimated_bytes: i64,
+    pub requires_capture_capability: bool,
+    pub requires_incident_capability: bool,
+    pub fact_id_produced: String,
+    pub evidence_present: bool,
+}
+
+pub struct PlaybookPlan {
+    pub plan_id: String,
+    pub recipe_kind: PlaybookRecipeKind,
+    pub rule_version: i64,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub input_digest: String,
+    pub steps: Vec[PlaybookStepSpec],
+}
+
+impl PlaybookPlan {
+    pub fn destroy(self) -> void {
+        self.steps.destroy()
+    }
+}
+
+pub struct InstancePlaybookQuota {
+    pub process_incarnation: String,
+    pub max_steps_per_plan: i64,
+    pub max_work_units: i64,
+    pub used_work_units: i64,
+    pub max_bytes: i64,
+    pub used_bytes: i64,
+    pub max_captures: i64,
+    pub used_captures: i64,
+    pub max_handoff_candidates: i64,
+    pub used_handoff_candidates: i64,
+    pub deadline_ns: i64,
+}
+
+pub struct PlaybookStepReceipt {
+    pub step_index: i64,
+    pub op_name: String,
+    pub rule_version: i64,
+    pub input_digest: String,
+    pub status: ResultStatus,
+    pub fact_id: String,
+    pub units_charged: i64,
+    pub bytes_charged: i64,
+    pub gap_or_reason: String,
+}
+
+pub struct PlaybookExecutionResult {
+    pub status: ResultStatus,
+    pub reject_code: String,
+    pub deterministic_conclusion: String,
+    pub quota: InstancePlaybookQuota,
+    pub receipts: Vec[PlaybookStepReceipt],
+    pub observed_fact_ids: Vec[String],
+}
+
+impl PlaybookExecutionResult {
+    pub fn destroy(self) -> void {
+        self.receipts.destroy()
+        self.observed_fact_ids.destroy()
+    }
+}
+
+pub fn recipe_kind_name(k: PlaybookRecipeKind) -> String {
+    return match k {
+        PlaybookRecipeKind.SlowWaitTriage => "slow_wait_triage",
+        PlaybookRecipeKind.PostCancelRetentionTriage => "post_cancel_retention_triage",
+        PlaybookRecipeKind.CleanupNotQuiescentTriage => "cleanup_not_quiescent_triage",
+    }
+}
+
+pub fn step_op_name(op: PlaybookStepOp) -> String {
+    return match op {
+        PlaybookStepOp.QueryOverview => "query",
+        PlaybookStepOp.SnapshotSlice => "snapshot",
+        PlaybookStepOp.BoundedCaptureRequest => "capture",
+        PlaybookStepOp.IncidentRefRequest => "incident_ref",
+        PlaybookStepOp.RuleExplainWhy => "rule_explain",
+        PlaybookStepOp.EmitSwarmHandoff => "emit_handoff",
+        PlaybookStepOp.ForbiddenShellOrEval => "forbidden_shell_eval",
+        PlaybookStepOp.ForbiddenMemoryFree => "forbidden_memory_free",
+    }
+}
+
+pub fn is_allowed_playbook_op(op: PlaybookStepOp) -> bool {
+    return match op {
+        PlaybookStepOp.ForbiddenShellOrEval => false,
+        PlaybookStepOp.ForbiddenMemoryFree => false,
+        _ => true,
+    }
+}
+
+pub fn build_standard_recipe_plan(
+    plan_id: String,
+    kind: PlaybookRecipeKind,
+    incarnation: String,
+    build_id: String,
+    input_digest: String,
+    evidence_present: bool,
+) -> PlaybookPlan {
+    let steps = Vec[PlaybookStepSpec].create()
+    steps.push(PlaybookStepSpec {
+        op: PlaybookStepOp.QueryOverview,
+        target_incarnation: incarnation,
+        estimated_units: 4,
+        estimated_bytes: 512,
+        requires_capture_capability: false,
+        requires_incident_capability: false,
+        fact_id_produced: "fact.overview.v1",
+        evidence_present: evidence_present,
+    })
+    steps.push(PlaybookStepSpec {
+        op: PlaybookStepOp.SnapshotSlice,
+        target_incarnation: incarnation,
+        estimated_units: 8,
+        estimated_bytes: 2048,
+        requires_capture_capability: false,
+        requires_incident_capability: false,
+        fact_id_produced: "fact.snapshot.v1",
+        evidence_present: evidence_present,
+    })
+    match kind {
+        PlaybookRecipeKind.SlowWaitTriage => {
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.RuleExplainWhy,
+                target_incarnation: incarnation,
+                estimated_units: 12,
+                estimated_bytes: 1024,
+                requires_capture_capability: false,
+                requires_incident_capability: false,
+                fact_id_produced: "fact.why_waiting.kov392_393",
+                evidence_present: evidence_present,
+            })
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.BoundedCaptureRequest,
+                target_incarnation: incarnation,
+                estimated_units: 16,
+                estimated_bytes: 4096,
+                requires_capture_capability: true,
+                requires_incident_capability: false,
+                fact_id_produced: "fact.watch_next.kov397",
+                evidence_present: evidence_present,
+            })
+        }
+        PlaybookRecipeKind.PostCancelRetentionTriage => {
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.RuleExplainWhy,
+                target_incarnation: incarnation,
+                estimated_units: 14,
+                estimated_bytes: 2048,
+                requires_capture_capability: false,
+                requires_incident_capability: false,
+                fact_id_produced: "fact.why_retained.kov394",
+                evidence_present: evidence_present,
+            })
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.IncidentRefRequest,
+                target_incarnation: incarnation,
+                estimated_units: 10,
+                estimated_bytes: 4096,
+                requires_capture_capability: false,
+                requires_incident_capability: true,
+                fact_id_produced: "fact.incident_ref.kov399",
+                evidence_present: evidence_present,
+            })
+        }
+        PlaybookRecipeKind.CleanupNotQuiescentTriage => {
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.RuleExplainWhy,
+                target_incarnation: incarnation,
+                estimated_units: 12,
+                estimated_bytes: 1536,
+                requires_capture_capability: false,
+                requires_incident_capability: false,
+                fact_id_produced: "fact.why_not_quiescent.kov394",
+                evidence_present: evidence_present,
+            })
+            steps.push(PlaybookStepSpec {
+                op: PlaybookStepOp.IncidentRefRequest,
+                target_incarnation: incarnation,
+                estimated_units: 10,
+                estimated_bytes: 4096,
+                requires_capture_capability: false,
+                requires_incident_capability: true,
+                fact_id_produced: "fact.incident_ref.kov399",
+                evidence_present: evidence_present,
+            })
+        }
+    }
+    steps.push(PlaybookStepSpec {
+        op: PlaybookStepOp.EmitSwarmHandoff,
+        target_incarnation: incarnation,
+        estimated_units: 2,
+        estimated_bytes: 512,
+        requires_capture_capability: false,
+        requires_incident_capability: false,
+        fact_id_produced: "fact.swarm_handoff_candidate.v1",
+        evidence_present: evidence_present,
+    })
+
+    return PlaybookPlan {
+        plan_id: plan_id,
+        recipe_kind: kind,
+        rule_version: 1,
+        process_incarnation: incarnation,
+        build_id: build_id,
+        input_digest: input_digest,
+        steps: steps,
+    }
+}
+
+pub fn validate_playbook_plan(plan: PlaybookPlan, max_steps: i64) -> String {
+    if plan.steps.len() <= 0 {
+        return "EMPTY_PLAYBOOK_PLAN"
+    }
+    if plan.steps.len() > max_steps {
+        return "PLAYBOOK_DEPTH_EXCEEDED"
+    }
+    let mut i = 0
+    while i < plan.steps.len() {
+        let s = plan.steps.index_get(i)
+        if !is_allowed_playbook_op(s.op) {
+            return "FORBIDDEN_PLAYBOOK_OPERATION"
+        }
+        if s.target_incarnation != plan.process_incarnation {
+            return "CROSS_INSTANCE_EVIDENCE_FORBIDDEN"
+        }
+        i += 1
+    }
+    return ""
+}
+
+pub fn execute_diagnostic_playbook(
+    plan: PlaybookPlan,
+    mut quota: InstancePlaybookQuota,
+    now_ns: i64,
+    capture_supported: bool,
+    incident_supported: bool,
+) -> PlaybookExecutionResult {
+    let receipts = Vec[PlaybookStepReceipt].create()
+    let facts = Vec[String].create()
+
+    if plan.process_incarnation != quota.process_incarnation {
+        return PlaybookExecutionResult {
+            status: ResultStatus.Expired,
+            reject_code: "QUOTA_INCARNATION_MISMATCH",
+            deterministic_conclusion: "unknown",
+            quota: quota,
+            receipts: receipts,
+            observed_fact_ids: facts,
+        }
+    }
+    if now_ns >= quota.deadline_ns {
+        return PlaybookExecutionResult {
+            status: ResultStatus.Expired,
+            reject_code: "PLAYBOOK_DEADLINE_EXPIRED",
+            deterministic_conclusion: "unknown",
+            quota: quota,
+            receipts: receipts,
+            observed_fact_ids: facts,
+        }
+    }
+
+    let val_err = validate_playbook_plan(plan, quota.max_steps_per_plan)
+    if byte_len(val_err) > 0 {
+        return PlaybookExecutionResult {
+            status: ResultStatus.Denied,
+            reject_code: val_err,
+            deterministic_conclusion: "unknown",
+            quota: quota,
+            receipts: receipts,
+            observed_fact_ids: facts,
+        }
+    }
+
+    let mut saw_partial_or_unsup = false
+    let mut all_evidence_present = true
+    let mut i = 0
+
+    while i < plan.steps.len() {
+        let step = plan.steps.index_get(i)
+        let op_str = step_op_name(step.op)
+
+        if (step.requires_capture_capability && !capture_supported) ||
+        (step.requires_incident_capability && !incident_supported) {
+            saw_partial_or_unsup = true
+            receipts.push(PlaybookStepReceipt {
+                step_index: i,
+                op_name: op_str,
+                rule_version: plan.rule_version,
+                input_digest: plan.input_digest,
+                status: ResultStatus.Unsupported,
+                fact_id: "",
+                units_charged: 1,
+                bytes_charged: 0,
+                gap_or_reason: "required_runtime_capability_unsupported",
+            })
+            quota.used_work_units = quota.used_work_units + 1
+            i += 1
+            continue
+        }
+
+        let is_capture = op_str == "capture"
+        let is_handoff = op_str == "emit_handoff"
+        if quota.used_work_units + step.estimated_units > quota.max_work_units ||
+        quota.used_bytes + step.estimated_bytes > quota.max_bytes ||
+        (is_capture && quota.used_captures + 1 > quota.max_captures) ||
+        (is_handoff && quota.used_handoff_candidates + 1 > quota.max_handoff_candidates) {
+            receipts.push(PlaybookStepReceipt {
+                step_index: i,
+                op_name: op_str,
+                rule_version: plan.rule_version,
+                input_digest: plan.input_digest,
+                status: ResultStatus.Denied,
+                fact_id: "",
+                units_charged: 0,
+                bytes_charged: 0,
+                gap_or_reason: "INSTANCE_CUMULATIVE_QUOTA_EXHAUSTED",
+            })
+            return PlaybookExecutionResult {
+                status: ResultStatus.Denied,
+                reject_code: "INSTANCE_CUMULATIVE_QUOTA_EXHAUSTED",
+                deterministic_conclusion: "unknown",
+                quota: quota,
+                receipts: receipts,
+                observed_fact_ids: facts,
+            }
+        }
+
+        quota.used_work_units = quota.used_work_units + step.estimated_units
+        quota.used_bytes = quota.used_bytes + step.estimated_bytes
+        if is_capture {
+            quota.used_captures = quota.used_captures + 1
+        }
+        if is_handoff {
+            quota.used_handoff_candidates = quota.used_handoff_candidates + 1
+        }
+
+        if !step.evidence_present {
+            all_evidence_present = false
+            saw_partial_or_unsup = true
+            receipts.push(PlaybookStepReceipt {
+                step_index: i,
+                op_name: op_str,
+                rule_version: plan.rule_version,
+                input_digest: plan.input_digest,
+                status: ResultStatus.Partial,
+                fact_id: "",
+                units_charged: step.estimated_units,
+                bytes_charged: 0,
+                gap_or_reason: "insufficient_observed_evidence",
+            })
+        } else {
+            facts.push(step.fact_id_produced)
+            receipts.push(PlaybookStepReceipt {
+                step_index: i,
+                op_name: op_str,
+                rule_version: plan.rule_version,
+                input_digest: plan.input_digest,
+                status: ResultStatus.Ok,
+                fact_id: step.fact_id_produced,
+                units_charged: step.estimated_units,
+                bytes_charged: step.estimated_bytes,
+                gap_or_reason: "",
+            })
+        }
+        i += 1
+    }
+
+    // Never weaken the oracle: without complete observed evidence, conclusion is strictly `"unknown"`.
+    let conclusion = if !all_evidence_present || facts.len() == 0 {
+        "unknown"
+    } else {
+        recipe_kind_name(plan.recipe_kind) ++ ":deterministic_triage_ready"
+    }
+    let final_status = if saw_partial_or_unsup {
+        ResultStatus.Partial
+    } else {
+        ResultStatus.Ok
+    }
+    let _ = result_status_name(final_status)
+    return PlaybookExecutionResult {
+        status: final_status,
+        reject_code: "",
+        deterministic_conclusion: conclusion,
+        quota: quota,
+        receipts: receipts,
+        observed_fact_ids: facts,
+    }
+}

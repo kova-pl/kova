@@ -1,0 +1,188 @@
+//! Swarm diagnostic handoff protocol adapter, `(incarnation, incident_id, revision)` deduplicator,
+//! and runtime final authorization admission gate (KOV-400).
+//!
+//! Guarantees:
+//!   1. Diagnostic authorization NEVER authorizes repair, patch deployment, or release actions.
+//!   2. Runtime admission retains final veto over missing, expired, stale-generation, or
+//!      insufficient-scope Swarm grants without re-prompting when a valid grant is already active.
+//!   3. Strict separation of `observed_fact_ids` vs `next_step_candidates` (LLM text never enters
+//!      deterministic observed facts; adapter emits passive handoff envelopes only).
+
+package stage1.diagnostics.swarm_diagnostic_adapter
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+import stage1.diagnostics.diagnostic_playbook.{PlaybookExecutionResult}
+import stage1.diagnostics.obs_readonly_router.{ExtensionPluginDescriptor}
+import stage1.obs_runtime_contract.{BuildProfile, ResultStatus}
+
+pub enum AuthAdmissionVerdict {
+    AdmittedReuseExisting,
+    MissingGrant,
+    ExpiredGrant,
+    StaleGeneration,
+    ScopeInsufficient,
+    RepairOrReleaseForbidden,
+}
+
+pub struct SwarmDiagnosticGrant {
+    pub grant_id: String,
+    pub process_incarnation: String,
+    pub target_generation: i64,
+    pub allowed_scope: String,
+    pub expires_at_ns: i64,
+    pub requests_repair_or_patch_deploy: bool,
+}
+
+pub struct SwarmHandoffKey {
+    pub process_incarnation: String,
+    pub incident_id: String,
+    pub revision: i64,
+}
+
+pub struct SwarmHandoffEvent {
+    pub dedup_accepted: bool,
+    pub status: ResultStatus,
+    pub reject_code: String,
+    pub process_incarnation: String,
+    pub incident_id: String,
+    pub revision: i64,
+    pub severity_level: String,
+    pub deterministic_conclusion: String,
+    pub observed_fact_ids: Vec[String],
+    pub next_step_candidates: Vec[String],
+}
+
+impl SwarmHandoffEvent {
+    pub fn destroy(self) -> void {
+        self.observed_fact_ids.destroy()
+        self.next_step_candidates.destroy()
+    }
+}
+
+pub fn make_playbook_swarm_plugin_descriptor(profile: BuildProfile) -> ExtensionPluginDescriptor {
+    let enabled = match profile {
+        BuildProfile.Production => true,
+        BuildProfile.Minimal => false,
+    }
+    return ExtensionPluginDescriptor {
+        plugin_id: "kovar.obs.diagnostic_playbook_swarm.v1",
+        owner_issue: "KOV-400",
+        enabled: enabled,
+        summary: "Finite loop-free diagnostic recipes & deduplicated Swarm handoff adapter",
+    }
+}
+
+pub fn auth_verdict_name(v: AuthAdmissionVerdict) -> String {
+    return match v {
+        AuthAdmissionVerdict.AdmittedReuseExisting => "admitted",
+        AuthAdmissionVerdict.MissingGrant => "missing_grant",
+        AuthAdmissionVerdict.ExpiredGrant => "expired_grant",
+        AuthAdmissionVerdict.StaleGeneration => "stale_generation",
+        AuthAdmissionVerdict.ScopeInsufficient => "scope_insufficient",
+        AuthAdmissionVerdict.RepairOrReleaseForbidden => "repair_or_release_forbidden",
+    }
+}
+
+pub fn evaluate_swarm_grant_admission(
+    grant_opt: Option[SwarmDiagnosticGrant],
+    expected_incarnation: String,
+    expected_generation: i64,
+    required_scope: String,
+    now_ns: i64,
+) -> AuthAdmissionVerdict {
+    let grant = grant_opt orelse {
+        return AuthAdmissionVerdict.MissingGrant
+    }
+    // Diagnostic authorization NEVER equals repair/patch/release authorization!
+    if grant.requests_repair_or_patch_deploy {
+        return AuthAdmissionVerdict.RepairOrReleaseForbidden
+    }
+    if byte_len(grant.grant_id) == 0 {
+        return AuthAdmissionVerdict.MissingGrant
+    }
+    if now_ns >= grant.expires_at_ns {
+        return AuthAdmissionVerdict.ExpiredGrant
+    }
+    if grant.process_incarnation != expected_incarnation ||
+    grant.target_generation != expected_generation {
+        return AuthAdmissionVerdict.StaleGeneration
+    }
+    if grant.allowed_scope != required_scope && grant.allowed_scope != "diag:all_readonly" {
+        return AuthAdmissionVerdict.ScopeInsufficient
+    }
+    return AuthAdmissionVerdict.AdmittedReuseExisting
+}
+
+fn contains_handoff_key(seen: Vec[SwarmHandoffKey], cand: SwarmHandoffKey) -> bool {
+    let mut i = 0
+    while i < seen.len() {
+        let k = seen.index_get(i)
+        if k.process_incarnation == cand.process_incarnation &&
+        k.incident_id == cand.incident_id &&
+        k.revision == cand.revision {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn emit_deduped_swarm_handoff(
+    seen_keys: Vec[SwarmHandoffKey],
+    incarnation: String,
+    incident_id: String,
+    revision: i64,
+    severity_level: String,
+    playbook_res: PlaybookExecutionResult,
+) -> SwarmHandoffEvent {
+    let key = SwarmHandoffKey {
+        process_incarnation: incarnation,
+        incident_id: incident_id,
+        revision: revision,
+    }
+    let observed = Vec[String].create()
+    let candidates = Vec[String].create()
+
+    if contains_handoff_key(seen_keys, key) {
+        return SwarmHandoffEvent {
+            dedup_accepted: false,
+            status: ResultStatus.Conflict,
+            reject_code: "DUPLICATE_SWARM_HANDOFF_SUPPRESSED",
+            process_incarnation: incarnation,
+            incident_id: incident_id,
+            revision: revision,
+            severity_level: severity_level,
+            deterministic_conclusion: playbook_res.deterministic_conclusion,
+            observed_fact_ids: observed,
+            next_step_candidates: candidates,
+        }
+    }
+
+    seen_keys.push(key)
+    let mut i = 0
+    while i < playbook_res.observed_fact_ids.len() {
+        observed.push(playbook_res.observed_fact_ids.index_get(i))
+        i += 1
+    }
+
+    if playbook_res.deterministic_conclusion == "unknown" {
+        candidates.push("collect_additional_bounded_snapshot_evidence")
+    } else {
+        candidates.push("swarm_review_incident_bundle_readonly")
+    }
+
+    return SwarmHandoffEvent {
+        dedup_accepted: true,
+        status: playbook_res.status,
+        reject_code: playbook_res.reject_code,
+        process_incarnation: incarnation,
+        incident_id: incident_id,
+        revision: revision,
+        severity_level: severity_level,
+        deterministic_conclusion: playbook_res.deterministic_conclusion,
+        observed_fact_ids: observed,
+        next_step_candidates: candidates,
+    }
+}
