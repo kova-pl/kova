@@ -1327,22 +1327,101 @@ target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
 keel_enable_warnings(keelc_rt_wasm_json_tests)
 add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
 
+# MSVC enables the runtime headers' C11 atomics in its C11 mode.
+set(_keel_runtime_test_c_standard 99)
+if(MSVC)
+    set(_keel_runtime_test_c_standard 11)
+endif()
+
 function(keel_add_runtime_test module)
     set(target keelc_rt_${module}_tests)
-    add_executable(${target} tests/test_rt_${module}.cpp)
+    add_executable(${target} tests/rt_c99/test_rt_${module}.c)
+    set_target_properties(${target} PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
     target_link_libraries(${target} PRIVATE keel_rt)
     keel_enable_warnings(${target})
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
 keel_add_runtime_test(carrier_sched)
+if(NOT MSVC)
+    target_compile_options(keelc_rt_carrier_sched_tests PRIVATE -fexceptions)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(keelc_rt_carrier_sched_tests PRIVATE m)
+endif()
 set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
+# Run the native exception check alongside the standalone C99 sync suite.
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
+#include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_core.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+extern "C" int keel_test_rt_sync_c99_main(void);
+
+namespace {
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::fputs(message, stderr);
+        std::fputc('\n', stderr);
+        std::abort();
+    }
+}
+
+void test_task_scope_guard_native_unwind() {
+    struct Trap {};
+    struct Guard {
+        keel_task_scope_guard_t scope;
+        bool& destroyed;
+
+        Guard(keel_local_sched_t* scheduler, bool& destroyed) : destroyed(destroyed) {
+            check(keel_task_scope_guard_enter_local(&scope, scheduler, 0),
+                  "could not create a TaskScope guard for native unwinding");
+        }
+
+        ~Guard() {
+            check(!scope.scope && scope.result == -1,
+                  "trap cleanup did not cancel and release the native TaskScope");
+            check(keel_task_scope_guard_leave(&scope, KEEL_CLEANUP_NORMAL) == -1,
+                  "TaskScope destructor did not preserve the trap cleanup result");
+            destroyed = true;
+        }
+    };
+
+    auto* scheduler = keel_local_sched_create(0);
+    check(scheduler, "could not create native unwind TaskScope scheduler");
+    auto* mark = keel_cleanup_top();
+    const bool ok = keel_rt_isolate_call_unwind([](void* arg) -> int64_t {
+        bool destroyed = false;
+        try {
+            Guard guard(static_cast<keel_local_sched_t*>(arg), destroyed);
+            keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap inside native TaskScope");
+            std::abort();
+        } catch (const Trap&) {
+            check(destroyed, "native trap must unwind the TaskScope guard before it is caught");
+            return 0;
+        }
+    }, scheduler, [] { throw Trap{}; });
+    check(!ok && keel_cleanup_top() == mark, "native TaskScope trap did not restore the caller's chain");
+    keel_local_sched_destroy(scheduler);
+}
+} // namespace
+
+int main() {
+    test_task_scope_guard_native_unwind();
+    return keel_test_rt_sync_c99_main();
+}
+]=] @ONLY)
+target_sources(keelc_rt_sync_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp")
+target_compile_definitions(keelc_rt_sync_tests PRIVATE "$<$<COMPILE_LANGUAGE:C>:main=keel_test_rt_sync_c99_main>")
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(net_tls)
 keel_add_runtime_test(http_tls)
 keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
+keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
@@ -1460,7 +1539,8 @@ if(KEEL_LEGACY_STAGE0)
     add_test(NAME keelc_llvm_perf_stage0_tests COMMAND keelc_llvm_perf_stage0_tests)
 endif()
 
-add_executable(keelc_stackless_coro_tests tests/test_stackless_coro.cpp)
+add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
+set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
 target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt keel_codegen)
 keel_apply_rpath(keelc_stackless_coro_tests)
 add_dependencies(keelc_stackless_coro_tests keelc)
