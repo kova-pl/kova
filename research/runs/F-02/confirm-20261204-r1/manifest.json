@@ -1,0 +1,120 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "F-02",
+  "experiment_revision": 1,
+  "issue_id": "KOV-350",
+  "design_doc_ref": "https://linear.app/jihuayu/document/01共享语义缓存身份与编译资源基础设计-9ba587afa8dd",
+  "phase": "confirm",
+  "question": "将 .bmeta 与前后端语义交接从现有 JSON 字符串载荷（A）升级为 8B 对齐只读 mmap 零拷贝扁平二进制 KBM3/SoA（C），对比分片 u32 Arena Handle 读盘（B）和按需解压块（D），哪种方案在延迟、堆内存、磁盘体积与损坏容错综合账本上达到 Pareto 最优？",
+  "falsifiable_hypothesis": "C_readonly_mmap_kbm3_soa 100% 通过截断/版本/字节序/越界句柄/解压炸弹五类容错校验且零裸指针；相对现有 JSON 载荷（A）在跨包接口加载延迟下降 >= 80%、峰值 RSS 下降 >= 70%、落盘字节缩减 >= 75%，且比按需解压块（D）具备显著更低的查询延迟。",
+  "default_candidate": {
+    "id": "A_json_payload_bmeta",
+    "summary": "现有 sema_json / KBM2 json_payload 文本序列化与反序列化路径"
+  },
+  "alternatives": [
+    {
+      "id": "B_sharded_compact_arena_u32",
+      "summary": "紧凑 u32 Arena Handle 二进制编码（显式 read 进堆缓冲后二分检索）"
+    },
+    {
+      "id": "C_readonly_mmap_kbm3_soa",
+      "summary": "8B 对齐只读 mmap 零拷贝扁平二进制 KBM3 SoA 索引表（零反序列化堆分配）"
+    },
+    {
+      "id": "D_compressed_block_decode",
+      "summary": "压缩块存储 + 查询时按需解压至临时缓冲区"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_json_payload_bmeta, B_sharded_compact_arena_u32, C_readonly_mmap_kbm3_soa, D_compressed_block_decode}",
+    "workload_id in {F02-import-lookup-20pkg-4000sym, F02-lsp-hover-single-pkg-lookup, F02-full-workspace-reload-20pkg}"
+  ],
+  "controlled_variables": [
+    "Identical 20-package / 4,000-symbol semantic export set consuming F-01 entity boundaries"
+  ],
+  "prototype_scope": "C11 read-only mmap KBM3 SoA binary codec, golden vectors, corruption oracle, and 4-layout benchmark under research/f02_zerocopy_kbm3_mmap_layout/.",
+  "explicit_exclusions": [
+    "Raw host pointers in persisted blobs are strictly prohibited; all cross-references use u32 offsets/handles."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "kbm3_soa_binary_layout",
+    "readonly_mmap_bsearch",
+    "corruption_bounds_validation"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 4000,
+    "common_supported_cases": 4000,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-02",
+    "ET-05",
+    "ET-09"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.2",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "cold_process_warm_artifacts",
+    "warm_daemon",
+    "full_cold"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.2,
+    "max_wall_minutes": 5,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 64,
+    "max_variant_count": 4,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "In-process C11 CLOCK_MONOTONIC import + binary-search lookup latency",
+    "simultaneous_tree_peak_rss_kib": "Peak RSS across mapped/allocated interface buffers"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261204950,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_read_bytes"
+  ],
+  "correctness_gates": [
+    "100% deterministic rejection of truncated, bad-version, bad-endian, OOB-handle, and decompression-bomb inputs",
+    "Zero raw host pointers stored in KBM3 golden vector"
+  ],
+  "preregistered_thresholds": {
+    "memory_reduction_min_pct": 15.0,
+    "disk_reduction_min_pct": 20.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_IO_STALL",
+      "description": "Transient filesystem stall"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt C_readonly_mmap_kbm3_soa for hot local bmeta/IR and optional Zstd/LZ4 only for cold archival transport"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/F-02/"
+}
