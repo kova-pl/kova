@@ -820,9 +820,7 @@ class Migration:
             left_kind = self._concat_operand_kind(index - 1, left=True)
             right_kind = self._concat_operand_kind(index + 1, left=False)
             if left_kind == right_kind == 'string':
-                self.edit(token.start, token.end, '+')
-                self.note(issue_for('concatenation', 'rewrite', token,
-                                    'String concatenation uses `+`', '+'))
+                self._replace_concatenation(index)
                 continue
             if 'slice' in (left_kind, right_kind):
                 self.note(issue_for('concatenation', 'ambiguous', token,
@@ -830,6 +828,15 @@ class Migration:
                 continue
             self.note(issue_for('concatenation', 'ambiguous', token,
                                 '`++` operand type requires String/slice resolution'))
+    def _replace_concatenation(self, index):
+        token = self.tokens[index]
+        left_plus = token.start > 0 and self.source[token.start - 1] == '+'
+        right_plus = token.end < len(self.source) and self.source[token.end] == '+'
+        replacement = (' ' if left_plus else '') + '+'
+        replacement += ' ' if right_plus else ''
+        self.edit(token.start, token.end, replacement)
+        self.note(issue_for('concatenation', 'rewrite', token,
+                            'String concatenation uses `+`', replacement))
     def _concat_operand_kind(self, index, *, left):
         token = self.tokens[index]
         if left:
@@ -1044,15 +1051,17 @@ class Migration:
                                 'early-exit `orelse` needs a refutable `Some`/`Ok` binding'))
             return False
         pattern, annotation = binding
-        mutable = lhs[0].text == 'mut' and lhs[0].kind == 'ident'
-        prefix = 'let ' + ('mut ' if mutable else '')
-        gap = self.source[self.tokens[eq_index].end:self.tokens[eq_index + 1].start]
+        let_token = self.tokens[let_index]
+        equals = self.tokens[eq_index]
+        prefix = self.source[let_token.start:lhs[0].start]
+        before_equals = self.source[lhs[-1].end:equals.start] or ' '
+        gap = self.source[equals.end:self.tokens[eq_index + 1].start]
         # Normalize ordinary horizontal whitespace after `=` to one space.
         # Preserve comments and multiline trivia verbatim.
         if gap and all(ch in ' \t' for ch in gap):
             gap = ' '
-        self.edit(self.tokens[let_index].start, self.tokens[eq_index + 1].start,
-                  prefix + pattern + annotation + ' =' + gap)
+        self.edit(let_token.start, self.tokens[eq_index + 1].start,
+                  prefix + pattern + annotation + before_equals + '=' + gap)
         self.edit(self.tokens[index].start, self.tokens[index].end, 'else')
         self.note(issue_for('option_fallback', 'rewrite', self.tokens[index],
                             'early-exit `orelse` becomes a let-else guard',
@@ -1078,7 +1087,9 @@ class Migration:
             cursor += 1
         return True
     def _guard_pattern(self, lhs):
-        if lhs[0].text == 'mut' and lhs[0].kind == 'ident':
+        first = lhs[0]
+        mutable = first.text == 'mut' and first.kind == 'ident'
+        if mutable:
             lhs = lhs[1:]
         if not lhs:
             return None
@@ -1088,9 +1099,15 @@ class Migration:
                                    lhs[-1].kind in ('ident', 'number')))):
             annotation = ''
             if len(lhs) >= 3:
-                annotation = self.source[lhs[1].start:lhs[-1].end]
-            return 'Some({})'.format(lhs[0].text), annotation
-        if lhs[0].kind == 'ident' and lhs[0].text in ('Some', 'Ok'):
+                annotation = self.source[lhs[0].end:lhs[-1].end]
+            binding = self.source[first.start:lhs[0].end]
+            if mutable and lhs[0].text == '_':
+                gap = self.source[first.end:lhs[0].start]
+                if gap and all(ch in ' \t' for ch in gap):
+                    gap = ''
+                binding = gap + self.source[lhs[0].start:lhs[0].end]
+            return 'Some({})'.format(binding), annotation
+        if not mutable and lhs[0].kind == 'ident' and lhs[0].text in ('Some', 'Ok'):
             return text, ''
         return None
     def _statement_start(self, index):
