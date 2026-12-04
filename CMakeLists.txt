@@ -1351,6 +1351,71 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
+# Run the native exception check alongside the standalone C99 sync suite.
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
+#include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_core.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+extern "C" int keel_test_rt_sync_c99_main(void);
+
+namespace {
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::fputs(message, stderr);
+        std::fputc('\n', stderr);
+        std::abort();
+    }
+}
+
+void test_task_scope_guard_native_unwind() {
+    struct Trap {};
+    struct Guard {
+        keel_task_scope_guard_t scope;
+        bool& destroyed;
+
+        Guard(keel_local_sched_t* scheduler, bool& destroyed) : destroyed(destroyed) {
+            check(keel_task_scope_guard_enter_local(&scope, scheduler, 0),
+                  "could not create a TaskScope guard for native unwinding");
+        }
+
+        ~Guard() {
+            check(!scope.scope && scope.result == -1,
+                  "trap cleanup did not cancel and release the native TaskScope");
+            check(keel_task_scope_guard_leave(&scope, KEEL_CLEANUP_NORMAL) == -1,
+                  "TaskScope destructor did not preserve the trap cleanup result");
+            destroyed = true;
+        }
+    };
+
+    auto* scheduler = keel_local_sched_create(0);
+    check(scheduler, "could not create native unwind TaskScope scheduler");
+    auto* mark = keel_cleanup_top();
+    const bool ok = keel_rt_isolate_call_unwind([](void* arg) -> int64_t {
+        bool destroyed = false;
+        try {
+            Guard guard(static_cast<keel_local_sched_t*>(arg), destroyed);
+            keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap inside native TaskScope");
+            std::abort();
+        } catch (const Trap&) {
+            check(destroyed, "native trap must unwind the TaskScope guard before it is caught");
+            return 0;
+        }
+    }, scheduler, [] { throw Trap{}; });
+    check(!ok && keel_cleanup_top() == mark, "native TaskScope trap did not restore the caller's chain");
+    keel_local_sched_destroy(scheduler);
+}
+} // namespace
+
+int main() {
+    test_task_scope_guard_native_unwind();
+    return keel_test_rt_sync_c99_main();
+}
+]=] @ONLY)
+target_sources(keelc_rt_sync_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp")
+target_compile_definitions(keelc_rt_sync_tests PRIVATE "$<$<COMPILE_LANGUAGE:C>:main=keel_test_rt_sync_c99_main>")
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(net_tls)
 keel_add_runtime_test(http_tls)
