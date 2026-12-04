@@ -1,0 +1,140 @@
+//! In-process `@no_suspend` read-only snapshot & published-slot exporter for KOV-396.
+//!
+//! Consumes only safe owner-published fixed-size `@repr(.c)` slots and KOV-295 `ProducerRingHeader`
+//! / `OwnerResourceLedger` summaries; never chases cross-thread mutable raw pointers and never
+//! blocks business threads on network, disk, or LLM I/O.
+
+package rt.obs.snapshot_provider
+
+import rt.obs.event_ring.{ProducerRingHeader, RingReadableWindow, compute_ring_readable_window}
+import rt.obs.ledger.{OwnerResourceLedger, can_reclaim_canceled_region, retained_byte_seconds_floor}
+
+@repr(.u8)
+pub enum ProviderMatchStatus {
+    Matched,
+    WrongIncarnation,
+    WrongBuildId,
+    StaleCodeEpoch,
+    ProviderUnavailable,
+}
+
+@repr(.c)
+pub struct PublishedInstanceHeader {
+    pub incarnation_hash: u64,
+    pub build_id_hash: u64,
+    pub active_epoch_id: u64,
+    pub profile_code: u8,
+    pub provider_online: u8,
+    pub collector_connected: u8,
+    pub memory_lease_v051_wired: u8,
+    pub reserved_u32: u32,
+    pub window_start_ns: u64,
+    pub window_end_ns: u64,
+}
+
+@repr(.c)
+pub struct PublishedTaskSlot {
+    pub local_id: u64,
+    pub generation: u64,
+    pub owner_scope_id: u64,
+    pub owner_scope_gen: u64,
+    pub observed_at_ns: u64,
+    pub code_epoch_id: u32,
+    pub entity_kind_code: u8,
+    pub exec_state_code: u8,
+    pub cancel_requested: u8,
+    pub cleanup_pending: u8,
+    pub in_opaque_ffi: u8,
+    pub reserved0: u8,
+    pub reserved1: u16,
+    pub reserved2: u32,
+}
+
+@repr(.c)
+pub struct PublishedWaitSlot {
+    pub waiter_id: u64,
+    pub waiter_gen: u64,
+    pub waiter_kind_code: u8,
+    pub target_kind_code: u8,
+    pub wait_cat_code: u8,
+    pub reserved_u8: u8,
+    pub reserved_u32: u32,
+    pub target_id: u64,
+    pub target_gen: u64,
+    pub since_mono_ns: u64,
+}
+
+@repr(.c)
+pub struct PublishedRetentionSlot {
+    pub region_id: u64,
+    pub region_gen: u64,
+    pub holder_id: u64,
+    pub holder_gen: u64,
+    pub holder_kind_code: u8,
+    pub object_kind_code: u8,
+    pub reserved_u16: u16,
+    pub reserved_u32: u32,
+    pub object_id: u64,
+    pub object_gen: u64,
+    pub object_bytes: u64,
+    pub observed_at_ns: u64,
+}
+
+@repr(.c)
+pub struct ExportedLedgerDigest {
+    pub region_id: u64,
+    pub requested_bytes: u64,
+    pub committed_bytes: u64,
+    pub retained_bytes_current: u64,
+    pub known_dead_lower_bound_bytes: u64,
+    pub retained_byte_seconds: u64,
+    pub max_pause_ns: u64,
+    pub quiescent_reclaimable: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_provider_instance_identity(
+    hdr: PublishedInstanceHeader,
+    req_incarnation_hash: u64,
+    req_build_id_hash: u64,
+    req_epoch_id: u64,
+) -> ProviderMatchStatus {
+    if hdr.provider_online == (0 as u8) {
+        return ProviderMatchStatus.ProviderUnavailable
+    }
+    if hdr.incarnation_hash != req_incarnation_hash {
+        return ProviderMatchStatus.WrongIncarnation
+    }
+    if hdr.build_id_hash != req_build_id_hash {
+        return ProviderMatchStatus.WrongBuildId
+    }
+    if req_epoch_id != (0 as u64) && hdr.active_epoch_id != req_epoch_id {
+        return ProviderMatchStatus.StaleCodeEpoch
+    }
+    return ProviderMatchStatus.Matched
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn export_ring_window_nonblocking(ring: ProducerRingHeader) -> RingReadableWindow {
+    return compute_ring_readable_window(ring)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn export_ledger_digest_nonblocking(ledger: OwnerResourceLedger) -> ExportedLedgerDigest {
+    return ExportedLedgerDigest {
+        region_id: ledger.region_id,
+        requested_bytes: ledger.requested_bytes,
+        committed_bytes: ledger.committed_bytes,
+        retained_bytes_current: ledger.retained_bytes_current,
+        known_dead_lower_bound_bytes: ledger.known_dead_lower_bound_bytes,
+        retained_byte_seconds: retained_byte_seconds_floor(ledger),
+        max_pause_ns: ledger.max_observed_pause_ns,
+        quiescent_reclaimable: can_reclaim_canceled_region(ledger),
+    }
+}

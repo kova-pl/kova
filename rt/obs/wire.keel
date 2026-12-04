@@ -1,0 +1,156 @@
+//! Pure-Kovar `KeelObsWire v1` fixed-size framing and local peer-credential admission (KOV-396).
+//!
+//! Shared across in-process runtime exporters and Stage-1 CLI/MCP read-only clients.
+//! Replaces legacy `src/runtime/rt_obs_stub.c` wire framing with zero C/C++ code.
+
+package rt.obs.wire
+
+import rt.sys.mod.{HostOsKind, PeerCredResult, verify_peer_same_uid}
+import rt.sys.windows.{verify_win_af_unix_peer_pid}
+
+@repr(.u8)
+pub enum WireAuthOutcome {
+    Allowed,
+    DeniedDisabled,
+    DeniedPeerCred,
+    UnsupportedTransport,
+}
+
+@repr(.u8)
+pub enum WireHeaderStatus {
+    Valid,
+    BadMagic,
+    UnsupportedVersion,
+    PayloadTooLarge,
+    UnknownOpcode,
+}
+
+@repr(.c)
+pub struct ObsWireHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub opcode: u16,
+    pub flags: u32,
+    pub payload_len: u32,
+    pub request_id: u64,
+    pub expected_epoch_id: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn obs_wire_magic_v1() -> u32 {
+    // ASCII "KOBS" = 0x4B4F4253
+    return 0x4B4F4253 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn obs_wire_version_v1() -> u16 {
+    return 1 as u16
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn obs_wire_header_bytes() -> usize {
+    return 32 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn max_obs_wire_payload_bytes() -> u32 {
+    return 65536 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_valid_wire_opcode(op: u16) -> bool {
+    // 1: GetManifest, 2: Overview, 3: DrillDown, 4: CausalSlice,
+    // 5: WhyWaiting, 6: WhyRetained, 7: WhyNotQuiescent, 8: CaptureCtl, 9: IncidentCtl
+    return op >= (1 as u16) && op <= (9 as u16)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_obs_wire_header(
+    opcode: u16,
+    flags: u32,
+    payload_len: u32,
+    request_id: u64,
+    expected_epoch_id: u64,
+) -> ObsWireHeader {
+    return ObsWireHeader {
+        magic: obs_wire_magic_v1(),
+        version: obs_wire_version_v1(),
+        opcode: opcode,
+        flags: flags,
+        payload_len: payload_len,
+        request_id: request_id,
+        expected_epoch_id: expected_epoch_id,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn validate_obs_wire_header(hdr: ObsWireHeader) -> WireHeaderStatus {
+    if hdr.magic != obs_wire_magic_v1() {
+        return WireHeaderStatus.BadMagic
+    }
+    if hdr.version != obs_wire_version_v1() {
+        return WireHeaderStatus.UnsupportedVersion
+    }
+    if !is_valid_wire_opcode(hdr.opcode) {
+        return WireHeaderStatus.UnknownOpcode
+    }
+    if hdr.payload_len > max_obs_wire_payload_bytes() {
+        return WireHeaderStatus.PayloadTooLarge
+    }
+    return WireHeaderStatus.Valid
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_obs_wire_peer_admission(
+    os: HostOsKind,
+    endpoint_enabled: bool,
+    posix_peer: PeerCredResult,
+    expected_uid: u32,
+    win_peer_pid: u32,
+    expected_win_pid: u32,
+    win_ioctl_rc: i32,
+) -> WireAuthOutcome {
+    if !endpoint_enabled {
+        return WireAuthOutcome.DeniedDisabled
+    }
+    return match os {
+        HostOsKind.Linux => {
+            if verify_peer_same_uid(posix_peer, expected_uid) {
+                WireAuthOutcome.Allowed
+            } else {
+                WireAuthOutcome.DeniedPeerCred
+            }
+        }
+        HostOsKind.MacOs => {
+            if verify_peer_same_uid(posix_peer, expected_uid) {
+                WireAuthOutcome.Allowed
+            } else {
+                WireAuthOutcome.DeniedPeerCred
+            }
+        }
+        HostOsKind.Windows => {
+            if verify_win_af_unix_peer_pid(win_peer_pid, expected_win_pid, win_ioctl_rc) {
+                WireAuthOutcome.Allowed
+            } else {
+                WireAuthOutcome.DeniedPeerCred
+            }
+        }
+        HostOsKind.Unknown => WireAuthOutcome.UnsupportedTransport,
+    }
+}

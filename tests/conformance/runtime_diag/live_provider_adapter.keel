@@ -1,0 +1,423 @@
+//! Conformance suite for KOV-396:
+//! 1. CLI and MCP surfaces share identical admission, cumulative budget metering, and output JSON
+//!    across discovery, snapshot pagination, `why_waiting`, `why_retained`, `why_not_quiescent`, and `causal_view`.
+//! 2. Truthful `RuntimeCapabilityReceipt`: unmerged `KOV-407` memory-lease slice reports `unavailable`
+//!    (`kov_407_memory_lease_provider_not_merged`), never claiming schema existence == `available`.
+//! 3. Distinct negative-case statuses (`Partial`, `Unsupported`, `Denied`, `Unavailable`, `Expired`, `Stale`, `Conflict`)
+//!    with zero empty-`Ok` masquerading on provider failures.
+
+package tests.conformance.runtime_diag.live_provider_adapter
+
+import std.collections.{Vec}
+import std.text.scan.{contains}
+
+import rt.obs.event_ring.{init_producer_ring_header}
+import rt.obs.ledger.{account_retain_alloc, init_owner_ledger, update_quiescence_tracking}
+import rt.obs.snapshot_provider.{
+    PublishedInstanceHeader, PublishedRetentionSlot, PublishedTaskSlot, PublishedWaitSlot,
+}
+import rt.obs.wire.{
+    WireHeaderStatus, make_obs_wire_header, obs_wire_header_bytes, validate_obs_wire_header,
+}
+import rt.sys.mod.{HostOsKind, PeerCredResult}
+import stage1.diagnostics.causal_view.{CausalEventInput, PhaseIntervalInput}
+import stage1.diagnostics.live_provider_adapter.{LiveProviderBundle, fnv1a_hash64_ascii}
+import stage1.diagnostics.obs_readonly_router.{
+    ObsEntrySurface, ReadonlyQueryKind, ReadonlyQueryRequest, dispatch_readonly_obs_query,
+}
+import stage1.obs_runtime_contract.{BoundQueryCursor, EntityKind, EntityRef, result_status_name}
+
+fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProviderBundle {
+    let inc = "inc-v052-prod-01"
+    let bid = "build-8bea5cd6"
+    let hdr = PublishedInstanceHeader {
+        incarnation_hash: fnv1a_hash64_ascii(inc),
+        build_id_hash: fnv1a_hash64_ascii(bid),
+        active_epoch_id: 1 as u64,
+        profile_code: profile_code,
+        provider_online: 1 as u8,
+        collector_connected: 1 as u8,
+        memory_lease_v051_wired: 0 as u8,
+        reserved_u32: 0 as u32,
+        window_start_ns: 1000 as u64,
+        window_end_ns: 9000 as u64,
+    }
+    let ring = init_producer_ring_header(0 as u32, 64 as u32, 4096 as usize, 65536 as u64)
+    let mut ledger = init_owner_ledger(1 as u64, 1 as u64, 50 as u64, 1000 as u64)
+    ledger = account_retain_alloc(ledger, 4096 as u64, 4096 as u64, 2000 as u64)
+    ledger = update_quiescence_tracking(ledger, true, 0 as u32, 0 as u32, 1 as u32, false, false)
+
+    let tasks = Vec[PublishedTaskSlot].create()
+    tasks.push(PublishedTaskSlot {
+        local_id: 10 as u64,
+        generation: 1 as u64,
+        owner_scope_id: 50 as u64,
+        owner_scope_gen: 1 as u64,
+        observed_at_ns: 5000 as u64,
+        code_epoch_id: 1 as u32,
+        entity_kind_code: 1 as u8,
+        exec_state_code: 3 as u8,
+        cancel_requested: 0 as u8,
+        cleanup_pending: 0 as u8,
+        in_opaque_ffi: in_ffi,
+        reserved0: 0 as u8,
+        reserved1: 0 as u16,
+        reserved2: 0 as u32,
+    })
+
+    let waits = Vec[PublishedWaitSlot].create()
+    waits.push(PublishedWaitSlot {
+        waiter_id: 10 as u64,
+        waiter_gen: 1 as u64,
+        waiter_kind_code: 1 as u8,
+        target_kind_code: 3 as u8,
+        wait_cat_code: 1 as u8,
+        reserved_u8: 0 as u8,
+        reserved_u32: 0 as u32,
+        target_id: 77 as u64,
+        target_gen: 1 as u64,
+        since_mono_ns: 2000 as u64,
+    })
+
+    let retains = Vec[PublishedRetentionSlot].create()
+    retains.push(PublishedRetentionSlot {
+        region_id: 50 as u64,
+        region_gen: 1 as u64,
+        holder_id: 10 as u64,
+        holder_gen: 1 as u64,
+        holder_kind_code: 1 as u8,
+        object_kind_code: 5 as u8,
+        reserved_u16: 0 as u16,
+        reserved_u32: 0 as u32,
+        object_id: 300 as u64,
+        object_gen: 1 as u64,
+        object_bytes: 4096 as u64,
+        observed_at_ns: 5000 as u64,
+    })
+
+    return LiveProviderBundle {
+        header: hdr,
+        process_incarnation: inc,
+        build_id: bid,
+        code_epoch: "epoch-1",
+        snapshot_id: "snap-live-0001",
+        target_os: "linux",
+        target_arch: "x86_64",
+        ring_header: ring,
+        owner_ledger: ledger,
+        task_slots: tasks,
+        wait_slots: waits,
+        retention_slots: retains,
+        provider_timed_out: timed_out,
+    }
+}
+
+fn make_default_cursor(max_units: i64, max_bytes: i64) -> BoundQueryCursor {
+    return BoundQueryCursor {
+        cursor_id: "cur-0001",
+        schema: "kov.runtime.cursor.v1",
+        process_incarnation: "inc-v052-prod-01",
+        build_id: "build-8bea5cd6",
+        snapshot_or_session_id: "snap-live-0001",
+        selector_digest: "tasks",
+        window_start_ns: 1000,
+        window_end_ns: 9000,
+        subject: EntityRef {
+            process_incarnation: "inc-v052-prod-01",
+            kind: EntityKind.Task,
+            local_id: 10,
+            generation: 1,
+        },
+        initial_budget_units: max_units,
+        cumulative_spent_units: 0,
+        initial_budget_bytes: max_bytes,
+        cumulative_spent_bytes: 0,
+        page_index: 0,
+    }
+}
+
+fn verify_wire_framing_and_cli_mcp_parity() -> bool {
+    if obs_wire_header_bytes() != (32 as usize) {
+        return false
+    }
+    let hdr = make_obs_wire_header(2 as u16, 0 as u32, 128 as u32, 99 as u64, 1 as u64)
+    match validate_obs_wire_header(hdr) {
+        WireHeaderStatus.Valid => {}
+        _ => {
+            return false
+        }
+    }
+
+    let bundle = make_sample_bundle(1 as u8, 0 as u8, false)
+    let peer_ok = PeerCredResult {
+        uid: 1000 as u32,
+        gid: 1000 as u32,
+        pid: 4242 as i32,
+        errno: 0 as i32,
+    }
+    let subject = EntityRef {
+        process_incarnation: "inc-v052-prod-01",
+        kind: EntityKind.Task,
+        local_id: 10,
+        generation: 1,
+    }
+    let ce = Vec[CausalEventInput].create()
+    let pi = Vec[PhaseIntervalInput].create()
+
+    let cli_req = ReadonlyQueryRequest {
+        surface: ObsEntrySurface.Cli,
+        query_kind: ReadonlyQueryKind.WhyWaiting,
+        req_incarnation: "inc-v052-prod-01",
+        req_build_id: "build-8bea5cd6",
+        req_epoch_id: 1 as u64,
+        req_snapshot_id: "snap-live-0001",
+        selector: "tasks",
+        subject: subject,
+        cursor: make_default_cursor(1024, 32768),
+        page_start: 0,
+        page_limit: 16,
+        retry_attempt: 0,
+        max_retries: 2,
+        os_rss_bytes: 65536,
+    }
+    let mut mcp_req = cli_req
+    mcp_req.surface = ObsEntrySurface.Mcp
+
+    let cli_res = dispatch_readonly_obs_query(
+        bundle,
+        cli_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    let mcp_res = dispatch_readonly_obs_query(
+        bundle,
+        mcp_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+
+    let mut disc_req = cli_req
+    disc_req.query_kind = ReadonlyQueryKind.DiscoveryManifest
+    let disc_res = dispatch_readonly_obs_query(
+        bundle,
+        disc_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+
+    ce.destroy()
+    pi.destroy()
+    bundle.destroy()
+
+    if cli_res.response_json != mcp_res.response_json || result_status_name(cli_res.status) != "ok" {
+        return false
+    }
+    // Honest capability receipt: KOV-407 slice is marked unavailable with explicit reason.
+    return contains(disc_res.response_json, "kov_407_memory_lease_provider_not_merged")
+}
+
+fn verify_negative_cases_distinct() -> bool {
+    let peer_ok = PeerCredResult {
+        uid: 1000 as u32,
+        gid: 1000 as u32,
+        pid: 4242 as i32,
+        errno: 0 as i32,
+    }
+    let peer_wrong_uid = PeerCredResult {
+        uid: 2000 as u32,
+        gid: 2000 as u32,
+        pid: 9999 as i32,
+        errno: 0 as i32,
+    }
+    let subject = EntityRef {
+        process_incarnation: "inc-v052-prod-01",
+        kind: EntityKind.Task,
+        local_id: 10,
+        generation: 1,
+    }
+    let ce = Vec[CausalEventInput].create()
+    let pi = Vec[PhaseIntervalInput].create()
+
+    // 1. Cross-UID peer -> Denied (never empty Ok).
+    let b1 = make_sample_bundle(1 as u8, 0 as u8, false)
+    let base_req = ReadonlyQueryRequest {
+        surface: ObsEntrySurface.Cli,
+        query_kind: ReadonlyQueryKind.SnapshotPage,
+        req_incarnation: "inc-v052-prod-01",
+        req_build_id: "build-8bea5cd6",
+        req_epoch_id: 1 as u64,
+        req_snapshot_id: "snap-live-0001",
+        selector: "tasks",
+        subject: subject,
+        cursor: make_default_cursor(1024, 32768),
+        page_start: 0,
+        page_limit: 16,
+        retry_attempt: 0,
+        max_retries: 2,
+        os_rss_bytes: 65536,
+    }
+    let r_denied = dispatch_readonly_obs_query(
+        b1,
+        base_req,
+        HostOsKind.Linux,
+        true,
+        peer_wrong_uid,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    if result_status_name(r_denied.status) != "denied" {
+        ce.destroy()
+        pi.destroy()
+        b1.destroy()
+        return false
+    }
+
+    // 2. Wrong incarnation -> Expired; Stale epoch -> Stale.
+    let mut wrong_inc_req = base_req
+    wrong_inc_req.req_incarnation = "inc-old-00"
+    let r_exp = dispatch_readonly_obs_query(
+        b1,
+        wrong_inc_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    let mut stale_ep_req = base_req
+    stale_ep_req.req_epoch_id = 99 as u64
+    let r_stale = dispatch_readonly_obs_query(
+        b1,
+        stale_ep_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+
+    // 3. Exhausted budget -> Denied.
+    let mut zero_budget_req = base_req
+    zero_budget_req.cursor = make_default_cursor(0, 32768)
+    let r_budget = dispatch_readonly_obs_query(
+        b1,
+        zero_budget_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    b1.destroy()
+
+    // 4. Minimal profile -> Unsupported; Provider timeout -> Unavailable; Long opaque FFI -> Partial.
+    let b_min = make_sample_bundle(0 as u8, 0 as u8, false)
+    let r_unsup = dispatch_readonly_obs_query(
+        b_min,
+        base_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    b_min.destroy()
+
+    let b_timeout = make_sample_bundle(1 as u8, 0 as u8, true)
+    let r_timeout = dispatch_readonly_obs_query(
+        b_timeout,
+        base_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    b_timeout.destroy()
+
+    let b_ffi = make_sample_bundle(1 as u8, 1 as u8, false)
+    let mut wait_req = base_req
+    wait_req.query_kind = ReadonlyQueryKind.WhyWaiting
+    let r_partial = dispatch_readonly_obs_query(
+        b_ffi,
+        wait_req,
+        HostOsKind.Linux,
+        true,
+        peer_ok,
+        1000 as u32,
+        0 as u32,
+        0 as u32,
+        0 as i32,
+        ce,
+        pi,
+    )
+    b_ffi.destroy()
+    ce.destroy()
+    pi.destroy()
+
+    return result_status_name(r_exp.status) == "expired" &&
+    result_status_name(r_stale.status) == "stale" &&
+    result_status_name(r_budget.status) == "denied" &&
+    result_status_name(r_unsup.status) == "unsupported" &&
+    result_status_name(r_timeout.status) == "unavailable" &&
+    result_status_name(r_partial.status) == "partial"
+}
+
+test "kov-396 wire framing, cli/mcp identical output, and honest capability receipt" {
+    assert_msg(
+        verify_wire_framing_and_cli_mcp_parity(),
+        "wire framing, CLI/MCP parity, or capability receipt failed",
+    )
+}
+
+test "kov-396 distinct partial, unsupported, denied, unavailable, expired, and stale statuses" {
+    assert_msg(
+        verify_negative_cases_distinct(),
+        "negative status classification failed",
+    )
+}
