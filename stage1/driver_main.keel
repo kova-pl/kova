@@ -1,0 +1,169 @@
+package keelc_stage1
+
+import driver_cli
+import driver_check
+import driver_fmt_lint
+import driver_doc
+import driver_c_bindgen
+import driver_lsp
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+
+// The frontend owns semantic state and C ABI extraction. The entry point owns
+// routing, output and report lifetimes; it never reparses source or shells out
+// to a second driver. Streams are borrowed and write receives exact bytes.
+pub struct DriverCInterface { records: Vec[CHeaderRecord], exports: Vec[CHeaderExport], }
+pub struct DriverServices {
+    version: String,
+    compiler: String,
+    compile: fn(DriverCommandPlan, i64, i64) -> i64,
+    special: fn(DriverCommandPlan) -> i64,
+    format: fn(String) -> String,
+    analyze: fn(String) -> Result[String, String],
+    c_interface: fn(String) -> Result[DriverCInterface, String],
+    read: fn() -> Result[Option[String], String],
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String],
+}
+
+pub fn driver_usage() -> String {
+    return "Usage: keelc <command> [options]\n" ++
+        "  check [file|directory|./...] [--syntax-only] [--format=json]\n" ++
+        "  build [file|project] [-o <output>] [--release] [--self-link]\n" ++
+        "  run [file|project] [-- <args...>]\n" ++
+        "  test [file|project] [--doc] [--json] [--seed=N]\n" ++
+        "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" ++
+        "  lint [file|directory|./...] [--deny-warnings] [--format=json]\n" ++
+        "  doc [file|directory] [--html] [-o <output>] [--json]\n" ++
+        "  emit-header <file> -o <header>\n" ++
+        "  lsp\n" ++
+        "  help, --help, -h, --version\n" ++
+        "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n"
+}
+
+fn driver_write(text: String, write: fn(String) -> bool, status: i64) -> i64 {
+    if text != "" && !write(text) { return DRIVER_USAGE }; return status
+}
+
+fn driver_json_diagnostic(mut json: JsonBuilder, code: String, message: String, argument: i64) {
+    json.begin_object(); json.field_str("code", code); json.field_str("severity", "error")
+    json.field_str("message", message); json.field_i64("argument", argument); json.end_object()
+}
+
+fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message: String, status: i64) -> i64 {
+    if plan.json_diagnostics {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.begin_field_array("diagnostics")
+        driver_json_diagnostic(json, "E0000", message, -1); json.end_array(); json.end_object()
+        return driver_write(json.finish() ++ "\n", services.out, status)
+    }
+    return driver_write("keelc: error[E0000]: " ++ message ++ "\n", services.err, status)
+}
+
+fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut i = 0
+    if plan.json_diagnostics {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.begin_field_array("diagnostics")
+        while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
+            driver_json_diagnostic(json, item.code, item.message, item.argument)
+        }
+        json.end_array(); json.end_object(); return driver_write(json.finish() ++ "\n", services.out, DRIVER_USAGE)
+    }
+    while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
+        if !services.err("keelc: error[" ++ item.code ++ "]: " ++ item.message ++ "\n") { return DRIVER_USAGE }
+    }
+    return DRIVER_USAGE
+}
+
+fn driver_tool_output(plan: DriverCommandPlan, services: DriverServices, status: i64,
+    output: String, diagnostics: Vec[DriverToolDiagnostic]) -> i64 {
+    if plan.json_diagnostics {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.field_str("output", output); json.begin_field_array("diagnostics")
+        for item in diagnostics {
+            json.begin_object(); json.field_str("file", item.file); json.field_str("code", item.code)
+            json.field_str("severity", item.severity); json.field_str("message", item.message)
+            json.field_str("rule", item.rule); json.field_i64("line", item.line); json.field_i64("col", item.col)
+            json.end_object()
+        }
+        json.end_array(); json.end_object(); return driver_write(json.finish() ++ "\n", services.out, status)
+    }
+    for item in diagnostics {
+        let location = if item.file == "" { "keelc" } else { item.file ++ ":" ++ i64_text(item.line) ++ ":" ++ i64_text(item.col) }
+        if !services.err(location ++ ": " ++ item.severity ++ "[" ++ item.code ++ "]: " ++ item.message ++ "\n") { return DRIVER_USAGE }
+    }
+    return driver_write(output, services.out, status)
+}
+
+fn driver_format_stdin(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut source = ""
+    while true { let chunk = (services.read() catch |error| { return driver_main_error(plan, services, error, DRIVER_USAGE) }) orelse { break }
+        if chunk == "" { return driver_main_error(plan, services, "empty stdin read", DRIVER_USAGE) }
+        source = source ++ chunk
+    }
+    let formatted = driver_format_source(source, services.format) catch |error| { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    let changed = source != formatted
+    let output = if driver_has_option(plan, "--diff") { driver_format_diff("<stdin>", source, formatted) }
+        else if driver_has_option(plan, "--check") { "" } else { formatted }
+    return driver_write(output, services.out, if changed && driver_has_option(plan, "--check") { DRIVER_FAILURE } else { DRIVER_SUCCESS })
+}
+
+fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let interface = services.c_interface(plan.inputs.index_get(0)) catch |error| { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    let records = interface.records; let exports = interface.exports
+    defer {
+        for record in records { let fields = record.fields; fields.destroy() }
+        for function in exports { let params = function.params; params.destroy() }
+        records.destroy(); exports.destroy()
+    }
+    let header = driver_emit_c_header(records, exports) catch |error| { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    driver_tool_write(plan.output, header) catch |error| { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    return DRIVER_SUCCESS
+}
+
+// argv includes argv[0]. All callbacks and their backing state are borrowed.
+// This library entry can be embedded without a second process-global main.
+pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
+    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
+    if driver_plan_status(plan) != DRIVER_SUCCESS { return driver_usage_errors(plan, services) }
+    if plan.action == "help" { return driver_write(driver_usage(), services.out, DRIVER_SUCCESS) }
+    if plan.action == "version" { return driver_write("keelc " ++ services.version ++ " (stage1 self-hosted)\n", services.out, DRIVER_SUCCESS) }
+    if plan.command == "fmt" {
+        if driver_has_option(plan, "--stdin") { return driver_format_stdin(plan, services) }
+        let report = driver_format_paths(plan.inputs, DriverFmtOptions { check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff") }, services.format)
+        defer driver_fmt_report_destroy(report)
+        return driver_tool_output(plan, services, report.status, report.output, report.diagnostics)
+    }
+    if plan.command == "lint" {
+        let report = driver_lint_paths(plan.inputs, driver_has_option(plan, "--deny-warnings"), services.analyze)
+        defer driver_lint_report_destroy(report)
+        return driver_tool_output(plan, services, report.status, "", report.diagnostics)
+    }
+    if plan.command == "doc" {
+        let report = driver_doc_paths(plan.inputs, driver_has_option(plan, "--html"), services.analyze)
+        defer driver_doc_report_destroy(report)
+        if plan.output_specified && report.status == DRIVER_SUCCESS {
+            driver_tool_write(plan.output, report.output) catch |error| { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+        }
+        return driver_tool_output(plan, services, report.status, if plan.output_specified { "" } else { report.output }, report.diagnostics)
+    }
+    if plan.command == "emit-header" { return driver_header(plan, services) }
+    if plan.command == "lsp" {
+        return lsp_run(services.read, services.out, services.query) catch |error| { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    }
+    if plan.command == "test" && driver_has_option(plan, "--doc") {
+        let report = driver_test_doc_paths(plan.inputs, services.compiler)
+        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.destroy()
+        return driver_tool_output(plan, services, report.status, report.output, diagnostics)
+    }
+    // Watch loops and machine-readable test reporting need the frontend's
+    // process-level adapter, rather than a single-target compile callback.
+    if plan.action == "tool" && driver_compile_command(plan.command) { return services.special(plan) }
+    if driver_compile_command(plan.command) {
+        return driver_dispatch_compiler(plan, services.compile) catch |error| { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    }
+    if !services.err("keelc: error[CLI0001]: unknown command: " ++ plan.command ++ "\n") { return DRIVER_USAGE }
+    return DRIVER_USAGE
+}
