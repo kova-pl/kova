@@ -346,7 +346,7 @@ fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
 fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
-extern "c" fn opaque() -> i64
+extern "C" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 )");
     const auto effects_json = driver::run_process(compiler.string(),
@@ -506,7 +506,7 @@ pub fn build_batch(items: i64) -> String {
     let mut text = ""
     let mut i = 0
     while i < items {
-        text = text ++ "x"
+        text = text + "x"
         i = i + 1
     }
     return text
@@ -675,17 +675,18 @@ pub fn build_batch(items: i64) -> String {
     write("test-evidence.keel", R"keel(
 import std.os.{env_get}
 
-extern "c" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_write_file(path: String, content: String) -> i64
 
-test "large evidence" {
+@test("large evidence")
+fn large_evidence() -> void {
     let path = match env_get("KEEL_TEST_EVIDENCE_OUT") { Some(value) => value, None => "" }
     let mut payload = "x"
     let mut power = 0
     while power < 20 {
-        payload = payload ++ payload
+        payload = payload + payload
         power += 1
     }
-    let records = "{\"kind\":\"kept\"}\n{\"kind\":\"dropped\",\"data\":\"" ++ payload ++ "\"}\n"
+    let records = "{\"kind\":\"kept\"}\n{\"kind\":\"dropped\",\"data\":\"" + payload + "\"}\n"
     assert_eq(unsafe { keel_write_file(path, records) }, 0)
 }
 )keel");
