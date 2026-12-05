@@ -33,14 +33,18 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(__APPLE__)
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
@@ -746,7 +750,99 @@ static bool uds_wait(int fd, short events, uint64_t expires) {
     }
 }
 
-#if !defined(__linux__)
+#if defined(__APPLE__)
+/* Darwin exports this per-thread working-directory SPI from libSystem. */
+extern int pthread_fchdir_np(int fd);
+
+typedef struct {
+    int socket_fd;
+    int directory_fd;
+    int result_fd;
+    struct sockaddr_un address;
+    socklen_t length;
+    uint64_t expires;
+} uds_connector_t;
+
+enum { UDS_CONNECT_FAILED, UDS_CONNECT_DONE, UDS_CONNECT_PENDING };
+
+static void *uds_run_connector(void *context) {
+    uds_connector_t *job = context;
+    unsigned char result = UDS_CONNECT_FAILED;
+    sigset_t signals;
+    /* Host signal handlers must not run with the connector's private cwd. */
+    if (sigfillset(&signals) == 0 && pthread_sigmask(SIG_BLOCK, &signals, NULL) == 0 &&
+        obs_monotonic_now() < job->expires && pthread_fchdir_np(job->directory_fd) == 0 &&
+        obs_monotonic_now() < job->expires) {
+        if (connect(job->socket_fd, (const struct sockaddr *)&job->address, job->length) == 0)
+            result = UDS_CONNECT_DONE;
+        else if (errno == EINPROGRESS)
+            result = UDS_CONNECT_PENDING;
+    }
+    close(job->directory_fd);
+    close(job->socket_fd);
+    while (write(job->result_fd, &result, sizeof(result)) < 0 && errno == EINTR) {}
+    close(job->result_fd);
+    free(job);
+    return NULL;
+}
+
+static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_un *addr,
+                                socklen_t len, uint64_t expires) {
+    int done[2];
+    if (pipe(done) < 0)
+        return -1;
+
+    unsigned char result = UDS_CONNECT_FAILED;
+    uds_connector_t *job = NULL;
+    if (fcntl(done[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(done[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(done[1], F_SETNOSIGPIPE, 1) < 0)
+        goto finish;
+    job = malloc(sizeof(*job));
+    if (!job)
+        goto finish;
+    *job = (uds_connector_t){fcntl(fd, F_DUPFD_CLOEXEC, 0),
+                             fcntl(directory_fd, F_DUPFD_CLOEXEC, 0),
+                             done[1], *addr, len, expires};
+    /* The detached worker owns both duplicates and its result writer after
+     * launch. The exchange can close its own descriptors at the deadline. */
+    pthread_attr_t attrs;
+    if (job->socket_fd < 0 || job->directory_fd < 0 || pthread_attr_init(&attrs) != 0)
+        goto finish;
+    pthread_t worker;
+    const bool started = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED) == 0 &&
+                         pthread_create(&worker, &attrs, uds_run_connector, job) == 0;
+    pthread_attr_destroy(&attrs);
+    if (started) {
+        job = NULL;
+        done[1] = -1;
+        while (uds_wait(done[0], POLLIN, expires)) {
+            unsigned char reported;
+            const ssize_t count = read(done[0], &reported, sizeof(reported));
+            if (count == sizeof(reported))
+                result = reported;
+            if (count >= 0 || errno != EINTR)
+                break;
+        }
+    }
+
+finish:
+    if (job) {
+        if (job->socket_fd >= 0)
+            close(job->socket_fd);
+        if (job->directory_fd >= 0)
+            close(job->directory_fd);
+        free(job);
+    }
+    if (done[1] >= 0)
+        close(done[1]);
+    close(done[0]);
+    if (result == UDS_CONNECT_DONE)
+        return 0;
+    errno = result == UDS_CONNECT_PENDING ? EINPROGRESS : ECONNREFUSED;
+    return -1;
+}
+#elif !defined(__linux__)
 /* Resolve the basename relative to the pinned FD without changing the
  * calling process's working directory. The child only uses POSIX
  * async-signal-safe calls and shares the nonblocking socket with its parent. */
@@ -824,11 +920,13 @@ static int uds_connect(int directory_fd, const char *name, uint64_t expires) {
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0)
         goto fail;
 #endif
-    const struct sockaddr *endpoint = (const struct sockaddr *)&addr;
 #if defined(__linux__)
-    const int connected = connect(fd, endpoint, size);
+    const int connected = connect(fd, (const struct sockaddr *)&addr, size);
+#elif defined(__APPLE__)
+    const int connected = uds_connect_relative(fd, directory_fd, &addr, size, expires);
 #else
-    const int connected = uds_connect_relative(fd, directory_fd, endpoint, size, expires);
+    const int connected = uds_connect_relative(fd, directory_fd, (const struct sockaddr *)&addr,
+                                               size, expires);
 #endif
     if (connected < 0) {
         int error;
@@ -936,20 +1034,35 @@ static bool audit_complete_length(int fd, off_t length, off_t *boundary) {
     return true;
 }
 
+static bool audit_file_size_allowed(uintmax_t size) {
+    struct rlimit limit;
+    return getrlimit(RLIMIT_FSIZE, &limit) == 0 &&
+           (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
+}
+
+static bool audit_truncate(int fd, off_t boundary) {
+    /* Darwin can deliver SIGXFSZ to another thread. Avoid asking the kernel
+     * for a length beyond the process limit, even when shrinking the file. */
+    return audit_file_size_allowed((uintmax_t)boundary) && ftruncate(fd, boundary) == 0;
+}
+
 static bool audit_append_locked(int fd, const char *record, size_t length) {
     struct stat info;
     off_t boundary;
     if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || flock(fd, LOCK_EX) < 0 ||
         fstat(fd, &info) < 0 || !audit_complete_length(fd, info.st_size, &boundary) ||
-        (boundary != info.st_size && ftruncate(fd, boundary) < 0))
+        (boundary != info.st_size && !audit_truncate(fd, boundary)))
         return false;
 
     /* Darwin checks RLIMIT_FSIZE at the current offset before applying
-     * O_APPEND. Position at the repaired end so that check sees the same end. */
-    if (lseek(fd, boundary, SEEK_SET) >= 0 && write(fd, record, length) == (ssize_t)length &&
+     * O_APPEND. Position at the repaired end so that check sees the same end.
+     * With room for at least one byte, a limit-clipped write can be rolled back. */
+    if (lseek(fd, boundary, SEEK_SET) >= 0 &&
+        audit_file_size_allowed((uintmax_t)boundary + 1) &&
+        write(fd, record, length) == (ssize_t)length &&
         fsync(fd) == 0)
         return true;
-    if (ftruncate(fd, boundary) == 0)
+    if (audit_truncate(fd, boundary))
         fsync(fd);
     return false;
 }

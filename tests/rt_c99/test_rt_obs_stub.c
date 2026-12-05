@@ -1066,6 +1066,28 @@ static void uds_client_round_trip_and_paths(void) {
     destroy_test_socket(&server);
 }
 
+#ifdef __APPLE__
+static void unexpected_connector_fork(void) {
+    _exit(73);
+}
+
+static void uds_client_independent_of_child_handling(void) {
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigaction ignore_children = {.sa_handler = SIG_IGN, .sa_flags = SA_NOCLDWAIT};
+        CHECK(sigemptyset(&ignore_children.sa_mask) == 0);
+        CHECK(sigaction(SIGCHLD, &ignore_children, NULL) == 0);
+        CHECK(pthread_atfork(unexpected_connector_fork, NULL, NULL) == 0);
+        uds_client_round_trip_and_paths();
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 typedef enum {
     UDS_OVERSIZED, UDS_SMALL_BUFFER, UDS_BAD_CRC, UDS_WRONG_REQUEST, UDS_MOVED, UDS_SILENT
 } uds_reply_case_t;
@@ -1184,23 +1206,35 @@ static void audit_append_repair(void) {
     CHECK(!keel_obs_audit_append(path, complete, sizeof(complete) - 1));
     check_audit_contents(path, first);
 
-    append_torn_audit_tail(path);
-    const pid_t child = fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        struct rlimit limit;
-        CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
-        // Permit a prefix of the next record after the old tail is repaired.
-        limit.rlim_cur = sizeof(first) - 1 + 3;
-        CHECK(signal(SIGXFSZ, SIG_IGN) != SIG_ERR);
-        CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
-        CHECK(!keel_obs_audit_append(path, next, sizeof(next) - 1));
-        _exit(0);
+    const rlim_t remaining_bytes[] = {0, 3};
+    for (size_t i = 0; i < ARRAY_COUNT(remaining_bytes); ++i) {
+        append_torn_audit_tail(path);
+        const pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            struct rlimit limit;
+            CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+            limit.rlim_cur = sizeof(first) - 1 + remaining_bytes[i];
+            struct sigaction action = {.sa_handler = SIG_DFL};
+            sigset_t file_size_signal;
+            CHECK(sigemptyset(&action.sa_mask) == 0);
+            CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
+            CHECK(sigemptyset(&file_size_signal) == 0);
+            CHECK(sigaddset(&file_size_signal, SIGXFSZ) == 0);
+            CHECK(pthread_sigmask(SIG_UNBLOCK, &file_size_signal, NULL) == 0);
+            CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+            CHECK(!keel_obs_audit_append(path, next, sizeof(next) - 1));
+            CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+            sigset_t mask;
+            CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+            CHECK(sigismember(&mask, SIGXFSZ) == 0);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        check_audit_contents(path, first);
     }
-    int status;
-    CHECK(waitpid(child, &status, 0) == child);
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    check_audit_contents(path, first);
 
     append_torn_audit_tail(path);
     CHECK(keel_obs_audit_append(path, next, sizeof(next) - 1));
@@ -1259,11 +1293,15 @@ int main(void) {
         {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
 #endif
 #ifndef _WIN32
-        {"audit append repairs tails and rolls back a file-limit short write", audit_append_repair},
+        {"audit append repairs tails and handles file limits with default SIGXFSZ", audit_append_repair},
         {"SIGINT and SIGTERM set the sticky stop flag", stop_signals_set_sticky_flag},
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},
         {"client UDS exchange with pinned directory and invalid paths", uds_client_round_trip_and_paths},
+#ifdef __APPLE__
+        {"client UDS exchange is independent of host fork hooks and child handling",
+         uds_client_independent_of_child_handling},
+#endif
         {"client UDS rejects malformed, moved and stalled replies", uds_client_rejects_bad_replies},
 #endif
     };
