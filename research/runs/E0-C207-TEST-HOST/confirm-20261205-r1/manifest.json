@@ -1,0 +1,118 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-C207-TEST-HOST",
+  "experiment_revision": 1,
+  "issue_id": "KOV-739",
+  "design_doc_ref": "https://linear.app/jihuayu/document/编译突破-phase-2主线四大结构瓶颈清零与四大全场景编译前沿总体设计-18a796395f31",
+  "phase": "confirm",
+  "question": "在 24 包 96 用例多包工作区执行 kovar test 时，采用 AF_UNIX 常驻免重链测试宿主（严格 W^X 槽位热注入 + 可重置 TestSandboxArena + sigsetjmp 故障恢复 + 反向依赖筛选）（C），相比每包独立重链测试二进制（A）与全仓单测试二进制重链（B），能消除多少链接器开销与磁盘写放大？",
+  "falsifiable_hypothesis": "C_persistent_uds_wx_test_host 在注入陷阱用例时常驻进程 100% 存活恢复、增量摘要与 B 完全一致，且单包 TDD 编辑回归耗时较 A 降低 >= 55%、落盘字节降低 >= 99%。",
+  "default_candidate": {
+    "id": "A_per_package_relink_runner",
+    "summary": "传统多包测试模式：为受影响的每个包分别调用 ld.gold 链接独立测试可执行文件并逐个拉起进程"
+  },
+  "alternatives": [
+    {
+      "id": "B_monolithic_test_binary_relink",
+      "summary": "全仓合并单一测试二进制：重编修改包 .o 后调用 ld.gold 重链全工作区测试二进制并按依赖过滤运行"
+    },
+    {
+      "id": "C_persistent_uds_wx_test_host",
+      "summary": "常驻 AF_UNIX 测试宿主：零链接器调用提取 .text 热注入严格 W^X 槽位 + TestSandboxArena 与 sigsetjmp 隔离运行受影响用例"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_per_package_relink_runner, B_monolithic_test_binary_relink, C_persistent_uds_wx_test_host}",
+    "workload_id in {C2-07-tdd-single-pkg-edit, C2-07-workspace-24pkg-96test-link-run}"
+  ],
+  "unit_of_randomization": "paired_session_block",
+  "blocking_factors": [
+    "session_id",
+    "workload_id in {C2-07-tdd-single-pkg-edit, C2-07-workspace-24pkg-96test-link-run}"
+  ],
+  "controlled_variables": [
+    "Real clang-22 + ld.gold + POSIX AF_UNIX socket + mmap/mprotect W^X + sigsetjmp on identical 24-package 96-test suite"
+  ],
+  "prototype_scope": "Production C++23 header include/keel/compile_v2/persistent_test_host.hpp + AF_UNIX daemon harness under research/c2_07_persistent_test_host/.",
+  "explicit_exclusions": [
+    "Tests that intentionally call _exit() or execve() bypass in-process sigsetjmp and run in forked worker fallback."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "uds_test_daemon",
+    "strict_wx_slot_patch",
+    "resettable_test_arena",
+    "sigsetjmp_trap_isolation"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 96,
+    "common_supported_cases": 96,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.8",
+    "linker": "GNU gold"
+  },
+  "cache_state_protocol": [
+    "warm_daemon",
+    "cold_process_warm_artifacts"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end incremental compile + link/UDS-hotpatch + impacted test execution wall_ms",
+    "os_write_bytes": "Total ELF executables / object files / code slot bytes written to disk per test run"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205807,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "Injecting SIGUSR1 fault trap into pkg_5 catches all 4 trapped tests via sigsetjmp while keeping UDS host PID alive and passing sibling 8 tests",
+    "Subsequent v2 patch on same UDS host PID passes 12/12 impacted tests, skips 84 unaffected tests, and matches monolithic runner 64-bit digest bit-for-bit"
+  ],
+  "preregistered_thresholds": {
+    "tdd_wall_improvement_min_pct": 50.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_UDS_BIND_FAILED",
+      "description": "AF_UNIX socket bind failed"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt PersistentTestHost as default fast runner for `kovar test --watch`"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-C207-TEST-HOST/"
+}
