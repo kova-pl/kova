@@ -1,0 +1,58 @@
+package keelc_stage1
+
+// Standalone harness:
+// d=$(mktemp -d); cp stage1/build_{script,options,manifest}.keel "$d/"
+// cp tests/stage1_conformance/build_script_test.keel "$d/"
+// keelc check "$d/build_script_test.keel" && keelc run "$d/build_script_test.keel"
+import build_script
+import build_options
+import build_manifest
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+
+fn script_must[T](result: Result[T, String]) -> T {
+    return match result { Ok(value) => value, Err(error) => { assert_msg(false, error); script_must(result) } }
+}
+fn script_bad[T](result: Result[T, String], fragment: String) {
+    match result { Ok(_) => { assert_msg(false, "expected error: " ++ fragment) },
+        Err(error) => { assert_msg(build_text_contains(error, fragment), error ++ " missing " ++ fragment) } }
+}
+fn script_test_parser() {
+    let script = script_must(build_script_parse("//! build docs\npackage build\nlazy import std.build.{Build as Builder}\nenum Backend {local(), remote}\npub comptime fn build(own mut b: (Build),) -> (void) {\n let mut x: String = \"a\\0b\"\n x = if true { \"c\" ++ \"d\" } else { \"e\" }\n b\n .path(root: \"src/main.keel\")\n}"))
+    defer build_script_destroy(script)
+    assert_eq(script.declarations.len(), 2)
+    assert_eq(script.imports.len(), 1)
+    let mut found = false; let mut i = 0
+    while i < script.nodes.len() {
+        let node = script.nodes.index_get(i); let mut j = 0
+        if node.kind == "string" && node.text == "a\0b" { found = true }
+        while j < node.children.len() { assert_msg(node.children.index_get(j) < i, "postorder AST"); j += 1 }
+        i += 1
+    }
+    assert_msg(found, "length-bearing strings")
+    script_bad(build_script_parse("package wrong\nfn build(b: Build) {}"), "expected package build")
+    script_bad(build_script_parse("import std.net\nfn build(b: Build) {}"), "only std.build")
+    script_bad(build_script_parse("fn build(b: Build) {\n  let = 1\n}"), "build.keel:2:7:")
+    script_bad(build_script_parse("fn build(b: Build) { let x = [1 2] }"), "expected `]`")
+    script_bad(build_script_parse("fn build(b: Build) { let x = \"bad\\q\" }"), "invalid string escape")
+    script_bad(build_script_parse("fn build(b: Build) { let x = \"bad\n\" }"), "unterminated string")
+    script_bad(build_script_parse("/* unfinished"), "unterminated comment")
+    script_bad(build_script_parse("fn build(b: Build) {]"), "unmatched delimiter")
+    script_bad(build_script_parse("fn build(b: Build) {"), "unclosed delimiter")
+    script_bad(build_script_parse("fn build(b: Build) { let x = 1 let y = 2 }"), "statement separator")
+    let mut limits = build_script_limits(); limits.nodes = 3
+    script_bad(build_script_parse_with_limits("fn build(b: Build) { true; false }", "custom.keel", limits), "AST node limit")
+    limits = build_script_limits(); limits.source_bytes = 4
+    script_bad(build_script_parse_with_limits("12345", "small.keel", limits), "small.keel:1:1:")
+    limits = build_script_limits(); limits.depth = 4
+    script_bad(build_script_parse_with_limits("fn build(b: Build) { !!!!!true }", "deep.keel", limits), "nesting limit")
+    let mut nested = "true"; i = 0
+    while i < 130 { nested = "(" ++ nested ++ ")"; i += 1 }
+    script_bad(build_script_parse("fn build(b: Build) {" ++ nested ++ "}"), "nesting limit")
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(67108864); defer arena.destroy()
+    with (mem: arena) { script_test_parser() }
+    println("build script conformance PASS")
+    return 0
+}
