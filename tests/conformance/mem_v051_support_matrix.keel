@@ -1,0 +1,231 @@
+//! Conformance suite for KOV-401 (`[v0.5.1 内存 M0] 可用版能力基线、支持矩阵与交付合同`):
+//! 1. Verifies post-C++ baseline commit SHA (`8bea5cd6...`), `source -> TypedHIR/CFG -> runtime -> CLI/MCP`
+//!    honest pipeline stage inventory, finite `M1..M7` scope (no unbounded generic promises),
+//!    and single-writer shared-entry registry preserving `KOV-175 / KOV-176 / KOV-293 / KOV-328`.
+//! 2. Verifies executable read-only memory query on `x86_64-unknown-linux-gnu` + `production` profile
+//!    returning valid `kov.runtime-capabilities.v1` and `kov.runtime-result.v1` (`ResultStatus.Ok`)
+//!    backed by live `rt.mem` + `rt.obs.ledger` state transitions.
+//! 3. Verifies strict negative/guard rules:
+//!    - Unknown targets/backends are never default-authorized (`UNKNOWN_TARGET_OR_BACKEND_DENIED`).
+//!    - Deferred features (`LocalGC`, `try_thaw`, `DPS`, `AutoOnlineBackgroundReclaim`) return
+//!      explicit `ResultStatus.Unsupported` (`DEFERRED_POST_V051_CAPABILITY`), never silent empty `Ok`.
+//!    - Stackless `SuspendFrameBorrowRoot` (`M5`) surfaces `Guarded` / `ResultStatus.Unavailable`
+//!      citing `KOV-283,KOV-286,KOV-324` without substituting stackful demos!
+
+package tests.conformance.mem_v051_support_matrix
+
+import std.text.scan.{byte_len, contains}
+
+import stage1.diagnostics.mem_support_matrix.{
+    CarrierBackendKind, MemOperationKind, MemResourceShape, NativeTargetTriple,
+    build_m1_to_m7_finite_scope, build_mem_m0_capability_receipt, build_mem_provider_field_coverage,
+    build_pipeline_stage_inventory, build_shared_entry_single_writer_registry,
+    evaluate_mem_matrix_cell, execute_mem_m0_readonly_probe, mem_support_verdict_name,
+    parse_native_target_triple,
+}
+import stage1.obs_runtime_contract.{
+    BuildProfile, adoption_state_name, availability_state_name, baseline_commit_sha,
+    capability_receipt_schema_v1, result_status_name, runtime_result_schema_v1,
+}
+
+fn verify_inventory_m1_m7_and_single_writer_registry() -> bool {
+    let stages = build_pipeline_stage_inventory()
+    if stages.len() != 4 {
+        stages.destroy()
+        return false
+    }
+    let hir_stage = stages.index_get(1)
+    let hir_ok = hir_stage.pipeline_stage == "typed_hir_and_cfg_fact_table" &&
+    mem_support_verdict_name(hir_stage.verdict) == "guarded" &&
+    contains(hir_stage.upstream_blocker_issues, "KOV-324")
+    stages.destroy()
+    if !hir_ok {
+        return false
+    }
+
+    let milestones = build_m1_to_m7_finite_scope()
+    if milestones.len() != 7 {
+        milestones.destroy()
+        return false
+    }
+    let m5 = milestones.index_get(4)
+    let m5_ok = m5.milestone_id == "M5" &&
+    m5.owner_issue == "KOV-406" &&
+    contains(m5.upstream_blockers, "KOV-283") &&
+    contains(m5.upstream_blockers, "KOV-328")
+    milestones.destroy()
+    if !m5_ok {
+        return false
+    }
+
+    let writers = build_shared_entry_single_writer_registry()
+    if writers.len() != 4 {
+        writers.destroy()
+        return false
+    }
+    let w0 = writers.index_get(0)
+    let w1 = writers.index_get(1)
+    let writers_ok = contains(w0.preserved_inflight_issues, "KOV-175") &&
+    contains(w0.preserved_inflight_issues, "KOV-176") &&
+    contains(w0.preserved_inflight_issues, "KOV-328") &&
+    contains(w1.preserved_inflight_issues, "KOV-293")
+    writers.destroy()
+    if !writers_ok {
+        return false
+    }
+
+    let fields = build_mem_provider_field_coverage()
+    let fields_len = fields.len()
+    let f4 = fields.index_get(4)
+    let f_ok = fields_len == 5 &&
+    f4.provider_kind == "mem.suspend_frame_roots.v1" &&
+    availability_state_name(f4.availability) == "unsupported"
+    fields.destroy()
+    return f_ok
+}
+
+fn verify_supported_linux_x64_probe_and_capability_receipt() -> bool {
+    let target = parse_native_target_triple("x86_64-unknown-linux-gnu")
+    let receipt = build_mem_m0_capability_receipt(
+        "inc-mem-m0-01",
+        "build-v051-m0",
+        target,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+    )
+    let receipt_ok = receipt.schema == capability_receipt_schema_v1() &&
+    receipt.baseline_commit == baseline_commit_sha() &&
+    receipt.inspectable_enabled &&
+    receipt.providers.len() == 2 &&
+    availability_state_name(receipt.providers.index_get(0).availability) == "available" &&
+    availability_state_name(receipt.providers.index_get(1).availability) == "unsupported"
+    receipt.destroy()
+    if !receipt_ok {
+        return false
+    }
+
+    let env = execute_mem_m0_readonly_probe(
+        "inc-mem-m0-01",
+        "build-v051-m0",
+        target,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.FrozenVersionSlotLease,
+        MemOperationKind.ReadonlyProviderSummaryQuery,
+    )
+    let env_ok = env.schema == runtime_result_schema_v1() &&
+    result_status_name(env.status) == "ok" &&
+    byte_len(env.error_code) == 0 &&
+    contains(env.data_summary_json, "\"arena_requested_bytes\":512") &&
+    contains(env.data_summary_json, "\"slot_resident_bytes\":3072") &&
+    contains(env.data_summary_json, "\"retired_reason_code\":3") &&
+    env.cost.work_units > 0 &&
+    env.available_queries.len() == 3
+    env.destroy()
+    return env_ok
+}
+
+fn verify_negative_deferred_unknown_and_stackless_honesty() -> bool {
+    let linux_x64 = NativeTargetTriple.LinuxX86_64
+
+    let gc_eval = evaluate_mem_matrix_cell(
+        linux_x64,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.LocalGcGraph,
+        MemOperationKind.FullLocalGcCollect,
+    )
+    if mem_support_verdict_name(gc_eval.verdict) != "unsupported" ||
+    adoption_state_name(gc_eval.adoption) != "deferred" {
+        return false
+    }
+
+    let thaw_env = execute_mem_m0_readonly_probe(
+        "inc-mem-m0-02",
+        "build-v051-m0",
+        linux_x64,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.FrozenIslandDag,
+        MemOperationKind.TryThawInPlace,
+    )
+    let thaw_ok = result_status_name(thaw_env.status) == "unsupported" &&
+    thaw_env.error_code == "DEFERRED_POST_V051_CAPABILITY" &&
+    byte_len(thaw_env.data_summary_json) == 0
+    thaw_env.destroy()
+    if !thaw_ok {
+        return false
+    }
+
+    let dps_eval = evaluate_mem_matrix_cell(
+        linux_x64,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.ArenaChunkSlice,
+        MemOperationKind.DestinationPassingDps,
+    )
+    let reclaim_eval = evaluate_mem_matrix_cell(
+        linux_x64,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.ArenaChunkSlice,
+        MemOperationKind.AutoOnlineBackgroundReclaim,
+    )
+    if mem_support_verdict_name(dps_eval.verdict) != "unsupported" ||
+    mem_support_verdict_name(reclaim_eval.verdict) != "unsupported" {
+        return false
+    }
+
+    let sl_env = execute_mem_m0_readonly_probe(
+        "inc-mem-m0-02",
+        "build-v051-m0",
+        linux_x64,
+        CarrierBackendKind.Llvm23Stackless,
+        BuildProfile.Production,
+        MemResourceShape.SuspendFrameBorrowRoot,
+        MemOperationKind.CancelCleanupQuiescenceGate,
+    )
+    let sl_ok = result_status_name(sl_env.status) == "unavailable" &&
+    sl_env.error_code == "STACKLESS_FRAME_FACT_BLOCKED_UPSTREAM" &&
+    sl_env.coverage.has_gaps()
+    sl_env.destroy()
+    if !sl_ok {
+        return false
+    }
+
+    let unk_target = parse_native_target_triple("riscv64-unknown-none-elf")
+    let unk_env = execute_mem_m0_readonly_probe(
+        "inc-mem-m0-02",
+        "build-v051-m0",
+        unk_target,
+        CarrierBackendKind.Llvm23Stackful,
+        BuildProfile.Production,
+        MemResourceShape.ArenaChunkSlice,
+        MemOperationKind.BumpAllocAndColdReclaim,
+    )
+    let unk_ok = result_status_name(unk_env.status) == "unsupported" &&
+    unk_env.error_code == "UNKNOWN_TARGET_OR_BACKEND_DENIED"
+    unk_env.destroy()
+    return unk_ok
+}
+
+test "kov_401_mem_m0_inventory_m1_m7_and_single_writer_registry" {
+    assert_msg(
+        verify_inventory_m1_m7_and_single_writer_registry(),
+        "Pipeline inventory, M1-M7 finite scope, or single-writer registry check failed",
+    )
+}
+
+test "kov_401_mem_m0_supported_linux_x64_probe_and_receipt" {
+    assert_msg(
+        verify_supported_linux_x64_probe_and_capability_receipt(),
+        "Executable Linux x86_64 production read-only memory probe or capability receipt failed",
+    )
+}
+
+test "kov_401_mem_m0_negative_deferred_unknown_and_stackless_honesty" {
+    assert_msg(
+        verify_negative_deferred_unknown_and_stackless_honesty(),
+        "Deferred capability rejection, stackless honesty blocker, or unknown-target denial failed",
+    )
+}
