@@ -2586,9 +2586,9 @@ static void test_aggregate_stack_lifetimes() {
     source << R"(
 import std.task.{TaskMgr}
 
-extern "c" fn keel_coro_current_stack_limit() -> usize
-extern "c" fn keel_coro_stack_check(frame_bytes: usize)
-extern "c" fn keel_coro_yield()
+extern "C" fn keel_coro_current_stack_limit() -> usize
+extern "C" fn keel_coro_stack_check(frame_bytes: usize)
+extern "C" fn keel_coro_yield()
 
 @inline(.never)
 fn stack_branches(arm: i64, read_at: i64) -> i64 {
@@ -2628,8 +2628,8 @@ fn verify_calls(arm: i64, index: i64, left: String, right: String) {
         let mut second = return_array(arm + 10)
         first[index] = second[index] + 1
         second[index] = second[index] + 2
-        let short = left ++ right
-        let long = short ++ " across a second call and a yield"
+        let short = left + right
+        let long = short + " across a second call and a yield"
         unsafe { keel_coro_yield() }
         assert_eq(first[index], arm + 11)
         assert_eq(second[index], arm + 12)
