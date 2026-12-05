@@ -25,7 +25,7 @@ extern "c" fn keel_vthread_scope_join(scope: i64) -> i64
 extern "c" fn keel_vthread_scope_destroy(scope: i64) -> void
 extern "c" fn keel_vscope_spawn(scope: i64, entry: extern "c" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
 
-pub enum ObsMtlsErr { BadConfig, Listen, Idle, Accept, Rejected, Identity, Io, Frame, Memory, }
+pub enum ObsMtlsErr { BadConfig, Listen, Idle, Accept, Rejected, Identity, Io, Frame, Memory, AcceptRetry, }
 const OBS_MTLS_TLS13: i32 = 772 // KEEL_TLS_VERSION_1_3 (0x0304)
 pub struct ObsMtlsConfig { pub cert: String, pub key: String, pub client_ca: String, }
 pub struct ObsMtlsListener { fd: Vec[i64], port: i64, config: ObsMtlsConfig, }
@@ -72,8 +72,34 @@ pub fn obs_mtls_listener_close(listener: ObsMtlsListener) {
 pub fn obs_mtls_listener_destroy(listener: ObsMtlsListener) {
     obs_mtls_listener_close(listener); listener.fd.destroy()
 }
+@cfg(target_os: "macos")
+extern "c" fn __error() -> *mut i32
+@cfg(target_os: "linux")
+extern "c" fn __errno_location() -> *mut i32
+@cfg(target_os: "windows")
+extern "c" fn WSAGetLastError() -> i32
+@cfg(target_os: "macos")
+fn obs_mtls_socket_error() -> i32 { return unsafe { *__error() } }
+@cfg(target_os: "linux")
+fn obs_mtls_socket_error() -> i32 { return unsafe { *__errno_location() } }
+@cfg(target_os: "windows")
+fn obs_mtls_socket_error() -> i32 { return unsafe { WSAGetLastError() } }
+@cfg(target_os: "macos")
+fn obs_mtls_accept_retry(error: i32) -> bool { return error == 53 || error == 54 } // ECONNABORTED, ECONNRESET
+@cfg(target_os: "linux")
+fn obs_mtls_accept_retry(error: i32) -> bool { return error == 103 || error == 104 }
+@cfg(target_os: "windows")
+fn obs_mtls_accept_retry(error: i32) -> bool { return error == 10053 || error == 10054 }
+fn obs_mtls_accept_socket(fd: i64) -> i64 {
+    let stream = unsafe { keel_tcp_accept(fd) }
+    // Capture thread-local errno before scope teardown or any other runtime
+    // call. -2 carries a connection abort/reset across the worker boundary;
+    // descriptor and listener failures retain the fatal -1 result.
+    if stream < 0 && obs_mtls_accept_retry(obs_mtls_socket_error()) { return -2 }
+    return stream
+}
 fn obs_mtls_accept_fd(fd: i64, deadline: u64) -> i64 {
-    if deadline == 0 { return unsafe { keel_tcp_accept(fd) } }
+    if deadline == 0 { return obs_mtls_accept_socket(fd) }
     if builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return -1 }
     // TCP accept retries internally after EAGAIN. Its zero-deadline reactor
     // waits inherit this scope's absolute deadline, including after a queued
@@ -91,7 +117,7 @@ fn obs_mtls_accept_fd(fd: i64, deadline: u64) -> i64 {
     defer { unsafe { keel_vthread_scope_destroy(scope) } }
     let accept: extern "c" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, address: i64, _result: *mut i64| {
         let job = unsafe { ptr_load[ObsMtlsAcceptJob](address, 0) }
-        let socket = unsafe { keel_tcp_accept(job.fd) }
+        let socket = obs_mtls_accept_socket(job.fd)
         unsafe { ptr_store[ObsMtlsAcceptJob](address, 0, ObsMtlsAcceptJob { fd: job.fd, stream: socket }) }
         return 0
     }
@@ -107,6 +133,7 @@ pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMt
     let stream = obs_mtls_accept_fd(fd, deadline)
     if stream < 0 {
         if deadline != 0 && builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return Err(ObsMtlsErr.Idle) }
+        if stream == -2 { return Err(ObsMtlsErr.AcceptRetry) }
         return Err(ObsMtlsErr.Accept)
     }
     let config = listener.config

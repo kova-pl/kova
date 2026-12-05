@@ -25,6 +25,39 @@ fn obsd_test_tls_config() {
     assert_msg(obs_mtls_listen("127.0.0.1", 65536, valid).is_err(), "port overflow")
     assert_msg(obs_mtls_connect_fd(-1, "localhost", valid, 0).is_err(), "invalid connected socket")
 }
+fn obsd_test_fatal_accept(listener: ObsMtlsListener, deadline: u64) {
+    let session = obs_mtls_accept(listener, deadline) catch |error| {
+        assert_eq(error, ObsMtlsErr.Accept); assert_msg(!obsd_accept_recoverable(error), "broken listener is fatal"); return
+    }
+    obs_mtls_session_destroy(session); assert_msg(false, "broken listener cannot accept")
+}
+fn obsd_test_accept_errors() {
+    // Native errno values for ECONNABORTED / ECONNRESET and fatal listener
+    // failures EBADF / EINVAL / ENOTSOCK on the selected POSIX target.
+    let macos = obsd_socket_level() == 65535
+    for error in [if macos { 53 } else { 103 }, if macos { 54 } else { 104 }] {
+        assert_msg(obs_mtls_accept_retry(builtin.lossy_to[i32](error)), "aborted connection can retry")
+    }
+    for error in [9, 22, if macos { 38 } else { 88 }] {
+        assert_msg(!obs_mtls_accept_retry(builtin.lossy_to[i32](error)), "broken listener remains fatal")
+    }
+    for error in [ObsMtlsErr.AcceptRetry, ObsMtlsErr.Idle, ObsMtlsErr.Rejected, ObsMtlsErr.Identity] {
+        assert_msg(obsd_accept_recoverable(error), "daemon survives connection errors")
+    }
+    assert_msg(!obsd_accept_recoverable(ObsMtlsErr.Accept), "daemon stops for fatal accept failure")
+    let state = Vec[i64].new(); state.push(-1); defer state.destroy()
+    let listener = ObsMtlsListener { fd: state, port: 0, config: ObsMtlsConfig { cert: "cert", key: "key", client_ca: "ca" } }
+    obsd_test_fatal_accept(listener, 0)
+    // A connected socket is not a listener: exercise native EINVAL/ENOTSOCK,
+    // including propagation out of the isolated accept worker before expiry.
+    let pair = Bytes.owned_with_capacity(8) catch |_| { assert_msg(false, "socketpair allocation"); return }; defer pair.destroy(); pair.set_len(8)
+    assert_eq(unsafe { socketpair(1, 1, 0, pair.as_mut_ptr()) }, builtin.truncate[i32](0))
+    let fd = builtin.lossy_to[i32](obs_read_le(pair, 0, 4)); let peer = builtin.lossy_to[i32](obs_read_le(pair, 4, 4))
+    defer { let _closed = unsafe { close(fd) }; let _peer = unsafe { close(peer) } }
+    let _socket = state.set(0, builtin.to[i64](fd))
+    obsd_test_fatal_accept(listener, 0)
+    obsd_test_fatal_accept(listener, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000)
+}
 fn obsd_test_manifest() -> Bytes {
     let bytes = Bytes.owned_with_capacity(256) catch |_| { assert_msg(false, "manifest allocation"); return obsd_test_manifest() }
     bytes.set_len(256)
@@ -277,6 +310,7 @@ fn obsd_test_scope(test: fn() -> void) {
     let arena = ArenaMgr.create(67108864); defer arena.destroy(); with (mem: arena) { test() }
 }
 test "obsd TLS configuration" { obsd_test_scope(obsd_test_tls_config) }
+test "obsd recoverable accept failures" { obsd_test_scope(obsd_test_accept_errors) }
 test "obsd catalog fanout and token truncation" { obsd_test_scope(obsd_test_cluster) }
 test "obsd empty catalog exact budget" { obsd_test_scope(obsd_test_empty_cluster_budget) }
 test "obsd CLI validation" { obsd_test_scope(obsd_test_cli) }
