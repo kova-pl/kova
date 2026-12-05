@@ -4702,8 +4702,28 @@ fn parse_string_chain(st: CompilerState, initial: String) -> String {
         if result < 0 { set_last_ty(st, -1); return "(void)" }
     }
     set_last_ty(st, 1)
-    ensure_string_concat(st, svec_len(values))
-    return track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+    return string_concat_value(st, values)
+}
+
+// Use the same primitive and ambient memory context as `++`. A short chain
+// fits KEEL_STR_INLINE_CAP (23 bytes), so none of its prefixes allocate either.
+// Keep the pre-sized builder for longer chains, after all operands are captured.
+fn string_concat_value(st: CompilerState, values: i64) -> String {
+    let count = svec_len(values)
+    let mut joined = svec_get(values, 0)
+    let mut size = "(SLICE_LEN " ++ joined ++ ")"
+    let mut i = 1
+    while i < count {
+        let value = svec_get(values, i)
+        joined = "(bin ++ " ++ joined ++ " " ++ value ++ ")"
+        size = "(bin + " ++ size ++ " (SLICE_LEN " ++ value ++ "))"
+        i += 1
+    }
+    if count == 2 { return track_scoped_allocation(st, joined) }
+    ensure_string_concat(st, count)
+    let value = "(ifexpr str (bin <= " ++ size ++ " (int 23)) " ++ joined ++ " " ++
+        hir_kir_string_concat(values, "") ++ ")"
+    return track_scoped_allocation(st, value)
 }
 
 fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
@@ -5577,8 +5597,8 @@ fn assignment_kind(st: CompilerState) -> i64 {
 }
 
 // Keep RHS evaluation inside SET: KIR obtains the destination address first.
-// Only the old String snapshot precedes the assignment, and the builder is
-// still called after every RHS operand (including an early exit) completes.
+// Only the old String snapshot precedes the assignment; concatenation still
+// happens after every RHS operand (including an early exit) completes.
 fn string_update_value(st: CompilerState, old: String, right: String) -> String {
     let mode = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
@@ -5586,9 +5606,8 @@ fn string_update_value(st: CompilerState, old: String, right: String) -> String 
     let values = svec_new()
     let _left = svec_push(values, old)
     let _right = svec_push(values, temporary_value(st, 1, right))
-    ensure_string_concat(st, 2)
     set_last_ty(st, 1)
-    let result = track_scoped_allocation(st, hir_kir_string_concat(values, ""))
+    let result = string_concat_value(st, values)
     let body = end_capture(st, capture)
     write_state_cell(st.inline_mode, mode)
     return "(with_expr str (mem none) " ++ kir_block(body, result) ++ ")"
