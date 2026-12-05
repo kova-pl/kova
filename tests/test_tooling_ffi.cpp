@@ -224,6 +224,8 @@ fn main() -> i64 {
     require(invoke({"tidy", cli_project.string()}).status == 0,
             "public keelc tidy must update a project in place");
 
+    // Legacy v0.2 formatter input intentionally keeps the annotation inline;
+    // keelc fmt must move it onto its own line.
     const auto v02 = fixtures.write("cli_project/src/fmt_v02.keel",
                                     "@pure pub fn twice(value:i64)->i64{value*2}\n");
     require(invoke({"fmt", "--check", v02.string()}).status == 1,
@@ -291,8 +293,10 @@ fn main() -> i64 {
 /// A documented C export.
 @export(symbol: "double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
-@repr(.c) pub struct Packet { lanes: [2][3]u64; data: *mut void }
-@export fn read_packet(packet: *Packet) -> *Packet { return packet }
+@repr(.c)
+pub struct Packet { lanes: [2][3]u64; data: *mut void }
+@export
+fn read_packet(packet: *Packet) -> *Packet { return packet }
 pub enum Sample { Box { words: i64 } }
 pub trait Contract { type Item }
 )");
@@ -327,7 +331,8 @@ pub trait Contract { type Item }
     }
     require(function && parameter && payload && associated, "semantic snapshot must contain typed declarations and docs");
     const auto warnings = fixtures.write("warning.keel",
-        "@deprecated(since: \"0.1\") fn legacy() -> i64 { 1 }\n"
+        "@deprecated(since: \"0.1\")\n"
+        "fn legacy() -> i64 { 1 }\n"
         "fn use_legacy() -> i64 { legacy() }\n");
     const auto warned = invoke({"check", warnings.string(), "--emit-sema-json"});
     const auto warning = keel::sema::JsonReader(warned.out).read().at("diagnostics").items().at(0);
@@ -464,7 +469,8 @@ pub trait Contract { type Item }
 
         const auto main_source = fixtures.write(
             "shared_with_main.keel",
-            "@export fn shared_value(value: i64) -> i64 { value + 1 }\n"
+            "@export\n"
+            "fn shared_value(value: i64) -> i64 { value + 1 }\n"
             "fn main() -> i64 { return 7 }\n");
         const auto main_library = fixtures.path /
 #if defined(_WIN32)
@@ -599,20 +605,25 @@ assert (scaled.x, scaled.y) == (20, -12)
 
     const auto invalid_alias = fixtures.write(
         "invalid_export_alias.keel",
-        "@export(name: \"a\", symbol: \"b\") fn f() -> i64 { 1 }\n");
+        "@export(name: \"a\", symbol: \"b\")\n"
+        "fn f() -> i64 { 1 }\n");
     const auto alias_result = invoke({"check", invalid_alias.string()});
     require(alias_result.status == 1 && alias_result.err.find("E0817") != std::string::npos,
             "duplicate export name/symbol aliases must report E0817");
     const auto duplicate_export = fixtures.write(
         "duplicate_export.keel",
-        "@export(\"dup\") fn f() -> i64 { 1 }\n@export(\"dup\") fn g() -> i64 { 2 }\n");
+        "@export(\"dup\")\n"
+        "fn f() -> i64 { 1 }\n"
+        "@export(\"dup\")\n"
+        "fn g() -> i64 { 2 }\n");
     const auto duplicate_result = invoke({"check", duplicate_export.string()});
     require(duplicate_result.status == 1 &&
                 duplicate_result.err.find("E0818") != std::string::npos,
             "duplicate positional exports must report E0818");
     const auto invalid_signature = fixtures.write(
         "invalid_export_signature.keel",
-        "@export(name: \"keel_alias\") fn f(value: Option[i64]) -> i64 { 1 }\n");
+        "@export(name: \"keel_alias\")\n"
+        "fn f(value: Option[i64]) -> i64 { 1 }\n");
     const auto signature_result = invoke({"check", invalid_signature.string()});
     require(signature_result.status == 1 &&
                 signature_result.err.find("E0817") != std::string::npos,
@@ -894,8 +905,10 @@ fn main() -> i64 { return square(6) + 6 }
 
 void test_ffi_safety(const FixtureDirectory& fixtures) {
     const auto valid = fixtures.write("ffi.keel", R"(
-@repr(.c) pub struct Outer { inner: Inner; items: [2][3]u8; ptr: *mut void; name: String }
-@repr(.c) pub struct Inner { count: u64 }
+@repr(.c)
+pub struct Outer { inner: Inner; items: [2][3]u8; ptr: *mut void; name: String }
+@repr(.c)
+pub struct Inner { count: u64 }
 pub extern "c" fn strchr(s: String, c: i32) -> *u8
 extern "c" fn malloc(size: usize) -> *mut i64
 extern "c" fn free(ptr: *mut void) -> void
@@ -916,10 +929,10 @@ fn main() -> i64 {
     const auto run = cli({"run", valid.string()});
     require(run.status == 0, "C call and raw pointer load should run: " + run.err);
 
-    const auto invalid = fixtures.write("ffi-errors.keel", R"(
-trait T { fn get(self) -> i64 }
+    const auto invalid = fixtures.write("ffi-errors.keel", R"(trait T { fn get(self) -> i64 }
 enum E { A }
-@repr(.c) struct Bad {
+@repr(.c)
+struct Bad {
     tags: [2]E
     callback: fn() -> void
     object: dyn T
@@ -965,14 +978,19 @@ fn call(p: *mut void) { imported_native(p); }
 void test_c_interop(const FixtureDirectory& fixtures) {
     const auto source = fixtures.write("abi.keel", R"(
 package abi
-@repr(.c) pub struct Outer {
+@repr(.c)
+pub struct Outer {
     inner: Inner
     lanes: [2][3]u64
     title: String
     ptr: *mut void
 }
-@repr(.c) @align(16) pub struct Inner { value: f64; enabled: bool }
-@repr(.c) @align(2) pub struct Natural { value: f64 }
+@repr(.c)
+@align(16)
+pub struct Inner { value: f64; enabled: bool }
+@repr(.c)
+@align(2)
+pub struct Natural { value: f64 }
 @export(abi: .c, symbol: "read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
 @export
@@ -1003,8 +1021,9 @@ pub fn keel_only() -> void {}
     require(checked.status == 0, "round-trip binding must pass Keel checking: " + checked.err);
     require(cli({"bindgen", header.string()}).out == read(binding), "bindgen should be deterministic");
 
-    fixtures.write("c_dependency.keel", "@repr(.c) pub struct DependencyOnly { value: u64 }\n");
-    const auto unqualified = fixtures.write("unqualified.keel", "import c_dependency\n@repr(.c) pub struct Local { n: u64 }\n");
+    fixtures.write("c_dependency.keel", "@repr(.c)\npub struct DependencyOnly { value: u64 }\n");
+    const auto unqualified = fixtures.write("unqualified.keel",
+                                            "import c_dependency\n@repr(.c)\npub struct Local { n: u64 }\n");
     require(cli({"emit-header", unqualified.string(), "-o", duplicate.string()}).status == 0 &&
             read(duplicate).find("DependencyOnly") == std::string::npos,
             "an imported record should only appear if a local C declaration needs it");
@@ -1050,9 +1069,14 @@ pub struct Item { pub count: i64; hidden: bool }
 /// Task state.
 pub enum Status { Ready, Running(i64) }
 /// An interface.
-pub trait Read { @no_suspend fn read(self) -> i64 }
+pub trait Read {
+    @no_suspend
+    fn read(self) -> i64
+}
 /// Legacy entry point.
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @must_use("keep the count")
 @deprecated(since: "1.2", note: "Use \"new\" API", replace_with: "fresh")
 pub fn legacy(value: i64) -> i64 { value }
