@@ -25,27 +25,59 @@ jobs:
           path: build/cpp-loc-base
           persist-credentials: false
 
-      - name: Test the LOC guard and LLVM bridge cache
+      - name: Test the C++ LOC guard
         run: |
           python3 -B -m unittest discover -s tests -p 'test_cpp_loc_guard.py'
+
+      - name: Test the LLVM bridge cache
+        run: |
           python3 -B -m unittest discover -s tests -p 'test_llvm_bridge_cache.py'
 
-      - name: Enforce the C++ LOC budget
+      - name: Report and enforce the C++ LOC budget
         run: |
           python3 -B - <<'PY'
           import json
+          import os
           import sys
 
           sys.path.insert(0, "scripts")
-          from check_cpp_loc_guard import ROOT, cpp_loc_report
+          from check_cpp_loc_guard import BRIDGE_DIR, ROOT, cpp_loc_report
 
-          report = cpp_loc_report(ROOT)
-          baseline = cpp_loc_report(ROOT / "build/cpp-loc-base")["cpp_loc"]
+          baseline_root = ROOT / "build/cpp-loc-base"
+          repository = cpp_loc_report(ROOT)
+          bridge = cpp_loc_report(ROOT / BRIDGE_DIR)
+          baseline = cpp_loc_report(baseline_root)["cpp_loc"]
           # Prevent growth while the base exceeds the retirement budget.
-          limit = report["limit"]
+          limit = repository["limit"]
           budget = max(baseline, limit)
+          report = {
+              "bridge": bridge,
+              "repository": repository,
+              "budget": {
+                  "baseline_cpp_loc": baseline,
+                  "effective_cpp_loc": budget,
+                  "retirement_target_cpp_loc": limit,
+              },
+          }
           print(json.dumps(report, indent=2, sort_keys=True), flush=True)
           print(f"Effective C++ LOC budget: {budget} (base: {baseline}, target: {limit})", flush=True)
-          if report["cpp_loc"] > budget:
-              raise SystemExit(f"C++ LOC {report['cpp_loc']} exceeds budget of {budget}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              summary = [
+                  "### C++ LOC",
+                  "",
+                  "| Scope | Files | LOC |",
+                  "| --- | ---: | ---: |",
+                  f"| `{BRIDGE_DIR.as_posix()}` | {bridge['remaining_file_count']} | {bridge['cpp_loc']} |",
+                  f"| Repository | {repository['remaining_file_count']} | {repository['cpp_loc']} |",
+                  "",
+                  f"Repository budget: {budget} LOC (baseline {baseline}, retirement target {limit}).",
+                  "",
+              ]
+              with open(summary_path, "a", encoding="utf-8") as summary_file:
+                  summary_file.write("\n".join(summary))
+
+          if repository["cpp_loc"] > budget:
+              raise SystemExit(f"C++ LOC {repository['cpp_loc']} exceeds budget of {budget}")
           PY
