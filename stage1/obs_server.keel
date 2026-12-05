@@ -219,3 +219,105 @@ pub fn obs_server_serve_once(server: ObsServer, deadline: u64) -> ObsServerResul
     obs_mtls_send(session, reply, deadline) catch |_| { return ObsServerResult.IoError }
     return ObsServerResult.Served
 }
+
+pub const OBS_SERVER_CLUSTER_OVERVIEW: u32 = 2
+pub struct ObsServerDiscovery { pub names: Vec[String], pub limited: bool, pub unavailable: bool, }
+fn obs_server_name_less(a: String, b: String) -> bool {
+    let mut i = 0
+    while i < byte_len(a) && i < byte_len(b) {
+        if byte_at(a, i) != byte_at(b, i) { return byte_at(a, i) < byte_at(b, i) }; i += 1
+    }
+    return byte_len(a) < byte_len(b)
+}
+// Stream directory entries; retain only the lexicographically first N eligible
+// sockets, independently of enumeration order. The adapter checks inode/owner
+// and must report enumeration errors instead of disguising them as an empty dir.
+pub fn obs_server_discover(next: fn() -> Result[Option[String], ObsMtlsErr], eligible: fn(String) -> bool, limit: i64) -> Result[ObsServerDiscovery, ObsMtlsErr] {
+    if limit < 1 || limit > 64 { return Err(ObsMtlsErr.BadConfig) }
+    let names = Vec[String].new(); let mut limited = false; let mut unavailable = false
+    while true {
+        let entry = next() catch |_| { unavailable = true; break }
+        let name = entry orelse { break }
+        if !obs_server_instance(name) || !eligible(name) { continue }
+        let mut duplicate = false
+        for prior in names { if prior == name { duplicate = true } }
+        if duplicate { continue }
+        names.push(name); names.sort_by(obs_server_name_less)
+        if names.len() > limit { let _last = names.pop(); limited = true }
+    }
+    return Ok(ObsServerDiscovery { names: names, limited: limited, unavailable: unavailable })
+}
+fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, rows: Vec[String]) -> String {
+    let mut instances = ""
+    for row in rows { if instances != "" { instances = instances ++ "," }; instances = instances ++ row }
+    let prefix = "{\"schema_version\":1,\"build_id\":null,\"status\":" ++ obs_agent_quote(obs_status_name(status)) ++
+        f",\"coverage\":{{\"discovered\":{discovered},\"missing\":[" ++ missing ++
+        "]},\"budget\":{\"tokenizer_id\":\"byte_bounded\",\"bytes_used\":"
+    let suffix = "},\"guardrails\":{},\"data\":{\"instances\":[" ++ instances ++ "]},\"cursor\":null}"
+    let mut size = byte_len(prefix) + byte_len(suffix) + 15
+    while true {
+        let json = prefix ++ f"{size},\"tokens_used\":{size}" ++ suffix
+        if byte_len(json) == size { return json }; size = byte_len(json)
+    }
+}
+fn obs_server_missing(missing: String, reason: String) -> String {
+    return missing ++ (if missing == "" { "" } else { "," }) ++ obs_agent_quote(reason)
+}
+// Catalog responses disclose only validated public manifests. No target token
+// is needed, and scheduler coverage is explicitly absent. Budget includes the
+// complete JSON envelope, with equal byte/tokens counts (byte_bounded).
+pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery, peer: String, request: ObsFrame, max_tokens: i64, deadline: u64) -> Option[ObsFrame] {
+    let finish: fn(i64, String) -> Option[ObsFrame] = move |status: i64, json: String| -> Option[ObsFrame] {
+        let _logged = (config.audit)("{\"schema_version\":1,\"peer_cn\":" ++ obs_agent_quote(peer) ++
+            f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" ++ obs_agent_quote(obs_status_name(status)) ++ "}\n")
+        let payload = Bytes.owned_from_str(json) catch |_| { return None }
+        return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
+    }
+    let _permission = (config.authorize)(peer) orelse { return finish(OBS_DENIED, "") }
+    if request.opcode != 2 || request.flags != OBS_SERVER_CLUSTER_OVERVIEW || request.status != OBS_OK || request.payload.len() != 8 || max_tokens < 1 {
+        return finish(OBS_BAD_REQUEST, "")
+    }
+    let requested = obs_read_le(request.payload, 0, 8)
+    let cap = if max_tokens > OBS_MAX_PAYLOAD { OBS_MAX_PAYLOAD } else { max_tokens }
+    let budget = if requested < builtin.lossy_to[u64](cap) { builtin.lossy_to[i64](requested) } else { cap }
+    let rows = Vec[String].new(); defer rows.destroy()
+    let denied = obs_server_catalog_json(OBS_DENIED, 0, "\"token_budget\"", rows)
+    // An empty successful catalog can fit even when the denial envelope cannot.
+    let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", rows)
+    if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
+    let empty = Bytes.owned_with_capacity(0) catch |_| { return None }; defer empty.destroy()
+    let mut missing_target = false; let mut row_bytes = 0
+    for name in discovery.names {
+        let mut available = false; let mut build_id = "null"
+        if deadline == 0 || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) < deadline {
+            let query = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: empty }
+            if let Some(reply) = (config.exchange)(name, query) {
+                defer reply.payload.destroy()
+                if reply.opcode == 1 && reply.request_id == query.request_id && reply.status == OBS_OK && reply.flags == 0 && reply.payload.len() == 256 {
+                    let build = reply.payload.slice(0, 32) catch |_| { return None }; defer build.destroy()
+                    available = obs_server_manifest_valid(reply.payload, build)
+                    if available { build_id = obs_agent_quote(obs_hex(build, 32)) }
+                }
+            }
+        }
+        if !available { missing_target = true }
+        let row = "{\"instance_id\":" ++ obs_agent_quote(name) ++ ",\"build_id\":" ++ build_id ++
+            ",\"status\":" ++ obs_agent_quote(if available { "ok" } else { "unavailable" }) ++
+            ",\"coverage\":{\"manifest\":" ++ (if available { "true" } else { "false" }) ++
+            ",\"missing\":[" ++ (if available { "\"scheduler_snapshot\"" } else { "\"manifest\",\"scheduler_snapshot\"" }) ++ "]}}"
+        if row_bytes + byte_len(row) > budget { break }
+        rows.push(row); row_bytes += byte_len(row) + 1
+    }
+    while true {
+        let mut missing = ""
+        if discovery.unavailable { missing = obs_server_missing(missing, "uds_directory") }
+        if discovery.limited { missing = obs_server_missing(missing, "max_instances") }
+        if missing_target { missing = obs_server_missing(missing, "manifest") }
+        if rows.len() < discovery.names.len() { missing = obs_server_missing(missing, "token_budget") }
+        let status = if discovery.unavailable && discovery.names.len() == 0 { OBS_UNAVAILABLE } else { if missing == "" { OBS_OK } else { OBS_PARTIAL } }
+        let json = obs_server_catalog_json(status, discovery.names.len(), missing, rows)
+        if byte_len(json) <= budget { return finish(status, json) }
+        if rows.len() == 0 { return finish(OBS_DENIED, if byte_len(denied) <= budget { denied } else { "" }) }
+        let _last = rows.pop()
+    }
+}
