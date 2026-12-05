@@ -723,7 +723,7 @@ void test_conservative_fallback(const fs::path& compiler) {
             "fallback indirect ok",
             R"KEEL(package fallback_indirect
 import std.task.{TaskMgr, SpawnErr}
-extern "c" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_spawned() -> i64
 fn plus_one(value: i64) -> i64 { return value + 1 }
 fn main() -> i64 {
     let mgr = TaskMgr.isolated(1, 4)
@@ -733,7 +733,7 @@ fn main() -> i64 {
     let closure = move || { return bias + 1 }
     mgr.spawn(move || {
         assert_eq(callback(0) + closure(), 42)
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
     eprintln("fallback indirect ok")
@@ -747,7 +747,7 @@ fn main() -> i64 {
             R"KEEL(package fallback_scopes
 import std.mem.{ArenaMgr}
 import std.task.{TaskMgr, SpawnErr}
-extern "c" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_spawned() -> i64
 const REQUEST: Key[i64] = Key[i64] {}
 struct Box { value: i64 }
 fn scoped(arena: ArenaMgr) -> i64 {
@@ -765,10 +765,10 @@ fn main() -> i64 {
         defer arena.destroy()
         let mem_value = scoped(arena)
         let ctx_value = with (REQUEST: 5) {
-            context.get(REQUEST) orelse 0
+            context.get(REQUEST) ?? 0
         }
         assert_eq(mem_value + ctx_value, 12)
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
     eprintln("fallback scopes ok")
@@ -782,7 +782,7 @@ fn main() -> i64 {
             R"KEEL(package fallback_err
 import std.task.{TaskMgr, SpawnErr}
 import std.err.{ServiceErrMgr}
-extern "c" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_spawned() -> i64
 fn main() -> i64 {
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
@@ -793,7 +793,7 @@ fn main() -> i64 {
             assert_msg(false, "handled")
         }
         assert_eq(err_mgr.trap_count(), 1)
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
     eprintln("fallback err ok")
@@ -807,7 +807,7 @@ fn main() -> i64 {
             R"KEEL(package fallback_blocking
 import std.task.{TaskMgr, SpawnErr}
 import std.sync.{CoMutex}
-extern "c" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_spawned() -> i64
 fn main() -> i64 {
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
@@ -816,7 +816,7 @@ fn main() -> i64 {
     mgr.spawn(move || {
         mutex.lock()
         mutex.unlock()
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
     eprintln("fallback blocking ok")
@@ -857,7 +857,7 @@ fn main() -> i64 {
     defer reactor.destroy()
     mgr.spawn(move || {
         assert_eq(parent(reactor), 42)
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     return 0
 }

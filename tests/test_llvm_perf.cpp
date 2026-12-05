@@ -644,6 +644,8 @@ ENDFN
 
 #if KEEL_TEST_LEGACY_STAGE0
 void test_inline_select(const std::filesystem::path& work) {
+    // Keep the legacy select fixture intact for Stage-0, which requires
+    // `recv(channel) => |value|` to bind a receive result.
     const auto source = work / "select.keel";
     {
         std::ofstream output(source);
@@ -726,6 +728,7 @@ fn main() -> i64 {
               dyn.ir.find("!invariant.load") != std::string::npos,
           "dyn_call vtable slot loads carry !invariant.load");
 
+    // Stage-0 uses `orelse` for the early-return paths in this hoisting fixture.
     const auto context_source = work / "context.keel";
     {
         std::ofstream output(context_source);
@@ -893,7 +896,7 @@ fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> R
 }
 
 fn main() -> i64 {
-    let value = result_forward(-9223372036854775807) catch |_| { 0 }
+    let value = result_forward(-9223372036854775807) catch { 0 }
     assert_eq(value, -9223372036854775807)
     let missing = result_forward(1)
     assert_eq(match missing { Err(Fault.Missing) => 1, _ => 0 }, 1)
