@@ -917,10 +917,6 @@ add_test(NAME keelc_stage1_golden_sentinels
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
-add_executable(keelc_ed25519_tests tests/test_ed25519.cpp)
-target_link_libraries(keelc_ed25519_tests PRIVATE keel_crypto_rt)
-keel_enable_warnings(keelc_ed25519_tests)
-add_test(NAME keelc_ed25519_tests COMMAND keelc_ed25519_tests)
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
@@ -1165,7 +1161,26 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
     target_link_libraries(keel_rt_native_sanitizers PUBLIC ${_keel_rt_system_libraries})
-    add_executable(keelc_runtime_native_sanitizers tests/test_runtime.cpp)
+    # Reuse the migrated C probe with the instrumented runtime archive.
+    set(_keel_runtime_probe_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_runtime.py")
+    set(_keel_runtime_probe_source "${CMAKE_CURRENT_BINARY_DIR}/runtime_native_sanitizers.c")
+    set(_keel_runtime_probe_generator "${CMAKE_CURRENT_BINARY_DIR}/generate_runtime_sanitizer_probe.py")
+    file(GENERATE OUTPUT "${_keel_runtime_probe_generator}" CONTENT [=[
+from pathlib import Path
+import runpy
+import sys
+
+probe = runpy.run_path(sys.argv[1])["C_PROBE"]
+Path(sys.argv[2]).write_text(
+    probe + "\nint main(void) { return (int)keel_test_runtime_cases(); }\n", encoding="utf-8")
+]=])
+    add_custom_command(
+        OUTPUT "${_keel_runtime_probe_source}"
+        COMMAND "${Python3_EXECUTABLE}" "${_keel_runtime_probe_generator}"
+                "${_keel_runtime_probe_script}" "${_keel_runtime_probe_source}"
+        DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
+        VERBATIM)
+    add_executable(keelc_runtime_native_sanitizers "${_keel_runtime_probe_source}")
     target_link_libraries(keelc_runtime_native_sanitizers PRIVATE keel_rt_native_sanitizers)
     add_test(NAME keelc_runtime_native_sanitizers COMMAND keelc_runtime_native_sanitizers)
     set_tests_properties(keelc_runtime_native_sanitizers PROPERTIES ENVIRONMENT
@@ -1220,107 +1235,103 @@ if(KEEL_NODE_EXECUTABLE)
     endif()
 endif()
 
-if(KEEL_LEGACY_STAGE0)
-    add_executable(keelc_frontend_tests tests/test_frontend.cpp)
-    target_link_libraries(keelc_frontend_tests PRIVATE keel_frontend keel_driver)
-    target_compile_definitions(keelc_frontend_tests PRIVATE
-        KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
-    )
-    add_dependencies(keelc_frontend_tests keelc keelc-bootstrap)
-    keel_enable_warnings(keelc_frontend_tests)
-    add_test(NAME keelc_frontend_tests COMMAND keelc_frontend_tests)
+function(keel_add_migrated_l3_test suite)
+    add_test(NAME keelc_${suite}_tests
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_${suite}.py"
+                ${ARGN})
+endfunction()
 
-    add_executable(keelc_pipeline_tests tests/test_pipeline.cpp)
-    target_link_libraries(keelc_pipeline_tests PRIVATE keel_driver)
-    target_compile_definitions(keelc_pipeline_tests PRIVATE
-        KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
-        KEELC_EXAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/examples"
-        KEEL_VERIFY_LLVM_IR=1
-    )
-    add_dependencies(keelc_pipeline_tests keelc keelc-bootstrap)
-    keel_enable_warnings(keelc_pipeline_tests)
-    keel_apply_rpath(keelc_pipeline_tests)
-    add_test(NAME keelc_pipeline_tests COMMAND keelc_pipeline_tests)
+set(_keel_l3_llvm_opt "${LLVM_TOOLS_BINARY_DIR}/opt${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_l3_llvm_as "${LLVM_TOOLS_BINARY_DIR}/llvm-as${CMAKE_EXECUTABLE_SUFFIX}")
+keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
+    --llvm-as "${_keel_l3_llvm_as}")
+keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
+foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
+    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${_keel_l3_llvm_opt}")
+endforeach()
+
+foreach(suite IN ITEMS build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
+                       obs_agent_stream obs_manifest_gov runtime wasm_size_timings wasm_split)
+    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}")
+endforeach()
+
+foreach(suite IN ITEMS frontend global_cache pipeline)
+    keel_add_migrated_l3_test(${suite})
+    set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
+endforeach()
+
+keel_add_migrated_l3_test(ed25519)
+set_tests_properties(keelc_ed25519_tests PROPERTIES ENVIRONMENT "CC=\"${CMAKE_C_COMPILER}\"")
+
+keel_add_migrated_l3_test(obs_client_cursor)
+set_tests_properties(keelc_obs_client_cursor_tests PROPERTIES ENVIRONMENT
+    "KEEL_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};CXX=${CMAKE_CXX_COMPILER}")
+
+if(TARGET keel-obsd)
+    set(_keel_obsd_test_daemon "$<TARGET_FILE:keel-obsd>")
+    if(APPLE)
+        # Darwin checks RLIMIT_FSIZE against the descriptor offset before applying O_APPEND.
+        # For the audit short-write fixture, place the offset at EOF so the kernel
+        # returns a genuine short write even after the daemon repairs the log tail.
+        set(_keel_obsd_test_source "${CMAKE_CURRENT_BINARY_DIR}/obsd_test_append_limit.c")
+        file(GENERATE OUTPUT "${_keel_obsd_test_source}" CONTENT [=[
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static ssize_t write_with_append_limit(int fd, const void *buffer, size_t size) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_FSIZE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) {
+        const int flags = fcntl(fd, F_GETFL);
+        struct stat info;
+        if (flags >= 0 && (flags & O_APPEND) && fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+            if (lseek(fd, 0, SEEK_END) < 0) return -1;
+        }
+    }
+    return write(fd, buffer, size);
+}
+
+typedef ssize_t (*write_fn)(int, const void *, size_t);
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { write_fn replacement; write_fn original; }
+    append_limit_interposer = {write_with_append_limit, write};
+]=])
+        add_library(keel_obsd_test_append_limit SHARED "${_keel_obsd_test_source}")
+        keel_enable_warnings(keel_obsd_test_append_limit)
+        set(_keel_obsd_test_daemon "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/run-obsd")
+        file(GENERATE OUTPUT "${_keel_obsd_test_daemon}" CONTENT [=[#!/bin/sh
+export DYLD_INSERT_LIBRARIES="$KEEL_OBSD_TEST_APPEND_LIMIT"
+exec "$KEEL_OBSD_TEST_BINARY" "$@"
+]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    endif()
+    keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
+        --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    if(APPLE)
+        set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=$<TARGET_FILE:keel-obsd>")
+    endif()
 endif()
 
-add_executable(keelc_build_system_tests tests/test_build_system.cpp)
-target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
-keel_enable_warnings(keelc_build_system_tests)
-add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+set(_keel_l3_tool_dispatch_args "${_keel_public_exe}")
+set(_keel_l3_tooling_ffi_args "${_keel_public_exe}")
+if(TARGET keelc-bootstrap)
+    # The optional comparisons also need Stage-0 when Stage-1 uses the seed.
+    set_target_properties(keelc-bootstrap PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    list(APPEND _keel_l3_tool_dispatch_args --stage0-compiler "$<TARGET_FILE:keelc-bootstrap>")
+    list(APPEND _keel_l3_tooling_ffi_args --bootstrap "$<TARGET_FILE:keelc-bootstrap>")
+    add_test(NAME keelc_bmeta_stage0_comparison
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_lint_check.py"
+                "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>" LintCheckMigrationTests.test_bmeta_body_cutoff)
+endif()
+keel_add_migrated_l3_test(tool_dispatch ${_keel_l3_tool_dispatch_args})
+set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
+keel_add_migrated_l3_test(tooling_ffi ${_keel_l3_tooling_ffi_args})
+
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME keelc_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
 endif()
-
-add_executable(keelc_wasm_size_timings_tests tests/test_wasm_size_timings.cpp)
-target_link_libraries(keelc_wasm_size_timings_tests PRIVATE keel_build)
-keel_enable_warnings(keelc_wasm_size_timings_tests)
-add_test(NAME keelc_wasm_size_timings_tests COMMAND keelc_wasm_size_timings_tests)
-
-add_executable(keelc_governance_cli_tests tests/test_governance_cli.cpp)
-target_link_libraries(keelc_governance_cli_tests PRIVATE keel_host_driver)
-target_compile_definitions(keelc_governance_cli_tests PRIVATE KEEL_HOST_ONLY=1)
-keel_enable_warnings(keelc_governance_cli_tests)
-keel_apply_rpath(keelc_governance_cli_tests)
-add_dependencies(keelc_governance_cli_tests keelc)
-add_test(NAME keelc_governance_cli_tests COMMAND keelc_governance_cli_tests "${_keel_public_exe}")
-
-add_executable(keelc_tool_dispatch_tests tests/test_tool_dispatch.cpp)
-target_include_directories(keelc_tool_dispatch_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/driver")
-add_dependencies(keelc_tool_dispatch_tests keelc)
-keel_enable_warnings(keelc_tool_dispatch_tests)
-add_test(NAME keelc_tool_dispatch_tests
-    COMMAND keelc_tool_dispatch_tests "${_keel_public_exe}")
-set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
-if(KEEL_LEGACY_STAGE0)
-    add_dependencies(keelc_tool_dispatch_tests keelc-bootstrap)
-    add_test(NAME keelc_tool_dispatch_stage0_tests
-        COMMAND keelc_tool_dispatch_tests --stage0 "$<TARGET_FILE:keelc-bootstrap>")
-    set_tests_properties(keelc_tool_dispatch_stage0_tests PROPERTIES TIMEOUT 120)
-endif()
-
-foreach(suite IN ITEMS wasm_split obs_manifest_gov ephemeral_probe obs_client_cursor)
-    set(target keelc_${suite}_tests)
-    add_executable(${target} tests/test_${suite}.cpp)
-    keel_enable_warnings(${target})
-endforeach()
-target_link_libraries(keelc_wasm_split_tests PRIVATE keel_build)
-target_link_libraries(keelc_obs_manifest_gov_tests PRIVATE keel_host_driver)
-target_compile_definitions(keelc_obs_manifest_gov_tests PRIVATE KEEL_HOST_ONLY=1)
-keel_apply_rpath(keelc_obs_manifest_gov_tests)
-add_dependencies(keelc_obs_manifest_gov_tests keelc)
-target_link_libraries(keelc_ephemeral_probe_tests PRIVATE keel_build)
-add_dependencies(keelc_ephemeral_probe_tests keelc)
-target_link_libraries(keelc_obs_client_cursor_tests PRIVATE keel_obs keel_rt keel_rt_obs_stub)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(keelc_obs_client_cursor_tests PRIVATE KEEL_TEST_WRAP_CALLOC)
-    target_link_options(keelc_obs_client_cursor_tests PRIVATE "LINKER:--wrap=calloc")
-endif()
-add_dependencies(keelc_obs_client_cursor_tests keelc)
-add_test(NAME keelc_wasm_split_tests COMMAND keelc_wasm_split_tests)
-add_test(NAME keelc_obs_manifest_gov_tests COMMAND keelc_obs_manifest_gov_tests "${_keel_public_exe}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel")
-add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
-    "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests" "${_keel_public_exe}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel")
-add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")
-
-add_executable(keelc_obs_agent_stream_tests tests/test_obs_agent_stream.cpp)
-target_link_libraries(keelc_obs_agent_stream_tests PRIVATE keel_obs)
-keel_enable_warnings(keelc_obs_agent_stream_tests)
-add_test(NAME keelc_obs_agent_stream_tests COMMAND keelc_obs_agent_stream_tests)
-
-if(UNIX)
-    add_executable(keelc_obsd_mtls_tests tests/test_obsd_mtls.cpp)
-    target_link_libraries(keelc_obsd_mtls_tests PRIVATE keel_obs keel_rt_obs_stub Threads::Threads)
-    keel_enable_warnings(keelc_obsd_mtls_tests)
-    add_test(NAME keelc_obsd_mtls_tests COMMAND keelc_obsd_mtls_tests)
-endif()
-
-add_executable(keelc_runtime_tests tests/test_runtime.cpp)
-target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
-keel_enable_warnings(keelc_runtime_tests)
-add_test(NAME keelc_runtime_tests COMMAND keelc_runtime_tests)
 
 add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
 target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
@@ -1429,114 +1440,8 @@ keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)
 
-add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
-target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_host_driver)
-target_include_directories(keelc_tooling_ffi_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_compile_definitions(keelc_tooling_ffi_tests PRIVATE
-    KEEL_VERIFY_LLVM_IR=1
-    KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
-target_link_libraries(keelc_tooling_ffi_tests PRIVATE ${CMAKE_DL_LIBS})
-add_dependencies(keelc_tooling_ffi_tests keelc)
-keel_enable_warnings(keelc_tooling_ffi_tests)
-keel_apply_rpath(keelc_tooling_ffi_tests)
-# The driver uses fixed names for temporary run artifacts.
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
-add_test(NAME keelc_tooling_ffi_tests COMMAND keelc_tooling_ffi_tests "${_keel_public_exe}"
-         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
-
-add_executable(keelc_doc_tool_tests tests/test_doc_tool.cpp)
-target_link_libraries(keelc_doc_tool_tests PRIVATE keel_host_driver)
-target_compile_definitions(keelc_doc_tool_tests PRIVATE KEEL_HOST_ONLY=1)
-target_include_directories(keelc_doc_tool_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/driver")
-target_compile_definitions(keelc_doc_tool_tests PRIVATE
-    KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-)
-add_dependencies(keelc_doc_tool_tests keelc)
-keel_enable_warnings(keelc_doc_tool_tests)
-keel_apply_rpath(keelc_doc_tool_tests)
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/doc-tool-tests")
-add_test(NAME keelc_doc_tool_tests
-         COMMAND keelc_doc_tool_tests "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/doc-tool-tests")
-
-add_executable(keelc_lint_check_tests tests/test_lint_check.cpp)
-target_link_libraries(keelc_lint_check_tests PRIVATE keel_host_driver)
-target_compile_definitions(keelc_lint_check_tests PRIVATE KEEL_HOST_ONLY=1)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(keelc_lint_check_tests PRIVATE KEEL_TEST_WRAP_MALLOC)
-    target_link_options(keelc_lint_check_tests PRIVATE "LINKER:--wrap=malloc")
-endif()
-add_dependencies(keelc_lint_check_tests keelc)
-keel_enable_warnings(keelc_lint_check_tests)
-keel_apply_rpath(keelc_lint_check_tests)
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
-add_test(NAME keelc_lint_check_tests COMMAND keelc_lint_check_tests "${_keel_public_exe}"
-         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
-if(KEEL_LEGACY_STAGE0)
-    add_dependencies(keelc_lint_check_tests keelc-bootstrap)
-    add_test(NAME keelc_bmeta_stage0_comparison
-        COMMAND keelc_lint_check_tests "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
-endif()
-
-add_executable(keelc_cgu_codegen_tests tests/test_cgu_codegen.cpp)
-target_link_libraries(keelc_cgu_codegen_tests PRIVATE keel_codegen)
-target_include_directories(keelc_cgu_codegen_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_compile_definitions(keelc_cgu_codegen_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
-keel_enable_warnings(keelc_cgu_codegen_tests)
-keel_apply_rpath(keelc_cgu_codegen_tests)
-add_test(NAME keelc_cgu_codegen_tests COMMAND keelc_cgu_codegen_tests)
-
-add_executable(keelc_global_cache_tests tests/test_global_cache.cpp)
-target_link_libraries(keelc_global_cache_tests PRIVATE keel_codegen)
-keel_enable_warnings(keelc_global_cache_tests)
-keel_apply_rpath(keelc_global_cache_tests)
-add_test(NAME keelc_global_cache_tests COMMAND keelc_global_cache_tests)
-
-add_executable(keelc_dwarf_debug_tests tests/test_dwarf_debug.cpp)
-target_link_libraries(keelc_dwarf_debug_tests PRIVATE keel_codegen)
-target_compile_definitions(keelc_dwarf_debug_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
-keel_enable_warnings(keelc_dwarf_debug_tests)
-keel_apply_rpath(keelc_dwarf_debug_tests)
-add_test(NAME keelc_dwarf_debug_tests COMMAND keelc_dwarf_debug_tests)
-
-add_executable(keelc_debug_decode_tests tests/test_debug_decode.cpp)
-target_link_libraries(keelc_debug_decode_tests PRIVATE keel_codegen)
-target_include_directories(keelc_debug_decode_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-keel_enable_warnings(keelc_debug_decode_tests)
-keel_apply_rpath(keelc_debug_decode_tests)
-add_test(NAME keelc_debug_decode_tests COMMAND keelc_debug_decode_tests)
-
-add_executable(keelc_llvm_perf_tests tests/test_llvm_perf.cpp)
-target_link_libraries(keelc_llvm_perf_tests PRIVATE keel_codegen)
-target_include_directories(keelc_llvm_perf_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_compile_definitions(keelc_llvm_perf_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
-keel_enable_warnings(keelc_llvm_perf_tests)
-keel_apply_rpath(keelc_llvm_perf_tests)
-add_test(NAME keelc_llvm_perf_tests COMMAND keelc_llvm_perf_tests)
-
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/codegen/llvm_mvs_alias.hpp")
     include(cmake/KeelRfc0013.cmake OPTIONAL)
-endif()
-
-if(KEEL_LEGACY_STAGE0)
-    foreach(suite IN ITEMS tooling_ffi cgu_codegen llvm_perf)
-        set(target keelc_${suite}_stage0_tests)
-        add_executable(${target} tests/test_${suite}.cpp)
-        target_link_libraries(${target} PRIVATE keel_driver)
-        target_include_directories(${target} SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-        target_compile_definitions(${target} PRIVATE KEEL_TEST_LEGACY_STAGE0=1 KEEL_VERIFY_LLVM_IR=1)
-        keel_enable_warnings(${target})
-        keel_apply_rpath(${target})
-    endforeach()
-    target_compile_definitions(keelc_tooling_ffi_stage0_tests PRIVATE
-        KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
-    target_link_libraries(keelc_tooling_ffi_stage0_tests PRIVATE ${CMAKE_DL_LIBS})
-    add_dependencies(keelc_tooling_ffi_stage0_tests keelc keelc-bootstrap)
-    add_test(NAME keelc_tooling_ffi_stage0_tests COMMAND keelc_tooling_ffi_stage0_tests "${_keel_public_exe}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
-    add_test(NAME keelc_cgu_codegen_stage0_tests COMMAND keelc_cgu_codegen_stage0_tests)
-    add_test(NAME keelc_llvm_perf_stage0_tests COMMAND keelc_llvm_perf_stage0_tests)
 endif()
 
 add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
@@ -1558,7 +1463,7 @@ if(UNIX)
     # stdlib before any std tree beside the enclosing job's temporary directory.
     set(_keel_import_test_tmp "${CMAKE_CURRENT_BINARY_DIR}/import-test-tmp")
     file(MAKE_DIRECTORY "${_keel_import_test_tmp}")
-    set(_keel_import_tests keelc_stage1_check_snapshot keelc_lint_check_tests keelc_stackless_coro_tests)
+    set(_keel_import_tests keelc_stage1_check_snapshot keelc_stackless_coro_tests)
     if(TEST keelc_wasm_ai_split_e2e_tests)
         list(APPEND _keel_import_tests keelc_wasm_ai_split_e2e_tests)
     endif()
