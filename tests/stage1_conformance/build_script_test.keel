@@ -151,6 +151,44 @@ fn script_test_boundaries() {
     while i < 140 { chain = chain ++ " else if false {}"; i += 1 }
     script_bad(build_script_parse(script_source(chain)), "nesting limit")
 }
+fn script_test_paths() {
+    let manifest = script_must(parse_keel_mod("{name: \"demo\", capabilities: [.proc]}")); defer build_manifest_destroy(manifest)
+    let flags = Vec[ManifestEntry].new(); defer flags.destroy()
+    let normalized = script_must(script_run("b.add_exe(\"demo\", b.path(\"./a//./b/.\"))", manifest, flags)); defer build_script_result_destroy(normalized)
+    assert_eq(normalized.entry_source, "a/b")
+    script_bad(script_run("b.path(\"././\")", manifest, flags), "relative source path")
+    script_bad(script_run("b.path(\"a/../b\")", manifest, flags), "relative source path")
+
+    let mut name = "a"; let mut i = 0
+    while i < 8 { name = name ++ name; i += 1 }
+    let bodies = Vec[String].new(); defer bodies.destroy()
+    bodies.push("b.path(\"" ++ name ++ "\")")
+    bodies.push("b.add_exe(\"" ++ name ++ "\", b.path(\"x\"))")
+    bodies.push("b.add_install_file(b.path(\"x\"), \"" ++ name ++ "\")")
+    bodies.push("let cmd = b.add_system_cmd([\"echo\"]); cmd.add_output_file(\"" ++ name ++ "\")")
+    bodies.push("let files = b.add_write_files(); files.add(\"" ++ name ++ "\", \"contents\")")
+    bodies.push("let files = b.add_update_source_files(); files.add(\"" ++ name ++ "\", \"contents\")")
+    let mut limits = build_script_limits(); limits.work = 128; i = 0
+    while i < bodies.len() {
+        let script = script_must(build_script_parse_with_limits(script_source(bodies.index_get(i)), "path-budget.keel", limits)); defer build_script_destroy(script)
+        script_bad(build_script_evaluate(script, manifest, "x86_64-linux-gnu", "aarch64-macos-none", flags), "BuildEvalDomain: evaluation work limit exceeded")
+        i += 1
+    }
+
+    // Construct the adversarial input by doubling, without quadratic test setup.
+    let mut repeated = "a/"; i = 0
+    while i < 17 { repeated = repeated ++ repeated; i += 1 }
+    let path = build_text_slice(repeated, 0, 199999)
+    let body = "let raw = \"" ++ path ++ "\"; b.path(raw)"
+    let result = script_must(script_run(body, manifest, flags)); defer build_script_result_destroy(result)
+    let mut found = false; i = 0
+    while i < result.values.len() {
+        let value = result.values.index_get(i)
+        if value.kind == "path" && value.text == path { found = true }; i += 1
+    }
+    assert_msg(found, "100000 path components normalize within the default budget")
+    script_bad(script_run(body ++ "; b.path(raw)", manifest, flags), "evaluation work limit exceeded")
+}
 fn script_test_failures() {
     let manifest = script_must(parse_keel_mod("{name: \"demo\"}")); defer build_manifest_destroy(manifest)
     let flags = Vec[ManifestEntry].new(); defer flags.destroy()
@@ -207,8 +245,9 @@ fn script_test_failures() {
     script_bad(script_run(chain, manifest, flags), "nesting limit")
 }
 fn main() -> i64 {
-    let arena = ArenaMgr.create(67108864); defer arena.destroy()
-    with (mem: arena) { script_test_parser(); script_test_evaluator(); script_test_boundaries(); script_test_failures() }
+    // The component stress tests retain scoped slice buffers until this scope ends.
+    let arena = ArenaMgr.create(268435456); defer arena.destroy()
+    with (mem: arena) { script_test_parser(); script_test_evaluator(); script_test_boundaries(); script_test_paths(); script_test_failures() }
     println("build script conformance PASS")
     return 0
 }
