@@ -302,28 +302,6 @@ inline bool is_keel_compiler(const std::string& executable) {
 }
 
 #if !KEEL_HOST_ONLY
-inline void remap_snapshot_paths(Stage1Snapshot& snapshot,
-                                 const std::string& from,
-                                 const std::string& to) {
-    const auto source = canonical_string(from);
-    const auto target = canonical_string(to);
-    const auto remap = [&](std::string& file) {
-        if (file.empty()) return;
-        if (resolve_reported_path(source, file) == source) file = target;
-    };
-    for (auto& file : snapshot.files) {
-        remap(file.path);
-        for (auto& import : file.imports) remap(import.file);
-    }
-    for (auto& symbol : snapshot.symbols) remap(symbol.file);
-    for (auto& reference : snapshot.references) {
-        remap(reference.file);
-        remap(reference.target_file);
-    }
-    for (auto& diagnostic : snapshot.diagnostics) remap(diagnostic.file);
-    for (auto& lint : snapshot.lints) remap(lint.file);
-}
-
 inline std::optional<Stage1Snapshot> snapshot_from_compiler(const std::string& compiler,
                                                            const std::string& entry) {
     if (compiler.empty()) return std::nullopt;
@@ -1163,36 +1141,11 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
     const auto original = read_text_file(path);
     if (source == original) return analyze_snapshot_for(entry, compiler);
 
-    SourceOverlay overlay;
-    overlay.emplace(path, source);
+    const SourceOverlay overlay{{path, source}};
 #if !KEEL_HOST_ONLY
-    if (!has_stage1_analyzer()) {
-        if (!compiler.empty()) {
-            std::error_code error;
-            const auto directory = fs::temp_directory_path(error);
-            if (!error) {
-                const auto candidate = directory /
-                    ("keel-lint-" + std::to_string(next_temp_id()) + "-" +
-                     std::to_string(static_cast<unsigned long long>(
-                         std::chrono::steady_clock::now().time_since_epoch().count())) +
-                     ".keel");
-                if (atomic_write_file(candidate, source)) {
-                    struct Cleanup {
-                        fs::path path;
-                        ~Cleanup() {
-                            std::error_code error;
-                            fs::remove(path, error);
-                        }
-                    } cleanup{candidate};
-                    if (auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string())) {
-                        remap_snapshot_paths(*snapshot, candidate.generic_string(), path);
-                        return snapshot;
-                    }
-                }
-            }
-        }
+    // Keep the original source path so the loader resolves imports in the project.
+    if (!has_stage1_analyzer())
         return snapshot_from_stage0(path, &overlay);
-    }
 #endif
     return analyze_with_stage1(path, &overlay, true);
 }
