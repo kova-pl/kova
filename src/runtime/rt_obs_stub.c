@@ -742,9 +742,19 @@ static bool uds_wait(int fd, short events, uint64_t expires) {
         const uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
         const int ready = poll(&pfd, 1, ms > INT_MAX ? INT_MAX : (int)ms);
         if (ready > 0)
-            return (pfd.revents & (events | POLLHUP)) != 0;
+            return (pfd.revents & (events | POLLHUP)) != 0 && obs_monotonic_now() < expires;
         if (ready < 0 && errno != EINTR)
             return false;
+    }
+}
+
+static void uds_close_fd(void *context) {
+    const int fd = *(const int *)context;
+    if (fd >= 0) {
+        int cancel_state;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+        close(fd);
+        pthread_setcancelstate(cancel_state, NULL);
     }
 }
 
@@ -786,12 +796,18 @@ static void *uds_run_connector(void *context) {
 
 static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_un *addr,
                                 socklen_t len, uint64_t expires) {
-    int done[2];
-    if (pipe(done) < 0)
+    int cancel_state;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
         return -1;
+    int done[2];
+    if (pipe(done) < 0) {
+        pthread_setcancelstate(cancel_state, NULL);
+        return -1;
+    }
 
     unsigned char result = UDS_CONNECT_FAILED;
     uds_connector_t *job = NULL;
+    pthread_cleanup_push(uds_close_fd, &done[0]);
     if (fcntl(done[0], F_SETFD, FD_CLOEXEC) < 0 ||
         fcntl(done[1], F_SETFD, FD_CLOEXEC) < 0 ||
         fcntl(done[1], F_SETNOSIGPIPE, 1) < 0)
@@ -814,6 +830,7 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_
     if (started) {
         job = NULL;
         done[1] = -1;
+        pthread_setcancelstate(cancel_state, NULL);
         while (uds_wait(done[0], POLLIN, expires)) {
             unsigned char reported;
             const ssize_t count = read(done[0], &reported, sizeof(reported));
@@ -822,6 +839,7 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_
             if (count >= 0 || errno != EINTR)
                 break;
         }
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
     }
 
 finish:
@@ -834,7 +852,8 @@ finish:
     }
     if (done[1] >= 0)
         close(done[1]);
-    close(done[0]);
+    pthread_cleanup_pop(1);
+    pthread_setcancelstate(cancel_state, NULL);
     if (result == UDS_CONNECT_DONE)
         return 0;
     errno = result == UDS_CONNECT_PENDING ? EINPROGRESS : ECONNREFUSED;
@@ -889,54 +908,54 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr 
 }
 #endif
 
-static int uds_connect(int directory_fd, const char *name, uint64_t expires) {
+static bool uds_connect(int fd, int directory_fd, const char *name, uint64_t expires) {
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
 #if defined(__linux__)
     const int len = snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s",
                              directory_fd, name);
     if (len < 0 || (size_t)len >= sizeof(addr.sun_path))
-        return -1;
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        return false;
 #else
     const size_t len = strlen(name);
     memcpy(addr.sun_path, name, len + 1);
-    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 #endif
-    if (fd < 0)
-        return -1;
     const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
 #ifdef __APPLE__
     addr.sun_len = (unsigned char)size;
 #endif
 #if !defined(__linux__)
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
-        goto fail;
+        return false;
 #endif
 #ifdef SO_NOSIGPIPE
     const int enabled = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0)
-        goto fail;
+        return false;
 #endif
 #if defined(__linux__)
     const int connected = connect(fd, (const struct sockaddr *)&addr, size);
 #elif defined(__APPLE__)
     const int connected = uds_connect_relative(fd, directory_fd, &addr, size, expires);
 #else
+    /* Reap the connector child before the caller can be canceled. */
+    int cancel_state;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
+        return false;
     const int connected = uds_connect_relative(fd, directory_fd, (const struct sockaddr *)&addr,
                                                size, expires);
+    const int connect_error = errno;
+    pthread_setcancelstate(cancel_state, NULL);
+    errno = connect_error;
 #endif
     if (connected < 0) {
         int error;
         socklen_t error_size = sizeof(error);
         if (errno != EINPROGRESS || !uds_wait(fd, POLLOUT, expires) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_size) < 0 || error)
-            goto fail;
+            return false;
     }
-    return fd;
-fail:
-    close(fd);
-    return -1;
+    return true;
 }
 
 static bool uds_transfer(int fd, const void *request, void *reply, size_t len,
@@ -985,12 +1004,18 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
         tx.crc32 != keel_obs_wire_crc32(&tx, (const unsigned char *)request + sizeof(tx)) ||
         !uds_identity_matches(directory_fd, name, identity) || obs_monotonic_now() >= expires)
         return 0;
-    const int fd = uds_connect(directory_fd, name, expires);
+#if defined(__linux__)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
     if (fd < 0)
         return 0;
     size_t size = 0;
     unsigned char *body = (unsigned char *)reply + sizeof(rx);
-    if (peer_matches(fd, (uid_t)identity->owner_uid) &&
+    pthread_cleanup_push(uds_close_fd, &fd);
+    if (uds_connect(fd, directory_fd, name, expires) &&
+        peer_matches(fd, (uid_t)identity->owner_uid) &&
         uds_identity_matches(directory_fd, name, identity) &&
         uds_transfer(fd, request, NULL, request_size, expires) &&
         uds_transfer(fd, NULL, &rx, sizeof(rx), expires) &&
@@ -1005,7 +1030,7 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
         memcpy(reply, &rx, sizeof(rx));
         size = sizeof(rx) + rx.payload_len;
     }
-    close(fd);
+    pthread_cleanup_pop(1);
     return size;
 }
 
@@ -1078,11 +1103,15 @@ static ssize_t audit_change_size(int fd, const char *record, size_t length, off_
 }
 
 static bool audit_truncate(int fd, off_t boundary) {
-    return audit_file_size_allowed((uintmax_t)boundary) &&
-           audit_change_size(fd, NULL, 0, boundary) == 0;
+#if !defined(__linux__)
+    if (!audit_file_size_allowed((uintmax_t)boundary))
+        return false;
+#endif
+    /* Linux allows shrinking to a boundary above RLIMIT_FSIZE. */
+    return audit_change_size(fd, NULL, 0, boundary) == 0;
 }
 
-static bool audit_append_locked(int fd, const char *record, size_t length) {
+static bool audit_append_locked(int fd, int directory_fd, const char *record, size_t length) {
     struct stat info;
     off_t boundary;
     if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || flock(fd, LOCK_EX) < 0 ||
@@ -1093,10 +1122,11 @@ static bool audit_append_locked(int fd, const char *record, size_t length) {
     /* Darwin checks RLIMIT_FSIZE at the current offset before applying
      * O_APPEND. Position at the repaired end so that check sees the same end.
      * With room for at least one byte, a limit-clipped write can be rolled back. */
+    /* Any appender can acquire the lock before the file's creator does. */
     if (lseek(fd, boundary, SEEK_SET) >= 0 &&
         audit_file_size_allowed((uintmax_t)boundary + 1) &&
         audit_change_size(fd, record, length, boundary) == (ssize_t)length &&
-        fsync(fd) == 0)
+        fsync(fd) == 0 && fsync(directory_fd) == 0)
         return true;
     if (audit_truncate(fd, boundary))
         fsync(fd);
@@ -1107,27 +1137,40 @@ bool keel_obs_audit_append(const char *path, const char *record, size_t length) 
     if (!path || !path[0] || !record || !length || length > (size_t)SSIZE_MAX ||
         record[length - 1] != '\n' || memchr(record, '\n', length - 1))
         return false;
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    if (!*name)
+        return false;
 
-    /* Finish the append or rollback and release the file lock before cancellation. */
+    /* Finish the append or rollback and close both descriptors before cancellation. */
     int cancel_state;
     if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
         return false;
-    const int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                        0600);
+    char *parent = slash ? strndup(path, (size_t)(name - path)) : NULL;
+    const int directory_fd = (parent || !slash)
+        ? open(parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    free(parent);
     bool written = false;
-    if (fd >= 0) {
-        written = audit_append_locked(fd, record, length);
-        written = close(fd) == 0 && written;
+    if (directory_fd >= 0) {
+        const int fd = openat(directory_fd, name,
+                              O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                              0600);
+        if (fd >= 0) {
+            written = audit_append_locked(fd, directory_fd, record, length);
+            written = close(fd) == 0 && written;
+        }
+        written = close(directory_fd) == 0 && written;
     }
     pthread_setcancelstate(cancel_state, NULL);
     return written;
 }
 
-static volatile sig_atomic_t obs_stop_requested;
+/* The lock-free bool requirement also covers stores from the signal handler. */
+static atomic_bool obs_stop_requested;
 
 static void obs_request_stop(int signo) {
     (void)signo;
-    obs_stop_requested = 1;
+    atomic_store_explicit(&obs_stop_requested, true, memory_order_relaxed);
 }
 
 int keel_obs_install_stop_signals(void) {
@@ -1145,7 +1188,7 @@ int keel_obs_install_stop_signals(void) {
 }
 
 bool keel_obs_stop_requested(void) {
-    return obs_stop_requested != 0;
+    return atomic_load_explicit(&obs_stop_requested, memory_order_relaxed);
 }
 
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {

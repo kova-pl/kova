@@ -391,25 +391,27 @@ bool keel_obs_uds_identify(int directory_fd, const char *name,
 
 /* Exchange one complete wire frame under a single monotonic deadline. Verify
  * the expected socket identity around the exchange and the connected peer's
- * UID before sending. Return the validated reply size, or zero on failure
- * (including unsupported platforms). Reply bytes are valid only on success. */
+ * UID before sending. Release the exchange's descriptors on deferred thread
+ * cancellation. Return the validated reply size, or zero on failure (including
+ * unsupported platforms). Reply bytes are valid only on success. */
 size_t keel_obs_uds_exchange(int directory_fd, const char *name,
                              const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
                              const void *request, size_t request_size,
                              void *reply, size_t reply_capacity);
 
 /* Append one newline-terminated audit record to a regular file on POSIX.
- * Lock across tail repair, append and sync. On write or sync failure, try to
- * restore the last complete record boundary and report failure. Defer thread
- * cancellation until the file is closed. Linux suppresses file-size signals
- * on the calling thread during write or truncate. On other POSIX platforms,
+ * Lock across tail repair, append and sync of both file and parent directory.
+ * On write or sync failure, try to restore the last complete record boundary
+ * and report failure. Defer thread cancellation until the descriptors are
+ * closed. Linux suppresses file-size signals on the calling thread during
+ * write or truncate. On other POSIX platforms,
  * a write or truncate changes a default SIGXFSZ disposition to process-wide
  * SIG_IGN without restoring it. Existing custom handlers are preserved. */
 bool keel_obs_audit_append(const char *path, const char *record, size_t length);
 
 /* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.
  * Returns 0 on success and -1 on failure. Once set by either signal, the
- * stop flag stays set for the process lifetime. */
+ * stop flag stays set for the process lifetime and can be read by any thread. */
 int keel_obs_install_stop_signals(void);
 bool keel_obs_stop_requested(void);
 
