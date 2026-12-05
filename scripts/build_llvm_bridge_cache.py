@@ -32,6 +32,8 @@ ENTRY_SCHEMA = "keel-llvm-bridge-artifact-v1"
 ARTIFACT = "artifact"
 METADATA = "metadata.json"
 ARCHIVE_MAGIC = b"!<arch>\n"
+ARCHIVE_HEADER_SIZE = 60
+OUTPUT_LOCKS = ".llvm-bridge-locks"
 
 
 def artifact_digest(artifact, destination=None):
@@ -40,14 +42,37 @@ def artifact_digest(artifact, destination=None):
         raise ValueError(f"expected a nonempty regular bridge artifact: {artifact}")
     digest = hashlib.sha256()
     with artifact.open("rb") as source:
-        block = source.read(len(ARCHIVE_MAGIC))
-        if block != ARCHIVE_MAGIC:
-            raise ValueError(f"expected a self-contained ar archive: {artifact}")
-        while block:
+        def read_block(size):
+            block = source.read(size)
             digest.update(block)
             if destination is not None:
                 destination.write(block)
-            block = source.read(1024 * 1024)
+            return block
+
+        if read_block(len(ARCHIVE_MAGIC)) != ARCHIVE_MAGIC:
+            raise ValueError(f"expected a self-contained ar archive: {artifact}")
+        while header := read_block(ARCHIVE_HEADER_SIZE):
+            name = header[:16].rstrip(b" ")
+            if len(header) != ARCHIVE_HEADER_SIZE or header[-2:] != b"`\n" or not name:
+                raise ValueError(f"invalid ar member header: {artifact}")
+            size_field = header[48:58].rstrip(b" ")
+            if not size_field.isdigit():
+                raise ValueError(f"invalid ar member size: {artifact}")
+            size = int(size_field)
+            if name.startswith(b"#1/"):
+                # BSD archives include the extended name in the member size.
+                name_size = name[3:]
+                if not name_size.isdigit() or not 0 < int(name_size) <= size:
+                    raise ValueError(f"invalid ar extended name length: {artifact}")
+
+            remaining = size
+            while remaining:
+                count = min(remaining, 1024 * 1024)
+                if len(read_block(count)) != count:
+                    raise ValueError(f"truncated ar member data: {artifact}")
+                remaining -= count
+            if size % 2 and read_block(1) != b"\n":
+                raise ValueError(f"invalid ar member padding: {artifact}")
     if destination is not None:
         os.fchmod(destination.fileno(), info.st_mode & 0o777)
     return digest.hexdigest()
@@ -114,8 +139,10 @@ def install_entry(entry, output, root, key, configuration):
             digest = artifact_digest(entry / ARTIFACT, destination)
             if digest != metadata["sha256"]:
                 raise ValueError(f"bridge cache SHA-256 mismatch: {entry / ARTIFACT}")
-        locks = output.parent / ".llvm-bridge-locks"
+        locks = output.parent / OUTPUT_LOCKS
         locks.mkdir(exist_ok=True)
+        if locks.is_symlink():
+            raise ValueError(f"output lock directory must not be a symbolic link: {locks}")
         # Keep the lock inode stable across artifact replacements and cache keys.
         with (locks / output.name).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -136,7 +163,10 @@ def build_or_restore(root, cache, output, *, target, toolchain, build_options, c
 
     root = root.resolve()
     cache = cache.resolve()
-    output = output.parent.resolve() / output.name
+    resolved_output = output.parent.resolve() / output.name
+    if OUTPUT_LOCKS in map(str.casefold, (*output.parts, *resolved_output.parts)):
+        raise ValueError(f"output path uses the reserved {OUTPUT_LOCKS} name: {output}")
+    output = resolved_output
     bridge = root / BRIDGE_DIR
     if cache.is_relative_to(bridge) or output.is_relative_to(bridge):
         raise ValueError("cache and output must be outside the bridge inputs")
