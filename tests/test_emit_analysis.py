@@ -88,7 +88,7 @@ fn main() {
     let record = Record { header: Header { kind: .Known } }
     print_i64(walk(record))
 }
-""", encoding="utf-8")
+""", encoding="utf-8", newline="\n")
     unfiltered = temp / "full.json"
     filtered = temp / "filtered.json"
     report = export(source, unfiltered)
@@ -179,7 +179,7 @@ def check_type_package(temp):
 struct Record { value: i64 }
 
 fn main() {}
-""")
+""", newline="\n")
     report = export(source, temp / "types.json", "--analysis-filter=repr")
     assert not report["functions"] and not report["symbols"]
     record, = report["structs"]
@@ -208,7 +208,7 @@ struct Packed {
 fn main() {
     print_i64(std.meta.size_of[* const u8]())
 }
-""")
+""", newline="\n")
     native = export(source, temp / "native.json")
     host_flag = f"--target={native['target_triple']}"
     binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
@@ -274,7 +274,7 @@ fn open[T](item: T) {
     let mut n = 0
     while n < 1 { n += 1 }
 }
-""")
+""", newline="\n")
     report = export(source, temp / "effects.json")
     functions = by_name(report["functions"])
     twice = functions["demo.effects.call_twice"]
@@ -304,7 +304,7 @@ fn main() -> i64 {
     let unchanged = advance(value)
     return unchanged + advance(mut value)
 }
-""")
+""", newline="\n")
     report = export(source, temp / "mutable.json")
     functions = by_name(report["functions"])
     caller = functions["demo.mutable.main"]
@@ -324,7 +324,7 @@ fn main() -> i64 {
 
 def check_builtin_annotation(temp):
     source = temp / "invalid-annotation.keel"
-    source.write_text("@view fn invalid() {}\n")
+    source.write_text("@view\nfn invalid() {}\n", newline="\n")
     diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
@@ -333,7 +333,7 @@ def check_annotated_layout(temp):
     (temp / "markers.keel").write_text("""package markers
 @annotation(targets: [.struct])
 pub struct persisted {}
-""")
+""", newline="\n")
     source = temp / "layouts.keel"
     source.write_text("""package demo.state
 import markers.{persisted}
@@ -341,19 +341,22 @@ import markers.{persisted}
 struct Handle { idx: i32, generation: i32 }
 enum Mode { Light, Dark }
 
-@persisted struct Record {
+@persisted
+struct Record {
     count: Handle,
     title: String = "v1",
     legacy_flag: bool = false,
 }
 
-@persisted struct Config {
+@persisted
+struct Config {
     left: Settings = Settings { dark: true },
     right: Settings,
     mode: Mode = Mode.Dark,
 }
 
-@persisted struct Settings {
+@persisted
+struct Settings {
     dark: bool = false,
     signed32: i32 = -13,
     signed64: i64 = -15,
@@ -363,7 +366,7 @@ enum Mode { Light, Dark }
     gain: f64 = -1.25,
     text: String = "雪\\n",
 }
-""", encoding="utf-8")
+""", encoding="utf-8", newline="\n")
     selected = export(source, temp / "state-qualified.json", "--analysis-filter=markers.persisted")
     assert selected == export(source, temp / "state-bare.json", "--analysis-filter=persisted")
     records = by_name(selected["structs"])
@@ -411,15 +414,16 @@ pub struct Input { pub value: i64 }
 pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
     return transform(input.value)
 }
-""")
+""", newline="\n")
     source = temp / "call_graph.keel"
     source.write_text("""package demo.calls
 import operations
 
-@operations.entrypoint fn calculate(seed: i64) -> i64 {
+@operations.entrypoint
+fn calculate(seed: i64) -> i64 {
     return apply(Input { value: 42 }, |value: i64| value + seed)
 }
-""")
+""", newline="\n")
     report = export(source, temp / "calls.json", "--analysis-filter=operations.entrypoint")
     entry, = report["functions"]
     assert entry["qualified_name"] == "demo.calls.calculate"

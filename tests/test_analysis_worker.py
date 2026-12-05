@@ -34,14 +34,18 @@ def check_annotation_identity(root):
         schema = project / package.replace(".", "/")
         schema.parent.mkdir(parents=True)
         schema.with_suffix(".keel").write_text(
-            f"package {package}\n@annotation(targets: [.fn, .struct]) pub struct Foo {{}}\n"
+            f"package {package}\n"
+            "@annotation(targets: [.fn, .struct])\n"
+            "pub struct Foo {}\n",
+            newline="\n",
         )
         entry = project / "main.keel"
         entry.write_text(
             f"package app\nimport {package}.{{Foo}}\n"
-            f"@{package}.Foo fn qualified() -> i64 {{ return 1 }}\n"
-            "@Foo fn bare() -> i64 { return 2 }\n"
-            "@Foo struct Tagged {}\n"
+            f"@{package}.Foo\nfn qualified() -> i64 {{ return 1 }}\n"
+            "@Foo\nfn bare() -> i64 { return 2 }\n"
+            "@Foo\nstruct Tagged {}\n",
+            newline="\n",
         )
         output = project / "analysis.json"
         qualified = export(entry, output, f"{package}.Foo")
@@ -112,25 +116,28 @@ const SEED = comptime seed()
 fn caller(item: Payload) -> i64 { return calculate(item) + SEED }
 fn from_leaf() -> i64 { return leaf_value() }
 fn main() -> i64 { return 0 }
-""")
+""", newline="\n")
     leaf = source / "leaf.keel"
     leaf_original = "package leaf\npub fn leaf_value() -> i64 { return 1 }\n"
-    leaf.write_text(leaf_original)
+    leaf.write_text(leaf_original, newline="\n")
     marker = source / "marker.keel"
-    marker.write_text("package marker\npub fn marker_value() -> i64 { return 1 }\n")
+    marker.write_text("package marker\npub fn marker_value() -> i64 { return 1 }\n", newline="\n")
     shared = source / "shared.keel"
     shared_original = """package shared
 pub comptime fn seed() -> i64 { return 5 }
 pub struct Payload { pub number: i64 }
-@inline(.always) pub @no_suspend fn calculate(item: Payload) -> i64 { return item.number + 1 }
+@inline(.always)
+@no_suspend
+pub fn calculate(item: Payload) -> i64 { return item.number + 1 }
 """
-    shared.write_text(shared_original)
+    shared.write_text(shared_original, newline="\n")
     leaf_edit = leaf_original.replace("return 1", "return 2")
     shared_edit = """package shared
 pub comptime fn seed() -> i64 { return 9 }
 pub struct Payload { pub number: i64, pub flag: bool }
 extern "c" fn keel_coro_yield()
-@inline(.always) pub fn calculate(item: Payload) -> i64 {
+@inline(.always)
+pub fn calculate(item: Payload) -> i64 {
     unsafe { keel_coro_yield() }
     return item.number + 7
 }
@@ -143,7 +150,7 @@ extern "c" fn keel_coro_yield()
         originals = {path: path.read_bytes() if path.exists() else None for path in edits}
         try:
             for path, text in edits.items():
-                path.write_text(text)
+                path.write_text(text, newline="\n")
             return export(entry, clean)
         finally:
             for path, data in originals.items():
@@ -191,13 +198,13 @@ extern "c" fn keel_coro_yield()
             assert failed["ok"] is False and failed["error"], failed
             assert any(item["severity"] == "error" for item in failed["diagnostics"]), failed
             assert output.read_bytes() == previous
-            leaf.write_text(bad_source)
+            leaf.write_text(bad_source, newline="\n")
             clean_error = subprocess.run(
                 [COMPILER, "check", entry, f"--emit-analysis={clean}", "--json"],
                 capture_output=True,
                 timeout=30,
             )
-            leaf.write_text(leaf_original)
+            leaf.write_text(leaf_original, newline="\n")
             assert clean_error.returncode == 1, clean_error
             assert failed["diagnostics"] == json.loads(clean_error.stdout)["diagnostics"]
         compare("fixed", {leaf: leaf_edit})
@@ -214,13 +221,13 @@ extern "c" fn keel_coro_yield()
         expected = export(entry, clean, "app", target)
         assert b'"analysis":' + expected.rstrip(b"\n") + b"," in raw
 
-        leaf.write_text(leaf_edit)
+        leaf.write_text(leaf_edit, newline="\n")
         compare("on-disk edit")
         leaf.unlink()
         _, missing = check("lost module", changed=[str(leaf)])
         assert missing["ok"] is False and missing["diagnostics"], missing
         compare("restored module in memory", {leaf: leaf_original})
-        leaf.write_text(leaf_original)
+        leaf.write_text(leaf_original, newline="\n")
         compare("restored on disk")
 
         manifest.write_text("invalid manifest\n")
@@ -239,7 +246,7 @@ def check_unsaved_entry(root):
         _, result = send({"id": 1, "entry": str(entry), "overlays": {str(entry): text}})
         assert result["ok"], result
         assert not entry.exists()
-        entry.write_text(text)
+        entry.write_text(text, newline="\n")
         assert result["analysis"] == json.loads(export(entry, root / "new.json"))
         entry.unlink()
         _, result = send({"id": 2, "entry": str(entry)})
@@ -285,18 +292,21 @@ pub struct entrypoint {}
 @annotation(targets: [.struct])
 pub struct settings {}
 pub struct Counter { pub count: i64 }
-""")
+""", newline="\n")
     entry = root / "main.keel"
     entry.write_text("""package app
 import markers
 import leaf.{child}
-@markers.settings struct Settings { count: i64 = 1 }
-@markers.entrypoint fn parent() -> i64 { return child().count }
-""")
+@markers.settings
+struct Settings { count: i64 = 1 }
+@markers.entrypoint
+fn parent() -> i64 { return child().count }
+""", newline="\n")
     (root / "leaf.keel").write_text("""package leaf
 import markers
-pub @markers.entrypoint fn child() -> Counter { return Counter { count: 42 } }
-""")
+@markers.entrypoint
+pub fn child() -> Counter { return Counter { count: 42 } }
+""", newline="\n")
     selection = "markers.entrypoint,markers.settings"
     full = json.loads(export(entry, root / "full.json", selection))
     assert {"app", "leaf", "markers"} <= {p["name"] for p in full["packages"]}
