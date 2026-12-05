@@ -844,9 +844,9 @@ void test_build_graph() {
         pub fn build(mut b: Build) -> void {
             // std.net is harmless in a comment or a string.
             let tls = b.option[bool]("tls", "std.net", false)
-            let workers = b.option[i64]("workers", "Threads") orelse 4
+            let workers = b.option[i64]("workers", "Threads", 4)
             let label = b.option[String]("label", "Package label", "test")
-            let backend = b.option[Backend]("backend", "Backend") orelse .local
+            let backend = b.option[Backend]("backend", "Backend", .local)
             let target = b.standard_target()
             let fmt_tool = b.add_exe(name: "fmt_tool", root: b.path("tools/fmt.keel"), target: b.host)
             let generate = b.add_run_artifact(fmt_tool)
@@ -882,6 +882,8 @@ void test_build_graph() {
     check(result.graph_key.to_hex() != enabled_key && dag.steps()[2].modules.size() == 2,
           "flags change graph and can enable conditional steps");
     const auto prior_key = result.graph_key.to_hex();
+    // The final case intentionally keeps `orelse` to cover its legacy
+    // diagnostic path; the other cases exercise domain restrictions.
     for (const auto* unsafe : {
         "import std.net\npub fn build(mut b: Build) -> void {}",
         "pub fn build(mut b: Build) -> void { unsafe { b.path(\"ok\") } }",
@@ -898,6 +900,8 @@ void test_build_graph() {
           err == "build.keel:2:29: BuildEvalDomain: call is outside the std.build allowlist" &&
           result.graph_key.to_hex() == prior_key, "forbidden template call retains its source location");
 
+    // This fixture intentionally keeps typed legacy bindings, grouped
+    // signatures, `using let`, and `++` to cover compatibility parsing.
     check(evaluate_build_keel(R"(//! Build the legacy options.
         package build
         lazy import std.build.{Build as Builder}
@@ -915,6 +919,7 @@ void test_build_graph() {
           std::get<int64_t>(options.find("signed")->current_value) == -128,
           err.empty() ? "typed legacy bindings and grouped syntax must preserve their values" : err);
 
+    // This fixture intentionally keeps the legacy `i64` builder parameter.
     check(evaluate_build_keel("pub fn build(mut b: i64) -> void { let enable_tls = false }",
                              mod, "x86_64-linux-gnu", dag, options, result, err) &&
           options.find("enable_tls") && result.entry_source == "src/main.keel", "legacy build script fixture");

@@ -267,7 +267,11 @@ void test_probe_cli(const fs::path& scratch, const char* compiler, const char* f
     const auto test_file = scratch / "live_test.keel";
     write(test_file, R"(package probe_fixture
 fn observe(value: i64) -> i64 { return value }
-test "capture function input" { assert_eq(observe(1), 1); assert_eq(observe(15), 15) }
+@test("capture function input")
+fn capture_function_input() -> void {
+    assert_eq(observe(1), 1)
+    assert_eq(observe(15), 15)
+}
 )");
     const auto test = invoke("test", test_file, "at probe_fixture::observe when value > 10 capture {value}");
     require(test.status == 0, test.out + test.err);
