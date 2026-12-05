@@ -80,6 +80,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
 }
 
 void test_lexer_asi_and_comments() {
+    // Retain `orelse`: this fixture verifies ASI continuation across it.
     const std::string code =
         "/* outer /* nested */ still comment */\n"
         "let x = foo()\n"
@@ -217,6 +218,7 @@ void test_formatter_token_spacing_and_comments() {
 }
 
 void test_formatter_colon_colon_spacing() {
+    // Retain `::`: this formatter case verifies legacy token compatibility.
     const std::string code =
         "fn decode[T](raw:String)->i64{\n"
         "return T::from_json(raw)\n"
@@ -249,6 +251,7 @@ void test_formatter_colon_colon_spacing() {
 }
 
 void test_template_hole_qualified_static_calls() {
+    // Retain `::`: this formatter case verifies template-hole compatibility.
     const std::string code =
         "struct User { id: i64 }\n"
         "impl User {\n"
@@ -321,6 +324,7 @@ value
 }
 
 void test_formatter_milestone_syntax() {
+    // Retain legacy select/catch binders: this formatter case verifies compatibility.
     const keel::SourceFile source("milestone-format.keel", R"(
 struct Fixed[T,const N: usize]{items:[N] T}
 fn read(ch:Channel)->i64{
@@ -407,6 +411,7 @@ fn omitted() {}
     check(formatted.find("-> ref Token { return new(mgr) Token {") != std::string::npos,
           "formatter preserves annotation and canonical reference placement");
 
+    // Retain the retired spellings: this fixture asserts their migration diagnostics.
     const keel::SourceFile retired("retired.keel", R"(
 @value struct A {}
 @context_value struct B {}
