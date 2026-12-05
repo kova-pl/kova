@@ -67,7 +67,7 @@ def main():
         entry = sources / "keelc_s1.keel"
         compiler_source, main_marker, _ = entry.read_text().partition("\nfn main() -> i64 {")
         assert main_marker, entry
-        entry.write_text(compiler_source + "\n" + HARNESS)
+        entry.write_text(compiler_source + "\n" + HARNESS, newline="\n")
         harness = root / ("snapshot" + compiler.suffix)
         subprocess.run(
             [compiler, "build", entry, "-o", harness, "--self-link", "--opt=0"],
@@ -128,7 +128,7 @@ impl ErrorManagerV1 for Recovery {
         return TrapDecision.IsolateTask
     }
 }
-''')
+''', newline="\n")
         full, _ = snapshots(harness, entry)
         assert {diagnostic["code"] for diagnostic in full["diagnostics"]} == {"E1902"}, full["diagnostics"]
 
