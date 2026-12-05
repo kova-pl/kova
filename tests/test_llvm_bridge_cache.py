@@ -15,11 +15,29 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 HEADER = Path("native/llvm_bridge/llvm_bridge.h")
 SOURCE = Path("native/llvm_bridge/emit.cpp")
-ARTIFACT = b"fake LLVM bridge artifact\n"
-FAKE_COMPILER = """\
+ARTIFACT = (
+    b"!<arch>\nbridge.o/       0           0     0     644     26        `\n"
+    b"fake LLVM bridge artifact\n"
+)
+# Produced by llvm-ar --format=gnu crsT artifact bridge.o.
+THIN_ARCHIVE = (
+    b"!<thin>\n//                                              10        `\n"
+    b"bridge.o/\n/0              0           0     0     644     26        `\n"
+)
+FAKE_COMPILER = f"""\
 from pathlib import Path
 import sys
 import time
+
+archive = {ARTIFACT!r}
+thin_archive = {THIN_ARCHIVE!r}
+""" + """\
+
+def archive_source(source):
+    contents = source.read_bytes()
+    header = b"!<arch>\\nbridge.o/       0           0     0     644     "
+    size = f"{len(contents):<10}".encode("ascii")
+    return header + size + b"`\\n" + contents + b"\\n" * (len(contents) % 2)
 
 source = Path("native/llvm_bridge/emit.cpp")
 assert source.is_file()
@@ -36,17 +54,21 @@ if mode == "missing-output":
 if mode == "fail":
     Path(output).write_bytes(b"partial artifact")
     sys.exit(7)
+if mode == "thin":
+    Path(output).with_name("bridge.o").write_bytes(b"fake LLVM bridge artifact\\n")
+    Path(output).write_bytes(thin_archive)
+    sys.exit(0)
 if mode == "source-content":
-    Path(output).write_bytes(source.read_bytes())
+    Path(output).write_bytes(archive_source(source))
 elif mode == "edit-and-restore":
     original = live_source.read_bytes()
     live_source.write_text("int emit() { return 2; }\\n")
     try:
-        Path(output).write_bytes(source.read_bytes())
+        Path(output).write_bytes(archive_source(source))
     finally:
         live_source.write_bytes(original)
 else:
-    Path(output).write_bytes(b"fake LLVM bridge artifact\\n")
+    Path(output).write_bytes(archive)
 if mode == "change-source":
     live_source.write_text("int emit() { return 3; }\\n")
 if mode == "wait":
@@ -194,18 +216,41 @@ class BridgeCacheTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
 
+    def test_thin_archive_does_not_publish_or_replace_output(self):
+        (self.root / "compiler-mode").write_text("thin")
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"previous output")
+
+        self.assert_failed(self.build(), "expected a self-contained ar archive")
+        self.assertFalse(any(path.is_dir() for path in self.cache.iterdir()))
+        self.assertEqual(self.output.read_bytes(), b"previous output")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_cached_thin_archive_fails_even_with_matching_digest(self):
+        entry = self.cache / self.key(self.build())
+        (entry / "artifact").write_bytes(THIN_ARCHIVE)
+        metadata_path = entry / "metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["sha256"] = hashlib.sha256(THIN_ARCHIVE).hexdigest()
+        metadata_path.write_text(json.dumps(metadata))
+
+        self.assert_failed(self.build(), "expected a self-contained ar archive")
+        self.assertEqual(self.output.read_bytes(), ARTIFACT)
+        self.assertEqual(len(self.calls()), 1)
+
     def test_transient_source_edit_cannot_poison_cache(self):
         original = (self.root / SOURCE).read_bytes()
         (self.root / "compiler-mode").write_text("edit-and-restore")
 
         key = self.key(self.build())
         self.assertEqual((self.root / SOURCE).read_bytes(), original)
-        self.assertEqual((self.cache / key / "artifact").read_bytes(), original)
-        self.assertEqual(self.output.read_bytes(), original)
+        archive = (self.cache / key / "artifact").read_bytes()
+        self.assertIn(original, archive)
+        self.assertEqual(self.output.read_bytes(), archive)
 
         self.output.unlink()
         self.assertEqual(self.key(self.build()), key)
-        self.assertEqual(self.output.read_bytes(), original)
+        self.assertEqual(self.output.read_bytes(), archive)
         self.assertEqual(self.calls(), [self.command[-1]])
 
     def test_source_change_while_acquiring_lock_rejects_stale_cache_hit(self):
@@ -239,15 +284,18 @@ class BridgeCacheTests(unittest.TestCase):
         (self.root / "compiler-mode").write_text("source-content")
         original_key = self.key(self.build())
         newer_source = b"int emit() { return 2; }\n"
+        newer_archive = None
         artifact_digest = bridge_cache.artifact_digest
         bridge_cache_key = bridge_cache.bridge_cache_key
 
         def install_newer_output_after_copy(artifact, destination):
+            nonlocal newer_archive
             digest = artifact_digest(artifact, destination)
             self.assertEqual(artifact, self.cache / original_key / "artifact")
             (self.root / SOURCE).write_bytes(newer_source)
             self.assertNotEqual(self.key(self.build()), original_key)
-            self.assertEqual(self.output.read_bytes(), newer_source)
+            newer_archive = self.output.read_bytes()
+            self.assertIn(newer_source, newer_archive)
             return digest
 
         def check_key_under_output_lock(root, **configuration):
@@ -271,7 +319,7 @@ class BridgeCacheTests(unittest.TestCase):
                     command=self.command,
                 )
 
-        self.assertEqual(self.output.read_bytes(), newer_source)
+        self.assertEqual(self.output.read_bytes(), newer_archive)
         self.assertEqual(self.calls(), [self.command[-1]] * 2)
 
     def test_corrupt_entries_fail_without_compiling_or_replacing_output(self):
@@ -281,7 +329,7 @@ class BridgeCacheTests(unittest.TestCase):
         artifact_path = entry / "artifact"
         self.output.write_bytes(b"previous output")
         for path, replacement, diagnostic in (
-            (artifact_path, b"damaged LLVM bridge artifact\n", "SHA-256 mismatch"),
+            (artifact_path, ARTIFACT + b"damage", "SHA-256 mismatch"),
             (artifact_path, None, "artifact"),
             (metadata_path, b"{", "invalid bridge cache metadata"),
             (metadata_path, None, "invalid bridge cache metadata"),

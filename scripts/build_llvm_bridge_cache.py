@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or restore a single LLVM bridge artifact on macOS and Linux.
+"""Build or restore a self-contained LLVM bridge ar archive on macOS and Linux.
 
 Pass the compiler command as a JSON array. It runs from a read-only snapshot
 root containing native/llvm_bridge, with {output} replaced by a private
@@ -31,6 +31,7 @@ from check_cpp_loc_guard import BRIDGE_DIR, ROOT, bridge_cache_key, raise_walk_e
 ENTRY_SCHEMA = "keel-llvm-bridge-artifact-v1"
 ARTIFACT = "artifact"
 METADATA = "metadata.json"
+ARCHIVE_MAGIC = b"!<arch>\n"
 
 
 def artifact_digest(artifact, destination=None):
@@ -39,10 +40,14 @@ def artifact_digest(artifact, destination=None):
         raise ValueError(f"expected a nonempty regular bridge artifact: {artifact}")
     digest = hashlib.sha256()
     with artifact.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
+        block = source.read(len(ARCHIVE_MAGIC))
+        if block != ARCHIVE_MAGIC:
+            raise ValueError(f"expected a self-contained ar archive: {artifact}")
+        while block:
             digest.update(block)
             if destination is not None:
                 destination.write(block)
+            block = source.read(1024 * 1024)
     if destination is not None:
         os.fchmod(destination.fileno(), info.st_mode & 0o777)
     return digest.hexdigest()
