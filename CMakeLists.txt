@@ -58,6 +58,8 @@ if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTR
     message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
 endif()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
 # A prebuilt backend provides the native inputs for the Stage-1 rules below.
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
 set(CMAKE_CXX_STANDARD 23)
@@ -560,27 +562,60 @@ if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
     list(APPEND _keel_bridge_libs ${_keel_bridge_components})
 endif()
 
-# Build a one-shot worker from the bridge objects so fatal LLVM/LLD exits
-# are contained without depending on separate LLVM command-line tools.
+# Embed the one-shot executable in the archive so consumers can isolate fatal
+# LLVM/LLD exits with no separately deployed worker.
 set(_keel_bridge_worker_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge-worker/$<CONFIG>")
-add_library(keel_llvm_bridge_objects OBJECT native/llvm_bridge/llvm_bridge.cpp)
-target_include_directories(keel_llvm_bridge_objects SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
-target_compile_definitions(keel_llvm_bridge_objects PRIVATE ${LLVM_DEFINITIONS_LIST}
-    KEEL_LLVM_BRIDGE_WORKER_PATH="${_keel_bridge_worker_dir}/keel-llvm-bridge-worker${CMAKE_EXECUTABLE_SUFFIX}")
-keel_enable_warnings(keel_llvm_bridge_objects)
-
-add_executable(keel_llvm_bridge_worker native/llvm_bridge/llvm_bridge.cpp
-    $<TARGET_OBJECTS:keel_llvm_bridge_objects>)
+add_executable(keel_llvm_bridge_worker EXCLUDE_FROM_ALL native/llvm_bridge/llvm_bridge.cpp)
 set_target_properties(keel_llvm_bridge_worker PROPERTIES
     OUTPUT_NAME keel-llvm-bridge-worker RUNTIME_OUTPUT_DIRECTORY "${_keel_bridge_worker_dir}")
-target_compile_definitions(keel_llvm_bridge_worker PRIVATE KEEL_LLVM_BRIDGE_WORKER_MAIN)
+target_include_directories(keel_llvm_bridge_worker SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge_worker PRIVATE ${LLVM_DEFINITIONS_LIST} KEEL_LLVM_BRIDGE_WORKER_MAIN)
 target_link_libraries(keel_llvm_bridge_worker PRIVATE ${_keel_bridge_libs})
 keel_enable_warnings(keel_llvm_bridge_worker)
 
-add_library(keel_llvm_bridge STATIC $<TARGET_OBJECTS:keel_llvm_bridge_objects>)
+set(_keel_bridge_embed_script "${CMAKE_CURRENT_BINARY_DIR}/embed-llvm-bridge-worker.py")
+file(CONFIGURE OUTPUT "${_keel_bridge_embed_script}" CONTENT [=[
+from binascii import hexlify
+from pathlib import Path
+from sys import argv
+
+worker = Path(argv[1])
+size = worker.stat().st_size
+with worker.open("rb") as source, Path(argv[2]).open("wb") as output:
+    # Fixed-width rows keep each string initializer within C compiler limits.
+    output.write(b"#include <stddef.h>\nstatic const char image[][2049] = {\n")
+    for row in iter(lambda: source.read(2048), b""):
+        output.write(b"    (\n")
+        for offset in range(0, len(row), 128):
+            escaped = hexlify(row[offset:offset + 128], b":").replace(b":", b"\\x")
+            output.write(b'        "\\x' + escaped + b'"\n')
+        output.write(b"    ),\n")
+    output.write(f"""\
+}};
+void keel_llvm_bridge_write_worker_image(void *output, void (*write)(void *, const char *, size_t))
+{{
+    size_t remaining = {size};
+    for (size_t row = 0; remaining != 0; ++row) {{
+        const size_t count = remaining < 2048 ? remaining : 2048;
+        write(output, image[row], count);
+        remaining -= count;
+    }}
+}}
+""".encode())
+]=] @ONLY)
+set(_keel_bridge_worker_image "${_keel_bridge_worker_dir}/worker_image.c")
+add_custom_command(OUTPUT "${_keel_bridge_worker_image}"
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_bridge_embed_script}"
+        "$<TARGET_FILE:keel_llvm_bridge_worker>" "${_keel_bridge_worker_image}"
+    DEPENDS keel_llvm_bridge_worker "${_keel_bridge_embed_script}"
+    VERBATIM)
+
+add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp "${_keel_bridge_worker_image}")
 target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
+target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
 target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
-add_dependencies(keel_llvm_bridge keel_llvm_bridge_worker)
+keel_enable_warnings(keel_llvm_bridge)
 
 if(MSVC)
     target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
@@ -667,7 +702,6 @@ keel_apply_rpath(keel_llvm_bridge_worker)
 endif()
 
 # Stage-1 compiler bootstrap
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
