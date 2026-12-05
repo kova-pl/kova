@@ -239,7 +239,7 @@ fn obsd_test_posix() {
     let _mode = unsafe { chmod(path, 448) }
 }
 struct ObsdTestTlsJob { fd: i64, config: ObsMtlsConfig, deadline: u64, result: Vec[i64], }
-fn obsd_test_tls_exchange(config: ObsMtlsConfig, hostname: String, expected: bool) {
+fn obsd_test_tls_exchange(server: ObsMtlsConfig, config: ObsMtlsConfig, hostname: String, server_cn: String, expected: bool) {
     let pair = Bytes.owned_with_capacity(8) catch |_| { assert_msg(false, "socketpair allocation"); return }; defer pair.destroy(); pair.set_len(8)
     assert_eq(unsafe { socketpair(1, 1, 0, pair.as_mut_ptr()) }, builtin.truncate[i32](0))
     let server_fd = builtin.lossy_to[i64](obs_read_le(pair, 0, 4)); let client_fd = builtin.lossy_to[i64](obs_read_le(pair, 4, 4))
@@ -248,12 +248,12 @@ fn obsd_test_tls_exchange(config: ObsMtlsConfig, hostname: String, expected: boo
     let scope = unsafe { keel_vthread_scope_create(manager, until) }; assert_msg(scope != 0, "TLS scope"); defer { unsafe { keel_vthread_scope_destroy(scope) } }
     let result = Vec[i64].new(); result.push(0); defer result.destroy()
     let job = __alloc_state(sizeof[ObsdTestTlsJob]()); assert_msg(job != 0, "TLS job"); defer __free_state(job)
-    unsafe { ptr_store[ObsdTestTlsJob](job, 0, ObsdTestTlsJob { fd: server_fd, config: config, deadline: builtin.lossy_to[u64](until), result: result }) }
+    unsafe { ptr_store[ObsdTestTlsJob](job, 0, ObsdTestTlsJob { fd: server_fd, config: server, deadline: builtin.lossy_to[u64](until), result: result }) }
     let accept: extern "c" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, address: i64, _result: *mut i64| {
         let job = unsafe { ptr_load[ObsdTestTlsJob](address, 0) }; let config = job.config
         let handle = unsafe { keel_tls_accept_fd_ex(job.fd, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, job.deadline) }
         if handle <= 0 { unsafe { keel_tcp_close(job.fd) }; return 0 }
-        let session = obs_mtls_session(handle) catch |_| { return 0 }; defer obs_mtls_session_destroy(session)
+        let session = obs_mtls_session(handle, true) catch |_| { return 0 }; defer obs_mtls_session_destroy(session)
         let request = obs_mtls_receive(session, job.deadline) catch |_| { return 0 }; defer request.payload.destroy()
         if session.peer_cn != "localhost" || request.request_id != 71 || request.opcode != 1 { return 0 }
         let payload = Bytes.owned_from_str("verified") catch |_| { return 0 }; defer payload.destroy()
@@ -264,7 +264,7 @@ fn obsd_test_tls_exchange(config: ObsMtlsConfig, hostname: String, expected: boo
     let client = obs_mtls_connect_fd(client_fd, hostname, config, builtin.lossy_to[u64](until))
     if let Ok(session) = client {
         defer obs_mtls_session_destroy(session); assert_msg(expected, "hostname mismatch must reject")
-        assert_eq(session.peer_cn, "localhost")
+        assert_eq(session.peer_cn, server_cn)
         let empty = Bytes.owned_with_capacity(0) catch |_| { return }; defer empty.destroy()
         obs_mtls_send(session, ObsFrame { opcode: 1, flags: 0, request_id: 71, status: OBS_OK, payload: empty }, builtin.lossy_to[u64](until)) catch |_| { assert_msg(false, "TLS write"); return }
         let reply = obs_mtls_receive(session, builtin.lossy_to[u64](until)) catch |_| { assert_msg(false, "TLS read"); return }; defer reply.payload.destroy()
@@ -276,14 +276,27 @@ fn obsd_test_tls_exchange(config: ObsMtlsConfig, hostname: String, expected: boo
 }
 fn obsd_test_tls_files() {
     let path = unsafe { keel_make_temp_dir("obsd-tls") }; assert_msg(path != "", "private TLS directory")
-    defer { for name in ["cert.pem", "key.pem", "bad.pem", "audit.jsonl"] { let _removed = unsafe { keel_remove_file(path ++ "/" ++ name) } }; let _removed = unsafe { keel_remove_dir(path) } }
+    defer { for name in ["cert.pem", "key.pem", "san.pem", "san.key", "san.csr", "san.ext", "bad.pem", "audit.jsonl"] { let _removed = unsafe { keel_remove_file(path ++ "/" ++ name) } }; let _removed = unsafe { keel_remove_dir(path) } }
     let arguments = Vec[String].new(); defer arguments.destroy()
     for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", path ++ "/key.pem", "-out", path ++ "/cert.pem"] { arguments.push(arg) }
     let configured = unsafe { keel_env_get("OPENSSL") }; let command = Cmd.new(if configured == "" { "openssl" } else { configured }) catch |_| { assert_msg(false, "openssl command"); return }
     let status = command.args(arguments).timeout_ms(20000).status() catch |_| { assert_msg(false, "openssl"); return }; assert_eq(status, 0)
     let valid = ObsMtlsConfig { cert: path ++ "/cert.pem", key: path ++ "/key.pem", client_ca: path ++ "/cert.pem" }
     assert_msg(obsd_tls_valid(valid), "runtime loads matching certificate, key and CA")
-    obsd_test_tls_exchange(valid, "localhost", true); obsd_test_tls_exchange(valid, "wrong.invalid", false)
+    obsd_test_tls_exchange(valid, valid, "localhost", "localhost", true); obsd_test_tls_exchange(valid, valid, "wrong.invalid", "localhost", false)
+    // A CA-signed server leaf with a matching SAN needs no subject CN.
+    let csr_args = Vec[String].new(); defer csr_args.destroy()
+    for arg in ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/O=obsd-test", "-keyout", path ++ "/san.key", "-out", path ++ "/san.csr"] { csr_args.push(arg) }
+    let csr_command = Cmd.new(if configured == "" { "openssl" } else { configured }) catch |_| { assert_msg(false, "openssl command"); return }
+    let csr_status = csr_command.args(csr_args).timeout_ms(20000).status() catch |_| { assert_msg(false, "SAN certificate request"); return }; assert_eq(csr_status, 0)
+    assert_eq(unsafe { keel_write_file(path ++ "/san.ext", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") }, 0)
+    let sign_args = Vec[String].new(); defer sign_args.destroy()
+    for arg in ["x509", "-req", "-in", path ++ "/san.csr", "-CA", valid.cert, "-CAkey", valid.key, "-set_serial", "2", "-days", "1", "-extfile", path ++ "/san.ext", "-out", path ++ "/san.pem"] { sign_args.push(arg) }
+    let sign_command = Cmd.new(if configured == "" { "openssl" } else { configured }) catch |_| { assert_msg(false, "openssl command"); return }
+    let sign_status = sign_command.args(sign_args).timeout_ms(20000).status() catch |_| { assert_msg(false, "sign SAN certificate"); return }; assert_eq(sign_status, 0)
+    let san_server = ObsMtlsConfig { cert: path ++ "/san.pem", key: path ++ "/san.key", client_ca: valid.client_ca }
+    obsd_test_tls_exchange(san_server, valid, "localhost", "", true)
+    obsd_test_tls_exchange(san_server, valid, "wrong.invalid", "", false)
     assert_eq(unsafe { keel_write_file(path ++ "/bad.pem", "not a certificate") }, 0)
     assert_msg(!obsd_tls_valid(ObsMtlsConfig { cert: path ++ "/missing.pem", key: valid.key, client_ca: valid.client_ca }), "missing certificate rejected")
     assert_msg(!obsd_tls_valid(ObsMtlsConfig { cert: valid.cert, key: valid.cert, client_ca: valid.client_ca }), "invalid private key rejected")

@@ -51,7 +51,7 @@ pub fn obs_mtls_connect_fd(fd: i64, hostname: String, config: ObsMtlsConfig, dea
     }
     let handle = unsafe { keel_tls_connect_fd_ex(fd, hostname, config.client_ca, config.cert, config.key, OBS_MTLS_TLS13, deadline) }
     if handle <= 0 { unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.Rejected) }
-    return obs_mtls_session(handle)
+    return obs_mtls_session(handle, false)
 }
 pub fn obs_mtls_listen(host: String, port: i64, config: ObsMtlsConfig) -> Result[ObsMtlsListener, ObsMtlsErr] {
     if !obs_mtls_c_text(host) || port < 0 || port > 65535 || !obs_mtls_config_valid(config) { return Err(ObsMtlsErr.BadConfig) }
@@ -139,17 +139,18 @@ pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMt
     let config = listener.config
     let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, deadline) }
     if handle <= 0 { unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected) }
-    return obs_mtls_session(handle)
+    return obs_mtls_session(handle, true)
 }
-fn obs_mtls_session(handle: i64) -> Result[ObsMtlsSession, ObsMtlsErr] {
-    // A verified certificate with no unique, usable CN cannot authorize an
-    // application identity. The runtime copies into our bounded storage.
+fn obs_mtls_session(handle: i64, require_cn: bool) -> Result[ObsMtlsSession, ObsMtlsErr] {
+    // Accept uses the client CN to authorize an application identity. Connect
+    // already verified the server hostname, so its CN is optional metadata.
+    // The runtime copies into our bounded storage.
     let name = Bytes.owned_with_capacity(4097) catch |_| {
         let _closed = unsafe { keel_tls_close(handle, 1) }; return Err(ObsMtlsErr.Memory)
     }
     defer name.destroy()
     let size = unsafe { keel_tls_peer_cn(handle, name.as_mut_ptr(), 4097) }
-    if size <= 0 || size > 4096 {
+    if size < 0 || size > 4096 || (require_cn && size == 0) {
         let _closed = unsafe { keel_tls_close(handle, 1) }; return Err(ObsMtlsErr.Identity)
     }
     name.set_len(size)
