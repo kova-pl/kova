@@ -63,7 +63,7 @@ class BridgeCacheTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="bridge cache test ")
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "checkout"
+        self.root = Path(directory.name).resolve() / "checkout"
         (self.root / HEADER).parent.mkdir(parents=True)
         (self.root / HEADER).write_text("#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
         (self.root / SOURCE).write_text("int emit() { return 1; }\n")
