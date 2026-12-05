@@ -42,7 +42,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#if !defined(__linux__) && !defined(__APPLE__)
+#if !defined(__linux__)
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
@@ -708,12 +708,34 @@ static bool peer_matches(int fd, uid_t expected) {
 #endif
 }
 
+static socklen_t uds_address(struct sockaddr_un *addr, int directory_fd, const char *name) {
+    const size_t name_length = strnlen(name, sizeof(addr->sun_path));
+    if (name_length == sizeof(addr->sun_path))
+        return 0;
+#if defined(__linux__)
+    const int len = snprintf(addr->sun_path, sizeof(addr->sun_path), "/proc/self/fd/%d/%s",
+                             directory_fd, name);
+    if (len < 0 || (size_t)len >= sizeof(addr->sun_path))
+        return 0;
+#else
+    (void)directory_fd;
+    const size_t len = name_length;
+    memcpy(addr->sun_path, name, len + 1);
+#endif
+    addr->sun_family = AF_UNIX;
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+#ifdef __APPLE__
+    addr->sun_len = (unsigned char)size;
+#endif
+    return size;
+}
+
 bool keel_obs_uds_identify(int directory_fd, const char *name,
                            keel_obs_uds_identity_t *identity) {
+    struct sockaddr_un addr = {0};
     struct stat info;
     if (directory_fd < 0 || !name || !identity || !name[0] ||
-        strnlen(name, sizeof(((struct sockaddr_un *)0)->sun_path)) ==
-            sizeof(((struct sockaddr_un *)0)->sun_path) ||
+        !uds_address(&addr, directory_fd, name) ||
         strpbrk(name, "/\\") || !strcmp(name, ".") || !strcmp(name, "..") ||
         fstat(directory_fd, &info) < 0 || !S_ISDIR(info.st_mode) ||
         (info.st_uid != 0 && info.st_uid != geteuid()) || (info.st_mode & 0022) ||
@@ -910,20 +932,9 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr 
 
 static bool uds_connect(int fd, int directory_fd, const char *name, uint64_t expires) {
     struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-#if defined(__linux__)
-    const int len = snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s",
-                             directory_fd, name);
-    if (len < 0 || (size_t)len >= sizeof(addr.sun_path))
+    const socklen_t size = uds_address(&addr, directory_fd, name);
+    if (!size)
         return false;
-#else
-    const size_t len = strlen(name);
-    memcpy(addr.sun_path, name, len + 1);
-#endif
-    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
-#ifdef __APPLE__
-    addr.sun_len = (unsigned char)size;
-#endif
 #if !defined(__linux__)
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
         return false;
@@ -1063,34 +1074,18 @@ static bool audit_file_size_allowed(uintmax_t size) {
            (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
 }
 
-static ssize_t audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
+static bool audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
 #if defined(__linux__)
     sigset_t file_size_signal, previous_mask, pending;
     if (sigemptyset(&file_size_signal) < 0 || sigaddset(&file_size_signal, SIGXFSZ) < 0 ||
         pthread_sigmask(SIG_BLOCK, &file_size_signal, &previous_mask) != 0)
-        return -1;
+        return false;
     if (sigpending(&pending) < 0) {
         pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-        return -1;
+        return false;
     }
-#else
-    /* Darwin can deliver SIGXFSZ to any eligible thread. Change the default
-     * disposition once and leave application-installed handlers in charge. */
-    static pthread_mutex_t disposition_lock = PTHREAD_MUTEX_INITIALIZER;
-    struct sigaction ignore = {.sa_handler = SIG_IGN};
-    struct sigaction current;
-    if (sigemptyset(&ignore.sa_mask) < 0 || pthread_mutex_lock(&disposition_lock) != 0)
-        return -1;
-    const bool ready = sigaction(SIGXFSZ, NULL, &current) == 0 &&
-        ((current.sa_flags & SA_SIGINFO) || current.sa_handler != SIG_DFL ||
-         sigaction(SIGXFSZ, &ignore, NULL) == 0);
-    pthread_mutex_unlock(&disposition_lock);
-    if (!ready)
-        return -1;
-#endif
 
     const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
-#if defined(__linux__)
     /* A limit failure can queue SIGXFSZ on this thread. Preserve a signal
      * that was already pending and only drain a newly generated one. */
     if (result < 0 && errno == EFBIG && sigismember(&pending, SIGXFSZ) == 0) {
@@ -1098,8 +1093,38 @@ static ssize_t audit_change_size(int fd, const char *record, size_t length, off_
         while (sigtimedwait(&file_size_signal, NULL, &immediate) < 0 && errno == EINTR) {}
     }
     pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+    return result == (ssize_t)length;
+#else
+    /* Darwin sends SIGXFSZ to the process. The child inherits the locked
+     * file description and the limit, and blocks signals before mutating it.
+     * Shared memory reports success even if the host reaps the child. */
+    atomic_bool *completed = mmap(NULL, sizeof(*completed), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | OBS_MAP_ANON, -1, 0);
+    if (completed == MAP_FAILED)
+        return false;
+    atomic_init(completed, false);
+    const pid_t child = fork();
+    if (child == 0) {
+        sigset_t signals;
+        if (sigfillset(&signals) == 0 && sigprocmask(SIG_BLOCK, &signals, NULL) == 0) {
+            const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
+            atomic_store_explicit(completed, result == (ssize_t)length, memory_order_release);
+        }
+        _exit(0);
+    }
+    bool success = false;
+    if (child > 0) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(child, &status, 0);
+        } while ((reaped < 0 && errno == EINTR) || (reaped == child && WIFSTOPPED(status)));
+        if (reaped == child || (reaped < 0 && errno == ECHILD))
+            success = atomic_load_explicit(completed, memory_order_acquire);
+    }
+    munmap(completed, sizeof(*completed));
+    return success;
 #endif
-    return result;
 }
 
 static bool audit_truncate(int fd, off_t boundary) {
@@ -1108,7 +1133,7 @@ static bool audit_truncate(int fd, off_t boundary) {
         return false;
 #endif
     /* Linux allows shrinking to a boundary above RLIMIT_FSIZE. */
-    return audit_change_size(fd, NULL, 0, boundary) == 0;
+    return audit_change_size(fd, NULL, 0, boundary);
 }
 
 static bool audit_append_locked(int fd, int directory_fd, const char *record, size_t length) {
@@ -1125,7 +1150,7 @@ static bool audit_append_locked(int fd, int directory_fd, const char *record, si
     /* Any appender can acquire the lock before the file's creator does. */
     if (lseek(fd, boundary, SEEK_SET) >= 0 &&
         audit_file_size_allowed((uintmax_t)boundary + 1) &&
-        audit_change_size(fd, record, length, boundary) == (ssize_t)length &&
+        audit_change_size(fd, record, length, boundary) &&
         fsync(fd) == 0 && fsync(directory_fd) == 0)
         return true;
     if (audit_truncate(fd, boundary))

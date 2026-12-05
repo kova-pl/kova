@@ -379,7 +379,9 @@ int keel_obs_serve_once(keel_obs_stub_t *stub);
 
 /* Client-side UDS operations borrow a pinned deployment directory FD. The
  * directory must be owned by root or the effective UID and resist group and
- * other writes. Name is a single basename for a mode-0600 socket. */
+ * other writes. Name is a single basename for a mode-0600 socket. On Linux,
+ * both calls require "/proc/self/fd/<directory_fd>/<name>" plus its terminating
+ * NUL to fit in sockaddr_un.sun_path. */
 typedef struct {
     uint64_t device;
     uint64_t inode;
@@ -404,9 +406,9 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
  * On write or sync failure, try to restore the last complete record boundary
  * and report failure. Defer thread cancellation until the descriptors are
  * closed. Linux suppresses file-size signals on the calling thread during
- * write or truncate. On other POSIX platforms,
- * a write or truncate changes a default SIGXFSZ disposition to process-wide
- * SIG_IGN without restoring it. Existing custom handlers are preserved. */
+ * write or truncate. Other POSIX platforms run each write or truncate in a
+ * short-lived child with signals blocked. The caller's signal policy is
+ * preserved. */
 bool keel_obs_audit_append(const char *path, const char *record, size_t length);
 
 /* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.

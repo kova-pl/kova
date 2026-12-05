@@ -813,7 +813,7 @@ static void expired_lease_reclaimed_by_health(void) {
 #ifndef _WIN32
 typedef struct {
     char directory[32];
-    char path[64];
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     keel_obs_stub_t *stub;
     int listener;
 } test_socket_t;
@@ -1068,6 +1068,50 @@ static void uds_client_round_trip_and_paths(void) {
     CHECK(close(dir) == 0);
     destroy_test_socket(&server);
 }
+
+#ifdef __linux__
+static void uds_client_linux_basename_limit(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = {.directory = "/tmp/XXXXXX", .stub = init_stub(&cfg)};
+    CHECK(mkdtemp(server.directory));
+    const int dir = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0);
+    const int prefix_length = snprintf(NULL, 0, "/proc/self/fd/%d/", dir);
+    CHECK(prefix_length > 0 && (size_t)prefix_length < sizeof(server.path) - 1);
+    const size_t max_name = sizeof(server.path) - (size_t)prefix_length - 1;
+    char long_name[96];
+    memset(long_name, 'x', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    CHECK(max_name < strlen(long_name));
+    char name[sizeof(long_name)];
+    memcpy(name, long_name, max_name);
+    name[max_name] = '\0';
+    const int path_length = snprintf(server.path, sizeof(server.path), "%s/%s",
+                                     server.directory, name);
+    CHECK(path_length > 0 && (size_t)path_length < sizeof(server.path));
+    server.listener = keel_obs_listen(server.stub, server.path);
+    CHECK(server.listener >= 0);
+
+    keel_obs_uds_identity_t identity;
+    CHECK(keel_obs_uds_identify(dir, name, &identity));
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    const keel_obs_wire_hdr_t hdr = make_header(&req);
+    unsigned char reply[sizeof(hdr) + sizeof(keel_obs_manifest_t)];
+    const test_thread_t thread = start_thread(serve_stub_in_thread, &server);
+    CHECK(keel_obs_uds_exchange(dir, name, &identity, 2000,
+                                &hdr, sizeof(hdr), reply, sizeof(reply)) == sizeof(reply));
+    join_thread(thread);
+
+    CHECK(renameat(dir, name, dir, long_name) == 0);
+    CHECK(!keel_obs_uds_identify(dir, long_name, &identity));
+    CHECK(keel_obs_uds_exchange(dir, long_name, &identity, 2000,
+                                &hdr, sizeof(hdr), reply, sizeof(reply)) == 0);
+    CHECK(renameat(dir, long_name, dir, name) == 0);
+    CHECK(close(dir) == 0);
+    destroy_test_socket(&server);
+}
+#endif
 
 #ifdef __APPLE__
 static void unexpected_connector_fork(void) {
@@ -1343,8 +1387,11 @@ int fsync(int fd) {
     return system_fsync(fd);
 }
 
+static volatile sig_atomic_t audit_file_limit_signaled;
+
 static void audit_file_limit_handler(int signo) {
     (void)signo;
+    audit_file_limit_signaled = 1;
 }
 
 /* The runtime is linked statically. Return the old limit to its precheck
@@ -1402,8 +1449,30 @@ static void audit_append_repair(void) {
     CHECK(!fail_audit_directory_sync);
     check_audit_contents(path, "");
     CHECK(unlink(path) == 0);
-#endif
+
+    const pid_t success_child = fork();
+    CHECK(success_child >= 0);
+    if (success_child == 0) {
+        alarm(5);
+        struct rlimit limit;
+        CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+        limit.rlim_cur = limit.rlim_max;
+        CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        CHECK(sigemptyset(&action.sa_mask) == 0);
+        CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
+        action.sa_handler = SIG_IGN;
+        CHECK(sigaction(SIGCHLD, &action, NULL) == 0);
+        CHECK(keel_obs_audit_append(path, first, sizeof(first) - 1));
+        CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+        _exit(0);
+    }
+    int success_status;
+    CHECK(waitpid(success_child, &success_status, 0) == success_child);
+    CHECK(WIFEXITED(success_status) && WEXITSTATUS(success_status) == 0);
+#else
     CHECK(keel_obs_audit_append(path, first, sizeof(first) - 1));
+#endif
     struct stat info;
     CHECK(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600);
     CHECK(symlink("log", link) == 0);
@@ -1445,12 +1514,11 @@ static void audit_append_repair(void) {
             CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
             limit.rlim_cur = cases[i].limit;
             struct sigaction action = {.sa_handler = SIG_DFL};
-            void (*expected_handler)(int) = SIG_DFL;
 #ifdef __APPLE__
             if (cases[i].custom_handler)
                 action.sa_handler = audit_file_limit_handler;
-            expected_handler = cases[i].custom_handler ? audit_file_limit_handler : SIG_IGN;
 #endif
+            void (*expected_handler)(int) = action.sa_handler;
             sigset_t file_size_signal;
             CHECK(sigemptyset(&action.sa_mask) == 0);
             CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
@@ -1469,6 +1537,9 @@ static void audit_append_repair(void) {
             } else
 #endif
                 reject_limited_audit_append(&test);
+#ifdef __APPLE__
+            CHECK(!audit_file_limit_signaled);
+#endif
             CHECK(sigaction(SIGXFSZ, NULL, &action) == 0);
             CHECK(action.sa_handler == expected_handler);
             _exit(0);
@@ -1570,6 +1641,9 @@ int main(void) {
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},
         {"client UDS exchange with pinned directory and invalid paths", uds_client_round_trip_and_paths},
+#ifdef __linux__
+        {"client UDS APIs share the Linux basename limit", uds_client_linux_basename_limit},
+#endif
 #ifdef __APPLE__
         {"client UDS exchange is independent of host fork hooks and child handling",
          uds_client_independent_of_child_handling},
