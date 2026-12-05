@@ -166,7 +166,8 @@ pub fn build(mut b: Build) -> void {
     write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
     write(root / "checks/custom.keel", """
 extern "c" fn native_test_value() -> i32
-test "native source on test artifact" {
+@test("native source on test artifact")
+fn native_source_on_test_artifact() -> void {
     assert_eq(unsafe { native_test_value() } as i64, 23)
 }
 """)
@@ -291,7 +292,8 @@ int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; 
 """)
     write(root / "checks/shared.keel", """
 extern "c" fn test_value() -> i32
-test "shared test root" {
+@test("shared test root")
+fn shared_test_root() -> void {
     assert_eq(unsafe { test_value() } as i64, 0)
 }
 """)
@@ -319,7 +321,8 @@ int test_value(void) { return 23; }
 """)
     write(root / "checks/custom.keel", """
 extern "c" fn test_value() -> i32
-test "explicit native input" {
+@test("explicit native input")
+fn explicit_native_input() -> void {
     assert_eq(unsafe { test_value() } as i64, 23)
 }
 """)
