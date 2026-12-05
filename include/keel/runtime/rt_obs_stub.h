@@ -407,8 +407,9 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
  * and report failure. Defer thread cancellation until the descriptors are
  * closed. Linux suppresses file-size signals on the calling thread during
  * write or truncate. Other POSIX platforms run each write or truncate in a
- * short-lived child with signals blocked. The caller's signal policy is
- * preserved. */
+ * short-lived child with signals blocked and without invoking fork handlers.
+ * Platforms without either mechanism report failure. The caller's signal
+ * policy is preserved. */
 bool keel_obs_audit_append(const char *path, const char *record, size_t length);
 
 /* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.

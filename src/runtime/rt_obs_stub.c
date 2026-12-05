@@ -1074,6 +1074,12 @@ static bool audit_file_size_allowed(uintmax_t size) {
            (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
 }
 
+#if defined(__APPLE__)
+/* Darwin's libSystem exports the fork syscall wrapper used by libc fork().
+ * It skips pthread_atfork handlers, which can try to take the audit lock. */
+extern pid_t __fork(void);
+#endif
+
 static bool audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
 #if defined(__linux__)
     sigset_t file_size_signal, previous_mask, pending;
@@ -1095,23 +1101,32 @@ static bool audit_change_size(int fd, const char *record, size_t length, off_t b
     pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
     return result == (ssize_t)length;
 #else
-    /* Darwin sends SIGXFSZ to the process. The child inherits the locked
-     * file description and the limit, and blocks signals before mutating it.
-     * Shared memory reports success even if the host reaps the child. */
+    /* Darwin sends SIGXFSZ to the process. Give the child the locked file
+     * description, the limit and a blocked signal mask. Shared memory
+     * reports success even if the host reaps the child. */
     atomic_bool *completed = mmap(NULL, sizeof(*completed), PROT_READ | PROT_WRITE,
                                   MAP_SHARED | OBS_MAP_ANON, -1, 0);
     if (completed == MAP_FAILED)
         return false;
     atomic_init(completed, false);
-    const pid_t child = fork();
+    sigset_t signals, previous_mask;
+    if (sigfillset(&signals) < 0 || pthread_sigmask(SIG_BLOCK, &signals, &previous_mask) != 0) {
+        munmap(completed, sizeof(*completed));
+        return false;
+    }
+#if defined(__APPLE__)
+    const pid_t child = __fork();
+#elif _POSIX_VERSION >= 202405L
+    const pid_t child = _Fork();
+#else
+    const pid_t child = -1;
+#endif
     if (child == 0) {
-        sigset_t signals;
-        if (sigfillset(&signals) == 0 && sigprocmask(SIG_BLOCK, &signals, NULL) == 0) {
-            const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
-            atomic_store_explicit(completed, result == (ssize_t)length, memory_order_release);
-        }
+        const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
+        atomic_store_explicit(completed, result == (ssize_t)length, memory_order_release);
         _exit(0);
     }
+    pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
     bool success = false;
     if (child > 0) {
         int status;

@@ -1421,6 +1421,21 @@ typedef struct {
     size_t length;
 } audit_append_test_t;
 
+#ifdef __APPLE__
+static const char *audit_fork_path;
+
+static void append_audit_from_fork_prepare(void) {
+    const char record[] = "{\"from_fork_prepare\":true}\n";
+    CHECK(keel_obs_audit_append(audit_fork_path, record, sizeof(record) - 1));
+}
+
+static void *append_audit_with_fork_prepare(void *context) {
+    const audit_append_test_t *test = context;
+    CHECK(keel_obs_audit_append(test->path, test->record, test->length));
+    return NULL;
+}
+#endif
+
 static void *reject_limited_audit_append(void *context) {
     const audit_append_test_t *test = context;
     CHECK(!keel_obs_audit_append(test->path, test->record, test->length));
@@ -1463,7 +1478,11 @@ static void audit_append_repair(void) {
         CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
         action.sa_handler = SIG_IGN;
         CHECK(sigaction(SIGCHLD, &action, NULL) == 0);
-        CHECK(keel_obs_audit_append(path, first, sizeof(first) - 1));
+        audit_fork_path = path;
+        CHECK(pthread_atfork(append_audit_from_fork_prepare, NULL, NULL) == 0);
+        /* Keep the main thread eligible for the alarm if the append stalls. */
+        audit_append_test_t test = {path, first, sizeof(first) - 1};
+        join_thread(start_thread(append_audit_with_fork_prepare, &test));
         CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
         _exit(0);
     }
