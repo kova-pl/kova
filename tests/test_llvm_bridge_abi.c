@@ -26,10 +26,13 @@ static void check_status(keel_llvm_bridge_status got, keel_llvm_bridge_status ex
                 line, (int)got, (int)expected, (int)sizeof(error.message), error.message);
         exit(1);
     }
-    memset(error.message, 'x', sizeof(error.message));
 }
 
-#define STATUS(call, expected) check_status((call), (expected), __LINE__)
+/* Poison before the call, retaining its diagnostic for content assertions. */
+#define STATUS(call, expected) do { \
+    memset(error.message, 'x', sizeof(error.message)); \
+    check_status((call), (expected), __LINE__); \
+} while (0)
 
 static void make_path(char *path, size_t size, const char *directory, const char *file)
 {
@@ -86,6 +89,38 @@ static void load_plain(keel_llvm_bridge_cgu *cgu)
     memcpy(bytes, plain_ir, length);
     STATUS(keel_llvm_bridge_cgu_load_ir(cgu, bytes, length, &error), KEEL_LLVM_BRIDGE_OK);
     free(bytes);
+}
+
+#ifdef KEEL_LLVM_BRIDGE_TEST_X86
+static void test_x86_target(void)
+{
+    const keel_llvm_bridge_cgu_options options = {
+        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"}, 0, 1, NULL
+    };
+    keel_llvm_bridge_cgu *cgu = create(&options);
+    keel_llvm_bridge_target_info info;
+    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(strcmp(info.triple, options.target.triple) == 0 && *info.data_layout);
+    keel_llvm_bridge_cgu_destroy(cgu);
+}
+#endif
+
+static void test_fatal_emission(const char *directory)
+{
+    const char ir[] = "declare void @llvm.x86.sse2.pause()\n"
+                      "define void @f() { call void @llvm.x86.sse2.pause()\n ret void }\n";
+    keel_llvm_bridge_cgu_options options = {
+        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 0, NULL
+    };
+    keel_llvm_bridge_cgu *cgu = create(&options);
+    char object[4096];
+    make_path(object, sizeof(object), directory, "failed emission.o");
+    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_EMIT_FAILED);
+    CHECK(strstr(error.message, "llvm.x86.sse2.pause") != NULL);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    (void)remove(object);
 }
 
 static void test_lifecycle(const char *directory)
@@ -209,7 +244,9 @@ static void test_lifecycle(const char *directory)
 #endif
 }
 
-static void test_native(const char *directory, const char *sdk)
+static void test_fatal_link(const char *directory, const char *wasm64_bitcode);
+
+static void test_native(const char *directory, const char *sdk, const char *wasm64_bitcode)
 {
     keel_llvm_bridge_cgu_options options = native_options();
     keel_llvm_bridge_cgu *cgu = create(&options);
@@ -262,6 +299,7 @@ static void test_native(const char *directory, const char *sdk)
     link.argument_count = 3;
 #endif
     (void)sdk;
+    test_fatal_link(directory, wasm64_bitcode);
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(remove(output) == 0);
 
@@ -368,7 +406,8 @@ static void test_split_dwarf(const char *directory, keel_llvm_bridge_target targ
     keel_llvm_bridge_cgu_destroy(cgu);
 }
 
-static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target)
+static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target,
+                      const char *wasm64_bitcode)
 {
     char triple[32], object[4096], output[4096], response_arg[4097] = "@";
     const char *response_args[] = {response_arg};
@@ -402,6 +441,7 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     CHECK(fclose(response) == 0);
     link.arguments = response_args;
     link.argument_count = 1;
+    test_fatal_link(directory, wasm64_bitcode);
     STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "\0asm", 4));
     CHECK(file_contains(output, "main", 4));
@@ -430,12 +470,32 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     CHECK(remove(object) == 0);
 }
 
+static void test_fatal_link(const char *directory, const char *wasm64_bitcode)
+{
+    char output[4096];
+    const char *args[] = {"--export=main", wasm64_bitcode};
+    const keel_llvm_bridge_link_options link = {
+        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
+        KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
+    };
+    make_path(output, sizeof(output), directory, "failed link.wasm");
+    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    CHECK(strstr(error.message, "wasm64") != NULL);
+    (void)remove(output);
+}
+
 static void test_link_validation(void)
 {
     const char *forbidden[] = {
         "-o", "-oother.wasm", "--output=other.wasm", "-mwasm64",
         "--shared", "-relocatable", "@override.rsp", "--flavor=gnu", "--version", "-v",
         "--lto-emit-llvm", "--thinlto-index-only"
+    };
+    const char *plugin_output_modes[] = {
+        "-plugin-opt=thinlto-index-only", "--plugin-opt=thinlto-index-only",
+        "-plugin-opt=thinlto-index-only=prefix", "--plugin-opt=thinlto-index-only=prefix",
+        "-plugin-opt=emit-llvm", "--plugin-opt=emit-llvm",
+        "-plugin-opt=emit-asm", "--plugin-opt=emit-asm"
     };
     char long_argument[1024];
     const char *args[] = {"absent.o", NULL};
@@ -460,6 +520,20 @@ static void test_link_validation(void)
     args[1] = long_argument;
     CHECK(keel_llvm_bridge_link_wasm(&link, &error) == KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(error.message[sizeof(error.message) - 1] == '\0');
+
+    for (i = 0; i < sizeof(plugin_output_modes) / sizeof(plugin_output_modes[0]); ++i) {
+        args[1] = plugin_output_modes[i];
+        STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    }
+#if !defined(__APPLE__) && !defined(_WIN32)
+    link.target.kind = KEEL_LLVM_BRIDGE_NATIVE;
+    link.target.triple = NULL;
+    link.kind = KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE;
+    for (i = 0; i < sizeof(plugin_output_modes) / sizeof(plugin_output_modes[0]); ++i) {
+        args[1] = plugin_output_modes[i];
+        STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    }
+#endif
 }
 
 int main(int argc, char **argv)
@@ -477,13 +551,20 @@ int main(int argc, char **argv)
     };
     size_t i;
 
-    CHECK(argc == 2 || argc == 3);
+    CHECK(argc == 3 || argc == 4);
+#ifdef KEEL_LLVM_BRIDGE_TEST_X86
+    test_x86_target();
+#endif
     test_lifecycle(argv[1]);
-    test_native(argv[1], argc == 3 ? argv[2] : NULL);
+    test_fatal_emission(argv[1]);
+    test_native(argv[1], argc == 4 ? argv[3] : NULL, argv[2]);
     for (i = 0; i < sizeof(split_targets) / sizeof(split_targets[0]); ++i)
         test_split_dwarf(argv[1], split_targets[i]);
-    test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM32);
-    test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM64);
+    test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM32, argv[2]);
+    test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM64, argv[2]);
+#ifdef KEEL_LLVM_BRIDGE_TEST_X86
+    test_x86_target();
+#endif
     test_link_validation();
     return 0;
 }

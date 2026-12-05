@@ -552,15 +552,35 @@ else()
 endif()
 target_link_libraries(keel_codegen PRIVATE ${_keel_llvm_toolchain_libs})
 
-add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp)
-target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
-target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
-target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
-target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_llvm_toolchain_libs})
+set(_keel_bridge_libs ${_keel_llvm_toolchain_libs})
 if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
-    target_link_libraries(keel_llvm_bridge PRIVATE LLVMAsmParser)
+    llvm_map_components_to_libnames(_keel_bridge_components
+        asmparser bitreader bitwriter ${LLVM_TARGETS_TO_BUILD})
+    list(REMOVE_ITEM _keel_bridge_components ${_keel_bridge_libs})
+    list(APPEND _keel_bridge_libs ${_keel_bridge_components})
 endif()
-keel_enable_warnings(keel_llvm_bridge)
+
+# Build a one-shot worker from the bridge objects so fatal LLVM/LLD exits
+# are contained without depending on separate LLVM command-line tools.
+set(_keel_bridge_worker_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge-worker/$<CONFIG>")
+add_library(keel_llvm_bridge_objects OBJECT native/llvm_bridge/llvm_bridge.cpp)
+target_include_directories(keel_llvm_bridge_objects SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge_objects PRIVATE ${LLVM_DEFINITIONS_LIST}
+    KEEL_LLVM_BRIDGE_WORKER_PATH="${_keel_bridge_worker_dir}/keel-llvm-bridge-worker${CMAKE_EXECUTABLE_SUFFIX}")
+keel_enable_warnings(keel_llvm_bridge_objects)
+
+add_executable(keel_llvm_bridge_worker native/llvm_bridge/llvm_bridge.cpp
+    $<TARGET_OBJECTS:keel_llvm_bridge_objects>)
+set_target_properties(keel_llvm_bridge_worker PROPERTIES
+    OUTPUT_NAME keel-llvm-bridge-worker RUNTIME_OUTPUT_DIRECTORY "${_keel_bridge_worker_dir}")
+target_compile_definitions(keel_llvm_bridge_worker PRIVATE KEEL_LLVM_BRIDGE_WORKER_MAIN)
+target_link_libraries(keel_llvm_bridge_worker PRIVATE ${_keel_bridge_libs})
+keel_enable_warnings(keel_llvm_bridge_worker)
+
+add_library(keel_llvm_bridge STATIC $<TARGET_OBJECTS:keel_llvm_bridge_objects>)
+target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
+target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
+add_dependencies(keel_llvm_bridge keel_llvm_bridge_worker)
 
 if(MSVC)
     target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
@@ -641,6 +661,8 @@ function(keel_apply_rpath target)
         )
     endif()
 endfunction()
+
+keel_apply_rpath(keel_llvm_bridge_worker)
 
 endif()
 
@@ -888,8 +910,23 @@ if(TARGET keel_llvm_bridge)
     keel_apply_rpath(keelc_llvm_bridge_abi_tests)
     set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
     file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
+    set(_keel_bridge_wasm64_ir "${_keel_llvm_bridge_test_dir}/wasm64 input.ll")
+    set(_keel_bridge_wasm64_bitcode "${_keel_llvm_bridge_test_dir}/wasm64 input.bc")
+    file(GENERATE OUTPUT "${_keel_bridge_wasm64_ir}" CONTENT
+        "target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm64-unknown-unknown\"\ndefine i32 @main() { ret i32 0 }\n")
+    add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
+        COMMAND "${LLVM_TOOLS_BINARY_DIR}/llvm-as${CMAKE_EXECUTABLE_SUFFIX}"
+            "${_keel_bridge_wasm64_ir}" -o "${_keel_bridge_wasm64_bitcode}"
+        DEPENDS "${_keel_bridge_wasm64_ir}"
+        VERBATIM)
+    add_custom_target(keel_llvm_bridge_test_bitcode DEPENDS "${_keel_bridge_wasm64_bitcode}")
+    add_dependencies(keelc_llvm_bridge_abi_tests keel_llvm_bridge_test_bitcode)
+    if("X86" IN_LIST LLVM_TARGETS_TO_BUILD)
+        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_X86)
+    endif()
     add_test(NAME keelc_llvm_bridge_abi_tests
-        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}" ${_keel_macos_sdk})
+        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
+            "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
 endif()
 
 set(_keel_bootstrap_dependency_test
