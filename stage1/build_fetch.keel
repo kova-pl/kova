@@ -482,11 +482,33 @@ fn fetch_state_destroy(state: FetchState) {
     links.destroy(); fetch_lock_destroy(result); dependency_sources_destroy(sources); visiting.destroy(); selected.destroy()
 }
 fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[FetchState, String] {
+    return fetch_state_for_os(root, options, prior, fetch_host_os())
+}
+@cfg(target_os: "macos")
+fn fetch_host_os() -> String { return "macos" }
+@cfg(target_os: "linux")
+fn fetch_host_os() -> String { return "linux" }
+@cfg(target_os: "windows")
+fn fetch_host_os() -> String { return "windows" }
+// Resolve existing ancestors, including platform aliases such as /tmp on macOS,
+// without following a link at the cache entry itself. Missing suffixes stay lexical.
+fn fetch_cache_ancestor(path: String) -> String {
+    let real = unsafe { keel_path_realpath(path) }
+    if real != "" { return real }
+    return fetch_cache_root(path)
+}
+fn fetch_cache_root(path: String) -> String {
+    if path == "/" { return path }
+    let mut slash = path.len - 1; while slash > 0 && build_text_at(path, slash) != 47 { slash -= 1 }
+    let parent = fetch_cache_ancestor(if slash == 0 { "/" } else { build_text_slice(path, 0, slash) })
+    return (if parent == "/" { "" } else { parent }) ++ "/" ++ build_text_slice(path, slash + 1, path.len)
+}
+fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, host_os: String) -> Result[FetchState, String] {
     let local = env_or("KEEL_CACHE_DIR", ""); let explicit = env_or("KEEL_GLOBAL_CACHE_DIR", ""); let opt = env_or("KEEL_GLOBAL_CACHE", "")
     let global = explicit != "" || (local == "" && opt != "" && opt != "0" && opt != "false")
-    let cache = if global { if explicit != "" { explicit } else { env_or("HOME", "/tmp") ++ "/.cache/keel" } }
+    let cache = if global { build_cas_global_root("", host_os) }
         else if local != "" { local } else { ".keel-cache" }
-    return Ok(FetchState { root: root, cache: try fetch_join(root, cache), global: global, options: options, prior: prior,
+    return Ok(FetchState { root: root, cache: fetch_cache_root(try fetch_join(root, cache)), global: global, options: options, prior: prior,
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
@@ -536,6 +558,32 @@ fn fetch_cache_path(state: FetchState, dep: ManifestDependency, hash: String, re
     return dep.package ++ "-" ++ build_text_slice(revision, 0, 12)
 }
 struct FetchCheckout { root: String, revision: String, hash: String, }
+extern "c" fn chmod(path: String, mode: u32) -> i32
+@cfg(target_os: "macos")
+fn fetch_seal_file(path: String) -> bool { return unsafe { chmod(path, 292) } == 0 } // 0444
+@cfg(target_os: "linux")
+fn fetch_seal_file(path: String) -> bool { return unsafe { chmod(path, 292) } == 0 }
+@cfg(target_os: "windows")
+extern "c" fn GetFileAttributesA(path: String) -> u32
+@cfg(target_os: "windows")
+extern "c" fn SetFileAttributesA(path: String, attributes: u32) -> i32
+@cfg(target_os: "windows")
+fn fetch_seal_file(path: String) -> bool {
+    let attributes = unsafe { GetFileAttributesA(path) }
+    return attributes != 0xffffffff && unsafe { SetFileAttributesA(path, attributes | 1) } != 0
+}
+fn fetch_seal_package(root: String) -> Result[void, String] {
+    let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open package to seal") }; defer fs.destroy()
+    let mut slash = root.len - 1; while slash > 0 && build_text_at(root, slash) != 47 { slash -= 1 }
+    let parent = if slash == 0 { "/" } else { build_text_slice(root, 0, slash) }; let leaf = build_text_slice(root, slash + 1, root.len)
+    let handle = unsafe { keel_fs_os_open(parent) }
+    if handle == 0 { return Err("cannot enumerate package to seal") }; defer { unsafe { keel_fs_os_destroy(handle) } }
+    let files = Vec[String].new(); defer files.destroy(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
+    let mut i = 0
+    while i < files.len() {
+        if !fetch_seal_file(root ++ "/" ++ files.index_get(i)) { return Err("cannot seal package file: " ++ files.index_get(i)) }; i += 1
+    }; return Ok(void)
+}
 fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSource, url: String, pin: Option[FetchLockEntry]) -> Result[FetchCheckout, String] {
     match pin { Some(entry) => {
         if !fetch_commit_id(entry.git_revision) { return Err("invalid Git commit pin") }
@@ -580,11 +628,12 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
     let real = try fetch_real_package(checkout); let hash = try fetch_tree_digest(real, true)
     match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " ++ dep.package) } }, None => {} }
     let target = fetch_cache_path(state, dep, hash, head)
-    if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" ++ build_text_slice(hex, 0, 2)) catch |_| { return Err("cannot create package shard") } }
+    if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" ++ build_text_slice(hex, 0, 2)) catch |_| { return Err("cannot create package shard") }
+        try fetch_seal_package(real) }
     if unsafe { keel_fs_os_rename(handle, staging ++ "/checkout", target) } != 0 {
         let cached = try fetch_real_package(state.cache ++ "/" ++ target)
         if try fetch_tree_digest(cached, true) != hash { return Err("Git cache collision for " ++ dep.package) }
-    }
+    } else if state.global { try fetch_seal_package(state.cache ++ "/" ++ target) }
     return Ok(FetchCheckout { root: state.cache ++ "/" ++ target, revision: head, hash: hash })
 }
 extern "c" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
