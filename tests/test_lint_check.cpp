@@ -236,7 +236,7 @@ pub fn build_batch(items: i64) -> String {
     let mut text = ""
     let mut i = 0
     while i < items {
-        text = text ++ "x"
+        text = text + "x"
         i = i + 1
     }
     return text
@@ -248,6 +248,8 @@ void write_ack_project(const FixtureDirectory& fixture) {
     fixture.write("src/main.keel", kAckMain);
 }
 
+// Retain `++` here: test_lint_fix verifies the redundant_concat autofix,
+// whose Stage-1 matcher currently keys on the literal `++` token.
 constexpr std::string_view kLintMain = R"(package lintdemo.main
 
 import std.math
@@ -636,7 +638,7 @@ void test_finding_ids_and_inline_allow(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"x\"\n"
+        "        text = text + \"x\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -660,7 +662,7 @@ void test_finding_ids_and_inline_allow(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"x\"\n"
+        "        text = text + \"x\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -685,7 +687,7 @@ void test_finding_ids_and_inline_allow(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"x\"\n"
+        "        text = text + \"x\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -765,7 +767,7 @@ void test_baseline_ack_workflow(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"x\"\n"
+        "        text = text + \"x\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -775,7 +777,7 @@ void test_baseline_ack_workflow(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"y\"\n"
+        "        text = text + \"y\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -833,7 +835,7 @@ pub fn build_batch(items: i64) -> String {
     let mut text = ""
     let mut i = 0
     while i < items {
-        text = text ++ "x"
+        text = text + "x"
         i = i + 1
     }
     return text
@@ -905,7 +907,7 @@ void test_lint_does_not_mutate_source(const std::string& compiler) {
         "    let mut text = \"\"\n"
         "    let mut i = 0\n"
         "    while i < items {\n"
-        "        text = text ++ \"x\"\n"
+        "        text = text + \"x\"\n"
         "        i = i + 1\n"
         "    }\n"
         "    return text\n"
@@ -1051,7 +1053,7 @@ struct BigPayload {
 }
 
 pub fn compute(input: BigPayload) -> i64 {
-    let slot = context.get(REQUEST) orelse 0
+    let slot = context.get(REQUEST) ?? 0
     let arena = ArenaMgr.create(4096)
     defer arena.destroy()
     with (mem: arena) {
@@ -1061,7 +1063,8 @@ pub fn compute(input: BigPayload) -> i64 {
     return helper(input)
 }
 
-@pure fn helper(payload: BigPayload) -> i64 {
+@pure
+fn helper(payload: BigPayload) -> i64 {
     return payload.a
 }
 
@@ -1533,15 +1536,16 @@ void test_memory_sanitizer_cli(const std::string& compiler) {
 import std.os
 
 fn main() -> i64 {
-    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")
+    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")
     let arguments = args()
     assert_eq(arguments.len(), 2)
     assert_eq(arguments[1], "--sanitize=mem")
     return 0
 }
 
-test "memory sanitizer flag reaches tests" {
-    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")
+@test("memory sanitizer flag reaches tests")
+fn memory_sanitizer_flag_reaches_tests() -> void {
+    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")
 }
 )");
     const auto run = keel::driver::detail::run_process(
@@ -1655,6 +1659,8 @@ void test_bmeta_body_cutoff(const std::string& compiler, const std::string& seed
         "pub fn process(n: i64) -> i64 { print_i64(n); return n }\n");
     require(run(compiler) == header && (seed.empty() || run(seed) == header),
             "private helpers, dyn instantiations, and body effects must leave metadata byte-identical");
+    // Retain the inline annotation: this fixture verifies serializing legacy
+    // annotation placement, not migration of an ordinary fixture.
     fixture.write("api.keel", contracts +
         "pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
         "@no_suspend @inline(.always) pub fn process(n: i64) -> i64 { return n }\n");
