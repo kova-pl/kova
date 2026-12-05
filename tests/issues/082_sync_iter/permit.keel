@@ -8,12 +8,13 @@ struct Item {
 }
 
 fn publish(channel: ChannelOf[Item], sequence: i64) {
-    using let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+    using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
     cancel_current()
     permit.send(Item { sequence: sequence, checksum: sequence * 7 })
 }
 
-test "seeded cancellation fuzz" {
+@test("seeded cancellation fuzz")
+fn seeded_cancellation_fuzz() -> void {
     let sim = SimUniverse.create(82, 0)
     defer sim.destroy()
     let channel = ChannelOf[Item].create(1)
@@ -29,23 +30,23 @@ test "seeded cancellation fuzz" {
                 cancel_current()
                 assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
             } else if decision == 1 {
-                using let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+                using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
                 cancel_current()
             } else if decision == 2 {
-                let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+                let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
                 permit.abort()
             } else {
                 publish(channel, number)
             }
-        }) catch |_| { assert_msg(false, "spawn failed"); return }
+        }) catch { assert_msg(false, "spawn failed"); return }
         assert(manager.join(0))
         if decision == 3 {
-            let value = channel.try_recv() orelse { assert_msg(false, "committed item lost"); return }
+            let Some(value) = channel.try_recv() else { assert_msg(false, "committed item lost"); return }
             assert_eq(value.sequence, number)
             assert_eq(value.checksum, number * 7)
         }
         assert(match channel.try_recv() { None => true, Some(_) => false })
-        let credit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch |_| {
+        let credit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch {
             assert_msg(false, "send credit leaked"); return
         }
         credit.abort()
@@ -53,37 +54,39 @@ test "seeded cancellation fuzz" {
     }
 }
 
-test "permit deadline and close" {
+@test("permit deadline and close")
+fn permit_deadline_and_close() -> void {
     let channel = ChannelOf[Item].create(2)
     defer channel.destroy()
-    using let first = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
-    let second = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+    using let first = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let second = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
     assert(match channel.reserve_deadline(monotonic_now_ns() + 1000000) {
         Err(SyncErr.TimedOut) => true,
         _ => false,
     })
     second.abort()
-    channel.send(Item { sequence: 1, checksum: 7 }) catch |_| { assert_msg(false, "send failed"); return }
+    channel.send(Item { sequence: 1, checksum: 7 }) catch { assert_msg(false, "send failed"); return }
     channel.close()
     assert(match channel.reserve() { Err(SyncErr.Closed) => true, _ => false })
     first.send(Item { sequence: 2, checksum: 14 })
-    assert_eq((channel.recv() catch |_| { assert_msg(false, "recv failed"); return }).sequence, 1)
-    assert_eq((channel.recv() catch |_| { assert_msg(false, "recv failed"); return }).sequence, 2)
+    assert_eq((channel.recv() catch { assert_msg(false, "recv failed"); return }).sequence, 1)
+    assert_eq((channel.recv() catch { assert_msg(false, "recv failed"); return }).sequence, 2)
     assert(match channel.recv() { Err(SyncErr.Closed) => true, _ => false })
 }
 
-test "rendezvous permit" {
+@test("rendezvous permit")
+fn rendezvous_permit() -> void {
     let channel = ChannelOf[i64].create(0)
     defer channel.destroy()
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     manager.spawn(move || {
-        let permit = channel.reserve() catch |_| { assert_msg(false, "reserve failed"); return }
+        let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
         permit.send(42)
-    }) catch |_| { assert_msg(false, "spawn failed"); return }
+    }) catch { assert_msg(false, "spawn failed"); return }
     manager.spawn(move || {
-        assert_eq(channel.recv() catch |_| { assert_msg(false, "recv failed"); return }, 42)
-    }) catch |_| { assert_msg(false, "spawn failed"); return }
+        assert_eq(channel.recv() catch { assert_msg(false, "recv failed"); return }, 42)
+    }) catch { assert_msg(false, "spawn failed"); return }
     assert(manager.join(monotonic_now_ns() + 1000000000))
 }
 
@@ -100,36 +103,39 @@ fn check_reserved_rendezvous(commit: bool) {
     defer manager.destroy()
 
     manager.spawn(move || {
-        let first = channel.recv() catch |_| { assert(false); return }
+        let first = channel.recv() catch { assert(false); return }
         assert_eq(first, if commit { 42 } else { 7 })
-        if commit { assert_eq(channel.recv() catch |_| { assert(false); return }, 7) }
-    }) catch |_| { assert(false); return }
+        if commit { assert_eq(channel.recv() catch { assert(false); return }, 7) }
+    }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch |_| { assert(false); return }
-        admitted.send(1) catch |_| { assert(false); return }
-        let _ = attempted.recv() catch |_| { assert(false); return }
+        using let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { assert(false); return }
+        let _ = attempted.recv() catch { assert(false); return }
         assert(match completed.try_recv() { None => true, Some(_) => false })
         if commit { permit.send(42) } else { permit.abort() }
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     manager.spawn(move || {
-        let _ = admitted.recv() catch |_| { assert(false); return }
-        attempted.send(1) catch |_| { assert(false); return }
-        channel.send(7) catch |_| { assert(false); return }
-        completed.send(1) catch |_| { assert(false) }
-    }) catch |_| { assert(false); return }
+        let _ = admitted.recv() catch { assert(false); return }
+        attempted.send(1) catch { assert(false); return }
+        channel.send(7) catch { assert(false); return }
+        completed.send(1) catch { assert(false) }
+    }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 1000000000))
-    assert_eq(completed.try_recv() orelse -1, 1)
+    assert_eq(completed.try_recv() ?? -1, 1)
 }
 
-test "rendezvous permit keeps an ordinary sender from taking its receiver" {
+@test("rendezvous permit keeps an ordinary sender from taking its receiver")
+fn rendezvous_permit_keeps_an_ordinary_sender_from_taking_its_receiver() -> void {
     check_reserved_rendezvous(true)
 }
 
-test "aborting a rendezvous permit wakes the ordinary sender and receiver" {
+@test("aborting a rendezvous permit wakes the ordinary sender and receiver")
+fn aborting_a_rendezvous_permit_wakes_the_ordinary_sender_and_receiver() -> void {
     check_reserved_rendezvous(false)
 }
 
-test "an ordinary send can match a different receiver while a permit is held" {
+@test("an ordinary send can match a different receiver while a permit is held")
+fn an_ordinary_send_can_match_a_different_receiver_while_a_permit_is_held() -> void {
     let channel = ChannelOf[i64].create(0)
     defer channel.destroy()
     let admitted = Channel.create(1)
@@ -140,29 +146,30 @@ test "an ordinary send can match a different receiver while a permit is held" {
     defer manager.destroy()
 
     manager.spawn(move || {
-        assert_eq(channel.recv() catch |_| { assert(false); return }, 42)
-    }) catch |_| { assert(false); return }
+        assert_eq(channel.recv() catch { assert(false); return }, 42)
+    }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch |_| { assert(false); return }
-        admitted.send(1) catch |_| { assert(false); return }
-        let _ = paired.recv() catch |_| { assert(false); return }
+        using let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { assert(false); return }
+        let _ = paired.recv() catch { assert(false); return }
         permit.send(42)
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     manager.spawn(move || {
-        let _ = admitted.recv() catch |_| { assert(false); return }
-        assert_eq(channel.recv() catch |_| { assert(false); return }, 7)
-        paired.send(1) catch |_| { assert(false) }
-    }) catch |_| { assert(false); return }
+        let _ = admitted.recv() catch { assert(false); return }
+        assert_eq(channel.recv() catch { assert(false); return }, 7)
+        paired.send(1) catch { assert(false) }
+    }) catch { assert(false); return }
     manager.spawn(move || {
-        channel.send(7) catch |_| { assert(false) }
-    }) catch |_| { assert(false); return }
+        channel.send(7) catch { assert(false) }
+    }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 1000000000))
 }
 
-test "cancellation removes a queued reservation" {
+@test("cancellation removes a queued reservation")
+fn cancellation_removes_a_queued_reservation() -> void {
     let channel = ChannelOf[i64].create(1)
     defer channel.destroy()
-    channel.send(41) catch |_| { assert_msg(false, "send failed"); return }
+    channel.send(41) catch { assert_msg(false, "send failed"); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     let children = TaskScope.create(manager, 0)
@@ -170,16 +177,16 @@ test "cancellation removes a queued reservation" {
 
     children.spawn(move || {
         assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
-    }) catch |_| { assert_msg(false, "spawn failed"); return }
-    manager.spawn(move || { children.cancel() }) catch |_| { assert_msg(false, "spawn failed"); return }
+    }) catch { assert_msg(false, "spawn failed"); return }
+    manager.spawn(move || { children.cancel() }) catch { assert_msg(false, "spawn failed"); return }
     assert(manager.join(monotonic_now_ns() + 1000000000))
-    assert_eq(channel.try_recv() orelse -1, 41)
-    let permit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch |_| {
+    assert_eq(channel.try_recv() ?? -1, 41)
+    let permit = channel.reserve_deadline(monotonic_now_ns() + 100000000) catch {
         assert_msg(false, "send credit leaked")
         return
     }
     permit.send(42)
-    assert_eq(channel.try_recv() orelse -1, 42)
+    assert_eq(channel.try_recv() ?? -1, 42)
 }
 
 @align(64)
@@ -187,11 +194,12 @@ struct AlignedItem {
     value: i64,
 }
 
-test "permit supports over-aligned payloads" {
+@test("permit supports over-aligned payloads")
+fn permit_supports_over_aligned_payloads() -> void {
     let channel = ChannelOf[AlignedItem].create(1)
     defer channel.destroy()
-    let permit = channel.reserve() catch |_| { assert(false); return }
+    let permit = channel.reserve() catch { assert(false); return }
     permit.send(AlignedItem { value: 42 })
-    let item = channel.recv() catch |_| { assert(false); return }
+    let item = channel.recv() catch { assert(false); return }
     assert_eq(item.value, 42)
 }

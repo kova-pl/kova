@@ -12,16 +12,16 @@ fn arbitrate() -> Result[void, SyncErr] {
     try ch1.send(11)
     try ch2.send(22)
     let received = select {
-        recv(ch1) => |v| { v catch |_| { -1 } },
-        recv(ch2) => |v| { v catch |_| { -2 } },
+        v = recv(ch1) => { v catch { -1 } },
+        v = recv(ch2) => { v catch { -2 } },
         send(output, 33) => 3,
         tick(0) => 4,
         canceled => 5,
     }
     assert(received == 11 || received == 22 || received == 3 || received == 4)
-    assert_eq(ch1.try_recv() orelse -1, if received == 11 { -1 } else { 11 })
-    assert_eq(ch2.try_recv() orelse -1, if received == 22 { -1 } else { 22 })
-    assert_eq(output.try_recv() orelse -1, if received == 3 { 33 } else { -1 })
+    assert_eq(ch1.try_recv() ?? -1, if received == 11 { -1 } else { 11 })
+    assert_eq(ch2.try_recv() ?? -1, if received == 22 { -1 } else { 22 })
+    assert_eq(output.try_recv() ?? -1, if received == 3 { 33 } else { -1 })
 
     let sent = select {
         send(output, 44) => 1,
@@ -29,13 +29,13 @@ fn arbitrate() -> Result[void, SyncErr] {
         tick(0) => 3,
     }
     assert(sent == 1 || sent == 2 || sent == 3)
-    assert_eq(output.try_recv() orelse -1, if sent == 1 { 44 } else { -1 })
-    assert_eq(ch2.try_recv() orelse -1, if sent == 2 { 55 } else { -1 })
+    assert_eq(output.try_recv() ?? -1, if sent == 1 { 44 } else { -1 })
+    assert_eq(ch2.try_recv() ?? -1, if sent == 2 { 55 } else { -1 })
     println("select: only the winning ready arm transfers")
 
     ch1.close()
     let closed = select {
-        recv(ch1) => |v| {
+        v = recv(ch1) => {
             match v { Err(SyncErr.Closed) => 1, _ => 0 }
         },
         tick(5000) => 2,
@@ -44,31 +44,31 @@ fn arbitrate() -> Result[void, SyncErr] {
 
     let start = monotonic_now_ns()
     let timed = select {
-        recv(ch2) => |_| 1,
+        recv(ch2) => 1,
         tick(2) => 2,
         tick(2) => 3,
         canceled => 4,
     }
     assert(timed == 2 || timed == 3)
     assert_eq(if monotonic_now_ns() - start >= 2000000 { 1 } else { 0 }, 1)
-    assert_eq(ch2.try_recv() orelse -1, -1)
+    assert_eq(ch2.try_recv() ?? -1, -1)
     println("select: closed receive and timer both dispatch")
     return Ok(void)
 }
 
 fn cancellation(arg: i64) -> Result[void, SyncErr] {
-    let ready = Channel.from_task_arg(arg) orelse { return Err(SyncErr.Other) }
+    let Some(ready) = Channel.from_task_arg(arg) else { return Err(SyncErr.Other) }
     let empty = Channel.create(1)
     defer empty.destroy()
     try ready.send(1)
     let picked = select {
-        recv(empty) => |_| 1,
+        recv(empty) => 1,
         canceled => 2,
         canceled => 3,
         tick(5000) => 4,
     }
     assert(picked == 2 || picked == 3)
-    assert_eq(empty.try_recv() orelse -1, -1)
+    assert_eq(empty.try_recv() ?? -1, -1)
     println("select: scope cancellation dispatches a canceled arm")
     return Ok(void)
 }
@@ -76,9 +76,9 @@ fn cancellation(arg: i64) -> Result[void, SyncErr] {
 fn keel_vthread_entry(entry: i64, arg: i64) {
     assert_eq(if worker_index() >= 0 { 1 } else { 0 }, 1)
     if entry == 1 {
-        arbitrate() catch |_| { assert_eq(0, 1) }
+        arbitrate() catch { assert_eq(0, 1) }
     } else {
-        cancellation(arg) catch |_| { assert_eq(0, 1) }
+        cancellation(arg) catch { assert_eq(0, 1) }
     }
 }
 
@@ -88,13 +88,13 @@ fn main() {
     let mgr = TaskMgr.isolated(1, 2)
     defer mgr.destroy()
 
-    mgr.spawn(1, 0) catch |_| { assert_eq(0, 1) }
+    mgr.spawn(1, 0) catch { assert_eq(0, 1) }
     assert_eq(if mgr.join(monotonic_now_ns() + 5000000000) { 1 } else { 0 }, 1)
 
     let scope = TaskScope.create(mgr, monotonic_now_ns() + 5000000000)
     defer scope.destroy()
-    scope.spawn(2, ready.task_arg()) catch |_| { assert_eq(0, 1) }
-    assert_eq(ready.recv() catch |_| { -1 }, 1)
+    scope.spawn(2, ready.task_arg()) catch { assert_eq(0, 1) }
+    assert_eq(ready.recv() catch { -1 }, 1)
     scope.cancel()
     assert_eq(scope.join(), -1)
     assert_eq(if mgr.join(monotonic_now_ns() + 5000000000) { 1 } else { 0 }, 1)

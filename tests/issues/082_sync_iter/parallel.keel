@@ -5,13 +5,14 @@ import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.sync.{Channel, SyncErr}
 import std.task.{SpawnErr, TaskMgr, __scope_workers, cancel_current, with_cancel_shield}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
 
 fn options() -> ParOptions {
     return ParOptions { workers: 4, chunk_size: 3, scratch_bytes: 65536 }
 }
 
-test "parallel chunks mutate disjoint slices and release scratch" {
+@test("parallel chunks mutate disjoint slices and release scratch")
+fn parallel_chunks_mutate_disjoint_slices_and_release_scratch() -> void {
     let values: []mut i64 = [1, 2, 3, 4, 5, 6, 7, 8]
     par_for_each_chunk[i64](values, options(), |chunk| {
         let temporary = Vec[i64].with_capacity(chunk.len)
@@ -19,12 +20,13 @@ test "parallel chunks mutate disjoint slices and release scratch" {
             temporary.push(chunk[index] * 2)
             chunk[index] = temporary.index_get(index)
         }
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     for index in 0..values.len { assert_eq(values[index], (index + 1) * 2) }
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
-test "parallel chunks report cancellation before all chunks run" {
+@test("parallel chunks report cancellation before all chunks run")
+fn parallel_chunks_report_cancellation_before_all_chunks_run() -> void {
     let items: []mut i64 = [1, 2, 3]
     let settings = ParOptions { workers: 1, chunk_size: 1, scratch_bytes: 65536 }
     let result = par_for_each_chunk[i64](items, settings, |chunk| {
@@ -38,7 +40,8 @@ test "parallel chunks report cancellation before all chunks run" {
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
-test "partial worker admission cancels a worker waiting for its peer" {
+@test("partial worker admission cancels a worker waiting for its peer")
+fn partial_worker_admission_cancels_a_worker_waiting_for_its_peer() -> void {
     let manager = TaskMgr.isolated(1, 1)
     defer manager.destroy()
     let peer = Channel.create(0)
@@ -47,41 +50,43 @@ test "partial worker admission cancels a worker waiting for its peer" {
     defer observed.destroy()
     let result = __scope_workers(manager, 2, |_| {
         assert(select biased {
-            recv(peer) => |received| {
+            received = recv(peer) => {
                 match received { Err(SyncErr.Canceled) => true, _ => false }
             },
             canceled => true,
             tick(1000) => false,
         })
-        with_cancel_shield[void](1000, || { observed.send(1) catch |_| { assert(false) } })
+        with_cancel_shield[void](1000, || { observed.send(1) catch { assert(false) } })
     })
     assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
-    assert_eq(observed.try_recv() orelse -1, 1)
+    assert_eq(observed.try_recv() ?? -1, 1)
 }
 
-test "parallel writes evacuate strings into the caller arena" {
+@test("parallel writes evacuate strings into the caller arena")
+fn parallel_writes_evacuate_strings_into_the_caller_arena() -> void {
     let destination = ArenaMgr.create(65536)
     defer destination.destroy()
     let source: []i64 = [1, 2, 3, 4, 5]
     let output: []mut String = ["", "", "", "", ""]
     with (mem: destination) {
         par_map_into[i64, String](source, output, options(), |value| {
-            return "mapped value with arena backing: " ++ fmt_i64(value)
-        }) catch |_| { assert(false); return }
+            return "mapped value with arena backing: " + fmt_i64(value)
+        }) catch { assert(false); return }
         par_for_each_chunk[String](output, options(), |chunk| {
             for index in 0..chunk.len {
-                chunk[index] = chunk[index] ++ "!"
+                chunk[index] = chunk[index] + "!"
             }
-        }) catch |_| { assert(false); return }
+        }) catch { assert(false); return }
     }
     assert(destination.used() > 0)
     for index in 0..source.len {
-        assert(output[index] == ("mapped value with arena backing: " ++ fmt_i64(source[index]) ++ "!"))
+        assert(output[index] == ("mapped value with arena backing: " + fmt_i64(source[index]) + "!"))
     }
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
-test "parallel map checks lengths and aliasing" {
+@test("parallel map checks lengths and aliasing")
+fn parallel_map_checks_lengths_and_aliasing() -> void {
     let slice: []mut i64 = [1, 2, 3, 4]
     let slot = __alloc_state(sizeof[[]i64]())
     assert(slot != 0)
@@ -103,7 +108,8 @@ test "parallel map checks lengths and aliasing" {
 }
 
 
-test "two chunks can rendezvous before the lexical join" {
+@test("two chunks can rendezvous before the lexical join")
+fn two_chunks_can_rendezvous_before_the_lexical_join() -> void {
     let jobs: []mut i64 = [1, 2]
     let handshake = Channel.create(0)
     defer handshake.destroy()
@@ -118,18 +124,19 @@ test "two chunks can rendezvous before the lexical join" {
             chunk[0] = 42
         } else {
             chunk[0] = select biased {
-                recv(handshake) => |value| { value catch |_| { -1 } },
+                value = recv(handshake) => { value catch { -1 } },
                 tick(1000) => -1,
             }
         }
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     assert_eq(jobs[0], 42)
     assert_eq(jobs[1], 7)
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
 
-test "parallel map borrows a coroutine stack slice until join" {
+@test("parallel map borrows a coroutine stack slice until join")
+fn parallel_map_borrows_a_coroutine_stack_slice_until_join() -> void {
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     let proceed = Channel.create(0)
@@ -139,14 +146,14 @@ test "parallel map borrows a coroutine stack slice until join" {
         let output: []mut i64 = [0, 0, 0, 0]
         par_map_into[i64, i64](input[..], output, options(), |value| {
             let ready = select biased {
-                recv(proceed) => |result| { result catch |_| { -1 } },
+                result = recv(proceed) => { result catch { -1 } },
                 tick(1000) => -1,
             }
             assert_eq(ready, 2)
             return value * 2
-        }) catch |_| { assert(false); return }
+        }) catch { assert(false); return }
         for index in 0..output.len { assert_eq(output[index], (index + 1) * 2) }
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     manager.spawn(move || {
         for _ in 0..4 {
             assert(select biased {
@@ -154,6 +161,6 @@ test "parallel map borrows a coroutine stack slice until join" {
                 tick(1000) => false,
             })
         }
-    }) catch |_| { assert(false); return }
+    }) catch { assert(false); return }
     assert(manager.join(0))
 }
