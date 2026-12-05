@@ -1189,6 +1189,10 @@ static void append_torn_audit_tail(const char *path) {
 static bool lower_audit_limit_after_query;
 static rlim_t lowered_audit_limit;
 
+static void audit_file_limit_handler(int signo) {
+    (void)signo;
+}
+
 /* The runtime is linked statically. Return the old limit to its precheck
  * while making the following file operation see the new limit. */
 int getrlimit(int resource, struct rlimit *limit) {
@@ -1198,6 +1202,9 @@ int getrlimit(int resource, struct rlimit *limit) {
     memcpy(&system_getrlimit, &symbol, sizeof(system_getrlimit));
     const int result = system_getrlimit(resource, limit);
     if (result == 0 && resource == RLIMIT_FSIZE && lower_audit_limit_after_query) {
+        int cancel_state;
+        CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) == 0);
+        CHECK(cancel_state == PTHREAD_CANCEL_DISABLE);
         lower_audit_limit_after_query = false;
         struct rlimit lowered = *limit;
         lowered.rlim_cur = lowered_audit_limit;
@@ -1216,8 +1223,9 @@ typedef struct {
 static void *reject_limited_audit_append(void *context) {
     const audit_append_test_t *test = context;
     CHECK(!keel_obs_audit_append(test->path, test->record, test->length));
-    struct sigaction action;
-    CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+    int cancel_state;
+    CHECK(pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &cancel_state) == 0);
+    CHECK(cancel_state == PTHREAD_CANCEL_ENABLE);
     sigset_t mask;
     CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
     CHECK(sigismember(&mask, SIGXFSZ) == 0);
@@ -1251,12 +1259,14 @@ static void audit_append_repair(void) {
         rlim_t limit;
         bool torn_tail;
         rlim_t lower_to;
+        bool custom_handler;
     } cases[] = {
-        {boundary, true, 0},
-        {boundary + 3, true, 0},
+        {boundary, true, 0, false},
+        {boundary + 3, true, 0, false},
 #ifdef __APPLE__
-        {boundary + 3, false, boundary},     /* Reject the append after precheck. */
-        {boundary + 3, true, boundary - 1},  /* Reject tail repair after precheck. */
+        {boundary + 3, false, boundary, false},     /* Reject the append after precheck. */
+        {boundary + 3, true, boundary - 1, false},  /* Reject tail repair after precheck. */
+        {boundary + 3, false, boundary, true},      /* Preserve the host's handler. */
 #endif
     };
     for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
@@ -1271,6 +1281,12 @@ static void audit_append_repair(void) {
             CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
             limit.rlim_cur = cases[i].limit;
             struct sigaction action = {.sa_handler = SIG_DFL};
+            void (*expected_handler)(int) = SIG_DFL;
+#ifdef __APPLE__
+            if (cases[i].custom_handler)
+                action.sa_handler = audit_file_limit_handler;
+            expected_handler = cases[i].custom_handler ? audit_file_limit_handler : SIG_IGN;
+#endif
             sigset_t file_size_signal;
             CHECK(sigemptyset(&action.sa_mask) == 0);
             CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
@@ -1289,6 +1305,8 @@ static void audit_append_repair(void) {
             } else
 #endif
                 reject_limited_audit_append(&test);
+            CHECK(sigaction(SIGXFSZ, NULL, &action) == 0);
+            CHECK(action.sa_handler == expected_handler);
             _exit(0);
         }
         int status;
@@ -1358,7 +1376,7 @@ int main(void) {
         {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
 #endif
 #ifndef _WIN32
-        {"audit append repairs tails and handles file limits with default SIGXFSZ", audit_append_repair},
+        {"audit append repairs tails and honors the SIGXFSZ policy", audit_append_repair},
         {"SIGINT and SIGTERM set the sticky stop flag", stop_signals_set_sticky_flag},
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},

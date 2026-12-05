@@ -1038,38 +1038,33 @@ static bool audit_file_size_allowed(uintmax_t size) {
            (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
 }
 
-/* Only the size-changing syscall needs signal protection. Keep it in place
- * through the syscall even if the appending thread is being cancelled. */
 static ssize_t audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
-    int cancel_state;
-    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
-        return -1;
-
-    ssize_t result = -1;
 #if defined(__linux__)
     sigset_t file_size_signal, previous_mask, pending;
     if (sigemptyset(&file_size_signal) < 0 || sigaddset(&file_size_signal, SIGXFSZ) < 0 ||
         pthread_sigmask(SIG_BLOCK, &file_size_signal, &previous_mask) != 0)
-        goto finish;
+        return -1;
     if (sigpending(&pending) < 0) {
         pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-        goto finish;
+        return -1;
     }
 #else
-    /* Darwin delivers SIGXFSZ to the process, where any eligible thread can
-     * receive it. Serialize temporary changes to the process disposition. */
+    /* Darwin can deliver SIGXFSZ to any eligible thread. Change the default
+     * disposition once and leave application-installed handlers in charge. */
     static pthread_mutex_t disposition_lock = PTHREAD_MUTEX_INITIALIZER;
     struct sigaction ignore = {.sa_handler = SIG_IGN};
-    struct sigaction previous_action;
+    struct sigaction current;
     if (sigemptyset(&ignore.sa_mask) < 0 || pthread_mutex_lock(&disposition_lock) != 0)
-        goto finish;
-    if (sigaction(SIGXFSZ, &ignore, &previous_action) < 0) {
-        pthread_mutex_unlock(&disposition_lock);
-        goto finish;
-    }
+        return -1;
+    const bool ready = sigaction(SIGXFSZ, NULL, &current) == 0 &&
+        ((current.sa_flags & SA_SIGINFO) || current.sa_handler != SIG_DFL ||
+         sigaction(SIGXFSZ, &ignore, NULL) == 0);
+    pthread_mutex_unlock(&disposition_lock);
+    if (!ready)
+        return -1;
 #endif
 
-    result = record ? write(fd, record, length) : ftruncate(fd, boundary);
+    const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
 #if defined(__linux__)
     /* A limit failure can queue SIGXFSZ on this thread. Preserve a signal
      * that was already pending and only drain a newly generated one. */
@@ -1078,13 +1073,7 @@ static ssize_t audit_change_size(int fd, const char *record, size_t length, off_
         while (sigtimedwait(&file_size_signal, NULL, &immediate) < 0 && errno == EINTR) {}
     }
     pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-#else
-    sigaction(SIGXFSZ, &previous_action, NULL);
-    pthread_mutex_unlock(&disposition_lock);
 #endif
-
-finish:
-    pthread_setcancelstate(cancel_state, NULL);
     return result;
 }
 
@@ -1118,12 +1107,20 @@ bool keel_obs_audit_append(const char *path, const char *record, size_t length) 
     if (!path || !path[0] || !record || !length || length > (size_t)SSIZE_MAX ||
         record[length - 1] != '\n' || memchr(record, '\n', length - 1))
         return false;
+
+    /* Finish the append or rollback and release the file lock before cancellation. */
+    int cancel_state;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
+        return false;
     const int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
                         0600);
-    if (fd < 0)
-        return false;
-    const bool written = audit_append_locked(fd, record, length);
-    return close(fd) == 0 && written;
+    bool written = false;
+    if (fd >= 0) {
+        written = audit_append_locked(fd, record, length);
+        written = close(fd) == 0 && written;
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    return written;
 }
 
 static volatile sig_atomic_t obs_stop_requested;
