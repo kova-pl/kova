@@ -342,7 +342,7 @@ def render_vectors(tables: Unicode16Tables) -> str:
         for code_point in (first, (first + last) // 2, last):
             expected = tuple(values)
             add(
-                f'    let scx_{code_point:X} = script_extensions({code_point}) orelse {{'
+                f'    let Some(scx_{code_point:X}) = script_extensions({code_point}) else {{'
             )
             add(f'        assert_msg(false, "missing scx U+{code_point:04X}")')
             add("        return 71")
@@ -356,8 +356,8 @@ def render_vectors(tables: Unicode16Tables) -> str:
     for code_point in (0, 0x41, 0x30FC, 0xD800, 0x10FFFF):
         expected = tables.script_extensions(code_point)
         add(
-            f"    let scx_default_{code_point:X} = "
-            f"script_extensions({code_point}) orelse {{"
+            f"    let Some(scx_default_{code_point:X}) = "
+            f"script_extensions({code_point}) else {{"
         )
         add(f'        assert_msg(false, "missing default scx U+{code_point:04X}")')
         add("        return 72")
