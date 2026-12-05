@@ -1,0 +1,114 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-C202-CORO-CGU",
+  "experiment_revision": 1,
+  "issue_id": "KOV-734",
+  "design_doc_ref": "https://linear.app/jihuayu/document/编译突破-phase-2主线四大结构瓶颈清零与四大全场景编译前沿总体设计-18a796395f31",
+  "phase": "pilot",
+  "question": "在启用无栈协程与隐式 context 的真实后端工程中，用签名级 FnAsyncCtxSummary32（Tarjan SCC 挂起传播 + ContextSlot 槽位契约）解锁并行分片与 CGU 缓存（C），相比现状 `!stackless_enabled` 全模块单线程回退（A）及全文扫描保守重编（B），能降低多少增量与冷编耗时？",
+  "falsifiable_hypothesis": "C_sig_may_suspend_ctx_contract_cgu 准确对互递归协程 SCC 染色并拦截跨函数 ContextSlot 类型冲突；128 协程单函数修改命中 15/16 CGU 缓存，增量构建耗时相对 A 下降 >= 55%。",
+  "default_candidate": {
+    "id": "A_monolithic_stackless_fallback",
+    "summary": "现状 llvm_backend.cpp:9368 开启 stackless 后关闭 CGU 分片与缓存，退回单体编译"
+  },
+  "alternatives": [
+    {
+      "id": "B_full_body_ctx_scan_uncached_cgu",
+      "summary": "全模块扫描 ctx_get/WITH_CTX 文本并保守重编调用链分片"
+    },
+    {
+      "id": "C_sig_may_suspend_ctx_contract_cgu",
+      "summary": "签名级 Tarjan SCC may_suspend 染色与 ContextSlot 契约解锁 16-CGU 并行与 15/16 增量缓存命中"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_monolithic_stackless_fallback, B_full_body_ctx_scan_uncached_cgu, C_sig_may_suspend_ctx_contract_cgu}",
+    "workload_id in {C2-02-coro-128fn-single-edit, C2-02-coro-128fn-cold-sharded}"
+  ],
+  "controlled_variables": [
+    "Real clang-22 -O0 -g compilation + ld.gold linking on identical 16-CGU 128-coroutine state-machine workload"
+  ],
+  "prototype_scope": "Production C++23 header include/keel/compile_v2/coro_ctx_cgu_contract.hpp + 128-coroutine clang-22 CGU driver under research/c2_02_coro_ctx_cgu_unlock/.",
+  "explicit_exclusions": [
+    "Indirect C FFI callbacks with unknown suspension remain conservatively routed per I-4 FFI rules."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "tarjan_scc_may_suspend",
+    "context_slot_schema_guard",
+    "stackless_cgu_sharding"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 8,
+    "common_supported_cases": 8,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-04"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.8",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "cold_process_warm_artifacts",
+    "cold_artifacts"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 192,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end real clang-22 + ld.gold build completion wall_ms",
+    "os_write_bytes": "Total new .o and executable bytes written"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205202,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "Mutual recursion cycle (10 -> 27 -> 43 -> 10 -> io_wait) accurately receives kMaySuspend across all 3 functions",
+    "Cross-module ContextSlot type mismatch is deterministically rejected",
+    "15/16 cached CGU incremental executable produces bit-identical runtime output to monolithic clean build"
+  ],
+  "preregistered_thresholds": {
+    "coro_inc_wall_improvement_min_pct": 55.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_CLANG_FAIL",
+      "description": "Missing clang-22 or ld.gold"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt C (FnAsyncCtxSummary32 SCC propagation + ContextSlot contract) to enable shardable CGUs when stackless_enabled=true"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-C202-CORO-CGU/"
+}
