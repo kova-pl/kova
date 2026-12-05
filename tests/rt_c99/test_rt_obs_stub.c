@@ -13,6 +13,7 @@
 #include <string.h>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <mach/mach.h>
 #endif
 
@@ -22,13 +23,19 @@
 #endif
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -806,7 +813,7 @@ static void expired_lease_reclaimed_by_health(void) {
 #ifndef _WIN32
 typedef struct {
     char directory[32];
-    char path[64];
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
     keel_obs_stub_t *stub;
     int listener;
 } test_socket_t;
@@ -993,6 +1000,638 @@ static void socket_peer_policy_and_cooldown(void) {
     CHECK(close(fd) == 0);
     destroy_test_socket(&denied);
 }
+
+static TEST_THREAD_ENTRY serve_stub_in_thread(void *context) {
+    CHECK(serve(context) == 0);
+    return NULL;
+}
+
+static void uds_client_round_trip_and_paths(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = init_test_socket(&cfg);
+    const int dir = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0);
+    keel_obs_uds_identity_t identity;
+    CHECK(keel_obs_uds_identify(dir, "control.sock", &identity));
+
+    request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    keel_obs_wire_hdr_t hdr = make_header(&req);
+    unsigned char tx[sizeof(hdr) + 1];
+    unsigned char rx[sizeof(hdr) + sizeof(keel_obs_manifest_t) + 1];
+    memcpy(tx + 1, &hdr, sizeof(hdr));
+    const test_thread_t thread = start_thread(serve_stub_in_thread, &server);
+    CHECK(keel_obs_uds_exchange(dir, "control.sock", &identity, 2000,
+                                tx + 1, sizeof(hdr), rx + 1, sizeof(rx) - 1) == sizeof(rx) - 1);
+    join_thread(thread);
+    keel_obs_wire_hdr_t reply;
+    memcpy(&reply, rx + 1, sizeof(reply));
+    CHECK(reply.status == KEEL_OBS_OK && reply.payload_len == sizeof(keel_obs_manifest_t));
+    const unsigned char *manifest = rx + 1 + sizeof(reply);
+    CHECK(memcmp(manifest + offsetof(keel_obs_manifest_t, build_id),
+                 cfg.auth.build_id, sizeof(cfg.auth.build_id)) == 0);
+
+    char long_name[256];
+    memset(long_name, 'x', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    CHECK(symlinkat("control.sock", dir, "link.sock") == 0);
+    const int file = openat(dir, "file.sock", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(file >= 0);
+    const char *invalid[] = {NULL, "", ".", "..", "control.sock/", "./control.sock",
+                             "sub\\control.sock", server.path, long_name, "link.sock", "file.sock"};
+    for (size_t i = 0; i < ARRAY_COUNT(invalid); ++i)
+        CHECK(keel_obs_uds_exchange(dir, invalid[i], &identity, 2000,
+                                    &hdr, sizeof(hdr), rx, sizeof(rx)) == 0);
+    CHECK(!keel_obs_uds_identify(file, "control.sock", &identity));
+    CHECK(!keel_obs_uds_identify(AT_FDCWD, "control.sock", &identity));
+    CHECK(fchmod(dir, 0770) == 0);
+    CHECK(!keel_obs_uds_identify(dir, "control.sock", &identity));
+    CHECK(fchmod(dir, 0700) == 0);
+    CHECK(fchmodat(dir, "control.sock", 0660, 0) == 0);
+    CHECK(!keel_obs_uds_identify(dir, "control.sock", &identity));
+    CHECK(fchmodat(dir, "control.sock", 0600, 0) == 0);
+
+    keel_obs_uds_identity_t wrong = identity;
+    wrong.inode ^= 1;
+    CHECK(keel_obs_uds_exchange(dir, "control.sock", &wrong, 2000,
+                                &hdr, sizeof(hdr), rx, sizeof(rx)) == 0);
+    CHECK(keel_obs_uds_exchange(dir, "control.sock", &identity, 0,
+                                &hdr, sizeof(hdr), rx, sizeof(rx)) == 0);
+    hdr.crc32 ^= 1;
+    CHECK(keel_obs_uds_exchange(dir, "control.sock", &identity, 2000,
+                                &hdr, sizeof(hdr), rx, sizeof(rx)) == 0);
+    struct pollfd pending = {server.listener, POLLIN, 0};
+    CHECK(poll(&pending, 1, 0) == 0);
+    CHECK(close(file) == 0);
+    CHECK(unlinkat(dir, "file.sock", 0) == 0);
+    CHECK(unlinkat(dir, "link.sock", 0) == 0);
+    CHECK(close(dir) == 0);
+    destroy_test_socket(&server);
+}
+
+#ifdef __linux__
+static void uds_client_linux_basename_limit(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = {.directory = "/tmp/XXXXXX", .stub = init_stub(&cfg)};
+    CHECK(mkdtemp(server.directory));
+    const int dir = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0);
+    const int prefix_length = snprintf(NULL, 0, "/proc/self/fd/%d/", dir);
+    CHECK(prefix_length > 0 && (size_t)prefix_length < sizeof(server.path) - 1);
+    const size_t max_name = sizeof(server.path) - (size_t)prefix_length - 1;
+    char long_name[96];
+    memset(long_name, 'x', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    CHECK(max_name < strlen(long_name));
+    char name[sizeof(long_name)];
+    memcpy(name, long_name, max_name);
+    name[max_name] = '\0';
+    const int path_length = snprintf(server.path, sizeof(server.path), "%s/%s",
+                                     server.directory, name);
+    CHECK(path_length > 0 && (size_t)path_length < sizeof(server.path));
+    server.listener = keel_obs_listen(server.stub, server.path);
+    CHECK(server.listener >= 0);
+
+    keel_obs_uds_identity_t identity;
+    CHECK(keel_obs_uds_identify(dir, name, &identity));
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    const keel_obs_wire_hdr_t hdr = make_header(&req);
+    unsigned char reply[sizeof(hdr) + sizeof(keel_obs_manifest_t)];
+    const test_thread_t thread = start_thread(serve_stub_in_thread, &server);
+    CHECK(keel_obs_uds_exchange(dir, name, &identity, 2000,
+                                &hdr, sizeof(hdr), reply, sizeof(reply)) == sizeof(reply));
+    join_thread(thread);
+
+    CHECK(renameat(dir, name, dir, long_name) == 0);
+    CHECK(!keel_obs_uds_identify(dir, long_name, &identity));
+    CHECK(keel_obs_uds_exchange(dir, long_name, &identity, 2000,
+                                &hdr, sizeof(hdr), reply, sizeof(reply)) == 0);
+    CHECK(renameat(dir, long_name, dir, name) == 0);
+    CHECK(close(dir) == 0);
+    destroy_test_socket(&server);
+}
+#endif
+
+#ifdef __APPLE__
+static void unexpected_connector_fork(void) {
+    _exit(73);
+}
+
+static void uds_client_independent_of_child_handling(void) {
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct sigaction ignore_children = {.sa_handler = SIG_IGN, .sa_flags = SA_NOCLDWAIT};
+        CHECK(sigemptyset(&ignore_children.sa_mask) == 0);
+        CHECK(sigaction(SIGCHLD, &ignore_children, NULL) == 0);
+        CHECK(pthread_atfork(unexpected_connector_fork, NULL, NULL) == 0);
+        uds_client_round_trip_and_paths();
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+typedef enum {
+    UDS_OVERSIZED, UDS_SMALL_BUFFER, UDS_BAD_CRC, UDS_WRONG_REQUEST, UDS_MOVED, UDS_SILENT
+} uds_reply_case_t;
+
+typedef struct {
+    int listener;
+    int directory;
+    uds_reply_case_t kind;
+} uds_reply_test_t;
+
+static TEST_THREAD_ENTRY serve_test_reply(void *context) {
+    const uds_reply_test_t *test = context;
+    struct pollfd ready = {test->listener, POLLIN, 0};
+    CHECK(poll(&ready, 1, 3000) == 1);
+    const int peer = accept(test->listener, NULL, NULL);
+    CHECK(peer >= 0);
+    // Darwin can inherit O_NONBLOCK from the listener. Wait for the client's request.
+    CHECK(fcntl(peer, F_SETFL, 0) == 0);
+    const struct timeval timeout = {3, 0};
+    CHECK(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    keel_obs_wire_hdr_t hdr;
+    CHECK(recv(peer, &hdr, sizeof(hdr), MSG_WAITALL) == (ssize_t)sizeof(hdr));
+    CHECK(hdr.opcode == KEEL_OBS_OP_GET_MANIFEST && hdr.payload_len == 0);
+    if (test->kind == UDS_SILENT) {
+        char extra;
+        CHECK(recv(peer, &extra, 1, 0) == 0);
+    } else {
+        const char payload[] = "ok";
+        hdr.payload_len = sizeof(payload);
+        if (test->kind == UDS_WRONG_REQUEST)
+            ++hdr.request_id;
+        hdr.crc32 = keel_obs_wire_crc32(&hdr, payload);
+        if (test->kind == UDS_BAD_CRC)
+            hdr.crc32 ^= 1;
+        if (test->kind == UDS_OVERSIZED)
+            hdr.payload_len = KEEL_OBS_WIRE_MAX_PAYLOAD + 1;
+        if (test->kind == UDS_MOVED)
+            CHECK(renameat(test->directory, "control.sock", test->directory, "moved.sock") == 0);
+        unsigned char frame[sizeof(hdr) + sizeof(payload)];
+        memcpy(frame, &hdr, sizeof(hdr));
+        memcpy(frame + sizeof(hdr), payload, sizeof(payload));
+        CHECK(write(peer, frame, sizeof(frame)) == (ssize_t)sizeof(frame));
+    }
+    CHECK(close(peer) == 0);
+    return NULL;
+}
+
+static void uds_client_rejects_bad_replies(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = init_test_socket(&cfg);
+    const int dir = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    CHECK(dir >= 0);
+    keel_obs_uds_identity_t identity;
+    CHECK(keel_obs_uds_identify(dir, "control.sock", &identity));
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    const keel_obs_wire_hdr_t hdr = make_header(&req);
+    for (uds_reply_case_t kind = UDS_OVERSIZED; kind <= UDS_SILENT; ++kind) {
+        uds_reply_test_t test = {server.listener, dir, kind};
+        const test_thread_t thread = start_thread(serve_test_reply, &test);
+        unsigned char rx[sizeof(hdr) + KEEL_OBS_WIRE_MAX_PAYLOAD + 1];
+        unsigned char *payload = rx + sizeof(hdr);
+        *payload = 0xa5;
+        const size_t capacity = kind == UDS_SMALL_BUFFER ? sizeof(hdr) + 1 : sizeof(rx);
+        const uint32_t timeout = kind == UDS_SILENT ? 500 : 2000;
+        CHECK(keel_obs_uds_exchange(dir, "control.sock", &identity, timeout,
+                                    &hdr, sizeof(hdr), rx, capacity) == 0);
+        if (kind == UDS_OVERSIZED || kind == UDS_SMALL_BUFFER)
+            CHECK(*payload == 0xa5);
+        join_thread(thread);
+        if (kind == UDS_MOVED)
+            CHECK(renameat(dir, "moved.sock", dir, "control.sock") == 0);
+    }
+    CHECK(close(dir) == 0);
+    destroy_test_socket(&server);
+}
+
+typedef struct {
+    int directory;
+    keel_obs_uds_identity_t identity;
+    keel_obs_wire_hdr_t request;
+} uds_cancel_test_t;
+
+static void *exchange_until_canceled(void *context) {
+    const uds_cancel_test_t *test = context;
+    keel_obs_wire_hdr_t reply;
+    keel_obs_uds_exchange(test->directory, "control.sock", &test->identity, 5000,
+                          &test->request, sizeof(test->request), &reply, sizeof(reply));
+    return NULL;
+}
+
+static void cancel_exchange_thread(pthread_t thread) {
+    void *result;
+    CHECK(pthread_cancel(thread) == 0);
+    CHECK(pthread_join(thread, &result) == 0);
+    CHECK(result == PTHREAD_CANCELED);
+}
+
+static void uds_client_cancellation_closes_socket(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = init_test_socket(&cfg);
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    uds_cancel_test_t test = {
+        .directory = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC),
+        .request = make_header(&req),
+    };
+    CHECK(keel_obs_uds_identify(test.directory, "control.sock", &test.identity));
+    const pthread_t thread = start_thread(exchange_until_canceled, &test);
+    struct pollfd ready = {server.listener, POLLIN, 0};
+    CHECK(poll(&ready, 1, 3000) == 1);
+    const int peer = accept(server.listener, NULL, NULL);
+    CHECK(peer >= 0);
+    CHECK(fcntl(peer, F_SETFL, 0) == 0);
+    const struct timeval timeout = {3, 0};
+    CHECK(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    keel_obs_wire_hdr_t request;
+    CHECK(recv(peer, &request, sizeof(request), MSG_WAITALL) == (ssize_t)sizeof(request));
+    CHECK(request.request_id == test.request.request_id);
+    cancel_exchange_thread(thread);
+    char extra;
+    CHECK(recv(peer, &extra, 1, MSG_DONTWAIT) == 0);
+    CHECK(close(peer) == 0);
+    CHECK(close(test.directory) == 0);
+    destroy_test_socket(&server);
+}
+
+#ifdef __APPLE__
+static bool delay_uds_write_ready;
+static bool stall_uds_connector;
+static int uds_connector_reader = -1;
+
+/* Override poll in the static runtime to control the two wait boundaries. */
+int poll(struct pollfd *fds, nfds_t count, int timeout) {
+    int (*system_poll)(struct pollfd *, nfds_t, int);
+    void *symbol = dlsym(RTLD_NEXT, "poll");
+    CHECK(symbol && sizeof(system_poll) == sizeof(symbol));
+    memcpy(&system_poll, &symbol, sizeof(system_poll));
+    if (stall_uds_connector && count == 1 && fds[0].events == POLLIN) {
+        struct stat info;
+        CHECK(fstat(fds[0].fd, &info) == 0 && S_ISFIFO(info.st_mode));
+        lock_test_state();
+        uds_connector_reader = fds[0].fd;
+        signal_state_change();
+        unlock_test_state();
+        return system_poll(NULL, 0, timeout);
+    }
+    const int ready = system_poll(fds, count, timeout);
+    if (delay_uds_write_ready && ready > 0 && count == 1 && fds[0].events == POLLOUT) {
+        delay_uds_write_ready = false;
+        CHECK(system_poll(NULL, 0, timeout + 5) == 0);
+    }
+    return ready;
+}
+
+static void uds_client_cancellation_closes_connector_reader(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = init_test_socket(&cfg);
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    uds_cancel_test_t test = {
+        .directory = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC),
+        .request = make_header(&req),
+    };
+    CHECK(keel_obs_uds_identify(test.directory, "control.sock", &test.identity));
+    stall_uds_connector = true;
+    const pthread_t thread = start_thread(exchange_until_canceled, &test);
+    struct timespec wait_until;
+    CHECK(clock_gettime(CLOCK_REALTIME, &wait_until) == 0);
+    wait_until.tv_sec += 6;
+    lock_test_state();
+    while (uds_connector_reader < 0)
+        CHECK(pthread_cond_timedwait(&test_changed, &test_lock, &wait_until) == 0);
+    unlock_test_state();
+    cancel_exchange_thread(thread);
+    stall_uds_connector = false;
+    CHECK(fcntl(uds_connector_reader, F_GETFD) < 0 && errno == EBADF);
+    CHECK(close(test.directory) == 0);
+    destroy_test_socket(&server);
+}
+
+static void uds_client_rejects_late_write_readiness(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    test_socket_t server = init_test_socket(&cfg);
+    const int dir = open(server.directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    keel_obs_uds_identity_t identity;
+    CHECK(keel_obs_uds_identify(dir, "control.sock", &identity));
+    const request_t req = {.op = KEEL_OBS_OP_GET_MANIFEST};
+    const keel_obs_wire_hdr_t request = make_header(&req);
+    keel_obs_wire_hdr_t reply;
+    delay_uds_write_ready = true;
+    CHECK(keel_obs_uds_exchange(dir, "control.sock", &identity, 500,
+                                &request, sizeof(request), &reply, sizeof(reply)) == 0);
+    CHECK(!delay_uds_write_ready);
+    const int peer = accept(server.listener, NULL, NULL);
+    CHECK(peer >= 0);
+    char extra;
+    CHECK(recv(peer, &extra, 1, MSG_DONTWAIT) == 0);
+    CHECK(close(peer) == 0);
+    CHECK(close(dir) == 0);
+    destroy_test_socket(&server);
+}
+#endif
+
+static void check_audit_contents(const char *path, const char *expected) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    char actual[128];
+    const ssize_t length = read(fd, actual, sizeof(actual));
+    CHECK(length == (ssize_t)strlen(expected));
+    CHECK(memcmp(actual, expected, (size_t)length) == 0);
+    CHECK(close(fd) == 0);
+}
+
+static void append_torn_audit_tail(const char *path) {
+    const int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    CHECK(fd >= 0);
+    char data[4200];
+    memset(data, 'x', sizeof(data));
+    CHECK(write(fd, data, sizeof(data)) == (ssize_t)sizeof(data));
+    CHECK(close(fd) == 0);
+}
+
+#ifdef __APPLE__
+static bool lower_audit_limit_after_query;
+static rlim_t lowered_audit_limit;
+static bool fail_audit_directory_sync;
+static bool audit_file_synced;
+
+int fsync(int fd) {
+    int (*system_fsync)(int);
+    void *symbol = dlsym(RTLD_NEXT, "fsync");
+    CHECK(symbol && sizeof(system_fsync) == sizeof(symbol));
+    memcpy(&system_fsync, &symbol, sizeof(system_fsync));
+    if (fail_audit_directory_sync) {
+        struct stat info;
+        CHECK(fstat(fd, &info) == 0);
+        if (S_ISDIR(info.st_mode)) {
+            CHECK(audit_file_synced);
+            fail_audit_directory_sync = false;
+            errno = EIO;
+            return -1;
+        }
+        CHECK(S_ISREG(info.st_mode));
+        const int result = system_fsync(fd);
+        audit_file_synced = result == 0;
+        return result;
+    }
+    return system_fsync(fd);
+}
+
+static volatile sig_atomic_t audit_file_limit_signaled;
+
+static void audit_file_limit_handler(int signo) {
+    (void)signo;
+    audit_file_limit_signaled = 1;
+}
+
+/* The runtime is linked statically. Return the old limit to its precheck
+ * while making the following file operation see the new limit. */
+int getrlimit(int resource, struct rlimit *limit) {
+    int (*system_getrlimit)(int, struct rlimit *);
+    void *symbol = dlsym(RTLD_NEXT, "getrlimit");
+    CHECK(symbol && sizeof(system_getrlimit) == sizeof(symbol));
+    memcpy(&system_getrlimit, &symbol, sizeof(system_getrlimit));
+    const int result = system_getrlimit(resource, limit);
+    if (result == 0 && resource == RLIMIT_FSIZE && lower_audit_limit_after_query) {
+        int cancel_state;
+        CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) == 0);
+        CHECK(cancel_state == PTHREAD_CANCEL_DISABLE);
+        lower_audit_limit_after_query = false;
+        struct rlimit lowered = *limit;
+        lowered.rlim_cur = lowered_audit_limit;
+        CHECK(setrlimit(RLIMIT_FSIZE, &lowered) == 0);
+    }
+    return result;
+}
+#endif
+
+typedef struct {
+    const char *path;
+    const char *record;
+    size_t length;
+} audit_append_test_t;
+
+#ifdef __APPLE__
+static const char *audit_fork_path;
+
+static void append_audit_from_fork_prepare(void) {
+    const char record[] = "{\"from_fork_prepare\":true}\n";
+    CHECK(keel_obs_audit_append(audit_fork_path, record, sizeof(record) - 1));
+}
+
+static void *append_audit_with_fork_prepare(void *context) {
+    const audit_append_test_t *test = context;
+    CHECK(keel_obs_audit_append(test->path, test->record, test->length));
+    return NULL;
+}
+#endif
+
+static void *reject_limited_audit_append(void *context) {
+    const audit_append_test_t *test = context;
+    CHECK(!keel_obs_audit_append(test->path, test->record, test->length));
+    int cancel_state;
+    CHECK(pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &cancel_state) == 0);
+    CHECK(cancel_state == PTHREAD_CANCEL_ENABLE);
+    sigset_t mask;
+    CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    CHECK(sigismember(&mask, SIGXFSZ) == 0);
+    return NULL;
+}
+
+static void audit_append_repair(void) {
+    char dir[] = "/tmp/keel-obs-audit.XXXXXXXX";
+    CHECK(mkdtemp(dir));
+    char path[64], link[64], fifo[64];
+    CHECK(snprintf(path, sizeof(path), "%s/log", dir) > 0);
+    CHECK(snprintf(link, sizeof(link), "%s/link", dir) > 0);
+    CHECK(snprintf(fifo, sizeof(fifo), "%s/fifo", dir) > 0);
+    const char first[] = "{\"record\":1}\n";
+    const char next[] = "{\"record\":2}\n";
+    const char complete[] = "{\"record\":1}\n{\"record\":2}\n";
+#ifdef __APPLE__
+    fail_audit_directory_sync = true;
+    CHECK(!keel_obs_audit_append(path, first, sizeof(first) - 1));
+    CHECK(!fail_audit_directory_sync);
+    check_audit_contents(path, "");
+    CHECK(unlink(path) == 0);
+
+    const pid_t success_child = fork();
+    CHECK(success_child >= 0);
+    if (success_child == 0) {
+        alarm(5);
+        struct rlimit limit;
+        CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+        limit.rlim_cur = limit.rlim_max;
+        CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        struct sigaction action = {.sa_handler = SIG_DFL};
+        CHECK(sigemptyset(&action.sa_mask) == 0);
+        CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
+        action.sa_handler = SIG_IGN;
+        CHECK(sigaction(SIGCHLD, &action, NULL) == 0);
+        audit_fork_path = path;
+        CHECK(pthread_atfork(append_audit_from_fork_prepare, NULL, NULL) == 0);
+        /* Keep the main thread eligible for the alarm if the append stalls. */
+        audit_append_test_t test = {path, first, sizeof(first) - 1};
+        join_thread(start_thread(append_audit_with_fork_prepare, &test));
+        CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+        _exit(0);
+    }
+    int success_status;
+    CHECK(waitpid(success_child, &success_status, 0) == success_child);
+    CHECK(WIFEXITED(success_status) && WEXITSTATUS(success_status) == 0);
+#else
+    CHECK(keel_obs_audit_append(path, first, sizeof(first) - 1));
+#endif
+    struct stat info;
+    CHECK(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600);
+    CHECK(symlink("log", link) == 0);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    CHECK(!keel_obs_audit_append(link, next, sizeof(next) - 1));
+    CHECK(!keel_obs_audit_append(fifo, next, sizeof(next) - 1));
+    CHECK(!keel_obs_audit_append(dir, next, sizeof(next) - 1));
+    CHECK(!keel_obs_audit_append(path, next, sizeof(next) - 2));
+    CHECK(!keel_obs_audit_append(path, complete, sizeof(complete) - 1));
+    check_audit_contents(path, first);
+
+    const rlim_t boundary = sizeof(first) - 1;
+    const struct {
+        rlim_t limit;
+        bool torn_tail;
+        rlim_t lower_to;
+        bool custom_handler;
+    } cases[] = {
+        {boundary, true, 0, false},
+        {boundary + 3, true, 0, false},
+#ifdef __linux__
+        {boundary - 1, true, 0, false},             /* Shrink even above the limit. */
+#endif
+#ifdef __APPLE__
+        {boundary + 3, false, boundary, false},     /* Reject the append after precheck. */
+        {boundary + 3, true, boundary - 1, false},  /* Reject tail repair after precheck. */
+        {boundary + 3, false, boundary, true},      /* Preserve the host's handler. */
+#endif
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        if (cases[i].torn_tail)
+            append_torn_audit_tail(path);
+        CHECK(stat(path, &info) == 0);
+        const off_t initial_size = info.st_size;
+        const pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            struct rlimit limit;
+            CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+            limit.rlim_cur = cases[i].limit;
+            struct sigaction action = {.sa_handler = SIG_DFL};
+#ifdef __APPLE__
+            if (cases[i].custom_handler)
+                action.sa_handler = audit_file_limit_handler;
+#endif
+            void (*expected_handler)(int) = action.sa_handler;
+            sigset_t file_size_signal;
+            CHECK(sigemptyset(&action.sa_mask) == 0);
+            CHECK(sigaction(SIGXFSZ, &action, NULL) == 0);
+            CHECK(sigemptyset(&file_size_signal) == 0);
+            CHECK(sigaddset(&file_size_signal, SIGXFSZ) == 0);
+            CHECK(pthread_sigmask(SIG_UNBLOCK, &file_size_signal, NULL) == 0);
+            CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+            audit_append_test_t test = {path, next, sizeof(next) - 1};
+#ifdef __APPLE__
+            if (cases[i].lower_to) {
+                lowered_audit_limit = cases[i].lower_to;
+                lower_audit_limit_after_query = true;
+                /* Keep another thread eligible to receive process-directed SIGXFSZ. */
+                join_thread(start_thread(reject_limited_audit_append, &test));
+                CHECK(!lower_audit_limit_after_query);
+            } else
+#endif
+                reject_limited_audit_append(&test);
+#ifdef __APPLE__
+            CHECK(!audit_file_limit_signaled);
+#endif
+            CHECK(sigaction(SIGXFSZ, NULL, &action) == 0);
+            CHECK(action.sa_handler == expected_handler);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        if (cases[i].lower_to && cases[i].torn_tail) {
+            CHECK(stat(path, &info) == 0 && info.st_size == initial_size);
+        } else {
+            check_audit_contents(path, first);
+        }
+    }
+
+    append_torn_audit_tail(path);
+    CHECK(keel_obs_audit_append(path, next, sizeof(next) - 1));
+    check_audit_contents(path, complete);
+    CHECK(unlink(fifo) == 0);
+    CHECK(unlink(link) == 0);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
+typedef struct {
+    sigset_t signals;
+    bool ready;
+} stop_signal_test_t;
+
+static void *receive_stop_signal(void *context) {
+    stop_signal_test_t *test = context;
+    CHECK(pthread_sigmask(SIG_UNBLOCK, &test->signals, NULL) == 0);
+    lock_test_state();
+    test->ready = true;
+    signal_state_change();
+    unlock_test_state();
+    while (!keel_obs_stop_requested())
+        yield_thread();
+    return NULL;
+}
+
+static void stop_signals_set_sticky_flag(void) {
+    const int signals[] = {SIGINT, SIGTERM};
+    CHECK(!keel_obs_stop_requested());
+    for (size_t i = 0; i < ARRAY_COUNT(signals); ++i) {
+        const pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            alarm(5);
+            stop_signal_test_t test = {0};
+            CHECK(sigemptyset(&test.signals) == 0);
+            CHECK(sigaddset(&test.signals, signals[i]) == 0);
+            CHECK(pthread_sigmask(SIG_BLOCK, &test.signals, NULL) == 0);
+            CHECK(keel_obs_install_stop_signals() == 0);
+            CHECK(!keel_obs_stop_requested());
+            const pthread_t worker = start_thread(receive_stop_signal, &test);
+            lock_test_state();
+            while (!test.ready)
+                wait_for_state_change();
+            unlock_test_state();
+            CHECK(kill(getpid(), signals[i]) == 0);
+            while (!keel_obs_stop_requested())
+                yield_thread();
+            join_thread(worker);
+            CHECK(keel_obs_install_stop_signals() == 0);
+            CHECK(keel_obs_stop_requested());
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(!keel_obs_stop_requested());
+    }
+}
 #endif
 
 int main(void) {
@@ -1016,8 +1655,22 @@ int main(void) {
         {"health reclaims expired idle lease rings", expired_lease_reclaimed_by_health},
 #endif
 #ifndef _WIN32
+        {"audit append repairs tails and honors the SIGXFSZ policy", audit_append_repair},
+        {"SIGINT and SIGTERM set the sticky stop flag", stop_signals_set_sticky_flag},
         {"live 0600 UDS framing and RPCs", live_socket_round_trip},
         {"kernel peer UID and cooldown across peer processes", socket_peer_policy_and_cooldown},
+        {"client UDS exchange with pinned directory and invalid paths", uds_client_round_trip_and_paths},
+#ifdef __linux__
+        {"client UDS APIs share the Linux basename limit", uds_client_linux_basename_limit},
+#endif
+#ifdef __APPLE__
+        {"client UDS exchange is independent of host fork hooks and child handling",
+         uds_client_independent_of_child_handling},
+        {"client UDS cancellation closes the connector reader", uds_client_cancellation_closes_connector_reader},
+        {"client UDS refuses late write readiness", uds_client_rejects_late_write_readiness},
+#endif
+        {"client UDS rejects malformed, moved and stalled replies", uds_client_rejects_bad_replies},
+        {"client UDS cancellation closes the stalled socket", uds_client_cancellation_closes_socket},
 #endif
     };
     for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
