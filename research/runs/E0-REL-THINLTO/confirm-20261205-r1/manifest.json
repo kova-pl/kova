@@ -1,0 +1,116 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-REL-THINLTO",
+  "experiment_revision": 1,
+  "issue_id": "KOV-348",
+  "design_doc_ref": "https://linear.app/jihuayu/document/01共享语义缓存身份与编译资源基础设计-9ba587afa8dd",
+  "phase": "confirm",
+  "question": "在生产级 --release (-O3 + ThinLTO) 构建与 CI 多版本缓存复用中，引入函数级语义优化摘要早停（SemanticOptSummary）+ 优化后机器码段 ICF 去重 + linkat() 零拷贝物化（C），相比全量 ThinLTO（A）与传统 Bitcode 哈希触发下游重优（B），能否在不损失任何跨包内联性能的前提下大幅缩短生产增量发布时间？",
+  "falsifiable_hypothesis": "C_semantic_opt_summary_icf_linkat 在非内联函数修改时实现 7/8 下游 -O3 模块零重编且运行结果与全量 -O3 ThinLTO 100% 一致；在 @inline 函数修改时 100% 触发调用方重优不产生陈旧常量传播；8 包 -O3 增量发布耗时相对 A 下降 >= 55%，相对 B 下降 >= 40%。",
+  "default_candidate": {
+    "id": "A_full_o3_thinlto_rebuild",
+    "summary": "全量 -O3 -flto=thin 跨模块重优化与完整链接"
+  },
+  "alternatives": [
+    {
+      "id": "B_naive_bc_hash_thinlto_copy",
+      "summary": "传统 Bitcode 文件哈希 ThinLTO（上游任意正文修改导致下游导入模块重跑 -O3 后端）+ 文件拷贝物化"
+    },
+    {
+      "id": "C_semantic_opt_summary_icf_linkat",
+      "summary": "函数级 SemanticOptSummary（内联资格 + 副作用掩码 + 规范化内联体哈希）早停 + 优化后 .text SHA-256 ICF 去重 + linkat() 硬链接零拷贝物化"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_full_o3_thinlto_rebuild, B_naive_bc_hash_thinlto_copy, C_semantic_opt_summary_icf_linkat}",
+    "workload_id in {E0-REL-noninlined-edit-8pkg-o3, E0-REL-ci-worktree-icf-linkat}"
+  ],
+  "controlled_variables": [
+    "Real LLVM 22 clang -O3 optimization pipeline and ld.gold ELF64 linking on identical 8-package C/KIR workload"
+  ],
+  "prototype_scope": "Real clang -O3 / -flto=thin driver, SemanticOptSummary verifier, llvm-objcopy .text ICF deduplicator, and POSIX os.link (linkat) CAS materializer under research/e0_release_thinlto_summary_icf/.",
+  "explicit_exclusions": [
+    "Cross-filesystem CAS mounts where st_dev differs fall back from linkat()/FICLONE to sendfile()."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "semantic_opt_summary_cutoff",
+    "post_opt_machine_icf",
+    "linkat_zero_copy_cas",
+    "inline_invalidation_oracle"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 8,
+    "common_supported_cases": 8,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-03",
+    "ET-14"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.2",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "new_worktree_shared_cas"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 192,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end real clang -O3 + ld.gold build completion wall_ms",
+    "os_write_bytes": "Total new object + executable payload bytes written to disk"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205904,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "Non-inlined upstream edit produces exact same 64-bit runtime output as clean full clang -O3 -flto=thin",
+    "Inlined constant edit (inline_mult 3 -> 7) invalidates summary digest and updates all transitive callers accurately",
+    "Post-opt .text SHA-256 ICF coalesces 16 equivalent -O3 functions into 4 unique CAS blobs (-75.0%)"
+  ],
+  "preregistered_thresholds": {
+    "release_inc_wall_improvement_min_pct": 50.0,
+    "ci_worktree_wall_improvement_min_pct": 70.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_EXDEV_LINK",
+      "description": "Cross-device hardlink EXDEV"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt C (SemanticOptSummary cutoff + post-opt .text ICF + same-device linkat/FICLONE CAS materialization) for `kovar build --release`"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-REL-THINLTO/"
+}
