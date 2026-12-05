@@ -102,13 +102,16 @@ def verify_metadata_import(keelc, env, temporary):
 package published
 
 pub enum Choice {
-    @json(rename: "first", aliases: ["old"]) First,
+    @json(rename: "first", aliases: ["old"])
+    First,
     Second,
 }
 
 pub struct Published {
-    @json(rename: "setting", aliases: ["old_setting"]) pub count: i64 = 20 + 2,
-    @sensitive pub token: String = "private-token",
+    @json(rename: "setting", aliases: ["old_setting"])
+    pub count: i64 = 20 + 2,
+    @sensitive
+    pub token: String = "private-token",
     pub choice: Choice = Choice.Second,
 }
 """)
@@ -125,7 +128,7 @@ import std.text.{contains}
 fn main() {
     let empty = ConfigLayer.create()
     let file = empty.set("old_setting", .Int(91)).set("choice", .Text("old"))
-    let result = load[Published](resolve(empty, file, empty, empty)) catch |err| {
+    let result = load[Published](resolve(empty, file, empty, empty)) catch err {
         assert_msg(false, err.path)
         return
     }
@@ -150,7 +153,8 @@ package published_json
 
 @derive(Json)
 pub struct PublishedJson {
-    @json(rename: "count", aliases: ["old_count"]) pub value: i64 = 7,
+    @json(rename: "count", aliases: ["old_count"])
+    pub value: i64 = 7,
     pub label: String = "ok",
 }
 """)
@@ -164,7 +168,8 @@ import published_json
 
 @derive(Json)
 pub struct Envelope {
-    @json(flatten: true) pub published: PublishedJson,
+    @json(flatten: true)
+    pub published: PublishedJson,
     pub extra: String = "ok",
 }
 
@@ -192,7 +197,8 @@ import published_private
 
 @derive(Json)
 pub struct Envelope {
-    @json(flatten: true) pub hidden: Hidden,
+    @json(flatten: true)
+    pub hidden: Hidden,
 }
 
 fn main() {}
@@ -226,7 +232,8 @@ package ambiguous_alias
 import std.config
 
 pub struct Options {
-    @json(aliases: ["server_port"]) pub port: i64,
+    @json(aliases: ["server_port"])
+    pub port: i64,
     pub server_port: i64,
 }
 
@@ -245,11 +252,13 @@ package ambiguous_flatten
 import std.config
 
 pub struct Inner {
-    @json(rename: "server-port") pub port: i64,
+    @json(rename: "server-port")
+    pub port: i64,
 }
 
 pub struct Options {
-    @json(flatten: true) pub inner: Inner,
+    @json(flatten: true)
+    pub inner: Inner,
     pub server_port: i64,
 }
 
