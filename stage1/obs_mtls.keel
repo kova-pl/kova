@@ -9,6 +9,7 @@ import std.text.{byte_at, byte_len}
 
 // rt_tls_dyn.h: success alone transfers the TCP descriptor to the TLS handle.
 extern "c" fn keel_tls_accept_fd_ex(fd: i64, cert: String, key: String, ca: String, minimum: i32, deadline: u64) -> i64
+extern "c" fn keel_tls_connect_fd_ex(fd: i64, hostname: String, ca: String, cert: String, key: String, minimum: i32, deadline: u64) -> i64
 extern "c" fn keel_tls_peer_cn(handle: i64, output: *mut u8, capacity: i64) -> i64
 extern "c" fn keel_tls_read(handle: i64, output: *mut u8, length: i64, deadline: u64) -> i64
 extern "c" fn keel_tls_write(handle: i64, input: *mut u8, length: i64, deadline: u64) -> i64
@@ -38,9 +39,22 @@ fn obs_mtls_c_text(text: String) -> bool {
     for i in 0..byte_len(text) { if byte_at(text, i) == 0 { return false } }
     return true
 }
+pub fn obs_mtls_config_valid(config: ObsMtlsConfig) -> bool {
+    return obs_mtls_c_text(config.cert) && obs_mtls_c_text(config.key) && obs_mtls_c_text(config.client_ca)
+}
+// Consume a connected socket on every path. Callers bound TCP connection
+// establishment using their cancellation scope; TLS authenticates the hostname.
+pub fn obs_mtls_connect_fd(fd: i64, hostname: String, config: ObsMtlsConfig, deadline: u64) -> Result[ObsMtlsSession, ObsMtlsErr] {
+    if fd < 0 { return Err(ObsMtlsErr.BadConfig) }
+    if !obs_mtls_c_text(hostname) || !obs_mtls_config_valid(config) {
+        unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.BadConfig)
+    }
+    let handle = unsafe { keel_tls_connect_fd_ex(fd, hostname, config.client_ca, config.cert, config.key, OBS_MTLS_TLS13, deadline) }
+    if handle <= 0 { unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.Rejected) }
+    return obs_mtls_session(handle)
+}
 pub fn obs_mtls_listen(host: String, port: i64, config: ObsMtlsConfig) -> Result[ObsMtlsListener, ObsMtlsErr] {
-    if !obs_mtls_c_text(host) || port < 0 || port > 65535 || !obs_mtls_c_text(config.cert) ||
-        !obs_mtls_c_text(config.key) || !obs_mtls_c_text(config.client_ca) { return Err(ObsMtlsErr.BadConfig) }
+    if !obs_mtls_c_text(host) || port < 0 || port > 65535 || !obs_mtls_config_valid(config) { return Err(ObsMtlsErr.BadConfig) }
     let socket = unsafe { keel_tcp_listen_addr(host, port) }
     if socket < 0 { return Err(ObsMtlsErr.Listen) }
     let actual_port = unsafe { keel_net_local_port(socket) }
@@ -98,6 +112,9 @@ pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMt
     let config = listener.config
     let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, deadline) }
     if handle <= 0 { unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected) }
+    return obs_mtls_session(handle)
+}
+fn obs_mtls_session(handle: i64) -> Result[ObsMtlsSession, ObsMtlsErr] {
     // A verified certificate with no unique, usable CN cannot authorize an
     // application identity. The runtime copies into our bounded storage.
     let name = Bytes.owned_with_capacity(4097) catch |_| {
