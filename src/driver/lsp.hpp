@@ -2,6 +2,12 @@
 
 #include "json_string.hpp"
 
+#if !KEEL_HOST_ONLY
+#include "semantic_tooling.hpp"
+#include "keel/driver/query_session.hpp"
+#include "keel/frontend/formatter.hpp"
+#endif
+
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/stage1_bridge.hpp"
 #include "keel/common/json.hpp"
@@ -31,16 +37,16 @@ namespace keel::driver {
 
 namespace fs = std::filesystem;
 
-struct SemanticQueryOptions;
-
 class LanguageServer {
 public:
+#if KEEL_HOST_ONLY
     LanguageServer(std::istream& input, std::ostream& output)
         : input_(input), output_(output) {}
-
-    // The optional legacy driver still passes Stage-0 query options.
-    LanguageServer(std::istream& input, std::ostream& output, const SemanticQueryOptions&)
-        : LanguageServer(input, output) {}
+#else
+    LanguageServer(std::istream& input, std::ostream& output, SemanticQueryOptions options)
+        : input_(input), output_(output), options_(std::move(options)),
+          stage1_(has_stage1_analyzer()) {}
+#endif
 
     int run() {
         while (const auto frame = read_frame()) {
@@ -174,12 +180,19 @@ private:
 
     std::istream& input_;
     std::ostream& output_;
+#if !KEEL_HOST_ONLY
+    SemanticQueryOptions options_;
+    SemanticQuerySession session_;
+#endif
     SourceOverlay overlay_;
     std::map<std::string, Document> documents_;
     std::map<std::string, std::string> original_uris_;
     std::map<std::string, CachedSnapshot> cache_;
     std::string workspace_root_;
     std::uint64_t revision_ = 1;
+#if !KEEL_HOST_ONLY
+    bool stage1_;
+#endif
     bool initialized_ = false;
     bool shutdown_ = false;
 
@@ -356,6 +369,13 @@ private:
         cache_[path] = CachedSnapshot{revision_, root, shared};
         return Analysis{root, shared};
     }
+
+#if !KEEL_HOST_ONLY
+    bool probe_stage1(const std::string& path) {
+        if (stage1_ && !analyze(path)) stage1_ = false;
+        return stage1_;
+    }
+#endif
 
     // ── JSON fragments ───────────────────────────────────────────────────────
 
@@ -621,19 +641,144 @@ private:
                                                        entry.offset, entry.length);
                     }
                 }
+#if KEEL_HOST_ONLY
             } else if (const auto text = text_for(path)) {
                 diagnostics = diagnostic_json(Text(*text), "E0000", 1, stage1_analysis_error(), 0, 0);
+#endif
             }
             publish(document, diagnostics);
         }
     }
 
+#if !KEEL_HOST_ONLY
+    // ── Fallback (Stage-0) implementation ────────────────────────────────────
+
+    static Position legacy_position(const SourceFile& file, uint32_t offset) {
+        const auto point = file.line_col(offset);
+        const auto line = file.line_text(point.line);
+        std::size_t units = 0;
+        for (std::size_t i = 0; i < std::min(line.size(), std::size_t{point.col - 1});) {
+            const auto width = Text::width(static_cast<unsigned char>(line[i]));
+            units += width == 4 ? 2 : 1;
+            i += width;
+        }
+        return {point.line - 1, units};
+    }
+
+    static std::optional<uint32_t> legacy_offset(const SourceFile& file, const Json& point) {
+        const auto line = point.at("line").number<uint32_t>();
+        const auto column = point.at("character").number<uint32_t>();
+        if (!line || !column || *line >= file.line_col(static_cast<uint32_t>(file.text().size())).line)
+            return std::nullopt;
+        const auto text = file.line_text(*line + 1);
+        std::size_t i = 0;
+        uint32_t units = 0;
+        while (i < text.size() && units < *column) {
+            const auto width = Text::width(static_cast<unsigned char>(text[i]));
+            units += width == 4 ? 2 : 1;
+            i += width;
+        }
+        if (units != *column || i > text.size()) return std::nullopt;
+        return static_cast<uint32_t>(text.data() - file.text().data() + i);
+    }
+
+    static std::string legacy_range(const SourceFile& file, Span span) {
+        return "{\"start\":" + position_json(legacy_position(file, span.offset)) +
+               ",\"end\":" + position_json(legacy_position(file, span.end())) + "}";
+    }
+
+    void fallback_diagnose() {
+        for (const auto& [path, document] : documents_) {
+            const auto publication = session_.analyze(path, options_, {}, &overlay_);
+            if (!publication.value) {
+                publish(document, "");
+                continue;
+            }
+            const auto& program = publication.value->program;
+            std::string diagnostics;
+            for (const auto& diagnostic : publication.value->diagnostics.diagnostics()) {
+                const auto where = program.locate(diagnostic.span);
+                if (!where.source || where.source->path() != path) continue;
+                if (!diagnostics.empty()) diagnostics += ',';
+                diagnostics += "{\"range\":" + legacy_range(*where.source, where.span) + ",\"severity\":" +
+                    std::to_string(diagnostic.severity == Severity::Error ? 1 :
+                                   diagnostic.severity == Severity::Warning ? 2 : 3) +
+                    ",\"code\":" + json_string(diagnostic.code) + ",\"source\":\"keelc\",\"message\":" +
+                    json_string(diagnostic.message) + "}";
+            }
+            publish(document, diagnostics);
+        }
+    }
+
+    std::string fallback_hover(const std::string& path, const Json& point) {
+        const auto publication = session_.analyze(path, options_, {}, &overlay_);
+        if (!publication.value) return "null";
+        const auto& program = publication.value->program;
+        if (program.sources.empty()) return "null";
+        const auto& file = *program.sources.front();
+        const auto at = legacy_offset(file, point);
+        if (!at || *at >= file.text().size()) return "null";
+        const auto identifier = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+        if (!identifier(file.text()[*at])) return "null";
+        uint32_t begin = *at;
+        uint32_t end = *at + 1;
+        while (begin > 0 && identifier(file.text()[begin - 1])) --begin;
+        while (end < file.text().size() && identifier(file.text()[end])) ++end;
+        const Span span{begin, end - begin};
+        const auto name = file.slice(span);
+        const auto* semantics = publication.value->semantics ? &*publication.value->semantics : nullptr;
+        auto symbol = SemanticTooling(program, semantics, file).hover_symbol(name);
+        std::string signature;
+        if (semantics) {
+            for (uint32_t i = 0; i < program.ast.exprs.size(); ++i) {
+                if (program.ast.exprs.get(i).span.offset != begin) continue;
+                const auto* ident = std::get_if<IdentExpr>(&program.ast.exprs.get(i).kind);
+                if (!ident || ident->path.size() != 1) continue;
+                const auto type = semantics->type_of(ExprId{i});
+                if (type == semantics->types.unknown_type() || type == semantics->types.error_type()) continue;
+                if (!symbol || symbol->kind != "function" || !semantics->types.function(type)) {
+                    signature = std::string(name) + ": " + sema::spell_type(semantics->types, type);
+                    symbol.reset();
+                }
+                break;
+            }
+        }
+        if (symbol) signature = symbol->signature;
+        if (signature.empty()) return "null";
+        std::string markdown = "```keel\n" + signature + "\n```";
+        if (symbol && !symbol->doc.empty()) markdown += "\n\n" + symbol->doc;
+        return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + json_string(markdown) +
+               "},\"range\":" + legacy_range(file, span) + "}";
+    }
+
+#endif
+
     std::optional<std::string> format_document(const std::string& path,
                                                const std::string& text) const {
+#if !KEEL_HOST_ONLY
+        if (!has_stage1_formatter()) {
+            const SourceFile file(path, text);
+            DiagEngine diagnostics;
+            return Formatter::format(file, diagnostics);
+        }
+#endif
         const auto formatted = format_with_stage1(path, text);
         if (!formatted.ok) return std::nullopt;
         return formatted.output;
     }
+
+#if !KEEL_HOST_ONLY
+    std::string fallback_formatting(const std::string& path) const {
+        const auto text = text_for(path);
+        if (!text) return "[]";
+        const auto formatted = format_document(path, *text);
+        if (!formatted || *formatted == *text) return "[]";
+        const SourceFile file(path, *text);
+        return "[{\"range\":" + legacy_range(file, {0, static_cast<uint32_t>(text->size())}) +
+               ",\"newText\":" + json_string(*formatted) + "}]";
+    }
+
+#endif
 
     // ── Hover ────────────────────────────────────────────────────────────────
 
@@ -1795,7 +1940,12 @@ private:
     }
 
     void diagnose_documents([[maybe_unused]] const std::string& path = {}) {
+#if KEEL_HOST_ONLY
         diagnose_stage1();
+#else
+        if (path.empty() ? stage1_ : probe_stage1(path)) diagnose_stage1();
+        else fallback_diagnose();
+#endif
     }
 
     static std::string capabilities_json() {
@@ -1814,13 +1964,25 @@ private:
                R"("serverInfo":{"name":"keelc","version":"0.2.0"}})";
     }
 
-    void handle_stage1_request(std::string_view method, const Json& params, std::string_view id) {
-        if (method == "workspace/symbol") {
+    void handle_request(std::string_view method, const Json& params, std::string_view id) {
+        const bool workspace_symbol = method == "workspace/symbol";
+        const auto path = workspace_symbol ? std::string{} : path_for(params.at("textDocument").at("uri").text());
+#if !KEEL_HOST_ONLY
+        if (stage1_ && !path.empty()) probe_stage1(path);
+        if (!stage1_) {
+            if (method == "textDocument/hover")
+                reply(id, path.empty() ? "null" : fallback_hover(path, params.at("position")));
+            else if (method == "textDocument/formatting")
+                reply(id, path.empty() ? "[]" : fallback_formatting(path));
+            else
+                error(id, -32601, "Method not found");
+            return;
+        }
+#endif
+        if (workspace_symbol) {
             reply(id, workspace_symbols(params));
             return;
         }
-        const auto uri = params.at("textDocument").at("uri").text();
-        const auto path = path_for(uri);
         if (path.empty()) {
             if (method == "textDocument/semanticTokens/full") {
                 reply(id, "{\"data\":[]}");
@@ -1860,18 +2022,16 @@ private:
         } else if (method == "textDocument/inlayHint") {
             reply(id, inlay_hints(path, params));
         } else if (method == "textDocument/formatting") {
+#if KEEL_HOST_ONLY
             if (!has_stage1_formatter()) {
                 error(id, -32603, "Stage-1 formatter is not linked");
                 return;
             }
+#endif
             reply(id, formatting(path));
         } else {
             error(id, -32601, "Method not found");
         }
-    }
-
-    void handle_request(std::string_view method, const Json& params, std::string_view id) {
-        handle_stage1_request(method, params, id);
     }
 
     bool dispatch(const Json& message) {
@@ -1886,10 +2046,12 @@ private:
         }
         if (method == "exit" && !request) return true;
         if (method == "initialize" && request && !initialized_) {
+#if KEEL_HOST_ONLY
             if (!has_stage1_analyzer()) {
                 error(id.source, -32603, stage1_analysis_error());
                 return false;
             }
+#endif
             initialized_ = true;
             const auto& params = message.at("params");
             auto root_uri = params.at("rootUri").text();
