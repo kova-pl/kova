@@ -157,13 +157,13 @@ void check_bench_envelope(const keel::sema::Json& report) {
 void test_phase0_cli() {
     namespace fs = std::filesystem;
     TestSources files("rfc6_p0_cli");
-    const auto bench = files.put("bench.keel", R"KEEL(extern "c" fn keel_island_create_root(budget: i64, size: i64, align: i64) -> *mut void
-extern "c" fn keel_island_freeze(island: *mut void) -> *mut void
-extern "c" fn keel_island_release_frozen(island: *mut void)
-extern "c" fn keel_cold_err_from_report(code: String, message: String, detail: String, site_id: u32) -> i64
-extern "c" fn keel_cold_err_free(error: i64)
-extern "c" fn keel_bytes_from_str_owned(text: String) -> i64
-extern "c" fn keel_bytes_destroy(handle: i64)
+    const auto bench = files.put("bench.keel", R"KEEL(extern "C" fn keel_island_create_root(budget: i64, size: i64, align: i64) -> *mut void
+extern "C" fn keel_island_freeze(island: *mut void) -> *mut void
+extern "C" fn keel_island_release_frozen(island: *mut void)
+extern "C" fn keel_cold_err_from_report(code: String, message: String, detail: String, site_id: u32) -> i64
+extern "C" fn keel_cold_err_free(error: i64)
+extern "C" fn keel_bytes_from_str_owned(text: String) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64)
 
 fn main() -> i64 {
     let island = unsafe { keel_island_create_root(262144, 70000, 8) }
@@ -177,9 +177,10 @@ fn main() -> i64 {
     return 0
 }
 )KEEL");
-    const auto test = files.put("case_test.keel", R"KEEL(extern "c" fn keel_env_get(name: String) -> String
+    const auto test = files.put("case_test.keel", R"KEEL(extern "C" fn keel_env_get(name: String) -> String
 
-test "observability environment" {
+@test("observability environment")
+fn observability_environment() -> void {
     assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")
     assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")
     assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")
@@ -1046,7 +1047,7 @@ fn main() -> i64 {
         assert_eq((first as i64) + (last as i64), 155)
     } else { return 1 }
     let suffix = match "abcdef" {
-        [left: 2, ..middle, end: 2] => left ++ middle ++ end,
+        [left: 2, ..middle, end: 2] => left + middle + end,
         _ => "missing",
     };
     println(suffix)
@@ -1533,7 +1534,7 @@ void test_ffi_extern_c_and_unsafe() {
     opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel";
     check(keel::driver::execute(opts) == 0, "ffi_demo.keel compiles, links libc, and runs cleanly");
 
-    // Verify calling extern "c" outside unsafe triggers E0224
+    // Retain lowercase C ABI: the Stage-0 checker keys E0224 on the legacy spelling.
     {
         const std::string bad_code =
             "extern \"c\" fn labs(x: i64) -> i64\n"
@@ -1749,12 +1750,12 @@ const LOCAL: Key[i64] = Key[i64] {}
 
 @inline(never) fn read_time() -> i64 {
     let fallback: dyn Clock = OsClock { base: 0 }
-    let c = context.get(CLOCK) orelse fallback
+    let c = context.get(CLOCK) ?? fallback
     return c.now(42)
 }
-@inline(never) fn read_absent() -> i64 { return context.get(ABSENT) orelse 9 }
+@inline(never) fn read_absent() -> i64 { return context.get(ABSENT) ?? 9 }
 @inline(never) fn read_local(n: i64) -> i64 {
-    return with (LOCAL: n) { context.get(LOCAL) orelse -1 }
+    return with (LOCAL: n) { context.get(LOCAL) ?? -1 }
 }
 fn exercise_slots() {
     let os: dyn Clock = OsClock { base: 100 }
@@ -1848,7 +1849,7 @@ void test_llvm_optimization_levels() {
 fn square(n: i64) -> i64 { return n * n }
 fn main() -> i64 { return square(6) + 6 }
 
-extern "c" fn keel_str_byte_len(text: String) -> i64
+extern "C" fn keel_str_byte_len(text: String) -> i64
 
 fn sum_bytes(text: String) -> i64 {
     let length = unsafe { keel_str_byte_len(text) }
@@ -1976,7 +1977,7 @@ fn main() -> i64 {
 
 void test_llvm_integer_range_proofs() {
     const keel::SourceFile source("range_proofs.keel", R"(
-extern "c" fn getchar() -> i32
+extern "C" fn getchar() -> i32
 
 @inline(never) fn bounded(input: u32, limit: i64) -> i64 {
     let table: [16]i64 = [13, 72, 31, 91, 7, 45, 82, 11, 53, 23, 12, 9, 6, 3, 11, 5]
@@ -2090,7 +2091,7 @@ fn main() -> i64 {
 
 void test_llvm_selected_aggregate_call() {
     const keel::SourceFile source("aggregate_call.keel", R"(
-extern "c" fn getchar() -> i32
+extern "C" fn getchar() -> i32
 struct Shifts {
     counts: [6]i64,
     extra: [6]i64,
@@ -2165,7 +2166,7 @@ void test_llvm_context_loop_hoisting() {
     const auto path = outputs.put("context_loops.keel", R"(
 import std.task.{TaskMgr}
 const KEY: Key[i64] = Key[i64] {}
-extern "c" fn getchar() -> i32
+extern "C" fn getchar() -> i32
 
 @no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
@@ -2173,13 +2174,13 @@ extern "c" fn getchar() -> i32
 @inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
-        let value = context.get(KEY) orelse { return -1 }
+        let Some(value) = context.get(KEY) else { return -1 }
         acc = step(acc, value, i)
     }
     return acc
 }
 @inline(never) @no_suspend fn read_key() -> i64 {
-    return context.get(KEY) orelse -1
+    return context.get(KEY) ?? -1
 }
 @inline(never) @no_suspend fn override_for(value: i64) -> i64 {
     with (KEY: value) { return read_key() }
@@ -2187,7 +2188,7 @@ extern "c" fn getchar() -> i32
 @inline(never) @no_suspend fn effectful(limit: i64) -> i64 {
     let mut acc = 0
     for i in 0..limit {
-        let outer = context.get(KEY) orelse { return -1 }
+        let Some(outer) = context.get(KEY) else { return -1 }
         let inner = override_for(i)
         acc = acc.wrapping_add(outer ^ inner)
     }
@@ -2197,7 +2198,7 @@ extern "c" fn getchar() -> i32
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
-        let value = context.get(KEY) orelse { return -1 }
+        let Some(value) = context.get(KEY) else { return -1 }
         acc = next ^ value
     }
     return acc
@@ -2407,7 +2408,7 @@ import std.sync
 
 fn pick(ch: Channel) -> i64 {
     return select {
-        recv(ch) => |value| { value catch |error| {
+        value = recv(ch) => { value catch error {
             match error { SyncErr.Closed => 17, _ => 23 }
         } },
         tick(0) => 31,
@@ -2455,14 +2456,14 @@ import std.sync
 import std.mem
 
 struct Report { base: i64, extra: i64 }
-extern "c" fn keel_mem_has_scoped_arena() -> bool
+extern "C" fn keel_mem_has_scoped_arena() -> bool
 
 fn report(ch: Channel, value: i64) {
     match ch.send(value) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
 }
 
 fn collect(ch: Channel) -> i64 {
-    return ch.recv() catch |_| { -1 }
+    return ch.recv() catch { -1 }
 }
 
 fn no_arguments() { println("function reference") }
@@ -2555,7 +2556,7 @@ fn bad(mgr: TaskMgr, view: View) {
     match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }
     match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }
     with (mem: arena) {
-        let message = "request" ++ " arena"
+        let message = "request" + " arena"
         let indirect = allocate()
         match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }
         match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }
@@ -2622,30 +2623,30 @@ struct Data { value: i64 }
 fn main() {
     let legacy: Channel = Channel[i64].create(2)
     defer legacy.destroy()
-    legacy.send(-42) catch |_| { assert_eq(0, 1) }
-    assert_eq(legacy.try_recv() orelse 0, -42)
+    legacy.send(-42) catch { assert_eq(0, 1) }
+    assert_eq(legacy.try_recv() ?? 0, -42)
 
     let bits = Channel[bool].create(1)
     defer bits.destroy()
-    bits.send(true) catch |_| { assert_eq(0, 1) }
-    assert_eq(if bits.try_recv() orelse false { 1 } else { 0 }, 1)
+    bits.send(true) catch { assert_eq(0, 1) }
+    assert_eq(if bits.try_recv() ?? false { 1 } else { 0 }, 1)
 
     let numbers = Channel[f64].create(1)
     defer numbers.destroy()
-    numbers.send(-1.5) catch |_| { assert_eq(0, 1) }
-    assert_eq(if (numbers.try_recv() orelse 0.0) == -1.5 { 1 } else { 0 }, 1)
+    numbers.send(-1.5) catch { assert_eq(0, 1) }
+    assert_eq(if (numbers.try_recv() ?? 0.0) == -1.5 { 1 } else { 0 }, 1)
 
     let small = Channel[Small].create(1)
     defer small.destroy()
-    small.send(Small { first: -7, second: 49 }) catch |_| { assert_eq(0, 1) }
-    let item = small.try_recv() orelse Small { first: 0, second: 0 }
+    small.send(Small { first: -7, second: 49 }) catch { assert_eq(0, 1) }
+    let item = small.try_recv() ?? Small { first: 0, second: 0 }
     assert_eq((item.first as i64) + (item.second as i64), 42)
 
     let references = Channel[ref Data].create(1)
     defer references.destroy()
     let data = new Data { value: 42 }
-    references.send(data) catch |_| { assert_eq(0, 1) }
-    let received = references.try_recv() orelse data
+    references.send(data) catch { assert_eq(0, 1) }
+    let received = references.try_recv() ?? data
     assert_eq(received.value, 42)
 }
 )");
@@ -2691,37 +2692,37 @@ fn main() {
 
     let record = Large { first: 20, second: 22, name: "boxed" }
     manager.spawn(move || {
-        queue.send(record) catch |_| { assert_eq(0, 1) }
-    }) catch |_| { assert_eq(0, 1) }
-    let first = receive[Large](queue) catch |_| { fallback }
+        queue.send(record) catch { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
+    let first = receive[Large](queue) catch { fallback }
     assert_eq(value(first), 42)
     assert_eq(if first.name == "boxed" { 1 } else { 0 }, 1)
     assert_eq(if manager.join(0) { 1 } else { 0 }, 1)
 
     assert_eq(sizeof[String](), 24)
-    text.send("hello") catch |_| { assert_eq(0, 1) }
-    assert_eq(if (text.recv() catch |_| { "" }) == "hello" { 1 } else { 0 }, 1)
-    assert_eq(if (text.try_recv() orelse "") == "" { 1 } else { 0 }, 1)
-    text.send("select") catch |_| { assert_eq(0, 1) }
+    text.send("hello") catch { assert_eq(0, 1) }
+    assert_eq(if (text.recv() catch { "" }) == "hello" { 1 } else { 0 }, 1)
+    assert_eq(if (text.try_recv() ?? "") == "" { 1 } else { 0 }, 1)
+    text.send("select") catch { assert_eq(0, 1) }
     assert_eq(select {
-        recv(queue) => |received| { value(received catch |_| { fallback }) },
-        recv(text) => |received| { if (received catch |_| { "" }) == "select" { 7 } else { -1 } },
+        received = recv(queue) => { value(received catch { fallback }) },
+        received = recv(text) => { if (received catch { "" }) == "select" { 7 } else { -1 } },
         send(spare, record) => -2,
     }, 7)
     assert_eq(match spare.try_recv() { .None => 1, _ => 0 }, 1)
     assert_eq(select { send(queue, record) => 9 }, 9)
-    assert_eq(value(queue.try_recv() orelse fallback), 42)
-    queue.send(record) catch |_| { assert_eq(0, 1) }
-    select { recv(queue) => |_| {} }
+    assert_eq(value(queue.try_recv() ?? fallback), 42)
+    queue.send(record) catch { assert_eq(0, 1) }
+    select { recv(queue) => {} }
 
-    queue.send(record) catch |_| { assert_eq(0, 1) }
+    queue.send(record) catch { assert_eq(0, 1) }
     queue.close()
     assert_eq(match queue.send(record) { .Err(SyncErr.Closed) => 1, _ => 0 }, 1)
-    assert_eq(value(queue.recv() catch |_| { fallback }), 42)
-    assert_eq(select { recv(queue) => |out| {
+    assert_eq(value(queue.recv() catch { fallback }), 42)
+    assert_eq(select { out = recv(queue) => {
         match out { .Err(SyncErr.Closed) => 1, _ => 0 }
     } }, 1)
-    spare.send(record) catch |_| { assert_eq(0, 1) }
+    spare.send(record) catch { assert_eq(0, 1) }
 }
 )");
     status = -1;
@@ -2935,7 +2936,7 @@ fn main() {
         Some(value) => read(value),
         None => 12,
     }, 12)
-    let choose = missing orelse d
+    let choose = missing ?? d
     assert_eq(read(choose), 42)
 }
 )");
@@ -3084,7 +3085,7 @@ package client
 import api
 @no_alloc fn pass(i: i64) -> i64 { return i }
 @no_suspend fn call() -> i64 { return strong(pass) }
-fn inject() -> i64 { return with (A: 1) { context.get(A) orelse 0 } }
+fn inject() -> i64 { return with (A: 1) { context.get(A) ?? 0 } }
 )", "");
     diagnose("package client; import api; @no_suspend fn call() -> i64 { return weak() }", "E0220");
     diagnose("package client; import api; type Alias = Box; impl Source for Alias {}", "E0720");
@@ -3224,8 +3225,10 @@ void test_wave1_effect_contracts() {
     expect_compile_error("E0209", "const ID: Key[i64] = Key[i64] {}; @pure fn f() { let n = context.get(ID) }");
     expect_compile_error("E0219", "fn work() {}; @no_alloc fn f() { work() }");
     expect_compile_error("E0219", "struct S { n: i64 }; @no_alloc fn f() { let r = new S { n: 0 } }");
+    // Retain `++`: this fixture verifies the retired E0219 diagnostic.
     expect_compile_error("E0219", R"(@no_alloc fn f() { let x = "a" ++ "b" })");
     expect_compile_error("E0220", "fn work() {}; @no_suspend fn f() { work() }");
+    // Retain lowercase C ABI: this fixture verifies the no-suspend contract on a legacy extern.
     expect_compile_error("E0220", R"(extern "c" fn work(); @no_suspend fn f() { unsafe { work() } })");
     expect_compile_error("E0886", "trait Work { fn work(self) }; @no_suspend fn f(x: dyn Work) { x.work() }");
     expect_compile_error("E0220", "@no_suspend fn f(work: fn()) { work() }");
@@ -3333,7 +3336,7 @@ fn f(x: Payload[f64]) { let same = x == x }
     const std::string fallible = "enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; ";
     expect_compile_error("E0710", fallible + "fn f() { let pending = fail(); let duplicate = pending }");
     expect_compile_error("E0710", fallible +
-        "fn drain(r: Result[i64, E]) { let v = r catch |e| { 0 } }; fn f() { let pending = fail(); drain(pending) }");
+        "fn drain(r: Result[i64, E]) { let v = r catch e { 0 } }; fn f() { let pending = fail(); drain(pending) }");
     expect_compile_error("E0711", fallible + "fn f() { fail(); }");
     expect_compile_error("E0711", fallible + "fn f() { let _ = fail() }");
     expect_compile_error("E0711", fallible + "fn f() { let pending = fail() }");
@@ -3341,7 +3344,7 @@ fn f(x: Payload[f64]) { let same = x == x }
 fn f(flag: bool) {
     let pending = fail()
     if flag { return }
-    let value = pending catch |err| 0
+    let value = pending catch err { 0 }
 }
 )");
 
@@ -3379,7 +3382,7 @@ fn observe(move r: Result[i64, E]) -> i64 {
 fn main() -> i64 {
     let a: ref mut Leaf = new Leaf { name: "keel" }
     let b: ref mut Leaf = new Leaf { name: "keel" }
-    let mut initial = Leaf { name: "ke" ++ "el" }
+    let mut initial = Leaf { name: "ke" + "el" }
     let copied = initial
     initial.name = "other"
     let left = Value[Record].Stored(Record { leaf: copied, ref_value: a })
@@ -3399,7 +3402,7 @@ fn main() -> i64 {
     let pending = transfer()
     assert_eq(observe(pending), 21)
     let other = propagate()
-    assert_eq(other catch |e| 42, 42)
+    assert_eq(other catch e { 42 }, 42)
     println("values and ownership")
     return 0
 }
@@ -3514,7 +3517,7 @@ fn bad(cfg: ref frozen Root, fresh: Inner, choose: bool) -> dyn Read {
     expect_compile_error("E0902", viewpoints + R"(
 struct WithResult { result: Result[void, Inner] }
 fn bad(cfg: ref frozen WithResult) {
-    cfg.result catch |error| { consume(error) }
+    cfg.result catch error { consume(error) }
 }
 )");
     expect_hardening_error("frozen_view", "E0902");
@@ -3728,13 +3731,13 @@ void test_p1_isolation() {
     expect_compile_error("E0911", R"(
 fn f() {
     let mut stack = 1
-    isolate(|| -> i64 { stack }) catch |_| { 0 }
+    isolate(|| -> i64 { stack }) catch { 0 }
 }
 )");
     expect_compile_error("E0911", R"(
 struct Token { value: i64 }
 fn f(token: ref mut Token) {
-    isolate(|| -> ref mut Token { token }) catch |_| { token }
+    isolate(|| -> ref mut Token { token }) catch { token }
 }
 )");
     keel::DiagEngine diagnostics;
@@ -3870,7 +3873,7 @@ void test_p1_stack_evidence() {
 import std.mem
 import std.task
 
-@no_alloc extern "c" fn keel_coro_yield()
+@no_alloc extern "C" fn keel_coro_yield()
 
 struct Policy { marker: i64 }
 impl Policy {
@@ -3891,7 +3894,7 @@ const VALUE: Key[i64] = Key[i64] {}
         return isolate(|| -> i64 {
             unsafe { keel_coro_yield() }
             divide(0)
-        }) catch |_| { 42 }
+        }) catch { 42 }
     }
     return 0
 }
@@ -3904,7 +3907,7 @@ fn main() {
         let nested = TaskMgr.local(1)
         defer nested.destroy()
         assert_eq(entry(manager, nested, Policy { marker: 42 }), 42)
-    }) catch |_| { assert_eq(0, 1) }
+    }) catch { assert_eq(0, 1) }
     assert_eq(if tasks.join(0) { 1 } else { 0 }, 1)
 }
 )");
@@ -3970,20 +3973,20 @@ fn main() -> i64 {
         assert_eq(sizeof(Option[ref Box]), 8)
         assert_eq(sizeof(a), 8)
         assert_eq(a.n, 13)
-        assert_eq((some orelse a).n, 17)
-        assert_eq((none orelse a).n, 13)
+        assert_eq((some ?? a).n, 17)
+        assert_eq((none ?? a).n, 13)
         assert_eq(match some { Some(n) => n.n, None => 0 }, 17)
         assert_eq(ambient.live(), 1)
         assert_eq(explicit.live(), 1)
         with (BOX: new Box { n: 23 }, mem: explicit) {
             assert_eq(ambient.live(), 2)
             assert_eq(explicit.live(), 1)
-            assert_eq((context.get(BOX) orelse a).n, 23)
+            assert_eq((context.get(BOX) ?? a).n, 23)
         }
         assert_eq(lookup(wave.fixture.FIRST), 21)
         assert_eq(lookup(SECOND), 42)
         assert_eq(early(), 99)
-        assert_eq(context.get(FIRST) orelse 0, 21)
+        assert_eq(context.get(FIRST) ?? 0, 21)
     }
     assert_eq(lookup(FIRST), -1)
     assert_eq(lookup(SECOND), -1)
