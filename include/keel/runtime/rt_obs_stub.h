@@ -377,6 +377,38 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path);
 int keel_obs_serve_once(keel_obs_stub_t *stub);
 
+/* Client-side UDS operations borrow a pinned deployment directory FD. The
+ * directory must be owned by root or the effective UID and resist group and
+ * other writes. Name is a single basename for a mode-0600 socket. */
+typedef struct {
+    uint64_t device;
+    uint64_t inode;
+    uint64_t owner_uid;
+} keel_obs_uds_identity_t;
+
+bool keel_obs_uds_identify(int directory_fd, const char *name,
+                           keel_obs_uds_identity_t *identity);
+
+/* Exchange one complete wire frame under a single monotonic deadline. Verify
+ * the expected socket identity around the exchange and the connected peer's
+ * UID before sending. Return the validated reply size, or zero on failure
+ * (including unsupported platforms). Reply bytes are valid only on success. */
+size_t keel_obs_uds_exchange(int directory_fd, const char *name,
+                             const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
+                             const void *request, size_t request_size,
+                             void *reply, size_t reply_capacity);
+
+/* Append one newline-terminated audit record to a regular file on POSIX.
+ * Lock across tail repair, append and sync. On write or sync failure, try to
+ * restore the last complete record boundary and report failure. */
+bool keel_obs_audit_append(const char *path, const char *record, size_t length);
+
+/* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.
+ * Returns 0 on success and -1 on failure. Once set by either signal, the
+ * stop flag stays set for the process lifetime. */
+int keel_obs_install_stop_signals(void);
+bool keel_obs_stop_requested(void);
+
 #ifdef __cplusplus
 }
 #endif

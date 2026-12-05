@@ -29,12 +29,23 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #endif
 
 #if !defined(_WIN32)
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#if !defined(__linux__)
+#include <sys/wait.h>
+#endif
+#if defined(__linux__)
+#include <stdio.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -213,13 +224,20 @@ struct keel_obs_stub {
 #endif
 };
 
+#if !defined(_WIN32)
+static uint64_t obs_monotonic_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return UINT64_MAX;
+}
+#endif
+
 static uint64_t obs_now(const keel_obs_stub_t *stub) {
     if (stub->config.clock)
         return stub->config.clock(stub->config.clock_ctx);
 #if !defined(_WIN32)
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return obs_monotonic_now();
 #else
     /* Match the native runtime's QPC epoch and the Windows client clock. The
      * standalone stub must not pull in the carrier/scheduler archive. */
@@ -233,8 +251,8 @@ static uint64_t obs_now(const keel_obs_stub_t *stub) {
         if (seconds <= (UINT64_MAX - ns) / UINT64_C(1000000000))
             return seconds * UINT64_C(1000000000) + ns;
     }
-#endif
     return UINT64_MAX;
+#endif
 }
 
 static uint64_t deadline(uint64_t now, uint64_t duration) {
@@ -688,6 +706,291 @@ static bool peer_matches(int fd, uid_t expected) {
 #endif
 }
 
+bool keel_obs_uds_identify(int directory_fd, const char *name,
+                           keel_obs_uds_identity_t *identity) {
+    struct stat info;
+    if (directory_fd < 0 || !name || !identity || !name[0] ||
+        strnlen(name, sizeof(((struct sockaddr_un *)0)->sun_path)) ==
+            sizeof(((struct sockaddr_un *)0)->sun_path) ||
+        strpbrk(name, "/\\") || !strcmp(name, ".") || !strcmp(name, "..") ||
+        fstat(directory_fd, &info) < 0 || !S_ISDIR(info.st_mode) ||
+        (info.st_uid != 0 && info.st_uid != geteuid()) || (info.st_mode & 0022) ||
+        fstatat(directory_fd, name, &info, AT_SYMLINK_NOFOLLOW) < 0 ||
+        !S_ISSOCK(info.st_mode) || (info.st_mode & 07777) != 0600)
+        return false;
+    *identity = (keel_obs_uds_identity_t){info.st_dev, info.st_ino, info.st_uid};
+    return true;
+}
+
+static bool uds_identity_matches(int directory_fd, const char *name,
+                                 const keel_obs_uds_identity_t *expected) {
+    keel_obs_uds_identity_t current;
+    return keel_obs_uds_identify(directory_fd, name, &current) &&
+           current.device == expected->device && current.inode == expected->inode &&
+           current.owner_uid == expected->owner_uid;
+}
+
+static bool uds_wait(int fd, short events, uint64_t expires) {
+    struct pollfd pfd = {fd, events, 0};
+    for (;;) {
+        const uint64_t now = obs_monotonic_now();
+        if (now >= expires)
+            return false;
+        const uint64_t remaining = expires - now;
+        const uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
+        const int ready = poll(&pfd, 1, ms > INT_MAX ? INT_MAX : (int)ms);
+        if (ready > 0)
+            return (pfd.revents & (events | POLLHUP)) != 0;
+        if (ready < 0 && errno != EINTR)
+            return false;
+    }
+}
+
+#if !defined(__linux__)
+/* Resolve the basename relative to the pinned FD without changing the
+ * calling process's working directory. The child only uses POSIX
+ * async-signal-safe calls and shares the nonblocking socket with its parent. */
+static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr *addr,
+                                socklen_t len, uint64_t expires) {
+    int done[2];
+    if (pipe(done) < 0)
+        return -1;
+    pid_t child = -1;
+    if (fcntl(done[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(done[1], F_SETFD, FD_CLOEXEC) == 0)
+        child = fork();
+    if (child == 0) {
+        if (fchdir(directory_fd) < 0)
+            _exit(2);
+        if (connect(fd, addr, len) == 0)
+            _exit(0);
+        _exit(errno == EINPROGRESS ? 1 : 2);
+    }
+    close(done[1]);
+    const bool ready = child > 0 && uds_wait(done[0], POLLIN, expires);
+    close(done[0]);
+    if (child > 0) {
+        int status;
+        pid_t reaped;
+        do {
+            reaped = waitpid(child, &status, ready ? 0 : WNOHANG);
+        } while (reaped < 0 && errno == EINTR);
+        if (reaped == 0) {
+            kill(child, SIGKILL);
+            do {
+                reaped = waitpid(child, &status, 0);
+            } while (reaped < 0 && errno == EINTR);
+        }
+        if (ready && reaped == child && WIFEXITED(status)) {
+            if (WEXITSTATUS(status) == 0)
+                return 0;
+            if (WEXITSTATUS(status) == 1) {
+                errno = EINPROGRESS;
+                return -1;
+            }
+        }
+    }
+    errno = ECONNREFUSED;
+    return -1;
+}
+#endif
+
+static int uds_connect(int directory_fd, const char *name, uint64_t expires) {
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+#if defined(__linux__)
+    const int len = snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s",
+                             directory_fd, name);
+    if (len < 0 || (size_t)len >= sizeof(addr.sun_path))
+        return -1;
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    const size_t len = strlen(name);
+    memcpy(addr.sun_path, name, len + 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0)
+        return -1;
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+#ifdef __APPLE__
+    addr.sun_len = (unsigned char)size;
+#endif
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+        goto fail;
+#endif
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0)
+        goto fail;
+#endif
+    const struct sockaddr *endpoint = (const struct sockaddr *)&addr;
+#if defined(__linux__)
+    const int connected = connect(fd, endpoint, size);
+#else
+    const int connected = uds_connect_relative(fd, directory_fd, endpoint, size, expires);
+#endif
+    if (connected < 0) {
+        int error;
+        socklen_t error_size = sizeof(error);
+        if (errno != EINPROGRESS || !uds_wait(fd, POLLOUT, expires) ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_size) < 0 || error)
+            goto fail;
+    }
+    return fd;
+fail:
+    close(fd);
+    return -1;
+}
+
+static bool uds_transfer(int fd, const void *request, void *reply, size_t len,
+                         uint64_t expires) {
+    size_t offset = 0;
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
+    while (offset < len) {
+        if (!uds_wait(fd, request ? POLLOUT : POLLIN, expires))
+            return false;
+        const ssize_t count = request
+            ? send(fd, (const unsigned char *)request + offset, len - offset, send_flags)
+            : recv(fd, (unsigned char *)reply + offset, len - offset, 0);
+        if (count > 0)
+            offset += (size_t)count;
+        else if (count == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            return false;
+    }
+    return true;
+}
+
+static bool uds_wire_header_valid(const keel_obs_wire_hdr_t *hdr) {
+    return hdr->magic == KEEL_OBS_WIRE_MAGIC && hdr->version == KEEL_OBS_WIRE_VERSION &&
+           hdr->opcode >= KEEL_OBS_OP_GET_MANIFEST && hdr->opcode <= KEEL_OBS_OP_POLL_RING &&
+           hdr->status <= KEEL_OBS_BREAKER_OPEN && hdr->payload_len <= KEEL_OBS_WIRE_MAX_PAYLOAD;
+}
+
+size_t keel_obs_uds_exchange(int directory_fd, const char *name,
+                             const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
+                             const void *request, size_t request_size,
+                             void *reply, size_t reply_capacity) {
+    keel_obs_wire_hdr_t tx, rx;
+    if (!timeout_ms || !identity || !request || request_size < sizeof(tx) ||
+        !reply || reply_capacity < sizeof(rx))
+        return 0;
+    const uint64_t now = obs_monotonic_now();
+    if (now == UINT64_MAX)
+        return 0;
+    const uint64_t expires = deadline(now, (uint64_t)timeout_ms * 1000000);
+    memcpy(&tx, request, sizeof(tx));
+    if (!uds_wire_header_valid(&tx) || tx.status || tx.payload_len != request_size - sizeof(tx) ||
+        (tx.flags && (tx.opcode != KEEL_OBS_OP_OPEN_LEASE || tx.flags != KEEL_OBS_WIRE_LEASE_ADMISSION)) ||
+        tx.crc32 != keel_obs_wire_crc32(&tx, (const unsigned char *)request + sizeof(tx)) ||
+        !uds_identity_matches(directory_fd, name, identity) || obs_monotonic_now() >= expires)
+        return 0;
+    const int fd = uds_connect(directory_fd, name, expires);
+    if (fd < 0)
+        return 0;
+    size_t size = 0;
+    unsigned char *body = (unsigned char *)reply + sizeof(rx);
+    if (peer_matches(fd, (uid_t)identity->owner_uid) &&
+        uds_identity_matches(directory_fd, name, identity) &&
+        uds_transfer(fd, request, NULL, request_size, expires) &&
+        uds_transfer(fd, NULL, &rx, sizeof(rx), expires) &&
+        uds_wire_header_valid(&rx) && rx.opcode == tx.opcode && rx.request_id == tx.request_id &&
+        rx.payload_len <= reply_capacity - sizeof(rx) &&
+        ((tx.flags == KEEL_OBS_WIRE_LEASE_ADMISSION && rx.status == KEEL_OBS_OK)
+            ? (rx.flags == KEEL_OBS_WIRE_LEASE_FRESH || rx.flags == KEEL_OBS_WIRE_LEASE_REPLAYED)
+            : rx.flags == 0) &&
+        uds_transfer(fd, NULL, body, rx.payload_len, expires) &&
+        rx.crc32 == keel_obs_wire_crc32(&rx, body) &&
+        uds_identity_matches(directory_fd, name, identity) && obs_monotonic_now() < expires) {
+        memcpy(reply, &rx, sizeof(rx));
+        size = sizeof(rx) + rx.payload_len;
+    }
+    close(fd);
+    return size;
+}
+
+static bool audit_complete_length(int fd, off_t length, off_t *boundary) {
+    char block[4096];
+    while (length > 0) {
+        const size_t count = length > (off_t)sizeof(block) ? sizeof(block) : (size_t)length;
+        const off_t offset = length - (off_t)count;
+        ssize_t got;
+        do {
+            got = pread(fd, block, count, offset);
+        } while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)count)
+            return false;
+        for (size_t i = count; i > 0; --i) {
+            if (block[i - 1] == '\n') {
+                *boundary = offset + (off_t)i;
+                return true;
+            }
+        }
+        length = offset;
+    }
+    *boundary = 0;
+    return true;
+}
+
+static bool audit_append_locked(int fd, const char *record, size_t length) {
+    struct stat info;
+    off_t boundary;
+    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || flock(fd, LOCK_EX) < 0 ||
+        fstat(fd, &info) < 0 || !audit_complete_length(fd, info.st_size, &boundary) ||
+        (boundary != info.st_size && ftruncate(fd, boundary) < 0))
+        return false;
+
+    /* Darwin checks RLIMIT_FSIZE at the current offset before applying
+     * O_APPEND. Position at the repaired end so that check sees the same end. */
+    if (lseek(fd, boundary, SEEK_SET) >= 0 && write(fd, record, length) == (ssize_t)length &&
+        fsync(fd) == 0)
+        return true;
+    if (ftruncate(fd, boundary) == 0)
+        fsync(fd);
+    return false;
+}
+
+bool keel_obs_audit_append(const char *path, const char *record, size_t length) {
+    if (!path || !path[0] || !record || !length || length > (size_t)SSIZE_MAX ||
+        record[length - 1] != '\n' || memchr(record, '\n', length - 1))
+        return false;
+    const int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                        0600);
+    if (fd < 0)
+        return false;
+    const bool written = audit_append_locked(fd, record, length);
+    return close(fd) == 0 && written;
+}
+
+static volatile sig_atomic_t obs_stop_requested;
+
+static void obs_request_stop(int signo) {
+    (void)signo;
+    obs_stop_requested = 1;
+}
+
+int keel_obs_install_stop_signals(void) {
+    struct sigaction action = {0};
+    struct sigaction previous;
+    action.sa_handler = obs_request_stop;
+    if (sigemptyset(&action.sa_mask) < 0 || sigaction(SIGINT, &action, &previous) < 0)
+        return -1;
+    if (sigaction(SIGTERM, &action, NULL) == 0)
+        return 0;
+    const int error = errno;
+    sigaction(SIGINT, &previous, NULL);
+    errno = error;
+    return -1;
+}
+
+bool keel_obs_stop_requested(void) {
+    return obs_stop_requested != 0;
+}
+
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     struct sockaddr_un addr = {0};
     size_t len = strlen(path);
@@ -794,6 +1097,34 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
     return result;
 }
 #else
+bool keel_obs_uds_identify(int directory_fd, const char *name,
+                           keel_obs_uds_identity_t *identity) {
+    (void)directory_fd; (void)name; (void)identity;
+    return false;
+}
+
+size_t keel_obs_uds_exchange(int directory_fd, const char *name,
+                             const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
+                             const void *request, size_t request_size,
+                             void *reply, size_t reply_capacity) {
+    (void)directory_fd; (void)name; (void)identity; (void)timeout_ms;
+    (void)request; (void)request_size; (void)reply; (void)reply_capacity;
+    return 0;
+}
+
+bool keel_obs_audit_append(const char *path, const char *record, size_t length) {
+    (void)path; (void)record; (void)length;
+    return false;
+}
+
+int keel_obs_install_stop_signals(void) {
+    return -1;
+}
+
+bool keel_obs_stop_requested(void) {
+    return false;
+}
+
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     (void)stub;
     (void)path;
