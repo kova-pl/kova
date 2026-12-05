@@ -295,40 +295,25 @@ inline std::string resolve_reported_path(const std::string& entry, std::string_v
     return canonical_string(fs::path(entry).parent_path() / value);
 }
 
-inline void remap_snapshot_paths(Stage1Snapshot& snapshot,
-                                 const std::string& from,
-                                 const std::string& to) {
-    const auto source = canonical_string(from);
-    const auto target = canonical_string(to);
-    const auto remap = [&](std::string& file) {
-        if (file.empty()) return;
-        if (resolve_reported_path(source, file) == source) file = target;
-    };
-    for (auto& file : snapshot.files) {
-        remap(file.path);
-        for (auto& import : file.imports) remap(import.file);
-    }
-    for (auto& symbol : snapshot.symbols) remap(symbol.file);
-    for (auto& reference : snapshot.references) {
-        remap(reference.file);
-        remap(reference.target_file);
-    }
-    for (auto& diagnostic : snapshot.diagnostics) remap(diagnostic.file);
-    for (auto& lint : snapshot.lints) remap(lint.file);
-}
-
 inline bool is_keel_compiler(const std::string& executable) {
     if (executable.empty()) return false;
     const auto output = run_process(executable, {"--version"});
     return output.status == 0 && output.out.find("keelc") != std::string::npos;
 }
 
+#if !KEEL_HOST_ONLY
 inline std::optional<Stage1Snapshot> snapshot_from_compiler(const std::string& compiler,
                                                            const std::string& entry) {
     if (compiler.empty()) return std::nullopt;
     const auto output = run_process(compiler, {"check", canonical_string(entry), "--emit-sema-json"});
-    return parse_snapshot_json(output.out);
+    try {
+        return parse_snapshot_json(output.out);
+    } catch (const std::runtime_error&) {
+        // The bootstrap compiler may not support semantic snapshot output.
+        return std::nullopt;
+    }
 }
+#endif
 
 inline const std::map<std::string, std::string>& lint_codes() {
     static const std::map<std::string, std::string> codes{
@@ -416,18 +401,15 @@ inline std::optional<Stage1Snapshot> snapshot_from_stage0(
 #endif
 
 inline std::optional<Stage1Snapshot> analyze_snapshot_for(const std::string& entry,
-                                                          const std::string& compiler) {
+                                                          [[maybe_unused]] const std::string& compiler) {
     const auto path = canonical_string(entry);
-#if KEEL_HOST_ONLY
-    (void)compiler;
-    return analyze_with_stage1(path, nullptr, true);
-#else
-    if (has_stage1_analyzer()) return analyze_with_stage1(path, nullptr, true);
-    if (!compiler.empty()) {
+#if !KEEL_HOST_ONLY
+    if (!has_stage1_analyzer()) {
         if (auto snapshot = snapshot_from_compiler(compiler, path)) return snapshot;
+        return snapshot_from_stage0(path);
     }
-    return snapshot_from_stage0(path);
 #endif
+    return analyze_with_stage1(path, nullptr, true);
 }
 
 inline bool snapshot_has_errors(const Stage1Snapshot& snapshot) {
@@ -443,13 +425,12 @@ inline bool fixable_lint(const Stage1Lint& lint) {
 
 inline bool validate_candidate(const std::string& entry,
                                const std::string& content,
-                               const std::string& compiler) {
+                               [[maybe_unused]] const std::string& compiler) {
     const auto path = canonical_string(entry);
     const SourceOverlay overlay{{path, content}};
     if (const auto snapshot = analyze_with_stage1(path, &overlay, true))
         return !snapshot_has_errors(*snapshot);
 #if KEEL_HOST_ONLY
-    (void)compiler;
     return false;
 #else
     if (!compiler.empty()) {
@@ -468,7 +449,7 @@ inline bool validate_candidate(const std::string& entry,
         const auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string());
         std::error_code error;
         fs::remove(candidate, error);
-        return snapshot && !snapshot_has_errors(*snapshot);
+        if (snapshot) return !snapshot_has_errors(*snapshot);
     }
     try {
         SemanticQueryOptions options;
@@ -1160,39 +1141,13 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
     const auto original = read_text_file(path);
     if (source == original) return analyze_snapshot_for(entry, compiler);
 
-    SourceOverlay overlay;
-    overlay.emplace(path, source);
-#if KEEL_HOST_ONLY
-    return analyze_with_stage1(path, &overlay, true);
-#else
-    if (has_stage1_analyzer()) return analyze_with_stage1(path, &overlay, true);
-
-    if (!compiler.empty()) {
-        std::error_code error;
-        const auto directory = fs::temp_directory_path(error);
-        if (!error) {
-            const auto candidate = directory /
-                ("keel-lint-" + std::to_string(next_temp_id()) + "-" +
-                 std::to_string(static_cast<unsigned long long>(
-                     std::chrono::steady_clock::now().time_since_epoch().count())) +
-                 ".keel");
-            if (atomic_write_file(candidate, source)) {
-                struct Cleanup {
-                    fs::path path;
-                    ~Cleanup() {
-                        std::error_code error;
-                        fs::remove(path, error);
-                    }
-                } cleanup{candidate};
-                if (auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string())) {
-                    remap_snapshot_paths(*snapshot, candidate.generic_string(), path);
-                    return snapshot;
-                }
-            }
-        }
-    }
-    return snapshot_from_stage0(path, &overlay);
+    const SourceOverlay overlay{{path, source}};
+#if !KEEL_HOST_ONLY
+    // Keep the original source path so the loader resolves imports in the project.
+    if (!has_stage1_analyzer())
+        return snapshot_from_stage0(path, &overlay);
 #endif
+    return analyze_with_stage1(path, &overlay, true);
 }
 
 inline bool source_uses_memory_manager(const SourceFileModel& model,

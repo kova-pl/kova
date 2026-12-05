@@ -1,11 +1,11 @@
 #pragma once
 
 #include "keel/driver/stage1_bridge.hpp"
-#include "keel/common/json.hpp"
 
 #include "json_string.hpp"
 
 #if !KEEL_HOST_ONLY
+#include "keel/common/json.hpp"
 #include "keel/driver/query_session.hpp"
 #include "semantic_tooling.hpp"
 #endif
@@ -357,7 +357,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Compiler discovery and Stage-1 JSON parsing
+// Compiler discovery and legacy snapshot parsing
 // ---------------------------------------------------------------------------
 
 inline std::string environment_value(const char* name) {
@@ -377,6 +377,8 @@ inline std::string discover_compiler(const std::string& hint = {}) {
     return "keelc";
 }
 
+#if !KEEL_HOST_ONLY
+// Older compilers can emit documentation data without Stage-1 body facts.
 inline int64_t json_int(const sema::Json& value, std::string_view key, int64_t fallback = 0) {
     return value.at(key).number<int64_t>().value_or(fallback);
 }
@@ -393,37 +395,23 @@ inline std::vector<std::string> json_strings(const sema::Json& value, std::strin
     return result;
 }
 
-inline Stage1Snapshot parse_stage1_snapshot(std::string_view text) {
+inline Stage1Snapshot parse_doc_snapshot(std::string_view text) {
     Stage1Snapshot snapshot;
     if (trim_view(text).empty()) return snapshot;
     try {
         const auto root = sema::JsonReader(text).read();
-        snapshot.schema_version = json_int(root, "schema_version");
         for (const auto& entry : root.at("files").items()) {
             Stage1File file;
             file.path = entry.at("path").text();
             file.package = entry.at("package").text();
             file.module_doc = entry.at("module_doc").text();
             file.import_names = json_strings(entry, "imports");
-            for (const auto& import : entry.at("import_decls").items()) {
-                Stage1Import value;
-                value.path = import.at("path").text();
-                value.alias = import.at("alias").text();
-                value.file = import.at("file").text();
-                value.resolved_path = import.at("resolved_path").text();
-                value.offset = json_int(import, "offset");
-                value.length = json_int(import, "length");
-                value.line = static_cast<int>(json_int(import, "line"));
-                value.col = static_cast<int>(json_int(import, "col"));
-                file.imports.push_back(std::move(value));
-            }
             snapshot.files.push_back(std::move(file));
         }
         for (const auto& entry : root.at("symbols").items()) {
             Stage1Symbol symbol;
             symbol.kind = entry.at("kind").text();
             symbol.name = entry.at("name").text();
-            symbol.qualified_name = entry.at("qualified_name").text();
             symbol.owner = entry.at("owner").text();
             symbol.signature = entry.at("signature").text();
             symbol.type = entry.at("type").text();
@@ -432,63 +420,16 @@ inline Stage1Snapshot parse_stage1_snapshot(std::string_view text) {
             symbol.is_pub = json_bool(entry, "is_pub");
             symbol.effects = json_strings(entry, "effects");
             symbol.file = entry.at("file").text();
-            symbol.offset = json_int(entry, "offset");
-            symbol.length = json_int(entry, "length");
             symbol.line = static_cast<int>(json_int(entry, "line"));
             symbol.col = static_cast<int>(json_int(entry, "col"));
-            symbol.end_line = static_cast<int>(json_int(entry, "end_line"));
-            symbol.end_col = static_cast<int>(json_int(entry, "end_col"));
             snapshot.symbols.push_back(std::move(symbol));
-        }
-        for (const auto& entry : root.at("diagnostics").items()) {
-            Stage1Diagnostic diagnostic;
-            diagnostic.code = entry.at("code").text();
-            diagnostic.severity = entry.at("severity").text();
-            diagnostic.message = entry.at("message").text();
-            diagnostic.hint = entry.at("hint").text();
-            diagnostic.file = entry.at("file").text();
-            diagnostic.offset = json_int(entry, "offset");
-            diagnostic.length = json_int(entry, "length");
-            diagnostic.line = static_cast<int>(json_int(entry, "line"));
-            diagnostic.col = static_cast<int>(json_int(entry, "col"));
-            snapshot.diagnostics.push_back(std::move(diagnostic));
-        }
-        for (const auto& entry : root.at("lints").items()) {
-            Stage1Lint lint;
-            lint.rule = entry.at("rule").text();
-            lint.code = entry.at("code").text();
-            lint.severity = entry.at("severity").text();
-            lint.message = entry.at("message").text();
-            lint.file = entry.at("file").text();
-            lint.offset = json_int(entry, "offset");
-            lint.length = json_int(entry, "length");
-            lint.line = static_cast<int>(json_int(entry, "line"));
-            lint.col = static_cast<int>(json_int(entry, "col"));
-            lint.fix_title = entry.at("fix_title").text();
-            lint.fix_start = json_int(entry, "fix_start");
-            lint.fix_end = json_int(entry, "fix_end");
-            lint.fix_replacement = entry.at("fix_replacement").text();
-            snapshot.lints.push_back(std::move(lint));
         }
     } catch (const std::exception&) {
         return {};
     }
     return snapshot;
 }
-
-inline std::optional<Stage1Snapshot> analyze_for_doc(const std::string& path, const std::string& compiler_exe) {
-    if (auto snapshot = analyze_with_stage1(path); snapshot && !snapshot->files.empty()) return snapshot;
-#if KEEL_HOST_ONLY
-    (void)compiler_exe;
-#else
-    const auto compiler = discover_compiler(compiler_exe);
-    if (compiler.empty()) return std::nullopt;
-    const auto result = run_process(compiler, {"check", path, "--emit-sema-json"});
-    auto snapshot = parse_stage1_snapshot(result.out);
-    if (!snapshot.files.empty() || !snapshot.symbols.empty()) return snapshot;
 #endif
-    return std::nullopt;
-}
 
 // ---------------------------------------------------------------------------
 // Documentation model
@@ -891,10 +832,6 @@ inline std::string item_anchor(const DocItem& item, std::string_view parent = {}
     if (parent.empty()) return sanitize_anchor(item.kind + "." + item.name);
     return sanitize_anchor(item.kind + "." + std::string(parent) + "." + item.name);
 }
-
-// ---------------------------------------------------------------------------
-// Stage-0 fallback
-// ---------------------------------------------------------------------------
 
 #if !KEEL_HOST_ONLY
 inline DocItem parse_bdoc_item(const sema::Json& value) {
@@ -1310,7 +1247,7 @@ inline void assign_module_names(DocPackage& package) {
     }
 }
 
-inline DocPackage build_package(const fs::path& input, const std::string& compiler_hint) {
+inline DocPackage build_package(const fs::path& input) {
     DocPackage package;
     std::error_code error;
     const auto absolute = fs::absolute(input, error);
@@ -1335,27 +1272,30 @@ inline DocPackage build_package(const fs::path& input, const std::string& compil
         return left.generic_string() < right.generic_string();
     });
     std::unordered_set<std::string> remaining(allowed.begin(), allowed.end());
-#if KEEL_HOST_ONLY
-    (void)compiler_hint;
-    const std::string compiler;
-#else
-    const auto compiler = discover_compiler(compiler_hint);
+#if !KEEL_HOST_ONLY
+    const auto compiler = discover_compiler();
 #endif
     for (const auto& file : files) {
         const auto canonical = canonical_path(file);
         if (!remaining.contains(canonical)) continue;
         PathResolver resolver(package.root, file.parent_path(), allowed);
-        if (auto snapshot = analyze_for_doc(canonical, compiler)) {
+        auto snapshot = analyze_with_stage1(canonical);
+#if !KEEL_HOST_ONLY
+        if (!snapshot || snapshot->files.empty()) {
+            const auto result = run_process(compiler, {"check", canonical, "--emit-sema-json"});
+            snapshot = parse_doc_snapshot(result.out);
+        }
+#endif
+        if (snapshot && !snapshot->files.empty()) {
             add_snapshot(package, *snapshot, resolver, remaining);
-            if (!remaining.contains(canonical)) continue;
         }
 #if !KEEL_HOST_ONLY
-        if (auto module = analyze_stage0_module(canonical)) {
-            module->path = canonical;
-            module->name = module_display_name(canonical);
-            if (module->module_doc.empty()) module->module_doc = source_module_doc(read_file(canonical));
-            package.modules.push_back(std::move(*module));
-            remaining.erase(canonical);
+        if (remaining.contains(canonical)) {
+            if (auto module = analyze_stage0_module(canonical)) {
+                if (module->module_doc.empty()) module->module_doc = source_module_doc(read_file(canonical));
+                package.modules.push_back(std::move(*module));
+                remaining.erase(canonical);
+            }
         }
 #endif
     }
@@ -2726,7 +2666,7 @@ inline int run_doc_cli(int argc, char** argv) {
         return 1;
     }
 #endif
-    const auto package = build_package(input, {});
+    const auto package = build_package(input);
     if (package.modules.empty()) {
         std::cerr << "error: no Keel sources found in `" << input.string() << "`\n";
         return 1;

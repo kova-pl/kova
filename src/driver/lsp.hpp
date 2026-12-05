@@ -653,19 +653,12 @@ private:
 #if !KEEL_HOST_ONLY
     // ── Fallback (Stage-0) implementation ────────────────────────────────────
 
-    static std::size_t utf8_width(unsigned char first) {
-        if (first < 0xc0) return 1;
-        if (first < 0xe0) return 2;
-        if (first < 0xf0) return 3;
-        return 4;
-    }
-
     static Position legacy_position(const SourceFile& file, uint32_t offset) {
         const auto point = file.line_col(offset);
         const auto line = file.line_text(point.line);
         std::size_t units = 0;
         for (std::size_t i = 0; i < std::min(line.size(), std::size_t{point.col - 1});) {
-            const auto width = utf8_width(static_cast<unsigned char>(line[i]));
+            const auto width = Text::width(static_cast<unsigned char>(line[i]));
             units += width == 4 ? 2 : 1;
             i += width;
         }
@@ -681,7 +674,7 @@ private:
         std::size_t i = 0;
         uint32_t units = 0;
         while (i < text.size() && units < *column) {
-            const auto width = utf8_width(static_cast<unsigned char>(text[i]));
+            const auto width = Text::width(static_cast<unsigned char>(text[i]));
             units += width == 4 ? 2 : 1;
             i += width;
         }
@@ -1971,13 +1964,25 @@ private:
                R"("serverInfo":{"name":"keelc","version":"0.2.0"}})";
     }
 
-    void handle_stage1_request(std::string_view method, const Json& params, std::string_view id) {
-        if (method == "workspace/symbol") {
+    void handle_request(std::string_view method, const Json& params, std::string_view id) {
+        const bool workspace_symbol = method == "workspace/symbol";
+        const auto path = workspace_symbol ? std::string{} : path_for(params.at("textDocument").at("uri").text());
+#if !KEEL_HOST_ONLY
+        if (stage1_ && !path.empty()) probe_stage1(path);
+        if (!stage1_) {
+            if (method == "textDocument/hover")
+                reply(id, path.empty() ? "null" : fallback_hover(path, params.at("position")));
+            else if (method == "textDocument/formatting")
+                reply(id, path.empty() ? "[]" : fallback_formatting(path));
+            else
+                error(id, -32601, "Method not found");
+            return;
+        }
+#endif
+        if (workspace_symbol) {
             reply(id, workspace_symbols(params));
             return;
         }
-        const auto uri = params.at("textDocument").at("uri").text();
-        const auto path = path_for(uri);
         if (path.empty()) {
             if (method == "textDocument/semanticTokens/full") {
                 reply(id, "{\"data\":[]}");
@@ -2027,32 +2032,6 @@ private:
         } else {
             error(id, -32601, "Method not found");
         }
-    }
-
-    void handle_request(std::string_view method, const Json& params, std::string_view id) {
-#if KEEL_HOST_ONLY
-        handle_stage1_request(method, params, id);
-#else
-        if (stage1_) {
-            if (method != "workspace/symbol") {
-                const auto uri = params.at("textDocument").at("uri").text();
-                const auto path = path_for(uri);
-                if (!path.empty()) probe_stage1(path);
-            }
-        }
-        if (stage1_) {
-            handle_stage1_request(method, params, id);
-            return;
-        }
-        const auto uri = params.at("textDocument").at("uri").text();
-        const auto path = path_for(uri);
-        if (method == "textDocument/hover")
-            reply(id, path.empty() ? "null" : fallback_hover(path, params.at("position")));
-        else if (method == "textDocument/formatting")
-            reply(id, path.empty() ? "[]" : fallback_formatting(path));
-        else
-            error(id, -32601, "Method not found");
-#endif
     }
 
     bool dispatch(const Json& message) {
