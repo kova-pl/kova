@@ -13,6 +13,7 @@
 #include <string.h>
 
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <mach/mach.h>
 #endif
 
@@ -1184,6 +1185,45 @@ static void append_torn_audit_tail(const char *path) {
     CHECK(close(fd) == 0);
 }
 
+#ifdef __APPLE__
+static bool lower_audit_limit_after_query;
+static rlim_t lowered_audit_limit;
+
+/* The runtime is linked statically. Return the old limit to its precheck
+ * while making the following file operation see the new limit. */
+int getrlimit(int resource, struct rlimit *limit) {
+    int (*system_getrlimit)(int, struct rlimit *);
+    void *symbol = dlsym(RTLD_NEXT, "getrlimit");
+    CHECK(symbol && sizeof(system_getrlimit) == sizeof(symbol));
+    memcpy(&system_getrlimit, &symbol, sizeof(system_getrlimit));
+    const int result = system_getrlimit(resource, limit);
+    if (result == 0 && resource == RLIMIT_FSIZE && lower_audit_limit_after_query) {
+        lower_audit_limit_after_query = false;
+        struct rlimit lowered = *limit;
+        lowered.rlim_cur = lowered_audit_limit;
+        CHECK(setrlimit(RLIMIT_FSIZE, &lowered) == 0);
+    }
+    return result;
+}
+#endif
+
+typedef struct {
+    const char *path;
+    const char *record;
+    size_t length;
+} audit_append_test_t;
+
+static void *reject_limited_audit_append(void *context) {
+    const audit_append_test_t *test = context;
+    CHECK(!keel_obs_audit_append(test->path, test->record, test->length));
+    struct sigaction action;
+    CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+    sigset_t mask;
+    CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    CHECK(sigismember(&mask, SIGXFSZ) == 0);
+    return NULL;
+}
+
 static void audit_append_repair(void) {
     char dir[] = "/tmp/keel-obs-audit.XXXXXXXX";
     CHECK(mkdtemp(dir));
@@ -1206,15 +1246,30 @@ static void audit_append_repair(void) {
     CHECK(!keel_obs_audit_append(path, complete, sizeof(complete) - 1));
     check_audit_contents(path, first);
 
-    const rlim_t remaining_bytes[] = {0, 3};
-    for (size_t i = 0; i < ARRAY_COUNT(remaining_bytes); ++i) {
-        append_torn_audit_tail(path);
+    const rlim_t boundary = sizeof(first) - 1;
+    const struct {
+        rlim_t limit;
+        bool torn_tail;
+        rlim_t lower_to;
+    } cases[] = {
+        {boundary, true, 0},
+        {boundary + 3, true, 0},
+#ifdef __APPLE__
+        {boundary + 3, false, boundary},     /* Reject the append after precheck. */
+        {boundary + 3, true, boundary - 1},  /* Reject tail repair after precheck. */
+#endif
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+        if (cases[i].torn_tail)
+            append_torn_audit_tail(path);
+        CHECK(stat(path, &info) == 0);
+        const off_t initial_size = info.st_size;
         const pid_t child = fork();
         CHECK(child >= 0);
         if (child == 0) {
             struct rlimit limit;
             CHECK(getrlimit(RLIMIT_FSIZE, &limit) == 0);
-            limit.rlim_cur = sizeof(first) - 1 + remaining_bytes[i];
+            limit.rlim_cur = cases[i].limit;
             struct sigaction action = {.sa_handler = SIG_DFL};
             sigset_t file_size_signal;
             CHECK(sigemptyset(&action.sa_mask) == 0);
@@ -1223,17 +1278,27 @@ static void audit_append_repair(void) {
             CHECK(sigaddset(&file_size_signal, SIGXFSZ) == 0);
             CHECK(pthread_sigmask(SIG_UNBLOCK, &file_size_signal, NULL) == 0);
             CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
-            CHECK(!keel_obs_audit_append(path, next, sizeof(next) - 1));
-            CHECK(sigaction(SIGXFSZ, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
-            sigset_t mask;
-            CHECK(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
-            CHECK(sigismember(&mask, SIGXFSZ) == 0);
+            audit_append_test_t test = {path, next, sizeof(next) - 1};
+#ifdef __APPLE__
+            if (cases[i].lower_to) {
+                lowered_audit_limit = cases[i].lower_to;
+                lower_audit_limit_after_query = true;
+                /* Keep another thread eligible to receive process-directed SIGXFSZ. */
+                join_thread(start_thread(reject_limited_audit_append, &test));
+                CHECK(!lower_audit_limit_after_query);
+            } else
+#endif
+                reject_limited_audit_append(&test);
             _exit(0);
         }
         int status;
         CHECK(waitpid(child, &status, 0) == child);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-        check_audit_contents(path, first);
+        if (cases[i].lower_to && cases[i].torn_tail) {
+            CHECK(stat(path, &info) == 0 && info.st_size == initial_size);
+        } else {
+            check_audit_contents(path, first);
+        }
     }
 
     append_torn_audit_tail(path);

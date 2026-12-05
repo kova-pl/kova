@@ -33,9 +33,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
-#if defined(__APPLE__)
 #include <pthread.h>
-#endif
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -1040,10 +1038,59 @@ static bool audit_file_size_allowed(uintmax_t size) {
            (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
 }
 
+/* Only the size-changing syscall needs signal protection. Keep it in place
+ * through the syscall even if the appending thread is being cancelled. */
+static ssize_t audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
+    int cancel_state;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
+        return -1;
+
+    ssize_t result = -1;
+#if defined(__linux__)
+    sigset_t file_size_signal, previous_mask, pending;
+    if (sigemptyset(&file_size_signal) < 0 || sigaddset(&file_size_signal, SIGXFSZ) < 0 ||
+        pthread_sigmask(SIG_BLOCK, &file_size_signal, &previous_mask) != 0)
+        goto finish;
+    if (sigpending(&pending) < 0) {
+        pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+        goto finish;
+    }
+#else
+    /* Darwin delivers SIGXFSZ to the process, where any eligible thread can
+     * receive it. Serialize temporary changes to the process disposition. */
+    static pthread_mutex_t disposition_lock = PTHREAD_MUTEX_INITIALIZER;
+    struct sigaction ignore = {.sa_handler = SIG_IGN};
+    struct sigaction previous_action;
+    if (sigemptyset(&ignore.sa_mask) < 0 || pthread_mutex_lock(&disposition_lock) != 0)
+        goto finish;
+    if (sigaction(SIGXFSZ, &ignore, &previous_action) < 0) {
+        pthread_mutex_unlock(&disposition_lock);
+        goto finish;
+    }
+#endif
+
+    result = record ? write(fd, record, length) : ftruncate(fd, boundary);
+#if defined(__linux__)
+    /* A limit failure can queue SIGXFSZ on this thread. Preserve a signal
+     * that was already pending and only drain a newly generated one. */
+    if (result < 0 && errno == EFBIG && sigismember(&pending, SIGXFSZ) == 0) {
+        const struct timespec immediate = {0};
+        while (sigtimedwait(&file_size_signal, NULL, &immediate) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+#else
+    sigaction(SIGXFSZ, &previous_action, NULL);
+    pthread_mutex_unlock(&disposition_lock);
+#endif
+
+finish:
+    pthread_setcancelstate(cancel_state, NULL);
+    return result;
+}
+
 static bool audit_truncate(int fd, off_t boundary) {
-    /* Darwin can deliver SIGXFSZ to another thread. Avoid asking the kernel
-     * for a length beyond the process limit, even when shrinking the file. */
-    return audit_file_size_allowed((uintmax_t)boundary) && ftruncate(fd, boundary) == 0;
+    return audit_file_size_allowed((uintmax_t)boundary) &&
+           audit_change_size(fd, NULL, 0, boundary) == 0;
 }
 
 static bool audit_append_locked(int fd, const char *record, size_t length) {
@@ -1059,7 +1106,7 @@ static bool audit_append_locked(int fd, const char *record, size_t length) {
      * With room for at least one byte, a limit-clipped write can be rolled back. */
     if (lseek(fd, boundary, SEEK_SET) >= 0 &&
         audit_file_size_allowed((uintmax_t)boundary + 1) &&
-        write(fd, record, length) == (ssize_t)length &&
+        audit_change_size(fd, record, length, boundary) == (ssize_t)length &&
         fsync(fd) == 0)
         return true;
     if (audit_truncate(fd, boundary))

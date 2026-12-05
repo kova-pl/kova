@@ -400,8 +400,9 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
 
 /* Append one newline-terminated audit record to a regular file on POSIX.
  * Lock across tail repair, append and sync. On write or sync failure, try to
- * restore the last complete record boundary and report failure. Check the
- * process file-size limit before truncating or appending at the repaired end. */
+ * restore the last complete record boundary and report failure. Suppress
+ * SIGXFSZ during each write or truncate and restore the prior signal settings.
+ * On macOS the temporary suppression applies to the process. */
 bool keel_obs_audit_append(const char *path, const char *record, size_t length);
 
 /* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.
