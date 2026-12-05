@@ -1,9 +1,19 @@
 #pragma once
 
-#include "keel/frontend/ast.hpp"
 #include "keel/sema/type.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace keel {
+
+enum class BindingMode;
+
+}  // namespace keel
 
 namespace keel::sema {
 
@@ -22,7 +32,7 @@ struct CheckedPattern {
     uint64_t value = 0;
     SemTypeId owner = kInvalidType;
     std::string binding{};
-    BindingMode mode = BindingMode::Read;
+    BindingMode mode{};  // BindingMode::Read
     std::vector<CheckedPattern> children{};
     std::vector<uint64_t> widths{};
     std::optional<size_t> rest{};

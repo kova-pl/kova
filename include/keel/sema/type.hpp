@@ -1,22 +1,51 @@
 #pragma once
 
-#include "keel/frontend/ast.hpp"
+#include "keel/common/arena.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <algorithm>
 #include <bit>
 #include <vector>
 #include <unordered_set>
 
+namespace keel {
+
+struct ExprTag;
+using ExprId = Handle<ExprTag>;
+enum class RefCap : uint8_t;
+
+}  // namespace keel
+
 namespace keel::sema {
 
 using keel::RefCap;
 using SemTypeId = uint32_t;
 inline constexpr SemTypeId kInvalidType = 0xFFFF'FFFFu;
+
+namespace detail {
+
+// Match the RefCap enumerators defined in ast.hpp.
+inline constexpr RefCap kRefCapAny{0};
+inline constexpr RefCap kRefCapMut{1};
+inline constexpr RefCap kRefCapFrozen{2};
+inline constexpr RefCap kRefCapTempRo{3};
+
+inline std::string_view ref_cap_prefix(RefCap cap) {
+    switch (cap) {
+        case kRefCapMut: return "ref mut ";
+        case kRefCapFrozen: return "ref frozen ";
+        default: return "ref ";
+    }
+}
+
+}  // namespace detail
 
 struct PrimType {
     enum class Kind : uint8_t { Void, Bool, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, ISize, USize, F32, F64, Char, String, Bytes, ArenaMgr, Error, Unknown };
@@ -63,7 +92,7 @@ struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
 struct HeapRefSem {
     SemTypeId inner = kInvalidType;
     bool is_ffi_pointer = false;
-    RefCap cap = RefCap::Any;
+    RefCap cap = detail::kRefCapAny;
 };
 struct RawPointerSem { SemTypeId pointee; bool is_mut; };
 
@@ -214,7 +243,7 @@ public:
         return id;
     }
 
-    SemTypeId make_heap_ref(SemTypeId inner, RefCap cap = RefCap::Any) {
+    SemTypeId make_heap_ref(SemTypeId inner, RefCap cap = detail::kRefCapAny) {
         for (SemTypeId i = 0; i < types_.size(); ++i) {
             if (auto* h = std::get_if<HeapRefSem>(&types_[i].kind)) {
                 if (h->inner == inner && !h->is_ffi_pointer && h->cap == cap) return i;
@@ -304,7 +333,7 @@ public:
                     return name + "]";
                 }
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                return std::string(ref_prefix(type.cap)) + generic_spelling(type.inner);
+                return std::string(detail::ref_cap_prefix(type.cap)) + generic_spelling(type.inner);
             } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
                 return "Option[" + generic_spelling(type.inner) + "]";
             } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
@@ -618,7 +647,7 @@ public:
         if (auto* ha = std::get_if<HeapRefSem>(&types_[expected].kind)) {
             if (auto* hb = std::get_if<HeapRefSem>(&types_[actual].kind)) {
                 return ha->inner == hb->inner && ha->is_ffi_pointer == hb->is_ffi_pointer &&
-                    (ha->cap == hb->cap || ha->cap == RefCap::Any);
+                    (ha->cap == hb->cap || ha->cap == detail::kRefCapAny);
             }
         }
         if (auto* oa = std::get_if<OptionTypeSem>(&types_[expected].kind)) {
@@ -691,9 +720,9 @@ public:
                 } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                     return "Array_" + std::to_string(v.length) + "_" + mangle(v.element);
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                    std::string s = v.cap == RefCap::Mut ? "MutRef_" :
-                        v.cap == RefCap::Frozen ? "FrozenRef_" :
-                        v.cap == RefCap::TempRo ? "TempRoRef_" : "Ref_";
+                    std::string s = v.cap == detail::kRefCapMut ? "MutRef_" :
+                        v.cap == detail::kRefCapFrozen ? "FrozenRef_" :
+                        v.cap == detail::kRefCapTempRo ? "TempRoRef_" : "Ref_";
                     s += mangle(v.inner);
                     return s;
                 } else if constexpr (std::is_same_v<T, RawPointerSem>) {
@@ -766,7 +795,7 @@ public:
                 } else if constexpr (std::is_same_v<T, StructTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                    return std::string(ref_prefix(v.cap)) + to_string(v.inner);
+                    return std::string(detail::ref_cap_prefix(v.cap)) + to_string(v.inner);
                 } else if constexpr (std::is_same_v<T, RawPointerSem>) {
                     return std::string(v.is_mut ? "*mut " : "*") + to_string(v.pointee);
                 } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
@@ -880,10 +909,10 @@ private:
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return !type.is_ffi_pointer && (property == Property::Reference ||
-                    (property == Property::MutableRef && type.cap == RefCap::Mut) ||
-                    (property == Property::TempRef && type.cap == RefCap::TempRo) ||
-                    (property == Property::UniversalRef && (type.cap == RefCap::Any || type.cap == RefCap::TempRo)) ||
-                    (property == Property::UnsafeCell && type.cap == RefCap::Mut && has(type.inner)) ||
+                    (property == Property::MutableRef && type.cap == detail::kRefCapMut) ||
+                    (property == Property::TempRef && type.cap == detail::kRefCapTempRo) ||
+                    (property == Property::UniversalRef && (type.cap == detail::kRefCapAny || type.cap == detail::kRefCapTempRo)) ||
+                    (property == Property::UnsafeCell && type.cap == detail::kRefCapMut && has(type.inner)) ||
                     (property == Property::ArenaHandle && has(type.inner)));
             } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                 return property == Property::Reference || property == Property::NoEquality;
