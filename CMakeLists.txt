@@ -1241,30 +1241,123 @@ function(keel_add_migrated_l3_test suite)
                 ${ARGN})
 endfunction()
 
-function(keel_find_l3_llvm_tool variable tool)
-    find_program(${variable} NAMES "${tool}" "${tool}-${LLVM_VERSION_MAJOR}"
-        PATHS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
-    find_program(${variable} NAMES "${tool}-${LLVM_VERSION_MAJOR}" "${tool}"
-        HINTS "C:/Program Files/LLVM/bin")
-
-    set(expected "${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}.${LLVM_VERSION_PATCH}")
-    if(NOT ${variable})
-        message(FATAL_ERROR "Migrated L3 tests require ${tool} from LLVM ${expected}. "
-            "Install the matching LLVM tools or set ${variable} to the executable.")
-    endif()
-
-    set(executable "${${variable}}")
+function(keel_check_l3_llvm_tool result executable)
     execute_process(COMMAND "${executable}" --version
-        RESULT_VARIABLE status OUTPUT_VARIABLE version ERROR_VARIABLE diagnostic TIMEOUT 10)
-    string(REGEX MATCH "version ([0-9]+\\.[0-9]+\\.[0-9]+)" reported "${version}")
-    if(NOT status STREQUAL "0" OR NOT CMAKE_MATCH_1 STREQUAL expected)
-        message(FATAL_ERROR "${variable} (${executable}) must be ${tool} from LLVM ${expected}. "
-            "Set ${variable} to the matching executable.\n${version}${diagnostic}")
+        RESULT_VARIABLE status OUTPUT_VARIABLE version ERROR_QUIET TIMEOUT 10)
+    string(REGEX MATCH "LLVM version ([0-9]+\\.[0-9]+\\.[0-9]+)" reported "${version}")
+    set(expected "${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}.${LLVM_VERSION_PATCH}")
+    if(status STREQUAL "0" AND CMAKE_MATCH_1 STREQUAL expected)
+        set(${result} TRUE PARENT_SCOPE)
+    else()
+        set(${result} FALSE PARENT_SCOPE)
     endif()
+endfunction()
+
+function(keel_find_l3_llvm_tool variable tool)
+    set(${variable} "" CACHE FILEPATH "Path to ${tool} from the selected LLVM SDK")
+    if(${variable})
+        keel_check_l3_llvm_tool(matches "${${variable}}")
+        if(NOT matches)
+            message(FATAL_ERROR "${variable} (${${variable}}) must be ${tool} from LLVM ${LLVM_PACKAGE_VERSION}.")
+        endif()
+        return()
+    endif()
+
+    set(directories "${LLVM_TOOLS_BINARY_DIR}")
+    if(WIN32)
+        list(APPEND directories "$ENV{ProgramFiles}/LLVM/bin")
+    endif()
+    cmake_path(CONVERT "$ENV{PATH}" TO_CMAKE_PATH_LIST path)
+    list(APPEND directories ${path})
+    list(REMOVE_DUPLICATES directories)
+    foreach(directory IN LISTS directories)
+        foreach(name IN ITEMS "${tool}" "${tool}-${LLVM_VERSION_MAJOR}")
+            set(candidate "${directory}/${name}${CMAKE_EXECUTABLE_SUFFIX}")
+            if(EXISTS "${candidate}")
+                keel_check_l3_llvm_tool(matches "${candidate}")
+                if(matches)
+                    set(${variable} "${candidate}" PARENT_SCOPE)
+                    return()
+                endif()
+            endif()
+        endforeach()
+    endforeach()
 endfunction()
 
 keel_find_l3_llvm_tool(KEEL_L3_LLVM_OPT opt)
 keel_find_l3_llvm_tool(KEEL_L3_LLVM_AS llvm-as)
+if(NOT KEEL_L3_LLVM_OPT OR NOT KEEL_L3_LLVM_AS)
+    # The Windows CI fallback SDK installs LLVM libraries with LLVM_BUILD_TOOLS=OFF.
+    # Use that same SDK's IR reader, verifier and pass pipeline for the test invocations.
+    set(_keel_l3_llvm_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_llvm_probe.cpp")
+    file(GENERATE OUTPUT "${_keel_l3_llvm_probe}" CONTENT [=[
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <string_view>
+
+int main(int argc, char** argv) {
+    const auto arg = [argv](int i) { return std::string_view(argv[i]); };
+    const char* input;
+    const bool optimize = argc == 6 && arg(1) == "-passes=default<O2>,verify" &&
+                          arg(2) == "-S" && arg(4) == "-o" && arg(5) == "-";
+    if (argc == 3 && arg(1) == "--disable-output") {
+        input = argv[2];
+    } else if (argc == 4 && arg(1) == "-passes=verify" && arg(2) == "-disable-output") {
+        input = argv[3];
+    } else if (optimize) {
+        input = argv[3];
+    } else {
+        llvm::errs() << "Unsupported LLVM IR test arguments\n";
+        return 2;
+    }
+
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseIRFile(input, diagnostic, context);
+    if (!module) {
+        diagnostic.print(argv[0], llvm::errs());
+        return 1;
+    }
+    if (llvm::verifyModule(*module, &llvm::errs())) return 1;
+    if (optimize) {
+        llvm::LoopAnalysisManager loops;
+        llvm::FunctionAnalysisManager functions;
+        llvm::CGSCCAnalysisManager sccs;
+        llvm::ModuleAnalysisManager modules;
+        llvm::PassBuilder builder;
+        builder.registerLoopAnalyses(loops);
+        builder.registerFunctionAnalyses(functions);
+        builder.registerCGSCCAnalyses(sccs);
+        builder.registerModuleAnalyses(modules);
+        builder.crossRegisterProxies(loops, functions, sccs, modules);
+        auto pipeline = builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+        pipeline.run(*module, modules);
+        if (llvm::verifyModule(*module, &llvm::errs())) return 1;
+        module->print(llvm::outs(), nullptr);
+    }
+    return 0;
+}
+]=])
+    add_executable(keel_l3_llvm_probe "${_keel_l3_llvm_probe}")
+    target_include_directories(keel_l3_llvm_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    if(_keel_lld_is_shared)
+        target_link_libraries(keel_l3_llvm_probe PRIVATE ${_keel_llvm_link_libs})
+    else()
+        llvm_map_components_to_libnames(_keel_l3_llvm_libs irreader passes)
+        target_link_libraries(keel_l3_llvm_probe PRIVATE ${_keel_l3_llvm_libs})
+    endif()
+    keel_apply_rpath(keel_l3_llvm_probe)
+    foreach(tool IN ITEMS KEEL_L3_LLVM_OPT KEEL_L3_LLVM_AS)
+        if(NOT ${tool})
+            set(${tool} "$<TARGET_FILE:keel_l3_llvm_probe>")
+        endif()
+    endforeach()
+endif()
 keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
     --llvm-as "${KEEL_L3_LLVM_AS}")
 keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
@@ -1282,12 +1375,118 @@ foreach(suite IN ITEMS frontend global_cache pipeline)
     set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
 endforeach()
 
-keel_add_migrated_l3_test(ed25519)
-set_tests_properties(keelc_ed25519_tests PROPERTIES ENVIRONMENT "CC=\"${CMAKE_C_COMPILER}\"")
+add_library(keel_l3_ed25519_probe SHARED src/runtime/rt_ed25519.c)
+target_include_directories(keel_l3_ed25519_probe PRIVATE include)
+set_target_properties(keel_l3_ed25519_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+keel_enable_warnings(keel_l3_ed25519_probe)
 
-keel_add_migrated_l3_test(obs_client_cursor)
-set_tests_properties(keelc_obs_client_cursor_tests PROPERTIES ENVIRONMENT
-    "KEEL_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};CXX=${CMAKE_CXX_COMPILER}")
+# The pinned migrations have standalone setup routines that compile their own
+# probes. Keep their assertions and supply the artifacts built by this toolchain.
+set(_keel_l3_native_runner "${CMAKE_CURRENT_BINARY_DIR}/run_l3_native_test.py")
+file(GENERATE OUTPUT "${_keel_l3_native_runner}" CONTENT [=[
+import ctypes
+from pathlib import Path
+import runpy
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+def write_cursor_probe(source, output):
+    # Match the original platform guards and clock in the C++ cursor suite.
+    clock = "timespec ts{}; require(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0, \"cannot read monotonic clock\");\n" \
+            "return std::uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;"
+    dispatch_start = 'else if (s == "half_open") scenario_half_open();'
+    dispatch_end = 'else { std::cerr << "unknown scenario: "'
+    for anchor in (clock, dispatch_start, dispatch_end):
+        if source.count(anchor) != 1:
+            raise ValueError(f"Cursor probe needs an updated platform guard around {anchor!r}")
+    source = source.replace(clock, "#ifdef _WIN32\n"
+        "return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();\n"
+        "#else\n" + clock + "\n#endif")
+    source = source.replace(dispatch_start, "#ifndef _WIN32\n" + dispatch_start)
+    source = source.replace(dispatch_end, "#endif\n" + dispatch_end)
+    Path(output).write_text(source, encoding="utf-8")
+
+
+def run_ed25519(module, library):
+    class Ed25519Tests(module["Ed25519Tests"]):
+        @classmethod
+        def setUpClass(cls):
+            cls.native = ctypes.CDLL(library)
+            byte_pointer = module["BytePointer"]
+            size = ctypes.c_size_t
+            signatures = {
+                "public_key_from_seed": (None, [byte_pointer, byte_pointer]),
+                "sign": (None, [byte_pointer, byte_pointer, byte_pointer, size]),
+                "verify": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size]),
+                "verify_parts": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size,
+                                                byte_pointer, size]),
+            }
+            for name, (restype, argtypes) in signatures.items():
+                function = getattr(cls.native, f"keel_ed25519_{name}")
+                function.restype = restype
+                function.argtypes = argtypes
+
+    return unittest.defaultTestLoader.loadTestsFromTestCase(Ed25519Tests)
+
+
+def run_cursor(module, probe, compiler, wrap_calloc):
+    class ObsClientCursorTests(module["ObsClientCursorTests"]):
+        @classmethod
+        def setUpClass(cls):
+            directory = TemporaryDirectory(prefix="keel-obs-cursor-")
+            cls.addClassCleanup(directory.cleanup)
+            cls.work = Path(directory.name).resolve()
+            cls.probe = Path(probe)
+            cls.compiler = compiler
+
+    if wrap_calloc != "1":
+        ObsClientCursorTests.test_04_missed_observation_slot = unittest.skip(
+            "requires calloc interposition")(ObsClientCursorTests.test_04_missed_observation_slot)
+    if sys.platform == "win32":
+        for name in ("test_12_half_open_lease", "test_13_uds", "test_14_cli"):
+            setattr(ObsClientCursorTests, name, unittest.skip("requires Unix domain sockets")(
+                getattr(ObsClientCursorTests, name)))
+    return unittest.defaultTestLoader.loadTestsFromTestCase(ObsClientCursorTests)
+
+
+mode, script, *args = sys.argv[1:]
+module = runpy.run_path(script)
+if mode == "write_cursor_probe":
+    write_cursor_probe(module["PROBE"], *args)
+else:
+    tests = run_ed25519(module, *args) if mode == "ed25519" else run_cursor(module, *args)
+    sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+]=])
+add_test(NAME keelc_ed25519_tests
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" ed25519
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
+            "$<TARGET_FILE:keel_l3_ed25519_probe>")
+
+set(_keel_l3_cursor_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py")
+set(_keel_l3_cursor_source "${CMAKE_CURRENT_BINARY_DIR}/l3_obs_cursor_probe.cpp")
+add_custom_command(OUTPUT "${_keel_l3_cursor_source}"
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" write_cursor_probe
+            "${_keel_l3_cursor_script}" "${_keel_l3_cursor_source}"
+    DEPENDS "${_keel_l3_native_runner}" "${_keel_l3_cursor_script}"
+    VERBATIM)
+add_executable(keel_l3_obs_cursor_probe "${_keel_l3_cursor_source}")
+target_link_libraries(keel_l3_obs_cursor_probe PRIVATE keel_obs keel_rt keel_rt_obs_stub)
+keel_enable_warnings(keel_l3_obs_cursor_probe)
+set(_keel_l3_cursor_wrap_calloc 0)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_keel_l3_cursor_wrap_calloc 1)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(keel_l3_obs_cursor_probe PRIVATE KEEL_TEST_WRAP_CALLOC)
+    target_link_options(keel_l3_obs_cursor_probe PRIVATE "LINKER:--wrap=calloc")
+endif()
+add_dependencies(keel_l3_obs_cursor_probe keelc)
+add_test(NAME keelc_obs_client_cursor_tests
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" obs_client_cursor
+            "${_keel_l3_cursor_script}" "$<TARGET_FILE:keel_l3_obs_cursor_probe>"
+            "${_keel_public_exe}" "${_keel_l3_cursor_wrap_calloc}")
 
 if(TARGET keel-obsd)
     set(_keel_obsd_test_daemon "$<TARGET_FILE:keel-obsd>")
@@ -1350,6 +1549,11 @@ if(TARGET keelc-bootstrap)
                 Stage0CguCodegenTests)
     set_tests_properties(keelc_cgu_codegen_stage0_tests PROPERTIES ENVIRONMENT
         "KEELC=$<TARGET_FILE:keelc-bootstrap>;KEEL_STAGE0_LLVM_AS=${KEEL_L3_LLVM_AS}")
+    add_test(NAME keelc_llvm_perf_stage0_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_pipeline.py"
+                Stage0LlvmPerfTests)
+    set_tests_properties(keelc_llvm_perf_stage0_tests PROPERTIES ENVIRONMENT
+        "KEELC=$<TARGET_FILE:keelc-bootstrap>;KEEL_STAGE0_LLVM_AS=${KEEL_L3_LLVM_AS};KEEL_STAGE0_PERF_COMPANION=${_keel_public_exe};KEEL_BACKEND_RSP=${_keel_backend_rsp}")
 endif()
 keel_add_migrated_l3_test(tool_dispatch ${_keel_l3_tool_dispatch_args})
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)

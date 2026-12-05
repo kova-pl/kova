@@ -353,10 +353,8 @@ class LlvmContractTests(Case):
                 return llvm[start:end if end >= 0 else len(llvm)]
         return ''
 
-@unittest.skipUnless(os.environ.get('KEEL_STAGE0_LLVM_AS'), 'requires a legacy Stage-0 build')
-class Stage0CguCodegenTests(Case):
-    def emit_verified_llvm(self, name: str, fixture: str) -> str:
-        llvm = self.emit_llvm(self.source(name, fixture), 0)
+class Stage0CodegenCase(Case):
+    def verify_llvm(self, llvm: str) -> str:
         ir = self.source('stage0.ll', llvm)
         result = subprocess.run(
             [os.environ['KEEL_STAGE0_LLVM_AS'], '--disable-output', str(ir)],
@@ -364,6 +362,12 @@ class Stage0CguCodegenTests(Case):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return llvm
+
+
+@unittest.skipUnless(os.environ.get('KEEL_STAGE0_LLVM_AS'), 'requires a legacy Stage-0 build')
+class Stage0CguCodegenTests(Stage0CodegenCase):
+    def emit_verified_llvm(self, name: str, fixture: str) -> str:
+        return self.verify_llvm(self.emit_llvm(self.source(name, fixture), 0))
 
     def test_modal_reference_llvm(self) -> None:
         from test_cgu_codegen import MODAL_SOURCE
@@ -385,6 +389,115 @@ class Stage0CguCodegenTests(Case):
             self.assertIn(marker, llvm)
         self.assertNotIn('landingpad', llvm)
         self.assertNotIn('@malloc(', llvm)
+
+
+@unittest.skipUnless(os.environ.get('KEEL_STAGE0_PERF_COMPANION'), 'requires a legacy Stage-0 build')
+class Stage0LlvmPerfTests(Stage0CodegenCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.env.update(KEEL_CACHE_DIR=str(self.work / 'cache'),
+                        KEEL_GLOBAL_CACHE_DIR=str(self.work / 'global-cache'))
+
+    def build_verified(self, source: Path, output: Path, level: int, *args: str) -> str:
+        result = self.ok(['build', source, f'-O{level}', '--emit-llvm', '-o', output, *args])
+        return self.verify_llvm(result.stdout)
+
+    def run_program(self, *args: str | Path, timeout: int=120) -> str:
+        result = subprocess.run([str(arg) for arg in args], cwd=self.work, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def test_inline_select(self) -> None:
+        from test_llvm_perf import INLINE_SELECT
+
+        # The scalar Channel API also works with Stage-0. Use it in isolation
+        # to avoid pulling in the newer builtins used by typed channels.
+        channel, delimiter, _ = read(ROOT / 'std' / 'sync' / 'channel.keel').partition('pub struct ChannelOf[T]')
+        self.assertTrue(delimiter)
+        scalar_channel = '\n'.join(line for line in channel.splitlines() if not line.startswith('import '))
+        source = self.source('select.keel', scalar_channel + '\n' + INLINE_SELECT.split('\n', 1)[1])
+        output = self.work / f'select{SUFFIX}'
+        llvm = self.build_verified(source, output, 3)
+        self.assertIn('keel_abi_select_wait_inline_ex', llvm)
+        self.assertNotIn('keel_abi_select_create', llvm)
+        self.assertNotIn('keel_abi_select_set_', llvm)
+        self.run_program(output)
+
+    def test_invariant_load_and_context_hoisting(self) -> None:
+        from test_llvm_perf import CONTEXT, DYN_CALL
+
+        llvm = self.verify_llvm(self.emit_llvm(self.source('dyn.keel', DYN_CALL), 3))
+        self.assertIn('vfn_ptr', llvm)
+        self.assertIn('!invariant.load', llvm)
+        llvm = self.verify_llvm(self.emit_llvm(self.source('context.keel', CONTEXT), 3))
+        self.assertIn('ctx.cached', llvm)
+
+    def test_short_circuit(self) -> None:
+        from test_llvm_perf import SHORT_CIRCUIT, function_body
+
+        source = self.source('short-circuit.keel', SHORT_CIRCUIT)
+        for level in (0, 3):
+            with self.subTest(level=level):
+                output = self.work / f'short-circuit-{level}{SUFFIX}'
+                llvm = self.build_verified(source, output, level)
+                if level == 0:
+                    main = function_body(llvm, '@keel_fn_main')
+                    for marker in ('phi i1', 'logic.and.rhs', 'keel_trap'):
+                        self.assertIn(marker, main)
+                self.assertEqual(self.run_program(output), 'bump\nbump\n')
+
+    def test_compact_result_returns(self) -> None:
+        from test_llvm_perf import RESULT_RETURNS
+
+        source = self.source('returns.keel', RESULT_RETURNS)
+        output = self.work / f'returns{SUFFIX}'
+        llvm = self.build_verified(source, output, 3)
+        target = re.search(r'^target triple = "([^"-]+)', llvm, re.MULTILINE)
+        self.assertIsNotNone(target)
+        arch = target[1]
+        if arch in ('aarch64', 'arm64') or (arch == 'x86_64' and sys.platform != 'win32'):
+            self.assertIn('define { i64, i64 } @keel_fn_result_leaf(', llvm)
+            self.assertIn('define { i64, i64 } @keel_fn_result_forward(', llvm)
+            self.assertIn('define { i1, i64, %enum.Fault } @keel_fn_result_callback(', llvm)
+        self.assertEqual(self.run_program(output), 'leave forward\n' * 4)
+
+    def test_wasm_layout_and_execution(self) -> None:
+        from test_llvm_perf import ARRAY_SLICE, CHECK_WASM, KIR_PROBE, PORTABLE, WASM32, WASM64, WASIP2
+
+        source = self.source('portable.keel', PORTABLE)
+        wasm32, wasm64, wasip2 = (self.work / f'portable-{label}.wasm' for label in (32, 64, 'p2'))
+        for target, output in ((WASM32, wasm32), (WASM64, wasm64), (WASIP2, wasip2)):
+            with self.subTest(target=target):
+                llvm = self.build_verified(source, output, 2, f'--target={target}')
+                self.assertTrue(output.read_bytes().startswith(b'\0asm'))
+                if target == WASIP2:
+                    self.assertIn('wasm32-unknown-wasip2', llvm)
+                else:
+                    word = 'i32' if target == WASM32 else 'i64'
+                    self.assertIn(f'{word} @word({word}', llvm)
+                    self.assertIn(f'{{ ptr, {word} }}', llvm)
+
+        package = self.work / 'portable-layered'
+        self.build_verified(source, package, 2, f'--target={WASM32}', '--wasm-chunks=layered')
+        chunk, = package.glob('entry.*.wasm')
+        self.assertIn(b'dylink.0', chunk.read_bytes())
+
+        node = shutil.which('node')
+        if node is None:
+            print('SKIP live WebAssembly execution (node unavailable)')
+            return
+        # The array-subrange test starts from handwritten KIR and uses the same
+        # backend ABI as the Stage-1 performance suite.
+        probe_source = self.source('kir-probe.keel', KIR_PROBE)
+        probe = self.work / f'kir-probe{SUFFIX}'
+        self.run_program(os.environ['KEEL_STAGE0_PERF_COMPANION'], 'build', probe_source, '-O3',
+                         '--self-link', '-o', probe, timeout=300)
+        kir = self.source('slice.kir', ARRAY_SLICE)
+        slice_wasm = self.work / 'slice.wasm'
+        self.run_program(probe, 'wasm', kir, '2', slice_wasm, WASM32)
+        script = self.source('check-wasm.cjs', CHECK_WASM)
+        self.run_program(node, script, wasm32, wasm64, chunk, slice_wasm, timeout=30)
 
 class ProgramExecutionTests(Case):
 
