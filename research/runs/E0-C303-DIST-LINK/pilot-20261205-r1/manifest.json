@@ -1,0 +1,118 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-C303-DIST-LINK",
+  "experiment_revision": 1,
+  "issue_id": "KOV-769",
+  "design_doc_ref": "https://linear.app/jihuayu/document/编译突破-phase-3云端-spot-分布式编译分布式原地重定位链接与零冗余产物架构总体设计-aec07c59ef11",
+  "phase": "pilot",
+  "question": "在 64 包跨包调用的单体仓库场景中，预分区确定性虚拟地址簿（GlobalAddressMap）+ 远端 Worker 原地 REL32 重定位 + 主控无锁并行 pwrite 合成（C），相比回传全部 .o 集中调用 ld.gold（A）与分块 ld -r 再终链（B），能消除多少单机终链延迟与下行写字节？",
+  "falsifiable_hypothesis": "C_global_addr_map_remote_inplace_pwrite 合成的 64 包跨包调用映像运行摘要与 ld.gold 全量链接 100% 逐位一致，单包预留空洞内增量膨胀引起下游基址漂移数为 0，且增量终链耗时较 A 降低 >= 95%。",
+  "default_candidate": {
+    "id": "A_centralized_pull_all_obj_ld_gold",
+    "summary": "传统集中式终链：回传全部 .o 至主控节点，调用 ld.gold 全局符号表合并与重定位"
+  },
+  "alternatives": [
+    {
+      "id": "B_hierarchical_chunked_ld_r_gold",
+      "summary": "分层 ld -r 部分重定位合并为 8 个分块对象后再执行终局 ld.gold 链接"
+    },
+    {
+      "id": "C_global_addr_map_remote_inplace_pwrite",
+      "summary": "Kovar C3-03：GlobalAddressMap 预分区带空洞地址簿 + 远端原地重定位 + 主控并行 pwrite（增量仅覆写 128B 槽位）"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_centralized_pull_all_obj_ld_gold, B_hierarchical_chunked_ld_r_gold, C_global_addr_map_remote_inplace_pwrite}",
+    "workload_id in {C3-03-monorepo-64pkg-cold-link, C3-03-monorepo-64pkg-1pkg-incremental-link}"
+  ],
+  "unit_of_randomization": "paired_session_block",
+  "blocking_factors": [
+    "session_id",
+    "workload_id in {C3-03-monorepo-64pkg-cold-link, C3-03-monorepo-64pkg-1pkg-incremental-link}"
+  ],
+  "controlled_variables": [
+    "Identical 64-package recursive SysV x86_64 call chain pkg_0 -> pkg_1 -> ... -> pkg_63 verified over 16 test inputs"
+  ],
+  "prototype_scope": "Production C++23 header include/keel/compile_v3/distributed_parallel_linker.hpp + 4-worker TCP remote relocator vs ld.gold benchmark under research/c3_03_distributed_parallel_linker/.",
+  "explicit_exclusions": [
+    "Dynamic glibc PLT symbols for external C shared libraries remain handled by a static import stub header."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "global_address_map_v1",
+    "slack_padding_invariance",
+    "remote_rel32_abs64_patch",
+    "parallel_pwrite_assembly"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 64,
+    "common_supported_cases": 64,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.8",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "full_cold",
+    "remote_warm_local_cold"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 67108864,
+    "max_remote_requests": 8192,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end link completion wall_ms from `.o`/extent availability to executable image readiness",
+    "os_write_bytes": "Linker output bytes written to local filesystem"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205303,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "64-package cross-calling distributed image executes bit-exactly identically to clang -fuse-ld=gold ELF binary",
+    "Incremental code growth (+10B) in pkg_7 fits inside slack with 0 downstream package virtual address shifts"
+  ],
+  "preregistered_thresholds": {
+    "incremental_link_wall_improvement_min_pct": 95.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_GOLD_MISSING",
+      "description": "ld.gold unavailable"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt GlobalAddressMap + RemoteInPlaceRelocator for monorepo distributed linking"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-C303-DIST-LINK/"
+}
