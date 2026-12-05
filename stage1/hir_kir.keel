@@ -173,12 +173,12 @@ fn hir_kir_call(e: HirKirEmitter, expr: HirExpr) -> String {
     return buf_as_str(out)
 }
 
-// The runtime typed buffer is a single pre-sized scratch allocation: two
+// The core buffer prefix is pre-sized scratch storage: two
 // String ABI slots followed by the concatenated bytes. Copying the final value
 // crosses the ownership boundary; destroying scratch never invalidates it.
 fn hir_kir_concat_runtime() -> String {
-    return hir_kir_concat_value_abi() ++ "EXT keel_typed_buf_create i64 i64 i64 i64\n" ++
-        "EXT keel_typed_buf_data i64 i64\nEXT keel_typed_buf_destroy void i64\n"
+    return hir_kir_concat_value_abi() ++ "EXT keel_buf_new_with_prefix i64 i64\n" ++
+        "EXT keel_buf_free_with_prefix void i64 i64\n"
 }
 
 // These must precede foreign String adapters, which also request the same
@@ -197,19 +197,23 @@ fn hir_kir_concat_helper(count: i64) -> String {
     let out = buf_new()
     buf_push_str(out, "FN $syntax.concat." ++ i64_text(count) ++ " str")
     let mut size = "(int 0)"
+    let mut inline_value = "(var $part0)"
     let mut i = 0
     while i < count {
         let name = "$part" ++ i64_text(i)
         buf_push_str(out, " " ++ name ++ ":str")
         size = "(bin + " ++ size ++ " (SLICE_LEN (var " ++ name ++ ")))"
+        if i > 0 { inline_value = "(bin ++ " ++ inline_value ++ " (var " ++ name ++ "))" }
         i += 1
     }
     buf_push_str(out, "\nLET $size i64 " ++ size ++
         "\nEXPR (ASSERT (bin <= (var $size) (int 4294967295)) (str \"concatenated String is too large\"))" ++
+        "\nIF (bin <= (var $size) (int 23))\nRET " ++ inline_value ++ "\nENDIF" ++
         "\nLET $header i64 (bin * (sizeof str) (int 2))" ++
-        "\nLET $buffer i64 (call keel_typed_buf_create (int 8) (int 8) (bin / (bin + (bin + (var $size) (var $header)) (int 7)) (int 8)))" ++
+        "\nLET $scratch i64 (bin * (bin / (bin + (bin + (var $size) (var $header)) (int 7)) (int 8)) (int 8))" ++
+        "\nLET $buffer i64 (call keel_buf_new_with_prefix (var $scratch))" ++
         "\nEXPR (ASSERT (bin != (var $buffer) (int 0)) (str \"string concatenation allocation failed\"))" ++
-        "\nLET $base i64 (call keel_typed_buf_data (var $buffer))" ++
+        "\nLET $base i64 (bin - (var $buffer) (var $scratch))" ++
         "\nLET $offset i64 (var $header)\n")
     i = 0
     while i < count {
@@ -225,7 +229,7 @@ fn hir_kir_concat_helper(count: i64) -> String {
         " " ++ hir_kir_concat_pointer("ptr:u8", "(bin + (var $base) (var $header))") ++
         " (cast usize (var $size)) (scalar u32 0))\n" ++
         "LET $result str (PTR_LOAD str (var $base) (int 0))\n" ++
-        "EXPR (call keel_typed_buf_destroy (var $buffer))\nRET (var $result)\nENDFN\n")
+        "EXPR (call keel_buf_free_with_prefix (var $buffer) (var $scratch))\nRET (var $result)\nENDFN\n")
     return buf_as_str(out)
 }
 
