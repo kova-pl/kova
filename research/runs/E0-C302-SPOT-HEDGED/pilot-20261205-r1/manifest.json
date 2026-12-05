@@ -1,0 +1,119 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-C302-SPOT-HEDGED",
+  "experiment_revision": 1,
+  "issue_id": "KOV-766",
+  "design_doc_ref": "https://linear.app/jihuayu/document/编译突破-phase-3云端-spot-分布式编译分布式原地重定位链接与零冗余产物架构总体设计-aec07c59ef11",
+  "phase": "pilot",
+  "question": "在存在 Spot 实例抢占断连与单机 35ms 尾延迟抖动的 8 节点远程编译集群上，有界负载一致性哈希 + Spot 驱逐自动摘除 + 关键路径 P90 自适应对冲投机调度器（C）能否在不增加 >10% 额外算力开销的前提下消除长尾停顿与编译失败？",
+  "falsifiable_hypothesis": "C_spot_hedged_p90_speculative_scheduler 在 Spot 节点抢占与慢节点尾抖动下保持 0 编译失败、全局对冲比例 <= 10%，且端到端编译延迟较静态轮询重试（A）降低 >= 90%，较纯被动一致性哈希故障转移（B）降低 >= 85%。",
+  "default_candidate": {
+    "id": "A_naive_round_robin_timeout_retry",
+    "summary": "传统静态轮询调度：遇 Spot 断连退避重试（55ms），关键路径遇慢节点被动阻塞等待"
+  },
+  "alternatives": [
+    {
+      "id": "B_consistent_hash_reactive_failover",
+      "summary": "有界一致性哈希 + Spot 抢占被动摘除：消除死节点重试等待，但关键路径仍受 35ms 慢节点阻塞"
+    },
+    {
+      "id": "C_spot_hedged_p90_speculative_scheduler",
+      "summary": "Kovar C3-02：有界负载一致性哈希热池 + Spot 实时摘除 + 关键路径 P90 自适应对冲投机双发（预算 <= 10%）"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_naive_round_robin_timeout_retry, B_consistent_hash_reactive_failover, C_spot_hedged_p90_speculative_scheduler}",
+    "workload_id in {C3-02-spot-32cgu-straggler-dag, C3-02-spot-64cgu-preemption-storm}"
+  ],
+  "unit_of_randomization": "paired_session_block",
+  "blocking_factors": [
+    "session_id",
+    "workload_id in {C3-02-spot-32cgu-straggler-dag, C3-02-spot-64cgu-preemption-storm}"
+  ],
+  "controlled_variables": [
+    "8 independent TCP worker OS processes (#2 Spot preempted 0xDEAD5007, #5 35ms spine straggler, 6 healthy)"
+  ],
+  "prototype_scope": "Production C++23 header include/keel/compile_v3/spot_hedged_scheduler.hpp + 8-worker fault-injected TCP cluster benchmark under research/c3_02_spot_hedged_scheduler/.",
+  "explicit_exclusions": [
+    "Cloud autoscaler VM cold-boot provisioning latency is orthogonal to in-pool warm ring failover."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "bounded_load_consistent_hash",
+    "spot_drain_failover",
+    "p90_adaptive_hedging",
+    "hedge_budget_cap_10pct"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 64,
+    "common_supported_cases": 64,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.8",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "remote_warm_local_cold",
+    "full_cold"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 8,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 64,
+    "max_variant_count": 3,
+    "max_remote_bytes": 67108864,
+    "max_remote_requests": 8192,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "End-to-end multi-stage DAG batch completion time under Spot eviction + 35ms spine straggler fault injection",
+    "os_read_bytes": "Total RPC wire bytes including failover and speculative hedge frames"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205302,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "Zero failed CGUs under live Spot preemption (0xDEAD5007) and 35ms straggler stall",
+    "Global speculative hedge ratio strictly <= 10.0% and all 64 CGU W^X executions bit-exact"
+  ],
+  "preregistered_thresholds": {
+    "spot_tail_wall_improvement_min_pct": 85.0,
+    "max_hedge_ratio_pct": 10.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_PORT_CONFLICT",
+      "description": "TCP worker bind error"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt SpotHedgedSpeculativeScheduler as default cluster dispatcher for `kovar build --remote`"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-C302-SPOT-HEDGED/"
+}
