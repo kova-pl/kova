@@ -353,6 +353,39 @@ class LlvmContractTests(Case):
                 return llvm[start:end if end >= 0 else len(llvm)]
         return ''
 
+@unittest.skipUnless(os.environ.get('KEEL_STAGE0_LLVM_AS'), 'requires a legacy Stage-0 build')
+class Stage0CguCodegenTests(Case):
+    def emit_verified_llvm(self, name: str, fixture: str) -> str:
+        llvm = self.emit_llvm(self.source(name, fixture), 0)
+        ir = self.source('stage0.ll', llvm)
+        result = subprocess.run(
+            [os.environ['KEEL_STAGE0_LLVM_AS'], '--disable-output', str(ir)],
+            cwd=self.work, env=self.env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return llvm
+
+    def test_modal_reference_llvm(self) -> None:
+        from test_cgu_codegen import MODAL_SOURCE
+
+        llvm = self.emit_verified_llvm('modal.keel', MODAL_SOURCE)
+        for marker in ('ptr nonnull %a, ptr nonnull %b, ptr nonnull %c, ptr %optional',
+                       '!nonnull', 'match.snapshot', 'pattern.enum'):
+            self.assertIn(marker, llvm)
+        self.assertNotIn('RefCell', llvm)
+        self.assertNotIn('keel_chunk_mgr_validate', llvm)
+
+    def test_cleanup_llvm(self) -> None:
+        from test_cgu_codegen import CLEANUP_SOURCE
+
+        llvm = self.emit_verified_llvm('cleanup.keel', CLEANUP_SOURCE)
+        for marker in ('alloca { ptr, ptr, ptr, i32, i32 }', 'call void @keel_cleanup_push',
+                       'call void @keel_cleanup_disarm', 'call zeroext i1 @keel_task_is_canceled',
+                       'call void @keel_cleanup_unwind_to', 'nounwind'):
+            self.assertIn(marker, llvm)
+        self.assertNotIn('landingpad', llvm)
+        self.assertNotIn('@malloc(', llvm)
+
 class ProgramExecutionTests(Case):
 
     def test_explicit_aggregate_layout_runs(self) -> None:

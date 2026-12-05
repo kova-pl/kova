@@ -1241,13 +1241,35 @@ function(keel_add_migrated_l3_test suite)
                 ${ARGN})
 endfunction()
 
-set(_keel_l3_llvm_opt "${LLVM_TOOLS_BINARY_DIR}/opt${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_l3_llvm_as "${LLVM_TOOLS_BINARY_DIR}/llvm-as${CMAKE_EXECUTABLE_SUFFIX}")
+function(keel_find_l3_llvm_tool variable tool)
+    find_program(${variable} NAMES "${tool}" "${tool}-${LLVM_VERSION_MAJOR}"
+        PATHS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+    find_program(${variable} NAMES "${tool}-${LLVM_VERSION_MAJOR}" "${tool}"
+        HINTS "C:/Program Files/LLVM/bin")
+
+    set(expected "${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}.${LLVM_VERSION_PATCH}")
+    if(NOT ${variable})
+        message(FATAL_ERROR "Migrated L3 tests require ${tool} from LLVM ${expected}. "
+            "Install the matching LLVM tools or set ${variable} to the executable.")
+    endif()
+
+    set(executable "${${variable}}")
+    execute_process(COMMAND "${executable}" --version
+        RESULT_VARIABLE status OUTPUT_VARIABLE version ERROR_VARIABLE diagnostic TIMEOUT 10)
+    string(REGEX MATCH "version ([0-9]+\\.[0-9]+\\.[0-9]+)" reported "${version}")
+    if(NOT status STREQUAL "0" OR NOT CMAKE_MATCH_1 STREQUAL expected)
+        message(FATAL_ERROR "${variable} (${executable}) must be ${tool} from LLVM ${expected}. "
+            "Set ${variable} to the matching executable.\n${version}${diagnostic}")
+    endif()
+endfunction()
+
+keel_find_l3_llvm_tool(KEEL_L3_LLVM_OPT opt)
+keel_find_l3_llvm_tool(KEEL_L3_LLVM_AS llvm-as)
 keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
-    --llvm-as "${_keel_l3_llvm_as}")
+    --llvm-as "${KEEL_L3_LLVM_AS}")
 keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
 foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
-    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${_keel_l3_llvm_opt}")
+    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
 endforeach()
 
 foreach(suite IN ITEMS build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
@@ -1323,6 +1345,11 @@ if(TARGET keelc-bootstrap)
     add_test(NAME keelc_bmeta_stage0_comparison
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_lint_check.py"
                 "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>" LintCheckMigrationTests.test_bmeta_body_cutoff)
+    add_test(NAME keelc_cgu_codegen_stage0_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_pipeline.py"
+                Stage0CguCodegenTests)
+    set_tests_properties(keelc_cgu_codegen_stage0_tests PROPERTIES ENVIRONMENT
+        "KEELC=$<TARGET_FILE:keelc-bootstrap>;KEEL_STAGE0_LLVM_AS=${KEEL_L3_LLVM_AS}")
 endif()
 keel_add_migrated_l3_test(tool_dispatch ${_keel_l3_tool_dispatch_args})
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
