@@ -471,7 +471,7 @@ if(_keel_lld_is_shared)
         find_library(_keel_llvm_dylib NAMES LLVM LLVM-23 PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         set(_keel_llvm_link_libs ${_keel_llvm_dylib})
     endif()
-    target_link_libraries(keel_codegen PRIVATE
+    set(_keel_llvm_toolchain_libs
         ${_keel_lld_driver_target}
         lldWasm
         lldCommon
@@ -525,14 +525,14 @@ else()
     find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a lldCommon.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
     find_library(KEEL_LLD_WASM_STATIC NAMES liblldWasm.a lldWasm.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
     if(KEEL_LLD_DRIVER_STATIC AND KEEL_LLD_COMMON_STATIC AND KEEL_LLD_WASM_STATIC)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${KEEL_LLD_DRIVER_STATIC}
             ${KEEL_LLD_WASM_STATIC}
             ${KEEL_LLD_COMMON_STATIC}
             ${keel_llvm_libs}
         )
     elseif(TARGET ${_keel_lld_driver_target} AND TARGET lldCommon AND TARGET lldWasm)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${_keel_lld_driver_target}
             lldWasm
             lldCommon
@@ -542,7 +542,7 @@ else()
         find_library(KEEL_LLD_DRIVER_FALLBACK NAMES ${_keel_lld_driver_static} ${_keel_lld_driver_target} PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         find_library(KEEL_LLD_WASM_FALLBACK NAMES lldWasm PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         find_library(KEEL_LLD_COMMON_FALLBACK NAMES liblldCommon.a lldCommon PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${KEEL_LLD_DRIVER_FALLBACK}
             ${KEEL_LLD_WASM_FALLBACK}
             ${KEEL_LLD_COMMON_FALLBACK}
@@ -550,6 +550,17 @@ else()
         )
     endif()
 endif()
+target_link_libraries(keel_codegen PRIVATE ${_keel_llvm_toolchain_libs})
+
+add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp)
+target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
+target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
+target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_llvm_toolchain_libs})
+if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
+    target_link_libraries(keel_llvm_bridge PRIVATE LLVMAsmParser)
+endif()
+keel_enable_warnings(keel_llvm_bridge)
 
 if(MSVC)
     target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
@@ -869,6 +880,18 @@ endif()
 
 # Tests
 enable_testing()
+if(TARGET keel_llvm_bridge)
+    add_executable(keelc_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
+    set_target_properties(keelc_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(keelc_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
+    keel_enable_warnings(keelc_llvm_bridge_abi_tests)
+    keel_apply_rpath(keelc_llvm_bridge_abi_tests)
+    set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
+    file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
+    add_test(NAME keelc_llvm_bridge_abi_tests
+        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}" ${_keel_macos_sdk})
+endif()
+
 set(_keel_bootstrap_dependency_test
     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
     --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"

@@ -1,0 +1,616 @@
+#include "llvm_bridge.h"
+
+#include <lld/Common/Driver.h>
+#include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/BinaryFormat/Magic.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Object/Wasm.h>
+#include <llvm/Support/CommandLine.h>
+#include <llvm/Support/CrashRecoveryContext.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Process.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/TargetParser/Host.h>
+
+#include <cstring>
+#include <exception>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+LLD_HAS_DRIVER(wasm)
+#if defined(__APPLE__)
+LLD_HAS_DRIVER(macho)
+#elif defined(_WIN32)
+LLD_HAS_DRIVER(coff)
+#else
+LLD_HAS_DRIVER(elf)
+#endif
+
+struct keel_llvm_bridge_cgu {
+    enum class State { Created, Loaded, Finished };
+    State state = State::Created;
+    std::string triple;
+    std::string data_layout;
+    std::string split_dwarf_name;
+    std::string llvm_error;
+
+    // Reverse member order releases the module, context, then target machine.
+    std::unique_ptr<llvm::TargetMachine> machine;
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module;
+};
+
+namespace {
+
+using Status = keel_llvm_bridge_status;
+using Error = keel_llvm_bridge_error;
+using State = keel_llvm_bridge_cgu::State;
+
+// LLD can register additional LLVM targets while linking LTO inputs.
+std::mutex target_and_linker_mutex;
+
+Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
+    if (error) {
+        const auto prefix = message.take_front(sizeof(error->message) - 1);
+        if (!prefix.empty())
+            std::memcpy(error->message, prefix.data(), prefix.size());
+        error->message[prefix.size()] = '\0';
+    }
+    return status;
+}
+
+template <typename Call>
+Status call_bridge(Error* error, Call call) noexcept {
+    if (error)
+        error->message[0] = '\0';
+    try {
+        return call();
+    } catch (const std::exception& exception) {
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, exception.what());
+    } catch (...) {
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "unexpected LLVM bridge exception");
+    }
+}
+
+bool nonempty(const char* text) {
+    return text && *text;
+}
+
+bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_name) {
+    bool has_debug_unit = false;
+    for (const auto* unit : module.debug_compile_units()) {
+        if (unit->getEmissionKind() == llvm::DICompileUnit::NoDebug)
+            continue;
+        if (unit->getSplitDebugFilename() != published_name)
+            return false;
+        has_debug_unit = true;
+    }
+    return has_debug_unit;
+}
+
+void initialize_targets() {
+    static const bool initialized = [] {
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        llvm::InitializeNativeTargetAsmParser();
+        LLVMInitializeWebAssemblyTargetInfo();
+        LLVMInitializeWebAssemblyTarget();
+        LLVMInitializeWebAssemblyTargetMC();
+        LLVMInitializeWebAssemblyAsmPrinter();
+        LLVMInitializeWebAssemblyAsmParser();
+        return true;
+    }();
+    (void)initialized;
+}
+
+llvm::Triple host_triple() {
+    return llvm::Triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+}
+
+Status resolve_target(const keel_llvm_bridge_target& target, llvm::Triple& triple, Error* error) {
+    switch (target.kind) {
+    case KEEL_LLVM_BRIDGE_NATIVE:
+        triple = nonempty(target.triple) ? llvm::Triple(llvm::Triple::normalize(target.triple))
+                                        : host_triple();
+        if (triple.getArch() != llvm::Triple::UnknownArch && !triple.isWasm() &&
+            !triple.isOSBinFormatWasm())
+            return KEEL_LLVM_BRIDGE_OK;
+        return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "expected a native target triple");
+    case KEEL_LLVM_BRIDGE_WASM32:
+    case KEEL_LLVM_BRIDGE_WASM64: {
+        if (!nonempty(target.triple))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "Wasm requires an explicit triple");
+        triple = llvm::Triple(llvm::Triple::normalize(target.triple));
+        const auto arch = target.kind == KEEL_LLVM_BRIDGE_WASM32 ? llvm::Triple::wasm32
+                                                               : llvm::Triple::wasm64;
+        if (triple.getArch() == arch && triple.isOSBinFormatWasm())
+            return KEEL_LLVM_BRIDGE_OK;
+        return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
+                    "Wasm triple does not match the selected pointer width and object format");
+    }
+    default:
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown target kind");
+    }
+}
+
+llvm::CodeGenOptLevel machine_opt_level(uint32_t level) {
+    if (level == 0)
+        return llvm::CodeGenOptLevel::None;
+    if (level == 3)
+        return llvm::CodeGenOptLevel::Aggressive;
+    return llvm::CodeGenOptLevel::Default;
+}
+
+void capture_llvm_error(const llvm::DiagnosticInfo* info, void* data) {
+    auto& message = *static_cast<std::string*>(data);
+    if (info->getSeverity() == llvm::DS_Error && message.empty()) {
+        llvm::raw_string_ostream stream(message);
+        llvm::DiagnosticPrinterRawOStream printer(stream);
+        info->print(printer);
+    }
+}
+
+// raw_fd_ostream treats unhandled write failures as fatal in its destructor.
+class ObjectOutput : public llvm::raw_fd_ostream {
+public:
+    explicit ObjectOutput(int fd) : raw_fd_ostream(fd, /*shouldClose=*/false), fd_(fd) {}
+
+    ~ObjectOutput() override {
+        if (fd_ >= 0)
+            finish();
+        clear_error();
+    }
+
+    std::error_code finish() {
+        flush();
+        const auto close_error = llvm::sys::Process::SafelyCloseFileDescriptor(std::exchange(fd_, -1));
+        return has_error() ? error() : close_error;
+    }
+
+private:
+    int fd_;
+};
+
+Status emit_object(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
+    int fd;
+    const auto open_error = llvm::sys::fs::openFileForWrite(path, fd);
+    if (open_error)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open object output: " + open_error.message());
+    ObjectOutput object(fd);
+    std::optional<ObjectOutput> sidecar;
+    if (dwo_path) {
+        // A new object path may now also exist under a different spelling.
+        if (llvm::sys::fs::equivalent(path, dwo_path))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
+        const auto dwo_open_error = llvm::sys::fs::openFileForWrite(dwo_path, fd);
+        if (dwo_open_error)
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                        "cannot open split DWARF output: " + dwo_open_error.message());
+        sidecar.emplace(fd);
+    }
+
+    {
+        llvm::legacy::PassManager passes;
+        if (cgu.machine->addPassesToEmitFile(passes, object, sidecar ? &*sidecar : nullptr,
+                                             llvm::CodeGenFileType::ObjectFile, /*DisableVerify=*/true))
+            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, "LLVM target cannot emit an object file");
+        passes.run(*cgu.module);
+    }
+    const auto object_error = object.finish();
+    const auto dwo_error = sidecar ? sidecar->finish() : std::error_code{};
+    if (object_error)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write object output: " + object_error.message());
+    if (dwo_error)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write split DWARF output: " + dwo_error.message());
+    if (!cgu.llvm_error.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu.llvm_error);
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
+bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options) {
+    for (const auto option : options)
+        if (arg == option)
+            return true;
+    return false;
+}
+
+bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
+                              keel_llvm_bridge_link_kind kind) {
+    // Missing response files remain unexpanded. Mach-O also accepts literal
+    // dyld paths beginning with @ as linker option values.
+    if (arg.starts_with('@')) {
+        if (flavor != lld::Darwin ||
+            !(arg.starts_with("@rpath/") || arg.starts_with("@loader_path/") ||
+              arg.starts_with("@executable_path/")))
+            return true;
+        llvm::sys::fs::file_status status;
+        return llvm::sys::fs::status(arg.drop_front(), status) != std::errc::no_such_file_or_directory;
+    }
+    if (flavor == lld::WinLink) {
+        if (!arg.consume_front("/") && !arg.consume_front("-"))
+            return false;
+        const auto spelling = arg.split(':').first.lower();
+        return one_of(spelling, {"machine", "out", "dll", "lib", "help", "?", "-version",
+                                 "-help", "lldemit", "lldmingw", "thinlto-index-only"});
+    }
+    if (!arg.starts_with('-'))
+        return false;
+
+    const auto option = arg.split('=').first;
+    if (one_of(option, {"-o", "--output", "-flavor", "--flavor", "--help", "-help",
+                        "--help-hidden", "-help-hidden", "--version", "-version", "--lto-emit-llvm", "--"}))
+        return true;
+    if (flavor == lld::Darwin) {
+        return option.ends_with("_version_min") ||
+               one_of(option, {"-arch", "-platform_version", "-sdk_version", "-no_arch_warnings",
+                               "-execute", "-dylib", "-dynamiclib", "-bundle", "-dylinker",
+                               "-preload", "-object", "-r", "-kext", "-static", "-version_details"});
+    }
+    auto spelling = option;
+    spelling.consume_front("-");
+    spelling.consume_front("-");
+    // GNU-style drivers accept both single- and double-dash long options.
+    return one_of(spelling, {"output", "oformat", "shared", "Bshareable", "r", "relocatable",
+                            "m", "EB", "EL", "lto-emit-asm", "lto-emit-llvm", "thinlto-index-only", "V", "v"}) ||
+           arg == "--plugin-opt=emit-asm" || arg == "--plugin-opt=emit-llvm" ||
+           arg.starts_with("--plugin-opt=thinlto-index-only") ||
+           (kind != KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+            one_of(spelling, {"pic-executable", "pie", "no-pie"})) ||
+           (option.starts_with("-m") && !option.starts_with("-mllvm")) ||
+           (option.starts_with("-o") && !option.starts_with("-opt-remarks"));
+}
+
+std::string linker_path(llvm::StringRef path) {
+    // Keep output names literal through LLD response expansion and stream handling.
+    return path.starts_with('@') || path == "-" ? "./" + path.str() : path.str();
+}
+
+llvm::cl::TokenizerCallback response_tokenizer(llvm::ArrayRef<const char*> args, lld::Flavor flavor) {
+    if (flavor == lld::WinLink)
+        return llvm::cl::TokenizeWindowsCommandLine;
+    if (flavor != lld::Darwin) {
+        for (const char* arg : llvm::reverse(args)) {
+            const llvm::StringRef spelling(arg);
+            if (one_of(spelling, {"--rsp-quoting=windows", "-rsp-quoting=windows"}))
+                return llvm::cl::TokenizeWindowsCommandLine;
+            if (one_of(spelling, {"--rsp-quoting=posix", "-rsp-quoting=posix"}))
+                return llvm::cl::TokenizeGNUCommandLine;
+        }
+#if defined(_WIN32)
+        return llvm::cl::TokenizeWindowsCommandLine;
+#endif
+    }
+    return llvm::cl::TokenizeGNUCommandLine;
+}
+
+bool wrong_wasm_width(llvm::StringRef path, keel_llvm_bridge_target_kind kind) {
+    if (path.starts_with('-') || !llvm::sys::fs::is_regular_file(path))
+        return false;
+    llvm::file_magic magic;
+    if (llvm::identify_magic(path, magic) || magic != llvm::file_magic::wasm_object)
+        return false;
+    const auto buffer = llvm::MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    if (!buffer)
+        return false;
+    llvm::Error parse_error = llvm::Error::success();
+    const llvm::object::WasmObjectFile object((*buffer)->getMemBufferRef(), parse_error);
+    if (parse_error) {
+        llvm::consumeError(std::move(parse_error));
+        return false;
+    }
+    const auto expected = kind == KEEL_LLVM_BRIDGE_WASM32 ? llvm::Triple::wasm32 : llvm::Triple::wasm64;
+    return object.getArch() != expected;
+}
+
+class LinkerRecovery {
+public:
+    LinkerRecovery() {
+        if (owns_recovery)
+            llvm::CrashRecoveryContext::Enable();
+    }
+
+    ~LinkerRecovery() {
+        if (owns_recovery)
+            llvm::CrashRecoveryContext::Disable();
+    }
+
+private:
+    const bool owns_recovery = llvm::CrashRecoveryContext::GetCurrent() == nullptr;
+};
+
+Status run_linker(const keel_llvm_bridge_link_options& options, lld::DriverDef driver,
+                  const std::vector<std::string>& selection, Error* error) {
+    llvm::SmallVector<const char*, 32> inputs;
+    for (size_t i = 0; i < options.argument_count; ++i) {
+        const auto* arg = options.arguments[i];
+        if (!nonempty(arg))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+        inputs.push_back(arg);
+    }
+    // Validate the flattened arguments and pass that same sequence to LLD.
+    llvm::BumpPtrAllocator response_storage;
+    llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, driver.f));
+    if (auto expansion_error = response.expandResponseFiles(inputs))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+    if (inputs.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
+
+    llvm::SmallVector<const char*, 32> argv;
+    for (const auto& arg : selection)
+        argv.push_back(arg.c_str());
+    for (const auto* arg : inputs) {
+        if (!nonempty(arg))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+        if (overrides_link_selection(arg, driver.f, options.kind))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
+                        "link argument overrides bridge selections: " + std::string(arg));
+        // LLD treats incompatible Wasm widths as a fatal error. Report a direct
+        // object mismatch before entering LLD so other links can still run.
+        if (driver.f == lld::Wasm && wrong_wasm_width(arg, options.target.kind))
+            return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "Wasm input has incompatible pointer width: " + std::string(arg));
+        argv.push_back(arg);
+    }
+
+    static bool can_run_again = true;
+    const std::lock_guard lock(target_and_linker_mutex);
+    if (!can_run_again)
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "LLD cannot run again after a linker failure");
+    std::string stdout_text;
+    std::string stderr_text;
+    llvm::raw_string_ostream out(stdout_text), errors(stderr_text);
+    initialize_targets();
+    // LLD's library entry uses LLVM crash recovery to return from fatal diagnostics.
+    const LinkerRecovery recovery;
+    can_run_again = false;
+    const auto result = lld::lldMain(argv, out, errors, {driver});
+    can_run_again = result.canRunAgain;
+    if (result.retCode == 0 && can_run_again)
+        return KEEL_LLVM_BRIDGE_OK;
+    if (!stderr_text.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, stderr_text);
+    if (!stdout_text.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, stdout_text);
+    return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED,
+                "LLD failed (exit " + std::to_string(result.retCode) + ")");
+}
+
+Status validate_link(const keel_llvm_bridge_link_options* options, bool wasm,
+                     llvm::Triple& triple, Error* error) {
+    if (!options || !nonempty(options->output_path) || !options->arguments || !options->argument_count)
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires an output path and linker inputs");
+    if (wasm) {
+        if ((options->kind != KEEL_LLVM_BRIDGE_WASM_STANDALONE &&
+             options->kind != KEEL_LLVM_BRIDGE_WASM_LAYERED) ||
+            (options->target.kind != KEEL_LLVM_BRIDGE_WASM32 && options->target.kind != KEEL_LLVM_BRIDGE_WASM64))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm link kind and target");
+    } else if ((options->kind != KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+                options->kind != KEEL_LLVM_BRIDGE_NATIVE_SHARED) ||
+               options->target.kind != KEEL_LLVM_BRIDGE_NATIVE) {
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a native link kind and target");
+    }
+    return resolve_target(options->target, triple, error);
+}
+
+bool host_compatible(const llvm::Triple& target) {
+    const auto host = host_triple();
+    const bool same_os = target.getOS() == host.getOS() || (target.isMacOSX() && host.isMacOSX());
+    return target.getArch() == host.getArch() && target.getSubArch() == host.getSubArch() &&
+           target.getObjectFormat() == host.getObjectFormat() && same_os &&
+           (!target.hasEnvironment() || !host.hasEnvironment() ||
+            target.getEnvironment() == host.getEnvironment());
+}
+
+} // namespace
+
+extern "C" {
+
+Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
+                                   keel_llvm_bridge_cgu** out_cgu, Error* error) {
+    if (out_cgu)
+        *out_cgu = nullptr;
+    return call_bridge(error, [&]() -> Status {
+        if (!options || !out_cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "create requires options and an output handle");
+        const auto level = options->codegen_opt_level;
+        if ((level != 0 && level != 2 && level != 3) || options->position_independent > 1 ||
+            (options->split_dwarf_name && !*options->split_dwarf_name))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid codegen level, PIC setting or split DWARF name");
+
+        llvm::Triple triple;
+        if (const auto status = resolve_target(options->target, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        if (options->split_dwarf_name && !triple.isOSBinFormatELF() &&
+            !triple.isOSBinFormatCOFF() && !triple.isOSBinFormatWasm())
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "split DWARF requires an ELF, COFF or Wasm target");
+        const std::lock_guard lock(target_and_linker_mutex);
+        initialize_targets();
+        std::string lookup_error;
+        const auto* target = llvm::TargetRegistry::lookupTarget(triple, lookup_error);
+        if (!target)
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, lookup_error);
+
+        auto cgu = std::make_unique<keel_llvm_bridge_cgu>();
+        llvm::TargetOptions machine_options;
+        const bool wasm = triple.isWasm();
+        machine_options.FunctionSections = wasm;
+        machine_options.DataSections = wasm;
+        if (options->split_dwarf_name) {
+            cgu->split_dwarf_name = options->split_dwarf_name;
+            machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
+        }
+        const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
+        cgu->machine.reset(target->createTargetMachine(
+            triple, apple_arm ? "apple-m1" : "generic",
+            wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", machine_options,
+            options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
+            std::nullopt, machine_opt_level(level)));
+        if (!cgu->machine)
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "LLVM could not create a target machine");
+        // Keep the stack argument ABI consistent across separately emitted CGUs.
+        if (apple_arm && level == 0)
+            cgu->machine->setGlobalISel(false);
+        cgu->triple = cgu->machine->getTargetTriple().str();
+        cgu->data_layout = cgu->machine->createDataLayout().getStringRepresentation();
+        cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
+        *out_cgu = cgu.release();
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_get_target_info(const keel_llvm_bridge_cgu* cgu,
+                                            keel_llvm_bridge_target_info* out_target, Error* error) {
+    if (out_target)
+        *out_target = {};
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || !out_target)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "target query requires a handle and output");
+        if (cgu->state != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "target query requires an unloaded CGU");
+        *out_target = {cgu->triple.c_str(), cgu->data_layout.c_str()};
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, size_t ir_size, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires a CGU");
+        if (std::exchange(cgu->state, State::Finished) != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "load requires an unloaded CGU");
+        if (!ir)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires LLVM assembly bytes");
+        llvm::StringRef bytes(ir, ir_size);
+        bytes.consume_back(llvm::StringRef("\0", 1));
+        if (bytes.contains('\0'))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "LLVM assembly contains an embedded NUL");
+
+        const auto buffer = llvm::MemoryBuffer::getMemBufferCopy(bytes, "<llvm bridge>");
+        llvm::SMDiagnostic diagnostic;
+        auto module = llvm::parseAssembly(buffer->getMemBufferRef(), diagnostic, cgu->context, nullptr,
+                                          [&](llvm::StringRef, llvm::StringRef layout) -> std::optional<std::string> {
+                                              if (layout.empty())
+                                                  return cgu->data_layout;
+                                              return std::nullopt;
+                                          });
+        std::string message;
+        llvm::raw_string_ostream stream(message);
+        if (!module) {
+            diagnostic.print("LLVM bridge", stream, /*ShowColors=*/false);
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        }
+        const auto& triple = cgu->machine->getTargetTriple();
+        const auto& ir_triple = module->getTargetTriple();
+        if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
+        if (module->getDataLayout() != cgu->machine->createDataLayout())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
+        module->setTargetTriple(triple);
+        if (llvm::verifyModule(*module, &stream))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        if (!cgu->llvm_error.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu->llvm_error);
+        if (!cgu->split_dwarf_name.empty() && !matches_split_dwarf(*module, cgu->split_dwarf_name))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                        "IR split DWARF metadata must specify the configured published name");
+        cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* output_path,
+                                        const char* split_dwarf_output_path, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU");
+        if (std::exchange(cgu->state, State::Finished) != State::Loaded)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
+        if (!nonempty(output_path) || (split_dwarf_output_path && !*split_dwarf_output_path) ||
+            (cgu->split_dwarf_name.empty() != (split_dwarf_output_path == nullptr)))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires an object path and matching split DWARF settings");
+        if (split_dwarf_output_path &&
+            (std::strcmp(output_path, split_dwarf_output_path) == 0 ||
+             llvm::sys::fs::equivalent(output_path, split_dwarf_output_path)))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
+        return emit_object(*cgu, output_path, split_dwarf_output_path, error);
+    });
+}
+
+void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu* cgu) {
+    delete cgu;
+}
+
+Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        llvm::Triple triple;
+        if (const auto status = validate_link(options, false, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        if (!host_compatible(triple))
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "native link requires a host-compatible triple");
+        const bool shared = options->kind == KEEL_LLVM_BRIDGE_NATIVE_SHARED;
+#if defined(__APPLE__)
+        const lld::DriverDef driver{lld::Darwin, &lld::macho::link};
+        llvm::VersionTuple version;
+        if (!triple.getMacOSXVersion(version))
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "invalid macOS target version");
+        std::vector<std::string> args{
+            "ld64.lld", "-arch", triple.isAArch64() ? "arm64" : triple.getArchName().str(),
+            "-platform_version", "macos", version.getAsString(), version.getAsString(),
+            "-arch_errors_fatal", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
+#elif defined(_WIN32)
+        const lld::DriverDef driver{lld::WinLink, &lld::coff::link};
+        if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported COFF host architecture");
+        std::vector<std::string> args{"lld-link", "/nologo", triple.isAArch64() ? "/machine:arm64" : "/machine:x64",
+                                      "/out:" + linker_path(options->output_path)};
+        if (shared)
+            args.push_back("/dll");
+#else
+        const lld::DriverDef driver{lld::Gnu, &lld::elf::link};
+        if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported ELF host architecture");
+        const char* emulation = triple.isAArch64() ? "aarch64linux" : "elf_x86_64";
+        std::vector<std::string> args{"ld.lld", "-m", emulation, "-o", linker_path(options->output_path)};
+        if (shared)
+            args.push_back("-shared");
+#endif
+        return run_linker(*options, driver, args, error);
+    });
+}
+
+Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        llvm::Triple triple;
+        if (const auto status = validate_link(options, true, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        const lld::DriverDef driver{lld::Wasm, &lld::wasm::link};
+        std::vector<std::string> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32",
+                                      "-o", linker_path(options->output_path)};
+        if (options->kind == KEEL_LLVM_BRIDGE_WASM_LAYERED)
+            args.insert(args.end(), {"--experimental-pic", "--shared"});
+        else
+            args.push_back("--no-entry");
+        return run_linker(*options, driver, args, error);
+    });
+}
+
+} // extern "C"
