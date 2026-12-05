@@ -170,7 +170,7 @@ fn main() -> i64 {{
     let mut case = 0
     while case < {len(cases)} {{
         let text = build_text(CODES, CASE_OFFSETS[case], CASE_COUNTS[case])
-        let mut cursor = graphemes(text) catch |_| {{
+        let mut cursor = graphemes(text) catch {{
             print_str("grapheme UTF-8 failure at case ")
             print_i64(case)
             print_str("\\n")
@@ -179,7 +179,7 @@ fn main() -> i64 {{
         let cluster_count = BREAK_COUNTS[case] - 1
         let mut cluster = 0
         while cluster < cluster_count {{
-            let part = cursor.next() orelse {{
+            let Some(part) = cursor.next() else {{
                 print_str("grapheme exhaustion at case ")
                 print_i64(case)
                 print_str("\\n")
@@ -272,7 +272,7 @@ fn main() -> i64 {{
     let mut case = 0
     while case < {len(assertions)} {{
         let text = build_input(INPUT_CODES, INPUT_OFFSETS[case], INPUT_COUNTS[case])
-        let actual = nfc(text, limits) catch |_| {{
+        let actual = nfc(text, limits) catch {{
             print_str("NFC failure at case ")
             print_i64(case)
             print_str("\\n")
@@ -326,7 +326,7 @@ fn require(ok: bool, message: String) -> void {
 }
 
 fn scalar(code: i64) -> String {
-    return encode_scalar_utf8(code) orelse ""
+    return encode_scalar_utf8(code) ?? ""
 }
 
 fn repeated(code: i64, count: i64) -> String {
@@ -367,13 +367,13 @@ fn check_scalar_budget() -> void {
     let before = unsafe { keel_rt_audit_alloc_total() }
     require(is_limit(nfc_bounded(input, input.len, 0, 0)), "zero scalar budget")
     assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
-    let empty = nfc_bounded("", 0, 0, 0) catch |_| {
+    let empty = nfc_bounded("", 0, 0, 0) catch {
         require(false, "empty input fits zero budget")
         ""
     }
     require(empty == "", "empty NFC")
 
-    let exact = nfc_bounded(input, input.len, 601, 0) catch |_| {
+    let exact = nfc_bounded(input, input.len, 601, 0) catch {
         require(false, "workspace grows to the exact scalar budget")
         ""
     }
@@ -391,12 +391,12 @@ fn check_scalar_budget() -> void {
 fn main() -> i64 {
     let acute = scalar(769)
     let combined = "e" ++ acute
-    let normalized = nfc(combined, default_nfc_limits()) catch |_| { return 31 }
+    let normalized = nfc(combined, default_nfc_limits()) catch { return 31 }
     require(normalized == scalar(233), "canonical precomposed e-acute")
 
-    let nul = encode_scalar_utf8(0) orelse { return 37 }
+    let Some(nul) = encode_scalar_utf8(0) else { return 37 }
     require(nul == "\0", "encode U+0000 as one byte")
-    let with_nul = nfc("\0" ++ combined ++ "\0" ++ combined ++ "\0", default_nfc_limits()) catch |_| {
+    let with_nul = nfc("\0" ++ combined ++ "\0" ++ combined ++ "\0", default_nfc_limits()) catch {
         return 38
     }
     require(with_nul == "\0é\0é\0", "NFC preserves U+0000 and normalizes text after it")
@@ -409,7 +409,7 @@ fn main() -> i64 {
         is_limit(nfc_bounded("a" ++ repeated(769, 64), 1000, 1000, 63)),
         "combining run limit",
     )
-    let at_limit = nfc_bounded("a" ++ repeated(769, 64), 1000, 1000, 64) catch |_| {
+    let at_limit = nfc_bounded("a" ++ repeated(769, 64), 1000, 1000, 64) catch {
         return 32
     }
     require(at_limit != "", "combining run exactly at limit")
@@ -426,21 +426,21 @@ fn main() -> i64 {
     require(is_invalid_graphemes(graphemes(broken)), "grapheme invalid UTF-8")
     require(is_invalid_nfc(nfc(broken, default_nfc_limits())), "NFC invalid UTF-8")
 
-    require((grapheme_count("") catch |_| -1) == 0, "empty grapheme count")
-    let empty = graphemes("") catch |_| { return 33 }
+    require((grapheme_count("") catch -1) == 0, "empty grapheme count")
+    let empty = graphemes("") catch { return 33 }
     let mut empty_cursor = empty
     match empty_cursor.next() {
         None => {},
         Some(_) => { require(false, "empty cursor exhausted") },
     }
 
-    require((grapheme_count("a" ++ acute) catch |_| -1) == 1, "combining cluster")
+    require((grapheme_count("a" ++ acute) catch -1) == 1, "combining cluster")
     let combining = "a" ++ acute ++ "b"
-    let mut cursor = graphemes(combining) catch |_| { return 34 }
-    let first = cursor.next() orelse { return 35 }
+    let mut cursor = graphemes(combining) catch { return 34 }
+    let Some(first) = cursor.next() else { return 35 }
     require(first.cluster.start == 0 && first.cluster.end == 3, "first combining span")
     let mut rest = first.rest
-    let second = rest.next() orelse { return 36 }
+    let Some(second) = rest.next() else { return 36 }
     require(second.cluster.start == 3 && second.cluster.end == 4, "second combining span")
     let mut tail = second.rest
     match tail.next() {
@@ -453,13 +453,13 @@ fn main() -> i64 {
     let evacuated = with (mem: scratch) {
         let island_text = "a" ++ acute ++ "b" ++ acute ++ "cdefghijklmnopqrstuvwxyz"
         require(scratch.used() > 0, "cursor input lives in scratch arena")
-        let mut island_cursor = graphemes(island_text) catch |_| { return 39 }
-        let prefix = island_cursor.next() orelse { return 40 }
+        let mut island_cursor = graphemes(island_text) catch { return 39 }
+        let Some(prefix) = island_cursor.next() else { return 40 }
         scratch.evacuate(prefix.rest)
     }
     scratch.destroy()
     let mut survived = evacuated
-    let after_evacuation = survived.next() orelse { return 41 }
+    let Some(after_evacuation) = survived.next() else { return 41 }
     require(
         after_evacuation.cluster.start == 3 && after_evacuation.cluster.end == 6,
         "cursor resumes after its source arena is destroyed",
@@ -467,20 +467,20 @@ fn main() -> i64 {
 
     let zwj = scalar(8205)
     let family = scalar(128104) ++ zwj ++ scalar(128105) ++ zwj ++ scalar(128103)
-    require((grapheme_count(family) catch |_| -1) == 1, "ZWJ family cluster")
+    require((grapheme_count(family) catch -1) == 1, "ZWJ family cluster")
 
     let flags = scalar(127464) ++ scalar(127475)
-    require((grapheme_count(flags) catch |_| -1) == 1, "regional indicator pair")
+    require((grapheme_count(flags) catch -1) == 1, "regional indicator pair")
     let three_flags = flags ++ scalar(127465)
-    require((grapheme_count(three_flags) catch |_| -1) == 2, "regional indicator parity")
+    require((grapheme_count(three_flags) catch -1) == 2, "regional indicator parity")
 
     let hangul = scalar(4352) ++ scalar(4449) ++ scalar(4519)
-    require((grapheme_count(hangul) catch |_| -1) == 1, "Hangul jamo cluster")
-    require((grapheme_count(scalar(13) ++ scalar(10)) catch |_| -1) == 1, "CRLF cluster")
-    require((grapheme_count(scalar(13) ++ scalar(10) ++ "a") catch |_| -1) == 2, "CRLF break")
-    require((grapheme_count(scalar(1536) ++ "a") catch |_| -1) == 1, "prepend cluster")
+    require((grapheme_count(hangul) catch -1) == 1, "Hangul jamo cluster")
+    require((grapheme_count(scalar(13) ++ scalar(10)) catch -1) == 1, "CRLF cluster")
+    require((grapheme_count(scalar(13) ++ scalar(10) ++ "a") catch -1) == 2, "CRLF break")
+    require((grapheme_count(scalar(1536) ++ "a") catch -1) == 1, "prepend cluster")
     require(
-        (grapheme_count(scalar(2325) ++ scalar(2381) ++ scalar(2325)) catch |_| -1) == 1,
+        (grapheme_count(scalar(2325) ++ scalar(2381) ++ scalar(2325)) catch -1) == 1,
         "Indic conjunct",
     )
     return 0
