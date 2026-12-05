@@ -1,0 +1,219 @@
+//! Layer-0 Windows `x86_64` zero-C-glue I/O Completion Port (`IOCP`) and cancellation
+//! bindings via `kernel32.dll` `dllimport` IAT (`rt/sys/win32_defs/iocp.def`, KOV-742).
+//!
+//! Strictly pure-Kovar `@no_alloc @no_suspend` with zero `.c` glue, zero `ntdll.dll`
+//! internal syscalls, zero UCRT dependency, and zero imports from `std.*` or `stage1.*`.
+
+package rt.sys.reactor_windows
+
+import rt.sys.mod.{SysResult, sys_err, sys_ok}
+import rt.sys.windows.{CloseHandle, GetLastError}
+
+// Win64 `OVERLAPPED` ABI layout (32 bytes, 8-byte aligned).
+@repr(.c)
+pub struct Win64Overlapped {
+    pub internal_status: usize,
+    pub internal_high_bytes: usize,
+    pub offset_lo: u32,
+    pub offset_hi: u32,
+    pub h_event: isize,
+}
+
+// Win64 `OVERLAPPED_ENTRY` ABI layout for `GetQueuedCompletionStatusEx` (32 bytes, 8-byte aligned).
+@repr(.c)
+pub struct Win64OverlappedEntry {
+    pub lp_completion_key: usize,
+    pub lp_overlapped_addr: usize,
+    pub internal: usize,
+    pub dw_number_of_bytes_transferred: u32,
+    pub reserved_pad: u32,
+}
+
+@no_alloc
+@no_suspend
+pub extern "c" fn CreateIoCompletionPort(
+    file_handle: isize,
+    existing_completion_port: isize,
+    completion_key: usize,
+    number_of_concurrent_threads: u32,
+) -> isize
+
+@no_alloc
+@no_suspend
+pub extern "c" fn GetQueuedCompletionStatusEx(
+    completion_port: isize,
+    lp_completion_port_entries_addr: usize,
+    ul_count: u32,
+    ul_num_entries_removed_addr: usize,
+    dw_milliseconds: u32,
+    f_alertable: i32,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "c" fn PostQueuedCompletionStatus(
+    completion_port: isize,
+    dw_number_of_bytes_transferred: u32,
+    dw_completion_key: usize,
+    lp_overlapped_addr: usize,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "c" fn CancelIoEx(h_file: isize, lp_overlapped_addr: usize) -> i32
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win64_overlapped_size_bytes() -> usize {
+    return 32 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win64_overlapped_entry_size_bytes() -> usize {
+    return 32 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_win64_overlapped(file_offset: u64) -> Win64Overlapped {
+    let lo = (file_offset & (4294967295 as u64)) as u32
+    let hi = (file_offset >> (32 as u64)) as u32
+    return Win64Overlapped {
+        internal_status: 0 as usize,
+        internal_high_bytes: 0 as usize,
+        offset_lo: lo,
+        offset_hi: hi,
+        h_event: 0 as isize,
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_create(concurrent_threads: u32) -> SysResult {
+    // INVALID_HANDLE_VALUE = -1 as isize creates a new unbound I/O completion port.
+    let invalid_handle: isize = -1 as isize
+    let port = unsafe {
+        CreateIoCompletionPort(
+            invalid_handle,
+            0 as isize,
+            0 as usize,
+            concurrent_threads,
+        )
+    }
+    if port == (0 as isize) {
+        let err = unsafe { GetLastError() }
+        return sys_err(if err == (0 as u32) { 1 as i32 } else { err as i32 })
+    }
+    return sys_ok(port as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_associate_handle(
+    iocp_handle: isize,
+    file_handle: isize,
+    completion_key: usize,
+) -> SysResult {
+    if iocp_handle <= (0 as isize) || file_handle <= (0 as isize) {
+        return sys_err(6 as i32)
+    }
+    let associated = unsafe {
+        CreateIoCompletionPort(file_handle, iocp_handle, completion_key, 0 as u32)
+    }
+    if associated == (0 as isize) {
+        let err = unsafe { GetLastError() }
+        return sys_err(if err == (0 as u32) { 87 as i32 } else { err as i32 })
+    }
+    return sys_ok(associated as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_poll_batch(
+    iocp_handle: isize,
+    entries_addr: usize,
+    max_entries: u32,
+    removed_count_addr: usize,
+    timeout_ms: u32,
+) -> SysResult {
+    if iocp_handle <= (0 as isize) {
+        return sys_err(6 as i32)
+    }
+    if entries_addr == (0 as usize) ||
+    removed_count_addr == (0 as usize) ||
+    max_entries == (0 as u32) {
+        return sys_err(87 as i32)
+    }
+    let ok = unsafe {
+        GetQueuedCompletionStatusEx(
+            iocp_handle,
+            entries_addr,
+            max_entries,
+            removed_count_addr,
+            timeout_ms,
+            0 as i32,
+        )
+    }
+    if ok == (0 as i32) {
+        let err = unsafe { GetLastError() }
+        // WAIT_TIMEOUT (258) indicates zero completions arrived within `timeout_ms`.
+        if err == (258 as u32) {
+            return sys_ok(0 as i64)
+        }
+        return sys_err(if err == (0 as u32) { 1 as i32 } else { err as i32 })
+    }
+    return sys_ok(1 as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_post_wakeup(iocp_handle: isize, wakeup_token: usize) -> SysResult {
+    if iocp_handle <= (0 as isize) {
+        return sys_err(6 as i32)
+    }
+    let ok = unsafe {
+        PostQueuedCompletionStatus(iocp_handle, 0 as u32, wakeup_token, 0 as usize)
+    }
+    if ok == (0 as i32) {
+        let err = unsafe { GetLastError() }
+        return sys_err(if err == (0 as u32) { 1 as i32 } else { err as i32 })
+    }
+    return sys_ok(0 as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_cancel_io_ex(file_handle: isize, overlapped_addr: usize) -> SysResult {
+    if file_handle <= (0 as isize) {
+        return sys_err(6 as i32)
+    }
+    let ok = unsafe { CancelIoEx(file_handle, overlapped_addr) }
+    if ok == (0 as i32) {
+        let err = unsafe { GetLastError() }
+        // ERROR_NOT_FOUND (1168): the OVERLAPPED request already completed in kernel;
+        // caller MUST still await the final IOCP completion packet before freeing buffers.
+        if err == (1168 as u32) {
+            return sys_ok(0 as i64)
+        }
+        return sys_err(if err == (0 as u32) { 1 as i32 } else { err as i32 })
+    }
+    return sys_ok(1 as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win32_iocp_close(iocp_handle: isize) -> SysResult {
+    if iocp_handle <= (0 as isize) {
+        return sys_err(6 as i32)
+    }
+    let ok = unsafe { CloseHandle(iocp_handle) }
+    if ok == (0 as i32) {
+        let err = unsafe { GetLastError() }
+        return sys_err(if err == (0 as u32) { 6 as i32 } else { err as i32 })
+    }
+    return sys_ok(0 as i64)
+}

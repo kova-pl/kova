@@ -1,0 +1,543 @@
+//! Layer-0 POSIX (`Linux x86_64/aarch64` & `macOS aarch64`) non-blocking I/O multiplexing
+//! syscall wrappers (`epoll_create1`, `epoll_ctl`, `epoll_pwait`, `eventfd2`, `pipe2`,
+//! `kqueue`, `kevent64`, non-blocking `read`/`write`/`close`) for `rt.io` (KOV-742).
+//!
+//! Strictly pure-Kovar `@no_alloc @no_suspend` with zero C glue and zero imports from
+//! Layer-1 (`rt.io.*`, `rt.sched.*`), `std.*`, or `stage1.*`.
+
+package rt.sys.reactor_posix
+
+import rt.arch.{
+    kovar_syscall6_darwin_aarch64, kovar_syscall6_linux_aarch64, kovar_syscall6_linux_x86_64,
+}
+import rt.sys.mod.{HostOsKind, SysResult, decode_raw_syscall_ret, sys_err}
+
+@repr(.u8)
+pub enum PosixReactorSyscallOp {
+    EpollCreate1,
+    EpollCtl,
+    EpollPwait,
+    Eventfd2,
+    Pipe2,
+    Kqueue,
+    Kevent64,
+    FdRead,
+    FdWrite,
+    FdClose,
+}
+
+// Linux x86_64 `struct epoll_event` is `__attribute__((packed))` (12 bytes, 4-byte aligned):
+// `events: u32` at offset 0, followed immediately by 64-bit `data` split into two `u32` halves
+// at offsets 4 and 8 so `@repr(.c)` matches the exact 12-byte kernel ABI without tail padding.
+@repr(.c)
+pub struct LinuxEpollEventX64 {
+    pub events: u32,
+    pub data_lo: u32,
+    pub data_hi: u32,
+}
+
+// Linux aarch64 `struct epoll_event` is naturally 8-byte aligned (16 bytes total):
+// `events: u32` (offset 0), `reserved_pad: u32` (offset 4), `data_u64: u64` (offset 8).
+@repr(.c)
+pub struct LinuxEpollEventArm64 {
+    pub events: u32,
+    pub reserved_pad: u32,
+    pub data_u64: u64,
+}
+
+// macOS aarch64 `struct kevent64_s` (48 bytes total).
+@repr(.c)
+pub struct DarwinKevent64 {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+    pub ext0: u64,
+    pub ext1: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn linux_epoll_event_x64_size_bytes() -> usize {
+    return 12 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn linux_epoll_event_arm64_size_bytes() -> usize {
+    return 16 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn darwin_kevent64_size_bytes() -> usize {
+    return 48 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pack_epoll_x64_event(events: u32, token: u64) -> LinuxEpollEventX64 {
+    let lo = (token & (4294967295 as u64)) as u32
+    let hi = (token >> (32 as u64)) as u32
+    return LinuxEpollEventX64 { events: events, data_lo: lo, data_hi: hi }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unpack_epoll_x64_token(ev: LinuxEpollEventX64) -> u64 {
+    let lo = ev.data_lo as u64
+    let hi = (ev.data_hi as u64) << (32 as u64)
+    return hi | lo
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pack_epoll_arm64_event(events: u32, token: u64) -> LinuxEpollEventArm64 {
+    return LinuxEpollEventArm64 {
+        events: events,
+        reserved_pad: 0 as u32,
+        data_u64: token,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn make_darwin_kevent64(
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    udata_token: u64,
+) -> DarwinKevent64 {
+    return DarwinKevent64 {
+        ident: ident,
+        filter: filter,
+        flags: flags,
+        fflags: 0 as u32,
+        data: 0 as i64,
+        udata: udata_token,
+        ext0: 0 as u64,
+        ext1: 0 as u64,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_ctl_add_op() -> i32 {
+    return 1 as i32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_ctl_del_op() -> i32 {
+    return 2 as i32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_ctl_mod_op() -> i32 {
+    return 3 as i32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_edge_read_events(oneshot: bool) -> u32 {
+    // EPOLLIN(0x001) | EPOLLET(0x80000000) [+ EPOLLONESHOT(0x40000000)]
+    let base: u32 = (2147483648 as u32) | (1 as u32)
+    if oneshot {
+        return base | (1073741824 as u32)
+    }
+    return base
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_edge_write_events(oneshot: bool) -> u32 {
+    // EPOLLOUT(0x004) | EPOLLET(0x80000000) [+ EPOLLONESHOT(0x40000000)]
+    let base: u32 = (2147483648 as u32) | (4 as u32)
+    if oneshot {
+        return base | (1073741824 as u32)
+    }
+    return base
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn epoll_edge_rw_events(oneshot: bool) -> u32 {
+    return epoll_edge_read_events(oneshot) | (4 as u32)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqueue_evfilt_read() -> i16 {
+    return -1 as i16
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqueue_evfilt_write() -> i16 {
+    return -2 as i16
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqueue_evfilt_user() -> i16 {
+    return -10 as i16
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn kqueue_ev_add_enable_clear() -> u16 {
+    // EV_ADD(0x0001) | EV_ENABLE(0x0004) | EV_CLEAR(0x0020) = 0x0025 (37)
+    return 37 as u16
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn posix_reactor_syscall_number(
+    os: HostOsKind,
+    arm64: bool,
+    op: PosixReactorSyscallOp,
+) -> i64 {
+    match os {
+        .Linux => {
+            if arm64 {
+                match op {
+                    .EpollCreate1 => { return 20 }
+                    .EpollCtl => { return 21 }
+                    .EpollPwait => { return 22 }
+                    .Eventfd2 => { return 19 }
+                    .Pipe2 => { return 59 }
+                    .Kqueue => { return -1 }
+                    .Kevent64 => { return -1 }
+                    .FdRead => { return 63 }
+                    .FdWrite => { return 64 }
+                    .FdClose => { return 57 }
+                }
+            }
+            match op {
+                .EpollCreate1 => { return 291 }
+                .EpollCtl => { return 233 }
+                .EpollPwait => { return 281 }
+                .Eventfd2 => { return 290 }
+                .Pipe2 => { return 293 }
+                .Kqueue => { return -1 }
+                .Kevent64 => { return -1 }
+                .FdRead => { return 0 }
+                .FdWrite => { return 1 }
+                .FdClose => { return 3 }
+            }
+        }
+        .MacOs => {
+            // Darwin BSD syscall class = 0x2000000 (33554432).
+            let bsd_class: i64 = 33554432
+            match op {
+                .EpollCreate1 => { return -1 }
+                .EpollCtl => { return -1 }
+                .EpollPwait => { return -1 }
+                .Eventfd2 => { return -1 }
+                .Pipe2 => { return -1 }
+                .Kqueue => { return bsd_class + 362 }
+                .Kevent64 => { return bsd_class + 369 }
+                .FdRead => { return bsd_class + 3 }
+                .FdWrite => { return bsd_class + 4 }
+                .FdClose => { return bsd_class + 6 }
+            }
+        }
+        _ => {
+            return -1
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+fn dispatch_reactor_syscall6(
+    os: HostOsKind,
+    arm64: bool,
+    op: PosixReactorSyscallOp,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> SysResult {
+    let nr = posix_reactor_syscall_number(os, arm64, op)
+    if nr < 0 {
+        return sys_err(38 as i32)
+    }
+    match os {
+        .Linux => {
+            if arm64 {
+                return decode_raw_syscall_ret(
+                    unsafe { kovar_syscall6_linux_aarch64(nr, a0, a1, a2, a3, a4, a5) },
+                )
+            }
+            return decode_raw_syscall_ret(
+                unsafe { kovar_syscall6_linux_x86_64(nr, a0, a1, a2, a3, a4, a5) },
+            )
+        }
+        .MacOs => {
+            if !arm64 {
+                return sys_err(38 as i32)
+            }
+            return decode_raw_syscall_ret(
+                unsafe { kovar_syscall6_darwin_aarch64(nr, a0, a1, a2, a3, a4, a5) },
+            )
+        }
+        _ => {
+            return sys_err(38 as i32)
+        }
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_epoll_create1_cloexec(os: HostOsKind, arm64: bool) -> SysResult {
+    // EPOLL_CLOEXEC = 0x80000 (524288) on Linux x86_64 & aarch64.
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.EpollCreate1,
+        524288,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_epoll_ctl(
+    os: HostOsKind,
+    arm64: bool,
+    epfd: i32,
+    op: i32,
+    fd: i32,
+    event_addr: usize,
+) -> SysResult {
+    if epfd < (0 as i32) || fd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    if op != (2 as i32) && event_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.EpollCtl,
+        epfd as i64,
+        op as i64,
+        fd as i64,
+        event_addr as i64,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_epoll_pwait(
+    os: HostOsKind,
+    arm64: bool,
+    epfd: i32,
+    events_addr: usize,
+    max_events: i32,
+    timeout_ms: i32,
+) -> SysResult {
+    if epfd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    if events_addr == (0 as usize) || max_events <= (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    // Pass NULL sigmask (`a4 = 0`, `a5 = 8` sizeof(kernel sigset_t)) for unmasked epoll_pwait.
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.EpollPwait,
+        epfd as i64,
+        events_addr as i64,
+        max_events as i64,
+        timeout_ms as i64,
+        0,
+        8,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_eventfd2_nonblock(os: HostOsKind, arm64: bool, initval: u32) -> SysResult {
+    // EFD_CLOEXEC(0x80000) | EFD_NONBLOCK(0x800) = 526336.
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.Eventfd2,
+        initval as i64,
+        526336,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_pipe2_nonblock(os: HostOsKind, arm64: bool, fds_two_i32_addr: usize) -> SysResult {
+    if fds_two_i32_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    // O_CLOEXEC(0x80000) | O_NONBLOCK(0x800) = 526336 on Linux x86_64 & aarch64.
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.Pipe2,
+        fds_two_i32_addr as i64,
+        526336,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_kqueue_create(os: HostOsKind, arm64: bool) -> SysResult {
+    return dispatch_reactor_syscall6(os, arm64, PosixReactorSyscallOp.Kqueue, 0, 0, 0, 0, 0, 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_kevent64_poll(
+    os: HostOsKind,
+    arm64: bool,
+    kqfd: i32,
+    changelist_addr: usize,
+    nchanges: i32,
+    eventlist_addr: usize,
+    nevents: i32,
+    timeout_addr: usize,
+) -> SysResult {
+    if kqfd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    if nchanges < (0 as i32) || nevents < (0 as i32) {
+        return sys_err(22 as i32)
+    }
+    if nchanges > (0 as i32) && changelist_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    if nevents > (0 as i32) && eventlist_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.Kevent64,
+        kqfd as i64,
+        changelist_addr as i64,
+        nchanges as i64,
+        eventlist_addr as i64,
+        nevents as i64,
+        timeout_addr as i64,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_fd_read(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    buf_addr: usize,
+    count: usize,
+) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    if count > (0 as usize) && buf_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.FdRead,
+        fd as i64,
+        buf_addr as i64,
+        count as i64,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_fd_write(
+    os: HostOsKind,
+    arm64: bool,
+    fd: i32,
+    buf_addr: usize,
+    count: usize,
+) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    if count > (0 as usize) && buf_addr == (0 as usize) {
+        return sys_err(22 as i32)
+    }
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.FdWrite,
+        fd as i64,
+        buf_addr as i64,
+        count as i64,
+        0,
+        0,
+        0,
+    )
+}
+
+@no_alloc
+@no_suspend
+pub fn sys_fd_close(os: HostOsKind, arm64: bool, fd: i32) -> SysResult {
+    if fd < (0 as i32) {
+        return sys_err(9 as i32)
+    }
+    return dispatch_reactor_syscall6(
+        os,
+        arm64,
+        PosixReactorSyscallOp.FdClose,
+        fd as i64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
