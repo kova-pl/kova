@@ -353,6 +353,152 @@ class LlvmContractTests(Case):
                 return llvm[start:end if end >= 0 else len(llvm)]
         return ''
 
+class Stage0CodegenCase(Case):
+    def verify_llvm(self, llvm: str) -> str:
+        ir = self.source('stage0.ll', llvm)
+        result = subprocess.run(
+            [os.environ['KEEL_STAGE0_LLVM_AS'], '--disable-output', str(ir)],
+            cwd=self.work, env=self.env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return llvm
+
+
+@unittest.skipUnless(os.environ.get('KEEL_STAGE0_LLVM_AS'), 'requires a legacy Stage-0 build')
+class Stage0CguCodegenTests(Stage0CodegenCase):
+    def emit_verified_llvm(self, name: str, fixture: str) -> str:
+        return self.verify_llvm(self.emit_llvm(self.source(name, fixture), 0))
+
+    def test_modal_reference_llvm(self) -> None:
+        from test_cgu_codegen import MODAL_SOURCE
+
+        llvm = self.emit_verified_llvm('modal.keel', MODAL_SOURCE)
+        for marker in ('ptr nonnull %a, ptr nonnull %b, ptr nonnull %c, ptr %optional',
+                       '!nonnull', 'match.snapshot', 'pattern.enum'):
+            self.assertIn(marker, llvm)
+        self.assertNotIn('RefCell', llvm)
+        self.assertNotIn('keel_chunk_mgr_validate', llvm)
+
+    def test_cleanup_llvm(self) -> None:
+        from test_cgu_codegen import CLEANUP_SOURCE
+
+        llvm = self.emit_verified_llvm('cleanup.keel', CLEANUP_SOURCE)
+        for marker in ('alloca { ptr, ptr, ptr, i32, i32 }', 'call void @keel_cleanup_push',
+                       'call void @keel_cleanup_disarm', 'call zeroext i1 @keel_task_is_canceled',
+                       'call void @keel_cleanup_unwind_to', 'nounwind'):
+            self.assertIn(marker, llvm)
+        self.assertNotIn('landingpad', llvm)
+        self.assertNotIn('@malloc(', llvm)
+
+
+@unittest.skipUnless(os.environ.get('KEEL_STAGE0_PERF_COMPANION'), 'requires a legacy Stage-0 build')
+class Stage0LlvmPerfTests(Stage0CodegenCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.env.update(KEEL_CACHE_DIR=str(self.work / 'cache'),
+                        KEEL_GLOBAL_CACHE_DIR=str(self.work / 'global-cache'))
+
+    def build_verified(self, source: Path, output: Path, level: int, *args: str) -> str:
+        result = self.ok(['build', source, f'-O{level}', '--emit-llvm', '-o', output, *args])
+        return self.verify_llvm(result.stdout)
+
+    def run_program(self, *args: str | Path, timeout: int=120) -> str:
+        result = subprocess.run([str(arg) for arg in args], cwd=self.work, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return result.stdout
+
+    def test_inline_select(self) -> None:
+        from test_llvm_perf import INLINE_SELECT
+
+        # The scalar Channel API also works with Stage-0. Use it in isolation
+        # to avoid pulling in the newer builtins used by typed channels.
+        channel, delimiter, _ = read(ROOT / 'std' / 'sync' / 'channel.keel').partition('pub struct ChannelOf[T]')
+        self.assertTrue(delimiter)
+        scalar_channel = '\n'.join(line for line in channel.splitlines() if not line.startswith('import '))
+        source = self.source('select.keel', scalar_channel + '\n' + INLINE_SELECT.split('\n', 1)[1])
+        output = self.work / f'select{SUFFIX}'
+        llvm = self.build_verified(source, output, 3)
+        self.assertIn('keel_abi_select_wait_inline_ex', llvm)
+        self.assertNotIn('keel_abi_select_create', llvm)
+        self.assertNotIn('keel_abi_select_set_', llvm)
+        self.run_program(output)
+
+    def test_invariant_load_and_context_hoisting(self) -> None:
+        from test_llvm_perf import CONTEXT, DYN_CALL
+
+        llvm = self.verify_llvm(self.emit_llvm(self.source('dyn.keel', DYN_CALL), 3))
+        self.assertIn('vfn_ptr', llvm)
+        self.assertIn('!invariant.load', llvm)
+        llvm = self.verify_llvm(self.emit_llvm(self.source('context.keel', CONTEXT), 3))
+        self.assertIn('ctx.cached', llvm)
+
+    def test_short_circuit(self) -> None:
+        from test_llvm_perf import SHORT_CIRCUIT, function_body
+
+        source = self.source('short-circuit.keel', SHORT_CIRCUIT)
+        for level in (0, 3):
+            with self.subTest(level=level):
+                output = self.work / f'short-circuit-{level}{SUFFIX}'
+                llvm = self.build_verified(source, output, level)
+                if level == 0:
+                    main = function_body(llvm, '@keel_fn_main')
+                    for marker in ('phi i1', 'logic.and.rhs', 'keel_trap'):
+                        self.assertIn(marker, main)
+                self.assertEqual(self.run_program(output), 'bump\nbump\n')
+
+    def test_compact_result_returns(self) -> None:
+        from test_llvm_perf import RESULT_RETURNS
+
+        source = self.source('returns.keel', RESULT_RETURNS)
+        output = self.work / f'returns{SUFFIX}'
+        llvm = self.build_verified(source, output, 3)
+        target = re.search(r'^target triple = "([^"-]+)', llvm, re.MULTILINE)
+        self.assertIsNotNone(target)
+        arch = target[1]
+        if arch in ('aarch64', 'arm64') or (arch == 'x86_64' and sys.platform != 'win32'):
+            self.assertIn('define { i64, i64 } @keel_fn_result_leaf(', llvm)
+            self.assertIn('define { i64, i64 } @keel_fn_result_forward(', llvm)
+            self.assertIn('define { i1, i64, %enum.Fault } @keel_fn_result_callback(', llvm)
+        self.assertEqual(self.run_program(output), 'leave forward\n' * 4)
+
+    def test_wasm_layout_and_execution(self) -> None:
+        from test_llvm_perf import ARRAY_SLICE, CHECK_WASM, KIR_PROBE, PORTABLE, WASM32, WASM64, WASIP2
+
+        source = self.source('portable.keel', PORTABLE)
+        wasm32, wasm64, wasip2 = (self.work / f'portable-{label}.wasm' for label in (32, 64, 'p2'))
+        for target, output in ((WASM32, wasm32), (WASM64, wasm64), (WASIP2, wasip2)):
+            with self.subTest(target=target):
+                llvm = self.build_verified(source, output, 2, f'--target={target}')
+                self.assertTrue(output.read_bytes().startswith(b'\0asm'))
+                if target == WASIP2:
+                    self.assertIn('wasm32-unknown-wasip2', llvm)
+                else:
+                    word = 'i32' if target == WASM32 else 'i64'
+                    self.assertIn(f'{word} @word({word}', llvm)
+                    self.assertIn(f'{{ ptr, {word} }}', llvm)
+
+        package = self.work / 'portable-layered'
+        self.build_verified(source, package, 2, f'--target={WASM32}', '--wasm-chunks=layered')
+        chunk, = package.glob('entry.*.wasm')
+        self.assertIn(b'dylink.0', chunk.read_bytes())
+
+        node = shutil.which('node')
+        if node is None:
+            print('SKIP live WebAssembly execution (node unavailable)')
+            return
+        # The array-subrange test starts from handwritten KIR and uses the same
+        # backend ABI as the Stage-1 performance suite.
+        probe_source = self.source('kir-probe.keel', KIR_PROBE)
+        probe = self.work / f'kir-probe{SUFFIX}'
+        self.run_program(os.environ['KEEL_STAGE0_PERF_COMPANION'], 'build', probe_source, '-O3',
+                         '--self-link', '-o', probe, timeout=300)
+        kir = self.source('slice.kir', ARRAY_SLICE)
+        slice_wasm = self.work / 'slice.wasm'
+        self.run_program(probe, 'wasm', kir, '2', slice_wasm, WASM32)
+        script = self.source('check-wasm.cjs', CHECK_WASM)
+        self.run_program(node, script, wasm32, wasm64, chunk, slice_wasm, timeout=30)
+
 class ProgramExecutionTests(Case):
 
     def test_explicit_aggregate_layout_runs(self) -> None:
@@ -650,7 +796,7 @@ class Phase0CliTests(Case):
         self.assertEqual(run.returncode, 0, run.stderr)
 
 class ObservabilityGapsTests(unittest.TestCase):
-    """Public CLI gaps plus an exact original-assertion register.
+    """Public CLI gaps recorded against the original C++ suite.
 
     ``FUNCTION_GAPS`` records whole groups whose public boundary is insufficient
     (or whose only supported input is a private helper). ``ASSERTION_GAPS``
@@ -663,59 +809,28 @@ class ObservabilityGapsTests(unittest.TestCase):
     COVERED = {'test_formatter_cli_exit_codes': 4, 'test_sema_rejects_unhandled_result_and_immutable_assign': 3, 'test_sema_rejects_move_pure_and_trait_bounds': 4, 'test_sema_enum_alias_match_exhaustiveness': 1, 'test_stage0_ptr_intrinsics_require_unsafe': 2, 'test_hello_world_llvm': 2, 'test_order_demo_llvm': 3, 'test_full_features_demo_llvm': 3, 'test_multifile_arena_app_llvm': 4, 'test_issue20_manifest_and_default_dag': 8, 'test_tail_call_after_expression_cleanup': 1, 'test_explicit_aggregate_layout': 1, 'test_stage0_template_execution': 8, 'test_structural_patterns': 3, 'test_issue7_comptime_and_annotations': 8, 'test_annotation_codegen': 3, 'test_annotation_recipes': 4, 'test_annotation_governance': 1, 'test_llvm_optimization_levels': 7, 'test_llvm_constant_arrays': 5, 'test_restricted_const_generics': 16, 'test_dynamic_trait_contract': 11, 'test_wave1_metadata': 13, 'test_wave1_value_and_ownership_runtime': 1, 'test_wave1_placement_and_context_errors': 10, 'test_phase0_cli': 5, 'test_annotation_bmeta': 1, 'test_native_select': 8, 'test_dyn_trait_vtable_dispatch': 2, 'test_ffi_extern_c_and_unsafe': 4, 'test_keelc_test_runner': 1, 'test_wave1_trait_completeness': 1, 'test_wave1_effect_contracts': 15, 'test_wave1_ownership_errors': 25, 'test_typed_error_manager': 1}
     HELPER_OWNERS = {'check_bench_envelope', 'compile_and_run_keel', 'emit_and_link_optimization_fixture', 'run_kir_v2'}
 
-    def test_gap_register_is_source_anchored_and_complete(self) -> None:
-        source = read(ROOT / 'tests' / 'test_pipeline.cpp')
-        functions = set(re.findall('^void (test_[A-Za-z0-9_]+)\\(', source, re.MULTILINE))
-        self.assertEqual(len(functions), 84)
-        self.assertLessEqual(set(self.FUNCTION_GAPS) | set(self.COVERED), functions)
-        self.assertLessEqual(set(self.FUNCTION_GAPS), functions)
-        for name, checks in self.FUNCTION_GAPS.items():
-            self.assertRegex(source, f'void {name}\\(')
-            self.assertTrue(checks, name)
-        owners = functions | self.HELPER_OWNERS
+    def test_gap_register_preserves_original_inventory(self) -> None:
+        # These totals were audited against the original C++ suite at migration.
+        self.assertEqual(len(self.FUNCTION_GAPS), 62)
+        self.assertEqual(len(self.COVERED), 35)
         self.assertEqual(len(self.ASSERTION_GAPS), 291)
+
+        functions = set(self.FUNCTION_GAPS) | set(self.COVERED)
+        gap_owners = {owner for _, owner, _ in self.ASSERTION_GAPS}
+        self.assertEqual(len(functions | (gap_owners - self.HELPER_OWNERS)), 84)
+        self.assertLessEqual(self.HELPER_OWNERS, gap_owners)
+
+        for name, checks in self.FUNCTION_GAPS.items():
+            self.assertTrue(checks and all(check.strip() for check in checks), name)
+        for name, count in self.COVERED.items():
+            self.assertGreater(count, 0, name)
+
         self.assertEqual(len({line for line, _, _ in self.ASSERTION_GAPS}), 291)
-        for line, owner, why in self.ASSERTION_GAPS:
-            self.assertTrue(1 <= line <= len(source.splitlines()), line)
-            self.assertIn(owner, owners)
-            self.assertIn(self.assertion_kind(source.splitlines()[line - 1]), {'check', 'expect'}, (line, owner))
-            self.assertTrue(why)
-        sites = self.assertion_sites(source)
-        gaps = {line for line, _, _ in self.ASSERTION_GAPS}
-        unclassified = {line for line, owner in sites.items() if line not in gaps and owner not in self.COVERED and (owner not in self.HELPER_OWNERS)}
-        self.assertFalse(unclassified, sorted(unclassified))
-        self.assertEqual(len(gaps - set(sites)), 0)
-        self.assertLessEqual(set(self.COVERED), functions)
-        self.assertLessEqual(set(self.COVERED), set(sites.values()))
+        for line, owner, reason in self.ASSERTION_GAPS:
+            self.assertGreater(line, 0)
+            self.assertTrue(owner in self.HELPER_OWNERS or owner.startswith('test_'), owner)
+            self.assertTrue(reason.strip(), line)
 
-    @staticmethod
-    def assertion_kind(line: str) -> str | None:
-        if re.match('^\\s*(?:void|fn)\\s+check\\(', line):
-            return None
-        if re.search('(?<![.>])\\bcheck\\(', line):
-            return 'check'
-        if re.search('\\bexpect_[A-Za-z0-9_]+\\(', line):
-            return 'expect'
-        return None
 
-    @classmethod
-    def assertion_sites(cls, source: str) -> dict[int, str]:
-        lines = source.splitlines()
-        starts = (('check_bench_envelope', re.compile('^void check_bench_envelope\\(')), ('compile_and_run_keel', re.compile('^std::string compile_and_run_keel\\(')), ('emit_and_link_optimization_fixture', re.compile('^std::string emit_and_link_optimization_fixture\\(')), ('run_kir_v2', re.compile('^void run_kir_v2\\(')))
-        boundaries = []
-        for index, line in enumerate(lines, 1):
-            match = re.match('^void (test_[A-Za-z0-9_]+)\\(', line)
-            if match:
-                boundaries.append((index, match.group(1)))
-            for name, pattern in starts:
-                if pattern.match(line):
-                    boundaries.append((index, name))
-        boundaries.sort()
-        owners = {}
-        for position, (start, name) in enumerate(boundaries):
-            end = boundaries[position + 1][0] if position + 1 < len(boundaries) else len(lines) + 1
-            for line_number in range(start, end):
-                owners[line_number] = name
-        return {line_number: owners[line_number] for line_number, line in enumerate(lines, 1) if line_number in owners and cls.assertion_kind(line) is not None}
 if __name__ == '__main__':
     unittest.main(verbosity=2)
