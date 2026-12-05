@@ -164,22 +164,40 @@ class MigrationTests(unittest.TestCase):
     def test_declarations(self):
         self.rewrite('test "adds numbers" { assert_eq(1 + 1, 2) }\n',
                      '@test("adds numbers")\n'
-                     'fn adds_numbers { assert_eq(1 + 1, 2) }\n')
+                     'fn adds_numbers() -> void { assert_eq(1 + 1, 2) }\n')
         self.rewrite('fuzz "parser input" { parser("") }\n',
-                     '@fuzz("parser input")\nfn parser_input { parser("") }\n')
+                     '@fuzz("parser input")\n'
+                     'fn parser_input() -> void { parser("") }\n')
         self.rewrite('bench "decode" { decode() }\n',
-                     '@bench("decode")\nfn decode { decode() }\n')
+                     '@bench("decode")\nfn decode() -> void { decode() }\n')
         self.rewrite('test.sim "simulated" { step() }\n',
-                     '@test.sim("simulated")\nfn simulated { step() }\n')
+                     '@test.sim("simulated")\nfn simulated() -> void { step() }\n')
+    def test_declaration_migrates_complete_indented_source(self):
+        self.rewrite(
+            'package sample\n\n'
+            'struct Marker {}\n\n'
+            '    test "adds numbers!" {\n'
+            '        let total = 1 + 1\n'
+            '        assert_eq(total, 2)\n'
+            '    }\n\n'
+            'fn main() {}\n',
+            'package sample\n\n'
+            'struct Marker {}\n\n'
+            '    @test("adds numbers!")\n'
+            '    fn adds_numbers() -> void {\n'
+            '        let total = 1 + 1\n'
+            '        assert_eq(total, 2)\n'
+            '    }\n\n'
+            'fn main() {}\n')
     def test_sim_declaration_preserves_comments_around_dot(self):
         self.rewrite('test /* keep left */ . /* keep right */ sim "run" { step() }\n',
                      '@test /* keep left */ . /* keep right */ sim("run")\n'
-                     'fn run { step() }\n')
+                     'fn run() -> void { step() }\n')
     def test_duplicate_generated_names_are_unique(self):
         source = 'test "same name" { first() }\ntest "same name" { second() }\n'
         output, issues = MIGRATION.migrate(source)
-        self.assertIn('fn same_name { first() }', output)
-        self.assertIn('fn same_name_2 { second() }', output)
+        self.assertIn('fn same_name() -> void { first() }', output)
+        self.assertIn('fn same_name_2() -> void { second() }', output)
         self.assertEqual(output.count('@test("same name")'), 2)
         self.assertFalse(any(issue.status == 'ambiguous' for issue in issues), issues)
     def test_one_line_annotations_are_split(self):
@@ -198,7 +216,8 @@ class MigrationTests(unittest.TestCase):
         output, issues = MIGRATION.migrate(
             'test "body" { let value = maybe orelse 0 }\n')
         self.assertEqual(output,
-                         '@test("body")\nfn body { let value = maybe ?? 0 }\n')
+                         '@test("body")\n'
+                         'fn body() -> void { let value = maybe ?? 0 }\n')
         self.assertEqual(len(issues), 2, issues)
         self.assertEqual(MIGRATION.migrate(output)[0], output)
     def test_early_exit_after_prior_let_is_not_rebound(self):

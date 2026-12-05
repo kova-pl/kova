@@ -529,8 +529,9 @@ class Migration:
             if not _contains_comment(self.source, header_end, name.start):
                 self.edit(header_end, name.start, '')
             self.edit(name.start, name.end,
-                      '{}){}{}fn {}'.format(name.text, _line_break(self.source, name.end),
-                                             indent, function))
+                      '{}){}{}fn {}() -> void'.format(
+                          name.text, _line_break(self.source, name.end),
+                          indent, function))
             self.note(issue_for('declarations', 'rewrite', token,
                                 'legacy discovery block becomes an annotated named function',
                                 annotation))
