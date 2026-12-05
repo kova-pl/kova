@@ -1,0 +1,120 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "E0-WEB-STAB-PGO",
+  "experiment_revision": 1,
+  "issue_id": "KOV-763",
+  "design_doc_ref": "https://linear.app/jihuayu/document/研究kovar-web-预研外部对抗场景稳定性实测与-agent-driven-pgo-编译器注解闭环架构-bcf8cb05ee37",
+  "phase": "pilot",
+  "question": "面对外部双峰突发流量（224B + 128KiB Keep-Alive）与外部对抗混合流量（Slowloris 1B 慢速滴灌、40% 畸形/WAF 严检报文洪峰与多核争用），四重运行时稳定性加固（含迟滞退页 ScratchArena）配合 Agent-Driven PGO 编译器注解闭环（D）相比现状预研基线（A）、无引导加固运行时（B）与盲式纯正常流量 PGO（C），能否同时实现平均吞吐跃升与 P99.9 尾延迟收敛？",
+  "falsifiable_hypothesis": "D_hardened_agent_driven_pgo 在零种子泄漏的外部对抗混合负载（W2）与双峰突发负载（W1）上保持 100% 语义摘要一致，100% 驱逐 Slowloris 慢速占坑连接且突发退潮后常驻 Arena 回落至 <= 64 KiB，相比现状预研基线（A）与无引导加固基线（B）均取得显著吞吐提升与 P99.9 尾延迟下降，并在 W2 外部对抗场景下显著优于盲式 Happy-Path PGO（C）。",
+  "default_candidate": {
+    "id": "A_preresearch_baseline",
+    "summary": "现状 Web 预研行为基线（每请求 4 次全局 shutdown 互斥锁、每请求堆分配与二次帧拷贝、滑动 idle_ns 无慢速速率下限、常规多单元 -O3）"
+  },
+  "alternatives": [
+    {
+      "id": "B_hardened_runtime_o3",
+      "summary": "四重外部稳定性运行时加固（无锁有界准入、64B 分片活跃计数、双钟 + 最小速率 Slowloris 驱逐、64 次静默迟滞退页 BimodalConnectionArena）+ 常规多单元 -O3"
+    },
+    {
+      "id": "C_hardened_blind_happy_pgo",
+      "summary": "加固运行时 + 仅用 100% 200 OK 正常流量训练并盲目将 0% 命中的 AdversarialWafMiddleware 压入 .text.unlikely 冷段的原始 PGO"
+    },
+    {
+      "id": "D_hardened_agent_driven_pgo",
+      "summary": "加固运行时 + AgentPgoAdvisor 消费双工况遥测与 LLVM 优化备注合成注解（@hot/@inline/AdversarialWarmGuard/@cold/@align(64)）+ 两阶段 ThinLTO 2-Target ICP PGO + ExtTSP + StabilityRatchetGate"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_preresearch_baseline, B_hardened_runtime_o3, C_hardened_blind_happy_pgo, D_hardened_agent_driven_pgo}",
+    "workload_id in {W1-bimodal-keepalive-burst, W2-external-adversarial-chaos}"
+  ],
+  "controlled_variables": [
+    "100% identical functional C++23 dispatch logic across A/B/C/D, Thread-per-Core POSIX workers synchronized via std::barrier, 32,000 requests/run, disjoint holdout PRNG seeds >= 9001 compiled with clang++-22, ld.gold, and llvm-profdata-22"
+  ],
+  "prototype_scope": "Production C++23 header include/keel/obs/agent_pgo_advisor.hpp + real clang++-22 / llvm-profdata-22 4-candidate benchmark and unit test under research/e0_web_stability_agent_pgo/.",
+  "explicit_exclusions": [
+    "Hardware NIC kernel-bypass (io_uring Zero-Copy Rx) requires dedicated bare-metal NICs; evaluated at runtime/scheduler/compiler layer in VM."
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "capability_subset": [
+    "external_slowloris_rate_guard",
+    "hysteresis_bimodal_arena_madv_dontneed",
+    "sharded_lockfree_drain",
+    "agent_pgo_annotation_synthesizer",
+    "dual_regime_tail_stability_ratchet"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 64,
+    "common_supported_cases": 64,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "llvm_version": "22.1.8",
+    "python_version": "3.11.2"
+  },
+  "cache_state_protocol": [
+    "warm_daemon",
+    "cold_artifacts"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.4,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 128,
+    "max_scratch_mib": 128,
+    "max_variant_count": 4,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "Monotonic steady_clock steady-state wall_ms (post std::barrier) for 32,000 bimodal/adversarial HTTP/1.1 requests",
+    "os_write_bytes": "ELF .text section size in bytes measured via size -B"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261205763,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "simultaneous_tree_peak_rss_kib",
+    "os_write_bytes"
+  ],
+  "correctness_gates": [
+    "64-bit semantic response digest matches bit-for-bit across A, B, C, and D on 8,000 unseen verify_digest requests",
+    "AgentPgoAdvisor rejects stale cfg_hash profiles and StabilityRatchetGate rejects adversarial P99.9 tail regressions",
+    "ExchangeProgressGuard evicts 100% of Slowloris 1B drip streams while hysteresis BimodalConnectionArena reclaims overflow pages down to <= 64 KiB resident ceiling"
+  ],
+  "preregistered_thresholds": {
+    "adversarial_wall_improvement_vs_baseline_min_pct": 40.0,
+    "agent_pgo_vs_unguided_improvement_min_pct": 10.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_LLVM_PGO_MISSING",
+      "description": "Missing clang++ or llvm-profdata"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt 4 external-stability runtime guards (with hysteresis cold-page reclaim) into std.http / rt.io and gate kova pgo advise with StabilityRatchetGate"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/E0-WEB-STAB-PGO/"
+}
