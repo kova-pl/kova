@@ -1,8 +1,11 @@
 # LLVM bridge 职责台账
 
-审计范围是 `src/codegen/` 下的九个文件。旧后端源码以 `17b9254c` 为基线，
-在 `623c87e9` 上复核时这九个文件与基线一致。该版本的 bridge 提供 ABI 声明和显式启用的
-smoke stubs。默认种子和公开编译器均走 `keel_codegen`。
+审计范围是 `src/codegen/` 下的九个文件，源码在基线 `17b9254c`、本叶起点 `46f2e946`
+和桥实现合并候选 `c55b8a13` 一致。本叶起点提供 ABI 声明和显式启用的 smoke stubs。
+合并候选带入 `ef519fe9` 的真实实现、独立静态库 `keel_llvm_bridge` 和 C99 回归。
+构建图中，C99 回归直接链接该库。默认冷启动种子、公开编译器和宿主仍通过 `keel_codegen`
+走既有 KIR 路径。下文的阶段一实现与 C99 覆盖按 `c55b8a13` 的
+`native/llvm_bridge/llvm_bridge.cpp`、`tests/test_llvm_bridge_abi.c` 和 `CMakeLists.txt` 核实。
 
 本文用**阶段一**指接入 LLVM bridge ABI v1 的过渡阶段，用**阶段二**指 Keel 从
 Typed KIR 在内存中直接发射 LLVM IR 并替代旧 lowering 的阶段。后者对应仓库去 C++ 路线图
@@ -14,15 +17,15 @@ Typed KIR 在内存中直接发射 LLVM IR 并替代旧 lowering 的阶段。后
 
 - **现状与行为依据。** `KirDeserializer` 将文本 KIR 解成 `sema::TypePool`、`ir::IrModule`、位置表和契约。入口包括冷启动种子、公开编译器的 native/Wasm build 与 inspect、类型布局查询，以及宿主的分层 Wasm 和可观测性路径。 `LlvmLowerer::build` 负责目标相关物理类型与布局、函数和运行时 ABI、表达式与控制流、模态与清理、FFI 包装、DWARF 和 ABI 指纹。 `build_llvm_module` 再执行 Keel 特定的 stackless 改写、自定义优化和跟踪插桩，以及 LLVM coroutine 和常规优化管线。专用 pass 包括 O3 循环内联预算、整数溢出检查证明、context lookup 提升和选定聚合调用优化。 `compile_object_shard` 用同一 target machine 的 triple/DataLayout 发射对象。旧路径只在 Linux 构建的后端为非 Wasm O0 产物启用 split DWARF，将发布名记录在对象中，同时可把 `.dwo` 写到临时路径。 `link_kir_impl` 负责 CGU 分片、选择性物化、缓存、并行调度、临时产物、计时和链接。Native 可执行文件、共享库、静态归档、独立/分层 Wasm 和 release 符号旁车各有单独路径。调用与链接入口见 [旧 KIR ABI](../../include/keel/codegen/kir_backend.h)、[Stage-1 CLI](../../stage1/keelc_s1.keel)、[宿主 codegen](../../src/driver/host_codegen.inc)和[种子入口](../../bootstrap/boot_from_kir.c)。
 - **目标与链接行为。** `create_target_machine` 保持 Darwin arm64 的 CPU/GlobalISel 设置、Wasm features 和分层 Wasm PIC。 `optimization_level` 区分 LLVM 优化管线与机器码优化级别，Os/Oz 用 O2 管线配函数属性。旧 native 链接选择 Mach-O/ELF/COFF，加入 SDK/CRT、runtime、平台 flags 及自链接依赖。旧 Wasm 链接按位宽、独立/分层、调试和 trace 选择入口、导出、PIC 与 strip 参数。
-- **阶段一。** ABI v1 约定由 bridge 提供 target 初始化/选择、triple 与 DataLayout 查询、LLVM assembly 装载与验证、对象/可选 `.dwo` 发射和 embedded LLD 调用。默认种子和现有 KIR 入口仍由旧路径提供完整行为。KIR 兼容解析、语言类型与字段布局查询、IRBuilder lowering、DIBuilder、Keel 特定 passes、分片和缓存、instrumentation、归档、运行时/SDK/CRT 与自举响应文件发现、链接参数与导出策略、release 符号处理、运行程序和 inspect/C header 等服务，仍由旧后端或其宿主调用方提供。ABI v1 的 `codegen_opt_level` 只控制机器码发射。现有 `emit_llvm_ir` 已运行优化管线，并使用非 internalize 模式。集成对照需按入口匹配优化、internalize、分片与调试选项，比较对应对象的符号和行为，保留原有 pass 顺序和执行次数。
-- **阶段二。** Keel Typed KIR 和文本发射器接管语言 lowering、物理布局策略与查询、运行时声明、DWARF 元数据和语言特定优化/插桩。Keel 构建及工具层接管 CGU/缓存、归档编排、链接输入与平台策略、符号产物发布及检查入口。由 caller 显式提供有序的 SDK/CRT/运行时输入。bridge 保有 LLVM 所需的目标和模块生命周期、LLVM 通用 passes、对象/旁车写入和平台 linker 调用。当前种子、自链接响应文件与宿主调用迁移并通过自举固定点验证后，旧文件与 KIR 主生产入口才具备退役条件。
+- **阶段一。** 独立 bridge 实际提供目标初始化/选择、triple 与 DataLayout 查询、LLVM assembly 解析与验证、对象和可选 `.dwo` 发射以及嵌入式 LLD 调用。`keel_codegen` 仍执行生产路径的相同原生操作，并保留 KIR 兼容解析、语言类型与字段布局查询、IRBuilder lowering、DIBuilder、Keel 专用 passes、LLVM coroutine 与通用 IR 优化管线、分片和缓存、插桩、归档、运行时/SDK/CRT 与自举响应文件发现、链接参数与导出策略、release 符号处理、运行程序和 inspect/C header 服务。ABI v1 的 `codegen_opt_level` 只控制机器码发射。旧 `emit_llvm_ir` 已运行 IR 优化管线，并使用 `internalize=false` 和整模块发射。旧 `compile_object_shard` 使用 `internalize=true`，可指定 CGU 及 split DWARF 元数据。交接对照需按旧入口匹配优化、internalize、分片与调试选项，比较对应对象的符号和行为，并核对 pass 顺序与执行次数。
+- **阶段二。** Keel Typed KIR 和文本发射器接管语言 lowering、物理布局策略与查询、运行时声明、DWARF 元数据和语言特定优化/插桩。Keel 构建及工具层接管 CGU/缓存、归档编排、链接输入与平台策略、符号产物发布及检查入口。调用方显式提供有序的 SDK/CRT/运行时输入。原生垫片继续处理 LLVM 目标和模块生命周期、对象/旁车写入和平台 linker 调用。路线图中的 LLVM 通用 IR passes 和 coroutine passes 仍需接入。当前种子、自链接响应文件与宿主调用迁移并通过自举固定点验证后，旧文件与 KIR 主生产入口才具备退役条件。
 - **所有权与销毁。** Parser 借用同步调用中的 KIR 字节，`TypePool` 先于引用它的 `IrModule` 创建，parser 在二者之前销毁。CGU worker 各自构造 backend、target machine、context 和 module，join 之后才释放共享的类型表、位置表、契约和分片。 `LlvmLowerer` 借用这些输入并创建 module、IRBuilder 和可选 DIBuilder。成功时先 finalize DIBuilder，转移 module，lowerer 的 builder 和借用缓存退出作用域，再运行 passes。验证失败时 DIBuilder 随 lowerer 先于其持有的 module 销毁，IRBuilder 成员随后析构。发射返回时先销毁发射 pass manager，再关闭对象/旁车流，随后销毁 module、context、target machine。 `KirLayoutQuery` 的销毁顺序为 lowerer、parser、context、module、TypePool，查询用的 target machine 是可换的线程局部缓存，构造时将 triple/layout 放进 module。旧 ABI 布局和计时字符串由各自的线程局部存储提供，同线程再次调用相应查询可改写。静态归档的 member 缓冲和 LLD 的 argv、诊断流是单次调用资源，产物随调用完成交给上层。
 - **测试。** `keelc_cgu_codegen_tests` 验证位置和上下文槽对缓存键的影响、缓存冷热与执行、共享库分片和 Wasm CGU。 `keelc_llvm_perf_tests` 检查对象布局、优化和 Wasm32/64 行为，Wasm 执行取决于 Node 能力。 `keelc_scalar_diagnostics` 用 String 跨寄存器/栈和 u128 运算验证 Darwin 指令选择 ABI 的一致性。 `keelc_dwarf_debug_tests` 覆盖元数据与单对象/分片调试产物。 `keelc_ephemeral_probe_tests`、`keelc_obs_manifest_gov_tests`、`keelc_wasm_size_timings_tests` 覆盖插桩、证据及 Wasm 跟踪。 `keelc_bootstrap_dependencies`、`keelc_stage2_no_stage0` 和 [自举固定点脚本](../../scripts/verify_bootstrap.sh)约束冷启动与自链接路径。用例见 [CGU](../../tests/migrated_l3/test_cgu_codegen.py)、[LLVM 性能](../../tests/migrated_l3/test_llvm_perf.py)、[DWARF](../../tests/migrated_l3/test_dwarf_debug.py)。
 
 ### 2. [`llvm_stackless.cpp`](../../src/codegen/llvm_stackless.cpp)
 
 - **现状与行为依据。** `analyze_module` 从直接调用和属性推导可挂起性。 `run_stackless_coro_lowering` 校验 `no_suspend`、为有显式挂起契约的函数生成 poll ABI，也按模式寻找可降级的 legacy spawn 根。它按模块顺序克隆并改写 yield、sleep、channel、Wasm chunk require、嵌套调用和 spawn，生成 slab/frame、完成结果槽、cleanup 及 Wasm poll 入口。显式契约的不可降级路径报错，legacy 根可以退回有栈实现。重定向后清除旧同步函数，发现残留引用或 LLVM 验证错误则失败。 `build_llvm_module` 随后运行 LLVM coroutine passes，并在请求时收集帧证据。
-- **阶段一。** 保留 C++ 的效果推导与专用 LLVM IR 改写，含 legacy fallback、分层 Wasm 和观测帧来源。ABI v1 的 load/emit 没有传递这些 Keel options 的入口。走文本桥的调用方需在交接前完成适用的专用改写，旧后端仍为现有入口提供这项能力。
+- **阶段一。** 现有入口继续使用 C++ 的效果推导和专用 LLVM IR 改写，含 legacy fallback、分层 Wasm 和观测帧来源。ABI v1 的 load/emit 处理 LLVM assembly 验证和机器码发射。文本桥调用方需在交接前完成适用的专用改写和当前所需的 LLVM coroutine passes。
 - **阶段二。** 在 Keel Typed KIR 计算 suspend/no-suspend、同步/异步边界、poll 签名、frame/slab 调用、嵌套与销毁路径，并由文本发射器生成对应的 LLVM coroutine intrinsics、入口和元数据。LLVM 的 CoroEarly/CoroSplit/CoroElide/CoroCleanup 仍由使用 LLVM 的管线执行。完成等价性验证后退役本文件。
 - **所有权与销毁。** pass 同步可变借用 module。 `Analysis`、`Sink`、clone 映射和局部 builders 持有或索引该 module/context 中的节点，随本次调用退出。生成的函数、全局量和指令归 module，类型归 context。发生中途失败时调用方丢弃可能已改写的 module。生成代码在 final suspend 保持 frame 存活，destroy 路径先解除 frame 观测链（若已登记），再通过当前分配器或显式 slab 释放 frame。完成态 poll 槽可重复读取已保存的结果，具体 cleanup/destroy 由生成代码和 scheduler 按运行时 ABI 配合。 [stackless 运行时 ABI](../../include/keel/runtime/rt_stackless.h)
 - **测试。** `keelc_stackless_coro_tests` 覆盖完成态槽重入、子 poll cleanup、运行对照、保守 fallback、取消及 scheduler 销毁。 `keelc_wasm_split_tests` 约束 `no_suspend` 切分诊断。启用 Node 时分层 Wasm 端到端用例覆盖实际加载/执行。见 [C ABI 与运行测试](../../tests/rt_c99/test_stackless_coro.c)、[切分测试](../../tests/migrated_l3/test_wasm_split.py)、[Wasm E2E](../../tests/wasm/test_wasm_ai_split_e2e.mjs)。
@@ -86,22 +89,29 @@ Typed KIR 在内存中直接发射 LLVM IR 并替代旧 lowering 的阶段。后
 ## 阶段一的边界与产物生命周期
 
 - **现有依赖。** `keel_codegen` 是静态库，编入 `llvm_backend.cpp`、`llvm_stackless.cpp`、`debug_decode.cpp` 和 `src/driver/host_codegen.cpp`，其余审计文件由后端内部包含。`keel_host_driver` 公开链接它，启用 legacy 时 `keel_driver` 也公开链接它。`keel_codegen` 公开依赖 `keel_ir_analysis`，私有链接 `keel_build`、`keel_rt`、LLVM 23、LLD Common/本机 driver/Wasm driver，并依赖 native/compact/crypto/Wasm runtime 产物。默认冷启动读取 `bootstrap/stage1_seed.kir`，`keelc-seed-boot` 的链接闭包生成自链接用的 `keel_backend_libs.rsp`。这九个文件合计 12,417 个物理行，含条件编译内容。阶段一保留旧入口及其 C++ KIR/TypePool/IR 分析、专用 LLVM passes、语言布局、调试符号化与宿主工具依赖。`IrEvacuate` 和 checked-pattern plan 服务 Stage-0，`IrTemplate` 同时服务 Stage-0 和公开 KIR。迁移对应调用方后才可移除这些依赖。 [构建与链接定义](../../CMakeLists.txt) · [Stage-0 IR lowering](../../src/ir/lower.cpp)
-- **ABI v1 的 CGU 合约。** create → 可选 get_target_info → load_ir → emit_object → destroy。调用方负责销毁 opaque handle，bridge 持有解析后的目标配置、可选 split-DWARF 名称的副本和返回的 triple/DataLayout，调用方可在销毁前读取或复制。IR 字节（显式长度）、路径及选项为同步借用，诊断缓冲由调用方提供。IR 中存在的 triple/DataLayout 必须与该 target machine 一致。load 失败或 emit 尝试后只允许销毁，重试用新句柄。合约规定释放顺序为依赖的 builders/passes → LLVM module → context → target machine，空句柄可以销毁。单句柄同一时间由一个线程使用。 [ABI v1](llvm_bridge.h)
-- **产物与链接。** 原有 `CguObjectCache` 按键锁定、复查和写入对象/旁车，最后发布 digests 供读取校验。链接完成才写 module manifest，调试对象可能因 Mach-O `N_OSO` 或 ELF split DWARF 引用而保留。ABI v1 将对象和 `.dwo` 产物的清理与发布交给调用方，配置写入对象的 `.dwo` 名可与临时输出路径分开。link 独立于 CGU，由调用方在进程内串行调用。bridge 按目标选择 driver、模式和输出，调用方提供有序输入、运行时库和 SDK 等参数，并在失败时处理残留文件。`.dSYM` / `.debug` 的外部工具调用和 archive 编排仍由旧路径的调用方负责。 [旧 CGU/链接路径](../../src/codegen/llvm_backend.cpp) · [ABI v1](llvm_bridge.h)
+- **目标选择。** bridge 初始化宿主目标和 WebAssembly。Native 省略 triple 时采用 LLVM 的默认宿主 triple，旧 Darwin 后端另设 `KEEL_MACOS_PROGRAM_MIN_VERSION`。bridge 对 macOS AArch64 使用 `apple-m1`，O0 关闭 GlobalISel。Wasm 要求显式且位宽和对象格式匹配的 triple，启用分节、bulk-memory、sign-ext 和 nontrapping-fptoint。bridge 由调用方显式选择 PIC，旧路径按目标及共享库模式选择，包含 native 默认 PIC。目标等价性对照应使用相同部署 triple 和 PIC。 [旧目标配置](../../src/codegen/llvm_backend.cpp) · [ABI v1](llvm_bridge.h)
+- **CGU 所有权与状态。** create → 可选 get_target_info → load_ir → emit_object → destroy。调用方拥有并销毁 opaque handle，bridge 持有 target machine、context、module、可选 split DWARF 发布名副本及 triple/DataLayout 字符串。目标查询仅在 `Created` 状态允许。已返回的字符串可在句柄销毁前读取或复制。IR 字节、路径和选项为同步借用，解析用该字节区间的临时 `MemoryBuffer` 副本。实现接受无尾 NUL 或单个尾 NUL，并拒绝内嵌 NUL。缺省 triple/DataLayout 由目标机补齐，显式值须与目标机一致。load 先进入 `Finished`，成功后才进入 `Loaded`。emit 尝试也先进入 `Finished`，包括路径校验失败。完成或失败后销毁句柄，重试使用新句柄。单句柄同一时间由一个线程使用。错误缓冲区由调用方持有，可省略，成功时清空，失败信息截断后仍以 NUL 结尾。 [ABI v1](llvm_bridge.h)
+- **对象与销毁。** load 使用 `parseAssembly` 和 `verifyModule`，发射使用 `TargetMachine::addPassesToEmitFile`，发射 pass manager 先于输出流释放。失败的 load 在返回前释放局部 module，成功装载的 module 在 `destroy` 时先于 context 和 target machine 销毁，顺序由成员逆序析构保证。`destroy(NULL)` 有效。实现接受 ELF、COFF 和 Wasm 的 split DWARF 配置，并要求至少一个启用调试的编译单元且各启用单元的发布名一致。对象和旁车路径须不同。调用方拥有文件，负责清理部分产物或在成功后发布。旧 `CguObjectCache` 仍按键锁定、复查和写入对象/旁车，最后发布 digests。旧路径在链接成功后写 module manifest，调试对象可能因 Mach-O `N_OSO` 或 ELF split DWARF 引用而保留。 [旧 CGU 路径](../../src/codegen/llvm_backend.cpp) · [ABI v1](llvm_bridge.h)
+- **链接所有权与策略。** link 独立于 CGU。native link 要求宿主兼容的 triple，按宿主调用 Mach-O/ELF/COFF driver。Wasm 按位宽设置 emulation，独立模式使用 `--no-entry`，分层模式使用 `--experimental-pic --shared`。bridge 按 driver 的规则展开响应文件，检查展开后的选项是否覆盖桥选定的 driver、目标、模式或输出，再把同一序列附到自有 argv。响应文件内的参数和诊断流在同步调用内存活。调用方提供有序输入、导出及运行时/SDK/CRT 参数，仍负责归档、`.dSYM` / `.debug` 后处理及失败时的文件清理。ABI 要求进程内串行链接，实现在 LLD 调用和目标注册/查找处共用互斥锁。若 LLD 报告 `canRunAgain=false`，之后进入链接器调用路径时返回 `LINK_FAILED`。 [旧链接路径](../../src/codegen/llvm_backend.cpp) · [ABI v1](llvm_bridge.h)
 
 ## 行为对照与集成验证
 
-旧后端各项测试的输入、产物、运行结果和诊断是迁移的行为 oracle。在 `623c87e9`，CTest 运行旧路径，bridge 目录包含 ABI 头文件和显式启用的 stubs，尚无 bridge 实现、构建目标或真实 bridge ABI 测试注册。bridge 缓存脚本的测试用 fake compiler 检查归档缓存与发布。 [CTest 注册](../../CMakeLists.txt) · [缓存用例](../../tests/test_llvm_bridge_cache.py)
+`c55b8a13` 注册 `keelc_llvm_bridge_abi_tests`，以 C99 编译、直接链接 `keel_llvm_bridge` 并调用七个 ABI 入口。该测试使用手写 LLVM IR。旧后端的测试输入、对象、运行结果和诊断继续作为迁移对照，`tests/test_llvm_bridge_cache.py` 用替身编译器检查归档缓存和发布。 [CTest 注册](../../CMakeLists.txt) · [缓存用例](../../tests/test_llvm_bridge_cache.py)
 
-| 交接点 | bridge 接入后核对的行为 |
-| --- | --- |
-| 目标查询与 IR 装载 | C99 调用方取得用于发射的 triple/DataLayout，用对应的 LLVM IR 验证显式字节长度、无尾 NUL、目标/布局冲突和无效 IR 的状态及诊断。对照旧目标布局、目标特性和记录在产物中的 ABI。 |
-| CGU 所有权与对象发射 | 检查选项与路径校验、失败句柄状态、空句柄销毁和重新创建。对照对应入口的对象架构、符号、重定位和运行结果。ELF split DWARF 对照对象记录的发布名和实际写入的临时旁车，并验证调用方发布后调试器可读取。 |
-| 链接与生产调用方 | 用兼容对象和有序参数验证 native executable/shared、Wasm standalone/layered 的成功产物及失败诊断。再用各入口的现有 oracle 核对导入导出、运行结果、缓存冷热一致性、调试产物和自举固定点。 |
+从 `c55b8a13` 的隔离源码快照，以 `macos-arm64-release`、LLVM 23.1.6 构建 C99 目标并运行 `ctest --preset macos-arm64-release -R '^keelc_llvm_bridge_abi_tests$' --output-on-failure`，结果为 1/1 通过。
 
-这三项的完成状态以包含真实实现的集成验证为准，记录实际测试名、目标和结果。旧后端与 fake compiler 的用例只为各自路径提供证据。LOC 门禁只计代码文件，bridge 缓存键包含目录内所有常规文件，本台账的修订会改变缓存键。 [LOC 与键计算](../../scripts/check_cpp_loc_guard.py)
+| 交接点 | C99 回归的断言 | 覆盖缺口 |
+| --- | --- | --- |
+| 目标查询与 IR 装载 | `test_native` 用查询到的 triple/DataLayout 构造 IR，再用同一目标的 O2 句柄装载。`test_lifecycle` 检查无尾 NUL、空 IR、内嵌 NUL、解析错误、验证错误以及 triple/DataLayout 冲突。`test_wasm` 检查两种位宽的查询和目标字符串在调用方改写输入后仍有效。 | 仍需按旧入口对照部署 triple、对象架构、符号、重定位、跨 CGU 调用 ABI 及 Keel 布局指纹。 |
+| CGU 生命周期与对象发射 | `test_lifecycle` 检查空参和选项校验、查询/装载/发射的失败状态、重新创建、空句柄销毁、打开输出失败和 LLVM 发射诊断。`test_native` 检查成功发射后拒绝再次发射。`test_link_validation` 检查长诊断的终止符。 | `/dev/full` 写失败用例仅在 Linux 编译。析构顺序由源码成员顺序和作用域确认，回归通过可观察的状态与结果取证。 |
+| split DWARF | `test_split_dwarf` 在 arm64 宿主上发射 AArch64 ELF、AArch64 COFF、Wasm32/64 对象与旁车。它检查对象含发布名且未写入临时旁车名、旁车含 `.debug_info.dwo`，并检查缺失、相同或空输出路径、旁车打开失败及元数据名称冲突。`test_lifecycle` 检查 Mach-O 拒绝该配置。 | 仍缺调用方发布后调试器读取旁车的证据，以及桥路径的 release 符号化检查。 |
+| 链接 | `test_native` 在 macOS arm64 生成 Mach-O 可执行文件和 dylib，检查 dylib 的 `@rpath` install name、宿主不匹配、目标参数覆盖及缺失对象。`test_wasm` 检查两种位宽的独立与分层产物、标记字节、响应文件展开、输出选项覆盖及对象位宽冲突。 | ELF、COFF 的宿主链接分支仍需各自平台的运行证据，跨格式旁车发射仅覆盖对象生成。C99 回归未运行产物，也未触发 LLD 的 `canRunAgain=false` 分支。仍缺生产 Wasm 模块的导入/导出、运行及实际装载对照。 |
+| 生产路径 | 既有套件按上文逐文件记录验证旧后端、Keel 前端和运行时行为。 | 合并候选尚未接通生产调用方。桥路径上的优化与 internalize 对照、缓存冷热一致性、调试产物发布和自举固定点仍需取证。 |
 
-本台账的 macOS arm64 验收使用同一 preset 配置、构建和运行 CTest。
+LOC 门禁只计代码文件，bridge 缓存键包含目录内所有常规文件，本台账的修订会改变缓存键。 [LOC 与键计算](../../scripts/check_cpp_loc_guard.py)
+
+本台账的 macOS arm64 验收使用同一 preset 配置、构建和运行 CTest。默认配置的
+`KEEL_LEGACY_STAGE0` 和 `KEEL_ENABLE_SLOW_BOOTSTRAP_TEST` 均为 `OFF`，Stage-0 专项和完整冷种子依赖测试需要对应配置。
 
 ```sh
 cmake --preset macos-arm64-release &&
