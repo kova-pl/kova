@@ -529,12 +529,13 @@ static void test_reactor_watch_rehash_stress(void) {
     }
     keel_ws_sched_destroy(sched); keel_reactor_destroy(reactor);
 }
-typedef struct { _Atomic int calls; keel_io_err_t result; test_signal_t done; } async_watch_t;
+typedef struct { _Atomic int calls; keel_io_err_t result; uint64_t completed_at; test_signal_t done; } async_watch_t;
 static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
     return signal_take(&watch->done, 2 * SECOND_NS) && watch->result == expected && atomic_load(&watch->calls) == 1;
 }
 static void async_watch_cb(void* ctx, keel_io_err_t status) {
-    async_watch_t* watch = ctx; watch->result = status; atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
+    async_watch_t* watch = ctx; watch->completed_at = keel_monotonic_now_ns(); watch->result = status;
+    atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
 }
 typedef struct { test_signal_t* older_done; _Atomic bool saw_older; _Atomic int calls; keel_io_err_t result; } ordered_close_t;
 static void ordered_close_cb(void* ctx, keel_io_err_t status) {
@@ -563,9 +564,17 @@ static void test_reactor_async_watch(void) {
     async_watch_t invalid = {.result = KEEL_IO_OTHER};
     CHECK(keel_reactor_watch_fd_async(reactor, INT_MAX, KEEL_REACTOR_READ | KEEL_REACTOR_WRITE, 0, async_watch_cb, &invalid) == KEEL_IO_OK && watch_finished(&invalid, KEEL_IO_CLOSED));
 #endif
+    async_watch_t pending = {.result = KEEL_IO_OTHER};
+    CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, deadline_after(5), async_watch_cb, &pending) == KEEL_IO_OK);
+    CHECK(!signal_take(&pending.done, MS(5))); write_payload(pair.writer, reactor_payload);
+    CHECK(watch_finished(&pending, KEEL_IO_OK)); read_payload(pair.reader);
+
     async_watch_t timeout = {.result = KEEL_IO_OTHER};
-    CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, keel_monotonic_now_ns() + MS(20), async_watch_cb, &timeout) == KEEL_IO_OK);
-    CHECK(!signal_take(&timeout.done, MS(5))); CHECK(watch_finished(&timeout, KEEL_IO_WOULD_BLOCK)); async_watch_t closed = {.result = KEEL_IO_OTHER};
+    const uint64_t timeout_deadline = keel_monotonic_now_ns() + MS(20);
+    CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, timeout_deadline, async_watch_cb, &timeout) == KEEL_IO_OK);
+    CHECK(watch_finished(&timeout, KEEL_IO_WOULD_BLOCK) && timeout.completed_at >= timeout_deadline);
+
+    async_watch_t closed = {.result = KEEL_IO_OTHER};
     CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0, async_watch_cb, &closed) == KEEL_IO_OK); CHECK(close_watched_fd(reactor, pair.reader));
     CHECK(watch_finished(&closed, KEEL_IO_CLOSED)); CHECK(close_watched_fd(reactor, pair.writer)); io_pair_t drained_pair = make_io_pair(); async_watch_t drained = {.result = KEEL_IO_OTHER};
     CHECK(keel_reactor_watch_fd_async(reactor, drained_pair.reader, KEEL_REACTOR_READ, 0, async_watch_cb, &drained) == KEEL_IO_OK);
