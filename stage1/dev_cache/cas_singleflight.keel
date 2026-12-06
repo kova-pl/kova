@@ -1,0 +1,219 @@
+//! D10 (KOV-924): Multi-Worktree / Terra Swarm Global CAS Singleflight Coordinator
+//! with Deadlock-Free Lock Discipline, GC Lease Binding, and Crash-Recovery Takeover.
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const SF_ROLE_HIT_PUBLISHED: i64 = 0
+pub const SF_ROLE_LEADER_CLAIMED: i64 = 1
+pub const SF_ROLE_FOLLOWER_WAIT: i64 = 2
+pub const SF_ROLE_TAKEOVER_LEADER: i64 = 3
+pub const SF_ERR_NESTED_LOCK_FORBIDDEN: i64 = 4
+
+pub const SF_STATE_INFLIGHT: i64 = 10
+pub const SF_STATE_PUBLISHED: i64 = 11
+
+pub const SF_DEFAULT_LEASE_MS: i64 = 5000
+
+pub struct SingleflightSlot {
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub state: i64
+    pub owner_pid: i64
+    pub boot_epoch: i64
+    pub lease_deadline_ms: i64
+    pub takeover_generation: i64
+    pub gc_lease_pinned: bool
+    pub published_digest_hi: i64
+    pub published_digest_lo: i64
+}
+
+pub struct SingleflightAcquireOutcome {
+    pub role: i64
+    pub slot_index: i64
+    pub takeover_generation: i64
+    pub digest_hi: i64
+    pub digest_lo: i64
+}
+
+@no_suspend
+pub fn cas_singleflight_backoff_us(attempt: i64) -> i64 {
+    if attempt <= 0 {
+        return 200
+    }
+    if attempt >= 6 {
+        return 12800
+    }
+    return 200 << attempt
+}
+
+fn find_sf_slot(table: Vec[SingleflightSlot], key_hi: i64, key_lo: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < table.len() {
+        let s = table.index_get(i)
+        if s.action_key_hi == key_hi && s.action_key_lo == key_lo {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Acquire or join a global CAS `InFlight` slot.
+// Structural anti-deadlock rule: `caller_holds_outer_inflight_lock` MUST be false
+// (workers evaluate leaf-to-root in topological order and never nest file locks).
+pub fn cas_singleflight_acquire(
+    table: Vec[SingleflightSlot],
+    key_hi: i64,
+    key_lo: i64,
+    caller_pid: i64,
+    boot_epoch: i64,
+    now_ms: i64,
+    lease_duration_ms: i64,
+    leader_pid_alive: bool,
+    caller_holds_outer_inflight_lock: bool
+) -> SingleflightAcquireOutcome {
+    if caller_holds_outer_inflight_lock {
+        return SingleflightAcquireOutcome {
+            role: SF_ERR_NESTED_LOCK_FORBIDDEN,
+            slot_index: -1,
+            takeover_generation: 0,
+            digest_hi: 0,
+            digest_lo: 0,
+        }
+    }
+
+    let eff_lease = if lease_duration_ms > 0 { lease_duration_ms } else { SF_DEFAULT_LEASE_MS }
+    let idx = find_sf_slot(table, key_hi, key_lo)
+
+    if idx < 0 {
+        let new_idx = table.len()
+        table.push(SingleflightSlot {
+            action_key_hi: key_hi,
+            action_key_lo: key_lo,
+            state: SF_STATE_INFLIGHT,
+            owner_pid: caller_pid,
+            boot_epoch: boot_epoch,
+            lease_deadline_ms: now_ms + eff_lease,
+            takeover_generation: 1,
+            gc_lease_pinned: true,
+            published_digest_hi: 0,
+            published_digest_lo: 0,
+        })
+        return SingleflightAcquireOutcome {
+            role: SF_ROLE_LEADER_CLAIMED,
+            slot_index: new_idx,
+            takeover_generation: 1,
+            digest_hi: 0,
+            digest_lo: 0,
+        }
+    }
+
+    let cur = table.index_get(idx)
+    if cur.state == SF_STATE_PUBLISHED {
+        return SingleflightAcquireOutcome {
+            role: SF_ROLE_HIT_PUBLISHED,
+            slot_index: idx,
+            takeover_generation: cur.takeover_generation,
+            digest_hi: cur.published_digest_hi,
+            digest_lo: cur.published_digest_lo,
+        }
+    }
+
+    // Slot is currently `SF_STATE_INFLIGHT`: check whether the Leader is still healthy!
+    let leader_stale = (!leader_pid_alive) || (cur.boot_epoch != boot_epoch) || (now_ms >= cur.lease_deadline_ms)
+    if leader_stale {
+        let next_gen = cur.takeover_generation + 1
+        table.set(idx, SingleflightSlot {
+            action_key_hi: key_hi,
+            action_key_lo: key_lo,
+            state: SF_STATE_INFLIGHT,
+            owner_pid: caller_pid,
+            boot_epoch: boot_epoch,
+            lease_deadline_ms: now_ms + eff_lease,
+            takeover_generation: next_gen,
+            gc_lease_pinned: true,
+            published_digest_hi: 0,
+            published_digest_lo: 0,
+        })
+        return SingleflightAcquireOutcome {
+            role: SF_ROLE_TAKEOVER_LEADER,
+            slot_index: idx,
+            takeover_generation: next_gen,
+            digest_hi: 0,
+            digest_lo: 0,
+        }
+    }
+
+    return SingleflightAcquireOutcome {
+        role: SF_ROLE_FOLLOWER_WAIT,
+        slot_index: idx,
+        takeover_generation: cur.takeover_generation,
+        digest_hi: 0,
+        digest_lo: 0,
+    }
+}
+
+// Renew active Leader heartbeat lease during long LLVM 23 `-O3` / ThinLTO compilations.
+pub fn cas_singleflight_renew_lease(
+    table: Vec[SingleflightSlot],
+    slot_index: i64,
+    caller_pid: i64,
+    expected_generation: i64,
+    now_ms: i64,
+    extend_ms: i64
+) -> bool {
+    if slot_index < 0 || slot_index >= table.len() {
+        return false
+    }
+    let cur = table.index_get(slot_index)
+    if cur.state != SF_STATE_INFLIGHT || cur.owner_pid != caller_pid || cur.takeover_generation != expected_generation {
+        return false
+    }
+    table.set(slot_index, SingleflightSlot {
+        action_key_hi: cur.action_key_hi,
+        action_key_lo: cur.action_key_lo,
+        state: SF_STATE_INFLIGHT,
+        owner_pid: cur.owner_pid,
+        boot_epoch: cur.boot_epoch,
+        lease_deadline_ms: now_ms + extend_ms,
+        takeover_generation: cur.takeover_generation,
+        gc_lease_pinned: true,
+        published_digest_hi: 0,
+        published_digest_lo: 0,
+    })
+    return true
+}
+
+// Atomically publish completed CAS artifact and unpin transient in-flight lock.
+// Fencing check (`expected_generation`) prevents a zombie split-brain writer from overwriting a newer takeover!
+pub fn cas_singleflight_publish(
+    table: Vec[SingleflightSlot],
+    slot_index: i64,
+    caller_pid: i64,
+    expected_generation: i64,
+    digest_hi: i64,
+    digest_lo: i64
+) -> bool {
+    if slot_index < 0 || slot_index >= table.len() {
+        return false
+    }
+    let cur = table.index_get(slot_index)
+    if cur.state != SF_STATE_INFLIGHT || cur.owner_pid != caller_pid || cur.takeover_generation != expected_generation {
+        return false
+    }
+    table.set(slot_index, SingleflightSlot {
+        action_key_hi: cur.action_key_hi,
+        action_key_lo: cur.action_key_lo,
+        state: SF_STATE_PUBLISHED,
+        owner_pid: cur.owner_pid,
+        boot_epoch: cur.boot_epoch,
+        lease_deadline_ms: 0,
+        takeover_generation: cur.takeover_generation,
+        gc_lease_pinned: false,
+        published_digest_hi: digest_hi,
+        published_digest_lo: digest_lo,
+    })
+    return true
+}

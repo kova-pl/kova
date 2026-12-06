@@ -1,0 +1,104 @@
+//! D10 (KOV-924): Pure Kovar Test Suite for 8-Worktree Singleflight Dedup,
+//! Fencing Generation Safety, and Leader `SIGKILL` Crash Takeover.
+
+package dev_cache
+
+import cas_singleflight
+import std.collections.{Vec}
+
+test "d10_eight_worktrees_32_uncached_modules_zero_duplicate_compiles" {
+    let table = Vec[SingleflightSlot].new()
+    defer table.destroy()
+
+    let mut actual_backend_compiles: i64 = 0
+    let mut follower_waits: i64 = 0
+    let mut direct_hits: i64 = 0
+
+    // 32 uncached std/stage1 modules requested concurrently by 8 Swarm worktrees (256 total requests)
+    let mut mod_idx: i64 = 0
+    while mod_idx < 32 {
+        let key_hi = 0xABCDEF00 + mod_idx
+        let key_lo = 0x10203000 + (mod_idx * 17)
+        let mut leader_slot: i64 = -1
+        let mut leader_gen: i64 = 0
+
+        // Wave A: All 8 worktree PIDs (1000..1007) arrive simultaneously at t = 1000 ms
+        let mut wt: i64 = 0
+        while wt < 8 {
+            let pid = 1000 + wt
+            let acq = cas_singleflight_acquire(table, key_hi, key_lo, pid, 1, 1000, 5000, true, false)
+            if wt == 0 {
+                assert_eq(acq.role, SF_ROLE_LEADER_CLAIMED)
+                leader_slot = acq.slot_index
+                leader_gen = acq.takeover_generation
+                actual_backend_compiles += 1
+            } else {
+                assert_eq(acq.role, SF_ROLE_FOLLOWER_WAIT)
+                follower_waits += 1
+            }
+            wt += 1
+        }
+
+        // Leader finishes LLVM 23 compilation and publishes digest atomically
+        let pub_ok = cas_singleflight_publish(table, leader_slot, 1000, leader_gen, 9000 + mod_idx, 7000 + mod_idx)
+        assert_msg(pub_ok, "leader publish succeeds")
+
+        // Wave B: All 7 waiting Followers wake up and receive exact published digest with 0 compilation
+        wt = 1
+        while wt < 8 {
+            let pid = 1000 + wt
+            let wake = cas_singleflight_acquire(table, key_hi, key_lo, pid, 1, 1040, 5000, true, false)
+            assert_eq(wake.role, SF_ROLE_HIT_PUBLISHED)
+            assert_eq(wake.digest_hi, 9000 + mod_idx)
+            assert_eq(wake.digest_lo, 7000 + mod_idx)
+            direct_hits += 1
+            wt += 1
+        }
+
+        mod_idx += 1
+    }
+
+    // Strict gate: 32 actual compiles out of 256 requests (0% duplicate compilation, 87.5% CPU/RAM saved!)
+    assert_eq(actual_backend_compiles, 32)
+    assert_eq(follower_waits, 224)
+    assert_eq(direct_hits, 224)
+}
+
+test "d10_leader_sigkill_crash_takeover_fencing_and_deadlock_guard" {
+    let table = Vec[SingleflightSlot].new()
+    defer table.destroy()
+
+    // 1. Structural AB-BA deadlock guard: holding an outer in-flight lock is rejected immediately
+    let bad_nested = cas_singleflight_acquire(table, 11, 22, 2001, 1, 500, 5000, true, true)
+    assert_eq(bad_nested.role, SF_ERR_NESTED_LOCK_FORBIDDEN)
+
+    // 2. PID 2001 claims slot at t=500ms (deadline 5500ms), renews once at t=4000ms (deadline 9000ms)
+    let c1 = cas_singleflight_acquire(table, 55, 66, 2001, 1, 500, 5000, true, false)
+    assert_eq(c1.role, SF_ROLE_LEADER_CLAIMED)
+    assert_eq(c1.takeover_generation, 1)
+    assert_msg(cas_singleflight_renew_lease(table, c1.slot_index, 2001, 1, 4000, 5000), "lease renewed")
+
+    // At t=6000ms, PID 2001 is still alive and within renewed lease -> PID 2002 waits
+    let w2 = cas_singleflight_acquire(table, 55, 66, 2002, 1, 6000, 5000, true, false)
+    assert_eq(w2.role, SF_ROLE_FOLLOWER_WAIT)
+
+    // Simulate `kill -9 2001` (`leader_pid_alive = false`) at t=6200ms -> PID 2002 takes over with generation 2!
+    let takeover = cas_singleflight_acquire(table, 55, 66, 2002, 1, 6200, 5000, false, false)
+    assert_eq(takeover.role, SF_ROLE_TAKEOVER_LEADER)
+    assert_eq(takeover.takeover_generation, 2)
+
+    // Fencing safety: if zombie PID 2001 (generation 1) somehow tries to publish late, it is rejected!
+    assert_msg(!cas_singleflight_publish(table, takeover.slot_index, 2001, 1, 123, 456), "stale generation fenced out")
+
+    // New Leader PID 2002 (generation 2) publishes cleanly
+    assert_msg(cas_singleflight_publish(table, takeover.slot_index, 2002, 2, 8888, 9999), "new leader publishes")
+    let hit = cas_singleflight_acquire(table, 55, 66, 2003, 1, 6300, 5000, true, false)
+    assert_eq(hit.role, SF_ROLE_HIT_PUBLISHED)
+    assert_eq(hit.digest_hi, 8888)
+    assert_eq(hit.digest_lo, 9999)
+
+    // Exponential backoff bounds check
+    assert_eq(cas_singleflight_backoff_us(0), 200)
+    assert_eq(cas_singleflight_backoff_us(3), 1600)
+    assert_eq(cas_singleflight_backoff_us(9), 12800)
+}
