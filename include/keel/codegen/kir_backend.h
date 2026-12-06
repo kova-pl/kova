@@ -9,6 +9,7 @@ extern "C" {
 // Build-time source tree used as a fallback for compiler standard-library imports.
 const char* keel_backend_source_root(void);
 const char* keel_backend_installed_root(void);
+const char* keel_backend_msvc_runtime_flag(void);
 
 // Compiles KIR to a native executable. An empty object path uses a scratch
 // object. Self-link includes the native compiler services and LLVM/LLD.

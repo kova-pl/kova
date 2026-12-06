@@ -9470,6 +9470,14 @@ extern "C" const char* keel_backend_source_root(void) {
     return KEEL_BUILD_SOURCE_ROOT;
 }
 
+extern "C" const char* keel_backend_msvc_runtime_flag(void) {
+#if defined(KEEL_WIN_CRT_STATIC)
+    if (KEEL_WIN_CRT_STATIC) return KEEL_WIN_CRT_DEBUG ? "-fms-runtime-lib=static_dbg" : "-fms-runtime-lib=static";
+    return KEEL_WIN_CRT_DEBUG ? "-fms-runtime-lib=dll_dbg" : "-fms-runtime-lib=dll";
+#else
+    return "-fms-runtime-lib=dll";
+#endif
+}
 extern "C" const char* keel_backend_layout_target(const char* triple) {
     thread_local std::string result;
     const auto* target = layout_target(triple);
