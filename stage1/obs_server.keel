@@ -7,7 +7,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
 
-extern "c" fn keel_obs_audit_append(path: String, record: String, length: usize) -> bool
+extern "C" fn keel_obs_audit_append(path: String, record: String, length: usize) -> bool
 pub fn obs_server_audit_append(path: String, record: String) -> bool {
     if !obs_mtls_c_text(path) || !obs_mtls_c_text(record) { return false }
     return unsafe { keel_obs_audit_append(path, record, builtin.lossy_to[usize](byte_len(record))) }
@@ -43,8 +43,8 @@ fn obs_server_instance(name: String) -> bool {
     return true
 }
 pub fn obs_server_listen(host: String, port: i64, tls: ObsMtlsConfig, config: ObsServerConfig) -> Result[ObsServer, ObsMtlsErr] {
-    let mut server = obs_server_create(config) catch |error| { return Err(error) }
-    let listener = obs_mtls_listen(host, port, tls) catch |error| { obs_server_destroy(server); return Err(error) }
+    let mut server = obs_server_create(config) catch error { return Err(error) }
+    let listener = obs_mtls_listen(host, port, tls) catch error { obs_server_destroy(server); return Err(error) }
     server.listener = Some(listener)
     return Ok(server)
 }
@@ -60,7 +60,7 @@ pub fn obs_server_create(config: ObsServerConfig) -> Result[ObsServer, ObsMtlsEr
     // Snapshot caller-owned configuration so later mutation cannot relax pins.
     let targets = Vec[ObsServerTarget].new()
     for target in config.targets {
-        let build = target.build_id.slice_owned(0, 32) catch |_| {
+        let build = target.build_id.slice_owned(0, 32) catch {
             for prior in targets { prior.build_id.destroy() }
             targets.destroy(); state.destroy(); return Err(ObsMtlsErr.Memory)
         }
@@ -70,7 +70,7 @@ pub fn obs_server_create(config: ObsServerConfig) -> Result[ObsServer, ObsMtlsEr
         config: ObsServerConfig { targets: targets, authorize: config.authorize, exchange: config.exchange, audit: config.audit } })
 }
 pub fn obs_server_port(server: ObsServer) -> i64 {
-    let listener = server.listener orelse { return 0 }; return obs_mtls_port(listener)
+    let Some(listener) = server.listener else { return 0 }; return obs_mtls_port(listener)
 }
 pub fn obs_server_active_sessions(server: ObsServer) -> i64 { return server.state.index_get(0) }
 pub fn obs_server_close(server: ObsServer) {
@@ -85,13 +85,13 @@ pub fn obs_server_destroy(server: ObsServer) {
     targets.destroy(); state.destroy()
 }
 fn obs_server_reply(request: ObsFrame, status: i64) -> Option[ObsFrame] {
-    let payload = Bytes.owned_with_capacity(0) catch |_| { return None }
+    let payload = Bytes.owned_with_capacity(0) catch { return None }
     return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
 }
 fn obs_server_audit(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: String) -> bool {
     // Never record tokens, predicate immediates, or request payloads.
-    return (server.config.audit)("{\"schema_version\":1,\"peer_cn\":" ++ obs_agent_quote(peer) ++
-        ",\"instance_id\":" ++ obs_agent_quote(instance) ++ f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" ++ obs_agent_quote(status) ++ "}\n")
+    return (server.config.audit)("{\"schema_version\":1,\"peer_cn\":" + obs_agent_quote(peer) +
+        ",\"instance_id\":" + obs_agent_quote(instance) + f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(status) + "}\n")
 }
 fn obs_server_finish(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: i64) -> Option[ObsFrame] {
     let _logged = obs_server_audit(server, peer, instance, request, obs_status_name(status))
@@ -117,7 +117,7 @@ pub fn obs_server_manifest_valid(manifest: Bytes, build: Bytes) -> bool {
     return true
 }
 fn obs_server_local(server: ObsServer, instance: String, request: ObsFrame) -> Option[ObsFrame] {
-    let reply = (server.config.exchange)(instance, request) orelse { return None }
+    let Some(reply) = (server.config.exchange)(instance, request) else { return None }
     let admission = request.opcode == 3 && reply.status == OBS_OK
     if reply.opcode != request.opcode || reply.request_id != request.request_id || reply.status < 0 || reply.status > 6 ||
         reply.payload.len() > OBS_MAX_PAYLOAD || (admission && reply.flags != OBS_SERVER_LEASE_FRESH && reply.flags != OBS_SERVER_LEASE_REPLAYED) || (!admission && reply.flags != 0) {
@@ -138,36 +138,36 @@ fn obs_server_build_matches(reply: ObsFrame, build: Bytes) -> bool {
 // for in-process adapters and tests; network callers enter only through mTLS.
 pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -> Option[ObsFrame] {
     if server.state.index_get(1) != 0 { return obs_server_reply(request, OBS_UNAVAILABLE) }
-    let permission = (server.config.authorize)(peer) orelse { return obs_server_finish(server, peer, "", request, OBS_DENIED) }
+    let Some(permission) = (server.config.authorize)(peer) else { return obs_server_finish(server, peer, "", request, OBS_DENIED) }
     if request.status != OBS_OK || request.flags != OBS_SERVER_INSTANCE_ROUTE || request.payload.len() == 0 || !obs_codes(request.opcode, request.status) {
         return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST)
     }
     if !obs_server_allowed(permission, request.opcode) { return obs_server_finish(server, peer, "", request, OBS_DENIED) }
     let name_size = builtin.lossy_to[i64](obs_read_le(request.payload, 0, 1))
     if name_size == 0 || request.payload.len() < 1 + name_size { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
-    let name_bytes = request.payload.slice(1, 1 + name_size) catch |_| { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    let name_bytes = request.payload.slice(1, 1 + name_size) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
     defer name_bytes.destroy()
-    let instance = name_bytes.to_str() catch |_| { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
+    let instance = name_bytes.to_str() catch { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
     if !obs_server_instance(instance) { return obs_server_finish(server, peer, "", request, OBS_BAD_REQUEST) }
     let mut target_index = -1
     for i in 0..server.config.targets.len() { if server.config.targets.index_get(i).instance == instance { target_index = i } }
     if target_index < 0 { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
-    let args = request.payload.slice(1 + name_size, request.payload.len()) catch |_| { return obs_server_reply(request, OBS_UNAVAILABLE) }
+    let args = request.payload.slice(1 + name_size, request.payload.len()) catch { return obs_server_reply(request, OBS_UNAVAILABLE) }
     defer args.destroy()
     if (request.opcode == 1 && args.len() != 0) || (request.opcode != 1 && args.len() < 64) {
         return obs_server_finish(server, peer, instance, request, OBS_BAD_REQUEST)
     }
-    let empty = Bytes.owned_with_capacity(0) catch |_| { return None }
+    let empty = Bytes.owned_with_capacity(0) catch { return None }
     defer empty.destroy()
     let manifest_request = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: empty }
-    let manifest = obs_server_local(server, instance, manifest_request) orelse { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    let Some(manifest) = obs_server_local(server, instance, manifest_request) else { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
     defer manifest.payload.destroy()
     let build = server.config.targets.index_get(target_index).build_id
     if manifest.status != OBS_OK || !obs_server_manifest_valid(manifest.payload, build) {
         return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
     }
     if request.opcode == 1 {
-        let response = manifest.payload.slice_owned(0, 256) catch |_| { return None }
+        let response = manifest.payload.slice_owned(0, 256) catch { return None }
         let _logged = obs_server_audit(server, peer, instance, request, "ok")
         return Some(ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: response })
     }
@@ -175,7 +175,7 @@ pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -
     let open = request.opcode == 3
     if open && !obs_server_audit(server, peer, instance, request, "pending") { return obs_server_reply(request, OBS_DENIED) }
     let local = ObsFrame { opcode: request.opcode, flags: if open { OBS_SERVER_LEASE_ADMISSION } else { 0 }, request_id: request.request_id, status: OBS_OK, payload: args }
-    let reply = obs_server_local(server, instance, local) orelse { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
+    let Some(reply) = obs_server_local(server, instance, local) else { return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE) }
     if (request.opcode == 2 || request.opcode == 4 || request.opcode == 5) && !obs_server_build_matches(reply, build) {
         reply.payload.destroy(); return obs_server_finish(server, peer, instance, request, OBS_UNAVAILABLE)
     }
@@ -185,11 +185,11 @@ pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -
         // Only revoke a fresh admission. Replaying a key must never revoke the
         // pre-existing lease when the audit sink fails on this request.
         if opened && reply.flags == OBS_SERVER_LEASE_FRESH {
-            let close = args.slice_owned(0, 64) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            let close = args.slice_owned(0, 64) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
             defer close.destroy()
-            let id = reply.payload.slice(0, 8) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            let id = reply.payload.slice(0, 8) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
             defer id.destroy()
-            close.append_bytes(id) catch |_| { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
+            close.append_bytes(id) catch { reply.payload.destroy(); return obs_server_reply(request, OBS_DENIED) }
             let revoke = ObsFrame { opcode: 6, flags: 0, request_id: request.request_id, status: OBS_OK, payload: close }
             if let Some(closed) = obs_server_local(server, instance, revoke) { closed.payload.destroy() }
         }
@@ -210,19 +210,19 @@ pub fn obs_server_dispatch(server: ObsServer, peer: String, request: ObsFrame) -
 // authenticated session, including unknown identity, bad Wire and failed I/O.
 pub fn obs_server_serve_once(server: ObsServer, deadline: u64) -> ObsServerResult {
     if server.state.index_get(1) != 0 { return ObsServerResult.IoError }
-    let listener = server.listener orelse { return ObsServerResult.IoError }
-    let session = obs_mtls_accept(listener, deadline) catch |error| {
+    let Some(listener) = server.listener else { return ObsServerResult.IoError }
+    let session = obs_mtls_accept(listener, deadline) catch error {
         if error == ObsMtlsErr.Idle { return ObsServerResult.Idle }
         if error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity { return ObsServerResult.Rejected }
         return ObsServerResult.IoError
     }
     let _active = server.state.set(0, 1)
     defer { obs_mtls_session_destroy(session); let _inactive = server.state.set(0, 0) }
-    let request = obs_mtls_receive(session, deadline) catch |_| { return ObsServerResult.Rejected }
+    let request = obs_mtls_receive(session, deadline) catch { return ObsServerResult.Rejected }
     defer request.payload.destroy()
-    let reply = obs_server_dispatch(server, session.peer_cn, request) orelse { return ObsServerResult.IoError }
+    let Some(reply) = obs_server_dispatch(server, session.peer_cn, request) else { return ObsServerResult.IoError }
     defer reply.payload.destroy()
-    obs_mtls_send(session, reply, deadline) catch |_| { return ObsServerResult.IoError }
+    obs_mtls_send(session, reply, deadline) catch { return ObsServerResult.IoError }
     return ObsServerResult.Served
 }
 
@@ -242,8 +242,8 @@ pub fn obs_server_discover(next: fn() -> Result[Option[String], ObsMtlsErr], eli
     if limit < 1 || limit > 64 { return Err(ObsMtlsErr.BadConfig) }
     let names = Vec[String].new(); let mut limited = false; let mut unavailable = false
     while true {
-        let entry = next() catch |_| { unavailable = true; break }
-        let name = entry orelse { break }
+        let entry = next() catch { unavailable = true; break }
+        let Some(name) = entry else { break }
         if !obs_server_instance(name) || !eligible(name) { continue }
         let mut duplicate = false
         for prior in names { if prior == name { duplicate = true } }
@@ -255,31 +255,31 @@ pub fn obs_server_discover(next: fn() -> Result[Option[String], ObsMtlsErr], eli
 }
 fn obs_server_catalog_json(status: i64, discovered: i64, missing: String, rows: Vec[String]) -> String {
     let mut instances = ""
-    for row in rows { if instances != "" { instances = instances ++ "," }; instances = instances ++ row }
-    let prefix = "{\"schema_version\":1,\"build_id\":null,\"status\":" ++ obs_agent_quote(obs_status_name(status)) ++
-        f",\"coverage\":{{\"discovered\":{discovered},\"missing\":[" ++ missing ++
+    for row in rows { if instances != "" { instances = instances + "," }; instances = instances + row }
+    let prefix = "{\"schema_version\":1,\"build_id\":null,\"status\":" + obs_agent_quote(obs_status_name(status)) +
+        f",\"coverage\":{{\"discovered\":{discovered},\"missing\":[" + missing +
         "]},\"budget\":{\"tokenizer_id\":\"byte_bounded\",\"bytes_used\":"
-    let suffix = "},\"guardrails\":{},\"data\":{\"instances\":[" ++ instances ++ "]},\"cursor\":null}"
+    let suffix = "},\"guardrails\":{},\"data\":{\"instances\":[" + instances + "]},\"cursor\":null}"
     let mut size = byte_len(prefix) + byte_len(suffix) + 15
     while true {
-        let json = prefix ++ f"{size},\"tokens_used\":{size}" ++ suffix
+        let json = prefix + f"{size},\"tokens_used\":{size}" + suffix
         if byte_len(json) == size { return json }; size = byte_len(json)
     }
 }
 fn obs_server_missing(missing: String, reason: String) -> String {
-    return missing ++ (if missing == "" { "" } else { "," }) ++ obs_agent_quote(reason)
+    return missing + (if missing == "" { "" } else { "," }) + obs_agent_quote(reason)
 }
 // Catalog responses disclose only validated public manifests. No target token
 // is needed, and scheduler coverage is explicitly absent. Budget includes the
 // complete JSON envelope, with equal byte/tokens counts (byte_bounded).
 pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery, peer: String, request: ObsFrame, max_tokens: i64, deadline: u64) -> Option[ObsFrame] {
     let finish: fn(i64, String) -> Option[ObsFrame] = move |status: i64, json: String| -> Option[ObsFrame] {
-        let _logged = (config.audit)("{\"schema_version\":1,\"peer_cn\":" ++ obs_agent_quote(peer) ++
-            f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" ++ obs_agent_quote(obs_status_name(status)) ++ "}\n")
-        let payload = Bytes.owned_from_str(json) catch |_| { return None }
+        let _logged = (config.audit)("{\"schema_version\":1,\"peer_cn\":" + obs_agent_quote(peer) +
+            f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(obs_status_name(status)) + "}\n")
+        let payload = Bytes.owned_from_str(json) catch { return None }
         return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
     }
-    let _permission = (config.authorize)(peer) orelse { return finish(OBS_DENIED, "") }
+    let Some(_permission) = (config.authorize)(peer) else { return finish(OBS_DENIED, "") }
     if request.opcode != 2 || request.flags != OBS_SERVER_CLUSTER_OVERVIEW || request.status != OBS_OK || request.payload.len() != 8 || max_tokens < 1 {
         return finish(OBS_BAD_REQUEST, "")
     }
@@ -291,7 +291,7 @@ pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery
     // An empty successful catalog can fit even when the denial envelope cannot.
     let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", rows)
     if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
-    let empty = Bytes.owned_with_capacity(0) catch |_| { return None }; defer empty.destroy()
+    let empty = Bytes.owned_with_capacity(0) catch { return None }; defer empty.destroy()
     let mut missing_target = false; let mut row_bytes = 0
     for name in discovery.names {
         let mut available = false; let mut build_id = "null"
@@ -300,17 +300,17 @@ pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery
             if let Some(reply) = (config.exchange)(name, query) {
                 defer reply.payload.destroy()
                 if reply.opcode == 1 && reply.request_id == query.request_id && reply.status == OBS_OK && reply.flags == 0 && reply.payload.len() == 256 {
-                    let build = reply.payload.slice(0, 32) catch |_| { return None }; defer build.destroy()
+                    let build = reply.payload.slice(0, 32) catch { return None }; defer build.destroy()
                     available = obs_server_manifest_valid(reply.payload, build)
                     if available { build_id = obs_agent_quote(obs_hex(build, 32)) }
                 }
             }
         }
         if !available { missing_target = true }
-        let row = "{\"instance_id\":" ++ obs_agent_quote(name) ++ ",\"build_id\":" ++ build_id ++
-            ",\"status\":" ++ obs_agent_quote(if available { "ok" } else { "unavailable" }) ++
-            ",\"coverage\":{\"manifest\":" ++ (if available { "true" } else { "false" }) ++
-            ",\"missing\":[" ++ (if available { "\"scheduler_snapshot\"" } else { "\"manifest\",\"scheduler_snapshot\"" }) ++ "]}}"
+        let row = "{\"instance_id\":" + obs_agent_quote(name) + ",\"build_id\":" + build_id +
+            ",\"status\":" + obs_agent_quote(if available { "ok" } else { "unavailable" }) +
+            ",\"coverage\":{\"manifest\":" + (if available { "true" } else { "false" }) +
+            ",\"missing\":[" + (if available { "\"scheduler_snapshot\"" } else { "\"manifest\",\"scheduler_snapshot\"" }) + "]}}"
         if row_bytes + byte_len(row) > budget { break }
         rows.push(row); row_bytes += byte_len(row) + 1
     }

@@ -17,11 +17,11 @@ import std.process.{Cmd}
 import std.mem.{__alloc_state, __free_state}
 import std.text.{contains, byte_len}
 
-extern "c" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
-extern "c" fn keel_tls_connect_fd_ex(fd: i64, hostname: String, ca: String, cert: String, key: String, minimum: i32, deadline: u64) -> i64
-extern "c" fn keel_tls_connect_fd(fd: i64, hostname: String, ca: String, deadline: u64) -> i64
-extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
-extern "c" fn keel_vthread_join(manager: i64, deadline: i64) -> i64
+extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
+extern "C" fn keel_tls_connect_fd_ex(fd: i64, hostname: String, ca: String, cert: String, key: String, minimum: i32, deadline: u64) -> i64
+extern "C" fn keel_tls_connect_fd(fd: i64, hostname: String, ca: String, deadline: u64) -> i64
+extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "C" fn keel_vthread_join(manager: i64, deadline: i64) -> i64
 
 struct ServerTestJob { server: ObsServer, deadline: u64, outcomes: Vec[ObsServerResult], }
 fn keel_vthread_entry(entry: i64, arg: i64) {
@@ -30,7 +30,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) {
 }
 
 fn server_test_bytes(size: i64) -> Bytes {
-    let bytes = Bytes.owned_with_capacity(size) catch |_| { assert_msg(false, "allocate fixture"); return server_test_bytes(0) }
+    let bytes = Bytes.owned_with_capacity(size) catch { assert_msg(false, "allocate fixture"); return server_test_bytes(0) }
     bytes.set_len(size); return bytes
 }
 fn server_test_put(bytes: Bytes, at: i64, width: i64, value: u64) {
@@ -97,7 +97,7 @@ fn server_test_state() -> Vec[i64] {
 }
 fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
     let bytes = server_test_bytes(1); server_test_put(bytes, 0, 1, builtin.lossy_to[u64](byte_len(instance)))
-    bytes.append_str(instance) catch |_| { assert_msg(false, "instance") }
+    bytes.append_str(instance) catch { assert_msg(false, "instance") }
     if opcode != 1 {
         let auth = server_test_bytes(if opcode == 3 { 112 } else if opcode == 6 { 72 } else { 64 })
         defer auth.destroy()
@@ -105,12 +105,12 @@ fn server_test_request(opcode: i64, instance: String) -> ObsFrame {
         for i in 32..64 { server_test_put(auth, i, 1, 83) }
         if opcode == 6 { server_test_put(auth, 64, 8, 37) }
         if opcode == 3 { server_test_put(auth, 80, 8, 1000000); server_test_put(auth, 88, 4, 1); server_test_put(auth, 92, 4, 1) }
-        bytes.append_bytes(auth) catch |_| { assert_msg(false, "auth") }
+        bytes.append_bytes(auth) catch { assert_msg(false, "auth") }
     }
     return ObsFrame { opcode: opcode, flags: 1, request_id: 19, status: OBS_OK, payload: bytes }
 }
 fn server_test_status(server: ObsServer, peer: String, request: ObsFrame, expected: i64) {
-    let reply = obs_server_dispatch(server, peer, request) orelse { assert_msg(false, "dispatch reply"); return }
+    let Some(reply) = obs_server_dispatch(server, peer, request) else { assert_msg(false, "dispatch reply"); return }
     defer reply.payload.destroy()
     assert_eq(reply.status, expected); assert_eq(reply.opcode, request.opcode); assert_eq(reply.request_id, request.request_id)
 }
@@ -119,16 +119,16 @@ fn server_test_policy() {
     assert_msg(obs_mtls_listen("127.0.0.1", 0, missing_ca).is_err(), "never downgrade to server-only TLS")
     let state = server_test_state(); defer state.destroy()
     let config = server_test_config(state); defer server_test_config_destroy(config)
-    let server = obs_server_create(config) catch |_| { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
+    let server = obs_server_create(config) catch { assert_msg(false, "create policy"); return }; defer obs_server_destroy(server)
     let good_manifest = server_test_manifest(); defer good_manifest.destroy()
     let build = config.targets.index_get(0).build_id
     assert_msg(obs_server_manifest_valid(good_manifest, build), "v1 manifest")
     for at in [0, 32, 36, 38, 39] {
-        let corrupt = good_manifest.slice_owned(0, 256) catch |_| { assert_msg(false, "manifest copy"); return }
+        let corrupt = good_manifest.slice_owned(0, 256) catch { assert_msg(false, "manifest copy"); return }
         server_test_put(corrupt, at, 1, 0)
         assert_msg(!obs_server_manifest_valid(corrupt, build), "build, anchor and mask checks"); corrupt.destroy()
     }
-    let short_manifest = good_manifest.slice_owned(0, 255) catch |_| { assert_msg(false, "short manifest"); return }
+    let short_manifest = good_manifest.slice_owned(0, 255) catch { assert_msg(false, "short manifest"); return }
     assert_msg(!obs_server_manifest_valid(short_manifest, build), "fixed manifest size"); short_manifest.destroy()
     let manifest = server_test_request(1, "app.sock"); defer manifest.payload.destroy()
     let overview = server_test_request(2, "app.sock"); defer overview.payload.destroy()
@@ -141,7 +141,7 @@ fn server_test_policy() {
     assert_eq(state.index_get(1), before)
     server_test_status(server, "stopper", close, OBS_OK); assert_eq(state.index_get(3), 1)
     server_test_status(server, "operator", open, OBS_OK); assert_eq(state.index_get(2), 1)
-    let admitted = obs_server_dispatch(server, "operator", open) orelse { assert_msg(false, "admission"); return }
+    let Some(admitted) = obs_server_dispatch(server, "operator", open) else { assert_msg(false, "admission"); return }
     defer admitted.payload.destroy()
     assert_eq(admitted.flags, builtin.lossy_to[u32](516))
     assert_eq(obs_read_le(admitted.payload, 8, 8), builtin.lossy_to[u64](0))
@@ -183,36 +183,36 @@ fn server_test_policy() {
 fn server_test_command(args: Vec[String]) {
     defer args.destroy()
     let configured = unsafe { keel_env_get("OPENSSL") }; let executable = if configured == "" { "openssl" } else { configured }
-    let command = Cmd.new(executable) catch |_| { assert_msg(false, "openssl command"); return }
-    let status = command.args(args).timeout_ms(20000).status() catch |_| { assert_msg(false, "run openssl"); return }
+    let command = Cmd.new(executable) catch { assert_msg(false, "openssl command"); return }
+    let status = command.args(args).timeout_ms(20000).status() catch { assert_msg(false, "run openssl"); return }
     assert_eq(status, 0)
 }
 fn server_test_args() -> Vec[String] { return Vec[String].new() }
 fn server_test_certificates(dir: String) {
     for name in ["ca", "other"] {
         let args = server_test_args()
-        for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=obs-test-ca", "-keyout", dir ++ "/" ++ name ++ ".key", "-out", dir ++ "/" ++ name ++ ".pem"] { args.push(arg) }
+        for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=obs-test-ca", "-keyout", dir + "/" + name + ".key", "-out", dir + "/" + name + ".pem"] { args.push(arg) }
         server_test_command(args)
     }
-    assert_eq(unsafe { keel_write_file(dir ++ "/server.ext", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") }, 0)
-    assert_eq(unsafe { keel_write_file(dir ++ "/client.ext", "extendedKeyUsage=clientAuth\n") }, 0)
+    assert_eq(unsafe { keel_write_file(dir + "/server.ext", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n") }, 0)
+    assert_eq(unsafe { keel_write_file(dir + "/client.ext", "extendedKeyUsage=clientAuth\n") }, 0)
     for name in ["server", "client", "untrusted", "unknown", "nocn"] {
         let cn = if name == "server" { "localhost" } else if name == "unknown" { "stranger" } else { "reader" }
-        let subject = if name == "nocn" { "/O=obs-test" } else { "/CN=" ++ cn }
+        let subject = if name == "nocn" { "/O=obs-test" } else { "/CN=" + cn }
         let args = server_test_args()
-        for arg in ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject, "-keyout", dir ++ "/" ++ name ++ ".key", "-out", dir ++ "/" ++ name ++ ".csr"] { args.push(arg) }
+        for arg in ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject, "-keyout", dir + "/" + name + ".key", "-out", dir + "/" + name + ".csr"] { args.push(arg) }
         server_test_command(args)
         let ca = if name == "untrusted" { "other" } else { "ca" }
         let ext = if name == "server" { "server" } else { "client" }; let sign = server_test_args()
-        for arg in ["x509", "-req", "-in", dir ++ "/" ++ name ++ ".csr", "-CA", dir ++ "/" ++ ca ++ ".pem", "-CAkey", dir ++ "/" ++ ca ++ ".key", "-set_serial", "2", "-days", "1", "-extfile", dir ++ "/" ++ ext ++ ".ext", "-out", dir ++ "/" ++ name ++ ".pem"] { sign.push(arg) }
+        for arg in ["x509", "-req", "-in", dir + "/" + name + ".csr", "-CA", dir + "/" + ca + ".pem", "-CAkey", dir + "/" + ca + ".key", "-set_serial", "2", "-days", "1", "-extfile", dir + "/" + ext + ".ext", "-out", dir + "/" + name + ".pem"] { sign.push(arg) }
         server_test_command(sign)
     }
 }
 fn server_test_remove_certificates(dir: String) {
     for name in ["ca", "other", "server", "client", "untrusted", "unknown", "nocn"] {
-        for suffix in [".key", ".pem", ".csr"] { let _removed = unsafe { keel_remove_file(dir ++ "/" ++ name ++ suffix) } }
+        for suffix in [".key", ".pem", ".csr"] { let _removed = unsafe { keel_remove_file(dir + "/" + name + suffix) } }
     }
-    for name in ["server.ext", "client.ext"] { let _removed = unsafe { keel_remove_file(dir ++ "/" ++ name) } }
+    for name in ["server.ext", "client.ext"] { let _removed = unsafe { keel_remove_file(dir + "/" + name) } }
     let _removed = unsafe { keel_remove_dir(dir) }
 }
 fn server_test_deadline() -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 5000000000 }
@@ -226,8 +226,8 @@ fn server_test_tls_case(server: ObsServer, dir: String, credential: String, vali
     assert_eq(unsafe { keel_vthread_spawn_dispatch(tasks, 0, job) }, 0)
     let fd = unsafe { keel_tcp_connect_addr("127.0.0.1", obs_server_port(server)) }
     assert_msg(fd >= 0, "connect client")
-    let handle = if credential == "none" { unsafe { keel_tls_connect_fd(fd, "localhost", dir ++ "/ca.pem", until) } }
-        else { unsafe { keel_tls_connect_fd_ex(fd, "localhost", dir ++ "/ca.pem", dir ++ "/" ++ credential ++ ".pem", dir ++ "/" ++ credential ++ ".key", 772, until) } }
+    let handle = if credential == "none" { unsafe { keel_tls_connect_fd(fd, "localhost", dir + "/ca.pem", until) } }
+        else { unsafe { keel_tls_connect_fd_ex(fd, "localhost", dir + "/ca.pem", dir + "/" + credential + ".pem", dir + "/" + credential + ".key", 772, until) } }
     if handle > 0 {
         let state = Vec[i64].new(); state.push(handle)
         let client = ObsMtlsSession { handle: state, peer_cn: "localhost" }; defer obs_mtls_session_destroy(client)
@@ -235,7 +235,7 @@ fn server_test_tls_case(server: ObsServer, dir: String, credential: String, vali
             let mut request = server_test_request(1, "app.sock"); defer request.payload.destroy()
             if malformed == 1 { request.status = OBS_PARTIAL }
             if malformed >= 2 {
-                let wire = obs_encode_frame(request) orelse { assert_msg(false, "encode corrupt frame"); return }
+                let Some(wire) = obs_encode_frame(request) else { assert_msg(false, "encode corrupt frame"); return }
                 defer wire.destroy()
                 if malformed == 2 { server_test_put(wire, 28, 4, 0) }
                 if malformed == 4 { server_test_put(wire, 8, 4, 65537) }
@@ -244,8 +244,8 @@ fn server_test_tls_case(server: ObsServer, dir: String, credential: String, vali
                 if malformed == 3 { obs_mtls_session_close(client) }
                 assert_msg(obs_mtls_receive(client, until).is_err(), "invalid wire has no response")
             } else {
-                obs_mtls_send(client, request, until) catch |_| { assert_msg(false, "send request") }
-                let reply = obs_mtls_receive(client, until) catch |_| { assert_msg(false, "receive response"); return }
+                obs_mtls_send(client, request, until) catch { assert_msg(false, "send request") }
+                let reply = obs_mtls_receive(client, until) catch { assert_msg(false, "receive response"); return }
                 defer reply.payload.destroy()
                 assert_eq(reply.status, expected)
                 if expected == OBS_OK { assert_eq(reply.payload.len(), 256) }
@@ -269,8 +269,8 @@ fn server_test_tls() {
     server_test_certificates(dir)
     let state = server_test_state(); defer state.destroy()
     let config = server_test_config(state); defer server_test_config_destroy(config)
-    let tls = ObsMtlsConfig { cert: dir ++ "/server.pem", key: dir ++ "/server.key", client_ca: dir ++ "/ca.pem" }
-    let server = obs_server_listen("127.0.0.1", 0, tls, config) catch |_| { assert_msg(false, "listen"); return }
+    let tls = ObsMtlsConfig { cert: dir + "/server.pem", key: dir + "/server.key", client_ca: dir + "/ca.pem" }
+    let server = obs_server_listen("127.0.0.1", 0, tls, config) catch { assert_msg(false, "listen"); return }
     defer obs_server_destroy(server)
     assert_msg(obs_server_port(server) > 0, "ephemeral listen port")
     assert_msg(obs_server_serve_once(server, 1) == ObsServerResult.Idle, "expired accept deadline")
