@@ -430,6 +430,36 @@ class SealedPackCasStore(BaseCasStore):
         return swept
 
 
+class AsyncGcZPackCasStore(SealedPackCasStore):
+    """Candidate F (r2 incremental fixture): Zero-stall loose hot build path + offline GC zpack compaction.
+
+    Hot `put_batch` writes loose read-only blobs and skips synchronous `seal_cold_packs_if_supported()`
+    on the build critical path (eliminating the +35%~+72% online pack seal latency penalty), while
+    `gc_unreferenced()` seals surviving cold metadata blobs into frame-compressed `.kpack + .kidx`.
+    """
+
+    def __init__(self, cas_root: Path) -> None:
+        super().__init__(
+            cas_root,
+            candidate_id="F_hybrid_async_gc_zpack",
+            compress=True,
+            pack_linker_objects=False,
+        )
+
+    def seal_cold_packs_if_supported(self) -> None:
+        # No-op on the hot build critical path! Compaction is deferred to offline GC sweep.
+        return
+
+    def gc_unreferenced(self, live_digests: set[str]) -> int:
+        # Remove dead staging digests before sealing surviving cold metadata into .kpack
+        for d_hex in list(self._staging_digests.keys()):
+            if d_hex not in live_digests:
+                self._staging_digests.pop(d_hex, None)
+        swept = super().gc_unreferenced(live_digests)
+        super().seal_cold_packs_if_supported()
+        return swept
+
+
 def create_cas_store(candidate_id: str, cas_root: Path) -> BaseCasStore:
     if candidate_id == "A_loose_cas_hardlink":
         return LooseCasHardlinkStore(cas_root)
@@ -456,4 +486,6 @@ def create_cas_store(candidate_id: str, cas_root: Path) -> BaseCasStore:
             compress=True,
             pack_linker_objects=True,
         )
+    if candidate_id == "F_hybrid_async_gc_zpack":
+        return AsyncGcZPackCasStore(cas_root)
     raise ValueError(f"Unknown F-05 candidate_id '{candidate_id}'")
