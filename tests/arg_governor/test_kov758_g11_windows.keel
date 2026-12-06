@@ -1,0 +1,49 @@
+//! KOV-758 (G11) Unit Tests: Suspended-Spawn Fence, Breakaway Rejection, Zero-Target Drain
+//! Never Writing `CpuRate=0`, Nested Parent Job Intersection & Commit-vs-RSS / EcoQoS Boundaries.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g11_windows_job_ecoqos
+
+@test("g11_windows_suspended_fence_breakaway_guard_nonzero_cpurate_and_commit_vs_rss")
+fn g11_windows_suspended_fence_breakaway_guard_nonzero_cpurate_and_commit_vs_rss() {
+    let win_env = WindowsJobEnvironment {
+        can_assign_job_object: true,
+        allow_breakaway_unsealed: false,
+        created_suspended_before_assign: true,
+        host_logical_cpus: 8,
+        parent_job_cpu_rate_10000: 5000,
+    }
+
+    // 2 CPUs on 8-core host -> 2500 (`25.00%`), <= parent Job `5000` (`50.00%`)
+    let ok = g11_plan_windows_job_launch(win_env, ENFORCE_REQUIRED, PRIO_BACKGROUND_BATCH, 2000, 1073741824, false)
+    assert_eq(ok.verdict, WIN_LAUNCH_JOB_HARD_CAP_OK)
+    assert_eq(ok.cpu_rate_10000, 2500)
+    assert_eq(ok.wrote_zero_cpu_rate, false)
+    assert_eq(ok.memory_limit_metric_kind, WIN_MEM_METRIC_COMMIT_CHARGE)
+    assert_eq(ok.ecoqos_enabled, true)
+    assert_eq(ok.ecoqos_counted_as_hard_cap, false)
+
+    // Zero target -> drains cleanly without writing `0` to `CpuRate`!
+    let zero_drain = g11_plan_windows_job_launch(win_env, ENFORCE_REQUIRED, PRIO_FOREGROUND_CLI, 0, 1073741824, false)
+    assert_eq(zero_drain.verdict, WIN_LAUNCH_DRAIN_NO_SPAWN)
+    assert_eq(zero_drain.wrote_zero_cpu_rate, false)
+
+    // Unsealed breakaway under `ENFORCE_REQUIRED` -> rejected!
+    let mut breakaway_env = win_env
+    breakaway_env.allow_breakaway_unsealed = true
+    assert_eq(
+        g11_plan_windows_job_launch(breakaway_env, ENFORCE_REQUIRED, PRIO_FOREGROUND_CLI, 2000, 1073741824, false).verdict,
+        WIN_ERR_BREAKAWAY_UNSEALED
+    )
+
+    // Unsuspended post-spawn race -> rejected!
+    let mut race_env = win_env
+    race_env.created_suspended_before_assign = false
+    assert_eq(
+        g11_plan_windows_job_launch(race_env, ENFORCE_BEST_EFFORT, PRIO_FOREGROUND_CLI, 2000, 1073741824, false).verdict,
+        WIN_ERR_UNSUSPENDED_SPAWN_RACE
+    )
+}

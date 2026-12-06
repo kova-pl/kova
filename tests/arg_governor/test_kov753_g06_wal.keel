@@ -1,0 +1,75 @@
+//! KOV-753 (G06) Unit Tests: Fail-Closed Storage, Post-Commit/Pre-Send Crash Quarantine,
+//! PID Reuse vs Orphan Descendants, Takeover Migration & Stale `grant_revision` ACK Rejection.
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+import g06_recoverable_wal
+import std.collections.{Vec}
+
+fn sample_env(gid: i64, pid: i64, birth: i64) -> GrantEnvelope {
+    return GrantEnvelope {
+        grant_id: gid,
+        broker_epoch: 1,
+        grant_revision: 1,
+        session_id: 10,
+        workspace_id: 1,
+        pid: pid,
+        proc_birth_id: birth,
+        phase_id: PHASE_LLVM_CGU,
+        profile_id: 100,
+        cpu_milli: 4000,
+        mem_reserved_bytes: 1073741824,
+        mem_retained_bytes: 268435456,
+        io_weight: 2,
+        group_lock_id: 0,
+        authorized_work_units: 8,
+        lease_state: LEASE_RUNNING,
+        wal_seq: 0,
+    }
+}
+
+@test("g06_persist_before_grant_quarantine_pid_reuse_orphan_and_stale_ack_isolation")
+fn g06_persist_before_grant_quarantine_pid_reuse_orphan_and_stale_ack_isolation() {
+    let wal = Vec[GrantEnvelope].new()
+
+    // 1. Storage failure -> fail-closed BEFORE issuing grant!
+    assert_eq(g06_persist_envelope_before_grant(wal, false, sample_env(1, 5001, 90001)), WAL_ERR_STORAGE_FAIL_CLOSED)
+    assert_eq(wal.len(), 0)
+
+    // 2. Persist 3 grants, plus idempotent replay check
+    assert_eq(g06_persist_envelope_before_grant(wal, true, sample_env(1, 5001, 90001)), WAL_COMMIT_OK)
+    assert_eq(g06_persist_envelope_before_grant(wal, true, sample_env(1, 5001, 90001)), WAL_COMMIT_IDEMPOTENT_REPLAY)
+    assert_eq(g06_persist_envelope_before_grant(wal, true, sample_env(2, 5002, 90002)), WAL_COMMIT_OK)
+    assert_eq(g06_persist_envelope_before_grant(wal, true, sample_env(3, 5003, 90003)), WAL_COMMIT_OK)
+
+    // 3. Broker crashes before receiving START/RELEASE -> recovery moves all 3 to `LEASE_QUARANTINED` under epoch 2!
+    let rec = g06_recover_crash_wal_to_quarantine(wal, 1)
+    assert_eq(rec.new_broker_epoch, 2)
+    assert_eq(rec.quarantined_count, 3)
+    assert_eq(rec.quarantined_cpu_milli, 12000)
+
+    // 4a. Grant 1: live same `(pid=5001, birth=90001)` -> adopted into epoch 2 (`rev=2`)
+    assert_eq(g06_reconcile_quarantined_envelope(wal, 0, 2, true, true, 90001, false), WAL_RECONCILE_ADOPTED_LIVE)
+
+    // 4b. Grant 2: PID 5002 was reused by an unrelated process (`birth=99999 != 90002`), no live descendants -> reclaimed!
+    assert_eq(g06_reconcile_quarantined_envelope(wal, 1, 2, true, true, 99999, false), WAL_RECONCILE_RECLAIMED_DEAD)
+    assert_eq(wal.index_get(1).lease_state, LEASE_RELEASED)
+
+    // 4c. Grant 3: parent exited (`os_pid_alive=false`), but orphan child still alive -> kept quarantined!
+    assert_eq(g06_reconcile_quarantined_envelope(wal, 2, 2, true, false, 0, true), WAL_RECONCILE_KEPT_QUARANTINED)
+
+    // 5. Stale epoch=1 or stale rev=1 ACK on Grant 1 (`epoch=2, rev=2`) MUST be ignored!
+    assert_eq(g06_apply_revision_guarded_ack(wal, 0, 1, 2, true), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(g06_apply_revision_guarded_ack(wal, 0, 2, 1, true), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(wal.index_get(0).cpu_milli, 4000)
+
+    // Matching `(epoch=2, rev=2)` PARK_ACK drops CPU to 0 while keeping `mem_retained_bytes == 256 MiB`!
+    assert_eq(g06_apply_revision_guarded_ack(wal, 0, 2, 2, false), WAL_COMMIT_OK)
+    assert_eq(wal.index_get(0).cpu_milli, 0)
+    assert_eq(wal.index_get(0).mem_reserved_bytes, 268435456)
+    assert_eq(wal.index_get(0).lease_state, LEASE_PARKED)
+
+    wal.destroy()
+}

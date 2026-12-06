@@ -1,0 +1,63 @@
+//! KOV-757 (G10) Unit Tests: 0.25/0.5/1.5 CPU Fractional cgroup Quotas, PSI `cpu.full` Exclusion,
+//! Non-Delegated Fallback vs `required` Rejection, Startup Join Barrier & OOM Publish Abort.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+import g10_linux_cgroup_psi
+
+@test("g10_linux_fractional_cgroup_psi_non_delegated_fallback_barrier_and_oom_guard")
+fn g10_linux_fractional_cgroup_psi_non_delegated_fallback_barrier_and_oom_guard() {
+    let p_025 = LinuxCgroupDomainProbe {
+        cgroup_v2_mounted: true,
+        delegated_subtree_writable: true,
+        psi_readable: true,
+        effective_cpuset_milli: 4000,
+        ancestor_quota_us: 25000,
+        ancestor_period_us: 100000,
+        ancestor_mem_high_bytes: 2147483648,
+        ancestor_mem_max_bytes: 4294967296,
+    }
+    assert_eq(g10_compute_cgroup_effective_cpu_milli(p_025), 250)
+
+    let mut p_150 = p_025
+    p_150.ancestor_quota_us = 150000
+    let ok_150 = g10_enforce_linux_cgroup_execution(p_150, ENFORCE_REQUIRED, 1500, true, 0)
+    assert_eq(ok_150.mode_verdict, LINUX_MODE_DELEGATED_HARD_CAP)
+    assert_eq(ok_150.programmed_cpu_max_quota_us, 150000)
+    assert_eq(ok_150.allow_artifact_publish, true)
+
+    // Child escaping startup cgroup join barrier -> rejected!
+    assert_eq(
+        g10_enforce_linux_cgroup_execution(p_150, ENFORCE_REQUIRED, 1500, false, 0).mode_verdict,
+        LINUX_ERR_CHILD_ESCAPED_STARTUP_BARRIER
+    )
+
+    // OOM event (`oom_kill_delta == 1`) -> aborts artifact publish!
+    let oom_res = g10_enforce_linux_cgroup_execution(p_150, ENFORCE_BEST_EFFORT, 1500, true, 1)
+    assert_eq(oom_res.mode_verdict, LINUX_ERR_OOM_KILLED_ABORT_PUBLISH)
+    assert_eq(oom_res.allow_artifact_publish, false)
+
+    // Non-delegated container: `best-effort` falls back honestly, `required` refuses to silently downgrade!
+    let mut non_del = p_150
+    non_del.delegated_subtree_writable = false
+    assert_eq(
+        g10_enforce_linux_cgroup_execution(non_del, ENFORCE_BEST_EFFORT, 1000, true, 0).mode_verdict,
+        LINUX_MODE_COOPERATIVE_FALLBACK
+    )
+    assert_eq(
+        g10_enforce_linux_cgroup_execution(non_del, ENFORCE_REQUIRED, 1000, true, 0).mode_verdict,
+        LINUX_ERR_REQUIRED_NEEDS_DELEGATION
+    )
+
+    // PSI ignores bogus `cpu_full` (999999) and returns `-1` when unreadable
+    let psi = g10_compute_psi_window_delta(250000, 50000, 999999, 25000, 10000, 5000, true)
+    assert_eq(psi.cpu_some_stall_permille, 200)
+    assert_eq(psi.used_cpu_full_invalid_signal, false)
+    assert_eq(
+        g10_compute_psi_window_delta(250000, 50000, 0, 0, 0, 0, false).cpu_some_stall_permille,
+        ARG_METRIC_UNSUPPORTED
+    )
+}

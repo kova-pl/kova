@@ -1,0 +1,50 @@
+//! KOV-761 (G14) Unit Tests: Zero Per-Function IPC/fsync Inside Persisted Envelope,
+//! Stage-Boundary Re-Arbitration, Unpersisted Rejection & Quarantined/Retained Auto-Exit Guard.
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+import g14_fastpath_idle
+
+@test("g14_bounded_envelope_zero_ipc_microtasks_stage_rearbitration_and_safe_idle_exit")
+fn g14_bounded_envelope_zero_ipc_microtasks_stage_rearbitration_and_safe_idle_exit() {
+    let mut env = LocalBoundedEnvelopeState {
+        wal_persisted: false,
+        phase_id: PHASE_FRONTEND_SEMA,
+        authorized_work_units: 4,
+        consumed_work_units: 0,
+        broker_revoke_signaled: false,
+    }
+    assert_eq(g14_try_local_envelope_microtask(env, PHASE_FRONTEND_SEMA).verdict, FASTPATH_ERR_UNPERSISTED_ENVELOPE)
+
+    env.wal_persisted = true
+    let mut i: i64 = 0
+    while i < 4 {
+        let r = g14_try_local_envelope_microtask(env, PHASE_FRONTEND_SEMA)
+        assert_eq(r.verdict, FASTPATH_LOCAL_SUBGRANT_OK)
+        assert_eq(r.ipc_syscalls_emitted, 0)
+        assert_eq(r.fsync_calls_emitted, 0)
+        env.consumed_work_units = r.next_consumed_units
+        i = i + 1
+    }
+
+    // 5th unit hits envelope bound -> forces global queue re-arbitration!
+    assert_eq(g14_try_local_envelope_microtask(env, PHASE_FRONTEND_SEMA).verdict, FASTPATH_EXHAUSTED_REARBITRATE_GLOBAL)
+
+    // Crossing from Sema to LLVM CGU with unused Sema units -> still forces global whole-profile re-arbitration!
+    env.consumed_work_units = 2
+    assert_eq(g14_try_local_envelope_microtask(env, PHASE_LLVM_CGU).verdict, FASTPATH_PHASE_CHANGED_REARBITRATE_GLOBAL)
+
+    // Idle auto-exit blocked when quarantined or retained memory exists, allowed only when 100% clean
+    let mut empty_ledger = SixFigureLedger {
+        capacity_cpu_milli: 8000, desired_cpu_milli: 6400, committed_cpu_milli: 0, measured_cpu_milli: 0,
+        draining_cpu_milli: 0, quarantined_cpu_milli: 0, observed_overrun_debt_cpu_milli: 0,
+        capacity_mem_bytes: 8589934592, desired_mem_bytes: 8589934592, committed_mem_bytes: 268435456,
+        measured_mem_bytes: 268435456, draining_mem_bytes: 0, quarantined_mem_bytes: 0,
+    }
+    assert_eq(g14_evaluate_broker_idle_lifecycle(empty_ledger, 0, 60000, 30000), IDLE_HOLD_QUARANTINED_OR_RETAINED)
+
+    empty_ledger.committed_mem_bytes = 0
+    assert_eq(g14_evaluate_broker_idle_lifecycle(empty_ledger, 0, 60000, 30000), IDLE_AUTO_EXIT_CLEAN)
+}

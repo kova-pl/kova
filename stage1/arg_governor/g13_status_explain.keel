@@ -1,0 +1,73 @@
+//! KOV-760 (G13): Lock-Free Control-Channel `resources status --json` & `config --effective`,
+//! Honest `12->4` In-Flight Drain Reporting (`desired=4, committed=9, draining=5`)
+//! & Canonical Explainable Wait Reason Codes. 100% Pure Kovar (Zero C/C++), ARG-01..03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g02_broker_discovery
+import g04_whole_profile_ledger
+import g05_feedback_controller
+
+pub fn g13_wait_reason_code_str(lock_outcome: i64, preempt_pending: bool) -> String {
+    if preempt_pending { return "PREEMPTION_PENDING" }
+    if lock_outcome == LOCK_GRANTED_WHOLE_PROFILE { return "RUNNING_WHOLE_PROFILE" }
+    if lock_outcome == LOCK_WAIT_CPU { return "WAITING_CPU" }
+    if lock_outcome == LOCK_WAIT_MEMORY { return "WAITING_MEMORY" }
+    if lock_outcome == LOCK_WAIT_GROUP { return "WAITING_GROUP" }
+    if lock_outcome == LOCK_WAIT_HEAD_RESERVATION { return "WAITING_RESOURCE_SET" }
+    return "REQUEST_TOO_LARGE"
+}
+
+pub fn g13_scope_str(scope_kind: i64) -> String {
+    if scope_kind == SCOPE_USER_HOST { return "user-host" }
+    return "container"
+}
+
+pub fn g13_lease_state_str(lease_state: i64) -> String {
+    if lease_state == LEASE_RESOURCE_WAIT { return "resource_wait" }
+    if lease_state == LEASE_RUNNING { return "running" }
+    if lease_state == LEASE_PARKING { return "parking" }
+    if lease_state == LEASE_PARKED { return "parked" }
+    if lease_state == LEASE_QUARANTINED { return "quarantined" }
+    return "released"
+}
+
+// Render lock-free `kova.arg.status.v1` JSON snapshot without acquiring any business execution grant:
+// Explicitly separates `desired_cpu_milli` from `committed_cpu_milli` and `draining_cpu_milli`
+// so a `12 -> 4` target shrink with `9` still active never misleads users or agents into thinking 5 CPUs already freed!
+pub fn g13_format_resources_status_json(
+    broker_epoch: i64,
+    policy_gen: i64,
+    req_scope: i64,
+    eff_scope: i64,
+    ctrl_state: i64,
+    ledger: SixFigureLedger,
+    active_profile_id: i64,
+    lease_state: i64,
+    lock_outcome: i64,
+    preempt_pending: bool,
+    session_retained_mem_bytes: i64,
+    missing_cpu_milli: i64,
+    missing_mem_bytes: i64
+) -> String {
+    let r_scope = g13_scope_str(req_scope)
+    let e_scope = g13_scope_str(eff_scope)
+    let l_str = g13_lease_state_str(lease_state)
+    let reason = g13_wait_reason_code_str(lock_outcome, preempt_pending)
+
+    let cap_c = ledger.capacity_cpu_milli
+    let des_c = ledger.desired_cpu_milli
+    let com_c = ledger.committed_cpu_milli
+    let mea_c = ledger.measured_cpu_milli
+    let dra_c = ledger.draining_cpu_milli
+    let qua_c = ledger.quarantined_cpu_milli
+
+    let cap_m = ledger.capacity_mem_bytes
+    let des_m = ledger.desired_mem_bytes
+    let com_m = ledger.committed_mem_bytes
+    let qua_m = ledger.quarantined_mem_bytes
+
+    return f"{{\"schema\":\"kova.arg.status.v1\",\"consumes_business_grant\":false,\"broker_epoch\":{broker_epoch},\"policy_generation\":{policy_gen},\"requested_scope\":\"{r_scope}\",\"effective_scope\":\"{e_scope}\",\"controller_state\":{ctrl_state},\"cpu_milli\":{{\"capacity\":{cap_c},\"desired\":{des_c},\"committed\":{com_c},\"measured\":{mea_c},\"draining\":{dra_c},\"quarantined\":{qua_c}}},\"memory_bytes\":{{\"capacity\":{cap_m},\"desired\":{des_m},\"committed\":{com_m},\"quarantined\":{qua_m},\"session_retained\":{session_retained_mem_bytes}}},\"queue_explain\":{{\"profile_id\":{active_profile_id},\"lease_state\":\"{l_str}\",\"reason_code\":\"{reason}\",\"missing_cpu_milli\":{missing_cpu_milli},\"missing_mem_bytes\":{missing_mem_bytes}}}}}"
+}

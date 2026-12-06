@@ -1,0 +1,77 @@
+//! KOV-749 (G02) Unit Tests: 16-Starter Single-Leader Election, Worktree-Agnostic Key,
+//! Symlink/UID/Forged-Parent Rejection & `whole-profile-admission` Capability Enforcement.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g02_broker_discovery
+
+@test("g02_16_starters_elect_single_leader_and_enforce_security_and_whole_profile_cap")
+fn g02_16_starters_elect_single_leader_and_enforce_security_and_whole_profile_cap() {
+    let k_wt1 = g02_derive_singleton_service_key(777, 1000, 1, 11111, 500)
+    let k_wt2 = g02_derive_singleton_service_key(777, 1000, 1, 99999, 501)
+    assert_eq(k_wt1, k_wt2)
+
+    // 16 concurrent independent starters -> exactly 1 leader, 15 followers!
+    let roles = g02_elect_single_broker_across_starters(16, false, true)
+    assert_eq(roles.len(), 16)
+    let mut leaders: i64 = 0
+    let mut followers: i64 = 0
+    let mut i: i64 = 0
+    while i < roles.len() {
+        let r = roles.index_get(i)
+        if r == BROKER_OK_READY { leaders = leaders + 1 }
+        if r == BROKER_WAIT_EXISTING_LEADER { followers = followers + 1 }
+        i = i + 1
+    }
+    assert_eq(leaders, 1)
+    assert_eq(followers, 15)
+    roles.destroy()
+
+    let good_sec = RuntimeEndpointSecurity {
+        expected_uid: 1000,
+        dir_owner_uid: 1000,
+        peer_uid: 1000,
+        dir_mode_group_other_bits: 0,
+        is_symlink: false,
+    }
+    let bad_symlink = RuntimeEndpointSecurity {
+        expected_uid: 1000,
+        dir_owner_uid: 1000,
+        peer_uid: 1000,
+        dir_mode_group_other_bits: 0,
+        is_symlink: true,
+    }
+
+    let valid_hello = HandshakeHello {
+        client_major: PROTO_MAJOR_V1,
+        client_minor: PROTO_MINOR_V0,
+        client_caps_mask: CAP_WHOLE_PROFILE_ADMISSION | CAP_RECOVERABLE_ENVELOPE,
+        requested_scope: SCOPE_USER_HOST,
+        host_ipc_reachable: false,
+        claimed_parent_session_id: 0,
+        verified_inherited_handle_secret: 0,
+        expected_handle_secret: 0,
+    }
+
+    assert_eq(g02_negotiate_handshake(bad_symlink, valid_hello, true, 3).verdict, BROKER_ERR_INSECURE_DIR_OR_SYMLINK)
+    assert_eq(g02_negotiate_handshake(good_sec, valid_hello, false, 3).verdict, BROKER_ERR_NOT_RECOVERED_YET)
+
+    // Container without host IPC honestly downgrades `effective_scope` to `SCOPE_CONTAINER_ISOLATED`
+    let ok_reply = g02_negotiate_handshake(good_sec, valid_hello, true, 3)
+    assert_eq(ok_reply.verdict, BROKER_OK_READY)
+    assert_eq(ok_reply.effective_scope, SCOPE_CONTAINER_ISOLATED)
+
+    // Legacy client without `CAP_WHOLE_PROFILE_ADMISSION` rejected
+    let mut legacy = valid_hello
+    legacy.client_caps_mask = CAP_RECOVERABLE_ENVELOPE
+    assert_eq(g02_negotiate_handshake(good_sec, legacy, true, 3).verdict, BROKER_ERR_MISSING_WHOLE_PROFILE_CAP)
+
+    // Forged parent env string without real handle token rejected
+    let mut forged = valid_hello
+    forged.claimed_parent_session_id = 99
+    forged.verified_inherited_handle_secret = 123
+    forged.expected_handle_secret = 456
+    assert_eq(g02_negotiate_handshake(good_sec, forged, true, 3).verdict, BROKER_ERR_FORGED_PARENT_TOKEN)
+}

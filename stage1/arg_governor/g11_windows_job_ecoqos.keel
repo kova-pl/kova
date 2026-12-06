@@ -1,0 +1,140 @@
+//! KOV-758 (G11): Windows Job Object Process-Tree Budget (`CREATE_SUSPENDED -> AssignJob -> Resume`),
+//! Nested `CpuRate` (`1..10000`, Never Writing `0`), Commit-vs-RSS Separation, Breakaway Rejection
+//! & `EcoQoS` Non-Hard-Cap Classification. 100% Pure Kovar (Zero C/C++), ARG-03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+
+pub const WIN_LAUNCH_JOB_HARD_CAP_OK: i64 = 0
+pub const WIN_LAUNCH_DRAIN_NO_SPAWN: i64 = 1
+pub const WIN_LAUNCH_ECOQOS_ADVISORY_FALLBACK: i64 = 2
+pub const WIN_ERR_BREAKAWAY_UNSEALED: i64 = 3
+pub const WIN_ERR_JOB_ASSIGN_DENIED_REQUIRED: i64 = 4
+pub const WIN_ERR_UNSUSPENDED_SPAWN_RACE: i64 = 5
+
+pub const WIN_MEM_METRIC_COMMIT_CHARGE: i64 = 1
+pub const WIN_MEM_METRIC_WORKING_SET_RSS: i64 = 2
+
+pub struct WindowsJobEnvironment {
+    pub can_assign_job_object: bool
+    pub allow_breakaway_unsealed: bool
+    pub created_suspended_before_assign: bool
+    pub host_logical_cpus: i64
+    pub parent_job_cpu_rate_10000: i64
+}
+
+pub struct WindowsJobLaunchPlan {
+    pub verdict: i64
+    pub cpu_rate_10000: i64
+    pub wrote_zero_cpu_rate: bool
+    pub job_commit_limit_bytes: i64
+    pub memory_limit_metric_kind: i64
+    pub ecoqos_enabled: bool
+    pub ecoqos_counted_as_hard_cap: bool
+    pub host_evidence_tag: String
+}
+
+// Plan Windows Job Object enforcement:
+// - Requires `created_suspended_before_assign == true` (`CREATE_SUSPENDED -> Assign -> Resume`).
+// - Under `ENFORCE_REQUIRED`, rejects unsealed breakaway (`WIN_ERR_BREAKAWAY_UNSEALED`) or missing Job permission.
+// - When `granted_cpu_milli <= 0` (draining), returns `WIN_LAUNCH_DRAIN_NO_SPAWN` and NEVER writes `0` to `CpuRate`!
+// - Distinguishes `JobMemoryLimit` (`WIN_MEM_METRIC_COMMIT_CHARGE`) from RSS working set, and never reports `EcoQoS` as a hard cap.
+pub fn g11_plan_windows_job_launch(
+    env: WindowsJobEnvironment,
+    enforcement: i64,
+    prio_class: i64,
+    granted_cpu_milli: i64,
+    granted_commit_bytes: i64,
+    running_on_real_win32_host: bool
+) -> WindowsJobLaunchPlan {
+    let ev_tag = if running_on_real_win32_host {
+        "verified_windows_host"
+    } else {
+        "contract_verified_pending_windows_runner"
+    }
+
+    if granted_cpu_milli <= 0 {
+        return WindowsJobLaunchPlan {
+            verdict: WIN_LAUNCH_DRAIN_NO_SPAWN,
+            cpu_rate_10000: 1,
+            wrote_zero_cpu_rate: false,
+            job_commit_limit_bytes: granted_commit_bytes,
+            memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+            ecoqos_enabled: false,
+            ecoqos_counted_as_hard_cap: false,
+            host_evidence_tag: ev_tag,
+        }
+    }
+
+    if !env.created_suspended_before_assign {
+        return WindowsJobLaunchPlan {
+            verdict: WIN_ERR_UNSUSPENDED_SPAWN_RACE,
+            cpu_rate_10000: 0,
+            wrote_zero_cpu_rate: false,
+            job_commit_limit_bytes: 0,
+            memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+            ecoqos_enabled: false,
+            ecoqos_counted_as_hard_cap: false,
+            host_evidence_tag: ev_tag,
+        }
+    }
+
+    if env.allow_breakaway_unsealed && enforcement == ENFORCE_REQUIRED {
+        return WindowsJobLaunchPlan {
+            verdict: WIN_ERR_BREAKAWAY_UNSEALED,
+            cpu_rate_10000: 0,
+            wrote_zero_cpu_rate: false,
+            job_commit_limit_bytes: 0,
+            memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+            ecoqos_enabled: false,
+            ecoqos_counted_as_hard_cap: false,
+            host_evidence_tag: ev_tag,
+        }
+    }
+
+    if !env.can_assign_job_object {
+        if enforcement == ENFORCE_REQUIRED {
+            return WindowsJobLaunchPlan {
+                verdict: WIN_ERR_JOB_ASSIGN_DENIED_REQUIRED,
+                cpu_rate_10000: 0,
+                wrote_zero_cpu_rate: false,
+                job_commit_limit_bytes: 0,
+                memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+                ecoqos_enabled: false,
+                ecoqos_counted_as_hard_cap: false,
+                host_evidence_tag: ev_tag,
+            }
+        }
+        return WindowsJobLaunchPlan {
+            verdict: WIN_LAUNCH_ECOQOS_ADVISORY_FALLBACK,
+            cpu_rate_10000: 0,
+            wrote_zero_cpu_rate: false,
+            job_commit_limit_bytes: granted_commit_bytes,
+            memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+            ecoqos_enabled: prio_class == PRIO_BACKGROUND_BATCH,
+            ecoqos_counted_as_hard_cap: false,
+            host_evidence_tag: ev_tag,
+        }
+    }
+
+    let host_milli = if env.host_logical_cpus > 0 { env.host_logical_cpus * 1000 } else { 1000 }
+    let mut rate = (granted_cpu_milli * 10000) / host_milli
+    if rate < 1 { rate = 1 }
+    if rate > 10000 { rate = 10000 }
+    if env.parent_job_cpu_rate_10000 > 0 && env.parent_job_cpu_rate_10000 < rate {
+        rate = env.parent_job_cpu_rate_10000
+    }
+
+    return WindowsJobLaunchPlan {
+        verdict: WIN_LAUNCH_JOB_HARD_CAP_OK,
+        cpu_rate_10000: rate,
+        wrote_zero_cpu_rate: false,
+        job_commit_limit_bytes: granted_commit_bytes,
+        memory_limit_metric_kind: WIN_MEM_METRIC_COMMIT_CHARGE,
+        ecoqos_enabled: prio_class == PRIO_BACKGROUND_BATCH,
+        ecoqos_counted_as_hard_cap: false,
+        host_evidence_tag: ev_tag,
+    }
+}

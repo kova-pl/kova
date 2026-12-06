@@ -1,0 +1,120 @@
+//! KOV-755 (G08): Test Runner Shared Root Session (Prep Compile + Link + Exec),
+//! Whole-Profile Group Co-Admission, Separated `queue_wait`/`execution_wall`/`deadline` Clocks,
+//! Internal Thread Overrun Accounting & Zero-SIGSTOP Policy. 100% Pure Kovar (Zero C/C++).
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g04_whole_profile_ledger
+import std.collections.{Vec}
+
+pub const TEST_STATUS_ADMITTED: i64 = 0
+pub const TEST_STATUS_WAITING_CO_ADMISSION: i64 = 1
+pub const TEST_STATUS_DEADLINE_EXPIRED_UNRUN: i64 = 2
+pub const TEST_STATUS_EXEC_TIMEOUT_FAILED: i64 = 3
+pub const TEST_STATUS_PASSED: i64 = 4
+pub const TEST_STATUS_ASSERTION_FAILED: i64 = 5
+
+pub struct TestClockAccounting {
+    pub queue_wait_ms: i64
+    pub execution_wall_ms: i64
+    pub cpu_time_ms: i64
+    pub per_test_exec_timeout_ms: i64
+    pub command_total_deadline_ms: i64
+}
+
+pub struct TestExecutionAudit {
+    pub status: i64
+    pub uses_sigstop_or_kill_retry: bool
+    pub overrun_debt_cpu_milli: i64
+    pub retained_fixture_mem_bytes: i64
+    pub detached_ffi_gap_count: i64
+}
+
+// Atomic co-admission of test `(cpu_milli, mem_bytes, scoped_group_lock_id)` under the shared root session:
+// NEVER grabs `group_lock_id` while waiting on CPU/memory (preventing lock-hold + CPU-wait deadlock!).
+pub fn g08_try_coadmit_test_profile(
+    ledger: SixFigureLedger,
+    held_groups: Vec[i64],
+    test_cpu_milli: i64,
+    test_mem_bytes: i64,
+    scoped_group_lock_id: i64
+) -> i64 {
+    let prof = ExecutionProfile {
+        profile_id: 800,
+        phase_kind: PHASE_TEST_EXEC,
+        cpu_milli: test_cpu_milli,
+        mem_peak_bytes: test_mem_bytes,
+        mem_delta_bytes: test_mem_bytes,
+        io_weight: 1,
+        group_lock_id: scoped_group_lock_id,
+        cooperative_safepoint: false,
+        estimated_ms: 0,
+    }
+    let dec = g04_try_admit_whole_profile(ledger, held_groups, prof)
+    if dec.outcome == LOCK_GRANTED_WHOLE_PROFILE {
+        if scoped_group_lock_id > 0 {
+            held_groups.push(scoped_group_lock_id)
+        }
+        return TEST_STATUS_ADMITTED
+    }
+    // Note: `held_groups` is NOT mutated when CPU or memory is insufficient!
+    return TEST_STATUS_WAITING_CO_ADMISSION
+}
+
+// Evaluate separated test clocks & post-run accounting:
+// - `queue_wait_ms` NEVER triggers `per_test_exec_timeout_ms`!
+// - If `command_total_deadline_ms` expires before the test ever starts (`has_started == false`),
+//   reports `TEST_STATUS_DEADLINE_EXPIRED_UNRUN` (never falsely marked PASS or assertion FAIL!).
+// - Never uses `SIGSTOP` or kill/retry (`uses_sigstop_or_kill_retry == false`).
+@no_suspend
+pub fn g08_evaluate_test_clocks_and_overrun(
+    clocks: TestClockAccounting,
+    has_started: bool,
+    assertion_ok: bool,
+    declared_cpu_milli: i64,
+    observed_tree_cpu_milli: i64,
+    live_fixture_bytes: i64,
+    detached_ffi_children: i64
+) -> TestExecutionAudit {
+    let overrun = if observed_tree_cpu_milli > declared_cpu_milli {
+        observed_tree_cpu_milli - declared_cpu_milli
+    } else {
+        0
+    }
+
+    if !has_started {
+        let st = if clocks.queue_wait_ms >= clocks.command_total_deadline_ms {
+            TEST_STATUS_DEADLINE_EXPIRED_UNRUN
+        } else {
+            TEST_STATUS_WAITING_CO_ADMISSION
+        }
+        return TestExecutionAudit {
+            status: st,
+            uses_sigstop_or_kill_retry: false,
+            overrun_debt_cpu_milli: 0,
+            retained_fixture_mem_bytes: live_fixture_bytes,
+            detached_ffi_gap_count: detached_ffi_children,
+        }
+    }
+
+    if clocks.execution_wall_ms > clocks.per_test_exec_timeout_ms {
+        return TestExecutionAudit {
+            status: TEST_STATUS_EXEC_TIMEOUT_FAILED,
+            uses_sigstop_or_kill_retry: false,
+            overrun_debt_cpu_milli: overrun,
+            retained_fixture_mem_bytes: live_fixture_bytes,
+            detached_ffi_gap_count: detached_ffi_children,
+        }
+    }
+
+    let final_st = if assertion_ok { TEST_STATUS_PASSED } else { TEST_STATUS_ASSERTION_FAILED }
+    return TestExecutionAudit {
+        status: final_st,
+        uses_sigstop_or_kill_retry: false,
+        overrun_debt_cpu_milli: overrun,
+        retained_fixture_mem_bytes: live_fixture_bytes,
+        detached_ffi_gap_count: detached_ffi_children,
+    }
+}
