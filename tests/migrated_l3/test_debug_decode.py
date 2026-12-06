@@ -72,6 +72,9 @@ V2_FRAMES = 3960
 V2_MAX_FRAMES = 32
 V2_MODULE_BASE = 4728
 FATAL_SUMMARY = 4736
+RELEASE_SIDECAR_REQUIRED = unittest.skipIf(
+    os.name == "nt", "release line-table sidecars require Mach-O or ELF"
+)
 
 NESTED_KIR = '''KIR 2
 PACKAGE "app"
@@ -264,7 +267,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.need_probe()
         kir = self.work / f"{label}.kir"
         kir.write_text(text, encoding="utf-8")
-        exe = self.work / label
+        exe = self.work / (label + self.compiler.suffix)
         obj = self.work / f"{label}.o"
         environment = dict(os.environ if env is None else env)
         environment["KEEL_BACKEND_RSP"] = str(self.backend_rsp)
@@ -311,6 +314,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(json.loads(text)["reason"], "packet_unreadable")
         self.assertEqual(self.missing(json.loads(text)), ["packet_unreadable"])
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_metadata(self):
         # test_debug_decode.cpp:184-217 plus main:409-417 object parity.
         first, first_obj = self.link(
@@ -347,6 +351,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_sidecar(self):
         # test_debug_decode.cpp:252-273.
         self.need_dwarf()
@@ -373,6 +378,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertNotIn("DW_TAG", self.dwarfdump_debug(exe))
         self.assertIn("DW_TAG", self.dwarfdump_debug(debug))
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_external_source_paths(self):
         # test_debug_decode.cpp:156-181. path_virtualizer itself is blocker 1.
         first, first_obj = self.link(self.kir("../dep-a/src/../util.keel", "../dep-b/util.keel"), "external-a")
@@ -385,6 +391,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         second, second_obj = self.link(self.kir("../dep-a/util.keel", "../dep-b/util.keel"), "external-b")
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_symbolization(self):
         # test_debug_decode.cpp:275-372.
         exe, _ = self.link(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), "symbols")
@@ -482,6 +489,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(partial["frames"][0]["inline_chain"], [])
         self.assertEqual(text, self.decode(mismatch_path, self.work))
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_c_bridge(self):
         # test_debug_decode.cpp:374-381 (C ABI at -O2).
         self.need_probe()

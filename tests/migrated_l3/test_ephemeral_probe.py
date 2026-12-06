@@ -502,7 +502,8 @@ class EphemeralProbeMigration(unittest.TestCase):
                               "at rfc6_p1_sensitive_anchors::observe when count > 10 "
                               "capture {count} max_hits=1", self.work, self.env)
         self.assertEqual(hit_values(result), [[42]])
-        self.assertEqual(result["process"], {"exit_code": 0, "output": "observed\n"})
+        self.assertEqual(result["process"]["exit_code"], 0)
+        self.assertEqual(result["process"]["output"].replace("\r\n", "\n"), "observed\n")
         denied = probe_result("run", file,
                               "at rfc6_p1_sensitive_anchors::observe capture {credential}",
                               self.work, self.env, expect=1)

@@ -339,7 +339,7 @@ class CguCodegenTests(unittest.TestCase):
             self.assertIn(diagnostic, result.stderr.decode(), transcript(result))
         else:
             self.verify_llvm(result.stdout)
-        return result.stdout.decode()
+        return result.stdout.decode().replace("\r\n", "\n")
 
     def verify_llvm(self, llvm):
         path = self.work / "emitted.ll"
@@ -349,7 +349,7 @@ class CguCodegenTests(unittest.TestCase):
     def source_llvm(self, path):
         result = self.command(self.compiler, "check", path, "--emit-llvm", "--opt=0")
         self.verify_llvm(result.stdout)
-        return result.stdout.decode()
+        return result.stdout.decode().replace("\r\n", "\n")
 
     def build(self, kir, name, *, mode="native", extra="", cgu_count=None, status=0):
         path = self.write("link.kir", kir)
@@ -362,7 +362,7 @@ class CguCodegenTests(unittest.TestCase):
 
     def run_binary(self, output):
         result = self.command(output, combined=True)
-        return result.returncode, result.stdout
+        return result.returncode, result.stdout.replace(b"\r\n", b"\n")
 
     def all_misses(self, stats, minimum):
         self.assertGreaterEqual(stats["cgu_total"], minimum, stats)

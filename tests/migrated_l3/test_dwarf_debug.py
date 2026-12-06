@@ -74,7 +74,7 @@ def emit_verified_ir(compiler, entry, work, env, llvm_opt, name, opt_level, loca
         ir_path.write_bytes(result.stdout)
         verified = run([llvm_opt, "-passes=verify", "-disable-output", ir_path], work, env)
         assert not verified.stderr, (name, verified.stderr)
-    return result.stdout.decode(), kir_path.read_text(encoding="utf-8")
+    return result.stdout.decode().replace("\r\n", "\n"), kir_path.read_text(encoding="utf-8")
 
 
 def test_llvm_metadata(compiler, entry, work, env, llvm_opt):
@@ -141,7 +141,7 @@ def build(compiler, entry, executable, work, env, *options):
 
 def check_output(executable, work, env):
     output = run([executable], work, env, merge_output=True).stdout
-    assert output == b"41\n19\n", (executable, output)
+    assert output.replace(b"\r\n", b"\n") == b"41\n19\n", (executable, output)
 
 
 def debug_map_objects(executable, work, env):
