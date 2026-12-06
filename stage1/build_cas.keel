@@ -426,9 +426,10 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
                 // Re-rendering also upgrades v1/v2 and normalizes usage.
                 let action = build_cache_render_native(record.digest, builtin.lossy_to[u64](bytes.len()), record.bmeta, record.bmeta_size, record.used)
                 let early_record = build_cache_render_early(key, upstreams)
-                if early_record.len == 0 || early_record.len > 1048576 { bytes.destroy(); return Err("early record exceeds cache limit") }
+                if early_record.len == 0 { bytes.destroy(); return Err("early record exceeds cache limit") }
                 build_publish_record(cache, "ac", key, action) catch |error| { bytes.destroy(); return Err(error) }
-                build_publish_record(cache, "early", early_key, early_record) catch |error| { bytes.destroy(); return Err(error) }
+                // An unreadable early index must not prevent exact promotion.
+                if early_record.len <= 1048576 { build_publish_record(cache, "early", early_key, early_record) catch |error| { bytes.destroy(); return Err(error) } }
             }
             return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: cutoff }))
         },
@@ -451,10 +452,11 @@ pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec
     // not create an entry that only the writer would consider a hit.
     let checked = build_cache_parse_action(record) catch |error| { output.bytes.destroy(); return Err(error) }; build_cache_usage_destroy(checked.used)
     let early_record = build_cache_render_early(key, upstreams)
-    if early_record.len == 0 || early_record.len > 1048576 { output.bytes.destroy(); return Err("early record exceeds cache limit") }
+    if early_record.len == 0 { output.bytes.destroy(); return Err("early record exceeds cache limit") }
     build_cas_put(cache, output.bytes) catch |error| { output.bytes.destroy(); return Err(error) }
     build_publish_record(cache, "ac", key, record) catch |error| { output.bytes.destroy(); return Err(error) }
-    if !upstreams.is_empty() { build_publish_record(cache, "early", early, early_record) catch |error| { output.bytes.destroy(); return Err(error) } }
+    // Oversized dependency metadata only disables the optional early index.
+    if !upstreams.is_empty() && early_record.len <= 1048576 { build_publish_record(cache, "early", early, early_record) catch |error| { output.bytes.destroy(); return Err(error) } }
     return Ok(BuildCachedOutput { bytes: output.bytes, digest: digest, hit: false, cutoff: 0 })
 }
 fn build_record_cutoff_exact(record: String, upstreams: Vec[BuildBmeta]) -> bool {
