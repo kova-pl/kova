@@ -3,25 +3,38 @@
 Installs the Windows x64 Keel release.
 .DESCRIPTION
 Use -Version with vX.Y.Z, vX.Y.Z-preview.N, or rolling. The default is v0.2.0.
-KEEL_VERSION, KEEL_REPO, KEEL_PREFIX and KEEL_ASSET_DIR set defaults.
-Set KEEL_REPO to the public distribution repository (owner/repo).
+KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
+The corresponding KEEL_* variables are fallbacks.
+Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
 #>
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()]
-    [string]$Version = $(if ($env:KEEL_VERSION) { $env:KEEL_VERSION } else { 'v0.2.0' }),
+    [string]$Version,
 
     [ValidateNotNullOrEmpty()]
-    [string]$Prefix = $(if ($env:KEEL_PREFIX) { $env:KEEL_PREFIX } else { Join-Path $HOME '.local' }),
+    [string]$Prefix,
 
     [ValidateNotNullOrEmpty()]
-    [string]$AssetDir = $env:KEEL_ASSET_DIR
+    [string]$AssetDir
 )
 
 $ErrorActionPreference = 'Stop'
-$repo = if ($env:KEEL_REPO) { $env:KEEL_REPO } else { 'jihuayu/keel' }
+
+function Get-InstallDefault([string]$Name, [string]$Default) {
+    foreach ($namespace in @('KOVA', 'KEEL')) {
+        $value = [Environment]::GetEnvironmentVariable("${namespace}_$Name")
+        if ($value) { return $value }
+    }
+    return $Default
+}
+
+if (-not $Version) { $Version = Get-InstallDefault 'VERSION' 'v0.2.0' }
+if (-not $Prefix) { $Prefix = Get-InstallDefault 'PREFIX' (Join-Path $HOME '.local') }
+if (-not $AssetDir) { $AssetDir = Get-InstallDefault 'ASSET_DIR' }
+$repo = Get-InstallDefault 'REPO' 'jihuayu/keel'
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
 $previewPattern = "\A$tagPattern-preview\.[1-9][0-9]*\z"
@@ -36,10 +49,11 @@ if (-not $AssetDir) {
     if ($repo -cnotmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or $repo -match '/\.{1,2}$') {
         throw "Invalid repository '$repo' (expected owner/repo)."
     }
-    if ($env:OS -ne 'Windows_NT' -or
-        [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-        throw 'Remote installations require Windows x64.'
-    }
+}
+$isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if (($isWindowsHost -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') -or
+    (-not $isWindowsHost -and -not $AssetDir)) {
+    throw 'This installer requires Windows x64. Local Windows archives can also be staged from other platforms.'
 }
 
 function Read-ReleaseJson([string]$Path) {
@@ -78,6 +92,20 @@ function Receive-Asset([string]$Name) {
         Copy-Item -LiteralPath (Join-Path $AssetDir $Name) -Destination $destination
     } else {
         Invoke-WebRequest -Uri "$base/$Name" -UseBasicParsing -OutFile $destination
+    }
+}
+
+function Copy-InstallEntries([string]$Source, [string]$Destination) {
+    foreach ($entry in Get-ChildItem -LiteralPath $Source -Force) {
+        $target = Join-Path $Destination $entry.Name
+        $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        if ($entry.PSIsContainer -and -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $existing.PSIsContainer -and -not ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Copy-InstallEntries $entry.FullName $target
+        } else {
+            if ($existing) { Remove-Item -LiteralPath $target -Recurse -Force }
+            Copy-Item -LiteralPath $entry.FullName -Destination $target -Recurse -Force
+        }
     }
 }
 
@@ -176,7 +204,8 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     $package = Join-Path $unpacked $name
     foreach ($required in @('bin/keelc.exe', 'lib/libkeel_rt.a')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $package $required) -PathType Leaf)) {
+        $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue
+        if (-not $entry -or $entry.PSIsContainer -or $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Archive is missing $required."
         }
     }
@@ -184,23 +213,76 @@ try {
         throw 'Archive is missing std/.'
     }
 
-    foreach ($directory in @('bin', 'lib', 'include')) {
-        $source = Join-Path $package $directory
-        if (-not (Test-Path -LiteralPath $source -PathType Container)) { continue }
-        $destination = Join-Path $Prefix $directory
-        New-Item -ItemType Directory -Path $destination -Force | Out-Null
-        foreach ($entry in Get-ChildItem -LiteralPath $source -Force) {
-            Copy-Item -LiteralPath $entry.FullName -Destination $destination -Recurse -Force
+    $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
+    [IO.Directory]::CreateDirectory($Prefix) | Out-Null
+    $lock = Join-Path $Prefix '.keel-install.lock'
+    New-Item -ItemType Directory -Path $lock | Out-Null
+    $attempted = [System.Collections.Generic.Stack[string]]::new()
+    $committed = $false
+    try {
+        $new = Join-Path $lock 'new'
+        $old = Join-Path $lock 'old'
+        [IO.Directory]::CreateDirectory($new) | Out-Null
+        [IO.Directory]::CreateDirectory($old) | Out-Null
+        $directories = @('bin', 'lib', 'include', 'std', 'x')
+        foreach ($directory in $directories) {
+            $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue
+            if (-not $source.PSIsContainer) { continue }
+            if ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Archive contains a link in place of $directory/."
+            }
+            $staged = Join-Path $new $directory
+            $destination = Get-Item -LiteralPath (Join-Path $Prefix $directory) -Force -ErrorAction SilentlyContinue
+            if ($destination -and $directory -in @('bin', 'lib', 'include')) {
+                if (-not $destination.PSIsContainer -or $destination.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Expected a directory at $($destination.FullName)."
+                }
+                Copy-Item -LiteralPath $destination.FullName -Destination $staged -Recurse -Force
+                Copy-InstallEntries $source.FullName $staged
+            } else {
+                Copy-Item -LiteralPath $source.FullName -Destination $staged -Recurse -Force
+            }
         }
+
+        foreach ($directory in $directories) {
+            $staged = Join-Path $new $directory
+            if (-not (Test-Path -LiteralPath $staged -PathType Container)) { continue }
+            $destination = Join-Path $Prefix $directory
+            $attempted.Push($directory)
+            if (Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue) {
+                Move-Item -LiteralPath $destination -Destination (Join-Path $old $directory)
+            }
+            Move-Item -LiteralPath $staged -Destination $destination
+        }
+        $committed = $true
     }
-    foreach ($directory in @('std', 'x')) {
-        $source = Join-Path $package $directory
-        if (-not (Test-Path -LiteralPath $source -PathType Container)) { continue }
-        $destination = Join-Path $Prefix $directory
-        if (Test-Path -LiteralPath $destination) {
-            Remove-Item -LiteralPath $destination -Recurse -Force
+    finally {
+        $keepRecovery = $false
+        if (-not $committed) {
+            foreach ($directory in $attempted) {
+                $destination = Join-Path $Prefix $directory
+                $backup = Join-Path $old $directory
+                $staged = Join-Path $new $directory
+                try {
+                    # A missing staged entry means its rename to the prefix succeeded.
+                    if (-not (Test-Path -LiteralPath $staged)) {
+                        Move-Item -LiteralPath $destination -Destination $staged
+                    }
+                    if (Get-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue) {
+                        Move-Item -LiteralPath $backup -Destination $destination
+                    }
+                }
+                catch {
+                    $keepRecovery = $true
+                    Write-Warning "Could not restore '$destination': $_"
+                }
+            }
         }
-        Copy-Item -LiteralPath $source -Destination $destination -Recurse
+        if ($keepRecovery) {
+            Write-Warning "Installation rollback incomplete; recovery files are in '$lock'."
+        } else {
+            Remove-Item -LiteralPath $lock -Recurse -Force
+        }
     }
 
     $bin = (Resolve-Path -LiteralPath (Join-Path $Prefix 'bin')).ProviderPath

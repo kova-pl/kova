@@ -1,17 +1,18 @@
 #!/bin/sh
-# Install the published Keel compiler for macOS arm64 or Linux x86_64.
+# Install the published compiler for macOS arm64 or Linux x86_64/arm64.
 set -eu
 
-repo=${KEEL_REPO:-jihuayu/keel}
-version=${KEEL_VERSION:-v0.2.0}
-prefix=${KEEL_PREFIX:-"$HOME/.local"}
-asset_dir=${KEEL_ASSET_DIR:-}
+repo=${KOVA_REPO:-${KEEL_REPO:-jihuayu/keel}}
+version=${KOVA_VERSION:-${KEEL_VERSION:-v0.2.0}}
+prefix=${KOVA_PREFIX:-${KEEL_PREFIX:-"$HOME/.local"}}
+asset_dir=${KOVA_ASSET_DIR:-${KEEL_ASSET_DIR:-}}
 
 usage() {
     cat <<EOF
 Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|rolling>] [--prefix <dir>] [--asset-dir <dir>]
-KEEL_VERSION, KEEL_REPO, KEEL_PREFIX and KEEL_ASSET_DIR set defaults.
-Set KEEL_REPO to the public distribution repository (owner/repo).
+KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
+The corresponding KEEL_* variables are fallbacks.
+Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
 Reading the preview index or a release manifest requires Python 3.
@@ -75,29 +76,57 @@ fi
 
 os=$(uname -s)
 arch=$(uname -m)
-case "$os" in
-    Darwin)
-        [ "$arch" = arm64 ] || {
-            echo "error: macOS release packages support arm64 only (found $arch)" >&2
-            exit 1
-        }
-        platform=macos-arm64
-        ;;
-    Linux)
-        [ "$arch" = x86_64 ] || [ "$arch" = amd64 ] || {
-            echo "error: Linux release packages support x86_64 only (found $arch)" >&2
-            exit 1
-        }
-        platform=linux-x86_64
-        ;;
-    *)
-        echo "error: unsupported operating system '$os'" >&2
-        exit 1
-        ;;
+case "$os:$arch" in
+    Darwin:arm64|Darwin:aarch64) platform=macos-arm64 ;;
+    Linux:x86_64|Linux:amd64) platform=linux-x86_64 ;;
+    Linux:arm64|Linux:aarch64) platform=linux-arm64 ;;
+    *) fail "unsupported platform '$os $arch' (use install.ps1 on Windows x64)" ;;
 esac
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
+transaction=
+attempted=
+committed=false
+
+entry_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+rollback_install() {
+    rollback_status=0
+    for directory in $attempted; do
+        destination="$prefix/$directory"
+        backup="$transaction/old/$directory"
+        staged="$transaction/new/$directory"
+        # A missing staged entry means its rename to the prefix succeeded.
+        if ! entry_exists "$staged" && ! mv -- "$destination" "$staged"; then
+            rollback_status=1
+            continue
+        fi
+        if entry_exists "$backup" && ! mv -- "$backup" "$destination"; then
+            rollback_status=1
+        fi
+    done
+    return "$rollback_status"
+}
+
+cleanup() {
+    status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$transaction" ]; then
+        if [ "$committed" = true ] || rollback_install; then
+            rm -rf -- "$transaction" || status=1
+        else
+            echo "error: installation rollback incomplete; recovery files are in $transaction" >&2
+            status=1
+        fi
+    fi
+    rm -rf -- "$tmp" || status=1
+    exit "$status"
+}
+
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 fetch() {
@@ -219,30 +248,63 @@ actual=${actual%% *}
 mkdir "$tmp/unpacked"
 tar -xzf "$tmp/$archive" -C "$tmp/unpacked"
 package="$tmp/unpacked/$name"
-[ -f "$package/bin/keelc" ] && [ -x "$package/bin/keelc" ] ||
+[ -f "$package/bin/keelc" ] && [ ! -L "$package/bin/keelc" ] && [ -x "$package/bin/keelc" ] ||
     fail "archive does not contain executable bin/keelc"
-[ -f "$package/lib/libkeel_rt.a" ] || fail "archive does not contain lib/libkeel_rt.a"
+[ -f "$package/lib/libkeel_rt.a" ] && [ ! -L "$package/lib/libkeel_rt.a" ] ||
+    fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
 
-install -d -- "$prefix/bin" "$prefix/lib"
-for binary in "$package"/bin/*; do
-    [ -f "$binary" ] || continue
-    install -m 755 -- "$binary" "$prefix/bin/"
+# Merge shared trees without following symlinks already present in the prefix.
+merge_directory() (
+    for source in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        entry_exists "$source" || continue
+        destination=$2/${source##*/}
+        if [ -d "$source" ] && [ ! -L "$source" ] &&
+           [ -d "$destination" ] && [ ! -L "$destination" ]; then
+            merge_directory "$source" "$destination" || exit 1
+        else
+            rm -rf -- "$destination" && cp -RP -- "$source" "$destination" || exit 1
+        fi
+    done
+)
+
+mkdir -p -- "$prefix"
+lock="$prefix/.keel-install.lock"
+mkdir -- "$lock" || fail "cannot start installation; check $lock"
+transaction=$lock
+mkdir -- "$transaction/new" "$transaction/old"
+
+for directory in bin lib include std x; do
+    source="$package/$directory"
+    [ -d "$source" ] || continue
+    [ ! -L "$source" ] || fail "archive contains a symlink in place of $directory/"
+    destination="$prefix/$directory"
+    staged="$transaction/new/$directory"
+    case "$directory" in
+        bin|lib|include)
+            if entry_exists "$destination"; then
+                [ -d "$destination" ] && [ ! -L "$destination" ] ||
+                    fail "expected a directory at $destination"
+                cp -RP -- "$destination" "$staged"
+                merge_directory "$source" "$staged"
+                continue
+            fi
+            ;;
+    esac
+    cp -RP -- "$source" "$staged"
 done
-for library in "$package"/lib/*; do
-    [ -e "$library" ] || continue
-    cp -R -- "$library" "$prefix/lib/"
+
+for directory in bin lib include std x; do
+    staged="$transaction/new/$directory"
+    [ -d "$staged" ] || continue
+    destination="$prefix/$directory"
+    attempted="$directory $attempted"
+    if entry_exists "$destination"; then
+        mv -- "$destination" "$transaction/old/$directory"
+    fi
+    mv -- "$staged" "$destination"
 done
-if [ -d "$package/include" ]; then
-    install -d -- "$prefix/include"
-    cp -R -- "$package/include/." "$prefix/include/"
-fi
-for packages in std x; do
-    [ -d "$package/$packages" ] || continue
-    rm -rf -- "$prefix/$packages"
-    cp -R -- "$package/$packages" "$prefix/$packages"
-    echo "Installed $packages/ into $prefix"
-done
+committed=true
 
 echo "Installed keelc ${version#v} into $prefix/bin/keelc"
 echo "Installed lib/ into $prefix"
