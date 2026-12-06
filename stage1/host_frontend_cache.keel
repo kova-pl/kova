@@ -10,6 +10,9 @@ import std.fmt.{Buf}
 import runtime_abi
 import std.text.{contains, ends_with, find_byte_offset, replace_all, split_vec, starts_with}
 
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
+
 // The project driver owns overlays and loaded-source bookkeeping. overlays
 // returns an owned vector, and paths must use the loader's absolute spelling.
 pub struct HostFrontendOverlay { pub path: String, pub text: String, }
@@ -220,19 +223,36 @@ fn hfc_file_digest(path: String) -> Result[String, String] {
 }
 
 fn hfc_compiler_digest() -> Result[String, String] {
-    let bytes = try hfc_read_bytes(hfc_canonical(unsafe { keel_rt_host_executable() }), 268435456)
+    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
+    let size = unsafe { keel_rt_host_file_size(path) }
+    if size <= 0 { return Err("cannot fingerprint compiler") }
+    let stamp = unsafe { keel_rt_host_file_stamp(path) }
+    let fs = try BuildCacheFs.open(hfc_dirname(path))
+    defer fs.destroy()
+    let name = hfc_basename(path)
+    let name_size = builtin.lossy_to[usize](name.len)
+    let chunk_size = 4194304
+    let bytes = Bytes.with_capacity(chunk_size) catch { return Err("cannot allocate compiler fingerprint buffer") }
     defer bytes.destroy()
-    if bytes.len() == 0 { return Err("cannot fingerprint compiler") }
+    let count_bytes = Bytes.with_capacity(sizeof[usize]()) catch { return Err("cannot allocate compiler fingerprint count") }
+    defer count_bytes.destroy()
+    let count = unsafe { builtin.ptr_cast[*mut usize](count_bytes.as_mut_ptr()) }
     let mut material = Buf.new()
     defer material.close()
-    material.append(f"keel.compiler.v1\n{bytes.len()}\n")
+    material.append(f"keel.compiler.v1\n{size}\n")
     let mut start = 0
-    while start < bytes.len() {
-        let end = if bytes.len() - start > 4194304 { start + 4194304 } else { bytes.len() }
-        let part = bytes.slice(start, end) catch { return Err("cannot read compiler fingerprint chunk") }
-        material.append(hfc_binary_digest(part))
-        part.destroy()
-        start = end
+    while start < size {
+        let width = if size - start > chunk_size { chunk_size } else { size - start }
+        let length = builtin.lossy_to[usize](width)
+        let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, name_size,
+            builtin.lossy_to[u64](start), bytes.as_mut_ptr(), length, count) }
+        if status != 0 || unsafe { *count } != length { return Err("cannot read compiler fingerprint chunk") }
+        bytes.set_len(width)
+        material.append(hfc_binary_digest(bytes))
+        start += width
+    }
+    if unsafe { keel_rt_host_file_size(path) } != size || unsafe { keel_rt_host_file_stamp(path) } != stamp {
+        return Err("compiler changed while fingerprinting")
     }
     return Ok(host_frontend_digest(material.finish()))
 }
