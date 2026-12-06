@@ -1,0 +1,392 @@
+//! Conformance suite for KOV-632 (`rt.mem` pure-Kovar Arena, non-recursive Frozen island DAG,
+//! and out-of-GC `FrozenVersionSlot` / `FrozenLease` lifecycle):
+//! 1. Chunked Bump Arena alignment, logical quota vs committed separation, failure atomicity
+//!    (zero false rollback claims), and page-aligned L0 `MADV_DONTNEED` cold span computation.
+//! 2. `TempRo` borrow + child cleanup quiescence blocker (including partial-move / corruption poison),
+//!    diamond Frozen island DAG deduplicated physical byte accounting, and iterative worklist release.
+//! 3. Full Memory Strategy Doc 02 primary & negative traces:
+//!    - Task A acquires `v1` and suspends -> `v2` admitted & published -> Task B acquires `v2`
+//!      while Task A still reads `v1` -> Task A canceled (`cleanup_pins` keeps `v1` alive) ->
+//!      final cleanup release reclaims `v1`, OR `v2.import(v1)` / external retain preserves `v1`
+//!      with exact `RetentionReason`.
+//!    - Negative cases: concurrent second writer (`WriterBusy`), `close` between `admit` and `publish`,
+//!      handle `close` before last reader lease (`SlotControlRecord` preserved until lease drains),
+//!      double lease release, stale epoch rejection, and oversized candidate budget backpressure.
+
+package tests.conformance.rt_mem_arena_frozen_slot
+
+import rt.mem.arena.{
+    ArenaAllocStatus, arena_status_code, compute_cold_reclaim_span, init_arena_chunk,
+    init_arena_state, record_cold_reclaim_applied, reset_arena_cursor_keep_backing,
+    seal_arena_for_freeze, try_arena_alloc,
+}
+import rt.mem.frozen_slot.{
+    RetentionReason, SlotOpStatus, can_free_slot_control_record, explain_version_entry_retention,
+    init_frozen_version_slot, retention_reason_code, slot_acquire_lease, slot_admit_candidate,
+    slot_bind_lease_to_cleanup_drain, slot_close_handle, slot_publish_candidate,
+    slot_release_external_retain, slot_release_lease, slot_status_code,
+    try_free_slot_control_record,
+}
+import rt.mem.island.{
+    IslandCluster4, IslandMode, complete_temp_ro_borrow_and_cleanup,
+    compute_deduped_retained_bytes_4, drain_island_release_worklist_4, enter_temp_ro_borrow,
+    freeze_island_immutable, init_arena_island, island_mode_code,
+    mark_island_partial_move_or_corrupt, release_frozen_island_external,
+    retain_frozen_island_external, try_restore_parent_write_access,
+}
+import rt.mem.{
+    mem_arena_alloc_and_account, mem_island_reclaimable, mem_island_write_restorable,
+    mem_slot_resident_bytes,
+}
+import rt.obs.ledger.{init_owner_ledger}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_arena_quota_atomicity_and_cold_reclaim() -> bool {
+    let page_sz: usize = 4096 as usize
+    let chunk = init_arena_chunk(0x100000 as usize, 16384 as usize, 1 as u64, true)
+    let st0 = init_arena_state(10 as u64, 1 as u64, 9000 as u64, page_sz, chunk)
+
+    // Bad non-power-of-two alignment rejected without mutating cursor or requested_bytes.
+    let bad_align = try_arena_alloc(st0, 64 as usize, 24 as usize)
+    if bad_align.status_code != arena_status_code(ArenaAllocStatus.ZeroSizeOrBadAlign) ||
+    bad_align.next_state.active_chunk.cursor_offset != (0 as usize) ||
+    bad_align.next_state.requested_bytes != (0 as u64) {
+        return false
+    }
+    let unaligned = init_arena_chunk(0x100008, 16384, 1, true)
+    let aligned_alloc = try_arena_alloc(init_arena_state(10, 1, 9000, page_sz, unaligned), 32, 16)
+    if aligned_alloc.alloc_addr != 0x100010 || aligned_alloc.aligned_padding_bytes != 8 {
+        return false
+    }
+
+    // Allocate 5000B (16B aligned) -> touches 2 pages (high_water = 5000).
+    let a1 = try_arena_alloc(st0, 5000 as usize, 16 as usize)
+    if a1.status_code != arena_status_code(ArenaAllocStatus.Ok) ||
+    a1.alloc_addr != (0x100000 as usize) ||
+    a1.next_state.active_chunk.cursor_offset != (5000 as usize) {
+        return false
+    }
+
+    // Quota overflow (5008 + 4096 = 9104 > logical_quota 9000): cursor stays at 5000 (failure atomicity).
+    let over_quota = try_arena_alloc(a1.next_state, 4096 as usize, 16 as usize)
+    if over_quota.status_code != arena_status_code(ArenaAllocStatus.QuotaExceeded) ||
+    over_quota.next_state.active_chunk.cursor_offset != (5000 as usize) ||
+    over_quota.next_state.requested_bytes != (5000 as u64) {
+        return false
+    }
+
+    // Reset cursor while retaining high_water = 5000 -> cold reclaim span covers 2 full pages (8192B).
+    let reset_st = reset_arena_cursor_keep_backing(over_quota.next_state)
+    let span = compute_cold_reclaim_span(reset_st.active_chunk, page_sz)
+    if !span.eligible ||
+    span.reclaim_addr != (0x100000 as usize) ||
+    span.reclaim_len_bytes != (8192 as usize) {
+        return false
+    }
+
+    let reclaimed_st = record_cold_reclaim_applied(reset_st, span.reclaim_len_bytes)
+    if reclaimed_st.reclaimed_cold_bytes != (8192 as u64) ||
+    reclaimed_st.active_chunk.high_water_offset != (0 as usize) {
+        return false
+    }
+
+    // Sealed arena rejects further bump allocations.
+    let sealed = seal_arena_for_freeze(reclaimed_st)
+    let after_seal = try_arena_alloc(sealed, 32 as usize, 8 as usize)
+    if after_seal.status_code != arena_status_code(ArenaAllocStatus.ArenaSealed) {
+        return false
+    }
+
+    // Bridge to `rt.obs.ledger` advances integral and records requested bytes.
+    let ledger0 = init_owner_ledger(10 as u64, 1 as u64, 10 as u64, 100 as u64)
+    let ledger1 = mem_arena_alloc_and_account(st0, ledger0, 256 as usize, 16 as usize, 200 as u64)
+    return ledger1.requested_bytes == (256 as u64) && ledger1.last_accounted_ns == (200 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_island_quiescence_and_deduped_dag_release() -> bool {
+    // 1. TempRo + child cleanup debt blocks write-access restore until cleanup drains.
+    let parent0 = init_arena_island(100 as u64, 1 as u64, 4096 as u64)
+    let borrowed = enter_temp_ro_borrow(parent0, 2 as u32)
+    if mem_island_write_restorable(borrowed) {
+        return false
+    }
+    let half_drained = complete_temp_ro_borrow_and_cleanup(borrowed, 1 as u32)
+    if mem_island_write_restorable(half_drained) {
+        return false
+    }
+    let fully_drained = complete_temp_ro_borrow_and_cleanup(half_drained, 1 as u32)
+    if !mem_island_write_restorable(fully_drained) {
+        return false
+    }
+    let restored = try_restore_parent_write_access(fully_drained)
+    if restored.mode_code != island_mode_code(IslandMode.ArenaMutable) {
+        return false
+    }
+
+    // Partial-move / poison blocks write restoration even after borrow & cleanup counts hit zero.
+    let poisoned = mark_island_partial_move_or_corrupt(fully_drained)
+    if mem_island_write_restorable(poisoned) {
+        return false
+    }
+
+    // 2. Diamond DAG: n0 (1000B) -> {n1 (2000B), n2 (3000B)} -> shared leaf n3 (4000B).
+    // Deduplicated total MUST be 1000 + 2000 + 3000 + 4000 = 10000B (never 14000B!).
+    let empty = init_arena_island(0 as u64, 0 as u64, 0 as u64)
+    let mut leaf = freeze_island_immutable(
+        init_arena_island(4 as u64, 1 as u64, 4000 as u64),
+        empty,
+        false,
+        empty,
+        false,
+    )
+    // Shared leaf imported by both n1 and n2 -> internal_ref_count = 2, plus 1 external retain initially.
+    leaf.internal_ref_count = 2 as u32
+    leaf = retain_frozen_island_external(leaf)
+
+    let left = freeze_island_immutable(
+        init_arena_island(2 as u64, 1 as u64, 2000 as u64),
+        leaf,
+        true,
+        empty,
+        false,
+    )
+    let right = freeze_island_immutable(
+        init_arena_island(3 as u64, 1 as u64, 3000 as u64),
+        leaf,
+        true,
+        empty,
+        false,
+    )
+    let root = freeze_island_immutable(
+        init_arena_island(1 as u64, 1 as u64, 1000 as u64),
+        left,
+        true,
+        right,
+        true,
+    )
+
+    let cluster = IslandCluster4 { n0: root, n1: left, n2: right, n3: leaf }
+    if compute_deduped_retained_bytes_4(cluster, 0 as usize) != (10000 as u64) {
+        return false
+    }
+
+    // Release root via iterative worklist: n0, n1, n2 reclaim (6000B), while n3 stays alive
+    // because of its active external retain!
+    let rel1 = drain_island_release_worklist_4(cluster, 0 as usize)
+    if rel1.reclaimed_count != (3 as u32) || rel1.reclaimed_bytes != (6000 as u64) {
+        return false
+    }
+    if mem_island_reclaimable(rel1.cluster.n3) {
+        return false
+    }
+
+    // Drop final external retain on n3 -> iterative sweep reclaims the remaining 4000B leaf.
+    let mut cluster2 = rel1.cluster
+    cluster2.n3 = release_frozen_island_external(cluster2.n3)
+    let rel2 = drain_island_release_worklist_4(cluster2, 3 as usize)
+    return rel2.reclaimed_count == (1 as u32) && rel2.reclaimed_bytes == (4000 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_frozen_slot_primary_and_negative_traces() -> bool {
+    let slot0 = init_frozen_version_slot(77 as u64, 1 as u64, 10000 as u64)
+
+    // Empty slot rejects acquire cleanly.
+    let empty_acq = slot_acquire_lease(slot0, 77 as u64, 1 as u64)
+    if empty_acq.status_code != slot_status_code(SlotOpStatus.EmptySlot) {
+        return false
+    }
+
+    // Publish v1 (4000B).
+    let adm1 = slot_admit_candidate(slot0, 4000 as u64, false)
+    if adm1.status_code != slot_status_code(SlotOpStatus.Ok) {
+        return false
+    }
+    // Negative: concurrent second writer rejected while adm1 is in flight.
+    let adm_busy = slot_admit_candidate(adm1.slot, 1000 as u64, false)
+    if adm_busy.status_code != slot_status_code(SlotOpStatus.WriterBusy) {
+        return false
+    }
+    let pub1 = slot_publish_candidate(
+        adm1.slot,
+        adm1.ticket,
+        1 as u64,
+        501 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    if pub1.status_code != slot_status_code(SlotOpStatus.Ok) {
+        return false
+    }
+
+    // Task A acquires v1 and suspends.
+    let acq_a = slot_acquire_lease(pub1.slot, 77 as u64, 1 as u64)
+    if acq_a.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    acq_a.lease.version_id != (1 as u64) {
+        return false
+    }
+
+    // Negative: oversized candidate (7000B + 4000B > 10000B budget) rejected by backpressure
+    // without disturbing Task A's lease on v1.
+    let adm_over = slot_admit_candidate(acq_a.slot, 7000 as u64, false)
+    if adm_over.status_code != slot_status_code(SlotOpStatus.BudgetBackpressure) {
+        return false
+    }
+
+    // Admit & publish v2 (5000B, independent of v1 -> resident = 4000 + 5000 = 9000 <= 10000).
+    let adm2 = slot_admit_candidate(acq_a.slot, 5000 as u64, false)
+    if adm2.status_code != slot_status_code(SlotOpStatus.Ok) {
+        return false
+    }
+    let pub2 = slot_publish_candidate(
+        adm2.slot,
+        adm2.ticket,
+        2 as u64,
+        502 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    if pub2.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    pub2.reclaimed_version_id != (0 as u64) ||
+    mem_slot_resident_bytes(pub2.slot) != (9000 as u64) {
+        return false
+    }
+    if retention_reason_code(explain_version_entry_retention(pub2.slot.retired)) !=
+    retention_reason_code(RetentionReason.HeldByReaderLease) {
+        return false
+    }
+
+    // Task B acquires current -> gets v2 while Task A still holds v1!
+    let acq_b = slot_acquire_lease(pub2.slot, 77 as u64, 1 as u64)
+    if acq_b.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    acq_b.lease.version_id != (2 as u64) {
+        return false
+    }
+
+    // Task A is canceled: lease transitions to `cleanup_pins`; v1 MUST stay retained during cleanup!
+    let cancel_a = slot_bind_lease_to_cleanup_drain(acq_b.slot, acq_a.lease)
+    if cancel_a.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    retention_reason_code(explain_version_entry_retention(cancel_a.slot.retired)) !=
+    retention_reason_code(RetentionReason.HeldByCleanupDrain) {
+        return false
+    }
+
+    // Task A finishes cleanup and releases lease -> v1 (4000B) reclaims deterministically!
+    let rel_a = slot_release_lease(cancel_a.slot, cancel_a.lease)
+    if rel_a.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    rel_a.reclaimed_version_id != (1 as u64) ||
+    rel_a.reclaimed_bytes != (4000 as u64) ||
+    mem_slot_resident_bytes(rel_a.slot) != (5000 as u64) {
+        return false
+    }
+    // Negative: double release of Task A's lease is caught.
+    let mut released_lease_a = cancel_a.lease
+    released_lease_a.released = 1 as u8
+    let dbl_rel = slot_release_lease(rel_a.slot, released_lease_a)
+    if dbl_rel.status_code != slot_status_code(SlotOpStatus.DoubleRelease) {
+        return false
+    }
+
+    // Variant trace: publish v3 (3000B) that IMPORTS v2 (`imports_current == true`) + 1 external retain on v2,
+    // and release Task B's reader lease on v2 -> v2 stays retained with `ImportedByNewerVersion`!
+    let rel_b = slot_release_lease(rel_a.slot, acq_b.lease)
+    let mut slot_with_ext = rel_b.slot
+    slot_with_ext.current.external_retains = 1 as u32
+    let adm3 = slot_admit_candidate(slot_with_ext, 3000 as u64, true)
+    let pub3 = slot_publish_candidate(
+        adm3.slot,
+        adm3.ticket,
+        3 as u64,
+        503 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    if pub3.status_code != slot_status_code(SlotOpStatus.Ok) ||
+    retention_reason_code(explain_version_entry_retention(pub3.slot.retired)) !=
+    retention_reason_code(RetentionReason.ImportedByNewerVersion) {
+        return false
+    }
+
+    // An imported retired version occupies the only retirement slot.
+    let acq_c = slot_acquire_lease(pub3.slot, 77 as u64, 1 as u64)
+    let adm4 = slot_admit_candidate(acq_c.slot, 1000 as u64, false)
+    if adm4.status_code != slot_status_code(SlotOpStatus.BudgetBackpressure) {
+        return false
+    }
+    let closed = slot_close_handle(adm4.slot)
+    if can_free_slot_control_record(closed.slot) {
+        return false
+    }
+
+    // Use the one-version state to exercise closure with a real reservation.
+    let pending = slot_admit_candidate(acq_a.slot, 1000, false)
+    if pending.status_code != slot_status_code(SlotOpStatus.Ok) {
+        return false
+    }
+    let closed_mid_admit = slot_close_handle(pending.slot)
+    let pub4_after_close = slot_publish_candidate(
+        closed_mid_admit.slot,
+        pending.ticket,
+        4 as u64,
+        504 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    if pub4_after_close.status_code != slot_status_code(SlotOpStatus.SlotClosed) ||
+        can_free_slot_control_record(pub4_after_close.slot) {
+        return false
+    }
+
+    // Release Task C's lease on v3 -> v3 sweeps, dropping `imported_by_current` on v2;
+    // v2 now transitions to `HeldByExternalRetain`!
+    let rel_c = slot_release_lease(closed.slot, acq_c.lease)
+    if retention_reason_code(explain_version_entry_retention(rel_c.slot.retired)) !=
+    retention_reason_code(RetentionReason.HeldByExternalRetain) ||
+    can_free_slot_control_record(rel_c.slot) {
+        return false
+    }
+
+    // Release final external retain on v2 -> v2 sweeps, and now `SlotControlRecord` can be freed,
+    // bumping `control_epoch` so stale handles fail with `EpochMismatch`.
+    let rel_ext = slot_release_external_retain(rel_c.slot, 2 as u64)
+    if rel_ext.reclaimed_version_id != (2 as u64) || !can_free_slot_control_record(rel_ext.slot) {
+        return false
+    }
+    let freed_ctrl = try_free_slot_control_record(rel_ext.slot)
+    if freed_ctrl.status_code != slot_status_code(SlotOpStatus.Ok) {
+        return false
+    }
+    let stale_acq = slot_acquire_lease(freed_ctrl.slot, 77 as u64, 1 as u64)
+    return stale_acq.status_code == slot_status_code(SlotOpStatus.EpochMismatch)
+}
+
+@test("kov_632_rt_mem_arena_quota_atomicity_and_cold_reclaim")
+fn test_kov_632_rt_mem_arena_quota_atomicity_and_cold_reclaim() {
+    assert_msg(
+        verify_arena_quota_atomicity_and_cold_reclaim(),
+        "Arena alignment, quota atomicity, or L0 cold page reclaim span failed",
+    )
+}
+
+@test("kov_632_rt_mem_island_quiescence_and_deduped_dag_release")
+fn test_kov_632_rt_mem_island_quiescence_and_deduped_dag_release() {
+    assert_msg(
+        verify_island_quiescence_and_deduped_dag_release(),
+        "TempRo quiescence blocker, diamond DAG byte dedup, or iterative release worklist failed",
+    )
+}
+
+@test("kov_632_rt_mem_frozen_version_slot_primary_and_negative_traces")
+fn test_kov_632_rt_mem_frozen_version_slot_primary_and_negative_traces() {
+    assert_msg(
+        verify_frozen_slot_primary_and_negative_traces(),
+        "FrozenVersionSlot primary trace, cleanup drain pin, or negative backpressure/close rules failed",
+    )
+}
