@@ -419,3 +419,141 @@ def compile_kova_to_esm(
             "combined_runtime_plus_module": combined_metrics,
         },
     }
+
+
+SUPPORTED_WEB_CAPS = {"web.fetch", "web.abort", "web.timer", "web.encoding", "web.crypto", "web.random"}
+
+
+def _extract_fn_annotations_and_strip(kova_source: str) -> tuple[str, dict[str, set[str]]]:
+    ann_by_fn: dict[str, set[str]] = {}
+    pending: set[str] = set()
+    cleaned_lines: list[str] = []
+    for line in kova_source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("@"):
+            for m in re.finditer(r"@([A-Za-z_][A-Za-z0-9_]*)", stripped):
+                pending.add(m.group(1))
+            cleaned_lines.append("")
+            continue
+        m_fn = re.match(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+        if m_fn:
+            ann_by_fn[m_fn.group(1)] = set(pending)
+            pending.clear()
+        elif stripped and not stripped.startswith("//"):
+            pending.clear()
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines), ann_by_fn
+
+
+def verify_c3_host_and_async_contracts(
+    kova_source: str,
+    target_env: str = "browser_main",
+) -> dict[str, Any]:
+    cleaned_source, ann_by_fn = _extract_fn_annotations_and_strip(kova_source)
+    mod = hir_facts.Parser(hir_facts.tokenize_kova(cleaned_source)).parse_module()
+
+    for imp in mod["imports"]:
+        if imp.startswith("posix") or imp in ("std.fs", "std.process", "std.net.tcp", "std.os"):
+            raise EsmCompileError("KC3_0005", imp, f"Unsupported POSIX/OS host binding {imp} on Web ESM target")
+        if imp == "web.dom" and target_env != "browser_main":
+            raise EsmCompileError("KC3_0004", imp, f"web.dom is unreachable in {target_env}")
+        if imp.startswith("server.") and target_env != "server_esm":
+            raise EsmCompileError("KC3_0004", imp, f"{imp} is forbidden outside server_esm")
+        if imp.startswith("web.") and imp != "web.dom" and imp not in SUPPORTED_WEB_CAPS:
+            raise EsmCompileError("KC3_0005", imp, f"Unknown Web host capability {imp}")
+
+    suspend_fns = {
+        name for name, anns in ann_by_fn.items() if "may_suspend" in anns or "async_fn" in anns
+    } | {"sleep_ms", "fetch_text", "load_lazy_chunk", "sha256_hex"}
+
+    def expr_effects(ex: dict[str, Any]) -> tuple[bool, bool]:
+        ek = ex["expr"]
+        if ek in ("int", "float", "bool", "var", "str"):
+            return False, False
+        if ek == "struct_lit":
+            s_any, a_any = False, True
+            for f in ex["fields"]:
+                s, _ = expr_effects(f["value"])
+                s_any = s_any or s
+            return s_any, a_any
+        if ek == "closure":
+            return False, True
+        if ek == "call":
+            cname = ex["callee"]["name"] if ex["callee"]["expr"] == "var" else ""
+            susp = cname in suspend_fns
+            alloc = cname in ("vec_new", "Ok", "Err", "Some") or susp
+            for a in ex["args"]:
+                sa, aa = expr_effects(a)
+                susp = susp or sa
+                alloc = alloc or aa
+            return susp, alloc
+        if ek in ("binary", "unary", "move", "try", "field", "index", "method_call"):
+            children = []
+            if ek == "binary":
+                children = [ex["left"], ex["right"]]
+            elif ek in ("unary", "move", "try", "field"):
+                children = [ex["operand"]]
+            elif ek == "index":
+                children = [ex["operand"], ex["index"]]
+            elif ek == "method_call":
+                children = [ex["receiver"], *ex["args"]]
+            s_acc, a_acc = False, False
+            for c in children:
+                sc, ac = expr_effects(c)
+                s_acc = s_acc or sc
+                a_acc = a_acc or ac
+            return s_acc, a_acc
+        return False, False
+
+    def block_effects(stmts: list[dict[str, Any]]) -> tuple[bool, bool]:
+        susp, alloc = False, False
+        for st in stmts:
+            sk = st["stmt"]
+            if sk == "let":
+                s, a = expr_effects(st["value"])
+                susp, alloc = susp or s, alloc or a
+            elif sk in ("expr", "defer", "errdefer"):
+                s, a = expr_effects(st["expr"])
+                susp, alloc = susp or s, alloc or a or (sk in ("defer", "errdefer"))
+            elif sk in ("return", "trap") and st.get("value") is not None:
+                s, a = expr_effects(st["value"])
+                susp, alloc = susp or s, alloc or a
+            elif sk == "assign":
+                s, a = expr_effects(st["value"])
+                susp, alloc = susp or s, alloc or a
+            elif sk == "if":
+                sc, ac = expr_effects(st["cond"])
+                st1, at1 = block_effects(st["then"])
+                st2, at2 = block_effects(st["else"])
+                susp = susp or sc or st1 or st2
+                alloc = alloc or ac or at1 or at2
+            elif sk == "while":
+                sc, ac = expr_effects(st["cond"])
+                sb, ab = block_effects(st["body"])
+                susp = susp or sc or sb
+                alloc = alloc or ac or ab
+        return susp, alloc
+
+    changed = True
+    while changed:
+        changed = False
+        for fn_ast in mod["functions"]:
+            s, _ = block_effects(fn_ast["body"])
+            if s and fn_ast["name"] not in suspend_fns:
+                suspend_fns.add(fn_ast["name"])
+                changed = True
+
+    verified = []
+    for fn_ast in mod["functions"]:
+        fname = fn_ast["name"]
+        anns = ann_by_fn.get(fname, set())
+        susp, alloc = block_effects(fn_ast["body"])
+        if "no_suspend" in anns and susp:
+            raise EsmCompileError("KC3_0001", fname, "@no_suspend violated by transitive suspend/Promise call")
+        if "no_alloc" in anns and (alloc or susp):
+            raise EsmCompileError("KC3_0002", fname, "@no_alloc violated by heap/Promise allocation")
+        if "temp_ro_across_await" in anns and susp:
+            raise EsmCompileError("KC3_0003", fname, "TempRo borrow held across suspend boundary")
+        verified.append({"fn": fname, "may_suspend": susp, "allocates": alloc})
+
+    return {"target_env": target_env, "functions": verified}

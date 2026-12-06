@@ -1,0 +1,118 @@
+//! Web C3 host environment matrix, structured Promise/Exit protocol, cancellation
+//! scope guard, and NoSuspend/NoAlloc/TempRo enforcement (KOV-697).
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum WebHostEnv {
+    BrowserMain,
+    WebWorker,
+    ServerEsm,
+}
+
+pub enum AsyncExitKind {
+    NormalOk,
+    ResultErr,
+    TrapAbort,
+    TimeoutExpired,
+    CancelledAbort,
+    HostRejected,
+}
+
+pub enum C3DiagCode {
+    Kc30001NoSuspendViolated,
+    Kc30002NoAllocViolated,
+    Kc30003TempRoAcrossSuspendPoint,
+    Kc30004CrossEnvCapabilityUnreachable,
+    Kc30005UnsupportedPosixOrRawSocketBinding,
+}
+
+pub struct C3Diagnostic {
+    pub code: C3DiagCode,
+    pub symbol: String,
+    pub target_env: WebHostEnv,
+    pub message: String,
+}
+
+pub struct AsyncFnContractFacts {
+    pub fn_name: String,
+    pub target_env: WebHostEnv,
+    pub is_no_suspend: bool = false,
+    pub is_no_alloc: bool = false,
+    pub may_suspend: bool = false,
+    pub allocates_heap_or_promise: bool = false,
+    pub holds_temp_ro_across_await: bool = false,
+    pub imported_capabilities: Vec[String],
+}
+
+@pure @no_suspend
+pub fn capability_supported_in_env(cap: String, env: WebHostEnv) -> Result[void, C3DiagCode] {
+    if cap.starts_with("posix.") || cap == "std.fs" || cap == "std.process" || cap == "std.net.tcp" {
+        return Err(C3DiagCode.Kc30005UnsupportedPosixOrRawSocketBinding)
+    }
+    if cap == "web.fetch" || cap == "web.abort" || cap == "web.timer" || cap == "web.encoding" || cap == "web.crypto" || cap == "web.random" {
+        return Ok(())
+    }
+    if cap == "web.dom" {
+        return match env {
+            .BrowserMain => Ok(()),
+            .WebWorker => Err(C3DiagCode.Kc30004CrossEnvCapabilityUnreachable),
+            .ServerEsm => Err(C3DiagCode.Kc30004CrossEnvCapabilityUnreachable),
+        }
+    }
+    if cap == "server.only" || cap == "server.secret" {
+        return match env {
+            .ServerEsm => Ok(()),
+            .BrowserMain => Err(C3DiagCode.Kc30004CrossEnvCapabilityUnreachable),
+            .WebWorker => Err(C3DiagCode.Kc30004CrossEnvCapabilityUnreachable),
+        }
+    }
+    return Err(C3DiagCode.Kc30005UnsupportedPosixOrRawSocketBinding)
+}
+
+@pure @no_suspend
+pub fn verify_c3_async_lowering(facts: AsyncFnContractFacts) -> Result[void, C3Diagnostic] {
+    if facts.is_no_suspend && facts.may_suspend {
+        return Err(C3Diagnostic {
+            code: C3DiagCode.Kc30001NoSuspendViolated,
+            symbol: facts.fn_name,
+            target_env: facts.target_env,
+            message: "@no_suspend function cannot await a Promise, invoke may_suspend host I/O, or trigger lazy async loader",
+        })
+    }
+    if facts.is_no_alloc && (facts.allocates_heap_or_promise || facts.may_suspend) {
+        return Err(C3Diagnostic {
+            code: C3DiagCode.Kc30002NoAllocViolated,
+            symbol: facts.fn_name,
+            target_env: facts.target_env,
+            message: "@no_alloc function cannot allocate Promise state machines, closures, or dynamic containers",
+        })
+    }
+    if facts.holds_temp_ro_across_await {
+        return Err(C3Diagnostic {
+            code: C3DiagCode.Kc30003TempRoAcrossSuspendPoint,
+            symbol: facts.fn_name,
+            target_env: facts.target_env,
+            message: "TempRo borrow cannot cross an async suspend point; clone or promote before await",
+        })
+    }
+    let mut i = 0
+    while i < facts.imported_capabilities.len() {
+        let cap = facts.imported_capabilities.index_get(i)
+        let check = capability_supported_in_env(cap, facts.target_env)
+        match check {
+            .Ok(_) => {},
+            .Err(code) => {
+                return Err(C3Diagnostic {
+                    code: code,
+                    symbol: facts.fn_name,
+                    target_env: facts.target_env,
+                    message: "host capability binding is unreachable or unsupported in target environment",
+                })
+            },
+        }
+        i += 1
+    }
+    return Ok(())
+}
