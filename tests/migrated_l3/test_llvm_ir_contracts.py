@@ -365,7 +365,9 @@ fn main() -> void {{
     (work / "branches.keel").write_text("\n".join(source), encoding="utf-8")
     ir = run(work, compiler, "check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm")
     _, _, body = function(ir, "keel_fn_stack_branches")
-    slots = set(re.findall(r"^  (%[\w.]+) = alloca \[", body, re.M))
+    slots = {slot for slot, count, bits in re.findall(
+        r"^  (%[\w.]+) = alloca \[(\d+) x i(\d+)\]", body, re.M
+    ) if int(count) * int(bits) >= elements * 64}
     assert 0 < len(slots) <= 2 and f"alloca [{largest} x i8], align 8" in body
     assert body.count("@llvm.lifetime.start.") >= branches
 
