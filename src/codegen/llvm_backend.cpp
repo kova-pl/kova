@@ -1744,6 +1744,8 @@ private:
         if (!wasm && !text_result && !text_param && !path_view) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
+        auto* path_span = path_view ? llvm::StructType::get(ctx_, {ptr, word}) : nullptr;
+        const bool indirect_span = path_view && llvm_mod_->getTargetTriple().isOSBinFormatCOFF();
         llvm::FunctionType* c_type = nullptr;
         llvm::StringRef symbol = fn.name;
         if (fn.name == "malloc") c_type = llvm::FunctionType::get(ptr, {word}, false);
@@ -1772,11 +1774,10 @@ private:
             std::vector<llvm::Type*> params(kir_type->params().begin(), kir_type->params().end());
             for (auto*& param : params)
                 if (param == german_text_type()) param = ptr;
-            if (path_view) params[1] = llvm::StructType::get(ctx_, {ptr, word});
+            if (path_view) params[1] = indirect_span ? static_cast<llvm::Type*>(ptr) : path_span;
             c_type = llvm::FunctionType::get(text_result ? ptr : kir_type->getReturnType(), params, false);
         }
         if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
-
         const auto convertible = [&](llvm::Type* src, llvm::Type* dst) {
             return src == dst || ((src->isIntegerTy() || src->isPointerTy()) &&
                                   (dst->isIntegerTy() || dst->isPointerTy())) ||
@@ -1788,7 +1789,6 @@ private:
             if (path_view && i == 1) continue;
             if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
         }
-
         auto callee = llvm_mod_->getOrInsertFunction(symbol, c_type);
         if (fn.name == "keel_str_byte_len" && c_type->getNumParams() == 1 &&
             c_type->getParamType(0)->isPointerTy() && c_type->getReturnType()->isIntegerTy(64)) {
@@ -1834,9 +1834,14 @@ private:
             for (auto& arg : adapter->args()) {
                 auto* param = c_type->getParamType(arg.getArgNo());
                 if (path_view && arg.getArgNo() == 1) {
-                    // keel_path_view_t borrows a byte span for the duration of
-                    // the read. FsPathView's Keel field is a full String.
-                    args.push_back(slice_pair(param, string_data(extract_field(&arg, 0)), extract_field(&arg, 1)));
+                    // Win64 passes the 16-byte C path view indirectly.
+                    auto* span = slice_pair(path_span, string_data(extract_field(&arg, 0)), extract_field(&arg, 1));
+                    if (indirect_span) {
+                        auto* slot = create_entry_alloca(path_span, "c.path", llvm::Align(16));
+                        builder_.CreateStore(span, slot);
+                        span = slot;
+                    }
+                    args.push_back(span);
                 } else if (text_result && arg.getType() == german_text_type()) {
                     llvm::Value* buffer = nullptr;
                     args.push_back(string_to_c(&arg, &buffer));
@@ -1853,7 +1858,6 @@ private:
         cur_llvm_fn_ = saved_function;
         return adapter;
     }
-
     bool can_compact_result_return(sema::SemTypeId type) const {
         const auto& triple = llvm_mod_->getTargetTriple();
         if (!release_opt_ || shard_count_ > 1 ||
