@@ -371,8 +371,8 @@ class CguCodegenTests(unittest.TestCase):
         path = self.write("cleanup.keel", CLEANUP_SOURCE)
         self.command(self.compiler, "check", path)
         llvm = self.source_llvm(path)
+        self.assertRegex(llvm, r'alloca (?:\{ ptr, ptr, ptr, i32, i32 \}|%"struct\.\$stack\.words\.5")')
         for marker in (
-            "alloca { ptr, ptr, ptr, i32, i32 }",
             "call void @keel_cleanup_push",
             "call void @keel_cleanup_disarm",
             "call void @keel_cleanup_unwind_to",

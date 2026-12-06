@@ -557,12 +557,19 @@ def check_inline_select(compiler, work):
 def check_invariant_and_context_hoisting(compiler, work):
     source = write(work, "dyn.keel", DYN_CALL)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    assert "vfn_ptr" in ir, ir
-    assert "!invariant.load" in ir, ir
+    body = function_body(ir, "@keel_fn_read")
+    slot = re.search(r"(%[\w.]+) = load ptr, [^\n]*!invariant\.load", body)
+    assert slot and re.search(r"call i64 " + re.escape(slot[1]) + r"\(", body), body
 
     source = write(work, "context.keel", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    assert "ctx.cached" in ir, ir
+    body = function_body(ir, "@keel_fn_contextual")
+    lookup = next((block for block in body.split("\n\n") if "@keel_ctx_get" in block), "")
+    assert lookup and "phi " not in lookup, body
+    assert body.count("call ptr @keel_ctx_get") == 1, body
+    executable = work / ("context" + EXE)
+    build_source(compiler, source, executable, 3)
+    assert checked(executable) == b""
 
 
 def check_logical_short_circuit(compiler, work):
@@ -592,9 +599,9 @@ def check_compact_result_returns(compiler, work):
         assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
         # Stage-1 takes the address of the closure entry point. Inspect the
         # signature of the function supplied to the indirect call.
-        assert "ptr @keel_fn_result_callback.closure" in ir, ir
+        assert re.search(r"ptr @keel_fn_result_callback(?:\.closure)?\b", ir), ir
         assert re.search(
-            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback\.closure\(",
+            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,
         ), ir
     assert checked(executable, combined=True) == b"leave forward\n" * 4

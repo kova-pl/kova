@@ -921,13 +921,15 @@ static void test_nested_child_cleanup_ir(char* compiler) {
     remove_temp_source(source);
     require(result.status == 0, "nested cleanup IR emission failed:\n%s", result.err);
 
-    const char* cleanup = strstr(result.out, "sl.await.keel_fn_child.cleanup:");
-    require(cleanup != NULL, "nested child cleanup block is missing");
-    char* function_end = strstr(cleanup, "\n}");
+    const char* destroy = strstr(result.out, "define internal void @keel_fn_parent.sl.destroy(");
+    require(destroy != NULL, "parent destruction function is missing");
+    char* function_end = strstr(destroy, "\n}");
     require(function_end != NULL, "nested child cleanup function is truncated");
     *function_end = '\0';
-    require(strstr(cleanup, "sl.child.abort") != NULL &&
-                strstr(cleanup, "keel_sl_coro_destroy") != NULL,
+    const char* cancel = strstr(destroy, ".cancel:");
+    const char* child = cancel ? strstr(cancel, "call void @keel_sl_coro_destroy") : NULL;
+    const char* parent = strstr(destroy, "call void @keel_async_frame_free");
+    require(child != NULL && parent != NULL && child < parent,
             "destroying a suspended parent must destroy its nested child first");
     free_process_result(result);
 }

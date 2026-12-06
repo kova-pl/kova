@@ -97,7 +97,7 @@ def main() -> None:
     parser.add_argument("--prebuilt-keelc", "--bootstrap-keelc", type=Path, help="Already-built keelc for the probe")
     parser.add_argument("--prebuilt-backend-rsp", "--backend-rsp", type=Path,
                         help="Backend response file beside keelc by default")
-    parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the KIR seed")
+    parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the LLVM bitcode seed")
     args = parser.parse_args()
 
     source = args.source_dir.resolve()
