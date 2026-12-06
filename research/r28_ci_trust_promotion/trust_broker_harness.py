@@ -273,6 +273,7 @@ class TrustDomainCacheBroker:
         run_id: str,
         attestation: ProvenanceAttestation,
         inject_crash_after_blobs: int | None = None,
+        expected_prev_generation: int | None = None,
         now_epoch_ms: int = 1_800_000_000_000,
     ) -> int:
         """Atomically verify provenance + CAS integrity and promote a staged run into `<namespace>/trusted`."""
@@ -339,6 +340,8 @@ class TrustDomainCacheBroker:
         # Phase 2: Atomic generation pointer flip on head.json.
         head_path = self._trusted_head_path(namespace)
         cur_head = json.loads(head_path.read_text(encoding="utf-8"))
+        if expected_prev_generation is not None and int(cur_head["generation"]) != expected_prev_generation:
+            raise TrustSecurityError("CAS_GENERATION_CONFLICT", f"expected generation {expected_prev_generation}, found {cur_head['generation']}")
         merged_actions = dict(cur_head["actions"])
         merged_actions.update(attestation.action_to_digest)
         next_gen = int(cur_head["generation"]) + 1

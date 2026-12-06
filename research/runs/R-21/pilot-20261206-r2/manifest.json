@@ -1,0 +1,115 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "R-21",
+  "experiment_revision": 2,
+  "issue_id": "KOV-378",
+  "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
+  "phase": "pilot",
+  "question": "r2 零 C++ 跨事件常驻守护会话夹具：当同一个常驻守护进程跨 ev0（大 CGU 峰值波）与 ev1（后续小 CGU 增量波）持续存活时，可回收子进程 Worker（B）相比不回收常驻 Worker（A）能否在全会话块配对中位数上跨过 -50.0% 驻留 RSS 门禁？",
+  "falsifiable_hypothesis": "在跨 ev0->ev1 持续存活的真实常驻编译会话中，A_inproc_worker_no_recycle 在 ev1 持续滞留 ev0 的高水位分配器内存页，而 B_reusable_subproc_rss_recycle 在 ev0 超出 20MiB 水位后自动平滑重启并在 ev1 复用低水位 Worker，从而使会话块整体驻留 RSS 中位降幅 >= 50.0%，且 wall_ms 开销 <= +15.0%。",
+  "default_candidate": {
+    "id": "A_inproc_worker_no_recycle",
+    "summary": "跨 ev0->ev1 常驻不回收 Worker（大 CGU 后跨事件长期滞留分配器高水位内存页）"
+  },
+  "alternatives": [
+    {
+      "id": "B_reusable_subproc_rss_recycle",
+      "summary": "有界复用子进程 Worker（超出 20MiB RSS 水位自动平滑重启回收并在后续事件持续复用，支持 SIGKILL 瞬时取消）"
+    },
+    {
+      "id": "C_oneshot_subproc_per_cgu",
+      "summary": "每个 CGU 独立拉起一次编译子进程，结束后立即退出"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_inproc_worker_no_recycle, B_reusable_subproc_rss_recycle, C_oneshot_subproc_per_cgu}",
+    "workload_id in {R21-mixed-spike-and-small-cgus}"
+  ],
+  "controlled_variables": [
+    "zero-C++ C11 worker binary (clang-22 -std=c11) + identical exported LLVM IR small (12 fn) and large (180 fn) CGU inputs",
+    "persistent worker lifetime spanning ev0 -> ev1 within each session block"
+  ],
+  "prototype_scope": "Pure-Kovar kernel (worker_lifecycle_kernel.keel) + zero-C++ C11/LLVM-22 persistent worker lifecycle & smaps_rollup harness under research/r21_llvm_worker_lifecycle/.",
+  "explicit_exclusions": [
+    "Cross-project machine-wide daemon scheduling (belongs to F-08)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "llvm_c11": "22.1.8"
+  },
+  "capability_subset": [
+    "rss_highwater_recycle",
+    "process_group_sigkill_cancel",
+    "persistent_cross_event_daemon_r2"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 3,
+    "common_supported_cases": 3,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-10"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "clang": "22.1.8 (C11)",
+    "scratch_zone": "$HOME/.cache/kovar_exec_tmp/r21_r2"
+  },
+  "cache_state_protocol": [
+    "warm_daemon"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 128,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "simultaneous_tree_peak_rss_kib": "post-wave retained worker VmRSS from /proc/<pid>/status across persistent ev0->ev1 daemon session",
+    "wall_ms": "end-to-end CGU wave compilation + worker recycle time"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261206378,
+  "primary_metric": "simultaneous_tree_peak_rss_kib",
+  "guardrail_metrics": [
+    "wall_ms",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "Every compiled CGU produces a non-empty valid ELF64 relocatable object",
+    "Isolated worker SIGKILL cancellation completes in < 20ms without corrupting output directory"
+  ],
+  "preregistered_thresholds": {
+    "retained_rss_reduction_pct_min": 50.0,
+    "wall_ms_overhead_pct_max": 15.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_OOM_KILL",
+      "description": "Host VM out of memory"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt B_reusable_subproc_rss_recycle if retained RSS drops >= 50% and wall_ms overhead <= 15%"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/R-21/"
+}
