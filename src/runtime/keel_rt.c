@@ -24,6 +24,7 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
 #if defined(_WIN32)
 #include <direct.h>
 #include "rt_windows_utf8.h"
+#include "keel/runtime/rt_host_os.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -1166,13 +1167,11 @@ const char* keel_path_join(const char* a, const char* b) {
 const char* keel_path_realpath(const char* path) {
     if (!path || !*path) return "";
 #if defined(_WIN32)
-    char resolved[_MAX_PATH];
-    if (!_fullpath(resolved, path, _MAX_PATH)) return "";
-    char* result = keel_path_copy(resolved, strlen(resolved));
+    return keel_rt_host_realpath(path);
 #else
     char* result = realpath(path, NULL);
-#endif
     return result ? result : "";
+#endif
 }
 
 const char* keel_make_temp_dir(const char* prefix) {
@@ -1192,7 +1191,10 @@ const char* keel_make_temp_dir(const char* prefix) {
         if (n < 0 || (size_t)n >= sizeof(path)) return "";
         if (CreateDirectoryA(path, NULL)) {
             char* result = keel_path_copy(path, (size_t)n);
-            if (result) return result;
+            if (result) {
+                for (char* c = result; *c; ++c) if (*c == '\\') *c = '/';
+                return result;
+            }
             keel_remove_dir(path);
             return "";
         }
