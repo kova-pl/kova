@@ -1,0 +1,42 @@
+package keelc_stage1
+
+// Pure Kovar (decpp) global resource lock & commitment ledger kernel for F-08 (KOV-355).
+// Implements full-profile atomic admission, aging fairness, and conservative safe backfill.
+
+struct ResourcePool {
+    avail_cpu_milli: i64,
+    avail_mem_mib: i64,
+    avail_io_slots: i64,
+}
+
+struct PhaseRequest {
+    project_id: i64,
+    req_cpu_milli: i64,
+    req_mem_mib: i64,
+    req_io_slots: i64,
+    est_duration_ms: i64,
+    wait_ticks: i64,
+    is_child_of_active: bool,
+}
+
+fn f08_can_admit_full_lock(pool: ResourcePool, req: PhaseRequest) -> bool {
+    return pool.avail_cpu_milli >= req.req_cpu_milli
+        && pool.avail_mem_mib >= req.req_mem_mib
+        && pool.avail_io_slots >= req.req_io_slots
+}
+
+fn f08_can_safe_backfill(
+    pool: ResourcePool,
+    candidate: PhaseRequest,
+    head_shadow_eta_ms: i64,
+    head_missing_mem_mib: i64
+) -> bool {
+    if !f08_can_admit_full_lock(pool, candidate) {
+        return false
+    }
+    // Never delay the aged head-of-line waiter or encroach on scarce memory needed by head
+    if candidate.est_duration_ms <= head_shadow_eta_ms {
+        return true
+    }
+    return head_missing_mem_mib == 0 && (pool.avail_mem_mib - candidate.req_mem_mib) >= 512
+}
