@@ -15,6 +15,11 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     environment.setdefault("KEEL_BACKEND_RSP", str(compiler.with_name("keel_backend_libs.rsp")))
     for module in (ROOT / "stage1").glob("*.keel"):
         shutil.copy2(module, work)
+    if "import keelc_s1\n" in source:
+        driver = work / "keelc_s1.keel"
+        driver.write_text(driver.read_text(encoding="utf-8").replace(
+            "\nfn main(", "\nfn compiler_main(", 1,
+        ), encoding="utf-8")
     entry = work / "backend-probe.keel"
     entry.write_text(source, encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)

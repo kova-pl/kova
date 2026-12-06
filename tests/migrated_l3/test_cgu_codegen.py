@@ -20,7 +20,8 @@ from backend_probe import PROBE_IMPORTS, build_probe
 
 WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 
-PROBE = PROBE_IMPORTS.replace("import llvm_ir_lower", """import llvm_ir_lower
+PROBE = PROBE_IMPORTS.replace("import llvm_ir_lower", """import keelc_s1
+import llvm_ir_lower
 import host_codegen_cache
 import host_frontend_cache""") + """
 fn probe_main() -> i64 {
