@@ -1,14 +1,15 @@
 package keelc_stage1
 
+import host_project_build
+
+import host_platform
+
 import driver_cli
 import runtime_abi
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.text.{ends_with, split_vec}
 
-extern "C" fn keel_host_watch_signals()
-extern "C" fn keel_host_watch_poll() -> i64
-extern "C" fn keel_host_file_stamp(path: String) -> i64
 
 // Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
 // sorted snapshot in the current memory scope; no ownership shim is needed.
@@ -476,7 +477,7 @@ struct DriverWatchDependency {
 
 fn driver_watch_add(files: Vec[DriverWatchFile], path: String) -> bool {
     for file in files { if file.path == path { return false } }
-    files.push(DriverWatchFile { path: path, stamp: unsafe { keel_host_file_stamp(path) } })
+    files.push(DriverWatchFile { path: path, stamp: unsafe { host_file_stamp(path) } })
     return true
 }
 
@@ -544,7 +545,8 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     }
     let requested = driver_option(plan, "--watch-cycles") ?? { "" }
     let limit = if driver_has_option(plan, "--watch-once") { 1 } else { driver_unsigned(requested) ?? { 0 } }
-    unsafe { keel_host_watch_signals() }
+    let watcher = host_watch_signals()
+    defer host_watch_close(watcher)
     let mut cycle = 0
     while limit == 0 || cycle < limit {
         let report = driver_check_files(selected, |path: String| {
@@ -570,7 +572,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
         selected.clear()
         added.clear()
         while changed.is_empty() {
-            if unsafe { keel_host_watch_poll() } != 0 { return DRIVER_SUCCESS }
+            if host_watch_poll(watcher) != 0 { return DRIVER_SUCCESS }
             if let Ok(neighbors) = driver_discover_sources(roots) {
                 for path in neighbors.files {
                     if driver_watch_add(watched, path) {
@@ -583,7 +585,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
             }
             for i in 0..watched.len() {
                 let file = watched.index_get(i)
-                let stamp = unsafe { keel_host_file_stamp(file.path) }
+                let stamp = unsafe { host_file_stamp(file.path) }
                 if stamp != file.stamp {
                     watched.set(i, DriverWatchFile { path: file.path, stamp: stamp })
                     driver_unique_push(changed, file.path)
@@ -633,11 +635,11 @@ fn driver_option_lines(plan: DriverCommandPlan, name: String) -> String {
     return result
 }
 
-fn driver_project_for(plan: DriverCommandPlan, input: String) -> i64 {
-    return unsafe { keel_host_resolve_project(input, plan.command, driver_option(plan, "--target") ?? { "" },
+fn driver_project_for(plan: DriverCommandPlan, input: String) -> Result[i64, String] {
+    return host_resolve_project(input, plan.command, driver_option(plan, "--target") ?? { "" },
         if driver_has_option(plan, "--system-libs") { 1 } else { 0 },
         if driver_has_option(plan, "--eject-build") { 1 } else { 0 },
-        if plan.action == "help" { 1 } else { 0 }, driver_option_lines(plan, "-D")) }
+        if plan.action == "help" { 1 } else { 0 }, driver_option_lines(plan, "-D"))
 }
 
 // The frontend/backend hook is compile_target's boundary: it receives the live
@@ -656,18 +658,16 @@ pub fn driver_dispatch_compiler(plan: DriverCommandPlan,
         defer driver_sources_destroy(sources)
         if driver_has_option(plan, "--emit-analysis") && sources.files.len() != 1 { return Ok(DRIVER_USAGE) }
         let mut status = 0; let mut i = 0
-        while i < sources.files.len() { let project = driver_project_for(plan, sources.files.index_get(i))
-            if project == 0 { return Err(unsafe { keel_host_project_error() }) }
-            let result = driver_run_targets(plan, project, unsafe { keel_host_project_input_count(project) }, compile)
-            unsafe { keel_host_close_project(project) }
+        while i < sources.files.len() { let project = try driver_project_for(plan, sources.files.index_get(i))
+            let result = driver_run_targets(plan, project, unsafe { host_project_input_count(project) }, compile)
+            unsafe { host_close_project(project) }
             if result == DRIVER_USAGE { status = DRIVER_USAGE } else if result != 0 && status == 0 { status = DRIVER_FAILURE }; i += 1
         }
         return Ok(status)
     }
-    let project = driver_project_for(plan, if plan.inputs.is_empty() { "" } else { plan.inputs.index_get(0) })
-    if project == 0 { return Err(unsafe { keel_host_project_error() }) }
-    defer { unsafe { keel_host_close_project(project) } }
-    let count = unsafe { keel_host_project_input_count(project) }
+    let project = try driver_project_for(plan, if plan.inputs.is_empty() { "" } else { plan.inputs.index_get(0) })
+    defer { unsafe { host_close_project(project) } }
+    let count = unsafe { host_project_input_count(project) }
     if driver_has_option(plan, "--emit-analysis") && count != 1 { return Ok(DRIVER_USAGE) }
     return Ok(driver_run_targets(plan, project, count, compile))
 }

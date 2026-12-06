@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_keel_abi.h"
 #include <cstdint>
 
 #include "keel/driver/driver.hpp"
@@ -3235,6 +3236,25 @@ void prepare_stage1_cli() {
     std::exit(2);
 }
 
+// The self-hosted driver calls this adapter for LLVM-owned tools.
+extern "C" int64_t keel_host_codegen_tool(int64_t argc) {
+    try {
+        std::vector<char*> argv;
+        argv.reserve(static_cast<size_t>(argc));
+        for (int64_t i = 0; i < argc; ++i) argv.push_back(const_cast<char*>(keel_os_arg(i)));
+        const std::string_view command = argv.at(1);
+        const auto count = static_cast<int>(argc);
+        if (command == "wasm") return run_wasm_cli(count, argv.data());
+        if (command == "bench") return bench_cli({}, count, argv.data());
+        if (command == "profile") return profile_cli({}, count, argv.data());
+        if (command == "debug") return debug_cli({}, count, argv.data());
+        return 2;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     try {
@@ -3866,6 +3886,196 @@ extern "C" int64_t keel_host_run_probe(int64_t handle, const char* input, const 
     };
     return run_probe_kir({project.root, project.x_dependency}, project.overlay, project.inputs.size(),
                          input, kir, text, libraries, current_executable_path(nullptr), selected_coro_mode_name(), run);
+}
+
+namespace {
+
+struct CodegenProject {
+    std::string root;
+    std::string cwd;
+    std::size_t input_count;
+    bool x_dependency;
+    SourceOverlay overlay;
+    std::optional<WasmSplitBuild> wasm_split;
+};
+
+CodegenProject& codegen_project(int64_t handle) {
+    return *reinterpret_cast<CodegenProject*>(static_cast<uintptr_t>(handle));
+}
+
+}  // namespace
+
+extern "C" int64_t keel_host_codegen_project_open(const char* root, const char* cwd,
+    int64_t inputs, int64_t has_x) {
+    try {
+        auto project = std::make_unique<CodegenProject>(root, cwd, static_cast<size_t>(inputs), has_x != 0);
+        return static_cast<int64_t>(reinterpret_cast<uintptr_t>(project.release()));
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 0;
+    }
+}
+
+extern "C" void keel_host_codegen_project_close(int64_t handle) {
+    if (handle) delete &codegen_project(handle);
+}
+
+extern "C" int64_t keel_host_codegen_overlay_add(int64_t handle, const char* path, const char* text) {
+    try {
+        codegen_project(handle).overlay.insert_or_assign(path, text);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+#if defined(_MSC_VER)
+extern "C" void keel_stage1_codegen_overlay_insert(int64_t, const char*, const char*);
+extern "C" void keel_stage1_codegen_overlay_project(int64_t, const char*, const char*);
+extern "C" const char* keel_stage1_codegen_verify_split_sources(const char*, int64_t, const char*, int64_t);
+#pragma comment(linker, "/alternatename:keel_stage1_codegen_overlay_insert=keel_missing_codegen_overlay")
+#pragma comment(linker, "/alternatename:keel_stage1_codegen_overlay_project=keel_missing_codegen_overlay")
+#pragma comment(linker, "/alternatename:keel_stage1_codegen_verify_split_sources=keel_missing_codegen_verify")
+extern "C" void keel_missing_codegen_overlay(int64_t, const char*, const char*) {}
+extern "C" const char* keel_missing_codegen_verify(const char*, int64_t, const char*, int64_t) {
+    return "Stage-1 source verifier is unavailable";
+}
+#else
+extern "C" __attribute__((weak)) void keel_stage1_codegen_overlay_insert(int64_t, const char*, const char*) {}
+extern "C" __attribute__((weak)) void keel_stage1_codegen_overlay_project(int64_t, const char*, const char*) {}
+extern "C" __attribute__((weak))
+const char* keel_stage1_codegen_verify_split_sources(const char*, int64_t, const char*, int64_t) {
+    return "Stage-1 source verifier is unavailable";
+}
+#endif
+
+extern "C" void keel_host_codegen_overlay_copy(int64_t overlay, int64_t target) {
+    const auto& files = *reinterpret_cast<const SourceOverlay*>(static_cast<uintptr_t>(overlay));
+    for (const auto& [path, text] : files) keel_stage1_codegen_overlay_insert(target, path.c_str(), text.c_str());
+}
+
+extern "C" int64_t keel_host_codegen_prepare_wasm_split(int64_t handle, const char* input,
+    int64_t frontend_project, const char* plan, const char* target, int64_t apply, int64_t dry_run) {
+    auto& project = codegen_project(handle);
+    if (project.input_count != 1) {
+        std::cerr << "error: WASM split plan requires exactly one application entry\n";
+        return 1;
+    }
+    try {
+        const auto root = wasm_project_root(input, {project.root, project.x_dependency});
+        const auto verify_sources = [root, input = std::string(input), frontend_project,
+            target = std::string(target)](const build::WasmSplitSources& candidates) -> std::string {
+            SourceOverlay overlay;
+            for (const auto& [file, source] : candidates) overlay.emplace((root / file).string(), source);
+            return keel_stage1_codegen_verify_split_sources(input.c_str(), frontend_project, target.c_str(),
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(&overlay)));
+        };
+        project.wasm_split = prepare_wasm_split(plan, root, apply != 0, dry_run != 0, project.overlay, verify_sources);
+        if (!project.wasm_split) return 1;
+        if (dry_run) return -1;
+        for (const auto& [path, source] : project.overlay)
+            keel_stage1_codegen_overlay_project(frontend_project, path.c_str(), source.c_str());
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_codegen_wasm_chunks(int64_t handle, const char* input, const char* target,
+                                         int64_t opt_level, const char* output, int64_t emit,
+                                         const char* manifest, const char* base_url, int64_t wasm_debug,
+                                         const char* stage1_kir, const char* snapshot) {
+    Options options;
+    options.command = emit ? Options::Command::Build : Options::Command::Check;
+    options.input_path = input;
+    options.target_triple = target;
+    options.opt_level = static_cast<int>(opt_level);
+    options.wasm_static_manifest = manifest;
+    options.wasm_base_url = base_url;
+    options.wasm_debug = wasm_debug != 0;
+    if (*output) {
+        options.output_path = output;
+        options.output_specified = true;
+    }
+    const auto& project = codegen_project(handle);
+    if (options.target_triple != wasm32_target_triple) {
+        std::cerr << "--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n";
+        return 2;
+    }
+    if (!options.wasm_base_url.empty() && options.wasm_static_manifest.empty()) {
+        std::cerr << "--wasm-base-url requires a manifest\n";
+        return 2;
+    }
+    try {
+        if (!stage1_kir || !*stage1_kir) throw std::runtime_error("missing Stage-1 KIR for layered WASM");
+        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, stage1_kir,
+                                  project.wasm_split ? &*project.wasm_split : nullptr, snapshot);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_codegen_wasm_trace(int64_t handle, const char* input, const char* target,
+                                        int64_t opt_level, const char* output, const char* keep_object,
+                                        int64_t wasm_debug, const char* libraries, const char* kir, const char* snapshot) {
+    Options options;
+    options.command = Options::Command::Build;
+    options.wasm_trace = true;
+    options.input_path = input;
+    options.target_triple = target;
+    options.opt_level = static_cast<int>(opt_level);
+    options.output_path = output;
+    options.output_specified = true;
+    options.keep_object = keep_object;
+    options.wasm_debug = wasm_debug != 0;
+    std::istringstream input_libraries(libraries);
+    for (std::string library; std::getline(input_libraries, library);)
+        if (!library.empty()) options.extra_libs.push_back(std::move(library));
+    const auto& project = codegen_project(handle);
+    try {
+        return execute_wasm_stage1(options, &project.overlay, {project.root, project.x_dependency}, kir, nullptr, snapshot);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_codegen_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols, const char* snapshot) {
+    if (*anchors && !validate_obs_anchors(anchors)) return 2;
+    const auto& project = codegen_project(handle);
+    try {
+        Options options;
+        options.input_path = input;
+        options.target_triple.clear();
+        options.obs_anchors = anchors;
+        options.verify_perf_lock = verify_lock != 0;
+        options.opt_level = static_cast<int>(opt);
+        return link_observed_kir(options, {project.root, project.x_dependency}, project.overlay,
+                                 kir, output, keep_object, libraries, self_link != 0, release_symbols != 0, snapshot);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" int64_t keel_host_codegen_run_probe(int64_t handle, const char* input, const char* kir,
+    const char* text, const char* libraries, int64_t args_start, int64_t testing,
+    int64_t sim, const char* seed, int64_t shrink, const char* track_alloc, int64_t quarantine, const char* snapshot) {
+    const auto& project = codegen_project(handle);
+    const auto run = [&](const std::string& program, const std::string& hits, const std::string& output) {
+        ScopedEnvironment env;
+        env.set("KEEL_EPHEMERAL_PROBE_OUT", hits.c_str());
+        if (testing) set_test_environment(env, sim != 0, seed, shrink != 0, track_alloc, quarantine != 0);
+        RedirectStdout redirect(output.c_str());
+        return keel_host_run(program.c_str(), testing ? INT64_MAX : args_start, project.cwd.c_str());
+    };
+    return run_probe_kir({project.root, project.x_dependency}, project.overlay, project.input_count,
+                         input, kir, text, libraries, current_executable_path(nullptr), selected_coro_mode_name(), run, snapshot);
 }
 
 extern "C" int64_t keel_host_project_input_count(int64_t handle) {

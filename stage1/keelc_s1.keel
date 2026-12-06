@@ -1,5 +1,13 @@
 package keelc_stage1
 
+import host_project_build
+import host_obs_cli
+import host_driver_tools
+
+import host_platform_services
+
+import host_frontend_cache
+
 import runtime_abi
 import state
 import lexer
@@ -46,35 +54,44 @@ import std.text.{find_byte_offset}
 
 extern "C" fn keel_buf_free(handle: i64)
 extern "C" fn keel_backend_set_global_cache_dir(path: String)
-extern "C" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
-                                  output: String, emit: i64, manifest: String, base_url: String,
-                                  wasm_debug: i64, kir: String) -> i64
-extern "C" fn keel_host_wasm_trace(project: i64, input: String, target: String, opt: i64,
-                                 output: String, object: String, wasm_debug: i64, libraries: String, kir: String) -> i64
-extern "C" fn keel_host_prepare_wasm_split(project: i64, plan: String, target: String, apply: i64, dry_run: i64) -> i64
-extern "C" fn keel_host_observed_build(project: i64, input: String, kir: String, output: String, object: String,
-    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64) -> i64
-extern "C" fn keel_host_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
-    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64
-extern "C" fn keel_host_set_pointer_width(width: i64) -> i64
-extern "C" fn keel_host_run_analysis_worker() -> i64
-extern "C" fn keel_host_analysis_empty_overlay(project: i64, source: i64) -> i64
+extern "C" fn keel_host_codegen_project_open(root: String, cwd: String, inputs: i64, has_x: i64) -> i64
+extern "C" fn keel_host_codegen_project_close(project: i64)
+extern "C" fn keel_host_codegen_overlay_add(project: i64, path: String, text: String) -> i64
+extern "C" fn keel_host_codegen_overlay_copy(overlay: i64, target: i64)
+extern "C" fn keel_host_codegen_wasm_chunks(project: i64, input: String, target: String, opt: i64,
+    output: String, emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String, snapshot: String) -> i64
+extern "C" fn keel_host_codegen_wasm_trace(project: i64, input: String, target: String, opt: i64,
+    output: String, object: String, wasm_debug: i64, libraries: String, kir: String, snapshot: String) -> i64
+extern "C" fn keel_host_codegen_prepare_wasm_split(project: i64, input: String, frontend_project: i64,
+    plan: String, target: String, apply: i64, dry_run: i64) -> i64
+extern "C" fn keel_host_codegen_observed_build(project: i64, input: String, kir: String, output: String, object: String,
+    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64, release_symbols: i64, snapshot: String) -> i64
+extern "C" fn keel_host_codegen_run_probe(project: i64, input: String, kir: String, probe: String, libraries: String,
+    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64,
+    snapshot: String) -> i64
 extern "C" fn keel_rt_set_env(name: String, value: String)
-extern "C" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
-extern "C" fn keel_host_frontend_end()
-extern "C" fn keel_host_frontend_mode() -> i64
-extern "C" fn keel_host_frontend_kir() -> String
-extern "C" fn keel_host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64
-extern "C" fn keel_host_frontend_store_package(name: String, files: String, functions: String,
-                                               main: i64, body: String) -> i64
-extern "C" fn keel_host_frontend_patch(kir: String, bmeta: String) -> i64
-extern "C" fn keel_host_frontend_digest(text: String) -> String
-extern "C" fn keel_host_frontend_disable_patch()
-extern "C" fn keel_host_frontend_stat(name: String) -> String
-extern "C" fn keel_host_begin_build_timings()
-extern "C" fn keel_host_build_timing_span(phase: i64, start_ns: i64, elapsed_ns: i64)
-extern "C" fn keel_host_finish_build_timings(chrome: String, format: i64, wall: i64,
-    deserialize: i64, lower: i64, codegen: i64, link: i64, hits: i64, misses: i64) -> i64
+extern "C" fn keel_host_codegen_tool(argc: i64) -> i64
+
+const STAGE1_WASM_SPLIT: Key[i64] = Key[i64] {}
+const STAGE1_BUILD_TIMINGS: Key[HostBuildTimings] = Key[HostBuildTimings] {}
+
+fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
+    let project_overlays = host_project_overlays(project)
+    defer project_overlays.destroy()
+    let overlays = Vec[HostFrontendOverlay].new()
+    for overlay in project_overlays {
+        overlays.push(HostFrontendOverlay { path: overlay.path, text: overlay.text })
+    }
+    return overlays
+}
+
+fn stage1_frontend[T](body: fn() -> T) -> T {
+    return host_frontend_scope(HostFrontendServices {
+        project_root: host_project_root, std_root: host_std_root,
+        overlays: stage1_frontend_overlays, native_source: host_project_native_source,
+        reset_loaded: host_reset_loaded_sources, record_loaded: host_record_loaded_source,
+    }, body)
+}
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -90,12 +107,16 @@ fn timing_mark(timings: i64, index: i64) {
     let previous: i64 = ivec_get(timings, 0)
     ivec_set(timings, index, ivec_get(timings, index) + (now - previous) / 1000)
     ivec_set(timings, 0, now)
-    unsafe { keel_host_build_timing_span(index, previous - ivec_get(timings, 11), now - previous) }
+    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+        host_build_timing_span(report, index, previous - ivec_get(timings, 11), now - previous)
+    }
 }
 
 fn backend_timing_span(timings: i64, start: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
-    unsafe { keel_host_build_timing_span(6, start - ivec_get(timings, 11), now - start) }
+    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+        host_build_timing_span(report, 6, start - ivec_get(timings, 11), now - start)
+    }
     ivec_set(timings, 0, now)
 }
 
@@ -153,11 +174,11 @@ fn print_timings(timings: i64, json: bool) {
             ",\"cgu_total\":" + timing_value(timings, 12) +
             ",\"cgu_hits\":" + timing_value(timings, 13) +
             ",\"cgu_misses\":" + timing_value(timings, 14) +
-            ",\"frontend_whole_hits\":" + unsafe { keel_host_frontend_stat("whole_hits") } +
-            ",\"frontend_patch_hits\":" + unsafe { keel_host_frontend_stat("patch_hits") } +
-            ",\"frontend_package_hits\":" + unsafe { keel_host_frontend_stat("package_hits") } +
-            ",\"frontend_package_misses\":" + unsafe { keel_host_frontend_stat("package_misses") } +
-            ",\"frontend_invalidations\":" + unsafe { keel_host_frontend_stat("invalidations") } +
+            ",\"frontend_whole_hits\":" + unsafe { host_frontend_stat("whole_hits") } +
+            ",\"frontend_patch_hits\":" + unsafe { host_frontend_stat("patch_hits") } +
+            ",\"frontend_package_hits\":" + unsafe { host_frontend_stat("package_hits") } +
+            ",\"frontend_package_misses\":" + unsafe { host_frontend_stat("package_misses") } +
+            ",\"frontend_invalidations\":" + unsafe { host_frontend_stat("invalidations") } +
             ",\"total_us\":" + timing_value(timings, 10) + "}")
         return
     }
@@ -175,10 +196,10 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("cgu_total       ", timing_value(timings, 12))
     print_timing_row("cgu_hits        ", timing_value(timings, 13))
     print_timing_row("cgu_misses      ", timing_value(timings, 14))
-    print_timing_row("frontend_hits   ", unsafe { keel_host_frontend_stat("patch_hits") })
-    print_timing_row("frontend_whole  ", unsafe { keel_host_frontend_stat("whole_hits") })
-    print_timing_row("frontend_pkg_hit", unsafe { keel_host_frontend_stat("package_hits") })
-    print_timing_row("frontend_pkg_mis", unsafe { keel_host_frontend_stat("package_misses") })
+    print_timing_row("frontend_hits   ", unsafe { host_frontend_stat("patch_hits") })
+    print_timing_row("frontend_whole  ", unsafe { host_frontend_stat("whole_hits") })
+    print_timing_row("frontend_pkg_hit", unsafe { host_frontend_stat("package_hits") })
+    print_timing_row("frontend_pkg_mis", unsafe { host_frontend_stat("package_misses") })
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
@@ -495,7 +516,7 @@ fn wasm_target(target: String) -> bool {
 }
 
 fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
-    let root: String = unsafe { keel_host_project_root(project) }
+    let root: String = unsafe { host_project_root(project) }
     let entry: String = canonical_file(input)
     let mut relative_entry: String = entry
     if !str_eq(root, "") && !str_eq(entry, "") {
@@ -624,7 +645,7 @@ fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Resul
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64) -> String {
     let st: CompilerState = st_new(testing)
-    let patching = cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2
+    let patching = cache_open != 0 && unsafe { host_frontend_mode() } == 2
     write_state_cell(st.frontend_caching, cache_open)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
@@ -637,7 +658,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
-    let previous_width: i64 = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
+    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, in_path, starts, project) {
         if timings != 0 { timing_mark(timings, 2) }
@@ -652,7 +673,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
     }
-    let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
+    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
         !(opts.timings && opts.timings_json)
     if patching && emit_success_json && error_count(st) == 0 && !str_eq(kir, "") {
@@ -665,7 +686,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
-        unsafe { keel_host_frontend_disable_patch() }
+        unsafe { host_frontend_disable_patch() }
         return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
     }
     if opts.emit_sema_json {
@@ -678,13 +699,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return "" }
     }
     if cache_open != 0 && !str_eq(kir, "") {
-        let mode: i64 = unsafe { keel_host_frontend_mode() }
+        let mode: i64 = unsafe { host_frontend_mode() }
         if mode == 2 {
-            let changed: String = unsafe { keel_host_frontend_changed_package() }
+            let changed: String = unsafe { host_frontend_changed_package() }
             let changed_meta: String = canonical_bmeta_for(st, changed)
-            let patched = unsafe { keel_host_frontend_patch(kir, changed_meta) }
+            let patched = unsafe { host_frontend_patch(kir, changed_meta) }
             if patched == 0 {
-                unsafe { keel_host_frontend_disable_patch() }
+                unsafe { host_frontend_disable_patch() }
                 return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
             }
             let mut diagnostics = patch_diagnostics
@@ -698,7 +719,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
-            kir = unsafe { keel_host_frontend_kir() }
+            kir = unsafe { host_frontend_kir() }
         } else if mode == 0 {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
@@ -714,7 +735,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 let patchable = ivec_len(st.trait_implementations) == 0 &&
                     ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0
                 let shadowed_builtins = frontend_shadowed_builtins(st)
-                let _stored: i64 = unsafe { keel_host_frontend_store(kir, flag(patchable), shadowed_builtins) }
+                let _stored: i64 = unsafe { host_frontend_store(kir, flag(patchable), shadowed_builtins) }
             }
         }
     }
@@ -733,7 +754,7 @@ fn backend_build(kir: String, output: String, keep_obj: String, opt_level: i64, 
             keel_backend_link_shared_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
                 verify_llvm, retain_debug_obj)
         } else if release_line_tables && (opt_level == 2 || opt_level == 3) {
-            keel_host_link_release_kir(kir, output, keep_obj, opt_level, self_link, libraries,
+            host_link_release_kir(kir, output, keep_obj, opt_level, self_link, libraries,
                 verify_llvm, retain_debug_obj)
         } else {
             keel_backend_link_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
@@ -748,32 +769,47 @@ fn backend_build(kir: String, output: String, keep_obj: String, opt_level: i64, 
 
 fn shared_library_filename(input: String) -> String {
     let stem: String = path_stem(input)
-    let os: String = unsafe { keel_host_os() }
+    let os: String = unsafe { host_os() }
     if str_eq(os, "windows") { return stem + ".dll" }
     if str_eq(os, "macos") { return "lib" + stem + ".dylib" }
     return "lib" + stem + ".so"
 }
 
 fn debug_object_path(project: i64, output: String) -> String {
-    let root: String = unsafe { keel_host_project_root(project) }
+    let root: String = unsafe { host_project_root(project) }
     if str_eq(root, "") {
         return output + ".o"
     }
     let object: String = path_join(path_join(path_join(root, ".keel-cache"), "obj"),
         path_stem(output) + ".o")
-    let _created: i64 = unsafe { keel_host_create_output_directory(object) }
+    let _created: i64 = unsafe { host_create_output_directory(object) }
     return object
 }
 
+fn stage1_codegen_project(project: i64) -> i64 {
+    let handle = unsafe { keel_host_codegen_project_open(host_project_root(project),
+        host_project_cwd(project), host_project_input_count(project), host_project_x_dependency(project)) }
+    if handle == 0 { return 0 }
+    let overlays = host_project_overlays(project)
+    defer overlays.destroy()
+    for overlay in overlays {
+        if unsafe { keel_host_codegen_overlay_add(handle, overlay.path, overlay.text) } != 0 {
+            unsafe { keel_host_codegen_project_close(handle) }
+            return 0
+        }
+    }
+    return handle
+}
+
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
-    let input: String = unsafe { keel_host_project_input(project, index) }
+    let input: String = unsafe { host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
-    let library_output: i64 = unsafe { keel_host_project_library_output(project) }
+    let library_output: i64 = unsafe { host_project_library_output(project) }
     if wasm_target(opts.target) && library_output != 0 {
         cli_error("WebAssembly targets require an executable build")
         return 2
     }
-    unsafe { keel_host_reset_loaded_sources(project) }
+    unsafe { host_reset_loaded_sources(project) }
     if (wasm_target(opts.target) && (!str_eq(opts.kir_path, "") || str_eq(opts.wasm_chunks, "layered"))) || opts.wasm_trace ||
         str_eq(opts.release_symbols, "line-tables") || opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") || !str_eq(opts.probe, "") {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
@@ -784,21 +820,36 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let mut cache_open: i64 = 0
     if frontend_cache_eligible(command, opts) {
         cache_open = unsafe {
-            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts, project, input))
+            host_frontend_begin(project, frontend_cache_options_key(command, opts, project, input))
         }
     }
     let mut kir: String = ""
-    if cache_open != 0 && unsafe { keel_host_frontend_mode() } == 1 {
-        kir = unsafe { keel_host_frontend_kir() }
+    if cache_open != 0 && unsafe { host_frontend_mode() } == 1 {
+        kir = unsafe { host_frontend_kir() }
     } else {
         kir = compile_input(input, project, testing, opts, timings, cache_open, 0)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
+        opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
+    let split_project = context.get(STAGE1_WASM_SPLIT) ?? { 0 }
+    let codegen_project = if uses_codegen_project && split_project == 0 {
+        stage1_codegen_project(project)
+    } else { split_project }
+    if uses_codegen_project && codegen_project == 0 { return 1 }
+    defer {
+        if codegen_project != 0 && split_project == 0 {
+            unsafe { keel_host_codegen_project_close(codegen_project) }
+        }
+    }
+    let snapshot = if uses_codegen_project {
+        stage1_analyze_project_snapshot(input, project, 0, 0)
+    } else { "" }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
-        let status: i64 = unsafe { keel_host_wasm_chunks(project, input, opts.target, opts.opt_level,
-            opts.output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir) }
+        let status: i64 = unsafe { keel_host_codegen_wasm_chunks(codegen_project, input, opts.target, opts.opt_level,
+            opts.output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
         if timings != 0 { backend_timing_span(timings, started) }
         return status
     }
@@ -820,29 +871,29 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     let shared: bool = opts.shared || library_output == 2
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
-        let status: i64 = unsafe { keel_host_prepare_native_link(project, index, opts.target,
+        let status: i64 = unsafe { host_prepare_native_link(project, index, opts.target,
             flag(testing), libraries, opts.global_cache_dir, flag(archive)) }
         if status != 0 { return status }
-        libraries = unsafe { keel_host_native_link_args(project) }
+        libraries = unsafe { host_native_link_args(project) }
     }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        return unsafe { keel_host_run_probe(project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
-            flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+        return unsafe { keel_host_codegen_run_probe(codegen_project, input, kir, opts.probe, libraries, opts.args_start, flag(testing),
+            flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), snapshot) }
     }
     if str_eq(command, "build") {
         let mut output: String = opts.output
         if str_eq(output, "") {
             output = ""
-            if !opts.shared { output = unsafe { keel_host_project_output(project) } }
+            if !opts.shared { output = unsafe { host_project_output(project) } }
             if str_eq(output, "") {
                 output = shared_library_filename(input)
                 if !shared {
                     output = "a.out"
-                    if !str_eq(unsafe { keel_host_executable_suffix() }, "") { output = "a.exe" }
+                    if !str_eq(unsafe { host_executable_suffix() }, "") { output = "a.exe" }
                     if wasm_target(opts.target) { output = "a.wasm" }
                 }
-            } else if unsafe { keel_host_create_output_directory(output) } != 0 {
+            } else if unsafe { host_create_output_directory(output) } != 0 {
                 return 1
             }
         }
@@ -857,11 +908,11 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         let rc: i64 = if archive {
             unsafe { keel_backend_archive_kir(kir, output, object_path, opts.opt_level, libraries, flag(opts.verify_llvm)) }
         } else if opts.wasm_trace {
-            unsafe { keel_host_wasm_trace(project, input, opts.target, opts.opt_level,
-                output, object_path, flag(opts.wasm_debug), libraries, kir) }
+            unsafe { keel_host_codegen_wasm_trace(codegen_project, input, opts.target, opts.opt_level,
+                output, object_path, flag(opts.wasm_debug), libraries, kir, snapshot) }
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
-            unsafe { keel_host_observed_build(project, input, kir, output, object_path, opts.opt_level, libraries,
-                flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables"))) }
+            unsafe { keel_host_codegen_observed_build(codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
+                flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")), snapshot) }
         } else if wasm_target(opts.target) {
             if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
@@ -874,12 +925,12 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings)
         }
-        if rc == 0 { return unsafe { keel_host_finish_project_build(project, index, output) } }
+        if rc == 0 { return unsafe { host_finish_project_build(project, index, output) } }
         return rc
     }
     let directory: String = scratch_directory()
     if str_eq(directory, "") { return 1 }
-    let executable: String = directory + "/program" + unsafe { keel_host_executable_suffix() }
+    let executable: String = directory + "/program" + unsafe { host_executable_suffix() }
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
     if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
@@ -887,13 +938,13 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
         flag(opts.verify_llvm), retain, false, false)
     if timings != 0 { capture_backend_timings(timings) }
     if rc == 0 {
-        let cwd: String = unsafe { keel_host_project_cwd(project) }
+        let cwd: String = unsafe { host_project_cwd(project) }
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if testing {
-            rc = unsafe { keel_host_run_test(executable, cwd, flag(opts.test_sim),
+            rc = unsafe { host_run_test(executable, cwd, flag(opts.test_sim),
                 opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
         } else {
-            rc = unsafe { keel_host_run(executable, opts.args_start, cwd) }
+            rc = unsafe { host_run_inherited(executable, opts.args_start, cwd) }
         }
     }
     let _binary: i64 = unsafe { keel_remove_file(executable) }
@@ -950,6 +1001,10 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
+    return stage1_analyze_project_snapshot(entry_path, 0, overlay_handle, include_lints)
+}
+
+fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
     let st: CompilerState = st_new(false)
@@ -960,7 +1015,7 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(want_lints))
     let starts: i64 = ivec_new()
-    if load_program(st, entry_path, starts, 0) {
+    if load_program(st, entry_path, starts, project) {
         if error_count(st) == 0 {
             let _kir: String = compile_program_to_kir(st, starts, 0)
         }
@@ -989,7 +1044,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
     configure_annotation_target_triple(st, triple)
     write_state_cell(st.analysis_site_index, sym_index_new())
     let starts = ivec_new()
-    let previous_width = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
+    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut emitted = false
     if load_program(st, input, starts, project) && error_count(st) == 0 {
         // The loader snapshots sources in the same order as the host records
@@ -997,7 +1052,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
         let mut i = 0
         while i < ivec_len(st.snapshot_file_records) {
             let details = ivec_get(ivec_get(st.snapshot_file_records, i), 0)
-            if str_eq(svec_get(details, 0), " ") && unsafe { keel_host_analysis_empty_overlay(project, i) } != 0 {
+            if str_eq(svec_get(details, 0), " ") && unsafe { host_analysis_empty_overlay(project, i) } != 0 {
                 svec_set(details, 0, "")
             }
             i += 1
@@ -1007,7 +1062,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
             emitted = emit_analysis(st, kir, path, filter, stage1_version())
         }
     }
-    let _width = unsafe { keel_host_set_pointer_width(previous_width) }
+    let _width = unsafe { host_set_pointer_width(previous_width) }
     if emitted { return "" }
     return diagnostic_json(st, input)
 }
@@ -1016,22 +1071,39 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return compile_input(input, project, testing != 0, opts, 0, 0, 0)
+    return stage1_frontend(|| { return compile_input(input, project, testing != 0, opts, 0, 0, 0) })
 }
 
-@export(symbol: "keel_stage1_verify_split_sources")
-fn stage1_verify_split_sources(entry_path: String, project: i64, target: String) -> String {
+
+@export(symbol: "keel_stage1_codegen_overlay_insert")
+fn stage1_codegen_overlay_insert(overlay: i64, path: String, text: String) {
+    let _added = host_overlay_insert(overlay, path, text)
+}
+
+
+@export(symbol: "keel_stage1_codegen_overlay_project")
+fn stage1_codegen_overlay_project(project: i64, path: String, text: String) {
+    host_set_analysis_overlay(project, path, text)
+}
+
+
+@export(symbol: "keel_stage1_codegen_verify_split_sources")
+fn stage1_verify_split_sources(entry_path: String, project: i64, target: String, files: i64) -> String {
+    let overlay = host_overlay_new()
+    unsafe { keel_host_codegen_overlay_copy(files, overlay) }
+
     let st: CompilerState = st_new(false)
     configure_annotation_target_triple(st, target)
+    write_state_cell(st.overlay_handle, overlay)
     write_state_cell(st.structured_output, 1)
     write_state_cell(st.json_diagnostics, 1)
     let starts: i64 = ivec_new()
-    let previous_width: i64 = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
+    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
         kir = compile_program_to_kir(st, starts, 0)
     }
-    let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
+    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     hir_modal_check_trap_decisions(st)
     if error_count(st) == 0 && !str_eq(kir, "") { return "" }
     let mut i: i64 = 0
@@ -1068,7 +1140,15 @@ fn stage1_dispatch_compiler(plan: DriverCommandPlan) -> i64 {
     return stage1_compile_command(plan.command, opts)
 }
 
-fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
+fn stage1_compile_command(command: String, opts: CliOptions) -> i64 {
+    let report = host_begin_build_timings()
+    defer host_close_build_timings(report)
+    with (STAGE1_BUILD_TIMINGS: report) {
+        return stage1_compile_command_with_timings(command, opts, report)
+    }
+}
+
+fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, report: HostBuildTimings) -> i64 {
     if opts.target != "" && !wasm_target(opts.target) {
         if unsafe { keel_backend_is_host_target(opts.target) } == 0 {
             cli_error("unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target")
@@ -1082,7 +1162,6 @@ fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
     }
     let mut timings: i64 = 0
     if opts.timings {
-        if str_eq(command, "build") { unsafe { keel_host_begin_build_timings() } }
         timings = timings_new()
     }
     let project = stage1_open_project(opts.input, command, opts.target,
@@ -1104,31 +1183,35 @@ fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
         return 1
     }
     if timings != 0 { timing_mark(timings, 1) }
-    if !str_eq(opts.wasm_split_plan, "") {
-        let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
-        if status != 0 {
-            unsafe { keel_host_close_project(project) }
-            if status < 0 { return 0 }
-            return status
-        }
+    defer host_close_project(project)
+    let count = host_project_input_count(project)
+    let mut codegen_project = 0
+    defer { unsafe { keel_host_codegen_project_close(codegen_project) } }
+    if opts.wasm_split_plan != "" {
+        let input = if count == 1 { host_project_input(project, 0) } else { "" }
+        codegen_project = stage1_codegen_project(project)
+        if codegen_project == 0 { return 1 }
+        let status = unsafe { keel_host_codegen_prepare_wasm_split(codegen_project, input, project,
+            opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
+        if status != 0 { return if status < 0 { 0 } else { status } }
     }
-    let count = unsafe { keel_host_project_input_count(project) }
-    let mut result = build_engine_execute_project(count, opts.analysis_path != "",
-        |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
-    unsafe { keel_host_close_project(project) }
+    let mut result = with (STAGE1_WASM_SPLIT: codegen_project) {
+        build_engine_execute_project(count, opts.analysis_path != "",
+            |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
+    }
     if timings != 0 {
         let now: i64 = unsafe { keel_monotonic_now_ns() }
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
         if str_eq(command, "build") {
             let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
-            let timing_status: i64 = unsafe { keel_host_finish_build_timings(opts.timings_chrome, format,
+            let timing_status: i64 = host_finish_build_timings(report, opts.timings_chrome, format,
                 ivec_get(timings, 10), ivec_get(timings, 6), ivec_get(timings, 7), ivec_get(timings, 8),
-                ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14)) }
+                ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14))
             if format == 0 { print_timings(timings, true) }
             if result == 0 { result = timing_status }
         } else { print_timings(timings, opts.json_diagnostics) }
     }
-    unsafe { keel_host_frontend_end() }
+    unsafe { host_frontend_end() }
     return result
 }
 
@@ -1174,7 +1257,7 @@ fn stage1_check_report(plan: DriverCommandPlan) -> i64 {
 
 fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String] {
     let project = try stage1_open_project(path, "check", opts.target, flag(opts.system_libs), 0, 0, buf_as_str(opts.definitions))
-    defer { unsafe { keel_host_close_project(project) } }
+    defer { unsafe { host_close_project(project) } }
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     let encoded = with (mem: arena) { Bytes.owned_from_str(stage1_check_source_snapshot(path, opts, project)) }
@@ -1193,8 +1276,8 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(!opts.syntax_only))
     let starts = ivec_new()
-    let previous_width = unsafe { keel_host_set_pointer_width(configured_pointer_width(st)) }
-    defer { let _width = unsafe { keel_host_set_pointer_width(previous_width) } }
+    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
+    defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
         else { let _kir = compile_program_to_kir(st, starts, 0) }
@@ -1204,9 +1287,8 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
 
 fn stage1_open_project(input: String, command: String, target: String, system_libs: i64,
     eject: i64, help: i64, definitions: String) -> Result[i64, String] {
-    let project = unsafe { keel_host_resolve_project(input, command, target, system_libs, eject, help, definitions) }
-    if project == 0 { return Err(unsafe { keel_host_project_error() }) }
-    return Ok(project)
+    return host_resolve_project_with_compiler(input, command, target, system_libs, eject, help,
+        definitions, stage1_compile_build_artifact)
 }
 
 fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
@@ -1216,7 +1298,39 @@ fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> b
 }
 
 fn stage1_special(plan: DriverCommandPlan) -> i64 {
-    return unsafe { keel_host_dispatch_current_tool(keel_argc()) }
+    if plan.command == "cache" {
+        return host_cache_cli(plan.program_args) catch error { cli_error(error); 2 }
+    }
+    if plan.command == "init" {
+        host_init_project(plan.program_args) catch error { cli_error(error); return 1 }
+        return 0
+    }
+    if plan.command == "inspect" {
+        let path = plan.program_args.get(0) ?? { "" }
+        if path == "ai-context" {
+            return host_inspect_context(plan.program_args, stage1_lint_analysis) catch error { cli_error(error); 2 }
+        }
+        if path == "" { cli_error("inspect requires a source file"); return 2 }
+        if path == "--help" || path == "-h" { println("usage: keelc inspect <file.keel>"); return 0 }
+        let snapshot = stage1_analysis_with_flags(path, 0) catch error { cli_error(error); return 1 }
+        println(snapshot)
+        let diagnostics = driver_lint_array(snapshot, "diagnostics")
+        defer diagnostics.destroy()
+        for diagnostic in diagnostics {
+            if driver_lint_text(diagnostic, "severity") == "error" { return 1 }
+        }
+        return 0
+    }
+    if plan.command == "test" {
+        let argv = hps_argv(0)
+        defer argv.destroy()
+        return host_test_report(hps_compiler_path(argv.index_get(0)), argv)
+    }
+    if plan.command == "wasm" || plan.command == "bench" || plan.command == "profile" || plan.command == "debug" {
+        return unsafe { keel_host_codegen_tool(keel_argc()) }
+    }
+    cli_error("unsupported command " + plan.command)
+    return DRIVER_USAGE
 }
 
 fn stage1_compile_target(plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
@@ -1262,16 +1376,37 @@ fn stage1_c_interface(path: String) -> Result[DriverCInterface, String] {
     return Err("C header emission requires a compiler command")
 }
 
+fn stage1_worker_analyze(request: HostAnalysisRequest) -> Result[HostAnalysisResult, String] {
+    let project = try stage1_open_project(request.entry, "check", request.target, 0, 0, 0, "")
+    defer host_close_project(project)
+    let _input = host_project_input(project, 0)
+    let count = svec_len(request.overlay)
+    let mut index = 0
+    while index + 1 < count {
+        host_set_analysis_overlay(project, svec_get(request.overlay, index), svec_get(request.overlay, index + 1))
+        index += 2
+    }
+    let document = Vec[String].new()
+    defer document.destroy()
+    let path = if request.output == "" { request.entry } else { request.output }
+    let sink = |text: String| -> i64 { document.push(text); return 0 }
+    let diagnostics = stage1_frontend(|| {
+        return host_analysis_scope(sink, || {
+            return stage1_check_analysis(request.entry, project, request.target, request.filter, path)
+        })
+    })
+    return Ok(HostAnalysisResult { document: document.get(0) ?? { "" }, diagnostics: diagnostics })
+}
+
 fn main() -> i64 {
     let argc = unsafe { keel_argc() }
-    unsafe { keel_host_register_stage1_analyzer(0) }
     if argc >= 3 {
         let command = unsafe { keel_argv(1) }
         if command == "check" {
             let mut index = 2
             while index < argc {
                 if (unsafe { keel_argv(index) }) == "--analysis-worker" {
-                    if argc == 3 { return unsafe { keel_host_run_analysis_worker() } }
+                    if argc == 3 { return host_run_analysis_worker(stage1_worker_analyze) }
                     cli_error("use keelc check --analysis-worker without additional arguments")
                     return 2
                 }
@@ -1279,7 +1414,7 @@ fn main() -> i64 {
             }
         }
         if command == "inspect" && (unsafe { keel_argv(2) }) == "wire-shape" {
-            return inspect_wire_cli(argc)
+            return stage1_frontend(|| { return inspect_wire_cli(argc) })
         }
     }
     stage1_init_streams()
@@ -1300,9 +1435,15 @@ fn main() -> i64 {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     return with (mem: arena) {
-        driver_main_with_compiler(argv, services, Some(DriverExecutable {
+        if let Some(status) = host_obs_cli(argv) { return status }
+        if argv.len() > 1 && argv.index_get(1) == "tidy" {
+            let args = hps_argv(2)
+            defer args.destroy()
+            return host_run_tidy(args)
+        }
+        stage1_frontend(|| { return driver_main_with_compiler(argv, services, Some(DriverExecutable {
             compile: stage1_dispatch_compiler, analyze_overlay: stage1_lint_analysis, fetch: stage1_fetch,
             lsp: driver_lsp_run_stdio,
-        }))
+        })) })
     }
 }

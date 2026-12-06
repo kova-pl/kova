@@ -82,16 +82,16 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error);
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay, const ProjectImportContext& project,
-                        std::string_view kir, const WasmSplitBuild* split = nullptr);
+                        std::string_view kir, const WasmSplitBuild* split = nullptr, std::string_view snapshot_json = {});
 
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
-                      bool self_link, bool release_symbols);
+                      bool self_link, bool release_symbols, std::string_view snapshot_json = {});
 
 using RunProbeProgram = std::function<int64_t(const std::string&, const std::string&, const std::string&)>;
 int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
                       std::size_t input_count, const char* input, const char* kir, const char* text,
                       const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                      const RunProbeProgram& run);
+                      const RunProbeProgram& run, std::string_view snapshot_json = {});
 
 }  // namespace keel::driver::host_detail

@@ -1,5 +1,8 @@
 package keelc_stage1
 
+import host_platform_services
+
+import driver_inspect
 import driver_cli
 import driver_check
 import driver_fmt_lint
@@ -218,38 +221,6 @@ fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
     return driver_write(report.output, services.out, report.status)
 }
 
-extern "C" fn keel_host_governance_report(input: String, base: String, evidence: String, compiler: String, ack_all: i64) -> String
-extern "C" fn keel_host_lint_profile_report(report: String, profile: String, manifest: String, json: i64) -> String
-
-fn driver_governance(plan: DriverCommandPlan, services: DriverServices) -> i64 {
-    if plan.action == "help" {
-        return driver_write("usage: keelc check [file|project] --ci-governance [--governance-base=<ref>] " +
-            "[--governance-evidence=<path>] [--json]\n", services.out, DRIVER_SUCCESS)
-    }
-    let input = if plan.inputs.is_empty() { "" } else { plan.inputs.index_get(0) }
-    let mut base = env_get("KEEL_CI_GOVERNANCE_BASE") ?? { "" }
-    if base == "" { base = env_get("GITHUB_BASE_SHA") ?? { "" } }
-    if base == "" {
-        let reference = env_get("GITHUB_BASE_REF") ?? { "" }
-        if reference != "" { base = "origin/" + reference }
-    }
-    base = driver_option(plan, "--governance-base") ?? { base }
-    let evidence = driver_option(plan, "--governance-evidence") ?? { env_get("KEEL_CI_GOVERNANCE_EVIDENCE") ?? { "" } }
-    let ack_all = if driver_has_option(plan, "--ack-all") { 1 } else { 0 }
-    let report = unsafe { keel_host_governance_report(input, base, evidence, services.compiler, ack_all) }
-    let error = driver_lint_text(report, "error")
-    if error != "" { return driver_write("error: " + error + "\n", services.err, DRIVER_USAGE) }
-    let status = if driver_lint_flag(report, "ok") { DRIVER_SUCCESS } else { DRIVER_FAILURE }
-    if plan.json_diagnostics { return driver_write(report + "\n", services.out, status) }
-    let findings = driver_lint_array(report, "findings")
-    defer findings.destroy()
-    for finding in findings {
-        if !services.err(driver_lint_text(finding, "code") + " " + driver_lint_text(finding, "scope") + ": " +
-            driver_lint_text(finding, "message") + "\n") { return DRIVER_USAGE }
-    }
-    return status
-}
-
 fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
     analyze: fn(String, String) -> Result[String, String]) -> i64 {
     let options = DriverLintOptions {
@@ -280,8 +251,8 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
         return DRIVER_USAGE
     }
     if profile != "" {
-        let attribution = unsafe { keel_host_lint_profile_report(driver_lint_json(report, options), profile,
-            manifest, if plan.json_diagnostics { 1 } else { 0 }) }
+        let attribution = inspect_lint_profile_report(driver_lint_json(report, options), profile,
+            manifest, plan.json_diagnostics)
         if starts_with(attribution, "error: ") { return driver_write(attribution, services.err, DRIVER_FAILURE) }
         let output = if plan.json_diagnostics { attribution } else { driver_lint_text_report(report, options) + attribution }
         return driver_write(output, services.out, report.status)
@@ -340,7 +311,7 @@ fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
 // even when their special callback only implements built-in tools.
 fn driver_external_available(command: String, compiler: String) -> bool {
     let name = "keel-" + command
-    let suffix = unsafe { keel_host_executable_suffix() }
+    let suffix = unsafe { host_executable_suffix() }
     let beside = path_join(path_dirname(replace_all(compiler, "\\", "/")), name)
     if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
     for key in ["KEEL_TOOL_PATH", "PATH"] {
@@ -380,7 +351,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
     if driver_plan_status(plan) != DRIVER_SUCCESS { return driver_usage_errors(plan, services) }
     if executable.is_some() && plan.command == "check" && driver_has_option(plan, "--ci-governance") {
-        return driver_governance(plan, services)
+        return host_run_governance(plan, services.compiler, services.out, services.err)
     }
     if plan.command == "bindgen" && plan.action == "host" && executable.is_some() {
         return driver_bindgen(plan, services)
@@ -389,6 +360,9 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
         if let Some(adapter) = executable { return adapter.fetch(plan.program_args, services.out, services.err) }
     }
     if plan.action == "host" && (plan.command != "lint" || executable.is_none()) {
+        if executable.is_some() && !driver_command_known(plan.command) {
+            return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
+        }
         if driver_command_known(plan.command) || driver_external_available(plan.command, services.compiler) { return services.special(plan) }
         let name = "keel-" + plan.command
         return driver_write("keelc: unknown subcommand '" + plan.command + "' " +

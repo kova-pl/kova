@@ -405,7 +405,7 @@ void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
 // The Stage-1 snapshot describes the same inputs as KIR, including the resolved import paths.
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
                         const ProjectImportContext& project, std::string_view kir,
-                        const WasmSplitBuild* split) {
+                        const WasmSplitBuild* split, std::string_view snapshot_json) {
     if (kir.empty()) {
         const auto compiler = wasm_stage1_compiler();
         const auto opt = opts.opt_level == build::opt_size ? "s" : opts.opt_level == build::opt_min_size ? "z" :
@@ -422,7 +422,8 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
         return static_cast<int>(keel_backend_run(compiler.c_str(), argv.data(), argv.size()));
     }
 
-    const auto snapshot = analyze_with_stage1(opts.input_path, overlay, false);
+    const auto snapshot = snapshot_json.empty() ? analyze_with_stage1(opts.input_path, overlay, false)
+                                                : parse_stage1_snapshot(snapshot_json);
     if (!snapshot || snapshot->files.empty()) throw std::runtime_error("cannot resolve Stage-1 WASM package graph");
     const auto input = fs::weakly_canonical(fs::absolute(opts.input_path));
     const auto resolve = [&](const fs::path& path) { return fs::weakly_canonical(input.parent_path() / path); };
@@ -573,8 +574,8 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
 
 int finish_observed_build(const Options& opts, const std::string& output, const ProjectImportContext& project,
                            const SourceOverlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
-                           const codegen::KirSourceLocationTable* locations = nullptr) {
-    const auto snapshot = observation_snapshot(opts.input_path, overlay);
+                           const codegen::KirSourceLocationTable* locations, std::string_view snapshot_json) {
+    const auto snapshot = snapshot_json.empty() ? observation_snapshot(opts.input_path, overlay) : std::string(snapshot_json);
     const auto sema = sema::JsonReader(snapshot).read();
     for (const auto& diagnostic : sema.at("diagnostics").items())
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
@@ -742,7 +743,7 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
 
 int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
-                      bool self_link, bool release_symbols) {
+                      bool self_link, bool release_symbols, std::string_view snapshot_json) {
     sema::TypePool types;
     ir::IrModule module;
     codegen::KirModuleContracts contracts;
@@ -767,7 +768,7 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
     if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
         !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
         throw std::runtime_error(error);
-    return finish_observed_build(options, output, project, &overlay, frames, &locations);
+    return finish_observed_build(options, output, project, &overlay, frames, &locations, snapshot_json);
 }
 
 void print_probe_status(std::string_view status, std::string_view data) {
@@ -779,7 +780,7 @@ void print_probe_status(std::string_view status, std::string_view data) {
 int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
                       std::size_t input_count, const char* input, const char* kir, const char* text,
                       const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                      const RunProbeProgram& run) {
+                      const RunProbeProgram& run, std::string_view snapshot_json) {
     try {
         const auto spec = build::parse_ephemeral_probe(text);
         if (!spec) {
@@ -787,7 +788,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
             return 2;
         }
         if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
-        const auto snapshot = observation_snapshot(input, &overlay);
+        const auto snapshot = snapshot_json.empty() ? observation_snapshot(input, &overlay) : std::string(snapshot_json);
         const auto semantic = sema::JsonReader(snapshot).read();
         const auto& declarations = semantic.at("symbols").items();
         const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
