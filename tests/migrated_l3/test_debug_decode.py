@@ -70,6 +70,10 @@ V2_FRAMES = 3960
 V2_MAX_FRAMES = 32
 V2_MODULE_BASE = 4728
 FATAL_SUMMARY = 4736
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+RELEASE_SIDECAR_REQUIRED = unittest.skipIf(
+    os.name == "nt", "release line-table sidecars require Mach-O or ELF"
+)
 
 NESTED_KIR = '''KIR 2
 PACKAGE "app"
@@ -217,14 +221,14 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         cls.backend_rsp = rsp
         cls.dwarfdump = find_llvm_tool("llvm-dwarfdump")
         cls.suite = TemporaryDirectory(prefix="keel-debug-decode-migration-")
-        cls.probe = Path(cls.suite.name) / "abi-probe"
+        cls.probe = Path(cls.suite.name) / ("abi-probe" + EXE_SUFFIX)
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
             src = Path(cls.suite.name) / "abi_probe.keel"
             src.write_text(PROBE, encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
             clang = find_llvm_tool("clang")
-            if clang is None:
+            if not clang:
                 raise RuntimeError("clang is required to build the null-argument C ABI shim")
             shim = Path(cls.suite.name) / "null_shim.c"
             shim.write_text(SHIM, encoding="utf-8")
@@ -307,7 +311,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.need_probe()
         kir = self.work / f"{label}.kir"
         kir.write_text(text, encoding="utf-8")
-        exe = self.work / label
+        exe = self.work / (label + EXE_SUFFIX)
         obj = self.work / f"{label}.o"
         result = subprocess.run(
             [str(self.probe), probe_mode, str(kir), str(exe), str(obj)],
@@ -363,6 +367,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_metadata(self):
         # test_debug_decode.cpp:184-217 plus main:409-417 object parity.
         first, first_obj = self.link(
@@ -399,6 +404,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_sidecar(self):
         # test_debug_decode.cpp:252-273.
         self.need_dwarf()
@@ -425,6 +431,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertNotIn("DW_TAG", self.dwarfdump_debug(exe))
         self.assertIn("DW_TAG", self.dwarfdump_debug(debug))
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_external_source_paths(self):
         # test_debug_decode.cpp:156-181. path_virtualizer itself is blocker 1.
         first, first_obj = self.link(self.kir("../dep-a/src/../util.keel", "../dep-b/util.keel"), "external-a")
@@ -437,6 +444,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         second, second_obj = self.link(self.kir("../dep-a/util.keel", "../dep-b/util.keel"), "external-b")
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_symbolization(self):
         # test_debug_decode.cpp:275-372.
         exe, _ = self.link(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), "symbols")
@@ -534,6 +542,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(partial["frames"][0]["inline_chain"], [])
         self.assertEqual(text, self.decode(mismatch_path, self.work))
 
+    @RELEASE_SIDECAR_REQUIRED
     def test_release_c_bridge(self):
         # test_debug_decode.cpp:374-381 (C ABI at -O2).
         self.need_probe()

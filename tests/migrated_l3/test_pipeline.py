@@ -790,7 +790,14 @@ class Phase0CliTests(Case):
     def test_release_symbols_line_tables_builds_executable(self) -> None:
         source = self.source('symbols.keel', 'fn main() -> i64 { return 0 }\n')
         binary = self.work / f'symbols{SUFFIX}'
-        self.ok(['build', source, '-O3', '--release-symbols=line-tables', '-o', binary])
+        args = ['build', source, '-O3', '--release-symbols=line-tables', '-o', binary]
+        if os.name == 'nt':
+            result = self.invoke(args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('release line-table sidecars require a Mach-O or ELF executable', result.stderr)
+            self.assertFalse(binary.exists())
+            return
+        self.ok(args)
         self.assertIsFile(binary)
         run = subprocess.run([str(binary)], cwd=self.work, env=self.env, text=True, capture_output=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
