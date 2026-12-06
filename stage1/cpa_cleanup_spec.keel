@@ -1,0 +1,82 @@
+package keelc_stage1
+
+// CPA-C5 (KOV-874): Dynamic cleanup obligation instances, exit decision table & trace specification.
+// Pure Kovar module (zero C/C++ additions).
+
+const CPA_CLEANUP_KIND_DEFER: i64 = 1
+const CPA_CLEANUP_KIND_ERRDEFER: i64 = 2
+const CPA_CLEANUP_KIND_USING: i64 = 3
+
+const CPA_EXIT_REASON_NORMAL: i64 = 0
+const CPA_EXIT_REASON_ERROR: i64 = 1
+const CPA_EXIT_REASON_BREAK_CONTINUE: i64 = 2
+const CPA_EXIT_REASON_TRAP_UNSUPPORTED: i64 = 3
+
+const CPA_BODY_OUTCOME_RETURNED: i64 = 0
+const CPA_BODY_OUTCOME_FAILED: i64 = 1
+const CPA_BODY_OUTCOME_TRANSFERRED: i64 = 2
+const CPA_BODY_OUTCOME_DIVERGED: i64 = 3
+
+struct CpaCleanupInstance {
+    reg_site_id: i64
+    activation_epoch: i64
+    scope_depth: i64
+    kind: i64
+    resource_moved_or_disarmed: bool
+}
+
+struct CpaCleanupStepVerdict {
+    exit_supported: bool
+    should_attempt: bool
+    counts_as_released: bool
+    terminates_unwind_early: bool
+}
+
+fn cpa_same_dynamic_obligation(a: CpaCleanupInstance, b: CpaCleanupInstance) -> bool {
+    // Loop re-executions share reg_site_id but carry distinct activation_epoch!
+    return a.reg_site_id == b.reg_site_id && a.activation_epoch == b.activation_epoch
+}
+
+fn cpa_eval_cleanup_step(inst: CpaCleanupInstance, floor_depth: i64, exit_reason: i64, body_outcome: i64) -> CpaCleanupStepVerdict {
+    if exit_reason == CPA_EXIT_REASON_TRAP_UNSUPPORTED {
+        return CpaCleanupStepVerdict {
+            exit_supported: false,
+            should_attempt: false,
+            counts_as_released: false,
+            terminates_unwind_early: true,
+        }
+    }
+    if inst.scope_depth <= floor_depth {
+        return CpaCleanupStepVerdict {
+            exit_supported: true,
+            should_attempt: false,
+            counts_as_released: false,
+            terminates_unwind_early: false,
+        }
+    }
+    if inst.kind == CPA_CLEANUP_KIND_ERRDEFER && exit_reason != CPA_EXIT_REASON_ERROR {
+        return CpaCleanupStepVerdict {
+            exit_supported: true,
+            should_attempt: false,
+            counts_as_released: false,
+            terminates_unwind_early: false,
+        }
+    }
+    if inst.kind == CPA_CLEANUP_KIND_USING && inst.resource_moved_or_disarmed {
+        return CpaCleanupStepVerdict {
+            exit_supported: true,
+            should_attempt: false,
+            counts_as_released: false,
+            terminates_unwind_early: false,
+        }
+    }
+    // Attempt is NOT automatically treated as successful resource release!
+    let released: bool = body_outcome == CPA_BODY_OUTCOME_RETURNED
+    let early_stop: bool = body_outcome == CPA_BODY_OUTCOME_TRANSFERRED || body_outcome == CPA_BODY_OUTCOME_DIVERGED
+    return CpaCleanupStepVerdict {
+        exit_supported: true,
+        should_attempt: true,
+        counts_as_released: released,
+        terminates_unwind_early: early_stop,
+    }
+}
