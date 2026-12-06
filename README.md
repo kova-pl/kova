@@ -6,7 +6,12 @@
   </picture>
 </p>
 
-[Kova](https://github.com/kova-pl/kova) is a systems programming language focused on ownership and memory safety, structured concurrency, and a self-hosted native/Wasm compiler toolchain.
+<p align="center">
+  <strong>The systems language designed for agents.</strong><br />
+  <sub>Explicit · Deterministic · Native-fast</sub>
+</p>
+
+[Kova](https://github.com/kova-pl/kova) is a systems programming language designed for agents — explicit, deterministic, and native-fast — focused on ownership and memory safety, structured concurrency, and a self-hosted native/Wasm compiler toolchain.
 
 > **Experimental / pre-1.0:** Kova is under active early development. The language, compiler, standard library, tooling, and binary formats may change without notice. Kova is not production-ready.
 
