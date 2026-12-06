@@ -31,7 +31,7 @@ def load_manifest(path, root):
                          f"missing={sorted(suites.keys() - directories)}")
     for name, suite in suites.items():
         if not isinstance(suite, dict) or suite.get("kind") not in {
-                "shell", "unittest", "keel", "external"}:
+                "shell", "unittest", "kova", "keel", "external"}:
             raise ValueError(f"invalid suite: {name}")
         files = suite.get("files")
         if not isinstance(files, list) or not files or len(files) != len(set(files)):
@@ -102,7 +102,7 @@ def run_suite(name, suite, root, compiler, bash):
     elif kind == "unittest":
         commands = [[sys.executable, "-B", "-m", "unittest", "discover", "-v",
                      "-s", str(base), "-t", str(base)]]
-    elif kind == "keel":
+    elif kind in {"kova", "keel"}:
         if not compiler:
             raise ValueError(f"suite {name} requires --compiler")
         commands = [[compiler, "run", str(base / file)] for file in suite["files"]]
@@ -110,7 +110,7 @@ def run_suite(name, suite, root, compiler, bash):
         raise ValueError(f"suite {name} is registered externally: {suite['reason']}")
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     if compiler:
-        environment.update(KEELC=compiler, KOVAR_BIN=compiler)
+        environment.update(KOVA_BIN=compiler, KEELC=compiler)
     # Keep output file-backed: some suites emit large compiler diagnostics.
     with tempfile.TemporaryDirectory(prefix=f"dwu-{name}-") as scratch:
         environment["TMPDIR"] = scratch
@@ -144,7 +144,7 @@ def argument_parser():
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--suite")
     mode.add_argument("--build-dir", type=Path)
-    parser.add_argument("--compiler")
+    parser.add_argument("--compiler", default=os.environ.get("KOVA_BIN") or os.environ.get("KEELC"))
     parser.add_argument("--bash", default="bash")
     parser.add_argument("--ctest", default="ctest")
     parser.add_argument("--config", default="")
