@@ -1,10 +1,10 @@
-# Kovar Embedded FS Backend
+# Kova Embedded FS Backend
 
-`std.fs.embed` implements the `std.fs.capability.Fs` contract over an
-immutable, path-sorted collection of embedded files and directories. It never
-touches the host filesystem and never returns mutable access to asset storage.
-The checked-in bridge source uses `.keel`; the intended Kovar source name is
-`embed.kova`.
+`std.fs.embed` implements the `std.fs.capability.Fs` contract for
+[Kova](https://github.com/kova-pl/kova) over an immutable, path-sorted
+collection of embedded files and directories. It never touches the host
+filesystem and never returns mutable access to asset storage. The checked-in
+bridge source uses `.keel`; the intended Kova source name is `embed.kova`.
 
 ## Construction
 
@@ -17,7 +17,7 @@ import std.fs.embed.{EmbedEntry, EmbedFs}
 
 fn site_assets() -> Result[EmbedFs, std.fs.capability.FsError] {
     let entries = Vec[EmbedEntry].create()
-    entries.push(EmbedEntry.file("index.html", "<h1>Keel</h1>"))
+    entries.push(EmbedEntry.file("index.html", "<h1>Kova</h1>"))
     entries.push(EmbedEntry.file("assets/app.css", "body { margin: 0; }"))
     entries.push(EmbedEntry.directory("assets/empty"))
     return EmbedFs.from_entries(entries)
