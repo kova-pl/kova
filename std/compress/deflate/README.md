@@ -1,6 +1,8 @@
 # `std.compress.deflate`
 
-Bounded RFC 1951 raw Deflate block codec for Kovar.
+Bounded RFC 1951 raw Deflate block codec for
+[Kova](https://github.com/kova-pl/kova). The checked-in source uses the `*.keel`
+bootstrap extension; the public Kova source name is `deflate.kova`.
 
 The module implements stored (`BTYPE=00`), fixed Huffman (`BTYPE=01`), and
 dynamic Huffman (`BTYPE=10`) blocks. The encoder uses a 32 KiB sliding window,

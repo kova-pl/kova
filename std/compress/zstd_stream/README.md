@@ -1,6 +1,7 @@
 # `std.compress.zstd_stream`
 
-Incremental Zstandard frame adapters written in Kovar.
+Incremental Zstandard frame adapters written in
+[Kova](https://github.com/kova-pl/kova).
 
 ## Decoder
 
