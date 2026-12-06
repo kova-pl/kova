@@ -67,6 +67,7 @@ KIR 2
 EXT keel_io_reactor_create i64
 EXT keel_io_reactor_destroy void i64
 EXT keel_io_reactor_sleep_ns i64 i64 i64 i64
+EXT keel_sl_coro_destroy void ptr:void
 FN make_reactor i64
 RET (call keel_io_reactor_create)
 ENDFN
@@ -76,6 +77,11 @@ EXPR (call keel_io_reactor_destroy (var reactor))
 RET
 ENDFN
 ATTR fn drop_reactor export "test_drop_reactor"
+FN destroy_sleep void handle:ptr:void
+EXPR (call keel_sl_coro_destroy (var handle))
+RET
+ENDFN
+ATTR fn destroy_sleep export "test_destroy_sleep"
 FN sleep i64 reactor:i64 ns:i64 token:i64
 RET (call keel_io_reactor_sleep_ns (var reactor) (var ns) (var token))
 ENDFN
@@ -649,7 +655,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
         create.argtypes, create.restype = [], ctypes.c_int64
         close = library.test_drop_reactor
         close.argtypes, close.restype = [ctypes.c_int64], None
-        destroy = library.keel_sl_coro_destroy
+        destroy = library.test_destroy_sleep
         destroy.argtypes, destroy.restype = [ctypes.c_void_p], None
         poll = library.keel_sl_fn_sleep
         poll.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
