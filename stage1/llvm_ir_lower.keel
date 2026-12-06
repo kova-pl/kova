@@ -1,12 +1,16 @@
 package keelc_stage1
 
 import runtime_abi
+import std.process.{Cmd}
 import llvm_kir_parse
+import llvm_ir_analysis
 import llvm_ir_stackless
 import std.fmt.{fmt_u64}
 import std.bytes.{Bytes}
+import std.crypto.{blake3_hex}
+import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
-import std.text.{split_vec, replace_all, contains}
+import std.text.{split_vec, replace_all, contains, parse_i64}
 import std.internal.rt.{keel_buf_free}
 
 pub struct LilTarget {
@@ -66,6 +70,17 @@ struct LilLowerer {
     memory_metadata: Vec[i64],
     field_alignments: HashMap[String, i64],
     source_files: HashMap[String, i64],
+    shard: Option[LilShardSelection],
+    shared: bool,
+    cleanup_push_compat: bool,
+    package_name: String,
+    private_traits: HashMap[String, bool],
+    trait_tables: HashMap[String, i64],
+}
+
+struct LilShardSelection {
+    definitions: HashMap[String, bool],
+    defines_vtables: bool,
 }
 struct LilBody {
     module: LilLowerer,
@@ -247,7 +262,8 @@ fn lil_type_token(m: LilLowerer, at: i64) -> String {
 }
 
 fn lil_type_arg(m: LilLowerer, at: i64, index: i64) -> Result[String, String] {
-    return Ok(lil_type_token(m, try lil_required(m, at, index)))
+    let ty = lil_type_token(m, try lil_required(m, at, index))
+    return Ok(lil_reference_type(ty))
 }
 
 fn lil_hex(byte: i64) -> String {
@@ -292,8 +308,23 @@ fn lil_inner(ty: String) -> String {
     return if colon < 0 { "" } else { lil_tail(ty, colon + 1) }
 }
 
-fn lil_type_key(ty: String) -> String {
-    return if str_starts_with(ty, "(") { lil_slice(ty, 1, str_len(ty) - 1) } else { ty }
+fn lil_type_key(raw: String) -> String {
+    let ty = if str_starts_with(raw, "(") { lil_slice(raw, 1, str_len(raw) - 1) } else { raw }
+    if str_starts_with(ty, "heap:") {
+        let inner = lil_inner(ty)
+        return "ref:" + (if contains(inner, ":") { inner } else { "struct:" + inner })
+    }
+    if str_starts_with(ty, "REF:") { return "ref:" + lil_inner(ty) }
+    if str_starts_with(ty, "OPT_REF:") || str_starts_with(ty, "opt_ref:") {
+        let inner = lil_type_key(lil_inner(ty))
+        return "opt:" + (if str_starts_with(inner, "ref:") { inner } else { "ref:" + inner })
+    }
+    return ty
+}
+
+fn lil_reference_type(ty: String) -> String {
+    let canonical = lil_type_key(ty)
+    return if str_starts_with(canonical, "ref:") || str_starts_with(canonical, "opt:ref:") { canonical } else { ty }
 }
 
 fn lil_result_parts(ty: String) -> Result[Vec[String], String] {
@@ -325,7 +356,8 @@ fn lil_type_end(text: String, start: i64) -> Result[i64, String] {
     let colon = lil_find(text, 58, start)
     if colon < 0 { return Ok(str_len(text)) }
     let tag = lil_slice(text, start, colon)
-    if tag == "opt" || tag == "ref" || tag == "ptr" || tag == "ptr_mut" ||
+    if tag == "opt" || tag == "ref" || tag == "REF" || tag == "heap" || tag == "OPT_REF" || tag == "opt_ref" ||
+       tag == "ptr" || tag == "ptr_mut" ||
        tag == "slice" || tag == "slice_mut" || tag == "key" || tag == "struct" || tag == "enum" || tag == "dyn" ||
        tag == "dyn_mut" || tag == "dyn_owned" || tag == "arr" {
         return lil_type_end(text, colon + 1)
@@ -904,9 +936,9 @@ fn lil_parameter(m: LilLowerer, at: i64, unnamed: bool) -> Result[LilParam, Stri
     let name = lil_slice(text, 0, colon)
     if colon + 1 == str_len(text) {
         if next >= m.nodes.len() || !m.nodes.index_get(next).form { return Err("missing type for " + name) }
-        return Ok(LilParam { name: name, ty: lil_type_token(m, next), next: lil_next(m, next) })
+        return Ok(LilParam { name: name, ty: lil_reference_type(lil_type_token(m, next)), next: lil_next(m, next) })
     }
-    return Ok(LilParam { name: name, ty: lil_tail(text, colon + 1), next: next })
+    return Ok(LilParam { name: name, ty: lil_reference_type(lil_tail(text, colon + 1)), next: next })
 }
 
 fn lil_aligned(size: i64, alignment: i64) -> i64 {
@@ -1369,7 +1401,13 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         }
         let value = try lil_expr(b, a)
         if lil_dead(b) { return Ok(lil_void()) }
-        let v = lil_coerce(b, value, param.ty) catch message { return Err("argument to " + name + ": " + message) }
+        let v = if m.cleanup_push_compat && name == "keel_cleanup_push" && argument_index == 2 &&
+                   str_starts_with(lil_type_key(value.ty), "fnptr:") && param.ty == "i64" {
+            if str_starts_with(value.ir, "@") { LilValue { ty: "i64", ir: "ptrtoint (ptr " + value.ir + " to i64)" } }
+            else { try lil_cast(b, value, "i64") }
+        } else {
+            lil_coerce(b, value, param.ty) catch message { return Err("argument to " + name + ": " + message) }
+        }
         if f.foreign {
             let passed = try lil_foreign_argument(b, f, argument_index, v)
             arguments.push((try lil_c_param(m, passed.ty)) + " " + passed.ir)
@@ -2365,13 +2403,33 @@ fn lil_context_id(m: LilLowerer, text: String) -> Result[String, String] {
     return lil_integer(resolved)
 }
 
-fn lil_metadata_file(m: LilLowerer, path: String) -> i64 {
+fn lil_debug_path(m: LilLowerer, raw: String) -> String {
+    if !m.options.optimized || m.options.target.kind != 1 { return raw }
+    let normalized = PathView.posix(replace_all(raw, "\\", "/")).normalize_lexical().as_str()
+    if str_starts_with(normalized, "/keel-ws/") || str_starts_with(normalized, "/keel-pkg/") {
+        return normalized
+    }
+    if str_starts_with(normalized, "/") || has_drive_root(normalized) || normalized == ".." ||
+        str_starts_with(normalized, "../") {
+        let base = path_basename(normalized)
+        let file = if base == "" || base == "." || base == ".." { "module.keel" } else { base }
+        return "/keel-ext/" + blake3_hex(normalized) + "/" + file
+    }
+    let file = if normalized == "" || normalized == "." { "module.keel" } else { normalized }
+    return "/keel-ws/" + m.package_name + "/" + file
+}
+
+fn lil_metadata_file(m: LilLowerer, raw: String) -> i64 {
+    let path = lil_debug_path(m, raw)
     let previous = m.source_files.get(path) ?? { -1 }
     if previous >= 0 { return previous }
     let id = lil_fresh(m)
     m.source_files.insert(path, id)
     let name = path_basename(path)
-    let directory = path_dirname(path)
+    let parent = path_dirname(path)
+    let directory = if !m.options.optimized && (str_starts_with(path, "/") || has_drive_root(path)) {
+        path_basename(parent)
+    } else { parent }
     lil_line(m.metadata, "!" + i64_text(id) + " = !DIFile(filename: " + lil_quote(name) +
               ", directory: " + lil_quote(directory) + ")")
     return id
@@ -2447,8 +2505,17 @@ fn lil_stack_md(m: LilLowerer, pointer: String) -> String {
     return ""
 }
 
-fn lil_debug_module(m: LilLowerer) {
-    let _file = lil_metadata_file(m, "module.keel")
+fn lil_debug_module(m: LilLowerer) -> Result[void, String] {
+    let mut at = 0
+    let mut source = "module.keel"
+    while at < m.nodes.len() {
+        if lil_head(m, at) == "@file" {
+            source = try lil_word(m, at, 1)
+            break
+        }
+        at = lil_next(m, at)
+    }
+    let _file = lil_metadata_file(m, source)
     let optimized = if m.options.optimized { "true" } else { "false" }
     let split = if m.options.split_dwarf_name == "" { "" }
                 else { ", splitDebugFilename: " + lil_quote(m.options.split_dwarf_name) }
@@ -2465,17 +2532,19 @@ fn lil_debug_module(m: LilLowerer) {
     if split != "" { lil_line(m.metadata, "!7 = !{i32 1, !\"Split DWARF\", i32 1}") }
     // !0 belongs to the default file, !1 through !7 to module metadata.
     for i in 1..8 { let _reserved = lil_fresh(m) }
+    return Ok(void)
 }
 
-fn lil_subprogram(m: LilLowerer, name: String, symbol: String, file: i64, line: i64) -> i64 {
+fn lil_subprogram(m: LilLowerer, name: String, symbol: String, file: i64, line: i64, artificial: bool) -> i64 {
     if !m.options.line_tables { return -1 }
     let scope = lil_fresh(m)
     let l = i64_text(line)
     let f = i64_text(file)
+    let di_flags = if artificial { ", flags: DIFlagArtificial" } else { "" }
     let flags = if m.options.optimized { "DISPFlagDefinition | DISPFlagOptimized" } else { "DISPFlagDefinition" }
     lil_line(m.metadata, "!" + i64_text(scope) + " = distinct !DISubprogram(name: " + lil_quote(name) +
              ", linkageName: " + lil_quote(symbol) + ", scope: !" + f + ", file: !" + f + ", line: " + l +
-             ", type: !4, scopeLine: " + l + ", spFlags: " + flags + ", unit: !1)")
+             ", type: !4, scopeLine: " + l + di_flags + ", spFlags: " + flags + ", unit: !1)")
     return scope
 }
 
@@ -2495,6 +2564,8 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
             info.attrs = info.attrs + " \"keel.may_suspend\"=" + lil_quote(name)
         }
         m.symbols.insert(name, info)
+    } else if subject == "trait" && attr == "private" {
+        m.private_traits.insert(name, true)
     } else if subject == "struct" || subject == "enum" {
         let ty = subject + ":" + name
         let mut info = m.types.get(ty) ?? { return Err("attribute references unknown type " + ty) }
@@ -2518,7 +2589,7 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
 }
 
 fn lil_host_text_entry(m: LilLowerer, at: i64, name: String, ty: String) -> Result[String, String] {
-    if !m.options.entry || m.options.target.kind != 1 || ty != "str" ||
+    if (!m.options.entry && m.shard.is_none()) || m.shared || m.options.target.kind != 1 || ty != "str" ||
        (name != "stage1_analyze_snapshot" && name != "stage1_format_source") { return Ok("") }
     let params = Vec[String].new()
     defer params.destroy()
@@ -2555,7 +2626,18 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
         if key == "FN" || key == "EXT" || key == "IMPORT" {
             if function_open { return Err("missing ENDFN before " + key) }
             let name = try lil_word(m, at, 0)
-            if m.symbols.get(name).is_some() { return Err("duplicate KIR function " + name) }
+            if m.symbols.get(name).is_some() {
+                if key != "EXT" || name != "keel_cleanup_push" || !m.cleanup_push_compat {
+                    return Err("duplicate KIR function " + name)
+                }
+                let mut param = try lil_required(m, at, 2)
+                if lil_text(m, param) == "[" { param += 1 }
+                let callback = lil_next(m, lil_next(m, param))
+                if lil_type_token(m, callback) != "i64" {
+                    at = lil_next(m, at)
+                    continue
+                }
+            }
             let ty = try lil_type_arg(m, at, 1)
             let end = if key == "FN" { try lil_seek(m, lil_next(m, at), m.nodes.len(), "ENDFN", false) } else { -1 }
             let host_entry = if key == "FN" { try lil_host_text_entry(m, at, name, ty) } else { "" }
@@ -2578,6 +2660,8 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
                 let trait_name = try lil_word(m, at, 1)
                 let concrete = try lil_word(m, at, 2)
                 m.vtables.insert(trait_name + "::" + concrete, symbol)
+                let table = if m.trait_tables.get(trait_name).is_some() { -1 } else { at }
+                m.trait_tables.insert(trait_name, table)
             } else if key == "CTX_SLOT" {
                 let alias = try lil_word(m, at, 0)
                 if m.context_ids.get(alias).is_none() {
@@ -2608,18 +2692,20 @@ fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
         }
         i = lil_next(m, i)
     }
-    lil_line(m.globals, lil_symbol(name) + " = internal constant [" + i64_text(symbols.len()) + " x ptr] [" +
+    let linkage = if m.shard.is_some() { "hidden" } else { "internal" }
+    lil_line(m.globals, lil_symbol(name) + " = " + linkage + " constant [" + i64_text(symbols.len()) + " x ptr] [" +
               lil_join(symbols, ", ") + "]")
     return Ok(void)
 }
 
-fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64) -> Result[void, String] {
+fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
     if f.foreign {
         return lil_declare(m, lil_foreign_symbol(m, f), try lil_c_ret(m, lil_foreign_type(m, f, -1, f.ty)),
                            try lil_signature(m, f, false, true), f.attrs)
     }
-    if f.imported {
+    let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }
+    if f.imported || outside_shard {
         return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false, true), f.attrs)
     }
     let state = Vec[i64].new()
@@ -2633,13 +2719,13 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64) -> Res
     defer loops.destroy()
     defer cleanups.destroy()
     defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
-    let scope = lil_subprogram(m, name, f.symbol, file, line)
+    let scope = lil_subprogram(m, name, f.symbol, file, line, false)
     state.push(0)
-    let location = if scope >= 0 { lil_location(m, scope, line, 1) } else { -1 }
+    let location = if scope >= 0 { lil_location(m, scope, line, column) } else { -1 }
     state.push(location)
     state.push(file)
     state.push(line)
-    state.push(1)
+    state.push(column)
     state.push(file)
     let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
                       cleanups: cleanups, state: state, ty: f.ty, scope: scope }
@@ -2665,7 +2751,10 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64) -> Res
     }
     let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
         else if m.options.size_level == 4 { " optsize" } else { "" }
-    lil_line(m.functions, "define " + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
+    let visibility = if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
+        name == "stage1_format_available" { "" }
+        else if m.shared || m.shard.is_some() { "hidden " } else { "" }
+    lil_line(m.functions, "define " + visibility + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
              f.attrs + size_attrs + attach + " {")
     lil_line(m.functions, "entry:")
     buf_push_str(m.functions, buf_as_str(allocas))
@@ -2680,7 +2769,7 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64) -> Res
     return Ok(void)
 }
 
-fn lil_entry(m: LilLowerer) -> Result[void, String] {
+fn lil_entry(m: LilLowerer, file: i64, line: i64) -> Result[void, String] {
     let f = m.symbols.get("main") ?? { return Ok(void) }
     let arg = lil_arg(m, f.header, 2)
     let has_args = arg >= 0 && (lil_text(m, arg) != "[" || lil_text(m, arg + 1) != "]")
@@ -2693,17 +2782,22 @@ fn lil_entry(m: LilLowerer) -> Result[void, String] {
     try lil_declare(m, "keel_rt_set_args", "void", "i32, ptr", "")
     try lil_declare(m, "keel_rt_domain_boot", "void", "", "")
     try lil_declare(m, "keel_rt_domain_shutdown", "void", "", "")
-    lil_line(m.functions, "define i32 @main(i32 %argc, ptr %argv) nounwind {")
+    // LLVM may inline the Keel entry into this trampoline. A debug scope
+    // here keeps the inlined frames reachable from the final Mach-O or ELF.
+    let scope = if m.options.optimized { lil_subprogram(m, "main", "main", file, line, true) } else { -1 }
+    let function_debug = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
+    let location = if scope < 0 { "" } else { ", !dbg !" + i64_text(lil_location(m, scope, line, 1)) }
+    lil_line(m.functions, "define i32 @main(i32 %argc, ptr %argv) nounwind" + function_debug + " {")
     lil_line(m.functions, "entry:")
-    lil_line(m.functions, "  call void @keel_rt_set_args(i32 %argc, ptr %argv)")
-    lil_line(m.functions, "  call void @keel_rt_domain_boot()")
+    lil_line(m.functions, "  call void @keel_rt_set_args(i32 %argc, ptr %argv)" + location)
+    lil_line(m.functions, "  call void @keel_rt_domain_boot()" + location)
     let ret = try lil_type(m, f.ty)
-    lil_line(m.functions, (if f.ty == "void" { "  " } else { "  %status = " }) + "call " + ret + " " + lil_symbol(f.symbol) + "()")
-    lil_line(m.functions, "  call void @keel_rt_domain_shutdown()")
+    lil_line(m.functions, (if f.ty == "void" { "  " } else { "  %status = " }) + "call " + ret + " " + lil_symbol(f.symbol) + "()" + location)
+    lil_line(m.functions, "  call void @keel_rt_domain_shutdown()" + location)
     if f.ty == "i64" {
-        lil_line(m.functions, "  %exit = trunc i64 %status to i32")
-        lil_line(m.functions, "  ret i32 %exit")
-    } else { lil_line(m.functions, "  ret i32 0") }
+        lil_line(m.functions, "  %exit = trunc i64 %status to i32" + location)
+        lil_line(m.functions, "  ret i32 %exit" + location)
+    } else { lil_line(m.functions, "  ret i32 0" + location) }
     lil_line(m.functions, "}\n")
     return Ok(void)
 }
@@ -2716,12 +2810,15 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     lil_line(m.globals, "target triple = " + lil_quote(target.triple))
     lil_line(m.globals, "\n%keel.text = type " + text)
     lil_line(m.globals, "%keel.dyn_trait = type { ptr, ptr }\n")
-    if m.options.line_tables { lil_debug_module(m) }
+    if m.options.line_tables { try lil_debug_module(m) }
     lil_memory_metadata(m)
     try lil_register(m)
     let mut at = 0
     let mut file = 0
     let mut line = 1
+    let mut column = 1
+    let mut main_file = 0
+    let mut main_line = 1
     while at < m.nodes.len() {
         let key = lil_head(m, at)
         let mut next = lil_next(m, at)
@@ -2730,23 +2827,60 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
             let info = m.types.get(ty) ?? { return Err("missing type " + ty) }
             try lil_define_type(m, ty, info)
         } else if key == "VTABLE" {
-            try lil_vtable(m, at)
+            if let Some(shard) = m.shard {
+                if shard.defines_vtables { try lil_vtable(m, at) }
+                else {
+                    let name = try lil_word(m, at, 0)
+                    let mut entries = 0
+                    let mut slot = lil_arg(m, at, 3)
+                    while slot >= 0 && slot < lil_next(m, at) {
+                        let text = lil_text(m, slot)
+                        if text != "[" && text != "]" { entries += 1 }
+                        slot = lil_next(m, slot)
+                    }
+                    lil_line(m.globals, lil_symbol(name) + " = external hidden constant [" + i64_text(entries) + " x ptr]")
+                }
+            } else { try lil_vtable(m, at) }
         } else if key == "@loc" && m.options.line_tables {
             file = m.files.get(try lil_word(m, at, 0)) ?? { 0 }
             line = try lil_nat(try lil_word(m, at, 1))
+            column = try lil_nat(try lil_word(m, at, 2))
         } else if key == "FN" || key == "EXT" || key == "IMPORT" {
             let name = try lil_word(m, at, 0)
             let f = m.symbols.get(name) ?? { return Err("missing function " + name) }
-            lil_emit_function(m, f, file, line) catch message { return Err("in " + name + ": " + message) }
+            if name == "main" {
+                main_file = file
+                main_line = line
+            }
+            lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
             if f.stop >= 0 { next = lil_next(m, f.stop) }
         }
         at = next
     }
-    if m.options.entry { try lil_entry(m) }
+    if m.options.entry { try lil_entry(m, main_file, main_line) }
     return Ok(void)
 }
 
-fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule]) -> Result[String, String] {
+fn lil_type_metadata(m: LilLowerer, module: LkpModule) -> Result[void, String] {
+    if m.options.optimized { return Ok(void) }
+    if let Some(shard) = m.shard {
+        if !shard.defines_vtables { return Ok(void) }
+    }
+    for ty in module.types {
+        if ty.kind != "struct" || m.types.get("struct:" + ty.name).is_none() { continue }
+        let layout = try lil_layout(m, "struct:" + ty.name, 0)
+        let fingerprint = if ty.package_fingerprint == "" { blake3_hex("keel.package.v1::" + module.package_name) }
+                          else { ty.package_fingerprint }
+        let digest = blake3_hex(fingerprint + "::" + ty.name)
+        let stable = try lil_integer("0x" + lil_slice(digest, 0, 16))
+        lil_line(m.globals, lil_symbol("keel_type_meta_" + ty.name) + " = internal constant { i64, i64, i64, ptr } " +
+            "{ i64 " + i64_text(layout.size) + ", i64 " + i64_text(layout.align) + ", i64 " + stable + ", ptr null }")
+    }
+    return Ok(void)
+}
+
+fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
+                 shard: Option[LilShardSelection], shared: bool) -> Result[String, String] {
     if options.target.kind != lil_target_kind(options.target.triple) ||
        options.target.triple == "" || options.target.data_layout == "" {
         return Err("LLVM lowering requires a resolved target triple and data layout")
@@ -2759,6 +2893,8 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     let files = HashMap[String, i64].new()
     let field_alignments = HashMap[String, i64].new()
     let source_files = HashMap[String, i64].new()
+    let private_traits = HashMap[String, bool].new()
+    let trait_tables = HashMap[String, i64].new()
     let vtables = HashMap[String, String].new()
     let context_ids = HashMap[String, String].new()
     let stack_slots = HashMap[String, bool].new()
@@ -2774,6 +2910,8 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     defer files.destroy()
     defer field_alignments.destroy()
     defer source_files.destroy()
+    defer private_traits.destroy()
+    defer trait_tables.destroy()
     defer vtables.destroy()
     defer context_ids.destroy()
     defer stack_slots.destroy()
@@ -2782,7 +2920,11 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     let m = LilLowerer { options: options, nodes: nodes, symbols: symbols, types: types,
         declarations: declarations, literals: literals, globals: globals, functions: functions, metadata: metadata,
         sequence: sequence, files: files, field_alignments: field_alignments, source_files: source_files,
-        vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata }
+        vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata,
+        shard: shard, shared: shared,
+        cleanup_push_compat: if let Some(module) = parsed { module.cleanup_push_compat } else { false },
+        package_name: if let Some(module) = parsed { path_basename(module.package_name) } else { "keel_module" },
+        private_traits: private_traits, trait_tables: trait_tables }
     sequence.push(0)
     match parsed {
         Some(module) => {
@@ -2793,26 +2935,31 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
         None => {},
     }
     try lil_emit_module(m)
+    if let Some(module) = parsed { try lil_type_metadata(m, module) }
     return Ok(buf_as_str(m.globals) + "\n" + buf_as_str(m.functions) + "\n" + buf_as_str(m.metadata))
 }
 
 // The adapter owns nodes and may reuse them across targets.
 pub fn lil_lower_parsed_to_ll(nodes: Vec[LilKirNode], options: LilLowerOptions) -> LilLowerResult {
-    let ll = lil_run_lower(nodes, options, None) catch message { return LilLowerResult { ll: "", diagnostic: message } }
+    let ll = lil_run_lower(nodes, options, None, None, false) catch message { return LilLowerResult { ll: "", diagnostic: message } }
     return LilLowerResult { ll: ll, diagnostic: "" }
 }
 
 // The original source is borrowed along with the B1 module to preserve
 // token spellings and source-location comments through textual lowering.
 pub fn lil_lower_lkp_module_to_ll(parsed: LkpModule, kir: String, options: LilLowerOptions) -> LilLowerResult {
-    let nodes = Vec[LilKirNode].new()
-    defer nodes.destroy()
-    lil_scan(kir, nodes) catch message { return LilLowerResult { ll: "", diagnostic: message } }
-    lil_template_types(nodes) catch message { return LilLowerResult { ll: "", diagnostic: message } }
-    let ll = lil_run_lower(nodes, options, Some(parsed)) catch message {
+    let ll = lil_lower_source(parsed, kir, options, false) catch message {
         return LilLowerResult { ll: "", diagnostic: message }
     }
     return LilLowerResult { ll: ll, diagnostic: "" }
+}
+
+fn lil_lower_source(parsed: LkpModule, kir: String, options: LilLowerOptions, shared: bool) -> Result[String, String] {
+    let nodes = Vec[LilKirNode].new()
+    defer nodes.destroy()
+    try lil_scan(kir, nodes)
+    try lil_template_types(nodes)
+    return lil_run_lower(nodes, options, Some(parsed), None, shared)
 }
 
 pub fn lil_lower_module_to_ll(kir: String, options: LilLowerOptions) -> LilLowerResult {
@@ -2826,7 +2973,7 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     let first = try lil_required(m, f.header, 2)
     let receiver = try lil_parameter(m, if lil_text(m, first) == "[" { first + 1 } else { first }, false)
     let receiver_llvm = try lil_type(m, receiver.ty)
-    let thunk = lil_symbol("keel_vthunk_" + table + "_" + f.symbol)
+    let thunk = lil_vtable_method_symbol(table, f)
     let params = Vec[String].new()
     let args = Vec[String].new()
     defer params.destroy()
@@ -2854,6 +3001,41 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     return Ok(thunk)
 }
 
+fn lil_vtable_method_symbol(table: String, f: LilFunction) -> String {
+    return lil_symbol("keel_vthunk_" + table + "_" + f.symbol)
+}
+
+fn lil_private_method(m: LilLowerer, trait_name: String, index: i64) -> Result[String, String] {
+    if !m.options.optimized || m.private_traits.get(trait_name).is_none() { return Ok("") }
+    let table = m.trait_tables.get(trait_name) ?? { return Ok("") }
+    if table < 0 { return Ok("") }
+    let mut at = lil_arg(m, table, 3)
+    let mut slot = 0
+    while at >= 0 && at < lil_next(m, table) {
+        let name = lil_text(m, at)
+        if name != "[" && name != "]" {
+            if slot == index {
+                let function = m.symbols.get(name) ?? { return Err("missing vtable method " + name) }
+                return Ok(lil_vtable_method_symbol(try lil_word(m, table, 0), function))
+            }
+            slot += 1
+        }
+        at = lil_next(m, at)
+    }
+    return Ok("")
+}
+
+fn lil_indirect_method(b: LilBody, receiver: LilValue, index: i64) -> Result[String, String] {
+    let m = b.module
+    let table = try lil_extract(b, receiver, "ptr:void", "1")
+    let entry = lil_value(b, "ptr:ptr:void", "getelementptr inbounds ptr, ptr " + table.ir + ", " +
+                          lil_word_type(m) + " " + i64_text(index))
+    let md = ", !invariant.load !" + i64_text(m.memory_metadata.index_get(0)) +
+             if m.options.optimized { lil_memory_tags(m, true) } else { "" }
+    return Ok(lil_value(b, "ptr:void", "load ptr, ptr " + entry.ir +
+                           ", align " + i64_text(lil_pointer_bits(m) / 8) + md).ir)
+}
+
 fn lil_dyn(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
     let m = b.module
     let trait = try lil_word(m, at, 0)
@@ -2869,13 +3051,8 @@ fn lil_dyn(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
     let ty = try lil_type_arg(m, at, 2)
     let receiver = try lil_operand(b, at, 3)
     let data = try lil_extract(b, receiver, "ptr:void", "0")
-    let table = try lil_extract(b, receiver, "ptr:void", "1")
-    let entry = lil_value(b, "ptr:ptr:void", "getelementptr inbounds ptr, ptr " + table.ir + ", " +
-                          lil_word_type(m) + " " + i64_text(index))
-    let md = ", !invariant.load !" + i64_text(m.memory_metadata.index_get(0)) +
-             if m.options.optimized { lil_memory_tags(m, true) } else { "" }
-    let method = lil_value(b, "ptr:void", "load ptr, ptr " + entry.ir +
-                           ", align " + i64_text(lil_pointer_bits(m) / 8) + md)
+    let direct = try lil_private_method(m, trait, index)
+    let method = if direct != "" { direct } else { try lil_indirect_method(b, receiver, index) }
     let args = Vec[String].new()
     defer args.destroy()
     args.push("ptr " + data.ir)
@@ -2884,7 +3061,7 @@ fn lil_dyn(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
         args.push(try lil_typed(m, try lil_expr(b, i)))
         i = lil_next(m, i)
     }
-    let call = "call " + (try lil_type(m, ty)) + " " + method.ir + "(" + lil_join(args, ", ") + ")"
+    let call = "call " + (try lil_type(m, ty)) + " " + method + "(" + lil_join(args, ", ") + ")"
     if ty == "void" { lil_instruction(b, call); return Ok(lil_void()) }
     return Ok(lil_value(b, ty, call))
 }
@@ -4087,7 +4264,7 @@ pub struct LilNativeRuntimeLibs {
     pub compact: String,
 }
 
-extern "C" fn keel_rt_host_executable() -> String
+extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
@@ -4230,6 +4407,7 @@ pub struct LilInspectOutput {
     pub graph: String,
     pub header: String,
     pub ir: String,
+    pub diagnostic: String = "",
 }
 
 // The analyzer and coroutine adapter borrow the parsed B1 module for the
@@ -4253,7 +4431,29 @@ pub struct LilBackendOptions {
     pub self_link: bool = false,
     pub wasm_debug: bool = false,
     pub libraries: String = "",
+    pub global_cache_dir: String = "",
+    pub require_materialization: bool = false,
 }
+
+pub struct LilCacheConfig {
+    pub root: String = "",
+    pub fingerprint: String = "",
+}
+
+pub struct LilCacheServices {
+    pub configure: fn(LilBackendOptions, LilTarget, u32) -> LilCacheConfig,
+    pub object_path: fn(String, String) -> String,
+    pub lookup: fn(String, String, bool) -> Option[String],
+    pub lock: fn(String, String) -> Result[i64, String],
+    pub unlock: fn(i64),
+    pub publish: fn(String, String, String, String) -> Result[String, String],
+    pub manifest_key: fn(String, i64, bool, String) -> String,
+    pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
+    pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
+}
+
+pub const LIL_CACHE_SERVICES: Key[LilCacheServices] = Key[LilCacheServices] {}
+pub const LIL_CACHE_OVERRIDE: Key[String] = Key[String] {}
 
 pub struct LilBackendResult {
     pub status: i64,
@@ -4304,6 +4504,19 @@ fn lil_now() -> i64 { return unsafe { keel_monotonic_now_ns() } }
 fn lil_tick(mut backend: LilBackend, index: i64, start: i64) {
     let elapsed = (lil_max(0, lil_now() - start) + 500) / 1000
     backend.timings.index_set(index, backend.timings.index_get(index) + elapsed)
+}
+
+fn lil_cached_timings(mut backend: LilBackend, count: i64) {
+    backend.timings.index_set(4, count)
+    backend.timings.index_set(5, count)
+    backend.timings.index_set(7, 1)
+}
+
+fn lil_has_suspension_contracts(parsed: LkpModule) -> bool {
+    for function in parsed.functions {
+        if function.suspension == "may_suspend" { return true }
+    }
+    return false
 }
 
 fn lil_one_cgu(mut backend: LilBackend) {
@@ -4458,12 +4671,12 @@ fn lil_free_storage(storage: Vec[Bytes]) {
     storage.destroy()
 }
 
-fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: LilLowerOptions) -> Result[String, String] {
+fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: LilLowerOptions,
+               shared: bool) -> Result[String, String] {
     let start = lil_now()
     defer lil_tick(backend, 1, start)
-    let lowered = lil_lower_lkp_module_to_ll(parsed, kir, options)
-    if lowered.diagnostic != "" { return Err(lowered.diagnostic) }
-    if let Some(transform) = backend.hooks.transform { return transform(parsed, options, lowered.ll) }
+    let ll = try lil_lower_source(parsed, kir, options, shared)
+    if let Some(transform) = backend.hooks.transform { return transform(parsed, options, ll) }
     let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let legacy_spawn = lis_coro_mode_enables_stackless(mode, if options.optimized { 2 } else { 0 }, false)
     let mut has_contract = false
@@ -4474,8 +4687,8 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
         }
         if function.suspension == "no_suspend" { has_contract = true }
     }
-    if !has_contract && !(legacy_spawn && contains(lowered.ll, "keel_vthread_spawn_native")) { return Ok(lowered.ll) }
-    return lis_lower_assembly(lowered.ll, LisOptions {
+    if !has_contract && !(legacy_spawn && contains(ll, "keel_vthread_spawn_native")) { return Ok(ll) }
+    return lis_lower_assembly(ll, LisOptions {
         word_bits: if options.target.kind == 2 { 32 } else { 64 },
         wasm: options.target.kind != 1, legacy_spawn: legacy_spawn, wasm_entry: false,
         compact_wasm: options.target.kind != 1 && options.size_level >= 4 && !options.line_tables, collect_frames: false,
@@ -4551,7 +4764,7 @@ fn lil_linux_library_dir(target: LilTarget, roots: LilRoots) -> String {
     return "/usr/lib"
 }
 
-fn lil_native_inputs(args: Vec[String], obj: String, options: LilBackendOptions, target: LilTarget,
+fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
@@ -4587,7 +4800,7 @@ fn lil_native_inputs(args: Vec[String], obj: String, options: LilBackendOptions,
         let crti = path_join(crt_dir, "crti.o")
         if lil_file_exists(crti) { args.push(crti) }
     } else { return Err("unsupported native linker host " + format) }
-    args.push(obj)
+    for object in objects { args.push(object) }
     if compact { args.push(libs.compact) }
     lil_append_inputs(args, options.libraries, format)
     if options.self_link {
@@ -4615,13 +4828,13 @@ fn lil_native_inputs(args: Vec[String], obj: String, options: LilBackendOptions,
     return Ok(void)
 }
 
-fn lil_wasm_inputs(args: Vec[String], object: String, options: LilBackendOptions, target: LilTarget,
+fn lil_wasm_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
                    roots: LilRoots, layered: bool) -> Result[void, String] {
     args.push("--gc-sections")
     if !options.wasm_debug && (layered || options.opt_level > 0) { args.push("--strip-all") }
     if layered { args.push("--allow-undefined") }
     else { args.push("--export-if-defined=keel_fn_main") }
-    args.push(object)
+    for object in objects { args.push(object) }
     lil_append_inputs(args, options.libraries, "wasm")
     if layered { return Ok(void) }
     let suffix = if target.kind == 2 { "_wasm32.a" } else { "_wasm64.a" }
@@ -4669,6 +4882,145 @@ fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool)
         split_dwarf_name: options.split_dwarf_name }
 }
 
+fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
+                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
+    let obj_path = try lil_cstring(object, storage, false)
+    let dwo_path = try lil_cstring(options.split_dwarf_output, storage, true)
+    let start = lil_now()
+    defer lil_tick(backend, 2, start)
+    try lil_cgu_load(cgu, ll, options.opt_level)
+    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "emit LLVM object")
+}
+
+fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
+                    objects: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
+    let args = Vec[String].new()
+    defer args.destroy()
+    let start = lil_now()
+    defer lil_tick(backend, 3, start)
+    if kind == 0 {
+        for object in objects { args.push(object) }
+        lil_append_inputs(args, options.libraries, "")
+        return lil_archive(cgu, output, args, storage)
+    }
+    if kind <= 2 {
+        try lil_native_inputs(args, objects, options, cgu.target, backend.roots, kind == 2, output)
+    } else {
+        try lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)
+    }
+    return lil_bridge_link(cgu, kind, output, args, storage)
+}
+
+fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String) -> i64 {
+    if options.opt_level != 0 || options.keep_object != "" || options.split_dwarf_name != "" || kind == 4 ||
+       lis_coro_mode_enables_stackless(coro, options.opt_level, false) { return -1 }
+    let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
+    let requested = parse_i64(configured) ?? { return 0 }
+    return if requested <= 1 { -1 } else { requested }
+}
+
+fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
+                   object: String) -> Result[void, String] {
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, kind <= 2, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let start = lil_now()
+    let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
+    let ll = lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2) catch message {
+        lil_tick(backend, 1, start)
+        return Err(message)
+    }
+    lil_tick(backend, 1, start)
+    return lil_emit_object(backend, cgu, ll, options, object, storage)
+}
+
+struct LilShardObject { path: String, hit: bool }
+
+fn lil_resolve_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule, shard: LkpShard,
+                     mut options: LilBackendOptions, kind: u32, target: LilTarget, object: String,
+                     cache: LilCacheConfig, services: Option[LilCacheServices], dwarf: bool) -> Result[LilShardObject, String] {
+    let key = shard.key
+    let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
+    let mut lock: i64 = 0
+    if let Some(access) = ops {
+        if let Some(path) = access.lookup(cache.root, key, dwarf) { return Ok(LilShardObject { path: path, hit: true }) }
+        lock = try access.lock(cache.root, key)
+    }
+    defer {
+        if let Some(access) = ops {
+            if lock != 0 { access.unlock(lock) }
+        }
+    }
+    if let Some(access) = ops {
+        if let Some(path) = access.lookup(cache.root, key, dwarf) { return Ok(LilShardObject { path: path, hit: true }) }
+        if dwarf {
+            options.split_dwarf_name = access.object_path(cache.root, key) + ".dwo"
+            options.split_dwarf_output = object + ".dwo"
+        }
+    }
+    let definitions = HashMap[String, bool].new()
+    defer definitions.destroy()
+    for symbol in shard.symbols {
+        if !symbol.declaration {
+            definitions.insert(parsed.functions.index_get(symbol.function_id).signature.name, true)
+        }
+    }
+    try lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
+        nodes, parsed, options, kind, target, object)
+    let path = if let Some(access) = ops { try access.publish(cache.root, key, object, options.split_dwarf_output) } else { object }
+    return Ok(LilShardObject { path: path, hit: false })
+}
+
+fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
+                   parsed: LkpModule, kir: String, shards: Vec[LkpShard], storage: Vec[Bytes],
+                   services: Option[LilCacheServices], cache: LilCacheConfig, manifest: String,
+                   dwarf: bool) -> LilBackendResult {
+    let nodes = Vec[LilKirNode].new()
+    defer nodes.destroy()
+    lil_scan(kir, nodes) catch message { return lil_backend_status(3, message) }
+    lil_template_types(nodes) catch message { return lil_backend_status(3, message) }
+    let scratch = lil_normal_path(unsafe { keel_make_temp_dir("keel-cgu-") })
+    if scratch == "" { return lil_backend_status(3, "cannot create CGU scratch directory") }
+    let objects = Vec[String].new()
+    let keys = Vec[String].new()
+    defer objects.destroy()
+    defer keys.destroy()
+    let mut retain = false
+    defer {
+        if !retain {
+            for shard in shards {
+                let object = path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+                unsafe { keel_remove_file(object); keel_remove_file(object + ".dwo") }
+            }
+            unsafe { keel_remove_dir(scratch) }
+        }
+    }
+    backend.timings.index_set(4, shards.len())
+    for shard in shards {
+        let scratch_object = path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        let object = lil_resolve_shard(backend, nodes, parsed, shard, options, kind, cgu.target,
+            scratch_object, cache, services, dwarf) catch message {
+            return lil_backend_status(3, "kir CGU codegen error: " + message)
+        }
+        let timing = if object.hit { 5 } else { 6 }
+        backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
+        objects.push(object.path)
+        keys.push(shard.key)
+    }
+    lil_link_objects(backend, cgu, kind, output, options, objects, storage) catch message {
+        return lil_backend_status(4, message)
+    }
+    if let Some(access) = services {
+        if manifest != "" { access.manifest_store(cache.root, manifest, keys) catch {} }
+    }
+    // Mach-O debug maps reference each input object after linking.
+    retain = cache.root == "" && unsafe { keel_rt_host_os() } == "macos" && kind != 0
+    return lil_backend_status(0, "")
+}
+
 // Kind 0 is archive, followed by the four bridge link kinds.
 fn lil_backend_build(backend: LilBackend, kir: String, output: String,
                      options: LilBackendOptions, kind: u32) -> LilBackendResult {
@@ -4686,27 +5038,59 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         return lil_backend_status(1, "object, split DWARF and link output paths must be distinct")
     }
     let sidecar = lil_native_sidecar_requested(options, kind)
+    if kind == 1 && options.release_symbols && options.opt_level != 2 && options.opt_level != 3 {
+        return lil_backend_status(1, "release line tables require optimization level 2 or 3")
+    }
     if sidecar && backend.hooks.release_sidecar.is_none() {
         return lil_backend_status(1, "release line tables require a release sidecar adapter")
+    }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, kind <= 2 || kind == 4, storage) catch message {
+        return lil_backend_status(3, message)
+    }
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+
+    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let requested = lil_requested_cgus(options, kind, coro)
+    let shardable = requested >= 0 && (kind != 2 || requested >= 2) && backend.hooks.transform.is_none()
+    let services: Option[LilCacheServices] = if shardable { context.get(LIL_CACHE_SERVICES) } else { None }
+    let cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    let dwarf = cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
+    let mut manifest = ""
+    if cache.root != "" && !options.require_materialization {
+        if let Some(access) = services {
+            manifest = access.manifest_key(cache.fingerprint, requested, options.retain_debug_object, kir)
+            let limit = if requested >= 2 { requested } else { 16 }
+            if let Some(objects) = access.manifest_lookup(cache.root, manifest, limit, dwarf) {
+                defer objects.destroy()
+                if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
+                    lil_cached_timings(backend, objects.len())
+                    return lil_backend_status(0, "")
+                }
+                lil_reset(backend)
+            }
+        }
     }
     let parse_start = lil_now()
     let parsed = lkp_parse_kir(kir) catch message {
         lil_tick(backend, 0, parse_start)
-        return lil_backend_status(2, message)
+        return lil_backend_status(2, "kir deserialize error: " + message)
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    let storage = Vec[Bytes].new()
-    defer lil_free_storage(storage)
-    let create_start = lil_now()
-    let cgu = lil_cgu_open(options, kind <= 2 || kind == 4, storage) catch message {
-        lil_tick(backend, 2, create_start)
-        return lil_backend_status(3, message)
+    if shardable && !lil_has_suspension_contracts(parsed) {
+        let shards = lkp_partition_cgus(parsed, requested, LkpCguOptions {
+            shared_library: kind == 2, fingerprint: cache.fingerprint,
+        })
+        defer lkp_free_shards(shards)
+        if shards.len() > 1 {
+            return lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
+                services, cache, manifest, dwarf)
+        }
     }
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    lil_tick(backend, 2, create_start)
 
-    let ll = lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, kind == 1 || kind == 3)) catch message {
+    let ll = lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, kind == 1 || kind == 3), kind == 2) catch message {
         return lil_backend_status(3, message)
     }
     let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
@@ -4723,39 +5107,15 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    let obj_path = lil_cstring(object, storage, false) catch message { return lil_backend_status(3, message) }
-    let dwo_path = lil_cstring(options.split_dwarf_output, storage, true) catch message { return lil_backend_status(3, message) }
-    let emit_start = lil_now()
-    // The bridge verifies the module on every load, including legacy callers
-    // that leave verify_llvm false.
-    lil_cgu_load(cgu, ll, options.opt_level) catch message {
-        lil_tick(backend, 2, emit_start)
+    lil_emit_object(backend, cgu, ll, options, object, storage) catch message {
         return lil_backend_status(3, message)
     }
-    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
-    lil_tick(backend, 2, emit_start)
-    lil_bridge_check(status, cgu.error, "emit LLVM object") catch message { return lil_backend_status(3, message) }
-    lil_one_cgu(backend)
 
-    let args = Vec[String].new()
-    defer args.destroy()
-    let link_start = lil_now()
-    defer lil_tick(backend, 3, link_start)
-    if kind == 0 {
-        args.push(object)
-        lil_append_inputs(args, options.libraries, "")
-        lil_archive(cgu, output, args, storage) catch message { return lil_backend_status(4, message) }
-    } else {
-        if kind <= 2 {
-            lil_native_inputs(args, object, options, cgu.target, backend.roots, kind == 2, output) catch message {
-                return lil_backend_status(4, message)
-            }
-        } else {
-            lil_wasm_inputs(args, object, options, cgu.target, backend.roots, kind == 4) catch message {
-                return lil_backend_status(4, message)
-            }
-        }
-        lil_bridge_link(cgu, kind, output, args, storage) catch message { return lil_backend_status(4, message) }
+    let objects = Vec[String].new()
+    defer objects.destroy()
+    objects.push(object)
+    lil_link_objects(backend, cgu, kind, output, options, objects, storage) catch message {
+        return lil_backend_status(4, message)
     }
     if sidecar {
         let write = backend.hooks.release_sidecar ?? { return lil_backend_status(4, "release sidecar adapter unavailable") }
@@ -4796,6 +5156,28 @@ pub fn lil_backend_link_shared_kir_ex(backend: LilBackend, kir: String, output: 
     return lil_backend_build(backend, kir, output, options, 2)
 }
 
+fn lil_inspect_analysis(parsed: LkpModule, request: LilInspectOptions) -> Result[LilInspectOutput, String] {
+    if request.header_path != "" { return Err("C header emission uses keelc emit-header") }
+    let module = lia_module_from_kir(parsed)
+    defer lia_module_destroy(module)
+    let mut result = LilInspectOutput { ll: "", graph: "", header: "",
+        ir: if request.dump_ir { lia_dump_ir(module) } else { "" } }
+    if request.graph_format != "" {
+        let policy = Vec[String].new()
+        defer policy.destroy()
+        let report = lia_analyze_manager_flow(module, policy)
+        defer lia_manager_report_destroy(report)
+        result.graph = if request.graph_format == "json" { lia_mgr_graph_json(report.edges) }
+            else if request.graph_format == "dot" { lia_mgr_graph_dot(report.edges) }
+            else { lia_mgr_graph_mermaid(report.edges) }
+        let diagnostics = Vec[String].new()
+        defer diagnostics.destroy()
+        for row in report.diagnostics { diagnostics.push("<kir>: error[" + row.code + "]: " + row.message) }
+        result.diagnostic = lil_join(diagnostics, "\n")
+    }
+    return Ok(result)
+}
+
 pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options: LilBackendOptions,
                                       request: LilInspectOptions) -> Result[LilInspectOutput, String] {
     lil_reset(backend)
@@ -4808,33 +5190,31 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
     lil_tick(backend, 0, start)
     let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
     if request.dump_ir || request.graph_format != "" || request.header_path != "" {
-        let inspect = backend.hooks.inspect ?? { return Err("KIR inspection requires a B2 analysis/header adapter") }
-        result = try inspect(parsed, request)
+        if let Some(inspect) = backend.hooks.inspect { result = try inspect(parsed, request) }
+        else { result = try lil_inspect_analysis(parsed, request) }
+        if result.diagnostic != "" { return Ok(result) }
     }
     if request.emit_llvm {
         let storage = Vec[Bytes].new()
         defer lil_free_storage(storage)
         let cgu = try lil_cgu_open(options, false, storage)
         defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true))
+        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true), false)
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
         try lil_cgu_load(cgu, ll, options.opt_level)
-        if options.opt_level == 0 && !contains(ll, " presplitcoroutine") { result.ll = ll }
-        else {
-            let scratch = unsafe { keel_make_temp_dir("keel-lil-inspect-") }
-            if scratch == "" { return Err("cannot make LLVM inspection scratch directory") }
-            let path = path_join(lil_normal_path(scratch), "module.ll")
-            defer {
-                let _file = unsafe { keel_remove_file(path) }
-                let _dir = unsafe { keel_remove_dir(scratch) }
-            }
-            let out = try lil_cstring(path, storage, false)
-            let status = unsafe { keel_llvm_bridge_cgu_emit_ir(cgu.handle, out, cgu.error.as_mut_ptr()) }
-            try lil_bridge_check(status, cgu.error, "emit optimized LLVM IR")
-            result.ll = unsafe { keel_read_file(path) }
-            if result.ll == "" { return Err("cannot read emitted LLVM IR") }
+        let scratch = unsafe { keel_make_temp_dir("keel-lil-inspect-") }
+        if scratch == "" { return Err("cannot make LLVM inspection scratch directory") }
+        let path = path_join(lil_normal_path(scratch), "module.ll")
+        defer {
+            let _file = unsafe { keel_remove_file(path) }
+            let _dir = unsafe { keel_remove_dir(scratch) }
         }
+        let out = try lil_cstring(path, storage, false)
+        let status = unsafe { keel_llvm_bridge_cgu_emit_ir(cgu.handle, out, cgu.error.as_mut_ptr()) }
+        try lil_bridge_check(status, cgu.error, "emit optimized LLVM IR")
+        result.ll = unsafe { keel_read_file(path) }
+        if result.ll == "" { return Err("cannot read emitted LLVM IR") }
         lil_one_cgu(backend)
     }
     if request.header_path != "" {
@@ -4842,4 +5222,84 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
         if unsafe { keel_write_file(request.header_path, result.header) } != 0 { return Err("cannot write C header") }
     }
     return Ok(result)
+}
+
+fn host_llvm_default_roots() -> LilRoots {
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    let directory = if response != "" { path_dirname(response) } else { path_dirname(executable) }
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    return LilRoots {
+        executable: executable, source: host_source_root(), backend_rsp: response,
+        runtime: path_join(directory, if windows { "keel_rt.lib" } else { "libkeel_rt.a" }),
+        crypto: path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
+        compact: path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
+    }
+}
+
+fn lil_symbol_tool(tool: String, fallback: String) -> String {
+    let configured = unsafe { keel_env_get("KEEL_LLVM_TOOLS_DIR") }
+    let dirs = split_vec(unsafe { keel_env_get("PATH") }, ":")
+    defer dirs.destroy()
+    for name in [tool, fallback] {
+        if name == "" { continue }
+        if configured != "" {
+            let path = path_join(configured, name)
+            if lil_file_exists(path) && unsafe { keel_rt_host_executable_access(path) } == 0 { return path }
+        }
+        for dir in dirs {
+            let path = path_join(if dir == "" { "." } else { dir }, name)
+            if lil_file_exists(path) && unsafe { keel_rt_host_executable_access(path) } == 0 { return path }
+        }
+    }
+    return ""
+}
+
+fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+    let os = unsafe { keel_rt_host_os() }
+    if os == "macos" {
+        let dsymutil = lil_symbol_tool("dsymutil", "")
+        let strip = lil_symbol_tool("llvm-strip", "strip")
+        try lil_symbol_command(dsymutil, [executable, "-o", executable + ".dSYM"])
+        return lil_symbol_command(strip, ["-S", executable, ""])
+    }
+    if os == "linux" {
+        let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
+        let sidecar = executable + ".debug"
+        try lil_symbol_command(objcopy, ["--only-keep-debug", executable, sidecar])
+        return lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])
+    }
+    return Err("release line-table sidecars require a Mach-O or ELF executable")
+}
+
+fn lil_symbol_command(tool: String, args: [3]String) -> Result[void, String] {
+    let mut cmd = Cmd.new(tool) catch { return Err("required release symbol tool is unavailable") }
+    for i in 0..args.len() { if args[i] != "" { cmd = cmd.arg(args[i]) } }
+    let status = cmd.status() catch { return Err("could not run release symbol tool " + tool) }
+    if status != 0 { return Err("release symbol tool " + tool + " failed (exit " + i64_text(status) + ")") }
+    return Ok(void)
+}
+
+pub fn host_create_llvm_backend() -> LilBackend {
+    return lil_backend_create(host_llvm_default_roots(), LilHooks { release_sidecar: Some(lil_write_release_sidecar) })
+}
+
+pub fn host_kir_status(result: LilBackendResult) -> i64 {
+    if result.diagnostic != "" { unsafe { keel_eprintln(result.diagnostic) } }
+    return result.status
+}
+
+pub fn host_llvm_link(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
+                     shared: bool, archive: bool) -> i64 {
+    let result = if archive { lil_backend_archive_kir(backend, kir, output, options) }
+        else if shared { lil_backend_link_shared_kir_ex(backend, kir, output, options) }
+        else if options.release_symbols { lil_backend_link_kir_with_symbols(backend, kir, output, options) }
+        else { lil_backend_link_kir_ex(backend, kir, output, options) }
+    return host_kir_status(result)
+}
+
+pub fn host_link_kir(kir: String, output: String, options: LilBackendOptions, shared: bool, archive: bool) -> i64 {
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    return host_llvm_link(backend, kir, output, options, shared, archive)
 }

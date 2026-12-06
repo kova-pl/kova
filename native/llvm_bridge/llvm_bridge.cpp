@@ -35,8 +35,12 @@
 #ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
 #include <llvm/AsmParser/SlotMapping.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
+#include <llvm/Object/Wasm.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/Compression.h>
+#include <llvm/Support/JSON.h>
 #include <llvm/Transforms/Coroutines/CoroCleanup.h>
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
@@ -664,6 +668,13 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
+void add_coroutine_passes(llvm::ModulePassManager& pipeline) {
+    pipeline.addPass(llvm::CoroEarlyPass());
+    pipeline.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
+    pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::CoroElidePass()));
+    pipeline.addPass(llvm::CoroCleanupPass());
+}
+
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
@@ -674,10 +685,7 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
         llvm::any_of(*cgu.module, [](const llvm::Function& f) {
             return f.hasFnAttribute(llvm::Attribute::PresplitCoroutine);
         })) {
-        pipeline.addPass(llvm::CoroEarlyPass());
-        pipeline.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
-        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::CoroElidePass()));
-        pipeline.addPass(llvm::CoroCleanupPass());
+        add_coroutine_passes(pipeline);
     }
     pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
     run_pipeline(*cgu.module, builder, pipeline);
@@ -924,6 +932,86 @@ Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_lev
         if (llvm::verifyModule(*cgu->module, &diagnostics))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
         cgu->state = State::Optimized;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_run_coroutine_passes(keel_llvm_bridge_cgu* cgu, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || cgu->state != State::Loaded)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "coroutine passes require a loaded CGU");
+        cgu->state = State::Finished;
+        llvm::PassBuilder builder(cgu->machine.get());
+        llvm::ModulePassManager pipeline;
+        add_coroutine_passes(pipeline);
+        run_pipeline(*cgu->module, builder, pipeline);
+        if (!cgu->llvm_error.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+        std::string message;
+        llvm::raw_string_ostream diagnostics(message);
+        if (llvm::verifyModule(*cgu->module, &diagnostics))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+int64_t keel_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) {
+    if (size < 0 || (!data && size != 0) || !llvm::compression::zlib::isAvailable())
+        return -1;
+    try {
+        llvm::SmallVector<uint8_t, 0> compressed;
+        llvm::compression::zlib::compress({data, static_cast<size_t>(size)}, compressed);
+        return static_cast<int64_t>(compressed.size()) + 12;
+    } catch (...) {
+        return -1;
+    }
+}
+
+Status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!nonempty(path) || !nonempty(output_path))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "symbol inspection requires input and output paths");
+        auto binary = llvm::object::createBinary(path);
+        if (!binary) return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(binary.takeError()));
+        llvm::json::Array result;
+        const auto collect = [&](const llvm::object::WasmObjectFile& object) {
+            for (const auto& entry : object.symbols()) {
+                const auto& symbol = object.getWasmSymbol(entry);
+                result.emplace_back(llvm::json::Object{
+                    {"name", symbol.Info.Name.str()}, {"flags", symbol.Info.Flags}, {"kind", symbol.Info.Kind},
+                    {"size", symbol.isTypeFunction() && !symbol.isUndefined() ? object.getSymbolSize(entry) : 0}
+                });
+            }
+        };
+        const auto* input = binary->getBinary();
+        if (const auto* object = llvm::dyn_cast<llvm::object::WasmObjectFile>(input)) {
+            collect(*object);
+        } else if (const auto* archive = llvm::dyn_cast<llvm::object::Archive>(input)) {
+            auto failure = llvm::Error::success();
+            for (const auto& child : archive->children(failure)) {
+                auto member = child.getAsBinary();
+                if (!member) {
+                    llvm::consumeError(std::move(failure));
+                    return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(member.takeError()));
+                }
+                if (const auto* object = llvm::dyn_cast<llvm::object::WasmObjectFile>(member->get()))
+                    collect(*object);
+            }
+            if (failure) return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(std::move(failure)));
+        } else {
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm object or archive");
+        }
+        std::error_code ec;
+        llvm::raw_fd_ostream out(output_path, ec, llvm::sys::fs::OF_None);
+        if (ec) return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, ec.message());
+        out << llvm::json::Value(std::move(result));
+        out.close();
+        if (out.has_error()) {
+            ec = out.error();
+            out.clear_error();
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, ec.message());
+        }
         return KEEL_LLVM_BRIDGE_OK;
     });
 }

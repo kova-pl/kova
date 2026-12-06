@@ -1,5 +1,6 @@
 package keelc_stage1
 
+import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
 import std.collections.{HashKey, HashMap, HashSet, Vec}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
@@ -2106,4 +2107,205 @@ pub fn lia_selected_aggregate_args(site: LiaInlineSite, args: Vec[LiaSelectArgum
         }
     }
     return None
+}
+
+// Keep instruction IDs stable when adapting the parser's pools. Block IDs
+// follow the instruction range, and synthesized nodes follow both ranges.
+fn lia_kir_range(start: i64, end: i64) -> LiaRange {
+    return LiaRange { start: start, count: end - start }
+}
+
+fn lia_kir_type(module: LiaModule, kir: LkpModule, id: i64) -> LiaType {
+    let ty = kir.types.index_get(id)
+    let kind = if ty.kind == "mem" { LiaTypeKind.Manager }
+        else if ty.kind == "ref" { LiaTypeKind.Ref }
+        else if ty.kind == "dyn" { LiaTypeKind.Dyn }
+        else if ty.kind == "opt" { LiaTypeKind.Option }
+        else if ty.kind == "res" { LiaTypeKind.Result }
+        else if ty.kind == "struct" { LiaTypeKind.Struct }
+        else if ty.kind == "key" { LiaTypeKind.Key }
+        else { LiaTypeKind.Other }
+    let start = module.ids.len()
+    for field in ty.fields { module.ids.push(field.type_id) }
+    return LiaType {
+        kind: kind, display: lkp_display_type(kir, id, true), inner: ty.first, error_type: ty.second,
+        fields: lia_kir_range(start, module.ids.len()),
+    }
+}
+
+fn lia_kir_operand(module: LiaModule, kir: LkpModule, op: LkpOperand) -> i64 {
+    if op.kind == "expr" { return op.index }
+    if op.kind == "block" { return kir.instructions.len() + op.index }
+    if op.kind == "binding" {
+        let id = module.nodes.len()
+        module.nodes.push(LiaNode { kind: LiaKind.Var, ty: op.index, name: op.text })
+        return id
+    }
+    return -1
+}
+
+fn lia_kir_arg(module: LiaModule, kir: LkpModule, inst: LkpInst, index: i64) -> i64 {
+    let Some(op) = inst.operands.get(index) else { return -1 }
+    return lia_kir_operand(module, kir, op)
+}
+
+fn lia_kir_text(inst: LkpInst, index: i64) -> String {
+    let Some(op) = inst.operands.get(index) else { return "" }
+    return op.text
+}
+
+fn lia_kir_branch(module: LiaModule, kir: LkpModule, inst: LkpInst, index: i64) -> i64 {
+    let Some(op) = inst.operands.get(index) else { return -1 }
+    let target = lia_kir_operand(module, kir, op)
+    if op.kind != "expr" { return target }
+    let id = module.nodes.len()
+    module.nodes.push(LiaNode { kind: LiaKind.Block, a: target })
+    return id
+}
+
+fn lia_kir_children(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaRange {
+    let start = module.ids.len()
+    for op in inst.operands {
+        if op.kind == "expr" || op.kind == "block" { module.ids.push(lia_kir_operand(module, kir, op)) }
+    }
+    return lia_kir_range(start, module.ids.len())
+}
+
+fn lia_kir_with(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let start = module.pushes.len()
+    let mut node = LiaNode { kind: LiaKind.With, ty: inst.type_id }
+    for op in inst.operands {
+        if op.kind == "block" { node.c = lia_kir_operand(module, kir, op) }
+        if op.kind != "expr" { continue }
+        let push = kir.instructions.index_get(op.index)
+        if push.opcode == "mem" {
+            node.b = lia_kir_arg(module, kir, push, 0)
+            node.mem_position = module.pushes.len() - start
+        } else if push.opcode == "ctx" {
+            module.pushes.push(LiaPush { value: lia_kir_arg(module, kir, push, 1) })
+        }
+    }
+    node.items = lia_kir_range(start, module.pushes.len())
+    return node
+}
+
+fn lia_kir_match(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let offset = if inst.opcode == "match_expr" { 1 } else { 0 }
+    let start = module.arms.len()
+    for i in offset + 1..inst.operands.len() {
+        let arm = kir.instructions.index_get(inst.operands.index_get(i).index)
+        let bindings = module.names.len()
+        for op in arm.operands {
+            if op.kind == "binding" { module.names.push(op.text) }
+        }
+        module.arms.push(LiaArm {
+            bindings: lia_kir_range(bindings, module.names.len()),
+            body: lia_kir_branch(module, kir, arm, arm.operands.len() - 1),
+        })
+    }
+    return LiaNode { kind: LiaKind.Match, ty: inst.type_id, a: lia_kir_arg(module, kir, inst, offset),
+        items: lia_kir_range(start, module.arms.len()) }
+}
+
+fn lia_kir_struct(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let spread = inst.opcode == "struct_spread"
+    let start = module.fields.len()
+    let mut i = if spread { 2 } else { 1 }
+    while i + 1 < inst.operands.len() {
+        module.fields.push(LiaField { name: lia_kir_text(inst, i), value: lia_kir_arg(module, kir, inst, i + 1) })
+        i += 2
+    }
+    return LiaNode {
+        kind: LiaKind.StructLit, ty: inst.type_id,
+        a: if spread { lia_kir_arg(module, kir, inst, 1) } else { -1 },
+        items: lia_kir_range(start, module.fields.len()),
+    }
+}
+
+fn lia_kir_node(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let op = inst.opcode
+    let ty = inst.type_id
+    if op == "var" { return LiaNode { kind: LiaKind.Var, ty: ty, name: lia_kir_text(inst, 0) } }
+    if op == "call" {
+        return LiaNode { kind: LiaKind.Call, ty: ty, name: lia_kir_text(inst, 0),
+            items: lia_kir_children(module, kir, inst) }
+    }
+    if op == "new" || op == "NEW" || op == "new_in" || op == "NEW_IN" {
+        let explicit = op == "new_in" || op == "NEW_IN"
+        return LiaNode { kind: LiaKind.New, ty: ty,
+            a: if explicit { lia_kir_arg(module, kir, inst, 0) } else { -1 },
+            b: lia_kir_arg(module, kir, inst, if explicit { 1 } else { 0 }) }
+    }
+    if op == "struct" || op == "struct_spread" { return lia_kir_struct(module, kir, inst) }
+    if op == "field" {
+        return LiaNode { kind: LiaKind.Field, ty: ty, a: lia_kir_arg(module, kir, inst, 0), name: lia_kir_text(inst, 1) }
+    }
+    if op == "wrap" || op == "widen" || op == "cast" || op == "make_dyn" || op == "un" || op == "EXPR" || op == "expr" {
+        let value = lia_kir_arg(module, kir, inst, inst.operands.len() - 1)
+        return LiaNode { kind: if value < 0 { LiaKind.NoneValue } else { LiaKind.Forward }, ty: ty, a: value }
+    }
+    if op == "LET" || op == "let" {
+        return LiaNode { kind: LiaKind.Let, name: lia_kir_text(inst, 2), a: lia_kir_arg(module, kir, inst, 1) }
+    }
+    if op == "SET" || op == "set" || op == "UPDATE" || op == "update" {
+        let place = lia_kir_arg(module, kir, inst, inst.operands.len() - 2)
+        let value = lia_kir_arg(module, kir, inst, inst.operands.len() - 1)
+        return LiaNode { kind: LiaKind.Assign, a: place, b: value }
+    }
+    if op == "RET" || op == "ret" { return LiaNode { kind: LiaKind.Return, a: lia_kir_arg(module, kir, inst, 0) } }
+    if op == "IF" || op == "if" || op == "ifexpr" {
+        let first = if op == "ifexpr" { 1 } else { 0 }
+        return LiaNode { kind: LiaKind.If, ty: ty, a: lia_kir_arg(module, kir, inst, first),
+            b: lia_kir_branch(module, kir, inst, first + 1), c: lia_kir_branch(module, kir, inst, first + 2) }
+    }
+    if op == "WHILE" || op == "while" {
+        return LiaNode { kind: LiaKind.While, a: lia_kir_arg(module, kir, inst, 0), b: lia_kir_arg(module, kir, inst, 1) }
+    }
+    if op == "FOR" || op == "for" {
+        let end = inst.operands.len()
+        return LiaNode { kind: LiaKind.ForRange, a: lia_kir_arg(module, kir, inst, 0),
+            b: lia_kir_arg(module, kir, inst, 1), c: lia_kir_arg(module, kir, inst, end - 1) }
+    }
+    if op == "WITH_MEM" || op == "WITH_CTX" || op == "with_expr" { return lia_kir_with(module, kir, inst) }
+    if op == "MATCH" || op == "match" || op == "match_expr" { return lia_kir_match(module, kir, inst) }
+    if op == "try" || op == "orelse" || op == "catch" {
+        let kind = if op == "try" { LiaKind.Try } else if op == "catch" { LiaKind.Catch } else { LiaKind.OrElse }
+        return LiaNode { kind: kind, ty: ty, name: if op == "catch" { lia_kir_text(inst, 2) } else { "" },
+            a: lia_kir_arg(module, kir, inst, 0),
+            b: if op == "try" { -1 } else { lia_kir_branch(module, kir, inst, inst.operands.len() - 1) } }
+    }
+    if op == "DEFER" || op == "defer" {
+        return LiaNode { kind: LiaKind.CleanupPush, a: lia_kir_arg(module, kir, inst, 0) }
+    }
+    return LiaNode { kind: LiaKind.Other, ty: ty, items: lia_kir_children(module, kir, inst) }
+}
+
+pub fn lia_module_from_kir(kir: LkpModule) -> LiaModule {
+    let mut module = lia_module_new()
+    module.package_name = kir.package_name
+    for i in 0..kir.types.len() { module.types.push(lia_kir_type(module, kir, i)) }
+    for i in 0..kir.instructions.len() + kir.blocks.len() { module.nodes.push(LiaNode { kind: LiaKind.Other }) }
+    for i in 0..kir.instructions.len() {
+        let _set = module.nodes.set(i, lia_kir_node(module, kir, kir.instructions.index_get(i)))
+    }
+    for i in 0..kir.blocks.len() {
+        let block = kir.blocks.index_get(i)
+        let start = module.ids.len()
+        for id in block.instructions { module.ids.push(id) }
+        let _set = module.nodes.set(kir.instructions.len() + i,
+            LiaNode { kind: LiaKind.Block, items: lia_kir_range(start, module.ids.len()), a: block.tail })
+    }
+    for f in kir.functions {
+        let start = module.params.len()
+        for param in f.signature.params {
+            module.params.push(LiaParam { name: param.name, ty: param.type_id })
+        }
+        let body = if f.body < 0 { LiaRange {} } else { module.nodes.index_get(kir.instructions.len() + f.body).items }
+        module.functions.push(LiaFunction {
+            name: f.signature.name, package_name: kir.package_name, params: lia_kir_range(start, module.params.len()),
+            body: body, return_type: f.signature.result, is_extern: f.is_extern,
+            export_symbol: f.export_symbol, borrow_mut_self: f.borrow_mut_self,
+        })
+    }
+    return module
 }

@@ -1,0 +1,1324 @@
+//! Stage-1 Wasm chunk, trace and native observability adapters.
+package keelc_stage1
+
+import build_dag
+import host_artifact_cache
+import host_platform
+import host_platform_services
+import host_project_build
+import host_wasm_split
+import llvm_ir_lower
+import llvm_ir_stackless
+import llvm_kir_parse
+import runtime_abi
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet, Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_i64,
+                 split_vec, starts_with, strip_prefix, trim_ascii}
+
+extern "C" fn keel_llvm_bridge_gzip_size(data: *u8, length: i64) -> i64
+extern "C" fn keel_llvm_bridge_wasm_symbols(path: *mut u8, output: *mut u8, error: *mut u8) -> i32
+extern "C" fn keel_llvm_bridge_cgu_run_coroutine_passes(cgu: *mut void, error: *mut u8) -> i32
+
+pub fn lie_gzip_size(bytes: Bytes) -> Option[i64] {
+    let size = unsafe { keel_llvm_bridge_gzip_size(bytes.as_mut_ptr(), bytes.len()) }
+    return if size < 0 { None } else { Some(size) }
+}
+
+fn lie_roots() -> LilRoots {
+    let executable = hps_path(unsafe { keel_rt_host_executable() })
+    let response = hps_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    let directory = if response != "" { path_dirname(response) } else { path_dirname(executable) }
+    let windows = host_os() == "windows"
+    return LilRoots {
+        executable: executable, backend_rsp: response,
+        runtime: path_join(directory, if windows { "keel_rt.lib" } else { "libkeel_rt.a" }),
+        crypto: path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
+        compact: path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
+    }
+}
+
+fn lie_wasm_archive(roots: LilRoots, name: String) -> String {
+    let configured = hps_path(unsafe { keel_env_get("KEEL_WASM_RUNTIME_DIR") })
+    if configured != "" {
+        let candidate = path_join(configured, name)
+        if hpb_is_file(candidate) { return candidate }
+    }
+    let archive = lil_find_wasm_archive(roots, name)
+    if archive != "" { return archive }
+    let runtime = hps_path(unsafe { keel_env_get("KEEL_RT_LIB") })
+    if runtime != "" {
+        let candidate = path_join(path_dirname(runtime), name)
+        if hpb_is_file(candidate) { return candidate }
+    }
+    return ""
+}
+
+pub fn lie_wasm_runtime_dir() -> String {
+    let configured = hps_path(unsafe { keel_env_get("KEEL_WASM_RUNTIME_DIR") })
+    if configured != "" && hpb_is_file(path_join(configured, "rt_wasm_math.o")) { return configured }
+    let roots = lie_roots()
+    for name in ["libkeel_rt_core_wasm32.a", "libkeel_rt_micro_wasm32_pic.a", "libkeel_rt_core_wasm64.a"] {
+        let archive = lie_wasm_archive(roots, name)
+        if archive != "" { return path_dirname(archive) }
+    }
+    return ""
+}
+
+fn lie_load(cgu: LilCgu, ll: String) -> Result[void, String] {
+    let ir = Bytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
+    defer ir.destroy()
+    let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
+        builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "load LLVM IR")
+}
+
+fn lie_emit(cgu: LilCgu, ll: String, object: String, options: LilBackendOptions,
+            storage: Vec[Bytes]) -> Result[void, String] {
+    try lil_cgu_load(cgu, ll, options.opt_level)
+    let path = try lil_cstring(object, storage, false)
+    let dwo = try lil_cstring(options.split_dwarf_output, storage, true)
+    let emitted = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, path, dwo, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(emitted, cgu.error, "emit LLVM object")
+}
+
+fn lie_lower(parsed: LkpModule, kir: String, options: LilLowerOptions) -> Result[String, String] {
+    let lowered = lil_lower_lkp_module_to_ll(parsed, lie_intrinsics(kir), options)
+    if lowered.diagnostic != "" { return Err(lowered.diagnostic) }
+    return Ok(lowered.ll)
+}
+
+fn lie_intrinsics(kir: String) -> String {
+    if !contains(kir, "EXT keel_str_concat ") { return kir }
+    // The language intrinsic retains String values through concatenation.
+    // Older KIR can declare the same name as a C-string function.
+    let mut out = Buf.new()
+    defer out.close()
+    let lines = split_vec(kir, "\n")
+    defer lines.destroy()
+    for line in lines {
+        let text = trim_ascii(line)
+        if !starts_with(text, "EXT keel_str_concat ") && !starts_with(text, "ATTR fn keel_str_concat ") {
+            out.append(line)
+        }
+        out.append("\n")
+    }
+    return out.finish()
+}
+
+fn lie_split_coroutines(ll: String, options: LilBackendOptions, pic: bool) -> Result[String, String] {
+    if !contains(ll, " presplitcoroutine") { return Ok(ll) }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, pic, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    try lie_load(cgu, ll)
+    let status = unsafe { keel_llvm_bridge_cgu_run_coroutine_passes(cgu.handle, cgu.error.as_mut_ptr()) }
+    try lil_bridge_check(status, cgu.error, "run LLVM coroutine passes")
+    let scratch = hcd_scratch_dir("keel-coro-ir-")
+    if scratch == "" { return Err("cannot create LLVM coroutine scratch directory") }
+    defer hpb_remove_scratch(scratch)
+    let path = path_join(scratch, "split.ll")
+    let out = try lil_cstring(path, storage, false)
+    let emitted = unsafe { keel_llvm_bridge_cgu_emit_ir(cgu.handle, out, cgu.error.as_mut_ptr()) }
+    try lil_bridge_check(emitted, cgu.error, "write LLVM assembly")
+    return hws_read(path)
+}
+
+fn lie_legacy_spawn(opt: i64) -> bool {
+    return lis_coro_mode_enables_stackless(unsafe { keel_env_get("KEEL_CORO_MODE") }, opt, false)
+}
+
+fn lie_stackless_options(options: LilLowerOptions, legacy_spawn: bool,
+                         entry: bool, evidence: bool) -> LisOptions {
+    return LisOptions { word_bits: if options.target.kind == 2 { 32 } else { 64 },
+        wasm: options.target.kind != 1, legacy_spawn: legacy_spawn, wasm_entry: entry,
+        compact_wasm: options.target.kind != 1 && options.size_level >= 4 && !options.line_tables,
+        collect_frames: evidence }
+}
+
+fn lie_header_symbol(line: String) -> LisName {
+    let at = lis_find_sigil(line, 64, 0)
+    return lis_read_name(line, at + 1)
+}
+
+// Consume the named-block assembly emitted by the KIR lowerer. Keep declarations
+// in the graph so the stackless planner can distinguish imports from definitions.
+fn lie_assembly(ll: String, functions: Vec[LisFunction], mut preamble: Buf) -> Result[void, String] {
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        i += 1
+        let defined = starts_with(line, "define ")
+        if !defined && !starts_with(line, "declare ") {
+            preamble.append(line + "\n")
+            continue
+        }
+        let fnc = try lis_assembly_function(line, defined, false, None)
+        functions.push(fnc)
+        if !defined { continue }
+        while i < lines.len() && lines.index_get(i) != "}" {
+            let label = lines.index_get(i)
+            i += 1
+            if byte_at(label, byte_len(label) - 1) != 58 {
+                return Err("expected an LLVM block label in " + fnc.name)
+            }
+            let instructions = Vec[LisInst].new()
+            fnc.blocks.push(LisBlock { label: byte_slice(label, 0, byte_len(label) - 1), instructions: instructions })
+            while i < lines.len() && starts_with(lines.index_get(i), "  ") {
+                let inst = lines.index_get(i)
+                instructions.push(lis_assembly_instruction(byte_slice(inst, 2, byte_len(inst)), fnc.ret))
+                i += 1
+            }
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+struct LieLinkage {
+    owners: HashMap[String, String],
+    lazy: HashMap[String, String],
+    imports: HashMap[String, String],
+    effects: HashMap[String, bool],
+    exports: HashSet[String],
+    standard_imports: HashSet[String],
+    standard: bool,
+    archives: Vec[String],
+    has_archives: bool,
+    whole_archive: bool,
+}
+
+fn lie_read_map(raw: String, out: HashMap[String, String]) {
+    let fields = hws_fields(raw) catch { return }
+    defer fields.destroy()
+    for field in fields {
+        if let Some(value) = hps_json_string(field.value) { out.insert(field.key, value) }
+    }
+}
+
+fn lie_read_names(raw: String, names: HashSet[String]) {
+    let items = hws_items(raw) catch { return }
+    defer items.destroy()
+    for item in items {
+        if let Some(value) = hps_json_string(item) { names.insert(value) }
+    }
+}
+
+fn lie_linkage(raw: String) -> Result[LieLinkage, String] {
+    let fields = hws_fields(raw) catch { return Err("invalid LLVM Wasm linkage request") }
+    defer fields.destroy()
+    let archives = hws_items(hws_get(fields, "archives")) catch { Vec[String].new() }
+    defer archives.destroy()
+    let linkage = LieLinkage { owners: HashMap[String, String].new(), lazy: HashMap[String, String].new(),
+        imports: HashMap[String, String].new(), effects: HashMap[String, bool].new(), exports: HashSet[String].create(),
+        standard_imports: HashSet[String].create(), standard: hws_get(fields, "standard") == "true",
+        archives: Vec[String].new(), has_archives: starts_with(trim_ascii(hws_get(fields, "archives")), "["),
+        whole_archive: hws_get(fields, "whole_archive") == "true" }
+    lie_read_map(hws_get(fields, "owners"), linkage.owners)
+    lie_read_map(hws_get(fields, "lazy"), linkage.lazy)
+    lie_read_map(hws_get(fields, "imports"), linkage.imports)
+    lie_read_names(hws_get(fields, "exports"), linkage.exports)
+    lie_read_names(hws_get(fields, "standard_imports"), linkage.standard_imports)
+    for archive in archives {
+        if let Some(path) = hps_json_string(archive) { linkage.archives.push(path) }
+    }
+    let effects = hws_fields(hws_get(fields, "effects")) catch { return Ok(linkage) }
+    defer effects.destroy()
+    for field in effects {
+        if field.value == "true" || field.value == "false" {
+            linkage.effects.insert(field.key, field.value == "true")
+        }
+    }
+    return Ok(linkage)
+}
+
+fn lie_destroy_linkage(linkage: LieLinkage) {
+    let owners = linkage.owners
+    let lazy = linkage.lazy
+    let imports = linkage.imports
+    let effects = linkage.effects
+    let exports = linkage.exports
+    let standard_imports = linkage.standard_imports
+    let archives = linkage.archives
+    owners.destroy()
+    lazy.destroy()
+    imports.destroy()
+    effects.destroy()
+    exports.destroy()
+    standard_imports.destroy()
+    archives.destroy()
+}
+
+fn lie_lazy_module(linkage: LieLinkage, caller: String, callee: String) -> String {
+    let name = strip_prefix(callee, "keel_fn_") ?? { return "" }
+    let route = linkage.lazy.get(name) ?? { return "" }
+    let owner = linkage.owners.get(lis_source_symbol(caller)) ?? ""
+    return if starts_with(route, "keel:" + owner + "@") { "" } else { route }
+}
+
+fn lie_chunk_lazy_calls(functions: Vec[LisFunction], linkage: LieLinkage, mut preamble: Buf) {
+    if linkage.lazy.is_empty() { return }
+    let routes = HashMap[String, String].new()
+    defer routes.destroy()
+    let mut declared = false
+    for fnc in functions {
+        if fnc.name == "keel_wasm_require_chunk" { declared = true }
+        for i in 0..fnc.blocks.len() {
+            let block = fnc.blocks.index_get(i)
+            let label = block.label
+            let instructions = Vec[LisInst].new()
+            for inst in block.instructions {
+                if let Some(call) = lis_is_call(inst) {
+                    let route = lie_lazy_module(linkage, fnc.name, call.callee)
+                    if route != "" {
+                        let mut symbol = routes.get(route) ?? ""
+                        if symbol == "" {
+                            symbol = "@.lie.chunk." + fmt_i64(routes.len())
+                            routes.insert(route, symbol)
+                            preamble.append(symbol + " = private unnamed_addr constant [" +
+                                fmt_i64(byte_len(route) + 1) + " x i8] c\"" + lis_escaped(route) + "\\00\"\n")
+                        }
+                        let args = Vec[LisValue].new()
+                        args.push(LisValue { ty: "ptr", operand: symbol, attrs: "" })
+                        instructions.push(LisInst.Call(LisCall { callee: "keel_wasm_require_chunk",
+                            args: args, result: "", trampoline: "",
+                            text: "call void @keel_wasm_require_chunk(ptr " + symbol + ")" }))
+                    }
+                }
+                instructions.push(inst)
+            }
+            let old = block.instructions
+            old.destroy()
+            fnc.blocks.set(i, LisBlock { label: label, instructions: instructions })
+        }
+    }
+    if !declared && !routes.is_empty() { preamble.append("declare void @keel_wasm_require_chunk(ptr)\n") }
+}
+
+pub fn lie_wasm_effects(kir: String, target: String, raw: String) -> Result[String, String] {
+    let linkage = try lie_linkage(raw)
+    defer lie_destroy_linkage(linkage)
+    let parsed = try lkp_parse_kir(kir)
+    defer lkp_free_module(parsed)
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(LilBackendOptions { target: target, opt_level: 2 }, false, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let ll = try lie_lower(parsed, kir, LilLowerOptions { target: cgu.target, entry: false,
+        line_tables: false, optimized: true, split_dwarf_name: "" })
+    let functions = Vec[LisFunction].new()
+    defer lis_destroy_assembly(functions)
+    let mut preamble = Buf.new()
+    defer preamble.close()
+    try lie_assembly(ll, functions, preamble)
+    lie_chunk_lazy_calls(functions, linkage, preamble)
+    let suspends = lis_infer_stackless_functions(functions)
+    defer suspends.destroy()
+    let names = HashSet[String].create()
+    defer names.destroy()
+    for name in suspends { names.insert(name) }
+    let mut result = JsonBuilder.create()
+    defer result.close()
+    result.begin_object()
+    for fnc in parsed.functions {
+        let name = fnc.signature.name
+        if !fnc.is_extern {
+            result.field_bool(name, names.contains("keel_fn_" + name))
+        } else if fnc.suspension != "" {
+            result.field_bool(name, fnc.suspension == "may_suspend")
+        }
+    }
+    result.end_object()
+    return Ok(result.finish())
+}
+
+fn lie_discard_blocks(blocks: Vec[LisBlock]) {
+    for block in blocks {
+        for inst in block.instructions {
+            if let Some(call) = lis_is_call(inst) { call.args.destroy() }
+        }
+        block.instructions.destroy()
+    }
+    blocks.clear()
+}
+
+fn lie_main_layout(fnc: LisFunction, preamble: String, target: LilTarget) -> Result[LisLayout, String] {
+    if fnc.ret == "void" { return Ok(LisLayout { size: 0, align: 1 }) }
+    let mut decls = Buf.new()
+    defer decls.close()
+    let lines = split_vec(preamble, "\n")
+    defer lines.destroy()
+    for line in lines {
+        if starts_with(line, "%") && contains(line, " = type ") { decls.append(line + "\n") }
+    }
+    let declarations = decls.finish()
+    let layout = try lkp_raw_query(target.triple, declarations, fnc.ret, byte_len(declarations) + 4096)
+    defer layout.offsets.destroy()
+    return Ok(LisLayout { size: builtin.lossy_to[i64](layout.size), align: builtin.lossy_to[i64](layout.alignment) })
+}
+
+fn lie_import_attrs(module_name: String, name: String) -> String {
+    return " \"wasm-import-module\"=" + lis_quote(module_name) + " \"wasm-import-name\"=" + lis_quote(name)
+}
+
+fn lie_replace_symbols(line: String, renames: HashMap[String, String]) -> String {
+    if renames.is_empty() { return line }
+    let mut at = lis_find_sigil(line, 64, 0)
+    if at < 0 { return line }
+    let mut out = Buf.new()
+    defer out.close()
+    let mut start = 0
+    while at >= 0 {
+        let name = lis_read_name(line, at + 1)
+        if let Some(rename) = renames.get(name.name) {
+            out.append(byte_slice(line, start, at) + lis_global(rename))
+            start = name.end
+        }
+        at = lis_find_sigil(line, 64, name.end)
+    }
+    out.append(byte_slice(line, start, byte_len(line)))
+    return out.finish()
+}
+
+// Stackless lowering appends contract attributes to the original header.
+// LLVM requires those attributes before the function's debug attachment.
+fn lie_order_function_attrs(line: String) -> String {
+    if !starts_with(line, "define ") { return line }
+    let debug = find_byte_offset(line, " !dbg !", 0) ?? { return line }
+    let end = lis_read_name(line, debug + 7).end
+    let tail = byte_slice(line, end, byte_len(line))
+    if !starts_with(tail, " \"keel.") { return line }
+    let brace = byte_len(line) - 2
+    return byte_slice(line, 0, debug) + byte_slice(line, end, brace) +
+        byte_slice(line, debug, end) + byte_slice(line, brace, byte_len(line))
+}
+
+fn lie_order_debug_attrs(ll: String) -> String {
+    if !contains(ll, " !dbg !") { return ll }
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut out = Buf.new()
+    defer out.close()
+    for line in lines { out.append(lie_order_function_attrs(line) + "\n") }
+    return out.finish()
+}
+
+fn lie_chunk_exports(ll: String, linkage: LieLinkage) -> String {
+    let renames = HashMap[String, String].new()
+    defer renames.destroy()
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut out = Buf.new()
+    defer out.close()
+    for line in lines {
+        if !starts_with(line, "define ") { continue }
+        let entry = lie_header_symbol(line)
+        let name = strip_prefix(entry.name, "keel_fn_") ?? strip_prefix(entry.name, "keel_sl_fn_") ?? ""
+        if linkage.standard && linkage.exports.contains(name) {
+            renames.insert(entry.name, "keel_s1_" + byte_slice(entry.name, 5, byte_len(entry.name)))
+        }
+    }
+    for line in lines {
+        let mut line = lie_order_function_attrs(line)
+        if starts_with(line, "define ") {
+            let entry = lie_header_symbol(line)
+            let poll = strip_prefix(entry.name, "keel_sl_fn_")
+            let name = poll ?? strip_prefix(entry.name, "keel_fn_") ?? ""
+            if poll.is_some() && (name == "main" || !linkage.exports.contains(name)) {
+                line = "define internal " + byte_slice(line, 7, byte_len(line))
+            } else if linkage.exports.contains(name) {
+                let last = byte_len(line) - 1
+                let attrs = find_byte_offset(line, " !dbg !", 0) ?? last
+                line = byte_slice(line, 0, attrs) + " \"wasm-export-name\"=" +
+                    lis_quote(renames.get(entry.name) ?? entry.name) + byte_slice(line, attrs, byte_len(line))
+            }
+        }
+        out.append(lie_replace_symbols(line, renames) + "\n")
+    }
+    return out.finish()
+}
+
+fn lie_chunk_ir(ll: String, linkage: LieLinkage, options: LilLowerOptions) -> Result[String, String] {
+    let functions = Vec[LisFunction].new()
+    defer lis_destroy_assembly(functions)
+    let mut preamble = Buf.new()
+    defer preamble.close()
+    try lie_assembly(ll, functions, preamble)
+    let mut entry = false
+    for i in 0..functions.len() {
+        let mut fnc = functions.index_get(i)
+        let name = strip_prefix(fnc.name, "keel_fn_") ?? { continue }
+        if let Some(suspends) = linkage.effects.get(name) {
+            fnc.poll_export = if suspends { Some(name) } else { None }
+            fnc.no_suspend = !suspends
+        }
+        if let Some(module_name) = linkage.imports.get(name) {
+            lie_discard_blocks(fnc.blocks)
+            let dbg = find_byte_offset(fnc.attrs, " !dbg !", 0) ?? byte_len(fnc.attrs)
+            fnc.attrs = byte_slice(fnc.attrs, 0, dbg)
+            let prefix = if linkage.standard_imports.contains(name) { "keel_s1_" } else { "keel_" }
+            fnc.attrs = fnc.attrs + lie_import_attrs(module_name, prefix + "fn_" + name)
+            fnc.poll_attrs = lie_import_attrs(module_name, prefix + "sl_fn_" + name)
+        } else if !fnc.blocks.is_empty() {
+            if !linkage.exports.contains(name) && name != "keel_vthread_entry" {
+                fnc.linkage = "internal"
+            }
+            if name == "main" && linkage.exports.contains(name) && fnc.poll_export.is_some() {
+                entry = true
+                fnc.result_layout = Some(try lie_main_layout(fnc, preamble.finish(), options.target))
+            }
+        }
+        functions.set(i, fnc)
+    }
+    lie_chunk_lazy_calls(functions, linkage, preamble)
+    let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    if mode == "stackful" {
+        for fnc in functions {
+            if fnc.poll_export.is_some() { return Err("KIR may_suspend contracts require stackless lowering") }
+        }
+    }
+    let lowered = try lis_lower_module(preamble.finish(), functions,
+        lie_stackless_options(options, mode != "stackful", entry, false))
+    let ir = lowered.ir
+    let sites = lowered.suspend_sites
+    sites.destroy()
+    return Ok(lie_chunk_exports(ir, linkage))
+}
+
+fn lie_wasm_symbols(path: String) -> Result[Vec[String], String] {
+    let scratch = hcd_scratch_dir("keel-wasm-symbols-")
+    if scratch == "" { return Err("cannot create WASM symbol scratch directory") }
+    defer hpb_remove_scratch(scratch)
+    let table = path_join(scratch, "symbols.json")
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let input = try lil_cstring(path, storage, false)
+    let output = try lil_cstring(table, storage, false)
+    let error = try lil_bytes(512)
+    defer error.destroy()
+    let status = unsafe { keel_llvm_bridge_wasm_symbols(input, output, error.as_mut_ptr()) }
+    try lil_bridge_check(status, error, "read Wasm symbols")
+    return hws_items(try hws_read(table))
+}
+
+fn lie_archive_exports(path: String, args: Vec[String]) -> Result[void, String] {
+    let rows = try lie_wasm_symbols(path)
+    defer rows.destroy()
+    let unique = HashSet[String].create()
+    defer unique.destroy()
+    let names = Vec[String].new()
+    defer names.destroy()
+    for row in rows {
+        let flags = hac_uint(row, "flags") ?? 0
+        // WASM_SYMBOL_BINDING_LOCAL | WASM_SYMBOL_VISIBILITY_HIDDEN | WASM_SYMBOL_UNDEFINED
+        if (flags & 22) != 0 { continue }
+        let name = hac_text(row, "name")
+        if unique.insert(name) { names.push(name) }
+    }
+    names.sort_by(|a: String, b: String| { return build_less(a, b) })
+    for name in names { args.push("--export-if-defined=" + name) }
+    args.push(path)
+    return Ok(void)
+}
+
+pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
+                      object: String, output: String, raw: String) -> Result[void, String] {
+    let linkage = try lie_linkage(raw)
+    defer lie_destroy_linkage(linkage)
+    let options = LilBackendOptions { target: target, opt_level: opt, wasm_debug: debug }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let args = Vec[String].new()
+    defer args.destroy()
+    if kir == "" && linkage.archives.is_empty() && !linkage.has_archives {
+        return Err("Wasm linking requires a WebAssembly target and at least one linker input")
+    }
+    args.push("--allow-undefined")
+    args.push("--gc-sections")
+    if !debug { args.push("--strip-all") }
+    if kir != "" {
+        let parsed = try lkp_parse_kir(kir)
+        defer lkp_free_module(parsed)
+        let mut lower = lil_lower_options(options, cgu.target, false)
+        lower.line_tables = debug || opt <= 0
+        let ll = try lie_lower(parsed, kir, lower)
+        let chunk = try lie_chunk_ir(ll, linkage, lower)
+        try lie_emit(cgu, try lie_wasm_context_ir(chunk), object, options, storage)
+        args.push(object)
+    }
+    if linkage.has_archives {
+        if linkage.whole_archive { args.push("--export-all"); args.push("--whole-archive") }
+        else if kir == "" { args.push("--export-dynamic") }
+        for archive in linkage.archives {
+            if linkage.whole_archive { args.push(archive) }
+            else { try lie_archive_exports(archive, args) }
+        }
+    }
+    return lil_bridge_link(cgu, 4, output, args, storage)
+}
+
+fn lie_standalone_stackless(ll: String, parsed: LkpModule, options: LilLowerOptions,
+                            opt: i64, evidence: bool) -> Result[String, String] {
+    let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let legacy = lie_legacy_spawn(opt)
+    let mut active = legacy && contains(ll, "@keel_vthread_spawn_native(")
+    for fnc in parsed.functions {
+        if fnc.suspension == "may_suspend" && mode == "stackful" {
+            return Err("KIR may_suspend contracts require stackless lowering")
+        }
+        if fnc.suspension != "" { active = true }
+    }
+    if !active { return Ok(ll) }
+    let lowered = try lis_lower_assembly(ll, lie_stackless_options(options, legacy, false, evidence), None)
+    return Ok(lie_order_debug_attrs(lowered))
+}
+
+struct LieTraceEdge { callee: i64, line: i64 }
+
+fn lie_trace_location(line: String, debug: HashMap[String, i64]) -> i64 {
+    let at = find_byte_offset(line, ", !dbg !", 0) ?? { return 0 }
+    return debug.get(lis_read_name(line, at + 8).name) ?? 0
+}
+
+fn lie_trace_debug(lines: Vec[String], debug: HashMap[String, i64]) {
+    for line in lines {
+        if !starts_with(line, "!") { continue }
+        let at = find_byte_offset(line, " = !DILocation(line: ", 0) ?? { continue }
+        let start = at + byte_len(" = !DILocation(line: ")
+        let end = find_byte_offset(line, ",", start) ?? { continue }
+        debug.insert(byte_slice(line, 1, at), parse_i64(byte_slice(line, start, end)) ?? 0)
+    }
+}
+
+fn lie_trace_address_taken(lines: Vec[String], ids: HashMap[String, i64], taken: HashSet[i64]) {
+    for line in lines {
+        if starts_with(line, "declare ") || starts_with(line, "define ") { continue }
+        let direct = lis_direct_text_call(trim_ascii(line))
+        let offset = byte_len(line) - byte_len(trim_ascii(line))
+        let mut at = lis_find_sigil(line, 64, 0)
+        while at >= 0 {
+            let symbol = lis_read_name(line, at + 1)
+            if let Some(id) = ids.get(symbol.name) {
+                if let Some(callee) = direct {
+                    if callee.end + offset == symbol.end { at = lis_find_sigil(line, 64, symbol.end); continue }
+                }
+                taken.insert(id)
+            }
+            at = lis_find_sigil(line, 64, symbol.end)
+        }
+    }
+}
+
+fn lie_trace_edge(calls: Vec[LieTraceEdge], seen: HashSet[String], callee: i64, line: i64) {
+    if seen.insert(fmt_i64(callee) + ":" + fmt_i64(line)) {
+        calls.push(LieTraceEdge { callee: callee, line: line })
+    }
+}
+
+fn lie_trace_calls(ll: String, ids: HashMap[String, i64], calls: Vec[Vec[LieTraceEdge]]) {
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let debug = HashMap[String, i64].new()
+    defer debug.destroy()
+    lie_trace_debug(lines, debug)
+    let taken = HashSet[i64].create()
+    defer taken.destroy()
+    lie_trace_address_taken(lines, ids, taken)
+    let seen = HashSet[String].create()
+    defer seen.destroy()
+    let mut caller = -1
+    for line in lines {
+        if starts_with(line, "define ") {
+            caller = ids.get(lie_header_symbol(line).name) ?? -1
+        } else if line == "}" {
+            caller = -1
+        } else if caller >= 0 && starts_with(line, "  ") {
+            let edges = calls.index_get(caller)
+            let loc = lie_trace_location(line, debug)
+            let text = trim_ascii(line)
+            if let Some(callee) = lis_direct_text_call(text) {
+                if let Some(id) = ids.get(callee.name) { lie_trace_edge(edges, seen, id, loc) }
+            } else {
+                let assign = if starts_with(text, "%") { find_byte_offset(text, " = ", 1) ?? -1 } else { -1 }
+                let rhs = if assign >= 0 { byte_slice(text, assign + 3, byte_len(text)) } else { text }
+                let rhs = strip_prefix(rhs, "tail ") ?? strip_prefix(rhs, "musttail ") ??
+                    strip_prefix(rhs, "notail ") ?? rhs
+                if starts_with(rhs, "call ") && !contains(rhs, " asm ") {
+                    for id in taken { lie_trace_edge(edges, seen, id, loc) }
+                }
+            }
+        }
+        if line == "}" {
+            // A different caller can have the same callee and source line.
+            seen.clear()
+        }
+    }
+}
+
+fn lie_instrument_trace(ll: String, ids: HashMap[String, i64]) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let groups = HashMap[String, String].new()
+    defer groups.destroy()
+    for line in lines {
+        if starts_with(line, "attributes #") {
+            if let Some(origin) = lis_header_origin(line, groups) {
+                groups.insert(lis_read_name(line, 12).name, origin)
+            }
+        }
+    }
+    let mut id = -1
+    let mut pending = false
+    let mut tail_return = false
+    let mut declare_enter = true
+    let mut declare_leave = true
+    for line in lines {
+        if starts_with(line, "declare ") {
+            let symbol = lie_header_symbol(line).name
+            if symbol == "keel_wasm_trace_enter" { declare_enter = false }
+            if symbol == "keel_wasm_trace_leave" { declare_leave = false }
+        }
+        if starts_with(line, "define ") {
+            let symbol = lie_header_symbol(line).name
+            id = ids.get(lis_header_origin(line, groups) ?? symbol) ?? -1
+            pending = id >= 0
+        } else if line == "}" {
+            id = -1
+            pending = false
+        } else if id >= 0 && starts_with(line, "  ") {
+            let text = trim_ascii(line)
+            if pending && !contains(text, " = phi ") && !starts_with(text, "#dbg_") {
+                out.append("  %lie.trace.caller = call i32 @keel_wasm_trace_enter(i32 " + fmt_i64(id) + ") nounwind\n")
+                pending = false
+            }
+            let tail = contains(text, "musttail call ") &&
+                (starts_with(text, "musttail ") || starts_with(text, "%"))
+            if tail || (starts_with(text, "ret ") && !tail_return) {
+                // A musttail call transfers directly to the callee before its
+                // following return can restore the parent activation.
+                out.append("  call void @keel_wasm_trace_leave(i32 %lie.trace.caller) nounwind\n")
+            }
+            if tail { tail_return = true }
+            if starts_with(text, "ret ") { tail_return = false }
+        }
+        out.append(line + "\n")
+    }
+    if declare_enter { out.append("declare i32 @keel_wasm_trace_enter(i32)\n") }
+    if declare_leave { out.append("declare void @keel_wasm_trace_leave(i32)\n") }
+    return out.finish()
+}
+
+fn lie_trace_sizes(object: String, ids: HashMap[String, i64], sizes: Vec[u64]) -> Result[void, String] {
+    let rows = try lie_wasm_symbols(object)
+    defer rows.destroy()
+    for row in rows {
+        if (hac_uint(row, "kind") ?? 255) != 0 || ((hac_uint(row, "flags") ?? 0) & 16) != 0 { continue }
+        let name = hac_text(row, "name")
+        let base = byte_slice(name, 0, find_byte_offset(name, ".sl", 0) ?? byte_len(name))
+        let id = ids.get(name) ?? { ids.get(base) ?? -1 }
+        if id >= 0 {
+            sizes.set(id, sizes.index_get(id) + (hac_uint(row, "size") ?? 0))
+        }
+    }
+    return Ok(void)
+}
+
+fn lie_trace_inputs(args: Vec[String], object: String, options: LilBackendOptions,
+                    target: LilTarget, roots: LilRoots) -> String {
+    args.push("--gc-sections")
+    args.push("--export-if-defined=keel_fn_main")
+    if !options.wasm_debug && options.opt_level > 0 { args.push("--strip-all") }
+    args.push(object)
+    lil_append_inputs(args, options.libraries, "wasm")
+    let suffix = if target.kind == 2 { "_wasm32.a" } else { "_wasm64.a" }
+    if target.kind == 2 && contains(target.triple, "wasip2") {
+        let wasi = lie_wasm_archive(roots, "libkeel_rt_wasip2.a")
+        if wasi != "" { args.push(wasi) }
+    }
+    let micro = lie_wasm_archive(roots, "libkeel_rt_micro" + suffix)
+    let core = if micro != "" { micro } else { lie_wasm_archive(roots, "libkeel_rt_core" + suffix) }
+    if micro != "" {
+        for pack in ["gc", "collections", "bytes", "err", "json", "debug"] {
+            let archive = lie_wasm_archive(roots, "libkeel_rt_" + pack + suffix)
+            if archive != "" { args.push(archive) }
+        }
+    }
+    if core != "" {
+        args.push(core)
+        for symbol in ["keel_wasm_wake", "keel_wasm_step", "keel_wasm_alloc_bytes", "keel_wasm_free_bytes"] {
+            args.push("--undefined=" + symbol)
+            args.push("--export=" + symbol)
+        }
+        args.push("--export-if-defined=keel_wasm_last_trap_kind")
+        args.push("--export-if-defined=keel_wasm_last_trap_message")
+    }
+    return lie_wasm_archive(roots, "libkeel_rt_trace" + suffix)
+}
+
+pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object: String, output: String,
+                      baseline: String, libraries: String, names_json: String) -> Result[String, String] {
+    let names = hws_items(names_json) catch { return Err("invalid LLVM Wasm trace symbols") }
+    defer names.destroy()
+    if names.len() > 65536 { return Err("invalid LLVM Wasm trace symbols") }
+    let ids = HashMap[String, i64].new()
+    defer ids.destroy()
+    let sizes = Vec[u64].new()
+    defer sizes.destroy()
+    let calls = Vec[Vec[LieTraceEdge]].new()
+    defer { for edges in calls { edges.destroy() }; calls.destroy() }
+    for i in 0..names.len() {
+        let name = hps_json_string(names.index_get(i)) ?? { return Err("invalid LLVM Wasm trace symbol") }
+        ids.insert("keel_fn_" + name, i)
+        sizes.push(0)
+        calls.push(Vec[LieTraceEdge].new())
+    }
+    let parsed = try lkp_parse_kir(kir)
+    defer lkp_free_module(parsed)
+    let options = LilBackendOptions { target: target, opt_level: opt, wasm_debug: debug, libraries: libraries }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, false, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let args = Vec[String].new()
+    defer args.destroy()
+    let trace = lie_trace_inputs(args, object, options, cgu.target, lie_roots())
+    if trace == "" { return Err("WASM trace runtime archive is unavailable") }
+    let mut lower = lil_lower_options(options, cgu.target, false)
+    lower.line_tables = debug || opt <= 0
+    let original = try lie_lower(parsed, kir, lower)
+    lie_trace_calls(original, ids, calls)
+    let stackless = try lie_standalone_stackless(original, parsed, lower, opt, true)
+    let baseline_ir = try lie_split_coroutines(try lie_wasm_context_ir(stackless), options, false)
+    try lie_emit(cgu, baseline_ir, object, options, storage)
+    try lie_trace_sizes(object, ids, sizes)
+    try lil_bridge_link(cgu, 3, baseline, args, storage)
+    let instrumented = try lil_cgu_open(options, false, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(instrumented.handle) } }
+    try lie_emit(instrumented, lie_instrument_trace(baseline_ir, ids), object, options, storage)
+    args.push(trace)
+    args.push("--undefined=keel_wasm_trace_reset")
+    args.push("--export=keel_wasm_trace_reset")
+    args.push("--undefined=keel_wasm_trace_overflowed")
+    args.push("--export=keel_wasm_trace_overflowed")
+    if !debug && opt > 0 { args.push("--keep-section=name") }
+    try lil_bridge_link(instrumented, 3, output, args, storage)
+
+    let mut result = JsonBuilder.create()
+    defer result.close()
+    result.begin_array()
+    for i in 0..names.len() {
+        result.begin_object()
+        result.field_raw("size", unsigned_text(sizes.index_get(i)))
+        result.begin_field_array("calls")
+        let edges = calls.index_get(i)
+        edges.sort_by(|a: LieTraceEdge, b: LieTraceEdge| {
+            return a.callee < b.callee || (a.callee == b.callee && a.line < b.line)
+        })
+        for edge in edges {
+            result.begin_object()
+            result.field_i64("callee", edge.callee)
+            result.field_i64("line", edge.line)
+            result.end_object()
+        }
+        result.end_array()
+        result.end_object()
+    }
+    result.end_array()
+    return Ok(result.finish())
+}
+
+fn lie_native_object_options(object: String, opt: i64, self_link: bool, symbols: bool,
+                             libraries: String) -> LilBackendOptions {
+    let split = if opt <= 0 && host_os() == "linux" { object + ".dwo" } else { "" }
+    return LilBackendOptions { opt_level: opt, self_link: self_link, release_symbols: symbols,
+        libraries: libraries, split_dwarf_name: split, split_dwarf_output: split }
+}
+
+fn lie_symbol_tool(name: String, fallback: String, arguments: []String) -> Result[void, String] {
+    let configured = unsafe { keel_env_get("KEEL_LLVM_TOOLS_DIR") }
+    let mut tool = if configured == "" { "" } else { hps_executable(path_join(configured, name)) }
+    if tool == "" { tool = hps_executable(hps_compiler_path(name)) }
+    if tool == "" && fallback != "" { tool = hps_executable(hps_compiler_path(fallback)) }
+    if tool == "" { return Err("release symbols require " + name) }
+    let args = Vec[String].new()
+    defer args.destroy()
+    for i in 0..arguments.len() { args.push(arguments[i]) }
+    let child = try hps_gov_capture(tool, args)
+    if child.status != 0 {
+        return Err("release symbol tool " + tool + " failed (exit " + fmt_i64(child.status) + ")")
+    }
+    return Ok(void)
+}
+
+fn lie_release_sidecar(executable: String) -> Result[void, String] {
+    let path = hps_absolute(executable)
+    let os = host_os()
+    if os == "macos" {
+        try lie_symbol_tool("dsymutil", "", [path, "-o", path + ".dSYM"])
+        return lie_symbol_tool("llvm-strip", "strip", ["-S", path])
+    }
+    if os == "linux" {
+        let sidecar = path + ".debug"
+        try lie_symbol_tool("llvm-objcopy", "objcopy", ["--only-keep-debug", path, sidecar])
+        return lie_symbol_tool("llvm-objcopy", "objcopy", ["--strip-debug", "--add-gnu-debuglink=" + sidecar, path])
+    }
+    return Err("release line-table sidecars require a Mach-O or ELF executable")
+}
+
+fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBackendOptions,
+                   storage: Vec[Bytes]) -> Result[void, String] {
+    let args = Vec[String].new()
+    defer args.destroy()
+    let roots = lie_roots()
+    let format = host_os()
+    let compact = options.opt_level > 0 && !options.release_symbols &&
+        unsafe { keel_env_get("KEEL_CRASH_OUT") } == "" &&
+        unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
+    let libs = try lil_find_native_runtime_libs(roots, compact)
+    let crt = if format == "linux" { lil_linux_library_dir(cgu.target, roots) } else { "" }
+    if format == "macos" || format == "darwin" {
+        let sdk = lil_sdk_root(roots)
+        if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
+        args.push("-dead_strip")
+    } else if format == "linux" {
+        args.push("-pie")
+        args.push("--eh-frame-hdr")
+        args.push("--gc-sections")
+        args.push("-dynamic-linker")
+        args.push(if starts_with(cgu.target.triple, "aarch64") { "/lib/ld-linux-aarch64.so.1" }
+                  else { "/lib64/ld-linux-x86-64.so.2" })
+        if options.release_symbols { args.push("--build-id=sha1") }
+        for name in ["Scrt1.o", "crti.o"] {
+            let path = path_join(crt, name)
+            if hpb_is_file(path) { args.push(path) }
+        }
+    } else if format == "windows" {
+        args.push("/subsystem:console")
+        args.push("/OPT:REF")
+        let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
+        defer search.destroy()
+        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+    } else { return Err("unsupported native linker host " + format) }
+    args.push(object)
+    if compact { args.push(libs.compact) }
+    if options.self_link {
+        let rsp = lil_backend_rsp(roots)
+        if rsp != "" { args.push("@" + rsp) }
+    }
+    lil_append_inputs(args, options.libraries, format)
+    args.push(libs.full)
+    args.push(libs.crypto)
+    if format == "linux" {
+        args.push("-L" + crt)
+        args.push("-ldl")
+        args.push("-lc")
+        let path = path_join(crt, "crtn.o")
+        if hpb_is_file(path) { args.push(path) }
+    } else if format == "windows" {
+        for name in ["msvcrt.lib", "vcruntime.lib", "ucrt.lib", "legacy_stdio_definitions.lib", "kernel32.lib", "ws2_32.lib"] {
+            args.push(name)
+        }
+    } else { args.push("-lSystem") }
+    try lil_bridge_link(cgu, 1, output, args, storage)
+    if options.release_symbols { try lie_release_sidecar(output) }
+    return Ok(void)
+}
+
+pub fn lie_link_object(object: String, output: String, libraries: String) -> Result[void, String] {
+    let options = LilBackendOptions { libraries: libraries }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    return lie_native_link(cgu, object, output, options, storage)
+}
+
+fn lie_observed_evidence(parsed: LkpModule, ll: String) -> String {
+    let specializations = HashMap[String, String].new()
+    defer specializations.destroy()
+    for global in parsed.globals {
+        if global.kind == "@specialization" { specializations.insert(global.name, global.text) }
+    }
+    let sources = HashMap[String, i64].new()
+    defer sources.destroy()
+    for i in 0..parsed.functions.len() {
+        let fnc = parsed.functions.index_get(i)
+        if fnc.source_file != "" { sources.insert(fnc.signature.name, i) }
+    }
+    let frames = lis_collect_frame_evidence(ll, specializations)
+    defer { for frame in frames { frame.suspend_points.destroy() }; frames.destroy() }
+    let mut result = JsonBuilder.create()
+    defer result.close()
+    result.begin_array()
+    for frame in frames {
+        result.begin_object()
+        result.field_str("symbol", frame.symbol)
+        result.field_str("generic", frame.generic_specialization)
+        result.field_bool("stackful", frame.stackful_fallback)
+        if let Some(size) = frame.frame_bytes { result.field_raw("bytes", unsigned_text(size)) }
+        if let Some(index) = sources.get(frame.symbol) {
+            let fnc = parsed.functions.index_get(index)
+            result.field_str("file", fnc.source_file)
+            result.field_i64("line", fnc.location.line)
+        }
+        result.end_object()
+    }
+    result.end_array()
+    return result.finish()
+}
+
+pub fn lie_link_observed(kir: String, output: String, object: String, opt: i64,
+                         self_link: bool, symbols: bool, libraries: String) -> Result[String, String] {
+    let parsed = try lkp_parse_kir(kir)
+    defer lkp_free_module(parsed)
+    let options = lie_native_object_options(object, opt, self_link, symbols && (opt == 2 || opt == 3), libraries)
+    if options.release_symbols && host_os() == "windows" {
+        return Err("release line-table sidecars require a Mach-O or ELF executable")
+    }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let lower = lil_lower_options(options, cgu.target, true)
+    let ll = try lie_lower(parsed, kir, lower)
+    let stackless = try lie_standalone_stackless(ll, parsed, lower, opt, true)
+    let prepared = try lie_split_coroutines(stackless, options, true)
+    try lie_emit(cgu, prepared, object, options, storage)
+    try lie_native_link(cgu, object, output, options, storage)
+    return Ok(lie_observed_evidence(parsed, prepared))
+}
+
+struct LieProjection { argument: i64, index: Option[i64], signed: bool }
+struct LiePredicate { op: String, field: String, value: i64, left: i64, right: i64 }
+
+fn lie_json_integer(raw: String) -> Option[i64] {
+    // Integer tokens are the only accepted number representation.
+    if starts_with(raw, "+") { return None }
+    return parse_i64(raw)
+}
+
+fn lie_probe_projection(raw: String) -> Result[LieProjection, String] {
+    let fields = hws_fields(raw) catch { return Err("invalid LLVM probe projection") }
+    defer fields.destroy()
+    let argument = lie_json_integer(hws_get(fields, "argument")) ?? -1
+    let index = lie_json_integer(hws_get(fields, "index"))
+    let member = index ?? 0
+    if argument < 0 || argument > 4294967295 || member < 0 || member > 4294967295 {
+        return Err("invalid LLVM probe projection")
+    }
+    return Ok(LieProjection { argument: argument, index: index, signed: hws_get(fields, "signed") == "true" })
+}
+
+fn lie_probe_predicate(raw: String, prior: i64) -> Result[LiePredicate, String] {
+    let fields = hws_fields(raw) catch { return Err("invalid LLVM probe predicate") }
+    defer fields.destroy()
+    let op = hps_json_string(hws_get(fields, "op")) ?? ""
+    let left = lie_json_integer(hws_get(fields, "left")) ?? -1
+    let right = lie_json_integer(hws_get(fields, "right")) ?? -1
+    if op != "field" && op != "integer" && op != "boolean" {
+        if lie_probe_opcode(op) == "" { return Err("invalid LLVM probe opcode") }
+        if left < 0 || left >= prior || (op != "!" && (right < 0 || right >= prior)) {
+            return Err("invalid LLVM probe operand")
+        }
+    }
+    return Ok(LiePredicate { op: op, left: left, right: right,
+        field: hps_json_string(hws_get(fields, "field")) ?? "", value: lie_json_integer(hws_get(fields, "value")) ?? 0 })
+}
+
+fn lie_probe_member(ty: String, index: i64, types: HashMap[String, String]) -> String {
+    let body = types.get(ty) ?? ty
+    let unpacked = if starts_with(body, "<{") { byte_slice(body, 1, byte_len(body) - 1) } else { body }
+    if !starts_with(unpacked, "{") { return "" }
+    let fields = lis_call_args_text("(" + byte_slice(unpacked, 1, byte_len(unpacked) - 1) + ")", 0)
+    defer fields.destroy()
+    return fields.get(index) ?? ""
+}
+
+fn lie_probe_value(mut out: Buf, projection: LieProjection, params: Vec[LisValue],
+                   types: HashMap[String, String], suffix: String) -> Option[String] {
+    let param = params.get(projection.argument) ?? { return None }
+    let mut ty = param.ty
+    let mut value = param.operand
+    if let Some(index) = projection.index {
+        ty = lie_probe_member(ty, index, types)
+        if ty == "" { return None }
+        value = "%lie.probe.member." + suffix
+        out.append("  " + value + " = extractvalue " + param.ty + " " + param.operand + ", " + fmt_i64(index) + "\n")
+    }
+    let bits = parse_i64(strip_prefix(ty, "i") ?? "") ?? 0
+    if bits < 1 || bits > 64 { return None }
+    if bits == 64 { return Some(value) }
+    let result = "%lie.probe.value." + suffix
+    out.append("  " + result + " = " + (if projection.signed { "sext" } else { "zext" }) +
+        " " + ty + " " + value + " to i64\n")
+    return Some(result)
+}
+
+fn lie_probe_test(mut out: Buf, node: LiePredicate, values: Vec[String], suffix: String) -> String {
+    let lhs = values.index_get(node.left)
+    let rhs = if node.op == "!" { "0" } else { values.index_get(node.right) }
+    let dest = "%lie.probe.value." + suffix
+    let op = lie_probe_opcode(node.op)
+    if node.op == "&&" || node.op == "||" {
+        out.append("  " + dest + " = " + op + " i64 " + lhs + ", " + rhs + "\n")
+    } else {
+        let test = "%lie.probe.test." + suffix
+        out.append("  " + test + " = " + op + " i64 " + lhs + ", " + rhs + "\n")
+        out.append("  " + dest + " = zext i1 " + test + " to i64\n")
+    }
+    return dest
+}
+
+fn lie_probe_opcode(op: String) -> String {
+    if op == "&&" { return "and" }
+    if op == "||" { return "or" }
+    if op == "==" || op == "!" { return "icmp eq" }
+    if op == "!=" { return "icmp ne" }
+    if op == "<" { return "icmp slt" }
+    if op == "<=" { return "icmp sle" }
+    if op == ">" { return "icmp sgt" }
+    if op == ">=" { return "icmp sge" }
+    return ""
+}
+
+fn lie_emit_probe(mut out: Buf, params: Vec[LisValue], types: HashMap[String, String],
+                  fields: HashMap[String, LieProjection], predicate: Vec[LiePredicate],
+                  captures: Vec[String], max_hits: i64) -> Result[void, String] {
+    let values = Vec[String].new()
+    defer values.destroy()
+    for i in 0..predicate.len() {
+        let node = predicate.index_get(i)
+        let suffix = "test." + fmt_i64(i)
+        if node.op == "field" {
+            let projection = fields.get(node.field) ?? { return Err("ephemeral probe predicate field is unavailable in LLVM") }
+            let value = lie_probe_value(out, projection, params, types, suffix) ??
+                { return Err("ephemeral probe predicate field is unavailable in LLVM") }
+            values.push(value)
+        } else if node.op == "integer" || node.op == "boolean" {
+            values.push(fmt_i64(node.value))
+        } else { values.push(lie_probe_test(out, node, values, suffix)) }
+    }
+    let mut stored = Vec[String].new()
+    defer stored.destroy()
+    for i in 0..captures.len() {
+        let projection = fields.get(captures.index_get(i)) ?? { return Err("ephemeral probe capture is unavailable in LLVM") }
+        let value = lie_probe_value(out, projection, params, types, "capture." + fmt_i64(i)) ??
+            { return Err("ephemeral probe capture is unavailable in LLVM") }
+        stored.push(value)
+    }
+    if !values.is_empty() {
+        out.append("  %lie.probe.match = icmp ne i64 " + values.index_get(values.len() - 1) + ", 0\n" +
+            "  br i1 %lie.probe.match, label %lie.probe.hit, label %lie.probe.body\nlie.probe.hit:\n")
+    }
+    out.append("  %lie.probe.values = alloca i64, i32 " + fmt_i64(if stored.is_empty() { 1 } else { stored.len() }) + "\n")
+    for i in 0..stored.len() {
+        let address = "%lie.probe.capture." + fmt_i64(i)
+        out.append("  " + address + " = getelementptr inbounds i64, ptr %lie.probe.values, i32 " + fmt_i64(i) + "\n")
+        out.append("  store i64 " + stored.index_get(i) + ", ptr " + address + "\n")
+    }
+    out.append("  call void @keel_rt_ephemeral_probe_hit(ptr %lie.probe.values, i32 " +
+        fmt_i64(stored.len()) + ", i32 " + fmt_i64(max_hits) + ") nounwind\n")
+    if !values.is_empty() { out.append("  br label %lie.probe.body\nlie.probe.body:\n") }
+    return Ok(void)
+}
+
+fn lie_instrument_probe(ll: String, symbol: String, fields: HashMap[String, LieProjection],
+                        predicate: Vec[LiePredicate], captures: Vec[String], max_hits: i64) -> Result[String, String] {
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let types = HashMap[String, String].new()
+    defer types.destroy()
+    for line in lines {
+        if !starts_with(line, "%") { continue }
+        if let Some(at) = find_byte_offset(line, " = type ", 0) {
+            types.insert(byte_slice(line, 0, at), byte_slice(line, at + 8, byte_len(line)))
+        }
+    }
+    let mut out = Buf.new()
+    defer out.close()
+    let mut header = ""
+    let mut found = false
+    let mut needs_declaration = true
+    for line in lines {
+        if starts_with(line, "declare ") && lie_header_symbol(line).name == "keel_rt_ephemeral_probe_hit" {
+            needs_declaration = false
+        }
+        if starts_with(line, "define ") && lie_header_symbol(line).name == "keel_fn_" + symbol {
+            header = line
+        } else if header != "" && starts_with(line, "  ") {
+            let params = lis_assembly_params(header, lie_header_symbol(header).end, true)
+            defer params.destroy()
+            try lie_emit_probe(out, params, types, fields, predicate, captures, max_hits)
+            header = ""
+            found = true
+        }
+        out.append(line + "\n")
+    }
+    if !found { return Err("ephemeral probe target was not emitted") }
+    if needs_declaration { out.append("declare void @keel_rt_ephemeral_probe_hit(ptr, i32, i32)\n") }
+    return Ok(out.finish())
+}
+
+pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[void, String] {
+    let request = hws_fields(raw) catch { return Err("invalid LLVM probe request") }
+    defer request.destroy()
+    let max_hits = lie_json_integer(hws_get(request, "max_hits")) ?? 0
+    if max_hits <= 0 || max_hits > 1024 { return Err("invalid LLVM probe request") }
+    let projections = hws_fields(hws_get(request, "fields")) catch { return Err("invalid LLVM probe request") }
+    defer projections.destroy()
+    let nodes = hws_items(hws_get(request, "predicate")) catch { return Err("invalid LLVM probe request") }
+    defer nodes.destroy()
+    let names = hws_items(hws_get(request, "capture")) catch { return Err("invalid LLVM probe request") }
+    defer names.destroy()
+    if nodes.len() > 32 || names.len() > 16 { return Err("invalid LLVM probe request") }
+    let fields = HashMap[String, LieProjection].new()
+    defer fields.destroy()
+    for field in projections { fields.insert(field.key, try lie_probe_projection(field.value)) }
+    let predicate = Vec[LiePredicate].new()
+    defer predicate.destroy()
+    for node in nodes { predicate.push(try lie_probe_predicate(node, predicate.len())) }
+    let captures = Vec[String].new()
+    defer captures.destroy()
+    for name in names {
+        captures.push(hps_json_string(name) ?? { return Err("invalid LLVM probe capture") })
+    }
+
+    let parsed = try lkp_parse_kir(kir)
+    defer lkp_free_module(parsed)
+    let options = lie_native_object_options(object, 0, false, false, "")
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let lower = lil_lower_options(options, cgu.target, true)
+    let ll = try lie_lower(parsed, kir, lower)
+    let stackless = try lie_standalone_stackless(ll, parsed, lower, 0, false)
+    let prepared = try lie_split_coroutines(stackless, options, true)
+    let symbol = hps_json_string(hws_get(request, "symbol")) ?? ""
+    let instrumented = try lie_instrument_probe(prepared, symbol, fields, predicate, captures, max_hits)
+    return lie_emit(cgu, instrumented, object, options, storage)
+}
+
+// The common lowerer emits native scope calls. Layered and trace Wasm use
+// cleanup nodes owned by the current activation, as required by the Wasm ABI.
+const LIE_CONTEXT_NODE: String = "{ ptr, { i64, ptr }, { ptr, ptr }, { ptr, ptr, ptr, i32, i32 } }"
+
+fn lie_wasm_context_count(lines: Vec[String], start: i64) -> i64 {
+    let mut i = start
+    let mut count = 0
+    while i < lines.len() && lines.index_get(i) != "}" {
+        if let Some(call) = lis_direct_text_call(trim_ascii(lines.index_get(i))) {
+            if call.name == "keel_ctx_push" { count += 1 }
+        }
+        i += 1
+    }
+    return count
+}
+
+fn lie_wasm_context_ptr(mut out: Buf, name: String, node: String, indices: String) {
+    out.append("  " + name + " = getelementptr inbounds " + LIE_CONTEXT_NODE +
+        ", ptr " + node + ", i32 0, " + indices + "\n")
+}
+
+fn lie_wasm_context_push(mut out: Buf, args: Vec[String], suffix: String, node: String, debug: String) {
+    let previous = "%lie.ctx.previous." + suffix
+    out.append("  " + previous + " = load ptr, ptr %lie.ctx.head\n")
+    out.append("  store ptr " + previous + ", ptr " + node + "\n")
+    out.append("  store ptr " + node + ", ptr %lie.ctx.head\n")
+    let key = "%lie.ctx.key." + suffix
+    let value = "%lie.ctx.value." + suffix
+    let entry = "%lie.ctx.entry." + suffix
+    let frame = "%lie.ctx.frame." + suffix
+    let cleanup = "%lie.ctx.cleanup." + suffix
+    lie_wasm_context_ptr(out, key, node, "i32 1, i32 0")
+    lie_wasm_context_ptr(out, value, node, "i32 1, i32 1")
+    lie_wasm_context_ptr(out, entry, node, "i32 1")
+    lie_wasm_context_ptr(out, frame, node, "i32 2")
+    lie_wasm_context_ptr(out, cleanup, node, "i32 3")
+    out.append("  store " + args.index_get(0) + ", ptr " + key + "\n")
+    out.append("  store " + args.index_get(1) + ", ptr " + value + "\n")
+    out.append("  call void @keel_evidence_ctx_push(ptr " + frame +
+        ", ptr " + cleanup + ", ptr " + entry + ")" + debug + "\n")
+}
+
+fn lie_wasm_context_pop(mut out: Buf, suffix: String, debug: String) {
+    let node = "%lie.ctx.active." + suffix
+    let previous = "%lie.ctx.previous." + suffix
+    let frame = "%lie.ctx.frame." + suffix
+    let cleanup = "%lie.ctx.cleanup." + suffix
+    out.append("  " + node + " = load ptr, ptr %lie.ctx.head\n")
+    out.append("  " + previous + " = load ptr, ptr " + node + "\n")
+    lie_wasm_context_ptr(out, frame, node, "i32 2")
+    lie_wasm_context_ptr(out, cleanup, node, "i32 3")
+    out.append("  call void @keel_evidence_ctx_pop(ptr " + frame + ", ptr " + cleanup + ")" + debug + "\n")
+    out.append("  store ptr " + previous + ", ptr %lie.ctx.head\n")
+}
+
+fn lie_wasm_context_ir(ll: String) -> Result[String, String] {
+    if !contains(ll, "call void @keel_ctx_") { return Ok(ll) }
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut out = Buf.new()
+    defer out.close()
+    let mut pushes = 0
+    let mut site = 0
+    let mut slot = 0
+    let mut rewritten = false
+    let mut declare_push = true
+    let mut declare_pop = true
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        if starts_with(line, "declare ") {
+            let name = lie_header_symbol(line).name
+            if name == "keel_evidence_ctx_push" { declare_push = false }
+            if name == "keel_evidence_ctx_pop" { declare_pop = false }
+        } else if starts_with(line, "define ") {
+            pushes = lie_wasm_context_count(lines, i + 1)
+            if pushes > 0 { slot = 0 }
+        } else if pushes > 0 {
+            let text = trim_ascii(line)
+            if text == "" || !starts_with(line, "  ") { out.append(line + "\n"); continue }
+            out.append("  %lie.ctx.head = alloca ptr\n  store ptr null, ptr %lie.ctx.head\n")
+            for j in 0..pushes {
+                out.append("  %lie.ctx.slot." + fmt_i64(j) + " = alloca " + LIE_CONTEXT_NODE + "\n")
+            }
+            pushes = 0
+        }
+        if starts_with(line, "  ") {
+            let text = trim_ascii(line)
+            if let Some(call) = lis_direct_text_call(text) {
+                if call.name == "keel_ctx_push" || call.name == "keel_ctx_pop" {
+                    let dbg = byte_slice(text, find_byte_offset(text, ", !dbg !", call.end) ?? byte_len(text), byte_len(text))
+                    let suffix = fmt_i64(site)
+                    if call.name == "keel_ctx_push" {
+                        let args = lis_call_args_text(text, call.end)
+                        defer args.destroy()
+                        if args.len() != 2 { return Err("invalid Wasm context push") }
+                        lie_wasm_context_push(out, args, suffix, "%lie.ctx.slot." + fmt_i64(slot), dbg)
+                        slot += 1
+                    } else {
+                        lie_wasm_context_pop(out, suffix, dbg)
+                    }
+                    site += 1
+                    rewritten = true
+                    continue
+                }
+            }
+        }
+        out.append(line + "\n")
+    }
+    if rewritten {
+        if declare_push { out.append("declare void @keel_evidence_ctx_push(ptr, ptr, ptr)\n") }
+        if declare_pop { out.append("declare void @keel_evidence_ctx_pop(ptr, ptr)\n") }
+    }
+    return Ok(out.finish())
+}

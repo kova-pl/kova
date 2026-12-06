@@ -6,6 +6,7 @@ import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder}
+import std.fmt.{Buf}
 import runtime_abi
 import std.text.{contains, ends_with, find_byte_offset, replace_all, split_vec, starts_with}
 
@@ -158,10 +159,7 @@ pub fn host_bmeta_write_companion(path: String, header: String, payload: String)
 // These native functions only expose OS path discovery. File contents and
 // persistence use the existing binary-safe runtime filesystem capability.
 extern "C" fn keel_eprintln(text: String)
-extern "C" fn keel_backend_source_root() -> String
-extern "C" fn keel_backend_installed_root() -> String
 extern "C" fn keel_buf_push_text_slice(buffer: i64, text: String, start: i64, end: i64)
-extern "C" fn keel_rt_host_executable() -> String
 extern "C" fn keel_rt_host_stdout_path() -> String
 
 fn hfc_bytes_address(bytes: Bytes) -> i64 {
@@ -225,17 +223,31 @@ fn hfc_compiler_digest() -> Result[String, String] {
     let bytes = try hfc_read_bytes(hfc_canonical(unsafe { keel_rt_host_executable() }), 268435456)
     defer bytes.destroy()
     if bytes.len() == 0 { return Err("cannot fingerprint compiler") }
-    let material = build_buf_new()
-    build_buf_push_str(material, f"keel.compiler.v1\n{bytes.len()}\n")
+    let mut material = Buf.new()
+    defer material.close()
+    material.append(f"keel.compiler.v1\n{bytes.len()}\n")
     let mut start = 0
     while start < bytes.len() {
         let end = if bytes.len() - start > 4194304 { start + 4194304 } else { bytes.len() }
         let part = bytes.slice(start, end) catch { return Err("cannot read compiler fingerprint chunk") }
-        build_buf_push_str(material, hfc_binary_digest(part))
+        material.append(hfc_binary_digest(part))
         part.destroy()
         start = end
     }
-    return Ok(host_frontend_digest(build_buf_as_str(material)))
+    return Ok(host_frontend_digest(material.finish()))
+}
+
+fn hfc_cached_compiler_digest() -> Result[String, String] {
+    let scope = context.get(HFC_SCOPE) ?? { return hfc_compiler_digest() }
+    let digests = scope.compiler_digest
+    if let Some(digest) = digests.get(0) {
+        return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
+    }
+    let digest = try hfc_compiler_digest()
+    // A later target may run under a different temporary compiler arena.
+    let retained = Bytes.owned_from_str(digest) catch { return Err("cannot retain compiler digest") }
+    digests.push(retained)
+    return Ok(digest)
 }
 
 fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
@@ -364,8 +376,8 @@ fn hfc_inputs_read(inputs: HfcInputs, root: String, services: HostFrontendServic
 
     let roots = Vec[String].new()
     defer roots.destroy()
-    let source = unsafe { keel_backend_source_root() }
-    let installed = unsafe { keel_backend_installed_root() }
+    let source = host_source_root()
+    let installed = host_installed_root()
     if installed != "" { hfc_extension_root(roots, hfc_join(installed, "x"), false) }
     if source != "" { hfc_extension_root(roots, hfc_join(source, "x"), false) }
     hfc_extension_root(roots, hfc_join(root, "x"), false)
@@ -754,16 +766,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let digests = scope.compiler_digest
-    let cached = digests.get(0)
-    if let Some(digest) = cached {
-        session.compiler = digest.to_str() catch { return Err("cannot read retained compiler digest") }
-    } else {
-        session.compiler = try hfc_compiler_digest()
-        // A later target may run under a different temporary compiler arena.
-        let retained = Bytes.owned_from_str(session.compiler) catch { return Err("cannot retain compiler digest") }
-        digests.push(retained)
-    }
+    session.compiler = try hfc_cached_compiler_digest()
     session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, root, services, project))
     session.key = hfc_entry_key(session.compiler, session.options, inputs.files)
     session.state_key = host_frontend_digest(session.compiler + "\n" + session.options)

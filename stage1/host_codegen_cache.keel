@@ -1,12 +1,13 @@
 package keelc_stage1
 
 import host_artifact_cache
+import host_frontend_cache
+import llvm_ir_lower
+import runtime_abi
 import std.collections.{Vec}
-import std.json.{JsonBuilder}
+import std.process.{env_get}
 
-extern "C" fn keel_backend_set_cache_callback(callback: extern "C" fn(i64) -> i64)
-
-fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String) -> Result[String, String] {
+pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String) -> Result[String, String] {
     let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
     defer bytes.destroy()
     if dwo == "" { return hac_cgu_store(layout, key, bytes, None) }
@@ -15,51 +16,38 @@ fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String)
     return hac_cgu_store(layout, key, bytes, Some(debug))
 }
 
-fn hcc_cache_request(request: String) -> String {
-    let op = hac_text(request, "op")
-    if op == "root" {
-        return hac_cgu_cache_root(true, hac_text(request, "compiler"), hac_text(request, "override"))
-    }
-    let layout = hac_cache_layout(hac_text(request, "root"))
-    let key = hac_text(request, "key")
-    let dwarf = build_json_raw(request, "dwarf") == "true"
-    if op == "lock" { return hac_lock_path(layout, key) }
-    if op == "object" { return hac_cgu_object_path(layout, key) }
-    if op == "lookup" { return hac_cgu_lookup(layout, key, dwarf) ?? { "" } }
-    if op == "publish" {
-        return hcc_publish(layout, key, hac_text(request, "object"), hac_text(request, "dwo")) catch error { "!" + error }
-    }
-    if op == "manifest" {
-        let count = hac_u32(request, "count") ?? { return "" }
-        let Some(objects) = hac_kir_lookup(layout, key, builtin.to[i64](count), dwarf) else { return "" }
-        defer objects.destroy()
-        let mut writer = JsonBuilder.create()
-        defer writer.close()
-        writer.begin_array()
-        for path in objects { writer.elem_str(path) }
-        writer.end_array()
-        return writer.finish()
-    }
-    if op == "store_manifest" {
-        let rows = hps_gov_array(request, "keys")
-        defer rows.destroy()
-        let keys = Vec[String].new()
-        defer keys.destroy()
-        for row in rows {
-            let Some(text) = hps_json_string(row) else { return "" }
-            keys.push(text)
-        }
-        hac_kir_store(layout, key, keys) catch {}
-    }
-    return ""
+fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
+    let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    if mode == "0" || mode == "false" || mode == "off" { return LilCacheConfig {} }
+    let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
+    let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
+    let root = hac_cgu_cache_root(true, compiler, override)
+    let fingerprint = hac_codegen_fingerprint(HacCodegenKey {
+        compiler_digest: compiler, llvm_version: "bridge-23",
+        target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)),
+        opt_level: options.opt_level, release: options.opt_level != 0, verify: options.verify_llvm,
+        coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
+        symbols: if options.release_symbols { 1 } else { 0 }, wasm_debug: options.wasm_debug,
+    }, env_get("KEEL_SANITIZE_MEM"), env_get("KEEL_SANITIZE_QUARANTINE"))
+    return LilCacheConfig { root: root, fingerprint: fingerprint }
 }
 
-pub fn hcc_install_cache() {
-    let callback: extern "C" fn(i64) -> i64 = |request: i64| {
-        let result = hcc_cache_request(buf_as_str(request))
-        let reply = buf_new()
-        buf_push_str(reply, result)
-        return reply
+pub fn hcc_cache_services() -> LilCacheServices {
+    return LilCacheServices {
+        configure: hcc_configure,
+        object_path: |root: String, key: String| { return hac_cgu_object_path(hac_cache_layout(root), key) },
+        lookup: |root: String, key: String, dwarf: bool| { return hac_cgu_lookup(hac_cache_layout(root), key, dwarf) },
+        lock: |root: String, key: String| { return hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) },
+        unlock: hac_unlock_file,
+        publish: |root: String, key: String, object: String, dwo: String| {
+            return hcc_publish(hac_cache_layout(root), key, object, dwo)
+        },
+        manifest_key: hac_kir_key,
+        manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
+            return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+        },
+        manifest_store: |root: String, key: String, keys: Vec[String]| {
+            return hac_kir_store(hac_cache_layout(root), key, keys)
+        },
     }
-    unsafe { keel_backend_set_cache_callback(callback) }
 }

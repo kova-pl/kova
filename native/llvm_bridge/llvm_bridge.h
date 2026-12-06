@@ -103,7 +103,9 @@ typedef struct keel_llvm_bridge_link_options {
  * load_ir parses and verifies once using LLVM assembly bytes with no trailing
  * NUL required. The module must agree with the CGU triple and data layout
  * when they are present in the assembly. optimize runs the LLVM NewPM pipeline
- * once at the selected IR optimization level (0 through 3). emit_ir and
+ * once at the selected IR optimization level (0 through 3).
+ * run_coroutine_passes runs only the LLVM coroutine pipeline on a loaded CGU.
+ * emit_ir and
  * emit_bitcode can be called repeatedly on a loaded or optimized CGU. Bitcode
  * includes a ThinLTO summary and hash when thin_lto is 1, or is regular LLVM
  * bitcode usable for full LTO when thin_lto is 0. emit_object writes a relocatable
@@ -146,6 +148,12 @@ typedef struct keel_llvm_bridge_link_options {
  * has a symbol table, and uses the format indicated by its first member.
  */
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
+/* Return the compressed size including gzip framing, or -1 on failure. */
+int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size);
+/* Write JSON records (name, flags, kind, size) from a Wasm object or archive.
+ * Flags and kind use the WebAssembly linking convention. */
+keel_llvm_bridge_status keel_llvm_bridge_wasm_symbols(
+    const char *path, const char *output_path, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t cap);
 int32_t keel_llvm_bridge_is_host_target(const char *triple);
 keel_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(
@@ -165,6 +173,8 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
     keel_llvm_bridge_cgu *cgu, uint32_t opt_level, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(
     keel_llvm_bridge_cgu *cgu, const char *output_path, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_bitcode(
@@ -190,6 +200,21 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_brid
         memcpy(error->message, message, sizeof(message));
     }
     return KEEL_LLVM_BRIDGE_UNAVAILABLE;
+}
+
+static inline int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size)
+{
+    (void)data;
+    (void)size;
+    return -1;
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_wasm_symbols(
+    const char *path, const char *output_path, keel_llvm_bridge_error *error)
+{
+    (void)path;
+    (void)output_path;
+    return keel_llvm_bridge_stub_error(error);
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t cap)
@@ -271,6 +296,13 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
 {
     (void)cgu;
     (void)opt_level;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
     return keel_llvm_bridge_stub_error(error);
 }
 
