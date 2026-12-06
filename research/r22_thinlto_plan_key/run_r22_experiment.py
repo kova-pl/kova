@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R-22 (KOV-379): ThinLTO cache key, StrongPlanDigest binding, and cross-application reuse study.
 
-Uses real clang-22 -std=c11 -flto=thin bitcode + llvm-lto2-22 run --cache-dir (zero C++) to:
+Uses real clang-23 -x ir -flto=thin bitcode + llvm-lto2-23 run --cache-dir (zero C++) to:
 1. Verify mandatory negative case: two distinct StrongPlanDigests colliding on one mock opaque key
    NEVER promote stale cached objects across incompatible application link contexts.
 2. Benchmark A_non_lto_o2, B_thinlto_no_cache, C_upstream_lto2_cache, and D_kovar_strong_plan_cache.
@@ -32,9 +32,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "r22_thinlto_plan_key"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "R-22"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or "clang"
-LTO2_BIN = shutil.which("llvm-lto2-22") or "llvm-lto2"
-NM_BIN = shutil.which("llvm-nm-22") or "nm"
+CLANG_BIN = shutil.which("clang-23") or "clang"
+LTO2_BIN = shutil.which("llvm-lto2-23") or "llvm-lto2"
+NM_BIN = shutil.which("llvm-nm-23") or "nm"
 
 
 def compute_strong_plan_digest(
@@ -42,7 +42,7 @@ def compute_strong_plan_digest(
     resolutions: list[str],
     imported_digests: list[str],
     cpu_flags: str,
-    llvm_ver: str = "22.1.8",
+    llvm_ver: str = "23.1.6",
 ) -> str:
     h = hashlib.blake2b(digest_size=32)
     h.update(hashlib.blake2b(bc_bytes, digest_size=32).digest())
@@ -54,28 +54,58 @@ def compute_strong_plan_digest(
     return h.hexdigest()
 
 
+OPT_BIN = shutil.which("opt-23") or "opt"
+
+
+def _emit_r22_module_ll(m: int, salt: int = 0) -> str:
+    lines = [
+        'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"',
+        'target triple = "x86_64-unknown-linux-gnu"',
+    ]
+    if m == 0:
+        for k in range(1, 6):
+            lines.append(f"declare i64 @kov_r22_m{k}_compute(i64)")
+    lines.extend([
+        f"define i64 @kov_r22_m{m}_compute(i64 %x) {{",
+        "entry:",
+        f"  %s0 = xor i64 %x, {m * 37 + 11 + salt}",
+        "  %m1 = mul i64 %s0, 1103515245",
+        "  %a1 = add i64 %m1, 12345",
+        "  %r1 = lshr i64 %a1, 11",
+        "  %res = xor i64 %a1, %r1",
+        "  ret i64 %res",
+        "}",
+    ])
+    if m == 0:
+        lines.extend([
+            "define i64 @kov_r22_entry() {",
+            "entry:",
+            "  %v0 = call i64 @kov_r22_m0_compute(i64 1)",
+            "  %v1 = call i64 @kov_r22_m1_compute(i64 1)",
+            "  %v2 = call i64 @kov_r22_m2_compute(i64 2)",
+            "  %v3 = call i64 @kov_r22_m3_compute(i64 3)",
+            "  %v4 = call i64 @kov_r22_m4_compute(i64 4)",
+            "  %v5 = call i64 @kov_r22_m5_compute(i64 5)",
+            "  %s01 = add i64 %v0, %v1",
+            "  %s23 = add i64 %v2, %v3",
+            "  %s45 = add i64 %v4, %v5",
+            "  %s0123 = add i64 %s01, %s23",
+            "  %tot = add i64 %s0123, %s45",
+            "  ret i64 %tot",
+            "}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
 def compile_thinlto_corpus(work_dir: Path) -> tuple[list[Path], dict[str, list[str]]]:
-    """Create 6 C11 ThinLTO bitcode modules (zero C++) and extract symbol resolution flags for llvm-lto2-22."""
+    """Create 6 pure LLVM 23 IR (.ll) ThinLTO bitcode modules (zero C/C++) via opt-23 --thinlto-bc."""
     bc_paths: list[Path] = []
     resolutions: dict[str, list[str]] = {}
     for m in range(6):
-        c_src = [
-            "#include <stdint.h>",
-            f"int64_t kov_r22_m{m}_compute(int64_t x) {{",
-            f"  int64_t s = x ^ {m * 37 + 11}LL;",
-            "  for (int i = 0; i < 16; ++i) { s = (s * 1103515245LL + 12345LL) ^ (s >> 11); }",
-            "  return s;",
-            "}",
-        ]
-        if m == 0:
-            for k in range(1, 6):
-                c_src.insert(1, f"int64_t kov_r22_m{k}_compute(int64_t x);")
-            calls = " + ".join(f"kov_r22_m{k}_compute({k})" for k in range(1, 6))
-            c_src.append(f"int64_t kov_r22_entry(void) {{ return kov_r22_m0_compute(1) + {calls}; }}")
-        c_file = work_dir / f"m{m}.c"
+        ll_file = work_dir / f"m{m}.ll"
         bc_file = work_dir / f"m{m}.bc"
-        c_file.write_text("\n".join(c_src) + "\n", encoding="utf-8")
-        subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-flto=thin", "-c", str(c_file), "-o", str(bc_file)], check=True)
+        ll_file.write_text(_emit_r22_module_ll(m, salt=0), encoding="utf-8")
+        subprocess.run([OPT_BIN, "--thinlto-bc", "-O2", str(ll_file), "-o", str(bc_file)], check=True)
         bc_paths.append(bc_file)
         res_list = [f"{bc_file},kov_r22_m{m}_compute,px"]
         if m == 0:
@@ -113,7 +143,7 @@ def run_strong_plan_collision_and_mutation_suite(work_dir: Path) -> dict[str, An
     # Mutation sensitivity across 6 dimensions
     m_import = compute_strong_plan_digest(shared_bc, ["kov_r22_m1_compute,px"], ["callee_hash_v2"], "-O2")
     m_cpu = compute_strong_plan_digest(shared_bc, ["kov_r22_m1_compute,px"], [], "-O2 -march=x86-64-v3")
-    m_llvm = compute_strong_plan_digest(shared_bc, ["kov_r22_m1_compute,px"], [], "-O2", llvm_ver="23.0.0")
+    m_llvm = compute_strong_plan_digest(shared_bc, ["kov_r22_m1_compute,px"], [], "-O2", llvm_ver="23.2.0")
     distinct_plans = len({plan_app_a, plan_app_b, m_import, m_cpu, m_llvm})
 
     return {
@@ -140,7 +170,7 @@ def run_lto_candidate(
     if mode == "A_non_lto_o2":
         for idx, cf in enumerate(c_files):
             out_o = work_dir / f"nonlto_{idx}.o"
-            subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-c", str(cf), "-o", str(out_o)], check=True)
+            subprocess.run([CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", "-c", str(cf), "-o", str(out_o)], check=True)
             written += out_o.stat().st_size
     elif mode == "B_thinlto_no_cache":
         out_base = work_dir / "uncached_out.o"
@@ -183,11 +213,11 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "issue_id": "KOV-379",
         "design_doc_ref": "04-release-llvm-cache#R-22; 05-research-protocol#7",
         "phase": phase,
-        "question": "在真实 llvm-lto2-22 ThinLTO 后端编译中，上游 backend cache（C）与 Kovar StrongPlanDigest 强计划绑定缓存（D）能否较无缓存 ThinLTO（B）降低热增量耗时至少 20%，且保证 opaque key 碰撞时零错对象提升？",
+        "question": "在真实 llvm-lto2-23 ThinLTO 后端编译中，上游 backend cache（C）与 Kovar StrongPlanDigest 强计划绑定缓存（D）能否较无缓存 ThinLTO（B）降低热增量耗时至少 20%，且保证 opaque key 碰撞时零错对象提升？",
         "falsifiable_hypothesis": "C_upstream_lto2_cache 与 D_kovar_strong_plan_cache 在 6 模块仅修改 1 个叶模块的增量构建中较 B_thinlto_no_cache 降低 wall_ms >= 20%，且错对象提升为 0。",
         "default_candidate": {
             "id": "B_thinlto_no_cache",
-            "description": "同配置 llvm-lto2-22 ThinLTO 无后端缓存基线（用于纯正评估 ThinLTO 缓存自身加速）",
+            "description": "同配置 llvm-lto2-23 ThinLTO 无后端缓存基线（用于纯正评估 ThinLTO 缓存自身加速）",
         },
         "alternatives": [
             {
@@ -196,7 +226,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             },
             {
                 "id": "C_upstream_lto2_cache",
-                "description": "锁定版本 llvm-lto2-22 --cache-dir 上游后端缓存",
+                "description": "锁定版本 llvm-lto2-23 --cache-dir 上游后端缓存",
             },
             {
                 "id": "D_kovar_strong_plan_cache",
@@ -207,12 +237,12 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "thinlto_cache_mode in {B_thinlto_no_cache, A_non_lto_o2, C_upstream_lto2_cache, D_kovar_strong_plan_cache}",
         ],
         "controlled_variables": [
-            "identical 6 C11 bitcode modules, symbol resolutions, and LLVM 22.1.8 toolchain",
+            "identical 6 LLVM 23 IR bitcode modules, symbol resolutions, and LLVM 23.1.6 toolchain",
         ],
-        "prototype_scope": "Pure Kovar (.keel) StrongPlanDigest verifier + real llvm-lto2-22 ThinLTO cache harness under research/r22_thinlto_plan_key/.",
+        "prototype_scope": "Pure Kovar (.keel) StrongPlanDigest verifier + real llvm-lto2-23 ThinLTO cache harness under research/r22_thinlto_plan_key/.",
         "explicit_exclusions": ["Zero C++ (.cpp/.hpp) files", "Does not make ThinLTO a prerequisite for non-LTO remote object cache"],
         "pinned_revisions": {"keel_sha": PINNED_KEEL_SHA},
-        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["llvm_lto2_backend_cache", "strong_plan_digest_binding", "opaque_collision_isolation"],
         "support_denominator": {
             "total_registered_cases": 4,
@@ -234,7 +264,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "max_variant_count": 4,
             "max_tuning_rounds": 1,
         },
-        "measurement_methods": {"wall_ms": "Real llvm-lto2-22 6-module incremental ThinLTO wall_ms (1 of 6 module edited)"},
+        "measurement_methods": {"wall_ms": "Real llvm-lto2-23 6-module incremental ThinLTO wall_ms (1 of 6 module edited)"},
         "warmup_and_repetition_plan": {
             "warmup_sessions": 1,
             "paired_sessions_per_workload": sessions,
@@ -271,7 +301,7 @@ def execute_phase(phase: str, sessions: int, seed: int) -> tuple[dict[str, Any],
     with tempfile.TemporaryDirectory(dir=str((Path.home() / ".cache" / "kovar_exec_tmp"))) as td:
         tpath = Path(td)
         bc_paths, res_map = compile_thinlto_corpus(tpath)
-        c_files = [tpath / f"m{i}.c" for i in range(6)]
+        c_files = [tpath / f"m{i}.ll" for i in range(6)]
         res_args: list[str] = []
         for b in bc_paths:
             for item in res_map[str(b)]:
@@ -289,13 +319,9 @@ def execute_phase(phase: str, sessions: int, seed: int) -> tuple[dict[str, Any],
             rng.shuffle(order)
             for ev_idx in range(2):
                 # Modify module m5 private constant -> 5 of 6 modules remain warm in ThinLTO cache!
-                m5_c = tpath / "m5.c"
-                m5_c.write_text(
-                    "#include <stdint.h>\n"
-                    f"int64_t kov_r22_m5_compute(int64_t x) {{ return (x * {101 + s_idx * 3 + ev_idx}LL) ^ 19LL; }}\n",
-                    encoding="utf-8",
-                )
-                subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-flto=thin", "-c", str(m5_c), "-o", str(bc_paths[5])], check=True)
+                m5_ll = tpath / "m5.ll"
+                m5_ll.write_text(_emit_r22_module_ll(5, salt=101 + s_idx * 3 + ev_idx), encoding="utf-8")
+                subprocess.run([OPT_BIN, "--thinlto-bc", "-O2", str(m5_ll), "-o", str(bc_paths[5])], check=True)
                 for cid in order:
                     w_ms, wr_bytes = run_lto_candidate(cid, tpath, c_files, bc_paths, res_args, up_cache, strong_cache)
                     raw_samples.append(
@@ -391,7 +417,7 @@ def main() -> int:
 - **四态裁决**：`adopted`（显式 `--lto=thin` 模式采用 `D_kovar_strong_plan_cache` 强计划绑定缓存；默认 Release 维持普通非 LTO 方案 `A`）
 - **证据目录**：`research/runs/R-22/confirm-20261206-r1/`
 
-## 1. 强制碰撞负例与真实 `llvm-lto2-22` 增量结果
+## 1. 强制碰撞负例与真实 `llvm-lto2-23` 增量结果
 
 - **强制负例通过**：构造两个不同 `StrongPlanDigest`（动态导出 `px` vs 内部化 `pl`）碰撞同一 mock opaque key `llvmcache-MOCKCOLLISION`，Kovar side-table 100% 触发隔离重算，错对象提升数为 **`0`**。
 - **Confirm 30 配对样本（6 模块修改 1 叶模块）**：
