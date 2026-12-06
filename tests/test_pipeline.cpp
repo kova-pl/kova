@@ -668,7 +668,8 @@ fn main() -> i64 {
 void test_issue8_tir_mgr_graph_and_policy() {
     const TestSources sources("manager_graph");
     const auto path = sources.put("policy.keel", R"(
-@mgr_policy(lifetime: Global > ConnPool > Request) package policy
+@mgr_policy(lifetime: Global > ConnPool > Request)
+package policy
 import std.mem
 struct Item { x: i64 }
 struct Cache { slot: Option[ref mut Item] }
@@ -833,22 +834,37 @@ void test_issue7_comptime_and_annotations() {
 
 void test_annotation_codegen() {
     const keel::SourceFile source("attributes.keel", R"(
-@repr(.packed) struct Packed { byte: u8, number: i64 }
-@align(32) struct Aligned { number: i64 }
-@repr(.u8) enum Tiny { First, Second }
-@repr(.c) struct CPoint { x: i64, y: i64 }
-@repr(.c) struct CFloat { x: f64, y: f64 }
-@export(symbol: "point_roundtrip") fn point(p: CPoint) -> CPoint { return p }
-@export(symbol: "float_roundtrip") fn float_point(p: CFloat) -> CFloat { return p }
-@export("positional_export") fn positional(value: i64) -> i64 { return value }
-@export(name: "named_export") fn named(value: i64) -> i64 { return value }
-@export(abi: "c", symbol: "string_abi_export") fn string_abi(value: i64) -> i64 { return value }
-@inline fn hint() {}
-@inline(.never) @cold fn slow(flag: bool) -> i64 {
+@repr(.packed)
+struct Packed { byte: u8, number: i64 }
+@align(32)
+struct Aligned { number: i64 }
+@repr(.u8)
+enum Tiny { First, Second }
+@repr(.c)
+struct CPoint { x: i64, y: i64 }
+@repr(.c)
+struct CFloat { x: f64, y: f64 }
+@export(symbol: "point_roundtrip")
+fn point(p: CPoint) -> CPoint { return p }
+@export(symbol: "float_roundtrip")
+fn float_point(p: CFloat) -> CFloat { return p }
+@export("positional_export")
+fn positional(value: i64) -> i64 { return value }
+@export(name: "named_export")
+fn named(value: i64) -> i64 { return value }
+@export(abi: "c", symbol: "string_abi_export")
+fn string_abi(value: i64) -> i64 { return value }
+@inline
+fn hint() {}
+@inline(.never)
+@cold
+fn slow(flag: bool) -> i64 {
     if @unlikely(flag) { return 1 }
     return 2
 }
-@inline(.always) @hot @export(abi: .c, symbol: "fast_flag")
+@inline(.always)
+@hot
+@export(abi: .c, symbol: "fast_flag")
 fn fast(flag: bool) -> i64 { @must_tail return slow(flag) }
 fn main() -> i64 {
     let t = Tiny.First
@@ -924,10 +940,13 @@ fn main() -> i64 {
 void test_explicit_aggregate_layout() {
     const TestSources files("explicit_layout");
     const auto path = files.put("layout.keel", R"(
-@align(32) @repr(.packed) struct Packed { left: u8, right: i64 }
+@align(32)
+@repr(.packed)
+struct Packed { left: u8, right: i64 }
 struct Envelope { flag: u8, body: Packed }
 struct Fields { first: u8, @align(16) second: u8, third: u8 }
-@repr(.transparent) struct Wrap { marker: void, value: i64 }
+@repr(.transparent)
+struct Wrap { marker: void, value: i64 }
 fn main() -> i64 {
     assert_eq(sizeof[Packed](), 32)
     assert_eq(sizeof[Envelope](), 64)
@@ -1014,10 +1033,12 @@ void test_structural_patterns() {
     const auto path = sources.put("patterns.keel", R"(
 struct Point { x: i64, y: i64 }
 enum Shape { Left(i64), Right(i64) }
-@unique struct Ticket { value: i64 }
+@unique
+struct Ticket { value: i64 }
 impl Ticket { fn destroy(self) {} }
 struct Holder { ticket: Ticket }
-@no_suspend fn no() -> bool { return false }
+@no_suspend
+fn no() -> bool { return false }
 fn packet(data: []u8) -> i64 {
     return match data {
         [magic: 4, ver, len: 2, ..rest] =>
@@ -1166,7 +1187,8 @@ fn main() -> i64 {
 
 void test_annotation_governance() {
     const keel::SourceFile source("policy.keel", R"(
-@deny(must_use) package policy
+@deny(must_use)
+package policy
 @deprecated(since: "1.0", note: "use the new API", replace_with: "next")
 fn old() {}
 @must_use("read the computed value")
@@ -1203,7 +1225,8 @@ fn forbidden() { old(); }
 void test_annotation_bmeta() {
     const keel::SourceFile source("producer.keel", R"(
 package producer
-@align(32) @repr(.packed)
+@align(32)
+@repr(.packed)
 pub struct Aligned { hidden: u8, pub value: i64 }
 @annotation(targets: [.fn], repeatable: true)
 pub struct Marker { name: String, retries: i64 = 3 }
@@ -1748,13 +1771,16 @@ const OTHER: Key[dyn Clock] = Key[dyn Clock] {}
 const ABSENT: Key[i64] = Key[i64] {}
 const LOCAL: Key[i64] = Key[i64] {}
 
-@inline(never) fn read_time() -> i64 {
+@inline(never)
+fn read_time() -> i64 {
     let fallback: dyn Clock = OsClock { base: 0 }
     let c = context.get(CLOCK) ?? fallback
     return c.now(42)
 }
-@inline(never) fn read_absent() -> i64 { return context.get(ABSENT) ?? 9 }
-@inline(never) fn read_local(n: i64) -> i64 {
+@inline(never)
+fn read_absent() -> i64 { return context.get(ABSENT) ?? 9 }
+@inline(never)
+fn read_local(n: i64) -> i64 {
     return with (LOCAL: n) { context.get(LOCAL) ?? -1 }
 }
 fn exercise_slots() {
@@ -1923,11 +1949,13 @@ std::string emit_and_link_optimization_fixture(const keel::ir::IrModule& module,
 
 void test_llvm_constant_arrays() {
     const keel::SourceFile source("constant_arrays.keel", R"(
-@inline(never) fn read_at(i: i64) -> i64 {
+@inline(never)
+fn read_at(i: i64) -> i64 {
     let table: [4]i64 = [13, 22, 17, 91]
     return table[i]
 }
-@inline(never) fn write_at(i: i64, value: i64) -> i64 {
+@inline(never)
+fn write_at(i: i64, value: i64) -> i64 {
     let mut table: [4]i64 = [13, 22, 17, 91]
     table[i] = value
     return table[0] * 100 + table[1]
@@ -1979,7 +2007,8 @@ void test_llvm_integer_range_proofs() {
     const keel::SourceFile source("range_proofs.keel", R"(
 extern "C" fn getchar() -> i32
 
-@inline(never) fn bounded(input: u32, limit: i64) -> i64 {
+@inline(never)
+fn bounded(input: u32, limit: i64) -> i64 {
     let table: [16]i64 = [13, 72, 31, 91, 7, 45, 82, 11, 53, 23, 12, 9, 6, 3, 11, 5]
     let end = (limit & 3) + 5
     let mut acc = input as i64
@@ -1990,25 +2019,34 @@ extern "C" fn getchar() -> i32
     }
     return acc
 }
-@inline(never) fn rotate(x: u32, n: u32) -> u32 {
+@inline(never)
+fn rotate(x: u32, n: u32) -> u32 {
     if n == 0 || n >= 32 { return x }
     return (x >> n) | (x << ((32 as u32) - n))
 }
-@inline(never) fn add(a: i64, b: i64) -> i64 { return a + b }
-@inline(never) fn sub(a: i64, b: i64) -> i64 { return a - b }
-@inline(never) fn mul(a: i64, b: i64) -> i64 { return a * b }
-@inline(never) fn umul(a: u64, b: u64) -> u64 { return a * b }
-@inline(never) fn index(i: i64) -> i64 {
+@inline(never)
+fn add(a: i64, b: i64) -> i64 { return a + b }
+@inline(never)
+fn sub(a: i64, b: i64) -> i64 { return a - b }
+@inline(never)
+fn mul(a: i64, b: i64) -> i64 { return a * b }
+@inline(never)
+fn umul(a: u64, b: u64) -> u64 { return a * b }
+@inline(never)
+fn index(i: i64) -> i64 {
     let a: [4]i64 = [13, 22, 17, 91]
     return a[i]
 }
-@inline(never) fn remainder(x: i64) -> i64 { return x % 16 }
-@inline(never) fn last_next(limit: i64) -> i64 {
+@inline(never)
+fn remainder(x: i64) -> i64 { return x % 16 }
+@inline(never)
+fn last_next(limit: i64) -> i64 {
     let mut last = -1
     for i in 0..limit { last = i + 1 }
     return last
 }
-@inline(never) fn count_inclusive(lo: i64, hi: i64) -> i64 {
+@inline(never)
+fn count_inclusive(lo: i64, hi: i64) -> i64 {
     let mut count = 0
     for i in lo..=hi { count = count.wrapping_add(1) }
     return count
@@ -2098,7 +2136,8 @@ struct Shifts {
     mixes: [6]i64,
     salt: i64,
 }
-@cold fn apply(table: Shifts, choose: bool, seed: i64) -> i64 {
+@cold
+fn apply(table: Shifts, choose: bool, seed: i64) -> i64 {
     let a = seed << table.counts[0]
     let b = a ^ table.salt
     if choose { return b << table.counts[1] }
@@ -2110,7 +2149,8 @@ fn shifts(flag: bool) -> Shifts {
     }
     return Shifts { counts: [2, 7, 64, 1, 2, 1], extra: [7, 6, 5, 4, 3, 2], mixes: [7, 2, 7, 4, 7, 6], salt: 1 }
 }
-@inline(never) fn run_loop(seed: i64, limit: i64) -> i64 {
+@inline(never)
+fn run_loop(seed: i64, limit: i64) -> i64 {
     let mut acc = seed
     let yes = shifts(true)
     let no = shifts(false)
@@ -2168,10 +2208,13 @@ import std.task.{TaskMgr}
 const KEY: Key[i64] = Key[i64] {}
 extern "C" fn getchar() -> i32
 
-@no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
+@no_suspend
+fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
         let Some(value) = context.get(KEY) else { return -1 }
@@ -2179,13 +2222,19 @@ extern "C" fn getchar() -> i32
     }
     return acc
 }
-@inline(never) @no_suspend fn read_key() -> i64 {
+@inline(never)
+@no_suspend
+fn read_key() -> i64 {
     return context.get(KEY) ?? -1
 }
-@inline(never) @no_suspend fn override_for(value: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn override_for(value: i64) -> i64 {
     with (KEY: value) { return read_key() }
 }
-@inline(never) @no_suspend fn effectful(limit: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn effectful(limit: i64) -> i64 {
     let mut acc = 0
     for i in 0..limit {
         let Some(outer) = context.get(KEY) else { return -1 }
@@ -2194,7 +2243,9 @@ extern "C" fn getchar() -> i32
     }
     return acc
 }
-@inline(never) @no_suspend fn trap_first(limit: i64, shift: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
@@ -2543,7 +2594,8 @@ fn main() {
     const auto invalid = sources.put("invalid.keel", R"(
 import std.task
 import std.mem
-@view struct View { n: i64 }
+@view
+struct View { n: i64 }
 struct Data { n: i64 }
 struct ManagerHolder { arena: ArenaMgr }
 fn allocate() -> ref Data { new Data { n: 1 } }
@@ -2950,9 +3002,12 @@ void test_dynamic_trait_metadata() {
 package dyn_api
 pub trait Parent { fn parent(self) -> bool }
 pub trait Reader: Parent {
-    @no_alloc fn size(self) -> i64
+    @no_alloc
+    fn size(self) -> i64
     type Item
-    @no_suspend @no_alloc fn read(mut self, n: i64) -> Option[Self.Item]
+    @no_suspend
+    @no_alloc
+    fn read(mut self, n: i64) -> Option[Self.Item]
 }
 pub type View = dyn Reader[Item = i64]
 pub fn get(mut source: View) -> Option[i64] { source.read(1) }
@@ -3013,14 +3068,26 @@ void test_wave1_metadata() {
     };
     const std::string source = R"(
 package api
-@unique pub struct Ticket { pub id: i64 }
+@unique
+pub struct Ticket { pub id: i64 }
 pub struct Box { pub ticket: Ticket }
-@view pub struct Window { pub id: i64 }
-pub trait Source { type Item; @no_suspend fn read(self) -> Self.Item }
-impl Source for Box { type Item = i64; @no_suspend fn read(self) -> i64 { return self.ticket.id } }
+@view
+pub struct Window { pub id: i64 }
+pub trait Source {
+    type Item
+    @no_suspend
+    fn read(self) -> Self.Item
+}
+impl Source for Box {
+    type Item = i64
+    @no_suspend
+    fn read(self) -> i64 { return self.ticket.id }
+}
 pub const Z: Key[i64] = Key[i64] {}
 pub const A: Key[i64] = Key[i64] {}
-@pure @no_suspend pub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }
+@pure
+@no_suspend
+pub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }
 pub fn weak() -> i64 { return 2 }
 )";
     const auto original = extract(source);
@@ -3083,8 +3150,10 @@ pub fn weak() -> i64 { return 2 }
     diagnose(R"(
 package client
 import api
-@no_alloc fn pass(i: i64) -> i64 { return i }
-@no_suspend fn call() -> i64 { return strong(pass) }
+@no_alloc
+fn pass(i: i64) -> i64 { return i }
+@no_suspend
+fn call() -> i64 { return strong(pass) }
 fn inject() -> i64 { return with (A: 1) { context.get(A) ?? 0 } }
 )", "");
     diagnose("package client; import api; @no_suspend fn call() -> i64 { return weak() }", "E0220");
@@ -3125,8 +3194,15 @@ impl Iter for T { type Item = i64 }
 )");
     expect_compile_error("E0724", R"(
 struct T {}
-trait Show { @no_suspend @pure fn show(self, value: i64) -> i64 }
-impl Show for T { @pure fn show(self, value: i64) -> i64 { return value } }
+trait Show {
+    @no_suspend
+    @pure
+    fn show(self, value: i64) -> i64
+}
+impl Show for T {
+    @pure
+    fn show(self, value: i64) -> i64 { return value }
+}
 )");
     expect_compile_error("E0724", R"(
 struct T {}
@@ -3143,15 +3219,22 @@ package wave.traits
 struct Entry { n: i64 }
 trait Iterate {
     type Item
-    @no_suspend fn next(self) -> Self.Item
-    @pure fn offset(self, by: i64) -> i64
+    @no_suspend
+    fn next(self) -> Self.Item
+    @pure
+    fn offset(self, by: i64) -> i64
 }
 impl Iterate for Entry {
     type Item = i64
-    @no_suspend @no_alloc fn next(self) -> Self.Item { return self.n }
-    @pure @no_suspend fn offset(self, by: i64) -> i64 { return self.n + by }
+    @no_suspend
+    @no_alloc
+    fn next(self) -> Self.Item { return self.n }
+    @pure
+    @no_suspend
+    fn offset(self, by: i64) -> i64 { return self.n + by }
 }
-@pure fn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }
+@pure
+fn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }
 fn main() -> i64 {
     let entry = Entry { n: 40 }
     assert_eq(entry.next(), 40)
@@ -3193,11 +3276,17 @@ impl[T] Check for Box[T] {}
 package coherence
 pub struct Box[T] { pub item: T }
 pub struct Pair[A, B] {}
-pub trait Read { type Value; @no_suspend fn read(self) -> Self.Value }
+pub trait Read {
+    type Value
+    @no_suspend
+    fn read(self) -> Self.Value
+}
 pub trait Mark {}
 impl[T] Read for Box[T] {
     type Value = T
-    @no_suspend @pure fn read(self) -> T { return self.item }
+    @no_suspend
+    @pure
+    fn read(self) -> T { return self.item }
 }
 impl[T] Mark for Pair[T, T] {}
 impl Mark for Pair[i64, bool] {}
@@ -3236,7 +3325,8 @@ void test_wave1_effect_contracts() {
     expect_compile_error("E0729", "fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }");
     expect_compile_error("E0729", "fn work() {}; fn f() -> @no_alloc fn() { return work }");
     expect_compile_error("E0729", R"(
-@no_alloc fn fast() {}
+@no_alloc
+fn fast() {}
 fn slow() {}
 fn f() { let mut cb: @no_alloc fn() = fast; cb = slow }
 )");
@@ -3246,8 +3336,12 @@ fn f() { let mut cb: @no_alloc fn() = fast; cb = slow }
     {
         std::ofstream source(path);
         source << R"(
-@pure @no_alloc @no_suspend fn plus(n: i64) -> i64 { return n + 1 }
-@no_suspend fn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }
+@pure
+@no_alloc
+@no_suspend
+fn plus(n: i64) -> i64 { return n + 1 }
+@no_suspend
+fn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }
 fn main() -> i64 {
     let callback: @no_suspend fn(i64) -> i64 = plus
     let weaker: fn(i64) -> i64 = callback
@@ -3267,7 +3361,8 @@ fn main() -> i64 {
 
 void test_wave1_ownership_errors() {
     const std::string resource = R"(
-@unique struct Ticket { n: i64 }
+@unique
+struct Ticket { n: i64 }
 impl Ticket { fn destroy(self) {} }
 struct Pair { ticket: Ticket }
 enum Payload { Has(Ticket), Empty }
@@ -3366,7 +3461,8 @@ struct Leaf { name: String }
 struct Record { leaf: Leaf, ref_value: ref mut Leaf }
 enum Value[T] { Stored(T), Empty }
 
-@unique struct Ticket { n: i64 }
+@unique
+struct Ticket { n: i64 }
 impl Ticket { fn destroy(self) { assert_eq(self.n, 1) } }
 
 struct Tickets { first: Ticket, second: Ticket }
@@ -3527,7 +3623,8 @@ fn bad(cfg: ref frozen WithResult) {
     const auto path = sources.put("ref.keel", R"(
 struct Node { n: i64 }
 struct Root { next: Option[ref mut Node] }
-@view struct Window { elements: []mut i64 }
+@view
+struct Window { elements: []mut i64 }
 fn query(node: ref Node) -> i64 { node.n }
 fn from_frozen(root: ref frozen Root) -> i64 {
     match root.next { Some(node) => query(node), None => 0 }
@@ -3659,7 +3756,8 @@ fn use() {
 }
 )");
     expect_compile_error("E0910", R"(
-@unique struct Handle { value: i64 }
+@unique
+struct Handle { value: i64 }
 impl Handle { fn destroy(self) {} }
 fn use() {
     using let handle = Handle { value: 1 }
@@ -3749,7 +3847,10 @@ fn f(token: ref mut Token) {
           "isolate downgrades the outer island root to TempRo");
 
     const std::string contract = R"(
-trait ErrorManager { @no_suspend fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision }
+trait ErrorManager {
+    @no_suspend
+    fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision
+}
 struct Policy { state: i64 }
 fn suspendable() {}
 )";
@@ -3760,7 +3861,8 @@ impl ErrorManager for Policy {
 )");
     expect_compile_error("E0912", contract + R"(
 impl ErrorManager for Policy {
-    @no_suspend fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision {
+    @no_suspend
+    fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision {
         suspendable()
         TrapDecision.IsolateTask
     }
@@ -3781,20 +3883,31 @@ void test_p1_effect_forwarding() {
     expect_compile_error("E0914", "@effects_of(no_such_parameter) fn invalid[T](f: fn(T)) {}");
     expect_compile_error("E0914", "@effects_of(f) fn invalid(mut f: fn()) {}");
     expect_compile_error("E0914", R"(
-        @no_alloc @effects_of(callback) fn run(callback: fn()) { callback() }
-        @no_alloc fn f() { run(|| { let r = new 42 }) }
+        @no_alloc
+        @effects_of(callback)
+        fn run(callback: fn()) { callback() }
+        @no_alloc
+        fn f() { run(|| { let r = new 42 }) }
     )");
     expect_compile_error("E0914", R"(
         fn work() {}
-        @no_suspend @effects_of(callback) fn run(callback: fn()) { callback() }
-        @no_suspend fn f() { run(work) }
+        @no_suspend
+        @effects_of(callback)
+        fn run(callback: fn()) { callback() }
+        @no_suspend
+        fn f() { run(work) }
     )");
     expect_compile_error("E0209", R"(
-        @pure @effects_of(callback) fn run(callback: fn()) { println("independent"); callback() }
+        @pure
+        @effects_of(callback)
+        fn run(callback: fn()) { println("independent"); callback() }
     )");
     expect_compile_error("E0209", R"(
-        @pure @effects_of(callback) fn run(callback: fn()) { callback() }
-        @pure fn f() { let alias = run; alias(|| {}) }
+        @pure
+        @effects_of(callback)
+        fn run(callback: fn()) { callback() }
+        @pure
+        fn f() { let alias = run; alias(|| {}) }
     )");
     expect_compile_error("E0914", R"(
         fn f() -> fn() -> i64 { let captured = 1; return || { captured } }
@@ -3873,11 +3986,13 @@ void test_p1_stack_evidence() {
 import std.mem
 import std.task
 
-@no_alloc extern "C" fn keel_coro_yield()
+@no_alloc
+extern "C" fn keel_coro_yield()
 
 struct Policy { marker: i64 }
 impl Policy {
-    @no_suspend fn decide(self, info: TrapInfo, holding: bool) -> TrapDecision {
+    @no_suspend
+    fn decide(self, info: TrapInfo, holding: bool) -> TrapDecision {
         if self.marker != 42 || holding || info.kind != TrapKind.DivByZero {
             return TrapDecision.AbortProcess
         }
@@ -3887,9 +4002,11 @@ impl Policy {
 
 const VALUE: Key[i64] = Key[i64] {}
 
-@no_alloc fn divide(by: i64) -> i64 { 2 / by }
+@no_alloc
+fn divide(by: i64) -> i64 { 2 / by }
 
-@no_alloc fn entry(mem: ArenaMgr, task: TaskMgr, policy: Policy) -> i64 {
+@no_alloc
+fn entry(mem: ArenaMgr, task: TaskMgr, policy: Policy) -> i64 {
     with (mem: mem, task: task, err: policy, VALUE: 42) {
         return isolate(|| -> i64 {
             unsafe { keel_coro_yield() }
@@ -3959,7 +4076,8 @@ fn early() -> i64 {
     with (FIRST: 99) { return lookup(FIRST) }
     return -1
 }
-@domain_entry fn root_wiring() { with (clock: 1) {} }
+@domain_entry
+fn root_wiring() { with (clock: 1) {} }
 fn main() -> i64 {
     let ambient = std.mem.ArenaMgr.create(4096)
     let explicit = ArenaMgr.create(4096)
