@@ -6,6 +6,8 @@ set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
     "Prebuilt backend linker response file for a compiler-only build with KEELC_BOOTSTRAP")
 
 set(KEEL_PREBUILT_KEELC "" CACHE FILEPATH "Optional prebuilt Stage-1 compiler")
+set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
+    "Optional host bridge archive with embedded worker for a C-only bootstrap build")
 if(KEEL_PREBUILT_KEELC)
     if(KEELC_BOOTSTRAP AND NOT KEELC_BOOTSTRAP STREQUAL KEEL_PREBUILT_KEELC)
         message(FATAL_ERROR "KEEL_PREBUILT_KEELC and KEELC_BOOTSTRAP select different compilers")
@@ -14,12 +16,16 @@ if(KEEL_PREBUILT_KEELC)
     set(KEEL_BOOTSTRAP_FROM_SEED OFF)
     if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         get_filename_component(_keel_prebuilt_dir "${KEEL_PREBUILT_KEELC}" DIRECTORY)
-        set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
+        if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
+            set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
+        endif()
     endif()
 endif()
 
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
     project(keelc VERSION 0.2.0 LANGUAGES NONE)
+elseif(KEEL_PREBUILT_LLVM_BRIDGE)
+    project(keelc VERSION 0.2.0 LANGUAGES C)
 else()
     project(keelc VERSION 0.2.0 LANGUAGES C CXX)
 endif()
@@ -39,7 +45,8 @@ if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
     unset(_keel_llvm_targets_help)
 endif()
 
-if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_LLVM_BRIDGE
+   AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     get_property(_keel_llvm_targets_type CACHE KEEL_LLVM_TARGETS PROPERTY TYPE)
     set(_keel_llvm_targets_value "$CACHE{KEEL_LLVM_TARGETS}")
     include(cmake/llvm_release/targets.cmake)
@@ -531,6 +538,23 @@ if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
     list(APPEND _keel_bridge_libs ${_keel_bridge_components})
 endif()
 
+if(KEEL_PREBUILT_LLVM_BRIDGE)
+    if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}" OR IS_DIRECTORY "${KEEL_PREBUILT_LLVM_BRIDGE}")
+        message(FATAL_ERROR "KEEL_PREBUILT_LLVM_BRIDGE must point to a bridge archive")
+    endif()
+    add_library(keel_llvm_bridge STATIC IMPORTED)
+    set_target_properties(keel_llvm_bridge PROPERTIES
+        IMPORTED_LOCATION "${KEEL_PREBUILT_LLVM_BRIDGE}"
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/native/llvm_bridge")
+    if(APPLE)
+        set(_keel_bridge_cxx_runtime c++)
+    elseif(WIN32)
+        set(_keel_bridge_cxx_runtime msvcprt)
+    else()
+        set(_keel_bridge_cxx_runtime stdc++)
+    endif()
+    target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} ${_keel_bridge_cxx_runtime})
+else()
 # Embed the one-shot executable in the archive so consumers can isolate fatal
 # LLVM/LLD exits with no separately deployed worker.
 set(_keel_bridge_worker_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge-worker/$<CONFIG>")
@@ -586,6 +610,8 @@ target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
 target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
 keel_enable_warnings(keel_llvm_bridge)
 
+endif()
+
 function(keel_apply_rpath target)
     if(_keel_rpaths AND UNIX)
         set_target_properties(${target} PROPERTIES
@@ -595,7 +621,9 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
-keel_apply_rpath(keel_llvm_bridge_worker)
+if(TARGET keel_llvm_bridge_worker)
+    keel_apply_rpath(keel_llvm_bridge_worker)
+endif()
 
 endif()
 
@@ -687,7 +715,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_custom_command(
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
-                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
+                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
         DEPENDS keelc-seed-boot keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
@@ -829,6 +857,11 @@ install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
     DESTINATION bootstrap)
+
+# Several test fixtures use the native SDK's C++ compiler.
+if(KEEL_PREBUILT_LLVM_BRIDGE)
+    return()
+endif()
 
 # Tests
 enable_testing()
