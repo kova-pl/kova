@@ -21,7 +21,8 @@ import sys
 import tempfile
 
 SUITE = Path(__file__).resolve().parent
-ROOT = SUITE.parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 PROFILES = {"keel-o3": "keel", "go": "go", "rust-release": "rs", "clang-o3": "c"}
 WIDTHS = (1000, 5000, 10000)
 SMOKE_WIDTHS = (128, 512)
@@ -169,12 +170,27 @@ def tree_sha256(directory):
     return digest.hexdigest()
 
 
+def compiler_candidates():
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
+
+
 def compiler_artifacts(explicit):
-    candidates = [explicit] if explicit is not None else [
-        ROOT / "build/keelc",
-        ROOT / "build/macos-arm64-release/keelc",
-        Path("/Users/jihuayu/code/keel/build/keelc"),
-    ]
+    candidates = [explicit] if explicit is not None else compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             compiler = candidate.resolve()

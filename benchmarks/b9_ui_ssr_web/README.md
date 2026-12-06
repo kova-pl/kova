@@ -3,12 +3,12 @@
 Run from the repository root with Python 3.11+, a prebuilt Keel compiler and runtime, Clang++, Go, rustc, Node.js 26+, and Chrome. The suite uses local toolchains and standard libraries. It uses no npm, Cargo, or pip packages.
 
 ```sh
-python3 benchmarks/b9_ui_ssr_web/run.py --keelc /Users/jihuayu/code/keel/build/keelc --smoke --out-dir /tmp/bench-smoke-b9
+python3 benchmarks/b9_ui_ssr_web/run.py --keelc ./build/macos-arm64-release/kova --smoke --out-dir /tmp/bench-smoke-b9
 python3 benchmarks/b9_ui_ssr_web/run.py --verify-sync --out-dir /tmp/bench-smoke-b9
 python3 -m unittest benchmarks/b9_ui_ssr_web/test_run.py
 ```
 
-A regular run measures three rounds by default. Use `--rounds N` to change that count. Each workload warms up once before measurement. Smoke runs one measured round at the sizes below. Without `--keelc`, the runner checks the repo's `build/keelc`, `build/macos-arm64-release/keelc`, and the shared build in that order. Chrome is discovered at the macOS app path or on PATH.
+A regular run measures three rounds by default. Use `--rounds N` to change that count. Each workload warms up once before measurement. Smoke runs one measured round at the sizes below. Without `--keelc`, the runner checks `KOVA_BIN`, then `build/kova`, `build/macos-arm64-release/kova`, `build/keelc`, and `build/macos-arm64-release/keelc` relative to the repository, plus any `KOVA_ROOT` or `KEEL_ROOT` checkout. Chrome is discovered at the macOS app path or on PATH.
 
 The runner builds into a temporary directory, uses loopback ports allocated by the OS, and checks output parity before publishing. `--out-dir` defaults to this directory. Both reports are replaced atomically under a shared directory lock and `--verify-sync` checks the Markdown against the JSON digest, provenance, and rendered metrics. Keep run output out of Git until the coordinated reference run.
 

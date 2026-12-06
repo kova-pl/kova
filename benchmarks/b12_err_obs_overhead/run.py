@@ -28,10 +28,10 @@ import zlib
 
 
 SUITE_PATH = Path(__file__).resolve().parent
-ROOT = SUITE_PATH.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 SUITE = "b12_err_obs_overhead"
 DARWIN_TIME = Path("/usr/bin/time")
-EXTERNAL_KEEL_ROOT = Path("/Users/jihuayu/code/keel")
 
 ERROR_RATES = (0, 1, 10, 50)
 ERROR_PROFILES = ("keel-o3", "rust-release", "go", "cpp-expected", "cpp-exceptions")
@@ -175,17 +175,32 @@ def executable(path, label):
     return candidate
 
 
+def compiler_candidates():
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
+
+
 def default_keelc():
-    candidates = (
-        ROOT / "build/keelc",
-        ROOT / "build/macos-arm64-release/keelc",
-        EXTERNAL_KEEL_ROOT / "build/keelc",
-    )
+    candidates = compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise ValueError(
-        "cannot find keelc; pass --keelc or build one under "
+        "cannot find keelc; pass --keelc, set KOVA_BIN, or build one under "
         f"{ROOT / 'build/keelc'}"
     )
 

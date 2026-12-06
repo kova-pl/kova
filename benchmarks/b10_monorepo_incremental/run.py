@@ -26,7 +26,8 @@ else:
     import generators
 
 SUITE = Path(__file__).resolve().parent
-ROOT = SUITE.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 SCENARIOS = ("cold_build", "leaf_body_edit", "root_interface_edit", "worktree2_cold")
 PROFILES = {"keel": "keel", "go": "go", "cargo_check": "rust", "cargo_build": "rust"}
 RUNTIME_PROFILES = ("keel", "go", "cargo_build")
@@ -58,12 +59,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def compiler_candidates() -> tuple[Path, ...]:
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
+
+
 def compiler_path(explicit: Path | None) -> Path:
-    candidates = (explicit,) if explicit else (
-        ROOT / "build/keelc",
-        ROOT / "build/macos-arm64-release/keelc",
-        Path("/Users/jihuayu/code/keel/build/keelc"),
-    )
+    candidates = (explicit,) if explicit else compiler_candidates()
     for candidate in candidates:
         candidate = candidate.expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):

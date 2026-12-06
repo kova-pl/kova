@@ -22,7 +22,8 @@ import time
 from datetime import datetime, timezone
 
 SUITE = Path(__file__).resolve().parent
-ROOT = SUITE.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 SUITE_NAME = "b13_compiler_lsp"
 LSP_BENCH = SUITE / "lsp_bench.mjs"
 DARWIN_TIME = Path("/usr/bin/time")
@@ -104,18 +105,34 @@ def git_value(*args: str) -> str:
     return completed.stdout.strip() if completed.returncode == 0 else ""
 
 
+def compiler_candidates() -> tuple[Path, ...]:
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
+
+
 def default_keelc() -> Path:
-    candidates = (
-        ROOT / "build" / "keelc",
-        ROOT / "build" / "macos-arm64-release" / "keelc",
-        Path("/Users/jihuayu/code/keel/build/keelc"),
-    )
+    candidates = compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise FileNotFoundError(
-        "keelc not found; pass --keelc or build it under build/keelc, "
-        "build/macos-arm64-release/keelc, or /Users/jihuayu/code/keel/build/keelc"
+        "keelc not found; pass --keelc, set KOVA_BIN, or build it under "
+        "build/kova, build/macos-arm64-release/kova, build/keelc, or "
+        "build/macos-arm64-release/keelc"
     )
 
 

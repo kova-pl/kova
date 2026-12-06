@@ -19,12 +19,8 @@ import tempfile
 import time
 
 SUITE = Path(__file__).resolve().parent
-ROOT = SUITE.parent.parent
-KEEL_CANDIDATES = (
-    ROOT / "build/keelc",
-    ROOT / "build/macos-arm64-release/keelc",
-    Path("/Users/jihuayu/code/keel/build/keelc"),
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 SOURCES = {
     "keel-o3": "keel/main.keel",
     "go": "go/main.go",
@@ -49,6 +45,25 @@ PAYLOAD_SUFFIX = "-retained warehouse payload for inventory reconciliation and c
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def compiler_candidates():
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
 
 
 def positive_int(text):
@@ -103,9 +118,10 @@ def sha256(path):
 
 
 def compiler_paths(requested):
-    compiler = requested or next((p for p in KEEL_CANDIDATES if os.access(p, os.X_OK)), None)
+    candidates = compiler_candidates()
+    compiler = requested or next((p for p in candidates if os.access(p, os.X_OK)), None)
     require(compiler is not None and compiler.is_file() and os.access(compiler, os.X_OK),
-            f"cannot find executable keelc: {compiler or ', '.join(map(str, KEEL_CANDIDATES))}")
+            f"cannot find executable keelc: {compiler or ', '.join(map(str, candidates))}")
     compiler = compiler.resolve()
     candidates = (compiler.parent.parent / "lib/libkeel_rt.a", compiler.with_name("libkeel_rt.a"))
     archive = next((path for path in candidates if path.is_file()), None)

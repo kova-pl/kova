@@ -22,8 +22,8 @@ import tempfile
 
 
 SUITE = Path(__file__).resolve().parent
-ROOT = SUITE.parents[1]
-SHARED_BUILD = Path("/Users/jihuayu/code/keel/build")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT = REPO_ROOT
 CHROME_MAC = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 LOADER = ROOT / "std/wasm/loader/keel-ui-resume.mjs"
 SSR_ROWS = 1000
@@ -40,6 +40,34 @@ SSR_OUTPUT_STORAGE = {
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def build_directories():
+    directories = [REPO_ROOT / "build", REPO_ROOT / "build/macos-arm64-release"]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        root = Path(external_root).expanduser()
+        directories.extend((root / "build", root / "build/macos-arm64-release"))
+    return tuple(directories)
+
+
+def compiler_candidates():
+    candidates = []
+    kova_bin = os.environ.get("KOVA_BIN")
+    if kova_bin:
+        candidates.append(Path(kova_bin).expanduser())
+    roots = [REPO_ROOT]
+    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    if external_root:
+        roots.append(Path(external_root).expanduser())
+    for root in roots:
+        candidates.extend((
+            root / "build/kova",
+            root / "build/macos-arm64-release/kova",
+            root / "build/keelc",
+            root / "build/macos-arm64-release/keelc",
+        ))
+    return tuple(candidates)
 
 
 def positive_int(value):
@@ -91,7 +119,7 @@ def file_sha(path):
 
 
 def find_keelc(explicit):
-    candidates = (ROOT / "build/keelc", ROOT / "build/macos-arm64-release/keelc", SHARED_BUILD / "keelc")
+    candidates = compiler_candidates()
     if explicit is None:
         explicit = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
     require(explicit is not None and explicit.is_file() and os.access(explicit, os.X_OK),
@@ -118,8 +146,7 @@ def prebuilt_inputs(keelc):
                                      compiler_dir / "libkeel_rt.a") if path.is_file()), None)
     require(archive is not None, f"libkeel_rt.a is missing beside {keelc}")
     inputs = {"keelc": keelc, "libkeel_rt": archive}
-    directories = (compiler_dir, compiler_dir.parent / "lib", ROOT / "build",
-                   ROOT / "build/macos-arm64-release", SHARED_BUILD)
+    directories = (compiler_dir, compiler_dir.parent / "lib", *build_directories())
     for directory in directories:
         libraries = {name: directory / f"{name}.a" for name in ("libkeel_view_backend", "libkeel_common")}
         if all(path.is_file() for path in libraries.values()):

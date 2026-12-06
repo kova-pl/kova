@@ -166,11 +166,11 @@ Examples:
 
 ```sh
 python3 benchmarks/b12_err_obs_overhead/run.py \
-  --keelc /Users/jihuayu/code/keel/build/keelc \
+  --keelc ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b12
 
 python3 benchmarks/b12_err_obs_overhead/run.py \
-  --keelc /Users/jihuayu/code/keel/build/keelc \
+  --keelc ./build/macos-arm64-release/kova \
   --rounds 3 --out-dir /tmp/bench-b12
 
 python3 benchmarks/b12_err_obs_overhead/run.py \

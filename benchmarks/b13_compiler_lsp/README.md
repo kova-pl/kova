@@ -84,7 +84,7 @@ parsed and checked for a successful, non-empty result before it is accepted.
 
 ```sh
 python3 benchmarks/b13_compiler_lsp/run.py \
-  --keelc /Users/jihuayu/code/keel/build/keelc \
+  --keelc ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b13
 
 python3 benchmarks/b13_compiler_lsp/run.py \
@@ -94,9 +94,10 @@ python3 -m unittest benchmarks/b13_compiler_lsp/test_run.py
 ```
 
 Full mode defaults to `--packages 500` and `--rounds 3` with one warmup
-round. `--keelc` defaults to `<repo>/build/keelc`,
-`<repo>/build/macos-arm64-release/keelc`, then
-`/Users/jihuayu/code/keel/build/keelc`. `--out-dir` defaults to this folder.
+round. `--keelc` defaults to `KOVA_BIN`, then `<repo>/build/kova`,
+`<repo>/build/macos-arm64-release/kova`, `<repo>/build/keelc`, and
+`<repo>/build/macos-arm64-release/keelc`, plus any `KOVA_ROOT` or
+`KEEL_ROOT` checkout. `--out-dir` defaults to this folder.
 `--verify-sync` checks the JSON SHA-256 embedded in `results.md` against the
 exact bytes of `results.json`, regenerates the full Markdown deterministically
 from the parsed JSON and byte digest, and compares the entire Markdown bytes.

@@ -33,7 +33,7 @@ archive search.
 
 ```sh
 python3 benchmarks/b11_wasm_runtime/run.py \
-  --keelc /Users/jihuayu/code/keel/build/keelc \
+  --keelc ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b11
 
 python3 benchmarks/b11_wasm_runtime/run.py \
