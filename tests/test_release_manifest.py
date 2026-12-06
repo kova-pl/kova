@@ -1,5 +1,5 @@
 """Offline contracts for Kova release planning, packaging and publication."""
-import hashlib, io, json, os, re, shutil, subprocess, tarfile, tempfile, unittest, zipfile
+import gzip, hashlib, io, json, os, re, shutil, subprocess, tarfile, tempfile, unittest, zipfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
@@ -66,6 +66,11 @@ def refresh_checksums(directory):
     (directory / "SHA256SUMS.txt").write_text(
         "".join(f"{records[name]}  {name}\n" for name in sorted(records)), encoding="ascii")
     return records
+def append_tar_trailing_data(directory, target, payload=b"trailing data"):
+    path = Path(directory) / archive_name(VERSION, target)
+    raw = gzip.decompress(path.read_bytes())
+    path.write_bytes(gzip.compress(raw + payload, mtime=0))
+    refresh_checksums(directory)
 def make_bundle(directory, version=VERSION, **options):
     directory = Path(directory)
     for target in TARGETS:
@@ -177,6 +182,8 @@ class ManifestTests(unittest.TestCase):
         rejected("checksum asset set mismatch", mutate=lambda: (
             (self.directory / "kova-v9.9.9-linux-x86_64.tar.gz").touch(),
             refresh_checksums(self.directory)))
+        rejected("non-zero data follows tar end-of-archive marker", mutate=lambda:
+                 append_tar_trailing_data(self.directory, "linux-aarch64"))
 class LayoutTests(unittest.TestCase):
     def test_packagers_emit_kova_keelc_and_legacy_layouts(self):
         shell = (ROOT / "scripts/package_release.sh").read_text()
@@ -203,7 +210,7 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("tags: ['v*', 'release/v*']", text)
         for job in ("linux", "macos-arm64", "windows-x64"):
             self.assertIn(f"  {job}:\n    needs: plan", text)
-        self.assertEqual(text.count("ref: ${{ needs.plan.outputs.source-commit }}"), 4)
+        self.assertEqual(text.count("ref: ${{ needs.plan.outputs.source-commit }}"), 5)
         for token in ("target: linux-x86_64", "target: linux-aarch64", "RELEASE_TARGET: macos-arm64",
                       "RELEASE_TARGET: windows-x86_64", "needs: [plan, linux, macos-arm64, windows-x64]",
                       "needs: [plan, verify-bundle]"):
@@ -212,6 +219,11 @@ class LayoutTests(unittest.TestCase):
                       text)
         self.assertIn("contents: write", text)
         self.assertIn("group: kova-publish-${{ needs.plan.outputs.canonical-tag }}", text)
+        self.assertIn("name: keel-bundle-${{ needs.plan.outputs.version }}", text)
+        self.assertIn("name: Publish the legacy source-repository release", text)
+        self.assertIn("GH_REPO: ${{ github.repository }}", text)
+        self.assertIn("--verify-tag --generate-notes", text)
+        self.assertNotIn("--clobber", text)
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_plan_accepts_tags_and_rejects_dispatch_commit_mismatch(self):
         script = extract_step("Resolve the release version and source commit")
@@ -260,7 +272,7 @@ def extract_step(name):
         block.append(line[10:])
     return "\n".join(block) + "\n"
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 root = Path(__file__).resolve().parent
 state = json.loads((root / "state.json").read_text())
@@ -269,21 +281,35 @@ def write(action, value):
     with (root / "writes").open("a") as stream:
         print(action, value, file=stream)
 if args[0] == "api":
-    endpoint = args[-1]
+    endpoint = next((arg for arg in args[1:] if arg.startswith("repos/")), args[-1])
     if "/git/matching-refs/tags/" in endpoint:
         tag = endpoint.split("/tags/", 1)[1]
         ref = state["refs"].get(tag)
         print(json.dumps([{"ref": "refs/tags/" + tag, "object": ref}] if ref else []))
     elif "/releases?" in endpoint:
         print(json.dumps([state["releases"]]))
+    elif "/commits/" in endpoint:
+        ref = endpoint.split("/commits/", 1)[1]
+        sha = state.get("commits", {}).get(ref)
+        if sha is None:
+            sys.exit("unknown commit ref: " + ref)
+        print(json.dumps({"sha": sha}))
     else:
         sys.exit("unexpected API request: " + endpoint)
 elif args[:2] == ["release", "download"]:
-    Path(args[args.index("--output") + 1]).write_text(json.dumps(state["manifest"]))
+    tag = args[2]
+    payload = state.get("manifests", {}).get(tag, state.get("manifest"))
+    if payload is None:
+        sys.exit("unknown release manifest: " + tag)
+    Path(args[args.index("--output") + 1]).write_text(
+        payload if isinstance(payload, str) else json.dumps(payload))
 elif args[:2] == ["release", "upload"]:
     for path in args[3:]:
-        if path == "--repo": break
+        if path.startswith("--"): break
+        payload = Path(path).read_bytes()
         write("upload", Path(path).name)
+        with (root / "uploaded").open("a") as stream:
+            print(Path(path).name, hashlib.sha256(payload).hexdigest(), file=stream)
 elif args[:2] == ["release", "edit"]:
     write("edit", args[2])
 elif args[:2] == ["release", "create"]:
@@ -301,30 +327,138 @@ class PublicationTests(unittest.TestCase):
             bundle = root / "release"
             bundle.mkdir()
             make_bundle(bundle)
-            environment = dict(os.environ, SOURCE_DATE_EPOCH=EPOCH)
-            subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--check", REPOSITORY,
-                            "stable", VERSION, COMMIT, str(bundle)],
+            (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            def render_manifest(tag):
+                environment = dict(os.environ, SOURCE_DATE_EPOCH=EPOCH, RELEASE_TAG=tag)
+                subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--check", REPOSITORY,
+                                "stable", VERSION, COMMIT, str(bundle)],
+                               check=True, capture_output=True, env=environment)
+                return (bundle / "manifest.json").read_bytes()
+            canonical_manifest = render_manifest(VERSION)
+            alias_manifest = render_manifest(f"release/{VERSION}")
+            (bundle / "manifest.json").write_bytes(alias_manifest)
+            archive_assets = sorted((
+                {"name": path.name, "state": "uploaded", "digest": "sha256:" + digest(path.read_bytes())}
+                for path in bundle.iterdir()
+                if path.name.endswith((".tar.gz", ".zip")) or path.name == "SHA256SUMS.txt"
+            ), key=lambda item: item["name"])
+            def assets_for(manifest_bytes):
+                return sorted(archive_assets + [{
+                    "name": "manifest.json", "state": "uploaded",
+                    "digest": "sha256:" + digest(manifest_bytes)}],
+                    key=lambda item: item["name"])
+            alias_assets = assets_for(alias_manifest)
+            canonical_assets = assets_for(canonical_manifest)
+            all_names = {asset["name"] for asset in alias_assets}
+            fake = root / "gh"
+            fake.write_text(FAKE_GH)
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", GH_REPO=REPOSITORY,
+                GITHUB_REPOSITORY="example/keel", SOURCE_TOKEN="stub", TAG=f"release/{VERSION}",
+                CANONICAL_TAG=VERSION, RELEASE_VERSION=VERSION, SOURCE_COMMIT=COMMIT,
+                SOURCE_DATE_EPOCH=EPOCH, RELEASE_CHANNEL="stable", CHECK_MODE="--check")
+            def run(releases=(), refs=None, names=None, target=COMMIT, tamper=None,
+                    asset_set=None, commits=None, gh_repo=REPOSITORY,
+                    source_repo="example/keel", manifests=None):
+                (bundle / "manifest.json").write_bytes(alias_manifest)
+                selected = [asset for asset in (asset_set or alias_assets)
+                            if names is None or asset["name"] in names]
+                if tamper:
+                    selected = tamper(selected)
+                remote = []
+                for index, release in enumerate(releases, 1):
+                    item = dict(release)
+                    release_assets = item.pop("assets", selected)
+                    remote.append(dict(item, id=index, assets=release_assets,
+                                       target_commitish=target))
+                state = {"refs": {VERSION: {"type": "commit", "sha": COMMIT},
+                                  f"release/{VERSION}": {"type": "commit", "sha": COMMIT}},
+                         "commits": dict({"main": COMMIT}, **(commits or {})),
+                         "releases": remote, "manifest": alias_manifest.decode(),
+                         "manifests": manifests or {}}
+                state["refs"].update(refs or {})
+                (root / "state.json").write_text(json.dumps(state))
+                (root / "writes").unlink(missing_ok=True)
+                (root / "uploaded").unlink(missing_ok=True)
+                runtime_env = dict(env, GH_REPO=gh_repo, GITHUB_REPOSITORY=source_repo)
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
+                                        cwd=root, env=runtime_env, capture_output=True, text=True)
+                log = root / "writes"
+                writes = log.read_text().splitlines() if log.exists() else []
+                return result, writes
+            def succeeds(*args, **options):
+                result, writes = run(*args, **options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return writes
+            def fails(error, *args, **options):
+                result, writes = run(*args, **options)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(error, result.stdout + result.stderr)
+                self.assertEqual(writes, [])
+            writes = succeeds()
+            self.assertEqual(writes, [f"create release/{VERSION}", f"create {VERSION}"])
+            public = {"tag_name": f"release/{VERSION}", "draft": False}
+            writes = succeeds([public, dict(public, tag_name=VERSION, assets=canonical_assets)])
+            self.assertEqual(writes, [])
+            writes = succeeds([dict(public, draft=True)], names={"manifest.json"})
+            self.assertEqual(set(writes[:-2]), {"upload " + name for name in all_names - {"manifest.json"}})
+            self.assertEqual(writes[-2:], [f"edit release/{VERSION}", f"create {VERSION}"])
+
+            canonical_public = {"tag_name": VERSION, "draft": False, "assets": canonical_assets}
+            alias_draft = {"tag_name": f"release/{VERSION}", "draft": True, "assets": []}
+            writes = succeeds([canonical_public, alias_draft])
+            self.assertEqual(writes[-1], f"edit release/{VERSION}")
+            uploads = (root / "uploaded").read_text()
+            self.assertIn(f"manifest.json {digest(alias_manifest)}", uploads)
+
+            fails("does not point", [dict(public, tag_name=VERSION)], refs={
+                VERSION: {"type": "commit", "sha": "f" * 40}})
+            fails("different source commit", [public], target="f" * 40)
+            fails("different source commit", [{"tag_name": VERSION, "draft": True, "assets": []}],
+                  refs={VERSION: None}, target="main", commits={"main": "f" * 40},
+                  source_repo=REPOSITORY)
+            zero = lambda items: [dict(item, digest="sha256:" + "0" * 64) for item in items]
+            fails("conflicting", [public], tamper=zero)
+            fails("conflicting assets", [dict(public, draft=True)], names={"manifest.json"}, tamper=zero)
+            victim = bundle / archive_name(VERSION, "linux-x86_64")
+            victim.write_bytes(victim.read_bytes() + b"stale")
+            refresh_checksums(bundle)
+            fails("Downloaded manifest digests")
+
+    def test_legacy_source_release_is_published_without_clobbering(self):
+        script = extract_step("Publish the legacy source-repository release")
+        with tempfile.TemporaryDirectory(prefix="keel-source-publish-") as directory:
+            root = Path(directory)
+            bundle = root / "legacy-release"
+            bundle.mkdir()
+            make_bundle(bundle, branding="keel")
+            environment = dict(os.environ, SOURCE_DATE_EPOCH=EPOCH, RELEASE_TAG=VERSION)
+            subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--check",
+                            "--legacy-bundle", REPOSITORY, "stable", VERSION, COMMIT, str(bundle)],
                            check=True, capture_output=True, env=environment)
-            manifest = json.loads((bundle / "manifest.json").read_text())
+            manifest = (bundle / "manifest.json").read_bytes()
             assets = sorted(({"name": path.name, "state": "uploaded", "digest": "sha256:" + digest(path.read_bytes())}
                              for path in bundle.iterdir()), key=lambda item: item["name"])
             all_names = {asset["name"] for asset in assets}
             fake = root / "gh"
             fake.write_text(FAKE_GH)
             fake.chmod(0o755)
-            env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", GH_REPO=REPOSITORY,
-                GITHUB_REPOSITORY="example/keel", SOURCE_TOKEN="stub", TAG=f"release/{VERSION}",
-                CANONICAL_TAG=VERSION, SOURCE_COMMIT=COMMIT, RELEASE_CHANNEL="stable")
-            def run(releases=(), refs=None, names=None, target=COMMIT, tamper=None):
+            env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                GH_REPO=REPOSITORY, GITHUB_REPOSITORY=REPOSITORY, TAG=VERSION,
+                RELEASE_VERSION=VERSION, SOURCE_COMMIT=COMMIT)
+            def run(releases=(), names=None, target=COMMIT, tamper=None,
+                    commits=None, refs=None):
                 selected = [asset for asset in assets if names is None or asset["name"] in names]
                 if tamper:
                     selected = tamper(selected)
-                remote = [dict(release, id=index, assets=selected, target_commitish=target)
-                          for index, release in enumerate(releases, 1)]
-                state = {"refs": {VERSION: {"type": "commit", "sha": COMMIT},
-                                  f"release/{VERSION}": {"type": "commit", "sha": COMMIT}},
-                         "releases": remote, "manifest": manifest}
-                state["refs"].update(refs or {})
+                remote = []
+                for index, release in enumerate(releases, 1):
+                    item = dict(release)
+                    release_assets = item.pop("assets", selected)
+                    remote.append(dict(item, id=index, assets=release_assets,
+                                       target_commitish=target))
+                state = {"refs": refs or {}, "commits": dict({"main": COMMIT}, **(commits or {})),
+                         "releases": remote, "manifest": manifest.decode(), "manifests": {}}
                 (root / "state.json").write_text(json.dumps(state))
                 (root / "writes").unlink(missing_ok=True)
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
@@ -341,21 +475,14 @@ class PublicationTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(error, result.stdout + result.stderr)
                 self.assertEqual(writes, [])
+            public = {"tag_name": VERSION, "draft": False}
             writes = succeeds()
-            self.assertEqual(writes, [f"create release/{VERSION}", f"create {VERSION}"])
-            public = {"tag_name": f"release/{VERSION}", "draft": False}
-            writes = succeeds([public, dict(public, tag_name=VERSION)])
+            self.assertEqual(writes, [f"create {VERSION}"])
+            writes = succeeds([public])
             self.assertEqual(writes, [])
             writes = succeeds([dict(public, draft=True)], names={"manifest.json"})
-            self.assertEqual(set(writes[:-2]), {"upload " + name for name in all_names - {"manifest.json"}})
-            self.assertEqual(writes[-2:], [f"edit release/{VERSION}", f"create {VERSION}"])
-            fails("does not point", [dict(public, tag_name=VERSION)], refs={
-                VERSION: {"type": "commit", "sha": "f" * 40}})
-            fails("different source commit", [public], target="f" * 40)
+            self.assertEqual(set(writes[:-1]), {"upload " + name for name in all_names - {"manifest.json"}})
+            self.assertEqual(writes[-1], f"edit {VERSION}")
             zero = lambda items: [dict(item, digest="sha256:" + "0" * 64) for item in items]
             fails("conflicting", [public], tamper=zero)
-            fails("conflicting assets", [dict(public, draft=True)], names={"manifest.json"}, tamper=zero)
-            victim = bundle / archive_name(VERSION, "linux-x86_64")
-            victim.write_bytes(victim.read_bytes() + b"stale")
-            refresh_checksums(bundle)
-            fails("Local manifest digests")
+            fails("different source commit", [public], target="main", commits={"main": "f" * 40})

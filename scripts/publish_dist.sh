@@ -156,6 +156,7 @@ trap 'rm -f -- "$manifest_tmp"' EXIT
     "$artifact_dir" "$checksums" "$manifest_tmp" "$branding" <<'PY'
 import hashlib
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -246,6 +247,40 @@ def is_apple_double(target, parts):
     return target == "macos-arm64" and parts[-1].startswith("._")
 
 
+def verify_tar_stream(path, encoding, errors):
+    try:
+        with gzip.open(path, "rb") as stream:
+            zero_blocks = 0
+            while zero_blocks < 2:
+                header = stream.read(512)
+                if len(header) != 512:
+                    raise ValueError("truncated tar header")
+                if header == b"\0" * 512:
+                    zero_blocks += 1
+                    continue
+                if zero_blocks:
+                    raise ValueError("tar member follows end-of-archive marker")
+                try:
+                    member = tarfile.TarInfo.frombuf(header, encoding, errors)
+                except tarfile.TarError as error:
+                    raise ValueError(f"invalid tar header: {error}") from error
+                remaining = (member.size + 511) // 512 * 512
+                while remaining:
+                    chunk = stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError(
+                            f"truncated tar member data: {member.name!r}"
+                        )
+                    remaining -= len(chunk)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if chunk.strip(b"\0"):
+                    raise ValueError(
+                        "non-zero data follows tar end-of-archive marker"
+                    )
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+        raise ValueError(f"could not validate compressed tar stream: {error}") from error
+
+
 def validate_archive(path, target, extension):
     root = path.name[: -len(f".{extension}")]
     suffix = ".exe" if extension == "zip" else ""
@@ -261,6 +296,7 @@ def validate_archive(path, target, extension):
         entries = None
     else:
         package = tarfile.open(path, "r:gz")
+        verify_tar_stream(path, package.encoding, package.errors)
         entries = package.getmembers()
 
     with package:
