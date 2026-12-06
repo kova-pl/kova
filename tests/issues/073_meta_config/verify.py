@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +18,63 @@ def run(command, env, cwd=ROOT, check=True):
         list(map(str, command)), cwd=cwd, env=env, check=check, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+
+
+def check_declaration_annotation_layout(source, *expected):
+    """Assert annotations are standalone lines, adjacent to their targets."""
+    lines = source.splitlines()
+    seen = []
+    for index, line in enumerate(lines):
+        match = re.match(r"(\s*)@([A-Za-z_][A-Za-z0-9_.]*)", line)
+        if not match:
+            continue
+        indent, name = match.groups()
+        rest = line[match.end():].lstrip()
+        if rest.startswith("("):
+            depth = 0
+            quote = None
+            escaped = False
+            for offset, char in enumerate(rest):
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                elif char in ('"', "'"):
+                    quote = char
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if not depth:
+                        assert not rest[offset + 1:].strip(), (index + 1, line)
+                        break
+            else:
+                continue
+        else:
+            assert not rest, (index + 1, line)
+        seen.append(name)
+        cursor = index + 1
+        while cursor < len(lines):
+            target = lines[cursor]
+            assert target.strip(), (index + 1, line, "blank line before target")
+            nested = re.match(r"(\s*)@[A-Za-z_][A-Za-z0-9_.]*", target)
+            if nested and nested.group(1) == indent:
+                cursor += 1
+                continue
+            assert re.match(
+                r"\s*(?:(?:pub\s+)?(?:comptime\s+)?(?:extern\s+\"[^\"]+\"\s+)?"
+                r"(?:fn|struct|enum|impl|trait)\s+[A-Za-z_][A-Za-z0-9_]*"
+                r"|(?:pub\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?::|,|\())", target
+            ), (index + 1, line, target)
+            assert len(target) - len(target.lstrip()) == len(indent), (index + 1, line, target)
+            break
+        else:
+            raise AssertionError((index + 1, line, "annotation has no declaration"))
+    for name in expected:
+        assert name in seen, (name, seen)
 
 
 def verify_inspect(keelc, env, temporary):
@@ -98,7 +156,7 @@ def verify_inspect(keelc, env, temporary):
 
 def verify_metadata_import(keelc, env, temporary):
     producer = temporary / "producer.keel"
-    producer.write_text("""
+    producer_source = """
 package published
 
 pub enum Choice {
@@ -114,7 +172,9 @@ pub struct Published {
     pub token: String = "private-token",
     pub choice: Choice = Choice.Second,
 }
-""")
+"""
+    check_declaration_annotation_layout(producer_source, "json", "json", "sensitive")
+    producer.write_text(producer_source)
     header = run([keelc, "check", producer, "--emit-bmeta"], env).stdout
     (temporary / "published.bmeta").write_text(header)
     consumer = temporary / "consumer.keel"
@@ -148,7 +208,7 @@ fn main() {
     assert types["Choice"]["deserialize"]["members"][0]["aliases"] == ["old"]
 
     derived_producer = temporary / "derived_producer.keel"
-    derived_producer.write_text("""
+    derived_source = """
 package published_json
 
 @derive(Json)
@@ -157,11 +217,13 @@ pub struct PublishedJson {
     pub value: i64 = 7,
     pub label: String = "ok",
 }
-""")
+"""
+    check_declaration_annotation_layout(derived_source, "derive", "json")
+    derived_producer.write_text(derived_source)
     derived_header = run([keelc, "check", derived_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_json.bmeta").write_text(derived_header)
     flatten = temporary / "flatten_consumer.keel"
-    flatten.write_text("""
+    flatten_source = """
 package flatten_client
 
 import published_json
@@ -174,11 +236,13 @@ pub struct Envelope {
 }
 
 fn main() {}
-""")
+"""
+    check_declaration_annotation_layout(flatten_source, "derive", "json")
+    flatten.write_text(flatten_source)
     run([keelc, "check", flatten], env)
 
     private_producer = temporary / "private_producer.keel"
-    private_producer.write_text("""
+    private_source = """
 package published_private
 
 @derive(Json)
@@ -186,11 +250,13 @@ pub struct Hidden {
     pub visible: i64 = 1,
     hidden: i64 = 2,
 }
-""")
+"""
+    check_declaration_annotation_layout(private_source, "derive")
+    private_producer.write_text(private_source)
     private_header = run([keelc, "check", private_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_private.bmeta").write_text(private_header)
     private_consumer = temporary / "private_flatten.keel"
-    private_consumer.write_text("""
+    private_consumer_source = """
 package private_client
 
 import published_private
@@ -202,7 +268,9 @@ pub struct Envelope {
 }
 
 fn main() {}
-""")
+"""
+    check_declaration_annotation_layout(private_consumer_source, "derive", "json")
+    private_consumer.write_text(private_consumer_source)
     rejected = run([keelc, "check", private_consumer], env, check=False)
     assert rejected.returncode and "E0827" in rejected.stderr
 
@@ -273,6 +341,7 @@ fn main() {
 """,
     }
     for name, source in ambiguous_sources.items():
+        check_declaration_annotation_layout(source)
         ambiguous = temporary / name
         ambiguous.write_text(source)
         failed = run([keelc, "check", ambiguous], env, check=False)
@@ -280,7 +349,7 @@ fn main() {
         assert "E0828" in failed.stderr and "APP_SERVER_PORT" in failed.stderr, failed.stderr
 
     root_decoder = temporary / "root_decoder.keel"
-    root_decoder.write_text("""
+    root_decoder_source = """
 package root_decoder
 
 import std.config
@@ -303,7 +372,9 @@ fn main() {
         Err(error) => println(error.reason),
     }
 }
-""")
+"""
+    check_declaration_annotation_layout(root_decoder_source, "derive", "json")
+    root_decoder.write_text(root_decoder_source)
     failed = run([keelc, "check", root_decoder], env, check=False)
     assert failed.returncode, failed
     assert "E0828" in failed.stderr and "type-level @json decoder" in failed.stderr, failed.stderr
@@ -335,6 +406,7 @@ fn main() {
     println("wire footprint fixture")
 }
 """
+    check_declaration_annotation_layout(body, "derive", "json")
     probe = """
 comptime fn shapes_match[T]() -> bool {
     let write: WireShape = meta.serialize_shape[T]()
