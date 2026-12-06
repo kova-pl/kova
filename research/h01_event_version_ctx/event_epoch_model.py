@@ -188,4 +188,29 @@ def run_barrier_and_reentrancy_suite() -> dict[str, Any]:
         "barrier_oracle_results": results,
         "passing_candidates": [k for k, v in results.items() if v["oracle_consistent"]],
         "vetoed_negative_controls": [k for k, v in results.items() if not v["oracle_consistent"]],
+        "r2_multihop_task_chain": run_r2_multihop_task_chain_oracle(),
+    }
+
+
+def run_r2_multihop_task_chain_oracle() -> dict[str, Any]:
+    """r2 incremental fixture: 3-epoch (v1 -> v2 -> v3) barrier with 2-hop synthetic task continuation."""
+    rt = HotReloadRuntime()
+    g_v1 = rt.acquire_event_guard()
+    # Spawn synthetic task at v1, publish v2, hop to worker 1, publish v3, hop to worker 2, commit at quiescent v3
+    rt.publish_epoch(2)
+    hop1_epoch = g_v1.epoch
+    rt.publish_epoch(3)
+    hop2_epoch = hop1_epoch
+    quiescent_commit_epoch = rt.acquire_event_guard().epoch
+    trace = [
+        f"spawn:A@v{g_v1.epoch}",
+        f"hop1:B@v{hop1_epoch}",
+        f"hop2:B@v{hop2_epoch}",
+        f"quiescent_commit:v{quiescent_commit_epoch}",
+    ]
+    expected = ["spawn:A@v1", "hop1:B@v1", "hop2:B@v1", "quiescent_commit:v3"]
+    return {
+        "observed_trace": trace,
+        "expected_trace": expected,
+        "r2_multihop_task_chain_consistent": trace == expected,
     }

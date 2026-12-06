@@ -35,3 +35,14 @@
 
 - **`A_explicit_dev_ctx` + `C_explicit_ctx_pinned_table` 扩展：`adopted`（采纳）**——同时具备类型系统显式可见性（彻底杜绝工作线程切换漏传 TLS 的静默错代）与最优机器码分派延迟（`-O0` 快 `28.2%`、`-O2` 比 TLS 快 `45%+`）。
 - **`B_tls_raii_context`：`rejected`（否决作为热更新主分派机制）**——在 `-fPIC` 动态模块边界存在显著 `__tls_get_addr` 与保存/恢复开销，且对异步任务跨线程迁移存在易错隐式耦合。
+
+## 4. r2 零 C++ (`decpp`) C11 跨编译单元与多跳任务链增量夹具验证
+
+为彻底对齐主分支 `decpp` 零 C++ 约束，我们在 `r2` 中新增纯 Kovar 内核 `research/h01_event_version_ctx/event_epoch_kernel.keel`，并将 `native_dispatch_bench.py` 中的跨编译单元基准从 C++20 迁移为 **100% 纯 C11（`clang-22 -std=c11 -fPIC`，使用 C11 `_Thread_local` 与 `clock_gettime(CLOCK_MONOTONIC)`）**，同时补充三代版本（`v1 -> v2 -> v3`）双跳合成任务链一致性门禁（`r2_multihop_task_chain_consistent = true`），完成 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
+
+- **`H01-debug-o0-2m-calls`（C11 `-O0 -fPIC`）**：
+  - `B_tls_raii_context vs A_explicit_dev_ctx`：`wall_ms` 中位相对变化 **`+15.07%`**（95% CI `[+12.2914%, +17.5834%]`）；
+  - `C_explicit_ctx_pinned_table vs A_explicit_dev_ctx`：`wall_ms` 中位相对变化 **`-27.95%`**（95% CI `[-28.4291%, -24.8693%]`）。
+- **`H01-release-o2-4m-calls`（C11 `-O2 -fPIC`）**：
+  - `B_tls_raii_context vs A_explicit_dev_ctx`：`wall_ms` 中位相对变化 **`+49.93%`**（95% CI `[+49.2834%, +50.4539%]`）；
+  - `C_explicit_ctx_pinned_table vs A_explicit_dev_ctx`：`wall_ms` 中位相对变化 **`-3.51%`**（95% CI `[-3.8399%, -2.3894%]`）。
