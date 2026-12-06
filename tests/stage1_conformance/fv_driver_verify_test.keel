@@ -1,0 +1,61 @@
+package fv_driver_verify_test
+
+import fv_annotation_table
+import fv_typed_hir_bridge
+import driver_verify
+
+test "fv2_03_annotation_table_typed_hir_bridge_and_driver_verify" {
+    assert_msg(
+        fv_validate_contract_annotation(FV_ANN_REQUIRES, FV_TARGET_FN, 2, false) == FV_ANN_OK,
+        "repeatable @requires on fn allowed",
+    )
+    assert_msg(
+        fv_validate_contract_annotation(FV_ANN_ENSURES, FV_TARGET_FIELD, 1, false) == FV_ANN_ERR_BAD_TARGET,
+        "@ensures on struct field rejected",
+    )
+    assert_msg(
+        fv_validate_contract_annotation(FV_ANN_DECREASES, FV_TARGET_WHILE_STMT, 2, false) == FV_ANN_ERR_DUPLICATE_NON_REPEATABLE,
+        "duplicate @decreases on single while loop rejected",
+    )
+    assert_msg(
+        fv_validate_contract_annotation(FV_ANN_INVARIANT, FV_TARGET_STRUCT, 1, true) == FV_ANN_DIAG_STRUCT_INV_IS_VALIDATE_ONLY,
+        "struct @invariant validate() not silently promoted to static proof",
+    )
+
+    let ok_hir = FvTypedHirEnvelope {
+        schema_version: FV_TYPED_HIR_SCHEMA_V1,
+        symbol_digest: 42,
+        expected_type_table_digest: 777,
+        actual_type_table_digest: 777,
+        declared_ret_bits: 64,
+        lowered_ret_bits: 64,
+        has_unmodeled_unsafe_or_ffi_effect: false,
+        is_marked_trusted: false,
+    }
+    assert_msg(fv_verify_typed_hir_envelope(ok_hir) == FV_BRIDGE_OK, "valid Typed-HIR envelope accepted")
+
+    let tampered_hir = FvTypedHirEnvelope {
+        schema_version: FV_TYPED_HIR_SCHEMA_V1,
+        symbol_digest: 42,
+        expected_type_table_digest: 777,
+        actual_type_table_digest: 888,
+        declared_ret_bits: 64,
+        lowered_ret_bits: 64,
+        has_unmodeled_unsafe_or_ffi_effect: false,
+        is_marked_trusted: false,
+    }
+    assert_msg(fv_verify_typed_hir_envelope(tampered_hir) == FV_BRIDGE_ERR_TYPE_DIGEST_TAMPERED, "tampered type digest rejected")
+
+    assert_msg(!driver_verify_spawns_external_prover(DRIVER_VERIFY_MODE_BUILD_OR_CHECK), "build/check spawns zero solvers")
+    assert_msg(driver_verify_spawns_external_prover(DRIVER_VERIFY_MODE_VERIFY_ALL), "verify mode invokes prover")
+
+    let ok_inv = DriverVerifyInvocation {
+        mode: DRIVER_VERIFY_MODE_VERIFY_ALL,
+        json_output: true,
+        worktree_isolated: true,
+        goals_total: 4,
+        goals_proved: 4,
+        goals_failed: 0,
+    }
+    assert_msg(driver_verify_compute_exit_code(ok_inv) == DRIVER_VERIFY_EXIT_OK, "all goals proved -> exit 0")
+}
