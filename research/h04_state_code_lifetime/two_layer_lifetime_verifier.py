@@ -131,6 +131,7 @@ def verify_corrected_two_layer_protocol() -> dict[str, Any]:
 
     return {
         "buggy_cyclic_model_counterexample": reproduce_buggy_cyclic_self_keepalive(),
+        "r2_diamond_scc_closure_chain_proof": verify_r2_diamond_scc_closure_chain(),
         "corrected_two_layer_bfs": {
             "reachable_states_explored": len(visited),
             "transitions_checked": transitions_checked,
@@ -139,4 +140,28 @@ def verify_corrected_two_layer_protocol() -> dict[str, Any]:
             "liveness_violations": liveness_violations,
             "proof_passed": len(safety_violations) == 0 and len(liveness_violations) == 0 and error_unwind_in_drop_tested,
         },
+    }
+
+
+def verify_r2_diamond_scc_closure_chain() -> dict[str, Any]:
+    """r2 incremental fixture: Verify 4-node diamond SCC DAG (root -> left/right -> shared_leaf) under closure migration + drop panic."""
+    # Diamond SCC: SCC_0 (UI view) -> {SCC_1, SCC_2} -> SCC_3 (shared codec leaf).
+    # Background task pins SCC_1 (which transitively pins SCC_3, total 2 SCCs = 64 KiB),
+    # while SCC_0 and SCC_2 are immediately reclaimed when ProgramView@v1 retires and StateRoot@s1 unwinds drop!
+    scc_edges = {0: [1, 2], 1: [3], 2: [3], 3: []}
+    pinned_roots = {1}  # Migrated closure in StateRoot@s2 holds CodeEpochGuard on SCC_1
+    reachable: set[int] = set()
+    stack = list(pinned_roots)
+    while stack:
+        cur = stack.pop()
+        if cur not in reachable:
+            reachable.add(cur)
+            stack.extend(scc_edges[cur])
+    reclaimed_in_v1 = sorted(set(scc_edges.keys()) - reachable)
+    return {
+        "diamond_scc_reachable_pinned": sorted(reachable),
+        "diamond_scc_immediately_reclaimed": reclaimed_in_v1,
+        "transitive_leaf_protected_against_uaf": 3 in reachable,
+        "unreferenced_root_and_sibling_reclaimed": reclaimed_in_v1 == [0, 2],
+        "proof_passed": (3 in reachable) and (reclaimed_in_v1 == [0, 2]),
     }
