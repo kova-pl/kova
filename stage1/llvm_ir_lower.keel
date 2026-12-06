@@ -2,6 +2,7 @@ package keelc_stage1
 
 import runtime_abi
 import llvm_kir_parse
+import llvm_ir_stackless
 import std.fmt.{fmt_u64}
 import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
@@ -19,6 +20,7 @@ pub struct LilLowerOptions {
     pub entry: bool,
     pub line_tables: bool,
     pub optimized: bool,
+    pub size_level: i64 = 0,
     pub split_dwarf_name: String,
 }
 
@@ -1343,12 +1345,23 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         let param = try lil_parameter(m, p, f.foreign || f.imported)
         if a < 0 || a >= end { return Err("missing argument to " + name) }
         if argument_index == 0 && f.borrowed {
-            let place = try lil_place(b, a)
-            if place.ty == param.ty { arguments.push("ptr " + place.ptr) }
-            else if str_starts_with(place.ty, "ref:") && lil_inner(place.ty) == param.ty {
-                let address = try lil_load(b, place)
-                arguments.push("ptr " + address.ir)
-            } else { return Err("borrowed receiver type mismatch for " + name) }
+            let head = lil_head(m, a)
+            let addressable = head == "var" || head == "field" || head == "SLICE_INDEX" || head == "slice_index" ||
+                head == "SLICE_BYTE" || head == "slice_byte" || (head == "un" && (try lil_word(m, a, 0)) == "*")
+            if addressable {
+                let place = try lil_place(b, a)
+                if place.ty == param.ty { arguments.push("ptr " + place.ptr) }
+                else if str_starts_with(place.ty, "ref:") && lil_inner(place.ty) == param.ty {
+                    let address = try lil_load(b, place)
+                    arguments.push("ptr " + address.ir)
+                } else { return Err("borrowed receiver type mismatch for " + name) }
+            } else {
+                let value = try lil_expr(b, a)
+                if lil_dead(b) { return Ok(lil_void()) }
+                let address = if str_starts_with(value.ty, "ref:") && lil_inner(value.ty) == param.ty { value.ir }
+                    else { try lil_address_of_value(b, try lil_coerce(b, value, param.ty)) }
+                arguments.push("ptr " + address)
+            }
             argument_index += 1
             p = param.next
             a = lil_next(m, a)
@@ -1524,7 +1537,7 @@ fn lil_array_place(b: LilBody, base: LilPlace, index: LilValue) -> Result[LilPla
     if index.ty != "i64" { return Err("array index must be i64") }
     let outside = try lil_compare(b, "uge", index, LilValue { ty: "i64", ir: i64_text(info.size) })
     try lil_trap_if(b, outside, 2, "array index out of bounds")
-    let ty = try lil_type_arg(m, info.align, 4)
+    let ty = lil_type_key(try lil_type_arg(m, info.align, 4))
     let offset = try lil_cast(b, index, "usize")
     let ptr = lil_value(b, "ptr_mut:" + ty, "getelementptr inbounds " + (try lil_type(m, base.ty)) +
                         ", ptr " + base.ptr + ", i32 0, " + (try lil_typed(m, offset)))
@@ -1533,9 +1546,10 @@ fn lil_array_place(b: LilBody, base: LilPlace, index: LilValue) -> Result[LilPla
 
 fn lil_array_literal(b: LilBody, at: i64, repeat: bool) -> Result[LilValue, String] {
     let m = b.module
-    let ty = try lil_type_arg(m, at, 0)
+    let declared = try lil_type_arg(m, at, 0)
+    let ty = if m.types.contains(declared) { declared } else { "struct:" + declared }
     let info = try lil_array_info(m, ty)
-    let element = try lil_type_arg(m, info.align, 4)
+    let element = lil_type_key(try lil_type_arg(m, info.align, 4))
     let llvm = try lil_type(m, ty)
     let mut cursor = lil_arg(m, at, 1)
     if repeat {
@@ -1757,17 +1771,12 @@ fn lil_invoke(b: LilBody, at: i64) -> Result[LilValue, String] {
     defer args.destroy()
     while cursor >= 0 && cursor < lil_next(m, at) {
         let value = try lil_expr(b, cursor)
-        let passed = if str_starts_with(lil_type_key(callable.ty), "fnptr:") && lil_is_text(value.ty) {
-            try lil_as_cstr(b, value)
-        } else { value }
-        args.push(try lil_typed(m, passed))
+        args.push(try lil_typed(m, value))
         cursor = lil_next(m, cursor)
     }
     if str_starts_with(lil_type_key(callable.ty), "fnptr:") {
-        let foreign = try lil_c_ret(m, ty)
-        let call = "call " + foreign + " " + callable.ir + "(" + lil_join(args, ", ") + ")"
+        let call = "call " + ret + " " + callable.ir + "(" + lil_join(args, ", ") + ")"
         if ty == "void" { lil_instruction(b, call); return Ok(lil_void()) }
-        if lil_is_text(ty) { return lil_from_cstr(b, lil_value(b, "ptr:u8", call), ty) }
         return Ok(lil_value(b, ty, call))
     }
     let entry = try lil_extract(b, callable, "ptr:void", "0")
@@ -2654,8 +2663,10 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64) -> Res
         let fallback = if f.ty == "void" { lil_void() } else { LilValue { ty: f.ty, ir: "zeroinitializer" } }
         try lil_return(b, fallback)
     }
+    let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
+        else if m.options.size_level == 4 { " optsize" } else { "" }
     lil_line(m.functions, "define " + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
-             f.attrs + attach + " {")
+             f.attrs + size_attrs + attach + " {")
     lil_line(m.functions, "entry:")
     buf_push_str(m.functions, buf_as_str(allocas))
     buf_push_str(m.functions, buf_as_str(out))
@@ -2949,7 +2960,7 @@ fn lil_slice_range(b: LilBody, at: i64, head: String) -> Result[LilValue, String
     if head == "ARRAY_SUB" {
         let info = try lil_array_info(m, array.ty)
         length = LilValue { ty: "i64", ir: i64_text(info.size) }
-        element = try lil_type_arg(m, info.align, 4)
+        element = lil_type_key(try lil_type_arg(m, info.align, 4))
         data = array.ptr
     } else {
         length = try lil_slice_length(b, base)
@@ -4387,13 +4398,14 @@ fn lil_target_kind(triple: String) -> u32 {
 
 struct LilCgu { handle: *mut void, target: LilTarget, error: Bytes }
 
+fn lil_backend_opt_supported(level: i64) -> bool { return level == 0 || (level >= 2 && level <= 5) }
+
 fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: Vec[Bytes]) -> Result[LilCgu, String] {
-    if options.opt_level != 0 && options.opt_level != 2 && options.opt_level != 3 {
-        return Err("LLVM optimization level must be 0, 2 or 3")
-    }
+    if !lil_backend_opt_supported(options.opt_level) { return Err("LLVM optimization level must be 0, 2, 3, s or z") }
     let target = LilBridgeTarget { kind: lil_target_kind(options.target), triple: try lil_cstring(options.target, storage, true) }
     let split = try lil_cstring(options.split_dwarf_name, storage, true)
-    let cgu = LilBridgeCguOptions { target: target, codegen_opt: builtin.lossy_to[u32](options.opt_level),
+    let machine_opt = if options.opt_level >= 4 { 2 } else { options.opt_level }
+    let cgu = LilBridgeCguOptions { target: target, codegen_opt: builtin.lossy_to[u32](machine_opt),
                                       pic: if pic { 1 } else { 0 }, split_dwarf: split }
     let error = try lil_bytes(512)
     storage.push(error)
@@ -4433,8 +4445,9 @@ fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
     let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
                                                       builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
     try lil_bridge_check(status, cgu.error, "load LLVM IR")
-    if opt > 0 {
-        let optimized = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](opt), cgu.error.as_mut_ptr()) }
+    if opt > 0 || contains(ll, " presplitcoroutine") {
+        let level = if opt >= 4 { 2 } else { opt }
+        let optimized = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
         try lil_bridge_check(optimized, cgu.error, "optimize LLVM IR")
     }
     return Ok(void)
@@ -4450,15 +4463,23 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
     defer lil_tick(backend, 1, start)
     let lowered = lil_lower_lkp_module_to_ll(parsed, kir, options)
     if lowered.diagnostic != "" { return Err(lowered.diagnostic) }
-    let transform = backend.hooks.transform ?? {
-        for function in parsed.functions {
-            if function.suspension == "may_suspend" {
-                return Err("stackless adapter required by " + function.signature.name)
-            }
+    if let Some(transform) = backend.hooks.transform { return transform(parsed, options, lowered.ll) }
+    let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let legacy_spawn = lis_coro_mode_enables_stackless(mode, if options.optimized { 2 } else { 0 }, false)
+    let mut has_contract = false
+    for function in parsed.functions {
+        if function.suspension == "may_suspend" {
+            if mode == "stackful" { return Err("KIR may_suspend contracts require stackless lowering") }
+            has_contract = true
         }
-        return Ok(lowered.ll)
+        if function.suspension == "no_suspend" { has_contract = true }
     }
-    return transform(parsed, options, lowered.ll)
+    if !has_contract && !(legacy_spawn && contains(lowered.ll, "keel_vthread_spawn_native")) { return Ok(lowered.ll) }
+    return lis_lower_assembly(lowered.ll, LisOptions {
+        word_bits: if options.target.kind == 2 { 32 } else { 64 },
+        wasm: options.target.kind != 1, legacy_spawn: legacy_spawn, wasm_entry: false,
+        compact_wasm: options.target.kind != 1 && options.size_level >= 4 && !options.line_tables, collect_frames: false,
+    }, None)
 }
 
 fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String] {
@@ -4641,6 +4662,7 @@ fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
 
 fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
     return LilLowerOptions { target: target, entry: entry, optimized: options.opt_level > 0,
+        size_level: options.opt_level,
         line_tables: options.split_dwarf_name != "" ||
                      (target.kind == 1 && (options.opt_level == 0 || options.release_symbols)) ||
                      (target.kind != 1 && options.wasm_debug),
@@ -4655,8 +4677,8 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     if output == "" || (kind <= 2 && target_kind != 1) || (kind >= 3 && target_kind == 1) {
         return lil_backend_status(1, "backend output path and target must match the link mode")
     }
-    if options.opt_level != 0 && options.opt_level != 2 && options.opt_level != 3 {
-        return lil_backend_status(1, "LLVM optimization level must be 0, 2 or 3")
+    if !lil_backend_opt_supported(options.opt_level) {
+        return lil_backend_status(1, "LLVM optimization level must be 0, 2, 3, s or z")
     }
     if (options.split_dwarf_name == "") != (options.split_dwarf_output == "") ||
        (options.split_dwarf_output != "" && options.split_dwarf_output == output) ||
@@ -4798,7 +4820,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
         try lil_cgu_load(cgu, ll, options.opt_level)
-        if options.opt_level == 0 { result.ll = ll }
+        if options.opt_level == 0 && !contains(ll, " presplitcoroutine") { result.ll = ll }
         else {
             let scratch = unsafe { keel_make_temp_dir("keel-lil-inspect-") }
             if scratch == "" { return Err("cannot make LLVM inspection scratch directory") }

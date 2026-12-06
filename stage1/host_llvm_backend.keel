@@ -1,0 +1,43 @@
+package keelc_stage1
+
+import llvm_ir_lower
+import runtime_abi
+import host_platform
+
+extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
+
+const HOST_LLVM_BACKEND: Key[LilBackend] = Key[LilBackend] {}
+
+fn host_llvm_roots() -> LilRoots {
+    let executable = hps_path(unsafe { keel_rt_host_executable() })
+    let response = hps_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    let directory = if response != "" { path_dirname(response) } else { path_dirname(executable) }
+    let windows = host_os() == "windows"
+    return LilRoots {
+        executable: executable, backend_rsp: response,
+        runtime: path_join(directory, if windows { "keel_rt.lib" } else { "libkeel_rt.a" }),
+        crypto: path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
+        compact: path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
+    }
+}
+
+fn host_llvm_scope(eligible: bool, body: fn() -> i64) -> i64 {
+    if !eligible || unsafe { keel_env_get("KEEL_KOVA_LLVM") } != "1" { return body() }
+    let backend = lil_backend_create(host_llvm_roots(), LilHooks {})
+    defer lil_backend_destroy(backend)
+    return with (HOST_LLVM_BACKEND: backend) { body() }
+}
+
+fn host_llvm_status(result: LilBackendResult) -> i64 {
+    if result.diagnostic != "" { unsafe { keel_eprintln(result.diagnostic) } }
+    return result.status
+}
+
+fn host_llvm_build(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
+                   shared: bool, archive: bool, wasm: bool) -> i64 {
+    let result = if archive { lil_backend_archive_kir(backend, kir, output, options) }
+        else if shared { lil_backend_link_shared_kir_ex(backend, kir, output, options) }
+        else if wasm { lil_backend_link_wasm_kir_ex(backend, kir, output, options, false) }
+        else { lil_backend_link_kir_ex(backend, kir, output, options) }
+    return host_llvm_status(result)
+}

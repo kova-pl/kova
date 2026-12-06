@@ -1,6 +1,7 @@
 //! LLVM 23 switched-resume coroutine lowering for the Stage 1 LLVM emitter.
 package keelc_stage1
 
+import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_suspend_effects_destroy, lia_is_suspend_primitive}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{Buf, fmt_i64, fmt_hex_upper}
@@ -132,8 +133,7 @@ pub fn lis_coro_mode_enables_stackless(mode: String, opt_level: i64, release_opt
 }
 
 fn lis_primitive(name: String) -> bool {
-    return name == LIS_YIELD || name == LIS_SLEEP || name == LIS_RECV ||
-        name == LIS_SEND || name == LIS_CHUNK
+    return lia_is_suspend_primitive(name)
 }
 
 fn lis_name_byte(c: i64) -> bool {
@@ -185,55 +185,32 @@ struct LisEffects {
 
 fn lis_effects(functions: Vec[LisFunction]) -> LisEffects {
     let ids = HashMap[String, i64].new()
-    let may = Vec[bool].new()
-    let required = Vec[bool].new()
+    let graph = Vec[LiaSuspendFunction].new()
+    defer graph.destroy()
     for i in 0..functions.len() {
         let fnc = functions.index_get(i)
         ids.insert(fnc.name, i)
-        may.push(fnc.poll_export.is_some())
-        required.push(fnc.poll_export.is_some())
-    }
-    let callers = Vec[Vec[i64]].new()
-    for _i in 0..functions.len() { callers.push(Vec[i64].new()) }
-    for i in 0..functions.len() {
-        let fnc = functions.index_get(i)
-        for b in 0..fnc.blocks.len() {
-            let insts = fnc.blocks.index_get(b).instructions
-            for n in 0..insts.len() {
-                let call = match lis_is_call(insts.index_get(n)) {
-                    Some(value) => value,
-                    None => { continue },
+        let edges = Vec[String].new()
+        for block in fnc.blocks {
+            for inst in block.instructions {
+                if let Some(call) = lis_is_call(inst) {
+                    if call.callee != "" { edges.push(call.callee) }
                 }
-                if lis_primitive(call.callee) { let _mark = may.set(i, true) }
-                let child = ids.get(call.callee) ?? -1
-                if child >= 0 { callers.index_get(child).push(i) }
             }
         }
+        graph.push(LiaSuspendFunction { name: fnc.name, is_declaration: fnc.blocks.is_empty(),
+            annotated: fnc.poll_export.is_some(), callees: edges })
     }
-    lis_propagate_effect(callers, may)
-    lis_propagate_effect(callers, required)
-    for i in 0..callers.len() { callers.index_get(i).destroy() }
-    callers.destroy()
+    defer { for node in graph { node.callees.destroy() } }
+    let facts = lia_analyze_suspend_calls(graph)
+    defer lia_suspend_effects_destroy(facts)
+    let may = Vec[bool].new()
+    let required = Vec[bool].new()
+    for fnc in functions {
+        may.push(facts.may_suspend.contains(fnc.name))
+        required.push(facts.requires_poll.contains(fnc.name))
+    }
     return LisEffects { ids: ids, may: may, required: required }
-}
-
-fn lis_propagate_effect(callers: Vec[Vec[i64]], marked: Vec[bool]) {
-    let queue = Vec[i64].new()
-    defer queue.destroy()
-    for i in 0..marked.len() {
-        if marked.index_get(i) { queue.push(i) }
-    }
-    let mut cursor = 0
-    while cursor < queue.len() {
-        let parents = callers.index_get(queue.index_get(cursor))
-        cursor += 1
-        for p in 0..parents.len() {
-            let index = parents.index_get(p)
-            if marked.index_get(index) { continue }
-            let _mark = marked.set(index, true)
-            queue.push(index)
-        }
-    }
 }
 
 pub fn lis_infer_stackless_functions(functions: Vec[LisFunction]) -> Vec[String] {
@@ -984,7 +961,8 @@ fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], o
     if fnc.ret != "void" { params = lis_with_args(params, "ptr %" + prefix + "out") }
     out.append("define internal " + lis_space(fnc.cc) + "ptr " + lis_global(plan.clones.index_get(index)) +
         "(" + params + ") presplitcoroutine")
-    let attrs = lis_clone_attrs(fnc.attrs)
+    let debug = find_byte_offset(fnc.attrs, " !dbg !", 0) ?? byte_len(fnc.attrs)
+    let attrs = lis_clone_attrs(byte_slice(fnc.attrs, 0, debug))
     if attrs != "" { out.append(" " + attrs) }
     if fnc.no_suspend { out.append(" \"keel.no_suspend\"") }
     if options.collect_frames { out.append(" " + lis_quote(LIS_ORIGIN) + "=" + lis_quote(fnc.name)) }
@@ -1548,4 +1526,175 @@ pub fn lis_collect_frame_evidence(ir: String, specializations: HashMap[String, S
     records.sort_by(lis_frame_less)
     for i in 0..records.len() { records.index_get(i).suspend_points.sort_by(lis_point_less) }
     return records
+}
+
+// Read the assembly shapes emitted by the KIR lowerer. LLVM type literals and
+// constant expressions may contain nested delimiters or quoted names.
+fn lis_assembly_end(text: String, start: i64, delimiter: i64) -> i64 {
+    let mut depth = 0
+    let mut i = start
+    while i < byte_len(text) {
+        let byte = byte_at(text, i)
+        if byte == delimiter && depth == 0 { break }
+        if byte == 34 { i = lis_quote_end(text, i); continue }
+        if byte == 40 || byte == 91 || byte == 123 || byte == 60 { depth += 1 }
+        if byte == 41 || byte == 93 || byte == 125 || byte == 62 { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+fn lis_split_llvm_value(text: String, definition: bool, parameter: bool) -> LisValue {
+    let end = lis_assembly_end(text, 0, 32)
+    let ty = byte_slice(text, 0, end)
+    let tail = trim_ascii(byte_slice(text, end, byte_len(text)))
+    if parameter && !definition { return LisValue { ty: ty, operand: "", attrs: tail } }
+    if definition {
+        let local = lis_find_sigil(tail, 37, 0)
+        if local >= 0 {
+            return LisValue { ty: ty, operand: byte_slice(tail, local, byte_len(tail)),
+                attrs: trim_ascii(byte_slice(tail, 0, local)) }
+        }
+    }
+    return LisValue { ty: ty, operand: tail, attrs: "" }
+}
+
+fn lis_assembly_params(line: String, open: i64, definition: bool) -> Vec[LisValue] {
+    let params = Vec[LisValue].new()
+    let items = lis_call_args_text(line, open)
+    defer items.destroy()
+    for item in items {
+        if item != "" && item != "..." { params.push(lis_split_llvm_value(item, definition, true)) }
+    }
+    return params
+}
+
+fn lis_assembly_function(line: String, defined: bool, wasm_entry: bool,
+                         result_layout: Option[LisLayout]) -> Result[LisFunction, String] {
+    let at = lis_find_sigil(line, 64, 0)
+    if at < 0 { return Err("LLVM function has no symbol") }
+    let name = lis_read_name(line, at + 1)
+    let start = if defined { 7 } else { 8 }
+    let prefix = trim_ascii(byte_slice(line, start, at))
+    let internal = starts_with(prefix, "internal ")
+    let ret = strip_prefix(prefix, "internal ") ?? prefix
+    let close = lis_assembly_end(line, name.end + 1, 41)
+    let end = byte_len(line) - (if defined { 1 } else { 0 })
+    let mut attrs = trim_ascii(byte_slice(line, close + 1, end))
+    let mut poll: Option[String] = None
+    let may_suspend = " \"keel.may_suspend\"="
+    if let Some(index) = find_byte_offset(attrs, may_suspend, 0) {
+        let quote = index + byte_len(may_suspend)
+        let last = lis_quote_end(attrs, quote)
+        poll = Some(lis_unquote(byte_slice(attrs, quote, last)))
+        attrs = byte_slice(attrs, 0, index) + byte_slice(attrs, last, byte_len(attrs))
+    }
+    let no_suspend = " \"keel.no_suspend\""
+    let promised = find_byte_offset(" " + attrs, no_suspend, 0)
+    if let Some(index) = promised {
+        let padded = " " + attrs
+        attrs = trim_ascii(byte_slice(padded, 0, index) + byte_slice(padded, index + byte_len(no_suspend), byte_len(padded)))
+    }
+    if wasm_entry && name.name == "keel_fn_main" { poll = Some("main") }
+    return Ok(LisFunction { name: name.name, ret: ret, params: lis_assembly_params(line, name.end, defined),
+        blocks: Vec[LisBlock].new(), linkage: if internal { "internal" } else { "" }, cc: "",
+        attrs: attrs, variadic: contains(byte_slice(line, name.end + 1, close), "..."), poll_export: poll,
+        poll_linkage: "", poll_attrs: "", no_suspend: promised.is_some() && poll.is_none(),
+        result_layout: if name.name == "keel_fn_main" { result_layout } else { None } })
+}
+
+fn lis_assembly_instruction(line: String, return_type: String) -> LisInst {
+    let text = lis_strip_debug(line)
+    let mut assign = -1
+    if starts_with(text, "%") { assign = find_byte_offset(text, " = ", lis_read_name(text, 1).end) ?? -1 }
+    let result = if assign < 0 { "" } else { byte_slice(text, 0, assign) }
+    let rhs = if assign < 0 { text } else { byte_slice(text, assign + 3, byte_len(text)) }
+    if starts_with(rhs, "alloca ") { return LisInst.Alloca(line) }
+    if rhs == "ret void" { return LisInst.Return("") }
+    if starts_with(rhs, "ret " + return_type + " ") {
+        return LisInst.Return(byte_slice(rhs, 5 + byte_len(return_type), byte_len(rhs)))
+    }
+    if let Some(callee) = lis_direct_text_call(rhs) {
+        let items = lis_call_args_text(rhs, callee.end)
+        defer items.destroy()
+        let args = Vec[LisValue].new()
+        for item in items {
+            if item != "" { args.push(lis_split_llvm_value(item, false, false)) }
+        }
+        let trampoline = if callee.name == LIS_SPAWN_NATIVE && items.len() == 3 {
+            lis_spawn_evidence(items.index_get(1), "")
+        } else { "" }
+        return LisInst.Call(LisCall { callee: callee.name, args: args, result: result,
+            trampoline: trampoline, text: line })
+    }
+    if starts_with(rhs, "call ") || starts_with(rhs, "tail call ") {
+        return LisInst.Call(LisCall { callee: "", args: Vec[LisValue].new(), result: result,
+            trampoline: "", text: line })
+    }
+    return LisInst.Raw(line)
+}
+
+fn lis_destroy_assembly(functions: Vec[LisFunction]) {
+    for function in functions {
+        for block in function.blocks {
+            for inst in block.instructions {
+                match inst {
+                    LisInst.Call(call) => { call.args.destroy() },
+                    _ => {},
+                }
+            }
+            block.instructions.destroy()
+        }
+        let blocks = function.blocks
+        let params = function.params
+        blocks.destroy()
+        params.destroy()
+    }
+    functions.destroy()
+}
+
+pub fn lis_lower_assembly(ll: String, options: LisOptions, result_layout: Option[LisLayout]) -> Result[String, String] {
+    let functions = Vec[LisFunction].new()
+    defer lis_destroy_assembly(functions)
+    let mut preamble = Buf.new()
+    defer preamble.close()
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        i += 1
+        let defined = starts_with(line, "define ")
+        if !defined && !starts_with(line, "declare ") {
+            preamble.append(line + "\n")
+            continue
+        }
+        let function = try lis_assembly_function(line, defined, options.wasm_entry, result_layout)
+        if !defined { functions.push(function); continue }
+        let ret = function.ret
+        let blocks = function.blocks
+        while i < lines.len() && lines.index_get(i) != "}" {
+            let label = lines.index_get(i)
+            i += 1
+            if byte_at(label, byte_len(label) - 1) != 58 {
+                let partial = function.name
+                functions.push(function)
+                return Err("expected an LLVM block label in " + partial)
+            }
+            let instructions = Vec[LisInst].new()
+            blocks.push(LisBlock { label: byte_slice(label, 0, byte_len(label) - 1), instructions: instructions })
+            while i < lines.len() && starts_with(lines.index_get(i), "  ") {
+                instructions.push(lis_assembly_instruction(byte_slice(lines.index_get(i), 2, byte_len(lines.index_get(i))),
+                    ret))
+                i += 1
+            }
+        }
+        functions.push(function)
+        i += 1
+    }
+    let lowered = try lis_lower_module(preamble.finish(), functions, options)
+    let ir = lowered.ir
+    let sites = lowered.suspend_sites
+    sites.destroy()
+    return Ok(ir)
 }

@@ -5,13 +5,13 @@ import host_codegen_driver
 import host_debug_decode
 import host_project_build
 import host_wasm_split
+import llvm_kir_parse.{lkp_parse_kir_declarations, lkp_free_module}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.json.{JsonBuilder}
 
 extern "C" fn keel_backend_gzip_size(data: *u8, length: i64) -> i64
 extern "C" fn keel_backend_wasm_runtime_dir() -> String
-extern "C" fn keel_backend_kir_symbols(kir: String) -> String
 extern "C" fn keel_backend_wasm_effects(kir: String, target: String, linkage: String) -> String
 extern "C" fn keel_backend_link_chunk(kir: String, target: String, opt: i64, debug: i64,
     object: String, output: String, linkage: String) -> String
@@ -43,7 +43,7 @@ fn hcb_prepare_split(request: HcdSplitRequest) -> Result[HcdPreparedSplit, Strin
 }
 
 struct HcbFunction {
-    name: String, package_name: String, file: String, line: i64, published: bool, metadata: bool, no_suspend: bool,
+    name: String, package_name: String, file: String, line: i64, published: bool, no_suspend: bool,
 }
 
 struct HcbWasmState {
@@ -53,9 +53,8 @@ struct HcbWasmState {
 const HCB_WASM: Key[HcbWasmState] = Key[HcbWasmState] {}
 
 fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[HcbFunction], String] {
-    let result = try hcb_result(unsafe { keel_backend_kir_symbols(kir) })
-    let rows = try hws_items(result)
-    defer rows.destroy()
+    let module = try lkp_parse_kir_declarations(kir)
+    defer lkp_free_module(module)
     let files = hdd_parse_stage1_wasm_files(snapshot) catch { return Err("invalid WASM frontend snapshot") }
     let Some(files) = files else { return Err("missing WASM frontend snapshot") }
     defer hdd_destroy_wasm_snapshot(files)
@@ -67,14 +66,13 @@ fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[Hcb
         owners.insert(path, hws_package_name(path, file.package_name))
     }
     let functions = Vec[HcbFunction].new()
-    for row in rows {
-        let path = hws_snapshot_path(directory, hac_text(row, "file"))
+    for function in module.functions {
+        if function.is_extern || function.source_file == "" { continue }
+        let path = hws_snapshot_path(directory, function.source_file)
         if let Some(owner) = owners.get(path) {
-            functions.push(HcbFunction { name: hac_text(row, "name"), package_name: owner,
-                file: path, line: hws_number(build_json_raw(row, "line"), HWS_LIMIT) catch { 0 },
-                published: build_json_raw(row, "public") == "true",
-                metadata: build_json_raw(row, "metadata") == "true",
-                no_suspend: build_json_raw(row, "no_suspend") == "true" })
+            functions.push(HcbFunction { name: function.signature.name, package_name: owner,
+                file: path, line: function.location.line, published: function.location.is_pub,
+                no_suspend: function.suspension == "no_suspend" })
         }
     }
     return Ok(functions)
@@ -161,15 +159,14 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     let child = try hps_gov_capture(hws_compiler(), args)
     if child.status != 0 { return Err("cannot compile bundled `" + name + "` with the Stage-1 frontend\n" + child.error) }
     let kir = try hws_read(kir_path)
-    let raw = try hcb_result(unsafe { keel_backend_kir_symbols(kir) })
-    let rows = try hws_items(raw)
-    defer rows.destroy()
+    let module = try lkp_parse_kir_declarations(kir)
+    defer lkp_free_module(module)
     writer.begin_field_array("exports")
-    for row in rows {
-        let symbol = hac_text(row, "name")
-        if build_json_raw(row, "public") != "true" || !hws_stage1_package_function(symbol) ||
+    for function in module.functions {
+        let symbol = function.signature.name
+        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) ||
             (base.packages.contains("gc") && hws_gc_method(symbol)) { continue }
-        let filename = path_basename(hac_text(row, "file"))
+        let filename = path_basename(function.source_file)
         for file in request.chunk.package.sources {
             if file.key == filename { writer.elem_str(symbol); break }
         }
@@ -242,7 +239,7 @@ fn hcb_link_trace(request: HwsTraceRequest) -> Result[void, String] {
     let functions = Vec[HcbFunction].new()
     defer functions.destroy()
     for function in state.functions {
-        if !function.metadata && request.plan.indices.contains(function.package_name) { functions.push(function) }
+        if request.plan.indices.contains(function.package_name) { functions.push(function) }
     }
     if functions.len() > 65536 { return Err("WASM trace supports up to 65536 functions") }
     functions.sort_by(|a: HcbFunction, b: HcbFunction| { return build_less(a.name, b.name) })
