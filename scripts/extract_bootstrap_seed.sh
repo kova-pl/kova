@@ -158,6 +158,39 @@ publish_bootstrap_seed() {
     seed_publication "$root/bootstrap" "$candidate" "$version" "$commit"
 }
 
+verify_bootstrap_seed_externs() {
+    python3 - "$1" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+# Native host APIs belong behind a runtime or backend entry point. Keep the
+# accepted C library surface explicit, including the approved math functions.
+portable_libc = set("""
+    malloc calloc realloc free memcpy memmove memset memcmp strlen strcmp
+    strncmp strchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
+    tan exp log pow fmod fma isnan isinf
+""".split())
+owned_symbol = re.compile(r"(?:keel|rt)_[A-Za-z0-9_]+")
+rejected = {}
+with Path(sys.argv[1]).open(encoding="utf-8") as seed:
+    for line_number, line in enumerate(seed, 1):
+        fields = line.split()
+        if not fields or fields[0] != "EXT":
+            continue
+        symbol = fields[1] if len(fields) > 1 else "<missing symbol>"
+        if symbol not in portable_libc and not owned_symbol.fullmatch(symbol):
+            rejected.setdefault(symbol, line_number)
+
+if rejected:
+    print(f"error: {sys.argv[1]} contains non-portable bootstrap externs:", file=sys.stderr)
+    for symbol, line_number in sorted(rejected.items()):
+        print(f"  {symbol} (line {line_number})", file=sys.stderr)
+    sys.exit(1)
+PYTHON
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
@@ -182,6 +215,7 @@ WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 STAGED_KIR="$WORK_DIR/stage1_seed.kir"
 cp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
+verify_bootstrap_seed_externs "$STAGED_KIR"
 
 # Reclaim large Stage-2 / Stage-3 binaries once stage2.kir is captured.
 rm -f "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3" "$BUILD_DIR/stage3.kir" "$BUILD_DIR/stage3.o"
