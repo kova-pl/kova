@@ -354,16 +354,25 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         let Some(request) = obs_decode_frame(wire) else { return None }; defer request.payload.destroy()
         let sent = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); let deadline = sent + 3000000000
         let fd = hoc_connect(host, port, deadline)
-        let session = obs_mtls_connect_fd(fd, host, config, deadline) catch { return None }; defer obs_mtls_session_destroy(session)
+        if fd < 0 { obs_mtls_debug_status("TCP connect", fd); return None }
+        let session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
+            obs_mtls_debug("could not establish TLS session"); return None
+        }; defer obs_mtls_session_destroy(session)
         let payload = Bytes.with_capacity(request.payload.len() + 256) catch { return None }; defer payload.destroy()
         if instance != "" {
             payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
             payload.append_str(instance) catch { return None }
         }
         payload.append_bytes(request.payload) catch { return None }
-        obs_mtls_send(session, ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: payload }, deadline) catch { return None }
-        let reply = obs_mtls_receive(session, deadline) catch { return None }; defer reply.payload.destroy()
-        if reply.opcode != request.opcode || reply.request_id != request.request_id { return None }
+        obs_mtls_send(session, ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: payload }, deadline) catch {
+            obs_mtls_debug("could not send request frame"); return None
+        }
+        let reply = obs_mtls_receive(session, deadline) catch {
+            obs_mtls_debug("could not receive reply frame"); return None
+        }; defer reply.payload.destroy()
+        if reply.opcode != request.opcode || reply.request_id != request.request_id {
+            obs_mtls_debug("reply opcode or request ID did not match"); return None
+        }
         let admission = reply.flags & ~builtin.lossy_to[u32](4)
         if reply.flags != 0 {
             if (reply.flags & 4) == 0 || (admission != 512 && admission != 1024) || reply.opcode != 3 || reply.status != OBS_OK || reply.payload.len() != 16 { return None }

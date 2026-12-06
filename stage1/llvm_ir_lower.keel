@@ -1,6 +1,8 @@
 package keelc_stage1
 
 import runtime_abi
+import host_platform
+import build_dag
 import std.process.{Cmd}
 import llvm_kir_parse
 import llvm_ir_analysis
@@ -5063,18 +5065,110 @@ fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
     }
 }
 
-fn lil_linux_library_dir(target: LilTarget, roots: LilRoots) -> String {
-    let machine = if str_starts_with(target.triple, "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+fn lil_linux_arch(target: LilTarget) -> String {
+    return if str_starts_with(target.triple, "aarch64") { "aarch64" } else { "x86_64" }
+}
+
+fn lil_linux_library(target: LilTarget, roots: LilRoots, name: String) -> String {
+    let machine = lil_linux_arch(target) + "-linux-gnu"
+    let dirs = Vec[String].new()
+    defer dirs.destroy()
     if roots.sdk != "" {
-        let target_dir = path_join(path_join(roots.sdk, "usr/lib"), machine)
-        if lil_dir_exists(target_dir) { return target_dir }
         let lib = path_join(roots.sdk, "usr/lib")
-        if lil_dir_exists(lib) { return lib }
+        dirs.push(path_join(lib, machine))
+        dirs.push(lib)
     }
-    let multiarch = "/usr/lib/" + machine
-    if lil_dir_exists(multiarch) { return multiarch }
-    if lil_dir_exists("/usr/lib64") { return "/usr/lib64" }
-    return "/usr/lib"
+    dirs.push("/usr/lib/" + machine)
+    dirs.push("/usr/lib64")
+    dirs.push("/usr/lib")
+    for dir in dirs {
+        if name == "" {
+            if lil_dir_exists(dir) { return dir }
+        } else {
+            let file = path_join(dir, name)
+            if lil_file_exists(file) { return file }
+        }
+    }
+    return ""
+}
+
+fn lil_linux_loader(target: LilTarget) -> String {
+    if lil_linux_arch(target) == "aarch64" {
+        let standard = "/lib/ld-linux-aarch64.so.1"
+        return if lil_file_exists(standard) { standard } else { "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" }
+    }
+    let standard = "/lib64/ld-linux-x86-64.so.2"
+    return if lil_file_exists(standard) { standard } else { "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" }
+}
+
+fn lil_gcc_version(name: String, version: Vec[i64]) -> bool {
+    let components = split_vec(name, ".")
+    defer components.destroy()
+    if components.len() == 0 || components.len() > 4 { return false }
+    for i in 0..4 {
+        let mut value = 0
+        if i < components.len() {
+            let part = components.index_get(i)
+            let first = str_at(part, 0)
+            if first < 48 || first > 57 { return false }
+            value = parse_i64(part) ?? { return false }
+            if value > 4294967295 { return false }
+        }
+        version.set(i, value)
+    }
+    return true
+}
+
+fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: String) -> bool {
+    for i in 0..4 {
+        let a = version.index_get(i)
+        let b = latest.index_get(i)
+        if a != b { return a > b }
+    }
+    return selected == "" || build_less(dir, selected)
+}
+
+fn lil_linux_gcc_dir(target: LilTarget) -> String {
+    let prefix = lil_linux_arch(target) + "-"
+    let version = Vec[i64].new()
+    defer version.destroy()
+    let latest = Vec[i64].new()
+    defer latest.destroy()
+    for i in 0..4 { version.push(0); latest.push(0) }
+    let mut selected = ""
+    for root in ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"] {
+        let triples = Vec[String].new()
+        defer triples.destroy()
+        hps_list_names(root, triples) catch { continue }
+        for triple in triples {
+            if !str_starts_with(triple, prefix) || !contains(triple + "-", "-linux-") { continue }
+            let triple_dir = path_join(root, triple)
+            let versions = Vec[String].new()
+            defer versions.destroy()
+            hps_list_names(triple_dir, versions) catch { continue }
+            for name in versions {
+                let dir = path_join(triple_dir, name)
+                if !lil_gcc_version(name, version) || !lil_file_exists(path_join(dir, "libgcc.a")) { continue }
+                if lil_gcc_newer(version, latest, dir, selected) {
+                    for i in 0..4 { latest.set(i, version.index_get(i)) }
+                    selected = dir
+                }
+            }
+        }
+    }
+    return selected
+}
+
+fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots) {
+    let dir = lil_linux_library(target, roots, "")
+    if dir != "" { args.push("-L" + dir) }
+    let gcc = lil_linux_gcc_dir(target)
+    if gcc != "" { args.push("-L" + gcc); args.push("-lgcc") }
+    args.push("-ldl")
+    args.push("-lm")
+    args.push("-lc")
+    let crtn = lil_linux_library(target, roots, "crtn.o")
+    if crtn != "" { args.push(crtn) }
 }
 
 fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
@@ -5084,7 +5178,6 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
                   unsafe { keel_env_get("KEEL_CRASH_OUT") } == "" &&
                   unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
     let libs = try lil_find_native_runtime_libs(roots, compact)
-    let mut crt_dir = ""
     if format == "macos" || format == "darwin" {
         let sdk = lil_sdk_root(roots)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
@@ -5098,21 +5191,18 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
         defer search.destroy()
         for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
     } else if format == "linux" {
-        crt_dir = lil_linux_library_dir(target, roots)
         if !shared {
             args.push("-pie")
             args.push("--eh-frame-hdr")
-            let aarch64 = str_starts_with(target.triple, "aarch64")
-            let loader = if aarch64 { "/lib/ld-linux-aarch64.so.1" } else { "/lib64/ld-linux-x86-64.so.2" }
             args.push("-dynamic-linker")
-            args.push(loader)
-            let crt = path_join(crt_dir, "Scrt1.o")
-            if lil_file_exists(crt) { args.push(crt) }
+            args.push(lil_linux_loader(target))
+            let crt = lil_linux_library(target, roots, "Scrt1.o")
+            if crt != "" { args.push(crt) }
         }
         args.push("--gc-sections")
         if options.release_symbols { args.push("--build-id=sha1") }
-        let crti = path_join(crt_dir, "crti.o")
-        if lil_file_exists(crti) { args.push(crti) }
+        let crti = lil_linux_library(target, roots, "crti.o")
+        if crti != "" { args.push(crti) }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
     if compact { args.push(libs.compact) }
@@ -5133,11 +5223,8 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
         args.push("kernel32.lib")
         args.push("ws2_32.lib")
     } else {
-        args.push("-L" + crt_dir)
-        args.push("-ldl")
-        args.push("-lc")
-        let crtn = path_join(crt_dir, "crtn.o")
-        if lil_file_exists(crtn) { args.push(crtn) }
+        if shared { args.push("-lpthread") }
+        lil_append_linux_libraries(args, target, roots)
     }
     return Ok(void)
 }

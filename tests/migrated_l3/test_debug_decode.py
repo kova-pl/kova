@@ -63,11 +63,13 @@ V1_WIRE_SIZE = 636
 V2_WIRE_SIZE = 4740
 FATAL_WIRE_SIZE = 4772
 V2_CRC = 4736
+V2_FRAME_COUNT = 36
 V2_IMAGES = 376
 V2_IMAGE_SIZE = 224
 V2_IMAGE_COUNT = 368
 V2_IMAGE_BUILD_ID = 160
 V2_FRAMES = 3960
+V2_MAX_FRAMES = 32
 V2_MODULE_BASE = 4728
 FATAL_SUMMARY = 4736
 
@@ -150,7 +152,7 @@ def fatal_as_v2(fatal: bytes, frame_count: int | None = None) -> bytes:
     p.extend(b"\0\0\0\0")
     struct.pack_into("<II", p, 0, MAGIC, 2)
     if frame_count is not None:
-        struct.pack_into("<I", p, 36, frame_count)
+        struct.pack_into("<I", p, V2_FRAME_COUNT, frame_count)
     return crc(bytes(p), V2_CRC)
 
 
@@ -163,18 +165,13 @@ def image_with_id(packet: bytes, image_id: int) -> int:
     raise AssertionError(f"captured frame has no image {image_id}")
 
 
-def find_dwarfdump() -> str:
-    found = shutil.which("llvm-dwarfdump")
-    if found:
-        return found
-    for candidate in (
-        Path("/opt/homebrew/Cellar/llvm/23.1.6/bin/llvm-dwarfdump"),
-        Path("/opt/homebrew/opt/llvm/bin/llvm-dwarfdump"),
-        Path("/usr/local/opt/llvm/bin/llvm-dwarfdump"),
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    return ""
+def find_llvm_tool(name: str) -> str:
+    candidates = (
+        name, f"{name}-23", f"{name}-22",
+        f"/usr/lib/llvm-23/bin/{name}", f"/usr/lib/llvm-22/bin/{name}",
+        f"/opt/homebrew/opt/llvm/bin/{name}", f"/usr/local/opt/llvm/bin/{name}",
+    )
+    return next((found for candidate in candidates if (found := shutil.which(candidate))), "")
 
 
 class DebugDecodeMigrationTests(unittest.TestCase):
@@ -196,7 +193,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             sibling = cls.compiler.with_name("keel_backend_libs.rsp")
             rsp = str(sibling) if sibling.is_file() else None
         cls.backend_rsp = rsp
-        cls.dwarfdump = find_dwarfdump()
+        cls.dwarfdump = find_llvm_tool("llvm-dwarfdump")
         cls.suite = TemporaryDirectory(prefix="keel-debug-decode-migration-")
         cls.probe = None
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
@@ -236,7 +233,8 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             self.fail(f"invalid JSON {text!r}: {error}")
         self.assertIsInstance(value, dict, text)
         self.assertEqual(value.get("schema_version"), 1, text)
-        self.assertEqual(value.get("status"), status, text)
+        if status is not None:
+            self.assertEqual(value.get("status"), status, text)
         self.assertEqual(value.get("packet_kind"), kind, text)
         self.assertIsInstance(value.get("build_id"), str, text)
         self.assertIsInstance(value.get("frames"), list, text)
@@ -351,15 +349,26 @@ class DebugDecodeMigrationTests(unittest.TestCase):
 
     def test_release_sidecar(self):
         # test_debug_decode.cpp:252-273.
+        self.need_dwarf()
+        if sys.platform == "darwin":
+            tool, option, label = self.dwarfdump, "--uuid", "UUID:"
+        else:
+            tool = find_llvm_tool("llvm-readelf") or shutil.which("readelf")
+            if not tool:
+                self.skipTest("llvm-readelf or readelf is required to verify ELF build IDs")
+            option, label = "--notes", "Build ID:"
         exe, _ = self.link(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), "sidecar")
         debug = self.debug_file(exe)
         self.assertTrue(debug.is_file(), debug)
-        uuid = subprocess.run(
-            [self.dwarfdump, "--uuid", str(exe), str(debug)], capture_output=True, text=True, timeout=120,
-        )
-        self.assertEqual(uuid.returncode, 0, uuid.stdout + uuid.stderr)
-        ids = [line.split()[1] for line in uuid.stdout.splitlines() if line.startswith("UUID:")]
-        self.assertEqual(len(ids), 2, uuid.stdout)
+        ids = []
+        for image in (exe, debug):
+            result = subprocess.run([tool, option, str(image)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            matches = [line.strip().removeprefix(label).split()
+                       for line in result.stdout.splitlines() if line.lstrip().startswith(label)]
+            self.assertEqual(len(matches), 1, result.stdout)
+            self.assertTrue(matches[0], result.stdout)
+            ids.append(matches[0][0])
         self.assertEqual(ids[0], ids[1])
         self.assertNotIn("DW_TAG", self.dwarfdump_debug(exe))
         self.assertIn("DW_TAG", self.dwarfdump_debug(debug))
@@ -387,11 +396,18 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         fatal = packet.read_bytes()
         self.assertEqual(len(fatal), FATAL_WIRE_SIZE)
         self.assertEqual(struct.unpack_from("<I", fatal, 0)[0], FATAL_MAGIC)
-        self.assertEqual(struct.unpack_from("<I", fatal, 36)[0], 1)
+        frame_count = struct.unpack_from("<I", fatal, V2_FRAME_COUNT)[0]
+        # The explicit trap PC comes first. The frame walk may append callers.
+        self.assertIn(frame_count, range(1, V2_MAX_FRAMES + 1))
         summary = struct.unpack_from("<IIIIQQ", fatal, FATAL_SUMMARY)
         self.assertEqual(summary[0], TRAP_KIND_DIV_BY_ZERO)
         self.assertEqual(summary[2], 0)
-        trap = self.report(self.decode(packet, self.work), "ok", "fatal_trap_v1")
+        trap_text = self.decode(packet, self.work)
+        trap = self.report(trap_text, None, "fatal_trap_v1")
+        missing_frames = trap["coverage"]["missing"]
+        self.assertEqual(trap["status"], "partial" if missing_frames else "ok", trap_text)
+        for gap in missing_frames:
+            self.assertIn(gap.get("frame_index"), range(1, frame_count), trap_text)
         self.assertEqual(trap["trap_summary"]["trap_kind"], TRAP_KIND_DIV_BY_ZERO)
         self.assertEqual(trap["trap_summary"]["cleanup_depth"], 0)
         self.assertEqual(trap["trap_summary"]["message"], "division by zero")
@@ -422,17 +438,21 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(chain[1]["function"], "middle")
         self.assertEqual(chain[1]["line"], 21)
         self.assertTrue(trap["frames"])
+        self.assertEqual(len(trap["frames"]), frame_count)
         self.assertEqual(trap["frames"][0], value["frames"][0])
 
         self.assertEqual(self.decode(captured_path, self.debug_file(exe)), good)
-        bundle = Path(str(exe) + ".dSYM") if sys.platform == "darwin" else Path(str(exe) + ".debug")
-        if sys.platform != "darwin":
-            bundle_exe = bundle / "Contents" / "Resources" / "DWARF" / exe.name
-            bundle_exe.parent.mkdir(parents=True)
-            shutil.copyfile(self.debug_file(exe), bundle_exe)
-        self.assertEqual(self.decode(captured_path, bundle), good)
-        self.assertEqual(self.decode(captured_path, Path(str(bundle) + "/")), good)
-        self.assertEqual(self.decode(captured_path, Path(str(bundle) + "///")), good)
+        if sys.platform == "darwin":
+            store = exe.with_name(exe.name + ".dSYM")
+        else:
+            store = self.work / "elf-symbols"
+            build_id = build_id_bytes.decode("ascii")
+            symbol_file = store / ".build-id" / build_id[:2] / (build_id[2:] + ".debug")
+            symbol_file.parent.mkdir(parents=True)
+            shutil.copyfile(self.debug_file(exe), symbol_file)
+        self.assertEqual(self.decode(captured_path, store), good)
+        self.assertEqual(self.decode(captured_path, str(store) + "/"), good)
+        self.assertEqual(self.decode(captured_path, str(store) + "///"), good)
 
         missing = self.work / "missing-symbols"
         text = self.decode(captured_path, missing)

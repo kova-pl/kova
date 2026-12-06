@@ -31,6 +31,18 @@ function wasmClang() {
   assert.fail("set CLANG to a compiler with the wasm32 target")
 }
 
+function wasmLinker() {
+  if (process.env.WASM_LD) return process.env.WASM_LD
+  const candidates = ["wasm-ld", "wasm-ld-23", "wasm-ld-22",
+    "/usr/lib/llvm-23/bin/wasm-ld", "/usr/lib/llvm-22/bin/wasm-ld",
+    "/opt/homebrew/opt/lld/bin/wasm-ld", "/usr/local/opt/lld/bin/wasm-ld"]
+  if (process.env.LLVM_ROOT) candidates.unshift(join(process.env.LLVM_ROOT, "bin", "wasm-ld"))
+  for (const linker of candidates) {
+    if (spawnSync(linker, ["--version"]).status === 0) return linker
+  }
+  assert.fail("set WASM_LD to an executable wasm-ld")
+}
+
 test("live WASM reports one first touch with its active caller across interaction phases", async () => {
   const work = await mkdtemp(join(tmpdir(), "keel-trace-"))
   try {
@@ -75,7 +87,7 @@ EXPORT void overflow(void) {
       run(clang, [...args, "-c", source, "-o", object])
       return object
     })
-    run(process.env.WASM_LD || "wasm-ld", ["--no-entry", "--export-dynamic", ...objects, "-o", binary])
+    run(wasmLinker(), ["--no-entry", "--export-dynamic", ...objects, "-o", binary])
 
     let tick = 100
     const recorder = createTraceRecorder({symbols: {build_id: "fixture"}, now: () => tick})

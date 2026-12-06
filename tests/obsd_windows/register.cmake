@@ -1,7 +1,8 @@
 # Include after enable_testing(). The standalone project takes explicit paths;
 # the integrated build can pass the paths of its generated Kova executables.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(OPENSSL_EXECUTABLE NAMES openssl REQUIRED)
+find_program(OPENSSL_EXECUTABLE NAMES openssl
+    HINTS /opt/homebrew/opt/openssl@3/bin /usr/local/opt/openssl@3/bin REQUIRED)
 
 if(NOT DEFINED KEELC_EXECUTABLE)
     set(KEELC_EXECUTABLE "" CACHE FILEPATH "Kova compiler with the host_obs_cli entry point")

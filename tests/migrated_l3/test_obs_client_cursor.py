@@ -42,7 +42,11 @@ class ObsClientCursorTests(unittest.TestCase):
         self.options = dwu.instance_args(self.root, self.certs, port)
 
     def cli(self, *args, code=0):
-        result = dwu.cli(self.compiler, self.root, *args, *self.options, code=code)
+        try:
+            result = dwu.cli(self.compiler, self.root, *args, *self.options, code=code)
+        except AssertionError as error:
+            error.add_note(f"keel-obsd stderr: {(self.root / 'daemon.stderr').read_bytes()!r}")
+            raise
         return dwu.document(result) if result.stdout else None, result.stderr
 
     def open(self, ttl="30s", code=0):
@@ -324,7 +328,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keelc", required=True, type=dwu.executable)
     parser.add_argument("--obsd", required=True, type=dwu.executable)
-    parser.add_argument("--openssl", default="openssl", type=dwu.executable)
+    parser.add_argument("--openssl", default=dwu.default_openssl(), type=dwu.executable)
     args, tests = parser.parse_known_args()
     ObsClientCursorTests.compiler = args.keelc
     ObsClientCursorTests.obsd = args.obsd
