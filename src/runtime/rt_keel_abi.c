@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
@@ -1060,9 +1061,5 @@ int64_t keel_fs_os_last_err(void) {
 
 void keel_rt_set_env(const char* name, const char* value) {
     if (!name) return;
-#if defined(_WIN32)
-    SetEnvironmentVariableA(name, value ? value : "");
-#else
-    setenv(name, value ? value : "", 1);
-#endif
+    keel_rt_host_setenv(name, value ? value : "");
 }
