@@ -346,6 +346,24 @@ exec "{shutil.which('rm')}" "$@"
     def flags(self, tag):
         return ("--version", tag, "--asset-dir", self.assets, "--prefix", self.prefix)
 
+    def test_signal_during_lock_acquisition_releases_lock_and_allows_retry(self):
+        write_release(self.assets, STABLE, self.target)
+        original = self.seed_install()
+        self.stub("mkdir", f"""
+"{shutil.which('mkdir')}" "$@" || exit $?
+if [ "${{INSTALL_TEST_INTERRUPT_LOCK:-}}" = 1 ] && [ "${{2:-}}" = "$KOVA_PREFIX/.keel-install.lock" ]; then
+    echo 'simulated lock acquisition interrupt' >&2
+    kill -s TERM "$PPID" "$$"
+fi
+""")
+        self.env["INSTALL_TEST_INTERRUPT_LOCK"] = "1"
+        self.invoke(error="simulated lock acquisition interrupt")
+        self.assert_preserved(original)
+        self.assertFalse(list(self.prefix.glob(".keel-install.*")))
+        del self.env["INSTALL_TEST_INTERRUPT_LOCK"]
+        self.invoke()
+        self.assert_installed()
+
     def test_posix_platform_archive_selection(self):
         for kernel, machine, target in (
             ("Darwin", "arm64", "macos-arm64"),

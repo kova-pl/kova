@@ -331,8 +331,14 @@ install_shared_tree() (
 
 mkdir -p -- "$prefix"
 lock_path="$prefix/.keel-install.lock"
-mkdir -- "$lock_path" || fail "cannot start installation; check $lock_path"
+# Let mkdir report its result even if the whole process group is signaled.
+lock_interrupted=false
+trap 'lock_interrupted=true' HUP INT TERM
+(trap '' HUP INT TERM; exec mkdir -- "$lock_path") ||
+    fail "cannot start installation; check $lock_path"
 lock=$lock_path
+trap 'exit 1' HUP INT TERM
+[ "$lock_interrupted" = false ] || exit 1
 transaction=$(mktemp -d "$prefix/.keel-install.XXXXXX")
 mkdir -- "$transaction/new" "$transaction/journal"
 
