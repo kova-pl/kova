@@ -387,7 +387,8 @@ void test_wave1_syntax() {
     const keel::SourceFile src("wave1.keel", R"(
 pub const ID: Key[i64] = Key[i64] {}
 let OTHER: Key[i64] = Key[i64] {}
-@unique struct Token { id: i64 }
+@unique
+struct Token { id: i64 }
 @domain_entry
 fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {
     return new(mgr) Token { id: 1 }
