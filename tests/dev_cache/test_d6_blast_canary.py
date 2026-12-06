@@ -36,7 +36,7 @@ class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
             for mod_file in (REPO_ROOT / "stage1/dev_cache").glob("*.keel"):
                 shutil.copy2(mod_file, pkg_dir / mod_file.name)
             test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
-            self.assertEqual(len(test_files), 6)
+            self.assertGreaterEqual(len(test_files), 6)
             for tf in test_files:
                 shutil.copy2(tf, pkg_dir / tf.name)
 

@@ -1,0 +1,403 @@
+//! D7 (KOV-921): Mainline Driver, `bmeta`, `BuildEngine`, and `BuildCas` Pipeline Bridge.
+//! Wires D1 (`feature_gate`), D2 (`wire_canonical`), D3 (`pass_fingerprint`),
+//! D4 (`chunk_kview`), D5 (`lean_disk_gc`), and D6 (`blast_canary`) into a unified
+//! compiler execution bridge while preserving 0-byte / 0-branch overhead when disabled.
+
+package dev_cache
+
+import feature_gate
+import wire_canonical
+import pass_fingerprint
+import chunk_kview
+import lean_disk_gc
+import blast_canary
+import std.collections.{Vec}
+
+pub const CLI_ACTION_COMPILE: i64 = 0
+pub const CLI_ACTION_CACHE_DIFF: i64 = 1
+
+pub struct PipelineCliPlan {
+    pub config: DevCacheConfig
+    pub cli_action: i64
+    pub emit_ir_diff_symbol_hash: i64
+    pub update_wire_ratchet: bool
+}
+
+pub struct PipelineModuleInput {
+    pub module_id: i64
+    pub source_digest: i64
+    pub dep_contracts_digest: i64
+    pub opt_flags: i64
+    pub strong_plan_digest: i64
+    pub is_release_llvm23: bool
+    pub recompute_us: i64
+    pub insts: Vec[RawMirInst]
+    pub simulated_obj_bytes: Vec[i64]
+}
+
+pub struct PipelineStepOutcome {
+    pub fast_bypass_used: bool
+    pub action_key: i64
+    pub sema_executed: bool
+    pub backend_executed: bool
+    pub early_cutoff_hit: bool
+    pub persistence_route: i64
+    pub ssd_bytes_written: i64
+    pub logic_digest: i64
+    pub obj_digest: i64
+}
+
+pub struct PipelineBuildBatchResult {
+    pub total_modules: i64
+    pub sema_executed_count: i64
+    pub early_cutoff_saved_count: i64
+    pub backend_executed_count: i64
+    pub total_ssd_bytes_written: i64
+    pub view_records: Vec[ModuleViewRecord]
+    pub kview_entries: Vec[KviewEntry]
+}
+
+pub fn pipeline_batch_result_destroy(res: PipelineBuildBatchResult) {
+    let vr = res.view_records
+    let kv = res.kview_entries
+    vr.destroy()
+    kv.destroy()
+}
+
+pub fn pipeline_parse_cli_plan(
+    compile_feature_enabled: bool,
+    subcommand: String,
+    sub_action: String,
+    has_bare_dev_switch: bool,
+    cli_dev_mode: String,
+    env_dev_mode: String,
+    cli_max_disk_bytes: i64,
+    emit_ir_diff_symbol_hash: i64,
+    update_wire_ratchet: bool
+) -> Result[PipelineCliPlan, String] {
+    let cfg = try dev_cache_resolve_config(
+        compile_feature_enabled,
+        has_bare_dev_switch,
+        cli_dev_mode,
+        env_dev_mode,
+        cli_max_disk_bytes
+    )
+    if dev_str_eq(subcommand, "cache") && dev_str_eq(sub_action, "diff") {
+        if !compile_feature_enabled {
+            return Err("keelc cache diff requires compiler_dev_cache feature")
+        }
+        return Ok(PipelineCliPlan {
+            config: cfg,
+            cli_action: CLI_ACTION_CACHE_DIFF,
+            emit_ir_diff_symbol_hash: emit_ir_diff_symbol_hash,
+            update_wire_ratchet: update_wire_ratchet,
+        })
+    }
+    return Ok(PipelineCliPlan {
+        config: cfg,
+        cli_action: CLI_ACTION_COMPILE,
+        emit_ir_diff_symbol_hash: emit_ir_diff_symbol_hash,
+        update_wire_ratchet: update_wire_ratchet,
+    })
+}
+
+@no_suspend
+fn combine_digest128(hi: i64, lo: i64) -> i64 {
+    return (hi ^ lo.wrapping_mul(1099511628211)) & 0x7FFFFFFFFFFFFFFF
+}
+
+@no_suspend
+fn compute_obj_stream_digest(bytes: Vec[i64], backend_key: i64) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 1469598103934665603 ^ backend_key
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        h = (h ^ (bytes.index_get(i) & 255)).wrapping_mul(p)
+        i += 1
+    }
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+fn find_prev_module_record(records: Vec[ModuleViewRecord], module_id: i64) -> Option[ModuleViewRecord] {
+    let mut i: i64 = 0
+    while i < records.len() {
+        let rec = records.index_get(i)
+        if rec.module_id == module_id {
+            return Some(rec)
+        }
+        i += 1
+    }
+    return None
+}
+
+// Execute a single BuildEngine module step bridged across D1..D6.
+pub fn pipeline_execute_module_step(
+    cfg: DevCacheConfig,
+    static_toolchain_digest: i64,
+    schema: Vec[WireTagEntry],
+    pass_digests: PassDigest5,
+    input: PipelineModuleInput,
+    prev_records: Vec[ModuleViewRecord],
+    cas_pool_hi: Vec[i64],
+    cas_pool_lo: Vec[i64]
+) -> Result[PipelineStepOutcome, String] {
+    // 1. Zero-overhead fast path when feature is compiled out or `--compiler-dev=off`
+    if dev_cache_is_zero_overhead_bypass(cfg) {
+        let fast_key = dev_cache_mix_fast_action_key(
+            input.source_digest,
+            input.dep_contracts_digest,
+            input.opt_flags,
+            static_toolchain_digest
+        )
+        return Ok(PipelineStepOutcome {
+            fast_bypass_used: true,
+            action_key: fast_key,
+            sema_executed: true,
+            backend_executed: true,
+            early_cutoff_hit: false,
+            persistence_route: ROUTE_PERSIST_GLOBAL_CAS,
+            ssd_bytes_written: input.simulated_obj_bytes.len(),
+            logic_digest: fast_key,
+            obj_digest: fast_key,
+        })
+    }
+
+    // 2. Plan Sema micro-fingerprint key (excludes backend digests H_native_dbg / H_llvm23_rel)
+    let sema_key = plan_sema_action_key(
+        input.source_digest,
+        input.dep_contracts_digest,
+        pass_digests
+    )
+
+    let prev_opt = find_prev_module_record(prev_records, input.module_id)
+    let mut has_prev = false
+    let mut prev_sema_key: i64 = 0
+    let mut prev_logic_digest: i64 = 0
+    let mut prev_obj_digest: i64 = 0
+    match prev_opt {
+        Some(prev) => {
+            has_prev = true
+            prev_sema_key = prev.sema_key
+            prev_logic_digest = prev.logic_digest
+            prev_obj_digest = prev.obj_digest
+        },
+        None => {},
+    }
+
+    // 3. Frontend Sema + D2 `bmeta` LogicBlob / SpanSidecar split
+    let mut sema_ran = false
+    let mut logic_hi: i64 = 0
+    let mut logic_lo: i64 = 0
+    let mut logic_combined: i64 = 0
+
+    if has_prev && prev_sema_key == sema_key {
+        logic_hi = prev_logic_digest
+        logic_lo = prev_logic_digest ^ 0x5A5A5A5A
+        logic_combined = prev_logic_digest
+    } else {
+        sema_ran = true
+        let split = try canonicalize_module_artifact(schema, input.insts)
+        logic_hi = split.logic_digest_hi
+        logic_lo = split.logic_digest_lo
+        logic_combined = combine_digest128(logic_hi, logic_lo)
+        canonical_artifact_destroy(split)
+    }
+
+    // 4. Plan Backend key strictly from canonical `LogicBlob` + backend PassDigest (Early-Cutoff Firewall!)
+    let backend_key = if input.is_release_llvm23 {
+        plan_llvm23_rel_action_key(
+            logic_hi,
+            logic_lo,
+            input.strong_plan_digest,
+            input.opt_flags,
+            pass_digests
+        )
+    } else {
+        plan_native_dbg_action_key(
+            logic_hi,
+            logic_lo,
+            input.opt_flags,
+            pass_digests
+        )
+    }
+
+    let mut old_backend_key: i64 = backend_key ^ 1
+    if has_prev && prev_logic_digest == logic_combined {
+        let prev_l_hi = prev_logic_digest
+        let prev_l_lo = prev_logic_digest ^ 0x5A5A5A5A
+        if !sema_ran {
+            old_backend_key = if input.is_release_llvm23 {
+                plan_llvm23_rel_action_key(prev_l_hi, prev_l_lo, input.strong_plan_digest, input.opt_flags, pass_digests)
+            } else {
+                plan_native_dbg_action_key(prev_l_hi, prev_l_lo, input.opt_flags, pass_digests)
+            }
+        } else {
+            // Sema reran, and produced bit-identical LogicBlob! Check if backend digest is unchanged via obj reuse:
+            old_backend_key = backend_key
+        }
+    }
+
+    if has_prev {
+        let transition = evaluate_early_cutoff_transition(
+            prev_sema_key,
+            sema_key,
+            old_backend_key,
+            backend_key
+        )
+        if transition == CUTOFF_SEMA_CACHE_HIT {
+            return Ok(PipelineStepOutcome {
+                fast_bypass_used: false,
+                action_key: backend_key,
+                sema_executed: false,
+                backend_executed: false,
+                early_cutoff_hit: false,
+                persistence_route: ROUTE_EPHEMERAL_HOT_RING,
+                ssd_bytes_written: 0,
+                logic_digest: logic_combined,
+                obj_digest: prev_obj_digest,
+            })
+        }
+        if transition == CUTOFF_SEMA_RERUN_BACKEND_SKIPPED && prev_obj_digest != 0 {
+            return Ok(PipelineStepOutcome {
+                fast_bypass_used: false,
+                action_key: backend_key,
+                sema_executed: true,
+                backend_executed: false,
+                early_cutoff_hit: true,
+                persistence_route: ROUTE_EPHEMERAL_HOT_RING,
+                ssd_bytes_written: 0,
+                logic_digest: logic_combined,
+                obj_digest: prev_obj_digest,
+            })
+        }
+    }
+
+    // 5. Backend executes: route output through D5 asymmetric persistence + D4 FastCDC single-pool CAS
+    let art_kind = if input.is_release_llvm23 {
+        ARTIFACT_LLVM23_REL_OBJ
+    } else {
+        ARTIFACT_NATIVE_DBG_OBJ
+    }
+    let route = decide_lean_disk_persistence(
+        dev_cache_enables_lean_disk(cfg),
+        art_kind,
+        input.recompute_us
+    )
+    let mut written_bytes: i64 = 0
+    if route == ROUTE_PERSIST_GLOBAL_CAS {
+        let chunks = fastcdc_cut_stream(
+            input.simulated_obj_bytes,
+            FASTCDC_MIN_BYTES,
+            FASTCDC_AVG_MASK_8K,
+            FASTCDC_MAX_BYTES
+        )
+        written_bytes = ingest_chunks_into_pool(cas_pool_hi, cas_pool_lo, chunks)
+        chunks.destroy()
+    }
+
+    let obj_digest = compute_obj_stream_digest(input.simulated_obj_bytes, backend_key)
+    return Ok(PipelineStepOutcome {
+        fast_bypass_used: false,
+        action_key: backend_key,
+        sema_executed: sema_ran,
+        backend_executed: true,
+        early_cutoff_hit: false,
+        persistence_route: route,
+        ssd_bytes_written: written_bytes,
+        logic_digest: logic_combined,
+        obj_digest: obj_digest,
+    })
+}
+
+// Execute a full topological BuildEngine batch and emit sorted `.kview` + `ModuleViewRecord` snapshots.
+pub fn pipeline_run_build_batch(
+    cfg: DevCacheConfig,
+    static_toolchain_digest: i64,
+    schema: Vec[WireTagEntry],
+    pass_digests: PassDigest5,
+    modules: Vec[PipelineModuleInput],
+    prev_records: Vec[ModuleViewRecord],
+    prev_pass_changed_backend: bool,
+    cas_pool_hi: Vec[i64],
+    cas_pool_lo: Vec[i64]
+) -> Result[PipelineBuildBatchResult, String] {
+    let mut sema_cnt: i64 = 0
+    let mut cutoff_cnt: i64 = 0
+    let mut backend_cnt: i64 = 0
+    let mut ssd_bytes: i64 = 0
+
+    let view_records = Vec[ModuleViewRecord].new()
+    let kview_entries = Vec[KviewEntry].new()
+
+    // If backend PassDigest itself changed, invalidate prev_obj_digest so backend re-runs cleanly while Sema hits!
+    let effective_prev = Vec[ModuleViewRecord].new()
+    defer effective_prev.destroy()
+    let mut p: i64 = 0
+    while p < prev_records.len() {
+        let r = prev_records.index_get(p)
+        effective_prev.push(ModuleViewRecord {
+            module_id: r.module_id,
+            sema_key: r.sema_key,
+            logic_digest: r.logic_digest,
+            obj_digest: if prev_pass_changed_backend { 0 } else { r.obj_digest },
+            disk_delta_bytes: 0,
+        })
+        p += 1
+    }
+
+    let mut i: i64 = 0
+    while i < modules.len() {
+        let m = modules.index_get(i)
+        let out = match pipeline_execute_module_step(
+            cfg,
+            static_toolchain_digest,
+            schema,
+            pass_digests,
+            m,
+            effective_prev,
+            cas_pool_hi,
+            cas_pool_lo
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                view_records.destroy()
+                kview_entries.destroy()
+                return Err(e)
+            },
+        }
+
+        if out.sema_executed { sema_cnt += 1 }
+        if out.early_cutoff_hit { cutoff_cnt += 1 }
+        if out.backend_executed { backend_cnt += 1 }
+        ssd_bytes += out.ssd_bytes_written
+
+        let sema_k = plan_sema_action_key(m.source_digest, m.dep_contracts_digest, pass_digests)
+        view_records.push(ModuleViewRecord {
+            module_id: m.module_id,
+            sema_key: sema_k,
+            logic_digest: out.logic_digest,
+            obj_digest: out.obj_digest,
+            disk_delta_bytes: out.ssd_bytes_written,
+        })
+        kview_entries.push(KviewEntry {
+            action_key_hi: sema_k,
+            action_key_lo: out.action_key,
+            recipe_digest_hi: out.logic_digest,
+            recipe_digest_lo: out.obj_digest,
+            artifact_kind: if m.is_release_llvm23 { ARTIFACT_LLVM23_REL_OBJ } else { ARTIFACT_NATIVE_DBG_OBJ },
+        })
+        i += 1
+    }
+
+    kview_sort_entries(kview_entries)
+
+    return Ok(PipelineBuildBatchResult {
+        total_modules: modules.len(),
+        sema_executed_count: sema_cnt,
+        early_cutoff_saved_count: cutoff_cnt,
+        backend_executed_count: backend_cnt,
+        total_ssd_bytes_written: ssd_bytes,
+        view_records: view_records,
+        kview_entries: kview_entries,
+    })
+}
