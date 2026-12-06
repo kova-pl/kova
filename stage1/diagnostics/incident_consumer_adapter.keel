@@ -1,0 +1,313 @@
+//! Pure-Kovar Incident Consumer Adapter connecting KOV-295 committed event windows,
+//! KOV-391 trigger state machine, KOV-395 `kov.incident-bundle.v1`, and `rt.obs.incident_sink` (KOV-399).
+//!
+//! Enforces strict read-only consumer boundaries:
+//!   1. Never modifies KOV-295 ring format, writer, drop policy, or business state machines.
+//!   2. Clamps `actual_window_start_ns` to `retained_floor_ns` when pre-history is insufficient
+//!      (never fabricating unrecorded pre-history) and refuses to map missing symbols onto latest source.
+//!   3. Enforces the 256 KiB single-bundle & hourly byte budgets (`DroppedBudget` on overflow/backpressure).
+//!   4. Truthful exit/fatal receipt: `SIGKILL` / power loss private memory reports `unsupported`,
+//!      and a fatal crash without a persisted bundle/packet NEVER returns `Ok`.
+
+package stage1.diagnostics.incident_consumer_adapter
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+import rt.obs.event_ring.{ProducerRingHeader, compute_ring_readable_window}
+import rt.obs.incident_sink.{
+    ExitRecoveryClass, IncidentExportState, PreReservedIncidentSink, admit_incident_bundle_sink,
+    classify_exit_recovery_mode, decode_export_state,
+}
+import stage1.diagnostics.incident_bundle.{
+    BundleComponentSpec, ClaimBasis, ComponentKind, IncidentBundleContainer, IncidentManifest,
+    PackedPayloadBlob, ReplayReadiness, encode_incident_bundle, incident_bundle_schema_v1,
+    make_inline_component,
+}
+import stage1.diagnostics.obs_readonly_router.{ExtensionPluginDescriptor}
+import stage1.obs_runtime_contract.{BuildProfile, ResultStatus}
+
+pub struct IncidentWindowInput {
+    pub incident_id: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub expected_build_id: String,
+    pub code_epoch: String,
+    pub trigger_source: String,
+    pub trigger_fingerprint: u64,
+    pub req_window_start_ns: i64,
+    pub req_window_end_ns: i64,
+    pub retained_floor_ns: i64,
+    pub post_window_end_observed_ns: i64,
+    pub events_payload_json: String,
+    pub event_record_count: i64,
+    pub uncommitted_tail_records: i64,
+    pub symbols_matching_build: bool,
+    pub watch_next_wired: bool,
+    pub io_backpressured: bool,
+}
+
+pub struct ExitCapabilityReceipt {
+    pub recovery_class: ExitRecoveryClass,
+    pub recovery_mode_name: String,
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub trusted_seq_end: u64,
+    pub uncommitted_tail_excluded: i64,
+    pub private_memory_recoverable: bool,
+    pub bundle_persisted: bool,
+    pub explanation: String,
+}
+
+pub struct IncidentSealAndSinkResult {
+    pub status: ResultStatus,
+    pub export_state: IncidentExportState,
+    pub error_code: String,
+    pub sink: PreReservedIncidentSink,
+    pub actual_window_start_ns: i64,
+    pub actual_window_end_ns: i64,
+    pub completeness: String,
+    pub bundle_json: String,
+}
+
+pub fn exit_recovery_class_name(cls: ExitRecoveryClass) -> String {
+    return match cls {
+        ExitRecoveryClass.RunningSnapshot => "running_snapshot",
+        ExitRecoveryClass.NormalExit => "normal_exit",
+        ExitRecoveryClass.FatalPacket => "fatal_packet",
+        ExitRecoveryClass.PostExitSharedRetention => "post_exit_shared_retention",
+        ExitRecoveryClass.Unsupported => "unsupported",
+    }
+}
+
+pub fn make_auto_incident_plugin_descriptor(profile: BuildProfile) -> ExtensionPluginDescriptor {
+    let enabled = match profile {
+        BuildProfile.Production => true,
+        BuildProfile.Minimal => false,
+    }
+    return ExtensionPluginDescriptor {
+        plugin_id: "kovar.obs.auto_incident_window.v1",
+        owner_issue: "KOV-399",
+        enabled: enabled,
+        summary: "Zero-alloc pre/post incident window consumer & truthful fatal/exit capability receipt",
+    }
+}
+
+pub fn seal_and_sink_incident_window(
+    ring: ProducerRingHeader,
+    sink: PreReservedIncidentSink,
+    input: IncidentWindowInput,
+) -> IncidentSealAndSinkResult {
+    if input.build_id != input.expected_build_id {
+        return IncidentSealAndSinkResult {
+            status: ResultStatus.Conflict,
+            export_state: IncidentExportState.Idle,
+            error_code: "INCIDENT_BUILD_ID_MISMATCH",
+            sink: sink,
+            actual_window_start_ns: 0,
+            actual_window_end_ns: 0,
+            completeness: "rejected",
+            bundle_json: "",
+        }
+    }
+
+    let ring_win = compute_ring_readable_window(ring)
+    // Never expand trusted window earlier than retained_floor_ns when pre-history was overwritten!
+    let actual_start = if input.retained_floor_ns > input.req_window_start_ns {
+        input.retained_floor_ns
+    } else {
+        input.req_window_start_ns
+    }
+    let actual_end = if input.post_window_end_observed_ns < input.req_window_end_ns {
+        input.post_window_end_observed_ns
+    } else {
+        input.req_window_end_ns
+    }
+
+    let missing_reasons = Vec[String].create()
+    if actual_start > input.req_window_start_ns {
+        missing_reasons.push("pre_window_history_overwritten_clamped")
+    }
+    if actual_end < input.req_window_end_ns {
+        missing_reasons.push("post_window_ended_early")
+    }
+    if ring_win.has_gap {
+        missing_reasons.push("producer_ring_drop_gap_recorded")
+    }
+    if input.uncommitted_tail_records > 0 {
+        missing_reasons.push("uncommitted_ring_tail_excluded")
+    }
+    if !input.symbols_matching_build {
+        // Never substitute latest source when build symbols are absent!
+        missing_reasons.push("exact_build_symbols_unavailable_no_source_fallback")
+    }
+    let is_partial = actual_start > input.req_window_start_ns ||
+    actual_end < input.req_window_end_ns ||
+    ring_win.has_gap ||
+    input.uncommitted_tail_records > 0 ||
+    !input.symbols_matching_build
+    let completeness = if is_partial { "partial" } else { "complete" }
+
+    let req_features = Vec[String].create()
+    req_features.push("packed_blobs_v1")
+    let epochs = Vec[String].create()
+    epochs.push(input.code_epoch)
+
+    let components = Vec[BundleComponentSpec].create()
+    let blobs = Vec[PackedPayloadBlob].create()
+    components.push(make_inline_component(
+        "events_0",
+        ComponentKind.EventsChunk,
+        "events/window_0.json",
+        input.build_id,
+        input.code_epoch,
+        input.events_payload_json,
+        input.event_record_count,
+        ClaimBasis.Observed,
+    ))
+    blobs.push(PackedPayloadBlob {
+        component_id: "events_0",
+        content: input.events_payload_json,
+    })
+
+    let manifest = IncidentManifest {
+        schema: incident_bundle_schema_v1(),
+        required_features: req_features,
+        incident_id: input.incident_id,
+        process_incarnation: input.process_incarnation,
+        build_id: input.build_id,
+        code_epochs: epochs,
+        trigger_source: input.trigger_source,
+        trigger_fingerprint: input.trigger_fingerprint,
+        rule_version: 1,
+        clock_domain: "monotonic_ns",
+        req_window_start_ns: input.req_window_start_ns,
+        req_window_end_ns: input.req_window_end_ns,
+        actual_window_start_ns: actual_start,
+        actual_window_end_ns: actual_end,
+        build_profile: "production",
+        capabilities_digest: "sha256:rt-obs-v052",
+        capture_plan_id: if input.watch_next_wired { "watch-next-active" } else { "" },
+        completeness: completeness,
+        missing_reasons: missing_reasons,
+        dropped_events: ring_win.dropped_total as i64,
+        dropped_intervals: ring.gap_intervals_count as i64,
+        capture_work_units: input.event_record_count + 1,
+        captured_bytes: byte_len(input.events_payload_json),
+        redaction_applied: true,
+        redacted_fields: 0,
+        projection_policy: "tier0_scalar_metadata_only",
+        replay_readiness: ReplayReadiness.PartialModel,
+        replay_material_sufficient: false,
+        components: components,
+    }
+    let container = IncidentBundleContainer {
+        manifest: manifest,
+        blobs: blobs,
+    }
+    let encoded = encode_incident_bundle(container)
+    container.destroy()
+
+    let encoded_len = byte_len(encoded) as u64
+    let admit = admit_incident_bundle_sink(sink, encoded_len, input.io_backpressured)
+    if !admit.admitted {
+        let st_enum = decode_export_state(admit.state_code)
+        let code = match st_enum {
+            IncidentExportState.DroppedIoBackpressure => "INCIDENT_SINK_IO_BACKPRESSURE",
+            _ => "INCIDENT_BUNDLE_DROPPED_BUDGET",
+        }
+        return IncidentSealAndSinkResult {
+            status: ResultStatus.Partial,
+            export_state: st_enum,
+            error_code: code,
+            sink: admit.sink,
+            actual_window_start_ns: actual_start,
+            actual_window_end_ns: actual_end,
+            completeness: completeness,
+            bundle_json: "",
+        }
+    }
+
+    return IncidentSealAndSinkResult {
+        status: if is_partial { ResultStatus.Partial } else { ResultStatus.Ok },
+        export_state: IncidentExportState.SealedAndFlushed,
+        error_code: "",
+        sink: admit.sink,
+        actual_window_start_ns: actual_start,
+        actual_window_end_ns: actual_end,
+        completeness: completeness,
+        bundle_json: encoded,
+    }
+}
+
+pub fn evaluate_exit_capability_receipt(
+    ring: ProducerRingHeader,
+    process_alive: bool,
+    graceful_shutdown: bool,
+    unmaskable_kill_or_powerloss: bool,
+    fatal_crash_occurred: bool,
+    fatal_packet_or_bundle_persisted: bool,
+    shared_retention_mapped: bool,
+    uncommitted_tail_records: i64,
+) -> ExitCapabilityReceipt {
+    let cls = classify_exit_recovery_mode(
+        process_alive,
+        graceful_shutdown,
+        unmaskable_kill_or_powerloss,
+        fatal_packet_or_bundle_persisted,
+        shared_retention_mapped,
+    )
+    let mode_name = exit_recovery_class_name(cls)
+
+    // Hard KOV-399 rule: if a fatal crash occurred and NO bundle/fatal packet was persisted
+    // (and no shared retention exists), NEVER return `Ok`!
+    if fatal_crash_occurred && !fatal_packet_or_bundle_persisted && !shared_retention_mapped {
+        return ExitCapabilityReceipt {
+            recovery_class: ExitRecoveryClass.Unsupported,
+            recovery_mode_name: "unsupported",
+            status: ResultStatus.Unavailable,
+            error_code: "FATAL_CRASH_NO_BUNDLE_PRODUCED",
+            trusted_seq_end: ring.committed_seq,
+            uncommitted_tail_excluded: uncommitted_tail_records,
+            private_memory_recoverable: false,
+            bundle_persisted: false,
+            explanation: "fatal_crash_produced_no_packet_and_private_memory_lost",
+        }
+    }
+
+    if unmaskable_kill_or_powerloss && !shared_retention_mapped {
+        return ExitCapabilityReceipt {
+            recovery_class: ExitRecoveryClass.Unsupported,
+            recovery_mode_name: mode_name,
+            status: ResultStatus.Unsupported,
+            error_code: "SIGKILL_OR_POWERLOSS_PRIVATE_MEM_LOST",
+            trusted_seq_end: 0 as u64,
+            uncommitted_tail_excluded: uncommitted_tail_records,
+            private_memory_recoverable: false,
+            bundle_persisted: false,
+            explanation: "unmaskable_termination_cannot_recover_unmapped_private_memory",
+        }
+    }
+
+    let st = if process_alive || graceful_shutdown {
+        if uncommitted_tail_records > 0 || ring.dropped_ring_full > (0 as u64) {
+            ResultStatus.Partial
+        } else {
+            ResultStatus.Ok
+        }
+    } else {
+        ResultStatus.Partial
+    }
+
+    return ExitCapabilityReceipt {
+        recovery_class: cls,
+        recovery_mode_name: mode_name,
+        status: st,
+        error_code: "",
+        trusted_seq_end: ring.committed_seq,
+        uncommitted_tail_excluded: uncommitted_tail_records,
+        private_memory_recoverable: process_alive,
+        bundle_persisted: fatal_packet_or_bundle_persisted || graceful_shutdown,
+        explanation: "committed_ring_prefix_trusted_only",
+    }
+}

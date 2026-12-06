@@ -1,0 +1,225 @@
+//! Conformance suite for KOV-741 (`rt.sync` pure-Kovar `RtMutex`, `RtSemaphore`,
+//! `BoundedChannel4` / zero-buffer rendezvous, `OneshotSlot`, and cancel-safe `WaiterQueue4`):
+//! 1. `RtMutex` zero-tax fast path (`obs_ring.write_seq == 0`), contended slow-path `LockWaitBegin`
+//!    event emission, poison trip & explicit `prepare -> commit` recovery, and **cancel-vs-unlock
+//!    concurrent handoff** proving the lock is forwarded to Waiter B instead of lost!
+//! 2. `RtSemaphore` strict head-of-line FIFO fairness (1-permit newcomer cannot barge ahead of
+//!    3-permit queued head) + cancel-vs-release permit forwarding (zero leaked permits!).
+//! 3. `BoundedChannel4` ring (`cap=2`) + zero-buffer synchronous rendezvous (`cap=0`) + `chan_close`
+//!    draining buffered items before `ClosedAndDrained` + `OneshotSlot` multi-waiter broadcast
+//!    and retryable vs terminal failure disposition.
+
+package tests.conformance.rt_sync_mutex_sem_channel
+
+import rt.obs.event_ring.{init_producer_ring_header}
+import rt.obs.events.{SemanticEventOp, event_op_code}
+import rt.sync.channel.{
+    ChanOpStatus, OneshotState, chan_close, chan_recv, chan_send, chan_status_code,
+    init_bounded_channel_4, init_oneshot_slot, oneshot_complete_value, oneshot_fail_disposition,
+    oneshot_state_code, oneshot_subscribe_waiter,
+}
+import rt.sync.mutex_sem.{
+    MutexAcquireStatus, SemAcquireStatus, init_rt_mutex, init_rt_semaphore,
+    mutex_cancel_waiter_or_forward, mutex_lock_or_enqueue, mutex_recover_poison_commit,
+    mutex_status_code, mutex_trip_poison_on_abort, mutex_unlock_and_handoff,
+    sem_acquire_or_enqueue, sem_cancel_waiter_or_forward, sem_release_and_handoff, sem_status_code,
+}
+import rt.sync.{sync_lock_with_slowpath_obs, sync_unlock_to_trampoline}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_mutex_fast_slow_poison_and_cancel_forwarding() -> bool {
+    let m0 = init_rt_mutex(55 as u64)
+    let ring0 = init_producer_ring_header(0 as u32, 16 as u32, 4096 as usize, 65536 as u64)
+
+    // 1. Uncontended fast path: acquires immediately with ZERO `obs_ring` writes!
+    let fast = sync_lock_with_slowpath_obs(m0, ring0, 10 as u64, 1 as u64, 0 as u16, 1000 as u64)
+    if fast.emitted_slow_event ||
+    fast.obs_ring.write_seq != (0 as u64) ||
+    fast.mutex.holder_task_id != (10 as u64) {
+        return false
+    }
+
+    // 2. Contended slow path: Waiter A (`20`) and Waiter B (`30`) enqueue; `LockWaitBegin` emitted!
+    let slow_a = sync_lock_with_slowpath_obs(
+        fast.mutex,
+        fast.obs_ring,
+        20 as u64,
+        1 as u64,
+        0 as u16,
+        2000 as u64,
+    )
+    if !slow_a.emitted_slow_event ||
+    slow_a.obs_ring.write_seq != (1 as u64) ||
+    slow_a.last_event.op_code != event_op_code(SemanticEventOp.LockWaitBegin) {
+        return false
+    }
+    let acq_a = mutex_lock_or_enqueue(fast.mutex, 20 as u64, 1 as u64)
+    let acq_b = mutex_lock_or_enqueue(acq_a.mutex, 30 as u64, 1 as u64)
+
+    // 3. Critical race: Owner `10` unlocks (`defer_claim_for_cancel_race = true` -> hands lock to `20`),
+    //    AND `20` cancels before polling its wake slot!
+    //    `mutex_cancel_waiter_or_forward` MUST detect `already_granted` and forward the lock to `30`!
+    let unl1 = mutex_unlock_and_handoff(acq_b.mutex, true)
+    if !unl1.handed_off_to_waiter || unl1.woken_task_id != (20 as u64) {
+        return false
+    }
+    let fwd = mutex_cancel_waiter_or_forward(unl1.mutex, acq_a.ticket, false)
+    if !fwd.handed_off_to_waiter ||
+    fwd.woken_task_id != (30 as u64) ||
+    fwd.mutex.holder_task_id != (30 as u64) ||
+    fwd.mutex.locked != (1 as u8) {
+        return false
+    }
+
+    // 4. Poison & clean commit recovery: `30` aborts (`poisoned = 1`) and unlocks; next acquirer `40`
+    //    observes `AcquiredPoisoned`, runs recovery commit, and subsequent acquirer sees `AcquiredClean`.
+    let poisoned = mutex_trip_poison_on_abort(fwd.mutex)
+    let unl2 = mutex_unlock_and_handoff(poisoned, false)
+    let acq_40 = mutex_lock_or_enqueue(unl2.mutex, 40 as u64, 1 as u64)
+    if acq_40.status_code != mutex_status_code(MutexAcquireStatus.AcquiredPoisoned) {
+        return false
+    }
+    let recovered = mutex_recover_poison_commit(acq_40.mutex)
+    let unl3 = mutex_unlock_and_handoff(recovered, false)
+    let acq_50 = mutex_lock_or_enqueue(unl3.mutex, 50 as u64, 1 as u64)
+    if acq_50.status_code != mutex_status_code(MutexAcquireStatus.AcquiredClean) {
+        return false
+    }
+
+    // Trampoline bridge check when waiter is present.
+    let with_waiter = mutex_lock_or_enqueue(acq_50.mutex, 60 as u64, 1 as u64)
+    let tramp = sync_unlock_to_trampoline(with_waiter.mutex)
+    return tramp.active != (0 as u8) && tramp.task_id == (60 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_semaphore_fifo_fairness_and_permit_forwarding() -> bool {
+    let s0 = init_rt_semaphore(88 as u64, 2 as u64, 4 as u64)
+
+    // Task 100 requests 3 permits (available = 2 -> queues at head).
+    let w1 = sem_acquire_or_enqueue(s0, 100 as u64, 1 as u64, 3 as u32)
+    if w1.status_code != sem_status_code(SemAcquireStatus.EnqueuedWaiting) {
+        return false
+    }
+
+    // Task 200 requests 1 permit: even though `available == 2 >= 1`, strict FIFO fairness
+    // forbids barging ahead of Task 100!
+    let w2 = sem_acquire_or_enqueue(w1.sem, 200 as u64, 1 as u64, 1 as u32)
+    if w2.status_code != sem_status_code(SemAcquireStatus.EnqueuedWaiting) ||
+    w2.sem.available_permits != (2 as u64) {
+        return false
+    }
+
+    // Release 1 permit (`available` becomes 3, `defer_claim_for_cancel_race = true`):
+    // Task 100 (needing 3) is granted all 3 permits (`available == 0`).
+    let rel1 = sem_release_and_handoff(w2.sem, 1 as u32, true)
+    if rel1.woken_waiter_count != (1 as u32) ||
+    rel1.first_woken_task_id != (100 as u64) ||
+    rel1.sem.available_permits != (0 as u64) {
+        return false
+    }
+
+    // Now Task 100 times out concurrently with that grant!
+    // `sem_cancel_waiter_or_forward` forwards all 3 permits -> wakes Task 200 (1 permit) AND leaves 2 permits free!
+    let fwd = sem_cancel_waiter_or_forward(rel1.sem, w1.ticket, true)
+    return fwd.woken_waiter_count == (1 as u32) &&
+    fwd.first_woken_task_id == (200 as u64) &&
+    fwd.sem.available_permits == (2 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_bounded_rendezvous_channel_and_oneshot() -> bool {
+    // 1. Zero-buffer synchronous rendezvous (`capacity == 0`):
+    let rz0 = init_bounded_channel_4(1 as u64, 0 as u32)
+    let s_park = chan_send(rz0, 301 as u64, 1 as u64, 0xCAFE as u64)
+    if s_park.status_code != chan_status_code(ChanOpStatus.ParkedWaiting) {
+        return false
+    }
+    let r_pair = chan_recv(s_park.chan, 302 as u64, 1 as u64)
+    if r_pair.status_code != chan_status_code(ChanOpStatus.CompletedImmediate) ||
+    r_pair.item_u64 != (0xCAFE as u64) ||
+    r_pair.woken_sender_task_id != (301 as u64) {
+        return false
+    }
+
+    // 2. Bounded channel (`capacity == 2`) + close-drain semantics:
+    let bc0 = init_bounded_channel_4(2 as u64, 2 as u32)
+    let b1 = chan_send(bc0, 401 as u64, 1 as u64, 111 as u64)
+    let b2 = chan_send(b1.chan, 401 as u64, 1 as u64, 222 as u64)
+    // 3rd send parks on full buffer (`333`).
+    let b3 = chan_send(b2.chan, 402 as u64, 1 as u64, 333 as u64)
+    if b3.status_code != chan_status_code(ChanOpStatus.ParkedWaiting) {
+        return false
+    }
+    // Receiver pops `111` -> automatically promotes parked sender `402`'s `333` into buffer and wakes `402`!
+    let pop1 = chan_recv(b3.chan, 501 as u64, 1 as u64)
+    if pop1.item_u64 != (111 as u64) || pop1.woken_sender_task_id != (402 as u64) {
+        return false
+    }
+    // Close channel while `222` and `333` are still buffered:
+    // new sends fail with `ChannelClosed`, while receivers drain `222` and `333` before `ClosedAndDrained`!
+    let closed = chan_close(pop1.chan)
+    let send_after_close = chan_send(closed.chan, 403 as u64, 1 as u64, 444 as u64)
+    if send_after_close.status_code != chan_status_code(ChanOpStatus.ChannelClosed) {
+        return false
+    }
+    let pop2 = chan_recv(closed.chan, 501 as u64, 1 as u64)
+    let pop3 = chan_recv(pop2.chan, 501 as u64, 1 as u64)
+    let pop_eof = chan_recv(pop3.chan, 501 as u64, 1 as u64)
+    if pop2.item_u64 != (222 as u64) ||
+    pop3.item_u64 != (333 as u64) ||
+    pop_eof.status_code != chan_status_code(ChanOpStatus.ClosedAndDrained) {
+        return false
+    }
+
+    // 3. `OneshotSlot`: retryable failure wakes waiters & allows retry; completion broadcasts & seals!
+    let os0 = init_oneshot_slot(9 as u64)
+    let os_w = oneshot_subscribe_waiter(
+        oneshot_subscribe_waiter(os0, 601 as u64, 1 as u64),
+        602 as u64,
+        1 as u64,
+    )
+    let fail_retry = oneshot_fail_disposition(os_w, true)
+    if !fail_retry.accepted ||
+    fail_retry.woken_waiter_count != (2 as u32) ||
+    fail_retry.slot.state_code != oneshot_state_code(OneshotState.FailedRetryable) {
+        return false
+    }
+    let os_w2 = oneshot_subscribe_waiter(fail_retry.slot, 603 as u64, 1 as u64)
+    let done = oneshot_complete_value(os_w2, 7777 as u64)
+    let dup = oneshot_complete_value(done.slot, 8888 as u64)
+    return done.accepted &&
+    done.woken_waiter_count == (1 as u32) &&
+    done.slot.value_u64 == (7777 as u64) &&
+    !dup.accepted
+}
+
+@test("kov_741_rt_sync_mutex_fast_slow_poison_and_cancel_forwarding")
+fn test_kov_741_rt_sync_mutex_fast_slow_poison_and_cancel_forwarding() {
+    assert_msg(
+        verify_mutex_fast_slow_poison_and_cancel_forwarding(),
+        "RtMutex fast/slow path, poison recovery, or cancel-vs-unlock forwarding failed",
+    )
+}
+
+@test("kov_741_rt_sync_semaphore_fifo_fairness_and_permit_forwarding")
+fn test_kov_741_rt_sync_semaphore_fifo_fairness_and_permit_forwarding() {
+    assert_msg(
+        verify_semaphore_fifo_fairness_and_permit_forwarding(),
+        "RtSemaphore FIFO fairness or cancel-vs-grant permit forwarding failed",
+    )
+}
+
+@test("kov_741_rt_sync_channel_rendezvous_close_drain_and_oneshot")
+fn test_kov_741_rt_sync_channel_rendezvous_close_drain_and_oneshot() {
+    assert_msg(
+        verify_bounded_rendezvous_channel_and_oneshot(),
+        "BoundedChannel4, zero-buffer rendezvous, close-drain, or OneshotSlot broadcast failed",
+    )
+}

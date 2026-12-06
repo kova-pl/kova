@@ -1,0 +1,252 @@
+//! Conformance suite for KOV-742:
+//!   1. Layer-0 POSIX `epoll`/`kqueue`/`eventfd2`/`pipe2` syscall table & 12-byte x86_64
+//!      packed `epoll_event` 64-bit generational token roundtrip (`rt.sys.reactor_posix`)
+//!   2. Layer-0 Windows `x86_64` `iocp.def` whitelist verification (`stage1.lld_win_iat`) &
+//!      `OVERLAPPED`/`OVERLAPPED_ENTRY` ABI geometry (`rt.sys.reactor_windows`)
+//!   3. Layer-1 `rt.io.token_table` 64-bit `(slot_idx, generation)` ABA-proof fd reuse guard,
+//!      edge-triggered lost-wakeup epoch check, and directional waiter dispatch
+
+package tests.conformance.rt_io_sys_poller_token
+
+import std.text.scan.{byte_len}
+import std.mem.{__alloc_state, __free_state}
+
+import rt.io.token_table.{
+    IoTokenStatus, bind_io_waiter, deregister_io_source, dispatch_kernel_ready_token,
+    init_io_token_table, io_interest_closed, io_interest_readable, io_interest_writable,
+    io_token_status_code, pack_io_token, reactor_wakeup_sentinel_token, register_io_source,
+    unpack_io_token_gen, unpack_io_token_slot,
+}
+import rt.sys.mod.{HostOsKind}
+import rt.sys.reactor_posix.{
+    PosixReactorSyscallOp, darwin_kevent64_size_bytes, epoll_ctl_add_op, epoll_ctl_del_op,
+    epoll_ctl_mod_op, epoll_edge_read_events, epoll_edge_rw_events, kqueue_ev_add_enable_clear,
+    kqueue_evfilt_read, kqueue_evfilt_user, kqueue_evfilt_write, linux_epoll_event_arm64_size_bytes,
+    linux_epoll_event_x64_size_bytes, make_darwin_kevent64, pack_epoll_arm64_event,
+    pack_epoll_x64_event, posix_reactor_syscall_number, sys_epoll_ctl, sys_epoll_pwait,
+    sys_fd_close, sys_fd_read, sys_fd_write, sys_kevent64_poll, sys_kqueue_create, sys_pipe2_nonblock,
+    unpack_epoll_x64_token,
+}
+import rt.sys.reactor_windows.{
+    init_win64_overlapped, win32_iocp_associate_handle, win32_iocp_cancel_io_ex, win32_iocp_close,
+    win32_iocp_poll_batch, win32_iocp_post_wakeup, win64_overlapped_entry_size_bytes,
+    win64_overlapped_size_bytes,
+}
+import stage1.lld_win_iat.{parse_win32_def_summary}
+
+@no_alloc
+@no_suspend
+fn verify_posix_reactor_syscalls_and_epoll_packing() -> bool {
+    if posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.EpollCreate1) !=
+    291 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.EpollCtl) != 233 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.EpollPwait) !=
+    281 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.Eventfd2) != 290 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.Pipe2) != 293 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, false, PosixReactorSyscallOp.Kqueue) != -1 {
+        return false
+    }
+
+    if posix_reactor_syscall_number(HostOsKind.Linux, true, PosixReactorSyscallOp.EpollCreate1) !=
+    20 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, true, PosixReactorSyscallOp.EpollCtl) != 21 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, true, PosixReactorSyscallOp.EpollPwait) != 22 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, true, PosixReactorSyscallOp.Eventfd2) != 19 ||
+    posix_reactor_syscall_number(HostOsKind.Linux, true, PosixReactorSyscallOp.Pipe2) != 59 {
+        return false
+    }
+
+    if posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kqueue) !=
+    33554794 ||
+    posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.Kevent64) !=
+    33554801 ||
+    posix_reactor_syscall_number(HostOsKind.MacOs, true, PosixReactorSyscallOp.EpollCreate1) != -1 {
+        return false
+    }
+
+    if linux_epoll_event_x64_size_bytes() != (12 as usize) ||
+    linux_epoll_event_arm64_size_bytes() != (16 as usize) ||
+    darwin_kevent64_size_bytes() != (48 as usize) ||
+    epoll_ctl_add_op() != (1 as i32) ||
+    epoll_ctl_del_op() != (2 as i32) ||
+    epoll_ctl_mod_op() != (3 as i32) {
+        return false
+    }
+
+    let high_tok = pack_io_token(5 as u32, 305419896 as u32)
+    let x64_ev = pack_epoll_x64_event(epoll_edge_rw_events(true), high_tok)
+    let roundtrip = unpack_epoll_x64_token(x64_ev)
+    let arm_ev = pack_epoll_arm64_event(epoll_edge_read_events(false), high_tok)
+    let kev = make_darwin_kevent64(
+        42 as u64,
+        kqueue_evfilt_read(),
+        kqueue_ev_add_enable_clear(),
+        high_tok,
+    )
+    if roundtrip != high_tok ||
+    unpack_io_token_slot(roundtrip) != (5 as u32) ||
+    unpack_io_token_gen(roundtrip) != (305419896 as u32) ||
+    arm_ev.data_u64 != high_tok ||
+    kev.udata != high_tok ||
+    kqueue_evfilt_write() != (-2 as i16) ||
+    kqueue_evfilt_user() != (-10 as i16) {
+        return false
+    }
+
+    return sys_epoll_ctl(HostOsKind.Linux, false, -1, 1, 3, 0 as usize).errno == (9 as i32) &&
+    sys_epoll_ctl(HostOsKind.Linux, false, 4, 1, 5, 0 as usize).errno == (22 as i32) &&
+    sys_epoll_pwait(HostOsKind.Linux, false, 4, 0 as usize, 16, 0).errno == (22 as i32) &&
+    sys_pipe2_nonblock(HostOsKind.Linux, false, 0 as usize).errno == (22 as i32) &&
+    sys_kevent64_poll(HostOsKind.MacOs, true, 3, 0 as usize, 1, 0 as usize, 0, 0 as usize).errno ==
+    (22 as i32) &&
+    sys_fd_read(HostOsKind.Linux, false, -1, 0 as usize, 0 as usize).errno == (9 as i32) &&
+    sys_fd_write(HostOsKind.Linux, false, 3, 0 as usize, 8 as usize).errno == (22 as i32) &&
+    sys_fd_close(HostOsKind.Linux, false, -1).errno == (9 as i32)
+}
+
+fn verify_win32_iocp_def_and_overlapped_abi() -> bool {
+    let iocp_def_text = "LIBRARY kernel32.dll\nEXPORTS\n    CreateIoCompletionPort\n    GetQueuedCompletionStatusEx\n    PostQueuedCompletionStatus\n    CancelIoEx\n"
+    let summary = parse_win32_def_summary(iocp_def_text)
+    if summary.dll_name != "kernel32.dll" ||
+    summary.export_count != 4 ||
+    summary.first_symbol != "CreateIoCompletionPort" ||
+    summary.last_symbol != "CancelIoEx" ||
+    byte_len(summary.policy_error) != 0 {
+        return false
+    }
+
+    let ov = init_win64_overlapped(8589934599 as u64)
+    if win64_overlapped_size_bytes() != (32 as usize) ||
+    win64_overlapped_entry_size_bytes() != (32 as usize) ||
+    ov.offset_lo != (7 as u32) ||
+    ov.offset_hi != (2 as u32) {
+        return false
+    }
+
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_generational_token_table_aba_and_lost_wakeup() -> bool {
+    let t0 = init_io_token_table()
+    let reg1 = register_io_source(
+        t0,
+        17 as i64,
+        io_interest_readable() | io_interest_writable(),
+        9001 as u64,
+    )
+    if reg1.status_code != io_token_status_code(IoTokenStatus.Ok) ||
+    reg1.slot_idx != (0 as u32) ||
+    unpack_io_token_gen(reg1.token) != (1 as u32) {
+        return false
+    }
+    let tok_v1 = reg1.token
+
+    let b_read = bind_io_waiter(reg1.table, tok_v1, false, 0 as u64, 101 as u64, 1 as u64)
+    let b_write = bind_io_waiter(b_read.table, tok_v1, true, 0 as u64, 102 as u64, 2 as u64)
+    if b_read.immediate_ready || b_write.immediate_ready {
+        return false
+    }
+
+    let d1 = dispatch_kernel_ready_token(b_write.table, tok_v1, io_interest_readable())
+    if d1.woken_read_task_id != (101 as u64) ||
+    d1.woken_write_task_id != (0 as u64) ||
+    d1.stale_dropped {
+        return false
+    }
+
+    let b_race = bind_io_waiter(d1.table, tok_v1, false, 0 as u64, 103 as u64, 1 as u64)
+    if !b_race.immediate_ready || b_race.observed_ready_epoch != (1 as u64) {
+        return false
+    }
+
+    let dereg = deregister_io_source(b_race.table, tok_v1)
+    if dereg.status_code != io_token_status_code(IoTokenStatus.Ok) ||
+    dereg.canceled_write_task_id != (102 as u64) ||
+    dereg.next_generation != (2 as u32) {
+        return false
+    }
+
+    let reg2 = register_io_source(dereg.table, 17 as i64, io_interest_readable(), 9002 as u64)
+    let tok_v2 = reg2.token
+    if reg2.slot_idx != (0 as u32) || unpack_io_token_gen(tok_v2) != (2 as u32) {
+        return false
+    }
+    let b_new = bind_io_waiter(reg2.table, tok_v2, false, 0 as u64, 201 as u64, 1 as u64)
+
+    let d_stale = dispatch_kernel_ready_token(b_new.table, tok_v1, io_interest_closed())
+    if !d_stale.stale_dropped ||
+    d_stale.woken_read_task_id != (0 as u64) ||
+    d_stale.table.stale_tokens_dropped != (1 as u64) {
+        return false
+    }
+
+    let d_wake = dispatch_kernel_ready_token(
+        d_stale.table,
+        reactor_wakeup_sentinel_token(),
+        io_interest_readable(),
+    )
+    if !d_wake.is_wakeup_sentinel || d_wake.table.wakeup_notifications_seen != (1 as u64) {
+        return false
+    }
+
+    let d_live = dispatch_kernel_ready_token(d_wake.table, tok_v2, io_interest_readable())
+    return !d_live.stale_dropped && d_live.woken_read_task_id == (201 as u64)
+}
+
+@test("kov_742_posix_reactor_syscalls_and_epoll_packing")
+fn test_kov_742_posix_reactor_syscalls_and_epoll_packing() {
+    assert_msg(
+        verify_posix_reactor_syscalls_and_epoll_packing(),
+        "POSIX epoll/kqueue/eventfd2/pipe2 syscall numbers or x86_64 12B epoll_event packing failed",
+    )
+}
+
+@test("kov_742_win32_iocp_def_and_overlapped_abi")
+fn test_kov_742_win32_iocp_def_and_overlapped_abi() {
+    assert_msg(
+        verify_win32_iocp_def_and_overlapped_abi(),
+        "Win32 iocp.def kernel32.dll whitelist or Win64 OVERLAPPED ABI layout failed",
+    )
+}
+
+@test("kov_742_generational_token_table_aba_and_lost_wakeup")
+fn test_kov_742_generational_token_table_aba_and_lost_wakeup() {
+    assert_msg(
+        verify_generational_token_table_aba_and_lost_wakeup(),
+        "IoTokenTable8 generational ABA fd-reuse guard or edge-triggered readiness epoch failed",
+    )
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@test("Darwin kevent64 polls an empty queue with a zero timeout")
+fn test_darwin_kevent64_timeout() {
+    let storage = __alloc_state(64)
+    assert(storage != 0)
+    defer { __free_state(storage) }
+    unsafe {
+        ptr_store[i64](storage, 0, 0)
+        ptr_store[i64](storage, 1, 0)
+    }
+    let queue = sys_kqueue_create(HostOsKind.MacOs, true)
+    assert_eq(queue.errno, 0)
+    let fd = queue.value as i32
+    let result = sys_kevent64_poll(HostOsKind.MacOs, true, fd, 0, 0, (storage + 16) as usize, 1, storage as usize)
+    assert_eq(sys_fd_close(HostOsKind.MacOs, true, fd).errno, 0)
+    assert_eq(result.errno, 0)
+    assert_eq(result.value, 0)
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+@test("Win64 IOCP rejects invalid handles before calling the OS")
+fn test_win64_iocp_handle_guards() {
+    assert(win32_iocp_associate_handle(0 as isize, 4 as isize, 1 as usize).errno == (6 as i32) &&
+    win32_iocp_poll_batch(0 as isize, 0 as usize, 8 as u32, 0 as usize, 0 as u32).errno ==
+    (6 as i32) &&
+    win32_iocp_post_wakeup(0 as isize, 1 as usize).errno == (6 as i32) &&
+    win32_iocp_cancel_io_ex(0 as isize, 0 as usize).errno == (6 as i32) &&
+    win32_iocp_close(0 as isize).errno == (6 as i32))
+}

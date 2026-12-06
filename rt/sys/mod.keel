@@ -1,0 +1,106 @@
+//! Layer-0 `rt.sys` shared result envelopes, `IS_ERR_VALUE` decoding, page alignment,
+//! and peer-credential UID validation primitives (KOV-526).
+//!
+//! Strictly zero imports from `std.*` or `stage1.*`.
+
+package rt.sys.mod
+
+@repr(.u8)
+pub enum HostOsKind {
+    Linux,
+    MacOs,
+    Windows,
+    Unknown,
+}
+
+@repr(.c)
+pub struct SysResult {
+    pub value: i64,
+    pub errno: i32,
+}
+
+@repr(.c)
+pub struct PeerCredResult {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: i32,
+    pub errno: i32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sys_ok(val: i64) -> SysResult {
+    return SysResult { value: val, errno: 0 as i32 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn sys_err(err_code: i32) -> SysResult {
+    return SysResult { value: -1, errno: err_code }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_raw_syscall_ret(raw: i64) -> SysResult {
+    // Linux/Darwin normalized raw kernel syscall convention: [-4095, -1] encodes -errno;
+    // all other values (including high unsigned mmap addresses) are successful returns.
+    if raw >= -4095 && raw < 0 {
+        return SysResult { value: -1, errno: (0 - raw) as i32 }
+    }
+    return SysResult { value: raw, errno: 0 as i32 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn is_page_aligned(addr: usize, page_size: usize) -> bool {
+    if page_size == (0 as usize) {
+        return false
+    }
+    return (addr % page_size) == (0 as usize)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn round_up_page_size(len: usize, page_size: usize) -> usize {
+    if page_size == (0 as usize) || len == (0 as usize) {
+        return page_size
+    }
+    let rem = len % page_size
+    if rem == (0 as usize) {
+        return len
+    }
+    return len + (page_size - rem)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_peer_same_uid(peer: PeerCredResult, expected_uid: u32) -> bool {
+    return peer.errno == (0 as i32) && peer.uid == expected_uid
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn timespec_to_ns_saturated(sec: i64, nsec: i64) -> u64 {
+    if sec < 0 || nsec < 0 {
+        return 0 as u64
+    }
+    let max_sec: u64 = 18446744073 as u64
+    let usec = sec as u64
+    let unsec = nsec as u64
+    if usec > max_sec {
+        return ((-1 as i64) as u64)
+    }
+    let base = usec * (1000000000 as u64)
+    let room = (((-1 as i64) as u64)) - base
+    if unsec > room {
+        return ((-1 as i64) as u64)
+    }
+    return base + unsec
+}

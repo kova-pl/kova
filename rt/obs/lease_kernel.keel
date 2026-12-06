@@ -1,0 +1,173 @@
+//! Pure-Kovar single-detailed-lease probe kernel natively closing KOV-387 Gaps `G1` & `G3` (KOV-397).
+//!
+//! - `G1` (`max_hits` atomic stop): claims `remaining_hits` via `model_claim_hit_budget`; on the
+//!   final hit (`new_remaining == 0`), immediately clears `active_site_id = 0` and transitions to
+//!   `Draining` so zero extra hits are delivered.
+//! - `G3` (`retirement_pending` quiescent guard): never force-reclaims backing pages while any
+//!   worker holds an in-flight writer or reader pin; executes `madvise(MADV_DONTNEED)` /
+//!   `VirtualFree(MEM_DECOMMIT)` reclamation only after full quiescence.
+//! - `breaker_open`: trips immediately when probe overhead exceeds budget, halting fast-path work.
+
+package rt.obs.lease_kernel
+
+import rt.atomic.{AtomicU64, model_claim_hit_budget}
+
+@repr(.u8)
+pub enum KernelLeasePhase {
+    Idle,
+    Armed,
+    Draining,
+    RetiredWaitingQuiescence,
+    Reclaimed,
+    BreakerOpen,
+}
+
+@repr(.c)
+pub struct LeaseKernelState {
+    pub lease_generation: u64,
+    pub active_site_id: u32,
+    pub phase_code: u8,
+    pub retirement_pending: u8,
+    pub breaker_open: u8,
+    pub pages_reclaimed: u8,
+    pub remaining_hits: u64,
+    pub in_flight_writers: u32,
+    pub pinned_reader_shards: u32,
+    pub reserved_pool_bytes: u64,
+    pub max_eval_ns_budget: u64,
+    pub observed_max_eval_ns: u64,
+}
+
+@repr(.c)
+pub struct KernelHitClaimResult {
+    pub kernel: LeaseKernelState,
+    pub claimed: bool,
+    pub entered_draining: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_lease_kernel(
+    lease_generation: u64,
+    site_id: u32,
+    max_hits: u64,
+    reserved_pool_bytes: u64,
+    max_eval_ns_budget: u64,
+) -> LeaseKernelState {
+    return LeaseKernelState {
+        lease_generation: lease_generation,
+        active_site_id: site_id,
+        phase_code: 1 as u8,
+        retirement_pending: 0 as u8,
+        breaker_open: 0 as u8,
+        pages_reclaimed: 0 as u8,
+        remaining_hits: max_hits,
+        in_flight_writers: 0 as u32,
+        pinned_reader_shards: 0 as u32,
+        reserved_pool_bytes: reserved_pool_bytes,
+        max_eval_ns_budget: max_eval_ns_budget,
+        observed_max_eval_ns: 0 as u64,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn record_probe_eval_cost(kernel: LeaseKernelState, eval_ns: u64) -> LeaseKernelState {
+    let mut next = kernel
+    if eval_ns > next.observed_max_eval_ns {
+        next.observed_max_eval_ns = eval_ns
+    }
+    if next.max_eval_ns_budget > (0 as u64) && eval_ns > next.max_eval_ns_budget {
+        // Trip circuit breaker: disarm active_site_id immediately so fast-path overhead drops to 1 load.
+        next.breaker_open = 1 as u8
+        next.active_site_id = 0 as u32
+        next.phase_code = 5 as u8
+    }
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn claim_watch_next_hit(
+    kernel: LeaseKernelState,
+    candidate_site_id: u32,
+    writer_generation: u64,
+    keep_writer_in_flight: bool,
+) -> KernelHitClaimResult {
+    let mut next = kernel
+    if next.breaker_open != (0 as u8) ||
+    next.phase_code != (1 as u8) ||
+    next.active_site_id == (0 as u32) ||
+    next.active_site_id != candidate_site_id ||
+    writer_generation != next.lease_generation {
+        return KernelHitClaimResult {
+            kernel: next,
+            claimed: false,
+            entered_draining: false,
+        }
+    }
+
+    let step = model_claim_hit_budget(AtomicU64 { value: next.remaining_hits })
+    if !step.exchanged {
+        next.active_site_id = 0 as u32
+        next.phase_code = 2 as u8
+        return KernelHitClaimResult {
+            kernel: next,
+            claimed: false,
+            entered_draining: true,
+        }
+    }
+
+    next.remaining_hits = step.old_value - (1 as u64)
+    if keep_writer_in_flight {
+        next.in_flight_writers = next.in_flight_writers + (1 as u32)
+    }
+
+    let mut draining = false
+    if next.remaining_hits == (0 as u64) {
+        // KOV-387 G1 fix: atomically disarm site & transition to Draining on exact target hit!
+        next.active_site_id = 0 as u32
+        next.phase_code = 2 as u8
+        if next.in_flight_writers > (0 as u32) || next.pinned_reader_shards > (0 as u32) {
+            next.retirement_pending = 1 as u8
+        }
+        draining = true
+    }
+
+    return KernelHitClaimResult {
+        kernel: next,
+        claimed: true,
+        entered_draining: draining,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn try_retire_and_reclaim_pages(
+    kernel: LeaseKernelState,
+    in_flight_writers: u32,
+    pinned_reader_shards: u32,
+) -> LeaseKernelState {
+    let mut next = kernel
+    next.active_site_id = 0 as u32
+    next.in_flight_writers = in_flight_writers
+    next.pinned_reader_shards = pinned_reader_shards
+
+    if in_flight_writers > (0 as u32) || pinned_reader_shards > (0 as u32) {
+        // KOV-387 G3 fix: hold `retirement_pending = 1` and preserve pool quota until quiescent!
+        next.retirement_pending = 1 as u8
+        next.phase_code = 3 as u8
+        next.pages_reclaimed = 0 as u8
+        return next
+    }
+
+    next.retirement_pending = 0 as u8
+    next.phase_code = 4 as u8
+    next.pages_reclaimed = 1 as u8
+    next.reserved_pool_bytes = 0 as u64
+    return next
+}

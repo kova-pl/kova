@@ -1,0 +1,229 @@
+//! Conformance suite for KOV-527:
+//! 1. Stage-1 pure-text `.def` parsing, ABI-stable Win32 DLL whitelist, and `E0927` `ntdll.dll` / UCRT rejection.
+//! 2. LLVM 23 `dllimport` IR generation (`x86_64-pc-windows-msvc`) and PE/COFF `IMPORT_OBJECT_HEADER` (`0x8664`) synthesis.
+//! 3. Win64 `CoroContextWin64` (`272B`) 32B shadow-space + TIB (`StackBase`/`StackLimit`/`DeallocationStack`) invariants,
+//!    overflow-safe `qpc_ticks_to_ns`, `MoveFileExW` durability flags, `SIO_AF_UNIX_GETPEERPID`, and `@no_suspend` VEH classification.
+
+package tests.conformance.rt_sys_windows
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len, starts_with}
+
+import rt.sys.windows.{
+    classify_veh_fatal_exception, eval_veh_crash_disposition, init_win64_coro_context,
+    qpc_ticks_to_ns,
+    verify_win64_tib_bounds,
+    verify_win_af_unix_peer_pid,
+    win64_coro_ctx_size_bytes,
+    win_af_unix_domain, win_atomic_replace_flags, win_bcrypt_system_preferred_rng_flag,
+    win_mem_commit_reserve_flags, win_mem_decommit_flag, win_mem_release_flag,
+    win_sio_af_unix_getpeerpid,
+}
+import stage1.lld_win_iat.{
+    append_coff_archive_magic, build_coff_short_import_member_bytes, collect_win32_def_exports,
+    emit_win32_core_dllimport_llvm_ir, is_allowed_win32_iat_dll, parse_win32_def_summary,
+    verify_coff_short_import_member_bytes, verify_win32_llvm_ir_zero_crt,
+    win32_iat_dll_violation_reason,
+}
+
+fn verify_win32_def_and_dll_policy() -> bool {
+    if !is_allowed_win32_iat_dll("kernel32.dll") ||
+    !is_allowed_win32_iat_dll("KERNEL32.DLL") ||
+    !is_allowed_win32_iat_dll("api-ms-win-core-synch-l1-2-0.dll") ||
+    !is_allowed_win32_iat_dll("ws2_32.dll") ||
+    !is_allowed_win32_iat_dll("bcrypt.dll") {
+        return false
+    }
+
+    // Undocumented ntdll.dll and C runtimes must be deterministically rejected (`E0927`).
+    if !starts_with(win32_iat_dll_violation_reason("ntdll.dll"), "E0927:") {
+        return false
+    }
+    if !starts_with(win32_iat_dll_violation_reason("ucrtbase.dll"), "E0927:") {
+        return false
+    }
+    if !starts_with(win32_iat_dll_violation_reason("vcruntime140.dll"), "E0927:") {
+        return false
+    }
+    if !starts_with(win32_iat_dll_violation_reason("msvcrt.dll"), "E0927:") {
+        return false
+    }
+    if !starts_with(win32_iat_dll_violation_reason("user32.dll"), "E0927:") {
+        return false
+    }
+
+    let kernel32_def = "; comment header\nLIBRARY KERNEL32.DLL\nEXPORTS\n    VirtualAlloc ; page alloc\n    QueryPerformanceCounter\n    MoveFileExW\n    AddVectoredExceptionHandler\n"
+    let summary = parse_win32_def_summary(kernel32_def)
+    if summary.dll_name != "kernel32.dll" ||
+    summary.export_count != 4 ||
+    summary.first_symbol != "VirtualAlloc" ||
+    summary.last_symbol != "AddVectoredExceptionHandler" ||
+    byte_len(summary.policy_error) != 0 {
+        return false
+    }
+
+    let exports = collect_win32_def_exports(kernel32_def)
+    let count = exports.len()
+    let second = exports.index_get(1)
+    exports.destroy()
+    if count != 4 || second != "QueryPerformanceCounter" {
+        return false
+    }
+
+    let bad_ntdll_def = "LIBRARY ntdll.dll\nEXPORTS\n    NtWaitForSingleObject\n"
+    let bad_summary = parse_win32_def_summary(bad_ntdll_def)
+    if !starts_with(bad_summary.policy_error, "E0927:") {
+        return false
+    }
+    return true
+}
+
+fn verify_llvm_ir_and_coff_short_import() -> bool {
+    let ir = emit_win32_core_dllimport_llvm_ir()
+    if !verify_win32_llvm_ir_zero_crt(ir) {
+        return false
+    }
+
+    let archive_hdr = Vec[u8].new()
+    append_coff_archive_magic(archive_hdr)
+    let hdr_len = archive_hdr.len()
+    let b0 = archive_hdr.index_get(0)
+    let b7 = archive_hdr.index_get(7)
+    archive_hdr.destroy()
+    if hdr_len != 8 || b0 != (33 as u8) || b7 != (10 as u8) {
+        return false
+    }
+
+    let member = build_coff_short_import_member_bytes(
+        "WaitOnAddress",
+        "api-ms-win-core-synch-l1-2-0.dll",
+    )
+    let ok = verify_coff_short_import_member_bytes(member, 13, 32)
+    member.destroy()
+    return ok
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_win64_coro_and_tib_invariants() -> bool {
+    if win64_coro_ctx_size_bytes() != (272 as usize) {
+        return false
+    }
+    let dealloc = 0x100000 as usize
+    let limit = 0x101000 as usize
+    let top = 0x110008 as usize
+    let ctx = init_win64_coro_context(
+        dealloc,
+        limit,
+        top,
+        0x401000 as u64,
+        0x99 as u64,
+        0x402000 as u64,
+    )
+    // aligned_top == 0x110000; initial rsp == 0x110000 - 40 == 0x10ffd8 (after retq pops 8B, rsp == 0x10ffe0, 16B aligned + 32B shadow space).
+    if ctx.tib_stack_base != (0x110000 as u64) ||
+    ctx.tib_stack_limit != (limit as u64) ||
+    ctx.tib_dealloc_stack != (dealloc as u64) {
+        return false
+    }
+    if ctx.rsp != (0x10ffd8 as u64) || ((ctx.rsp + (8 as u64)) % (16 as u64)) != (0 as u64) {
+        return false
+    }
+    if !verify_win64_tib_bounds(
+        ctx.tib_dealloc_stack as usize,
+        ctx.tib_stack_limit as usize,
+        ctx.tib_stack_base as usize,
+        ctx.rsp as usize,
+    ) {
+        return false
+    }
+    // Guard-page violation: rsp below StackLimit or StackLimit below DeallocationStack must fail.
+    if verify_win64_tib_bounds(dealloc, limit, 0x110000 as usize, 0x100ff8 as usize) {
+        return false
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_qpc_af_unix_and_veh_contracts() -> bool {
+    // 10 MHz Windows QPC: 25,000,003 ticks == 2,500,000,300 ns (exact, zero overflow).
+    if qpc_ticks_to_ns(25000003, 10000000) != (2500000300 as u64) {
+        return false
+    }
+    if qpc_ticks_to_ns(20000000000, 20000000001) != (999999999 as u64) {
+        return false
+    }
+    // Large uptime (~100 days at 10 MHz = 86,400,000,000,005 ticks) must not overflow u64.
+    let hundred_days_ticks: i64 = 86400000000005
+    if qpc_ticks_to_ns(hundred_days_ticks, 10000000) != (8640000000000500 as u64) {
+        return false
+    }
+    if qpc_ticks_to_ns(-5, 10000000) != (0 as u64) || qpc_ticks_to_ns(100, 0) != (0 as u64) {
+        return false
+    }
+
+    if win_mem_commit_reserve_flags() != (0x3000 as u32) ||
+    win_mem_decommit_flag() != (0x4000 as u32) ||
+    win_mem_release_flag() != (0x8000 as u32) ||
+    win_atomic_replace_flags() != (0x09 as u32) ||
+    win_af_unix_domain() != (1 as i32) ||
+    win_sio_af_unix_getpeerpid() != ((0x58000100 as i64) as u32) ||
+    win_bcrypt_system_preferred_rng_flag() != (2 as u32) {
+        return false
+    }
+
+    if !verify_win_af_unix_peer_pid(4242 as u32, 4242 as u32, 0 as i32) {
+        return false
+    }
+    if verify_win_af_unix_peer_pid(4242 as u32, 9999 as u32, 0 as i32) ||
+    verify_win_af_unix_peer_pid(0 as u32, 0 as u32, 0 as i32) ||
+    verify_win_af_unix_peer_pid(4242 as u32, 4242 as u32, -1 as i32) {
+        return false
+    }
+
+    // Fatal SEH/VEH codes (ACCESS_VIOLATION 0xC0000005, STACK_OVERFLOW 0xC00000FD) vs benign debug notification.
+    let av = (0xC0000005 as i64) as u32
+    let stack_ovf = (0xC00000FD as i64) as u32
+    let print_dbg = (0x40010006 as i64) as u32
+    if !classify_veh_fatal_exception(av) ||
+    !classify_veh_fatal_exception(stack_ovf) ||
+    classify_veh_fatal_exception(print_dbg) {
+        return false
+    }
+    if eval_veh_crash_disposition(av, true) != (0 as i32) {
+        return false
+    }
+    return true
+}
+
+@test("win32 pure-text def parser and ntdll/ucrt blocker E0927")
+fn test_win32_pure_text_def_parser_and_ntdll_ucrt_blocker_e0927() {
+    assert_msg(verify_win32_def_and_dll_policy(), "win32 def parser or E0927 blocker failed")
+}
+
+@test("llvm 23 dllimport ir emission and coff short-import synthesis")
+fn test_llvm_23_dllimport_ir_emission_and_coff_short_import_synthesis() {
+    assert_msg(
+        verify_llvm_ir_and_coff_short_import(),
+        "llvm dllimport IR or COFF IMPORT_OBJECT_HEADER synthesis failed",
+    )
+}
+
+@test("win64 coro context shadow space and tib stack bounds")
+fn test_win64_coro_context_shadow_space_and_tib_stack_bounds() {
+    assert_msg(
+        verify_win64_coro_and_tib_invariants(),
+        "win64 coroutine context or TIB stack-bound invariants failed",
+    )
+}
+
+@test("win32 qpc overflow-safe ns, af_unix peer pid, and veh fatal classification")
+fn test_win32_qpc_overflow_safe_ns_af_unix_peer_pid_and_veh_fatal_classification() {
+    assert_msg(
+        verify_qpc_af_unix_and_veh_contracts(),
+        "win32 QPC, AF_UNIX peer PID, or VEH crash classification failed",
+    )
+}

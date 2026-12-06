@@ -1,0 +1,549 @@
+//! Pure offline semantic explainer for `why_retained` and `why_not_quiescent`
+//! consuming KOV-386 shared contracts (KOV-394).
+//!
+//! Safety & attribution invariants (Doc 01, Doc 02 §5, Doc 10):
+//! - Diagnostic-only output (`is_reclamation_license = false`): never executes `free`,
+//!   `close`, `cancel`, or relaxes runtime quiescence checks.
+//! - Separates `requested_bytes`, `committed_bytes`, `live_estimate_bytes`, and `os_rss_bytes`;
+//!   never packages a region ledger as a complete heap object graph (`is_complete_heap_graph = false`).
+//! - Deduplicates shared buffers and diamond retention paths into `exclusive_bytes` vs
+//!   `shared_bytes` so multi-owner paths never inflate total retained bytes.
+//! - Separates business finish, cancel request, external I/O finalization, cleanup completion,
+//!   and final quiescence: `io_final` never substitutes for `cleanup_complete`, `cancel_requested`
+//!   never implies I/O has stopped, and unobserved release never implies permanent leak.
+
+package stage1.diagnostics.resource_explain
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.scan.{byte_len}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
+    EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    encode_result_envelope_json, result_status_name, runtime_result_schema_v1,
+}
+
+pub const RESOURCE_EXPLAIN_RULE_VERSION: i64 = 1
+
+pub enum HolderKind {
+    ActiveTask,
+    QueueBacklog,
+    InFlightIo,
+    CallbackHandle,
+    BoundedCache,
+    PinnedCodeEpoch,
+    UnwiredManager,
+    OpaqueFfi,
+    UnknownAlias,
+}
+
+pub fn holder_kind_name(k: HolderKind) -> String {
+    return match k {
+        HolderKind.ActiveTask => "active_task",
+        HolderKind.QueueBacklog => "queue_backlog",
+        HolderKind.InFlightIo => "in_flight_io",
+        HolderKind.CallbackHandle => "callback_handle",
+        HolderKind.BoundedCache => "bounded_cache",
+        HolderKind.PinnedCodeEpoch => "pinned_code_epoch",
+        HolderKind.UnwiredManager => "unwired_manager",
+        HolderKind.OpaqueFfi => "opaque_ffi",
+        HolderKind.UnknownAlias => "unknown_alias",
+    }
+}
+
+pub struct MemoryLedgerSnapshot {
+    pub region: EntityRef,
+    pub requested_bytes: i64,
+    pub committed_bytes: i64,
+    pub live_estimate_bytes: i64,
+    pub os_rss_bytes: i64,
+    pub observed_at_ns: i64,
+}
+
+pub struct RetentionEdgeFact {
+    pub fact_id: String,
+    pub region: EntityRef,
+    pub holder: EntityRef,
+    pub holder_kind: HolderKind,
+    pub retained_object: EntityRef,
+    pub object_bytes: i64,
+    pub observed_at_ns: i64,
+    pub release_condition: String,
+}
+
+pub struct ResourceExplainLimits {
+    pub max_nodes: i64,
+    pub max_edges: i64,
+    pub max_depth: i64,
+    pub max_rule_steps: i64,
+}
+
+impl ResourceExplainLimits {
+    pub fn default_v1() -> ResourceExplainLimits {
+        return ResourceExplainLimits {
+            max_nodes: 256,
+            max_edges: 512,
+            max_depth: 16,
+            max_rule_steps: 4096,
+        }
+    }
+}
+
+pub struct WhyRetainedReport {
+    pub status: ResultStatus,
+    pub reason: String,
+    pub rule_version: i64,
+    pub region: EntityRef,
+    pub requested_bytes: i64,
+    pub committed_bytes: i64,
+    pub live_estimate_bytes: i64,
+    pub os_rss_bytes: i64,
+    pub exclusive_attributed_bytes: i64,
+    pub shared_attributed_bytes: i64,
+    pub unique_retained_total_bytes: i64,
+    pub unattributed_lower_bound_bytes: i64,
+    pub duplicate_edges_skipped: i64,
+    pub stale_generation_rejected: i64,
+    pub cache_normal_growth_bytes: i64,
+    pub is_confirmed_leak: bool,
+    pub is_complete_heap_graph: bool,
+    pub is_reclamation_license: bool,
+    pub fact_ids: Vec[String],
+    pub gaps: Vec[String],
+    pub envelope_json: String,
+}
+
+impl WhyRetainedReport {
+    pub fn destroy(self) -> void {
+        let WhyRetainedReport { fact_ids, gaps, .. } = move self
+        fact_ids.destroy()
+        gaps.destroy()
+    }
+}
+
+pub fn explain_why_retained(
+    build_id: String,
+    code_epoch: String,
+    ledger: MemoryLedgerSnapshot,
+    edges: Vec[RetentionEdgeFact],
+    missing_mappings: Vec[String],
+    limits: ResourceExplainLimits,
+) -> WhyRetainedReport {
+    let fact_ids = Vec[String].create()
+    let gaps = Vec[String].create()
+    let mut mi = 0
+    while mi < missing_mappings.len() {
+        gaps.push(missing_mappings.index_get(mi))
+        mi += 1
+    }
+
+    let seen_objects = Vec[EntityRef].create()
+    let seen_obj_bytes = Vec[i64].create()
+    let seen_obj_holders = Vec[i64].create()
+    let seen_pair_keys = Vec[String].create()
+
+    let mut steps: i64 = 1
+    let mut dup_edges: i64 = 0
+    let mut stale_rejected: i64 = 0
+    let mut cache_bytes: i64 = 0
+
+    let mut ei = 0
+    while ei < edges.len() {
+        steps += 1
+        if steps > limits.max_rule_steps || ei >= limits.max_edges {
+            gaps.push("retention_rule_budget_truncated")
+            break
+        }
+        let e = edges.index_get(ei)
+        // Reject stale generation relative to target region
+        if e.region.same_slot(ledger.region) && !e.region.matches_exact(ledger.region) {
+            stale_rejected += 1
+            gaps.push(f"stale_region_generation_ignored:{e.fact_id}")
+            ei += 1
+            continue
+        }
+        if !e.region.matches_exact(ledger.region) {
+            ei += 1
+            continue
+        }
+
+        let hk = holder_kind_name(e.holder_kind)
+        if hk == "unwired_manager" || hk == "opaque_ffi" || hk == "unknown_alias" {
+            gaps.push(f"opaque_or_unwired_holder:{hk}:{e.fact_id}")
+        }
+
+        // Deduplicate identical (holder, retained_object) paths so cycles/diamonds never double-count
+        let pair_key = f"{e.holder.local_id}:{e.holder.generation}->{e.retained_object.local_id}:{e.retained_object.generation}"
+        let mut is_dup_pair = false
+        let mut pi = 0
+        while pi < seen_pair_keys.len() {
+            if seen_pair_keys.index_get(pi) == pair_key {
+                is_dup_pair = true
+                break
+            }
+            pi += 1
+        }
+        if is_dup_pair {
+            dup_edges += 1
+            ei += 1
+            continue
+        }
+        seen_pair_keys.push(pair_key)
+        fact_ids.push(e.fact_id)
+
+        // Track per-unique-object holder count for exclusive vs shared byte attribution
+        let mut obj_idx: i64 = -1
+        let mut oi = 0
+        while oi < seen_objects.len() {
+            if seen_objects.index_get(oi).matches_exact(e.retained_object) {
+                obj_idx = oi
+                break
+            }
+            oi += 1
+        }
+        if obj_idx >= 0 {
+            let prev_cnt = seen_obj_holders.index_get(obj_idx)
+            let mut sh = seen_obj_holders
+            sh.index_set(obj_idx, prev_cnt + 1)
+        } else {
+            seen_objects.push(e.retained_object)
+            seen_obj_bytes.push(e.object_bytes)
+            seen_obj_holders.push(1)
+            if hk == "bounded_cache" {
+                cache_bytes += e.object_bytes
+            }
+        }
+        ei += 1
+    }
+
+    let mut exclusive_bytes: i64 = 0
+    let mut shared_bytes: i64 = 0
+    let mut oi = 0
+    while oi < seen_objects.len() {
+        let b = seen_obj_bytes.index_get(oi)
+        let cnt = seen_obj_holders.index_get(oi)
+        if cnt <= 1 {
+            exclusive_bytes += b
+        } else {
+            shared_bytes += b
+        }
+        oi += 1
+    }
+    let unique_total = exclusive_bytes + shared_bytes
+    let unattributed = if ledger.live_estimate_bytes > unique_total {
+        ledger.live_estimate_bytes - unique_total
+    } else {
+        0
+    }
+    if unattributed > 0 {
+        gaps.push("region_ledger_unattributed_bytes_not_full_heap_graph")
+    }
+
+    seen_objects.destroy()
+    seen_obj_bytes.destroy()
+    seen_obj_holders.destroy()
+    seen_pair_keys.destroy()
+
+    let status = if gaps.len() > 0 { ResultStatus.Partial } else { ResultStatus.Ok }
+    let reason = if gaps.len() > 0 { "partial_retention_visibility" } else { "ok" }
+
+    let shards = Vec[ShardSampleMeta].create()
+    let env_missing = Vec[String].create()
+    let mut gi = 0
+    while gi < gaps.len() {
+        env_missing.push(gaps.index_get(gi))
+        gi += 1
+    }
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+    queries.push("why_not_quiescent")
+
+    let mut sb = JsonBuilder.create()
+    sb.begin_object()
+    sb.field_i64("exclusive_bytes", exclusive_bytes)
+    sb.field_i64("shared_bytes", shared_bytes)
+    sb.field_i64("unique_retained_total_bytes", unique_total)
+    sb.field_bool("is_confirmed_leak", false)
+    sb.field_bool("is_complete_heap_graph", false)
+    sb.field_bool("is_reclamation_license", false)
+    sb.end_object()
+    let summary_json = sb.finish()
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: if reason == "ok" { "" } else { reason },
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: ledger.region,
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: ledger.observed_at_ns,
+        window_end_ns: ledger.observed_at_ns,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: env_missing,
+            dropped_ranges: dropped,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: steps,
+            copied_bytes: fact_ids.len() * 64,
+            charged_attempts: 1,
+        },
+    }
+    let env_json = encode_result_envelope_json(env)
+    env.destroy()
+
+    return WhyRetainedReport {
+        status: status,
+        reason: reason,
+        rule_version: RESOURCE_EXPLAIN_RULE_VERSION,
+        region: ledger.region,
+        requested_bytes: ledger.requested_bytes,
+        committed_bytes: ledger.committed_bytes,
+        live_estimate_bytes: ledger.live_estimate_bytes,
+        os_rss_bytes: ledger.os_rss_bytes,
+        exclusive_attributed_bytes: exclusive_bytes,
+        shared_attributed_bytes: shared_bytes,
+        unique_retained_total_bytes: unique_total,
+        unattributed_lower_bound_bytes: unattributed,
+        duplicate_edges_skipped: dup_edges,
+        stale_generation_rejected: stale_rejected,
+        cache_normal_growth_bytes: cache_bytes,
+        is_confirmed_leak: false,
+        is_complete_heap_graph: false,
+        is_reclamation_license: false,
+        fact_ids: fact_ids,
+        gaps: gaps,
+        envelope_json: env_json,
+    }
+}
+
+// Quiescence obligation model (Doc 02 §5 & Doc 10):
+// Separates business completion, cancel request, external I/O finalization, cleanup completion,
+// callback drain, and old-epoch pin.
+pub struct ScopeQuiescenceFacts {
+    pub scope: EntityRef,
+    pub observed_at_ns: i64,
+    pub active_child_tasks: i64,
+    pub business_response_finished: bool,
+    pub cancel_requested: bool,
+    pub in_flight_io_ops: i64,
+    pub io_final_observed: bool,
+    pub io_completion_missing_gap: bool,
+    pub duplicate_callback_count: i64,
+    pub pending_callbacks: i64,
+    pub cleanup_completed: bool,
+    pub pinned_old_epoch_frames: i64,
+    pub active_borrows_or_leases: i64,
+    pub supporting_fact_ids: Vec[String],
+}
+
+impl ScopeQuiescenceFacts {
+    pub fn destroy(self) -> void {
+        self.supporting_fact_ids.destroy()
+    }
+}
+
+pub struct QuiescenceBlocker {
+    pub code: String,
+    pub required_evidence_to_clear: String,
+}
+
+pub struct WhyNotQuiescentReport {
+    pub status: ResultStatus,
+    pub scope: EntityRef,
+    pub diagnostic_quiescent: bool,
+    pub is_reclamation_license: bool,
+    pub duplicate_callbacks_ignored: i64,
+    pub blockers: Vec[QuiescenceBlocker],
+    pub gaps: Vec[String],
+    pub envelope_json: String,
+}
+
+impl WhyNotQuiescentReport {
+    pub fn destroy(self) -> void {
+        let WhyNotQuiescentReport { blockers, gaps, .. } = move self
+        blockers.destroy()
+        gaps.destroy()
+    }
+}
+
+pub fn explain_why_not_quiescent(
+    build_id: String,
+    code_epoch: String,
+    expected_scope: EntityRef,
+    facts: ScopeQuiescenceFacts,
+) -> WhyNotQuiescentReport {
+    let blockers = Vec[QuiescenceBlocker].create()
+    let gaps = Vec[String].create()
+
+    // Reject stale scope generation!
+    if !expected_scope.matches_exact(facts.scope) {
+        let status = if expected_scope.process_incarnation != facts.scope.process_incarnation {
+            ResultStatus.Expired
+        } else {
+            ResultStatus.Stale
+        }
+        gaps.push("scope_identity_or_generation_mismatch")
+        return finish_quiescence_report(
+            build_id,
+            code_epoch,
+            expected_scope,
+            status,
+            false,
+            0,
+            blockers,
+            gaps,
+        )
+    }
+
+    if !facts.business_response_finished || facts.active_child_tasks > 0 {
+        blockers.push(QuiescenceBlocker {
+            code: "active_business_or_child_tasks",
+            required_evidence_to_clear: "all_child_tasks_exited_and_business_body_returned",
+        })
+    }
+
+    // Critical safety rule: `cancel_requested` NEVER implies external I/O has stopped!
+    if facts.in_flight_io_ops > 0 || !facts.io_final_observed {
+        blockers.push(QuiescenceBlocker {
+            code: if facts.cancel_requested {
+                "cancel_requested_but_external_io_not_final"
+            } else {
+                "external_io_operation_in_flight"
+            },
+            required_evidence_to_clear: "io_external_access_ended_final_receipt",
+        })
+    }
+
+    if facts.io_completion_missing_gap {
+        gaps.push("missing_io_completion_telemetry_gap")
+        blockers.push(QuiescenceBlocker {
+            code: "io_final_unconfirmed_due_to_telemetry_gap",
+            required_evidence_to_clear: "verified_io_cancel_complete_or_orphan_drain",
+        })
+    }
+
+    if facts.pending_callbacks > 0 {
+        blockers.push(QuiescenceBlocker {
+            code: "pending_external_callbacks",
+            required_evidence_to_clear: "callback_handle_quiescent",
+        })
+    }
+
+    // Critical safety rule: `io_final` NEVER replaces `cleanup_completed`!
+    if !facts.cleanup_completed {
+        blockers.push(QuiescenceBlocker {
+            code: "cleanup_obligation_incomplete",
+            required_evidence_to_clear: "cleanup_cursor_completed",
+        })
+    }
+
+    if facts.pinned_old_epoch_frames > 0 {
+        blockers.push(QuiescenceBlocker {
+            code: "old_code_epoch_frames_pinned",
+            required_evidence_to_clear: "old_epoch_activations_drained",
+        })
+    }
+
+    if facts.active_borrows_or_leases > 0 {
+        blockers.push(QuiescenceBlocker {
+            code: "active_frozen_lease_or_parent_borrow",
+            required_evidence_to_clear: "all_borrows_and_leases_released",
+        })
+    }
+
+    let diag_quiescent = blockers.len() == 0 && gaps.len() == 0
+    let status = if gaps.len() > 0 { ResultStatus.Partial } else { ResultStatus.Ok }
+
+    return finish_quiescence_report(
+        build_id,
+        code_epoch,
+        expected_scope,
+        status,
+        diag_quiescent,
+        facts.duplicate_callback_count,
+        blockers,
+        gaps,
+    )
+}
+
+fn finish_quiescence_report(
+    build_id: String,
+    code_epoch: String,
+    scope: EntityRef,
+    status: ResultStatus,
+    diag_quiescent: bool,
+    dup_cbs: i64,
+    blockers: Vec[QuiescenceBlocker],
+    gaps: Vec[String],
+) -> WhyNotQuiescentReport {
+    let shards = Vec[ShardSampleMeta].create()
+    let env_missing = Vec[String].create()
+    let mut gi = 0
+    while gi < gaps.len() {
+        env_missing.push(gaps.index_get(gi))
+        gi += 1
+    }
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+    queries.push("why_retained")
+
+    let mut sb = JsonBuilder.create()
+    sb.begin_object()
+    sb.field_bool("diagnostic_quiescent", diag_quiescent)
+    sb.field_i64("blocker_count", blockers.len())
+    sb.field_bool("is_reclamation_license", false)
+    sb.end_object()
+    let summary_json = sb.finish()
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: if result_status_name(status) == "ok" { "" } else { "quiescence_gap_or_stale" },
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: scope,
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: env_missing,
+            dropped_ranges: dropped,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: 4 + blockers.len(),
+            copied_bytes: blockers.len() * 64,
+            charged_attempts: 1,
+        },
+    }
+    let env_json = encode_result_envelope_json(env)
+    env.destroy()
+
+    return WhyNotQuiescentReport {
+        status: status,
+        scope: scope,
+        diagnostic_quiescent: diag_quiescent,
+        is_reclamation_license: false,
+        duplicate_callbacks_ignored: dup_cbs,
+        blockers: blockers,
+        gaps: gaps,
+        envelope_json: env_json,
+    }
+}

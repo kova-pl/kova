@@ -1,0 +1,379 @@
+//! Single-writer unified CLI & MCP read-only observability router and extension registry (KOV-396).
+//!
+//! Guarantees:
+//!   1. CLI and MCP share identical admission, cumulative budget metering, and query implementations,
+//!      emitting identical semantic `RuntimeResultEnvelope` JSON for the same snapshot.
+//!   2. Downstream `KOV-397` (watch-next), `KOV-399` (auto incident window), and `KOV-400` (playbooks)
+//!      plug in through typed extension descriptors without concurrent edits to shared entry code.
+
+package stage1.diagnostics.obs_readonly_router
+
+import std.collections.{Vec}
+
+import rt.sys.mod.{HostOsKind, PeerCredResult}
+import stage1.diagnostics.causal_view.{
+    CausalEventInput, CausalViewLimits, PhaseIntervalInput, build_causal_view_and_phases,
+}
+import stage1.diagnostics.live_provider_adapter.{
+    LiveProviderBundle, adapt_live_snapshot_model, adapt_memory_ledger_snapshot,
+    adapt_retention_edges, adapt_scope_quiescence_facts, build_live_provider_capability_receipt,
+    check_live_peer_admission,
+}
+import stage1.diagnostics.live_read_model.{
+    ReadModelLimits, explain_why_waiting, paginate_snapshot_entities,
+}
+import stage1.diagnostics.resource_explain.{
+    ResourceExplainLimits, explain_why_not_quiescent, explain_why_retained,
+}
+import stage1.obs_runtime_contract.{
+    BoundQueryCursor, CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary,
+    DroppedRange, EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    encode_capability_receipt_json, encode_result_envelope_json, result_status_name,
+    runtime_result_schema_v1,
+}
+
+pub enum ObsEntrySurface {
+    Cli,
+    Mcp,
+}
+
+pub enum ReadonlyQueryKind {
+    DiscoveryManifest,
+    SnapshotPage,
+    WhyWaiting,
+    WhyRetained,
+    WhyNotQuiescent,
+    CausalView,
+    UnsupportedQuery,
+}
+
+pub struct ExtensionPluginDescriptor {
+    pub plugin_id: String,
+    pub owner_issue: String,
+    pub enabled: bool,
+    pub summary: String,
+}
+
+pub struct ReadonlyQueryRequest {
+    pub surface: ObsEntrySurface,
+    pub query_kind: ReadonlyQueryKind,
+    pub req_incarnation: String,
+    pub req_build_id: String,
+    pub req_epoch_id: u64,
+    pub req_snapshot_id: String,
+    pub selector: String,
+    pub subject: EntityRef,
+    pub cursor: BoundQueryCursor,
+    pub page_start: i64,
+    pub page_limit: i64,
+    pub retry_attempt: i64,
+    pub max_retries: i64,
+    pub os_rss_bytes: i64,
+}
+
+pub struct ReadonlyRouteResult {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub next_cursor: BoundQueryCursor,
+    pub response_json: String,
+}
+
+fn make_error_envelope_json(
+    status: ResultStatus,
+    err_code: String,
+    req: ReadonlyQueryRequest,
+    code_epoch: String,
+) -> String {
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = Vec[String].create()
+    missing.push(err_code)
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+    queries.push("discovery")
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: err_code,
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: req.subject,
+        build_id: req.req_build_id,
+        code_epoch: code_epoch,
+        symbolization_available: false,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.ProcessLocal,
+        consistency: CaptureConsistency.BestEffort,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: err_code,
+        },
+        data_summary_json: "{\"items_returned\":0,\"query_failed\":true}",
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: 1,
+            copied_bytes: 0,
+            charged_attempts: 1,
+        },
+    }
+    let json = encode_result_envelope_json(env)
+    env.destroy()
+    return json
+}
+
+pub fn dispatch_readonly_obs_query(
+    bundle: LiveProviderBundle,
+    req: ReadonlyQueryRequest,
+    os: HostOsKind,
+    endpoint_enabled: bool,
+    posix_peer: PeerCredResult,
+    expected_uid: u32,
+    win_peer_pid: u32,
+    expected_win_pid: u32,
+    win_ioctl_rc: i32,
+    causal_events: Vec[CausalEventInput],
+    phase_intervals: Vec[PhaseIntervalInput],
+) -> ReadonlyRouteResult {
+    // 1. Bounded retry guard across both CLI and MCP surfaces.
+    if req.retry_attempt > req.max_retries {
+        return ReadonlyRouteResult {
+            status: ResultStatus.Denied,
+            error_code: "RETRY_BUDGET_EXCEEDED",
+            next_cursor: req.cursor,
+            response_json: make_error_envelope_json(
+                ResultStatus.Denied,
+                "RETRY_BUDGET_EXCEEDED",
+                req,
+                bundle.code_epoch,
+            ),
+        }
+    }
+
+    // 2. Unified local peer-credential admission (POSIX same-UID / Windows same-PID).
+    let peer_status = check_live_peer_admission(
+        os,
+        endpoint_enabled,
+        posix_peer,
+        expected_uid,
+        win_peer_pid,
+        expected_win_pid,
+        win_ioctl_rc,
+    )
+    if result_status_name(peer_status) != "ok" {
+        let code = if result_status_name(peer_status) == "denied" {
+            "PEER_CREDENTIAL_DENIED"
+        } else {
+            "UNSUPPORTED_TRANSPORT_OS"
+        }
+        return ReadonlyRouteResult {
+            status: peer_status,
+            error_code: code,
+            next_cursor: req.cursor,
+            response_json: make_error_envelope_json(peer_status, code, req, bundle.code_epoch),
+        }
+    }
+
+    // 3. Cumulative query work/byte budget gate before touching snapshot pages.
+    if req.cursor.remaining_units() <= 0 || req.cursor.remaining_bytes() <= 0 {
+        return ReadonlyRouteResult {
+            status: ResultStatus.Denied,
+            error_code: "QUERY_BUDGET_EXHAUSTED",
+            next_cursor: req.cursor,
+            response_json: make_error_envelope_json(
+                ResultStatus.Denied,
+                "QUERY_BUDGET_EXHAUSTED",
+                req,
+                bundle.code_epoch,
+            ),
+        }
+    }
+
+    // 4. Discovery manifest / capability receipt (surface-independent JSON).
+    match req.query_kind {
+        ReadonlyQueryKind.DiscoveryManifest => {
+            let receipt = build_live_provider_capability_receipt(bundle, false)
+            let json = encode_capability_receipt_json(receipt)
+            receipt.destroy()
+            return ReadonlyRouteResult {
+                status: ResultStatus.Ok,
+                error_code: "",
+                next_cursor: req.cursor,
+                response_json: json,
+            }
+        }
+        ReadonlyQueryKind.UnsupportedQuery => {
+            return ReadonlyRouteResult {
+                status: ResultStatus.Unsupported,
+                error_code: "UNSUPPORTED_QUERY_KIND",
+                next_cursor: req.cursor,
+                response_json: make_error_envelope_json(
+                    ResultStatus.Unsupported,
+                    "UNSUPPORTED_QUERY_KIND",
+                    req,
+                    bundle.code_epoch,
+                ),
+            }
+        }
+        _ => {}
+    }
+
+    // 5. Adapt live runtime state once; surface errors distinctly (`Partial` / `Unsupported` / `Unavailable` / `Expired` / `Stale`).
+    let adapted = adapt_live_snapshot_model(
+        bundle,
+        req.req_incarnation,
+        req.req_build_id,
+        req.req_epoch_id,
+    )
+    let model = adapted.model_opt ?? {
+        return ReadonlyRouteResult {
+            status: adapted.status,
+            error_code: adapted.error_code,
+            next_cursor: req.cursor,
+            response_json: make_error_envelope_json(
+                adapted.status,
+                adapted.error_code,
+                req,
+                bundle.code_epoch,
+            ),
+        }
+    }
+
+    return match req.query_kind {
+        ReadonlyQueryKind.SnapshotPage => {
+            let page = paginate_snapshot_entities(
+                model,
+                req.cursor,
+                req.req_incarnation,
+                req.req_build_id,
+                req.req_snapshot_id,
+                req.selector,
+                req.subject,
+                req.cursor.initial_budget_units,
+                req.cursor.initial_budget_bytes,
+                req.page_start,
+                req.page_limit,
+                ReadModelLimits.default_v1(),
+            )
+            let st = page.status
+            let reason = page.reason
+            let next_cur = page.next_cursor
+            let env_json = page.envelope_json
+            page.destroy()
+            model.destroy()
+            ReadonlyRouteResult {
+                status: st,
+                error_code: reason,
+                next_cursor: next_cur,
+                response_json: env_json,
+            }
+        }
+        ReadonlyQueryKind.WhyWaiting => {
+            let rep = explain_why_waiting(
+                model,
+                req.req_build_id,
+                bundle.code_epoch,
+                req.subject,
+                ReadModelLimits.default_v1(),
+            )
+            let st = if result_status_name(adapted.status) == "partial" &&
+            result_status_name(rep.status) == "ok" {
+                ResultStatus.Partial
+            } else {
+                rep.status
+            }
+            let reason = rep.reject_or_gap_code
+            let env_json = rep.envelope_json
+            rep.destroy()
+            model.destroy()
+            ReadonlyRouteResult {
+                status: st,
+                error_code: reason,
+                next_cursor: req.cursor,
+                response_json: env_json,
+            }
+        }
+        ReadonlyQueryKind.WhyRetained => {
+            let mem_snap = adapt_memory_ledger_snapshot(bundle, req.os_rss_bytes)
+            let edges = adapt_retention_edges(bundle)
+            let gaps = Vec[String].create()
+            if bundle.header.memory_lease_v051_wired == (0 as u8) {
+                gaps.push("kov_407_memory_lease_slice_unavailable")
+            }
+            let rep = explain_why_retained(
+                bundle.build_id,
+                bundle.code_epoch,
+                mem_snap,
+                edges,
+                gaps,
+                ResourceExplainLimits.default_v1(),
+            )
+            let st = rep.status
+            let reason = rep.reason
+            let env_json = rep.envelope_json
+            rep.destroy()
+            edges.destroy()
+            gaps.destroy()
+            model.destroy()
+            ReadonlyRouteResult {
+                status: st,
+                error_code: reason,
+                next_cursor: req.cursor,
+                response_json: env_json,
+            }
+        }
+        ReadonlyQueryKind.WhyNotQuiescent => {
+            let facts = adapt_scope_quiescence_facts(bundle)
+            let rep = explain_why_not_quiescent(
+                bundle.build_id,
+                bundle.code_epoch,
+                req.subject,
+                facts,
+            )
+            let st = rep.status
+            let env_json = rep.envelope_json
+            rep.destroy()
+            facts.destroy()
+            model.destroy()
+            ReadonlyRouteResult {
+                status: st,
+                error_code: "",
+                next_cursor: req.cursor,
+                response_json: env_json,
+            }
+        }
+        ReadonlyQueryKind.CausalView => {
+            let rep = build_causal_view_and_phases(
+                req.subject,
+                bundle.build_id,
+                bundle.code_epoch,
+                causal_events,
+                phase_intervals,
+                None,
+                model.dropped_events,
+                CausalViewLimits.default_v1(),
+            )
+            let st = rep.status
+            let reason = rep.reason
+            let env_json = rep.envelope_json
+            rep.destroy()
+            model.destroy()
+            ReadonlyRouteResult {
+                status: st,
+                error_code: reason,
+                next_cursor: req.cursor,
+                response_json: env_json,
+            }
+        }
+        _ => {
+            model.destroy()
+            ReadonlyRouteResult {
+                status: ResultStatus.Unsupported,
+                error_code: "UNSUPPORTED_QUERY_KIND",
+                next_cursor: req.cursor,
+                response_json: "",
+            }
+        }
+    }
+}
