@@ -68,6 +68,7 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/IPO/DeadArgumentElimination.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/Coroutines/CoroCleanup.h>
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
@@ -252,14 +253,12 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view targ
     if (!tm) error_out = "LLVM failed to create TargetMachine";
     return tm;
 }
-
 std::string find_first_existing(std::initializer_list<std::string> candidates) {
     for (const auto& c : candidates) {
         if (llvm::sys::fs::exists(c)) return c;
     }
     return {};
 }
-
 template<class Type, class Ptr, class Declare>
 void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_create", i64, {i64});
@@ -273,7 +272,6 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_destroy", void_type, {i64});
     declare("keel_abi_select_wait_inline_ex", i64, {ptr, i64, ptr, ptr});
 }
-
 // A full initialization makes each execution of the start independent of
 // previous iterations. Follow local addresses through GEPs, including calls
 // whose argument is explicitly known to capture neither address nor provenance.
@@ -333,12 +331,10 @@ bool mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& domina
     if (explicit_start || explicit_end)
         return explicit_start && explicit_end && dominance.dominates(explicit_start, explicit_end) &&
             llvm::all_of(accesses, [&](auto* access) { return dominance.dominates(explicit_start, access); });
-
     if (!start || !llvm::all_of(accesses, [&](auto* access) {
             return access == start || dominance.dominates(start, access);
         }))
         return false;
-
     auto* start_block = start->getParent();
     llvm::DenseMap<llvm::BasicBlock*, llvm::Instruction*> last_access;
     llvm::SmallVector<llvm::BasicBlock*, 8> live;
@@ -348,7 +344,6 @@ bool mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& domina
         if (inserted) live.push_back(block);
         else if (it->second != access && it->second->comesBefore(access)) it->second = access;
     }
-
     // Propagate need for the slot backwards from its actual accesses, stopping
     // at the initialization even on a backedge. A cleanup that reads by value
     // participates here just like any other access.
@@ -392,7 +387,6 @@ bool mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& domina
     }
     return true;
 }
-
 void reuse_aggregate_slots(llvm::Function& function, const llvm::DataLayout& layout,
                            llvm::SmallVectorImpl<llvm::AllocaInst*>& slots) {
     if (slots.size() < 2) return;
@@ -5271,6 +5265,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         }
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
+    // COFF resolves undefined references even in sections that /OPT:REF later discards.
+    if (!optimized && module->getTargetTriple().isOSBinFormatCOFF()) pipeline.addPass(llvm::GlobalDCEPass());
     const int64_t codegen_start = monotonic_now_ns();
     const auto mark_nounwind = [&] {
         for (auto& function : *module) function.addFnAttr(llvm::Attribute::NoUnwind);
