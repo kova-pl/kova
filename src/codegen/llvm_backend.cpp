@@ -9241,12 +9241,10 @@ public:
                 return {};
             }
             const auto model = final_path.string() + ".tmp.%%%%%%";
-            int fd = -1;
-            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, temp)) {
+            if (const auto result = llvm::sys::fs::createUniqueFile(model, temp)) {
                 error = "cannot create CGU temp file: " + result.message();
                 return {};
             }
-            llvm::sys::fs::closeFile(fd);
         } else if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
             error = "cannot create CGU scratch object: " + result.message();
             return {};
