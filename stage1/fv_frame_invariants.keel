@@ -1,0 +1,134 @@
+package keelc_stage1
+
+// FV-F4 (KOV-863): Entry snapshots (old), read/write frames, and object invariant lifecycle.
+// Pure Kovar module (zero C/C++ additions).
+
+import fv_semantics
+
+const FV_OLD_SCALAR_VALUE: i64 = 1
+const FV_OLD_REF_IDENTITY: i64 = 2
+const FV_OLD_HEAP_FIELD_AT_ENTRY: i64 = 3
+
+const FV_FRAME_OK: i64 = 0
+const FV_FRAME_OUT_OF_WRITE_SET: i64 = 1
+const FV_FRAME_ALIAS_HAZARD: i64 = 2
+const FV_FRAME_SHARED_HEAP_UNSUPPORTED: i64 = 3
+const FV_FRAME_ERROR_EXIT_LEAK: i64 = 4
+const FV_FRAME_INVALID_OLD_DEREF: i64 = 5
+
+const FV_OBJ_UNCONSTRUCTED: i64 = 0
+const FV_OBJ_CLOSED_VALID: i64 = 1
+const FV_OBJ_OPEN_MUTATING: i64 = 2
+const FV_OBJ_BROKEN: i64 = 3
+
+const FV_INV_MIGRATE_OK: i64 = 0
+const FV_INV_MIGRATE_VALIDATE_NOT_STATIC: i64 = 1
+
+struct FvOldExpr {
+    kind: i64
+    in_postcondition: bool
+    base_allocated_at_entry: bool
+    ref_reassigned_in_body: bool
+}
+
+struct FvFrameContract {
+    reads_mask: i64
+    writes_mask: i64
+    mutated_on_return_mask: i64
+    mutated_on_error_mask: i64
+    has_may_alias_conflict: bool
+    touches_shared_heap: bool
+}
+
+struct FvObjectLifecycle {
+    obj_id: i64
+    state: i64
+    invariant_established_at_ctor: bool
+    runtime_validated_fact_alive: bool
+}
+
+fn fv_check_old_expr(expr: FvOldExpr) -> i64 {
+    if !expr.in_postcondition {
+        return FV_FRAME_INVALID_OLD_DEREF
+    }
+    if expr.kind == FV_OLD_HEAP_FIELD_AT_ENTRY && !expr.base_allocated_at_entry {
+        return FV_FRAME_INVALID_OLD_DEREF
+    }
+    return FV_FRAME_OK
+}
+
+fn fv_old_field_selects_entry_target(expr: FvOldExpr) -> bool {
+    return expr.kind == FV_OLD_HEAP_FIELD_AT_ENTRY && expr.base_allocated_at_entry
+}
+
+fn fv_check_frame_contract(fc: FvFrameContract) -> i64 {
+    if fc.touches_shared_heap {
+        return FV_FRAME_SHARED_HEAP_UNSUPPORTED
+    }
+    if fc.has_may_alias_conflict {
+        return FV_FRAME_ALIAS_HAZARD
+    }
+    if (fc.mutated_on_return_mask & (~fc.writes_mask)) != 0 {
+        return FV_FRAME_OUT_OF_WRITE_SET
+    }
+    if (fc.mutated_on_error_mask & (~fc.writes_mask)) != 0 {
+        return FV_FRAME_ERROR_EXIT_LEAK
+    }
+    return FV_FRAME_OK
+}
+
+fn fv_obj_construct(obj_id: i64, predicate_proved: bool) -> FvObjectLifecycle {
+    if predicate_proved {
+        return FvObjectLifecycle {
+            obj_id: obj_id,
+            state: FV_OBJ_CLOSED_VALID,
+            invariant_established_at_ctor: true,
+            runtime_validated_fact_alive: false,
+        }
+    }
+    return FvObjectLifecycle {
+        obj_id: obj_id,
+        state: FV_OBJ_BROKEN,
+        invariant_established_at_ctor: false,
+        runtime_validated_fact_alive: false,
+    }
+}
+
+fn fv_obj_open_for_mutation(lc: FvObjectLifecycle) -> FvObjectLifecycle {
+    return FvObjectLifecycle {
+        obj_id: lc.obj_id,
+        state: FV_OBJ_OPEN_MUTATING,
+        invariant_established_at_ctor: lc.invariant_established_at_ctor,
+        runtime_validated_fact_alive: false,
+    }
+}
+
+fn fv_obj_close_after_mutation(lc: FvObjectLifecycle, predicate_reproved: bool) -> FvObjectLifecycle {
+    let next_state: i64 = if predicate_reproved { FV_OBJ_CLOSED_VALID } else { FV_OBJ_BROKEN }
+    return FvObjectLifecycle {
+        obj_id: lc.obj_id,
+        state: next_state,
+        invariant_established_at_ctor: lc.invariant_established_at_ctor,
+        runtime_validated_fact_alive: false,
+    }
+}
+
+fn fv_obj_record_runtime_validate(lc: FvObjectLifecycle, validate_succeeded: bool) -> FvObjectLifecycle {
+    return FvObjectLifecycle {
+        obj_id: lc.obj_id,
+        state: lc.state,
+        invariant_established_at_ctor: lc.invariant_established_at_ctor,
+        runtime_validated_fact_alive: validate_succeeded,
+    }
+}
+
+fn fv_obj_ready_for_external_boundary(lc: FvObjectLifecycle) -> bool {
+    return lc.state == FV_OBJ_CLOSED_VALID && lc.invariant_established_at_ctor
+}
+
+fn fv_check_invariant_annotation_migration(inv_kind: i64, used_as_static_object_inv: bool) -> i64 {
+    if used_as_static_object_inv && inv_kind == FV_INV_STRUCT_VALIDATE {
+        return FV_INV_MIGRATE_VALIDATE_NOT_STATIC
+    }
+    return FV_INV_MIGRATE_OK
+}
