@@ -9,8 +9,8 @@ import std.text.{starts_with, ends_with, contains, split_vec, trim, to_lower}
 import std.os.{run_process}
 import std.internal.rt.{keel_buf_free}
 
-extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
-extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 pub struct DriverDocItem {
     file: String, name: String, kind: String, owner: String, signature: String, doc: String, public: bool,
@@ -27,7 +27,7 @@ pub fn driver_doc_report_destroy(report: DriverDocReport) { let diagnostics = re
 fn driver_doc_item(cursor: JsonCursor) -> Result[DriverDocItem, JsonDecodeErr] {
     try cursor.expect_object_start()
     let mut item = DriverDocItem { file: "", name: "", kind: "", owner: "", signature: "", doc: "", public: false }
-    while true { let key = (try cursor.next_object_field()) orelse { break }
+    while true { let Some(key) = (try cursor.next_object_field()) else { break }
         if key == "file" { item.file = try cursor.read_string() }
         else if key == "name" { item.name = try cursor.read_string() }
         else if key == "kind" { item.kind = try cursor.read_string() }
@@ -68,7 +68,7 @@ fn driver_doc_item_less(a: DriverDocItem, b: DriverDocItem) -> bool {
 fn driver_doc_snapshot(snapshot: String, module: DriverDocModule) -> Result[String, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start()
     let mut found = false; let mut files_seen = false; let mut module_doc = ""
-    while true { let key = (try cursor.next_object_field()) orelse { break }
+    while true { let Some(key) = (try cursor.next_object_field()) else { break }
         if key == "symbols" {
             if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true; try cursor.expect_array_start()
             while try cursor.next_array_elem() { let item = try driver_doc_item(cursor)
@@ -79,7 +79,7 @@ fn driver_doc_snapshot(snapshot: String, module: DriverDocModule) -> Result[Stri
             try cursor.expect_array_start()
             while try cursor.next_array_elem() {
                 try cursor.expect_object_start(); let mut path = ""; let mut doc = ""
-                while true { let field = (try cursor.next_object_field()) orelse { break }
+                while true { let Some(field) = (try cursor.next_object_field()) else { break }
                     if field == "path" { path = try cursor.read_string() }
                     else if field == "module_doc" { doc = try cursor.read_string() }
                     else { try cursor.skip_value() }
@@ -140,17 +140,17 @@ fn driver_doc_scan(source: String, lines: Vec[DriverDocLine]) -> String {
             if c == 10 { line += 1; line_begin = p + 1 }; p += 1
         }
     }
-    return buf_as_str(mask) ++ ""
+    return buf_as_str(mask) + ""
 }
 
 pub fn driver_doc_from_snapshot(file: String, source: String, snapshot: String) -> Result[DriverDocModule, String] {
     let canonical = canonical_file(file)
     let mut module = DriverDocModule { file: if canonical == "" { file } else { canonical }, doc: "", items: Vec[DriverDocItem].new() }
-    module.doc = driver_doc_snapshot(snapshot, module) catch |_| { driver_doc_module_destroy(module); return Err("invalid documentation snapshot") }
+    module.doc = driver_doc_snapshot(snapshot, module) catch { driver_doc_module_destroy(module); return Err("invalid documentation snapshot") }
     let lines = Vec[DriverDocLine].new(); defer lines.destroy(); let _mask = driver_doc_scan(source, lines)
     if module.doc == "" { let mut i = 0
         while i < lines.len() { let line = lines.index_get(i); i += 1
-            if line.module { module.doc = module.doc ++ line.text ++ "\n" }
+            if line.module { module.doc = module.doc + line.text + "\n" }
         }
     }
     return Ok(module)
@@ -176,7 +176,7 @@ fn driver_doc_visible(item: DriverDocItem, items: Vec[DriverDocItem]) -> bool {
     let mut i = 0
     while i < items.len() { let owner = items.index_get(i); i += 1
         if owner.owner != "" || (owner.kind != "struct" && owner.kind != "enum" && owner.kind != "trait") { continue }
-        if owner.kind == "enum" && item.kind == "field" && starts_with(item.owner, owner.name ++ ".") {
+        if owner.kind == "enum" && item.kind == "field" && starts_with(item.owner, owner.name + ".") {
             return owner.public && item.public
         }
         if owner.name == target {
@@ -195,7 +195,7 @@ pub fn driver_doc_escape(text: String) -> String {
         else if c == 62 { buf_push_str(result, "&gt;") } else if c == 34 { buf_push_str(result, "&quot;") }
         else if c == 39 { buf_push_str(result, "&#39;") } else { buf_push_byte(result, c) }
     }
-    return buf_as_str(result) ++ ""
+    return buf_as_str(result) + ""
 }
 
 // Escape before applying the small, deliberately non-HTML Markdown subset.
@@ -206,29 +206,29 @@ fn driver_doc_inline(text: String) -> String {
         if ch == 96 { buf_push_str(output, if code { "</code>" } else { "<code>" }); code = !code }
         else { buf_push_byte(output, ch) }
     }
-    if code { buf_push_str(output, "</code>") }; return buf_as_str(output) ++ ""
+    if code { buf_push_str(output, "</code>") }; return buf_as_str(output) + ""
 }
 
 fn driver_doc_paragraph(lines: Vec[String]) -> String {
     if lines.is_empty() { return "" }
     let mut text = ""; let mut list = true; let mut i = 0
     while i < lines.len() { let line = lines.index_get(i); i += 1
-        if i > 1 { text = text ++ "\n" }; text = text ++ line
+        if i > 1 { text = text + "\n" }; text = text + line
         if !starts_with(trim(line), "- ") { list = false }
     }
     let heading = trim(text)
     for prefix in ["### ", "## ", "# "] {
         if starts_with(heading, prefix) {
             let tag = if prefix == "### " { "h4" } else { "h3" }
-            return "<" ++ tag ++ ">" ++ driver_doc_inline(str_slice(heading, str_len(prefix), str_len(heading))) ++ "</" ++ tag ++ ">\n"
+            return "<" + tag + ">" + driver_doc_inline(str_slice(heading, str_len(prefix), str_len(heading))) + "</" + tag + ">\n"
         }
     }
     let mut output = if list { "<ul>\n" } else { "<p>" }; i = 0
     while i < lines.len() { let line = lines.index_get(i); i += 1
-        if list { let item = trim(line); output = output ++ "<li>" ++ driver_doc_inline(str_slice(item, 2, str_len(item))) ++ "</li>\n" }
-        else { if i > 1 { output = output ++ "<br>\n" }; output = output ++ driver_doc_inline(line) }
+        if list { let item = trim(line); output = output + "<li>" + driver_doc_inline(str_slice(item, 2, str_len(item))) + "</li>\n" }
+        else { if i > 1 { output = output + "<br>\n" }; output = output + driver_doc_inline(line) }
     }
-    return output ++ (if list { "</ul>\n" } else { "</p>\n" })
+    return output + (if list { "</ul>\n" } else { "</p>\n" })
 }
 
 fn driver_doc_html(doc: String) -> String {
@@ -239,16 +239,16 @@ fn driver_doc_html(doc: String) -> String {
         let text = trim(line); let count = driver_doc_ticks(text)
         if ticks > 0 {
             if count == ticks && trim(str_slice(text, count, str_len(text))) == "" {
-                output = output ++ "</code></pre>\n"; ticks = 0
-            } else { if !first { output = output ++ "\n" }; first = false; output = output ++ driver_doc_escape(line) }
+                output = output + "</code></pre>\n"; ticks = 0
+            } else { if !first { output = output + "\n" }; first = false; output = output + driver_doc_escape(line) }
         } else if count >= 3 {
-            output = output ++ driver_doc_paragraph(paragraph) ++ "<pre class=\"doc-code\"><code>"
+            output = output + driver_doc_paragraph(paragraph) + "<pre class=\"doc-code\"><code>"
             paragraph.clear(); ticks = count; first = true
-        } else if text == "" { output = output ++ driver_doc_paragraph(paragraph); paragraph.clear() }
+        } else if text == "" { output = output + driver_doc_paragraph(paragraph); paragraph.clear() }
         else { paragraph.push(line) }
     }
-    if ticks > 0 { return output ++ "</code></pre>\n" }
-    return output ++ driver_doc_paragraph(paragraph)
+    if ticks > 0 { return output + "</code></pre>\n" }
+    return output + driver_doc_paragraph(paragraph)
 }
 
 // Encode the full module path to keep anchors unique even for equal stems.
@@ -258,17 +258,17 @@ fn driver_doc_module_anchor(file: String) -> String {
     while i < str_len(file) { let ch = str_at(file, i); i += 1
         buf_push_byte(output, str_at(hex, ch / 16)); buf_push_byte(output, str_at(hex, ch % 16))
     }
-    return buf_as_str(output) ++ ""
+    return buf_as_str(output) + ""
 }
 
 fn driver_doc_anchor(item: DriverDocItem) -> String {
-    let text = item.kind ++ "." ++ (if item.owner == "" { "" } else { item.owner ++ "." }) ++ item.name
+    let text = item.kind + "." + (if item.owner == "" { "" } else { item.owner + "." }) + item.name
     let output = buf_new(); defer { unsafe { keel_buf_free(output) } }; let mut i = 0
     while i < str_len(text) { let ch = str_at(text, i); i += 1
         if driver_doc_ident(ch) || ch == 46 || ch == 45 { buf_push_byte(output, ch) }
         else if ch == 32 { buf_push_byte(output, 45) }
     }
-    return buf_as_str(output) ++ ""
+    return buf_as_str(output) + ""
 }
 
 // The existing API returns one aggregate HTML document, so index URLs target
@@ -282,8 +282,8 @@ pub fn driver_doc_search_index(modules: Vec[DriverDocModule]) -> String {
     }
     entries.sort_by(|a: DriverDocItem, b: DriverDocItem| {
         if a.name != b.name { return driver_string_less(a.name, b.name) }
-        let left = driver_doc_module_anchor(a.file) ++ "-" ++ driver_doc_anchor(a)
-        let right = driver_doc_module_anchor(b.file) ++ "-" ++ driver_doc_anchor(b)
+        let left = driver_doc_module_anchor(a.file) + "-" + driver_doc_anchor(a)
+        let right = driver_doc_module_anchor(b.file) + "-" + driver_doc_anchor(b)
         if left != right { return driver_string_less(left, right) }
         return driver_doc_item_less(a, b)
     })
@@ -291,10 +291,10 @@ pub fn driver_doc_search_index(modules: Vec[DriverDocModule]) -> String {
     while i < entries.len() { let item = entries.index_get(i); i += 1
         json.begin_object(); json.field_str("name", item.name); json.field_str("kind", item.kind)
         json.field_str("module", path_stem(item.file))
-        json.field_str("url", "#" ++ driver_doc_module_anchor(item.file) ++ "-" ++ driver_doc_anchor(item))
+        json.field_str("url", "#" + driver_doc_module_anchor(item.file) + "-" + driver_doc_anchor(item))
         json.field_str("signature", item.signature); json.field_str("doc", item.doc); json.end_object()
     }
-    json.end_array(); return json.finish() ++ "\n"
+    json.end_array(); return json.finish() + "\n"
 }
 
 fn driver_doc_search_script(modules: Vec[DriverDocModule]) -> String {
@@ -303,7 +303,7 @@ fn driver_doc_search_script(modules: Vec[DriverDocModule]) -> String {
     while i < str_len(json) { let ch = str_at(json, i); i += 1
         if ch == 60 { buf_push_str(output, "\\u003c") } else { buf_push_byte(output, ch) }
     }
-    buf_push_str(output, "</script>\n"); return buf_as_str(output) ++ ""
+    buf_push_str(output, "</script>\n"); return buf_as_str(output) + ""
 }
 
 fn driver_doc_signature_fence(signature: String) -> String {
@@ -311,27 +311,27 @@ fn driver_doc_signature_fence(signature: String) -> String {
     while i < str_len(signature) { let ch = str_at(signature, i); i += 1
         if ch == 96 { run += 1; if run > longest { longest = run } } else { run = 0 }
     }
-    let mut fence = ""; i = 0; while i <= longest { fence = fence ++ "`"; i += 1 }; return fence
+    let mut fence = ""; i = 0; while i <= longest { fence = fence + "`"; i += 1 }; return fence
 }
 
 fn driver_render_doc_fragment(module: DriverDocModule, html: bool) -> String {
-    let mut output = if html { "<section id=\"" ++ driver_doc_module_anchor(module.file) ++ "\"><h1>" ++ driver_doc_escape(module.file) ++ "</h1>\n" ++ driver_doc_html(module.doc) }
-        else { "# " ++ module.file ++ "\n\n" ++ module.doc ++ "\n" }
+    let mut output = if html { "<section id=\"" + driver_doc_module_anchor(module.file) + "\"><h1>" + driver_doc_escape(module.file) + "</h1>\n" + driver_doc_html(module.doc) }
+        else { "# " + module.file + "\n\n" + module.doc + "\n" }
     let mut i = 0
     while i < module.items.len() { let item = module.items.index_get(i); i += 1
         if !driver_doc_visible(item, module.items) { continue }
-        let name = if item.owner == "" { item.name } else { item.owner ++ "." ++ item.name }
-        if html { output = output ++ "<h2 id=\"" ++ driver_doc_module_anchor(module.file) ++ "-" ++ driver_doc_anchor(item) ++ "\">" ++ driver_doc_escape(name) ++ "</h2>\n<pre><code>" ++ driver_doc_escape(item.signature) ++ "</code></pre>\n" ++ driver_doc_html(item.doc) }
+        let name = if item.owner == "" { item.name } else { item.owner + "." + item.name }
+        if html { output = output + "<h2 id=\"" + driver_doc_module_anchor(module.file) + "-" + driver_doc_anchor(item) + "\">" + driver_doc_escape(name) + "</h2>\n<pre><code>" + driver_doc_escape(item.signature) + "</code></pre>\n" + driver_doc_html(item.doc) }
         else { let fence = driver_doc_signature_fence(item.signature)
-            output = output ++ "## " ++ name ++ "\n\n" ++ fence ++ "keel\n" ++ item.signature ++ "\n" ++ fence ++ "\n\n" ++ item.doc ++ "\n\n" }
+            output = output + "## " + name + "\n\n" + fence + "keel\n" + item.signature + "\n" + fence + "\n\n" + item.doc + "\n\n" }
     }
-    return output ++ (if html { "</section>\n" } else { "" })
+    return output + (if html { "</section>\n" } else { "" })
 }
 
 pub fn driver_render_doc(module: DriverDocModule, html: bool) -> String {
     let modules = Vec[DriverDocModule].new(); defer modules.destroy(); modules.push(module)
-    return (if html { "<!doctype html><meta charset=\"utf-8\"><title>Keel documentation</title>\n" } else { "" }) ++
-        driver_render_doc_fragment(module, html) ++ (if html { driver_doc_search_script(modules) } else { "" })
+    return (if html { "<!doctype html><meta charset=\"utf-8\"><title>Keel documentation</title>\n" } else { "" }) +
+        driver_render_doc_fragment(module, html) + (if html { driver_doc_search_script(modules) } else { "" })
 }
 
 // Native doc directory discovery omits tests; an explicit test file is still
@@ -366,12 +366,12 @@ pub fn driver_doc_paths(inputs: Vec[String], html: bool,
     if html { report.output = "<!doctype html><meta charset=\"utf-8\"><title>Keel documentation</title>\n" }
     if files.is_empty() { report.diagnostics.push(driver_tool_error("", "no Keel sources found")) }
     while i < files.len() { let file = files.index_get(i); i += 1
-        let source = driver_tool_read(file) catch |error| { report.diagnostics.push(driver_tool_error(file, error)); continue }
-        let snapshot = analyze(file) catch |error| { report.diagnostics.push(driver_tool_error(file, error)); continue }
-        let module = driver_doc_from_snapshot(file, source, snapshot) catch |error| { report.diagnostics.push(driver_tool_error(file, error)); continue }
-        report.output = report.output ++ driver_render_doc_fragment(module, html); modules.push(module)
+        let source = driver_tool_read(file) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        let snapshot = analyze(file) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        let module = driver_doc_from_snapshot(file, source, snapshot) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        report.output = report.output + driver_render_doc_fragment(module, html); modules.push(module)
     }
-    if html { report.output = report.output ++ driver_doc_search_script(modules) }
+    if html { report.output = report.output + driver_doc_search_script(modules) }
     if !report.diagnostics.is_empty() { report.status = 1 }; return report
 }
 
@@ -388,8 +388,8 @@ fn driver_doc_dedent(code: String) -> String {
     }
     if indent == 9223372036854775807 || indent == 0 { return code }
     let mut output = ""; i = 0
-    while i < lines.len() { let line = lines.index_get(i); if i > 0 { output = output ++ "\n" }; i += 1
-        if str_len(line) > indent { output = output ++ str_slice(line, indent, str_len(line)) }
+    while i < lines.len() { let line = lines.index_get(i); if i > 0 { output = output + "\n" }; i += 1
+        if str_len(line) > indent { output = output + str_slice(line, indent, str_len(line)) }
     }
     return output
 }
@@ -410,7 +410,7 @@ pub fn driver_scan_doc_tests(source: String, file: String) -> Vec[DriverDocTest]
         if ticks > 0 {
             if count == ticks && trim(str_slice(line.text, count, str_len(line.text))) == "" {
                 if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }; ticks = 0
-            } else if supported { if code_lines > 0 { code = code ++ "\n" }; code = code ++ line.text; code_lines += 1 }
+            } else if supported { if code_lines > 0 { code = code + "\n" }; code = code + line.text; code_lines += 1 }
         } else if count >= 3 {
             ticks = count; start = line.line; code = ""; code_lines = 0; mode = "run"; supported = true
             let info = to_lower(trim(str_slice(line.text, count, str_len(line.text))))
@@ -462,7 +462,7 @@ pub fn driver_prepare_doc_test(code: String) -> String {
     let mut annotation_depth = 0; let mut declaration = false; i = 0
     while i < lines.len() { let line = lines.index_get(i); let clean = masked.index_get(i); i += 1; let text = trim(clean)
         if annotation_depth > 0 {
-            annotations = annotations ++ line ++ "\n"; annotation_depth = driver_doc_depth(clean, annotation_depth); continue
+            annotations = annotations + line + "\n"; annotation_depth = driver_doc_depth(clean, annotation_depth); continue
         }
         if depth == 0 {
             declaration = driver_doc_declaration(text)
@@ -470,19 +470,19 @@ pub fn driver_prepare_doc_test(code: String) -> String {
                 while at < str_len(text) {
                     if driver_doc_space(str_at(text, at)) && driver_doc_declaration(trim(str_slice(text, at, str_len(text)))) { declaration = true; break }; at += 1
                 }
-                if !declaration { annotations = annotations ++ line ++ "\n"; annotation_depth = driver_doc_depth(clean, 0); continue }
+                if !declaration { annotations = annotations + line + "\n"; annotation_depth = driver_doc_depth(clean, 0); continue }
             }
         }
-        if declaration { declarations = declarations ++ annotations ++ line ++ "\n" } else { body = body ++ annotations ++ line ++ "\n" }; annotations = ""
+        if declaration { declarations = declarations + annotations + line + "\n" } else { body = body + annotations + line + "\n" }; annotations = ""
         depth = driver_doc_depth(clean, depth)
     }
-    if trim(body ++ annotations) == "" { body = "// empty doc-test\n" }
-    return declarations ++ (if declarations == "" { "" } else { "\n" }) ++ "fn main() {\n" ++ body ++ annotations ++ "}\n"
+    if trim(body + annotations) == "" { body = "// empty doc-test\n" }
+    return declarations + (if declarations == "" { "" } else { "\n" }) + "fn main() {\n" + body + annotations + "}\n"
 }
 
 fn driver_doc_test_summary(report: DriverDocTestReport) -> String {
-    return "doc-test result: " ++ (if report.status == 0 { "ok" } else { "FAILED" }) ++ ". " ++
-        i64_text(report.passed) ++ " passed; " ++ i64_text(report.failed) ++ " failed; " ++ i64_text(report.ignored) ++ " ignored\n"
+    return "doc-test result: " + (if report.status == 0 { "ok" } else { "FAILED" }) + ". " +
+        i64_text(report.passed) + " passed; " + i64_text(report.failed) + " failed; " + i64_text(report.ignored) + " ignored\n"
 }
 
 // runner receives the prepared snippet and mode (run/check), preserving an
@@ -490,19 +490,19 @@ fn driver_doc_test_summary(report: DriverDocTestReport) -> String {
 // remain failures even for compile_fail examples.
 pub fn driver_run_doc_tests(tests: Vec[DriverDocTest],
     runner: fn(DriverDocTest, String) -> Result[i64, String]) -> DriverDocTestReport {
-    let mut report = DriverDocTestReport { status: 0, passed: 0, failed: 0, ignored: 0, output: "running " ++ i64_text(tests.len()) ++ " doc-tests\n" }
+    let mut report = DriverDocTestReport { status: 0, passed: 0, failed: 0, ignored: 0, output: "running " + i64_text(tests.len()) + " doc-tests\n" }
     let mut i = 0
     while i < tests.len() { let test = tests.index_get(i); i += 1
-        let label = "test " ++ test.file ++ ":" ++ i64_text(test.line) ++ " ... "
-        if test.mode == "ignore" { report.ignored += 1; report.output = report.output ++ label ++ "ignored\n"; continue }
+        let label = "test " + test.file + ":" + i64_text(test.line) + " ... "
+        if test.mode == "ignore" { report.ignored += 1; report.output = report.output + label + "ignored\n"; continue }
         let result = runner(test, driver_prepare_doc_test(test.code))
         let mut ok = false; let mut error = ""
         match result { Ok(status) => { ok = if test.mode == "compile_fail" { status == 1 } else { status == 0 } }, Err(message) => { error = message } }
-        if ok { report.passed += 1; report.output = report.output ++ label ++ "ok\n" }
-        else { report.failed += 1; report.output = report.output ++ label ++ "FAILED\n" ++ error ++ "\n" }
+        if ok { report.passed += 1; report.output = report.output + label + "ok\n" }
+        else { report.failed += 1; report.output = report.output + label + "FAILED\n" + error + "\n" }
     }
     if report.failed > 0 { report.status = 1 }
-    report.output = report.output ++ driver_doc_test_summary(report)
+    report.output = report.output + driver_doc_test_summary(report)
     return report
 }
 
@@ -519,7 +519,7 @@ pub fn driver_execute_doc_test(test: DriverDocTest, snippet: String, compiler: S
     defer { let _removed = unsafe { keel_fs_os_remove(fs, relative) } }
     let arguments = Vec[String].new(); defer arguments.destroy()
     arguments.push(if test.mode == "run" { "run" } else { "check" }); arguments.push(path_join(root, relative))
-    let result = run_process(compiler, arguments, 1048576, 60000000000) catch |_| { return Err("cannot start doc-test compiler") }
+    let result = run_process(compiler, arguments, 1048576, 60000000000) catch { return Err("cannot start doc-test compiler") }
     defer result.destroy()
     if result.timed_out || result.signaled { return Err("doc-test compiler timed out or terminated by signal") }
     return Ok(result.exit_code)
@@ -534,7 +534,7 @@ pub fn driver_test_doc_paths(inputs: Vec[String], compiler: String) -> DriverDoc
     let files = driver_tool_sources(requested, errors); defer files.destroy()
     let tests = Vec[DriverDocTest].new(); defer tests.destroy(); let mut i = 0
     while i < files.len() { let file = files.index_get(i); i += 1
-        let source = driver_tool_read(file) catch |error| { errors.push(driver_tool_error(file, error)); continue }
+        let source = driver_tool_read(file) catch error { errors.push(driver_tool_error(file, error)); continue }
         let found = driver_scan_doc_tests(source, file); let mut t = 0
         while t < found.len() { tests.push(found.index_get(t)); t += 1 }; found.destroy()
     }
@@ -545,8 +545,8 @@ pub fn driver_test_doc_paths(inputs: Vec[String], compiler: String) -> DriverDoc
         let footer = driver_doc_test_summary(report)
         report.output = str_slice(report.output, 0, str_len(report.output) - str_len(footer))
         report.status = 1; report.failed += errors.len(); i = 0
-        while i < errors.len() { report.output = report.output ++ errors.index_get(i).message ++ "\n"; i += 1 }
-        report.output = report.output ++ driver_doc_test_summary(report)
+        while i < errors.len() { report.output = report.output + errors.index_get(i).message + "\n"; i += 1 }
+        report.output = report.output + driver_doc_test_summary(report)
     }
     return report
 }
