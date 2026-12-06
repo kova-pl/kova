@@ -1,17 +1,114 @@
 #pragma once
 
+#include <cerrno>
+#include <cfenv>
 #include <charconv>
+#include <cmath>
 #include <cctype>
+#include <cstdlib>
+#include <limits>
+#include <locale.h>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
+
 namespace keel::sema {
+
+namespace json_detail {
+
+inline bool is_digit(char ch) { return ch >= '0' && ch <= '9'; }
+
+inline bool valid_number(std::string_view text) {
+    size_t pos = 0;
+    if (pos < text.size() && text[pos] == '-') ++pos;
+    if (pos == text.size()) return false;
+    if (text[pos] == '0') {
+        ++pos;
+    } else if (text[pos] >= '1' && text[pos] <= '9') {
+        do { ++pos; } while (pos < text.size() && is_digit(text[pos]));
+    } else {
+        return false;
+    }
+    if (pos < text.size() && text[pos] == '.') {
+        ++pos;
+        if (pos == text.size() || !is_digit(text[pos])) return false;
+        do { ++pos; } while (pos < text.size() && is_digit(text[pos]));
+    }
+    if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+        ++pos;
+        if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) ++pos;
+        if (pos == text.size() || !is_digit(text[pos])) return false;
+        do { ++pos; } while (pos < text.size() && is_digit(text[pos]));
+    }
+    return pos == text.size();
+}
+
+#if defined(_WIN32)
+using numeric_locale = _locale_t;
+
+inline numeric_locale create_numeric_locale() { return ::_create_locale(LC_NUMERIC, "C"); }
+
+inline void release_numeric_locale(numeric_locale locale) { ::_free_locale(locale); }
+#else
+using numeric_locale = locale_t;
+
+inline numeric_locale create_numeric_locale() { return ::newlocale(LC_NUMERIC_MASK, "C", nullptr); }
+
+inline void release_numeric_locale(numeric_locale locale) { ::freelocale(locale); }
+#endif
+
+template<class T> T convert_floating(const char* text, char** end, numeric_locale locale) {
+#if defined(_WIN32)
+    if constexpr (std::is_same_v<T, float>) return ::_strtof_l(text, end, locale);
+    if constexpr (std::is_same_v<T, double>) return ::_strtod_l(text, end, locale);
+    return ::_strtold_l(text, end, locale);
+#else
+    if constexpr (std::is_same_v<T, float>) return ::strtof_l(text, end, locale);
+    if constexpr (std::is_same_v<T, double>) return ::strtod_l(text, end, locale);
+    return ::strtold_l(text, end, locale);
+#endif
+}
+
+template<class T> std::optional<T> parse_floating(std::string_view text) {
+    if (!valid_number(text)) return {};
+    std::string owned(text);
+    const int rounding = std::fegetround();
+    if (rounding < 0) return {};
+    const auto locale = create_numeric_locale();
+    if (!locale) return {};
+    if (rounding != FE_TONEAREST && std::fesetround(FE_TONEAREST) != 0) {
+        release_numeric_locale(locale);
+        return {};
+    }
+    const auto begin = owned.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const T result = convert_floating<T>(begin, &end, locale);
+    const int conversion_error = errno;
+    const bool restored = rounding == FE_TONEAREST || std::fesetround(rounding) == 0;
+    release_numeric_locale(locale);
+    if (!restored || end == begin || end != begin + owned.size() ||
+        !std::isfinite(result) || result < std::numeric_limits<T>::lowest() ||
+        result > std::numeric_limits<T>::max())
+        return {};
+    // Underflow can round to a subnormal or to the smallest normal value.
+    if (conversion_error == ERANGE &&
+        (result == 0 || std::abs(result) > std::numeric_limits<T>::min()))
+        return {};
+    return result;
+}
+
+}  // namespace json_detail
 
 struct Json {
     struct Number { std::string_view text; };
@@ -41,12 +138,16 @@ struct Json {
     template<class T> std::optional<T> number() const {
         const auto* number = std::get_if<Number>(&value);
         if (!number) return {};
-        T result{};
-        const auto begin = number->text.data();
-        const auto end = begin + number->text.size();
-        const auto parsed = std::from_chars(begin, end, result);
-        if (parsed.ec == std::errc{} && parsed.ptr == end) return result;
-        return {};
+        if constexpr (std::is_floating_point_v<T>) {
+            return json_detail::parse_floating<T>(number->text);
+        } else {
+            T result{};
+            const auto begin = number->text.data();
+            const auto end = begin + number->text.size();
+            const auto parsed = std::from_chars(begin, end, result);
+            if (parsed.ec == std::errc{} && parsed.ptr == end) return result;
+            return {};
+        }
     }
 
     const Array& items() const {
