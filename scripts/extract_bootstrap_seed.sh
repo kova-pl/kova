@@ -198,6 +198,29 @@ if rejected:
 PYTHON
 }
 
+# Remove the producer's target directives and its native object ABI marker
+# before target-independent SSA promotion. The bridge applies the host ABI.
+neutralize_bootstrap_seed_ir() {
+    python3 - "$1" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+ir = Path(sys.argv[1]).read_text(encoding="utf-8")
+ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
+abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
+if abi_marker:
+    marker = abi_marker[1]
+    ir = ir[:abi_marker.start()] + ir[abi_marker.end():]
+    flags = re.search(r"^!llvm\.module\.flags = !\{([^\n]*)\}", ir, re.M)
+    if flags is None or marker not in flags[1].split(", "):
+        sys.exit("error: seed's ABI marker is missing from the LLVM module flags")
+    remaining = ", ".join(flag for flag in flags[1].split(", ") if flag != marker)
+    ir = ir[:flags.start(1)] + remaining + ir[flags.end(1):]
+sys.stdout.write(ir)
+PYTHON
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
@@ -232,11 +255,9 @@ LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
     --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
 cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 verify_bootstrap_seed_externs "$STAGED_KIR"
-# Use target-independent SSA promotion and CFG simplification to keep seed
-# materialization small. Native instruction selection runs after retargeting.
-sed '/^target datalayout = /d; /^target triple = /d' "$WORK_DIR/stage1.ll" |
+neutralize_bootstrap_seed_ir "$WORK_DIR/stage1.ll" |
     "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
-"$LLVM_DIS" -o "$WORK_DIR/portable.ll" "$STAGED_BC"
+"$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
 python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
 import re
@@ -252,6 +273,8 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
     for line in portable:
         if line.startswith(("target triple ", "target datalayout ")):
             sys.exit(f"error: seed retains a target directive: {line}")
+        if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):
+            sys.exit(f"error: seed retains a native ABI marker: {line}")
         if line.startswith("declare ") and "@llvm." not in line:
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
