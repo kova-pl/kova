@@ -14,6 +14,32 @@ pub const OBS_EXPIRED: i64 = 4
 pub const OBS_BAD_REQUEST: i64 = 5
 pub const OBS_BREAKER_OPEN: i64 = 6
 pub const OBS_MAX_PAYLOAD: i64 = 65536
+// rt_obs_stub.h: identity is three uint64_t fields. Buffers are owned by
+// the caller; the runtime borrows the pinned directory and all byte pointers.
+extern "c" fn keel_obs_uds_identify(directory: i32, name: String, identity: *mut u8) -> bool
+extern "c" fn keel_obs_uds_exchange(directory: i32, name: String, identity: *mut u8, timeout_ms: u32,
+    request: *mut u8, request_size: usize, reply: *mut u8, reply_capacity: usize) -> usize
+fn obs_uds_name(name: String) -> bool {
+    if byte_len(name) == 0 || name == "." || name == ".." { return false }
+    for i in 0..byte_len(name) {
+        let ch = byte_at(name, i); if ch == 0 || ch == 47 || ch == 92 { return false }
+    }
+    return true
+}
+pub fn obs_uds_identify(directory: i32, name: String) -> Option[Bytes] {
+    if directory < 0 || !obs_uds_name(name) { return None }
+    let identity = Bytes.owned_with_capacity(24) catch |_| { return None }; identity.set_len(24)
+    if !unsafe { keel_obs_uds_identify(directory, name, identity.as_mut_ptr()) } { identity.destroy(); return None }
+    return Some(identity)
+}
+pub fn obs_uds_exchange(directory: i32, name: String, identity: Bytes, request: Bytes, timeout_ms: u32) -> Option[Bytes] {
+    if directory < 0 || !obs_uds_name(name) || identity.len() != 24 || timeout_ms == 0 { return None }
+    let reply = Bytes.owned_with_capacity(32 + OBS_MAX_PAYLOAD) catch |_| { return None }
+    let size = unsafe { keel_obs_uds_exchange(directory, name, identity.as_mut_ptr(), timeout_ms,
+        request.as_mut_ptr(), builtin.lossy_to[usize](request.len()), reply.as_mut_ptr(), builtin.lossy_to[usize](32 + OBS_MAX_PAYLOAD)) }
+    if size < 32 || size > builtin.lossy_to[usize](32 + OBS_MAX_PAYLOAD) { reply.destroy(); return None }
+    reply.set_len(builtin.lossy_to[i64](size)); return Some(reply)
+}
 pub struct ObsFrame { pub opcode: i64, pub flags: u32, pub request_id: u64, pub status: i64, pub payload: Bytes, }
 fn obs_codes(opcode: i64, status: i64) -> bool { return opcode >= 1 && opcode <= 7 && status >= 0 && status <= 6 }
 fn obs_read_le(bytes: Bytes, offset: i64, width: i64) -> u64 {
