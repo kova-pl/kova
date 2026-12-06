@@ -284,8 +284,12 @@ fn native_sqrt(value: f64) -> f64 {
   assert.doesNotMatch(stdout, /\bf32\.sqrt\b/, wasmTarget)
 }
 
-function memory64Probe() {
-  return Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
+function wasm64Probe() {
+  return Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    4, 4, 1, 0x70, 0x04, 0, // One 64-bit funcref table.
+    5, 3, 1, 0x04, 1,       // One 64-bit memory.
+  )
 }
 
 async function instantiateWasi(module) {
@@ -557,7 +561,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const isStage1 = label === "Stage-1"
     await t.test(`${label} native f64 math instructions`, async () => {
       const targets = [wasmTarget, wasiTarget]
-      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(memory64Probe()))
+      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(wasm64Probe()))
         targets.push("wasm64-unknown-unknown")
       await verifyNativeMath(work, compiler, targets, objdump)
     })
