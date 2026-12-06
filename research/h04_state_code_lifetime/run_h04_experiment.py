@@ -212,12 +212,12 @@ def simulate_reclamation_session(
     )
 
 
-def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
+def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
     is_confirm = phase == "confirm"
     return {
         "schema_version": "kovar.research.experiment-manifest.v1",
         "experiment_id": "H-04",
-        "experiment_revision": 1,
+        "experiment_revision": revision,
         "issue_id": "KOV-372",
         "design_doc_ref": "https://linear.app/jihuayu/document/03函数级热更新ui-状态保持与有界回收设计-13482ac54033",
         "phase": phase,
@@ -352,7 +352,7 @@ def _save_bundle(run_dir: Path, manifest: dict[str, Any], samples: list[dict[str
     record = {
         "schema_version": "kovar.research.experiment-record.v1",
         "experiment_id": "H-04",
-        "experiment_revision": 1,
+        "experiment_revision": manifest["experiment_revision"],
         "run_id": run_dir.name,
         "issue_id": "KOV-372",
         "dataset_phase": manifest["phase"],
@@ -389,6 +389,15 @@ def main() -> int:
     confirm_m = _build_manifest("confirm", seed=20261204972)
     confirm_s = _execute_sessions("confirm", 15, 20261204972)
     confirm_sum = _save_bundle(REPO_ROOT / "research" / "runs" / "H-04" / "confirm-20261204-r1", confirm_m, confirm_s, "adopted")
+
+
+    pilot_m_r2 = _build_manifest("pilot", seed=20261206372, revision=2)
+    pilot_s_r2 = _execute_sessions("pilot", 4, 20261206372)
+    _save_bundle(REPO_ROOT / "research" / "runs" / "H-04" / "pilot-20261206-r2", pilot_m_r2, pilot_s_r2, "pilot_completed")
+
+    confirm_m_r2 = _build_manifest("confirm", seed=20261206972, revision=2)
+    confirm_s_r2 = _execute_sessions("confirm", 15, 20261206972)
+    _save_bundle(REPO_ROOT / "research" / "runs" / "H-04" / "confirm-20261206-r2", confirm_m_r2, confirm_s_r2, "adopted")
 
     (REPO_ROOT / "research" / "h04_state_code_lifetime" / "lifetime_proof_report.json").write_text(
         json.dumps(proof, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

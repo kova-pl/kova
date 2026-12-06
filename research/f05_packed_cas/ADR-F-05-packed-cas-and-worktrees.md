@@ -41,3 +41,14 @@
 1. **构建关键路径保持 `A_loose_cas_hardlink`（`adopted`）**：在线编译热路径直接做同步 `.kpack` 封口会使 `wall_ms` 增加 `+35.2% ~ +72.0%`，超出预注册的 `+20%` 同步耗时护栏；因此正常构建写入继续采用零等待松散落盘。
 2. **离线/GC 冷归档采纳 `C_hybrid_zpack_meta_loose_obj`（`adopted` 限离线 `keelc cache gc --pack` 阶段）**：仅对无需独立 OS 路径的小型元数据（`.bmeta`/`.cgu`）在 `keelc cache gc` 时离线打包为帧压缩 `.kpack + .kidx`，可在零热构建损耗下削减 `45.6%–79.8%` 物理磁盘块、`89.4%–97.5%` inode 与 `40.0%–44.3%` 逻辑读写字节。
 3. **全量封包链接对象 `E_full_zpack_all_blobs` 予以否决（`rejected`）**：将 `.o`/`.dwo` 打入 `.kpack` 破坏了跨 worktree `os.link` 零拷贝硬链接，导致 3 worktree 下读写字节激增 `+639.5%`、磁盘实占在混合负载下反增 `+7.54%`。
+
+## 5. r2 增量夹具验证（零 C++ `packed_cas_kernel.keel` + `F_hybrid_async_gc_zpack` 异步离线 GC 封包）
+
+为响应主线 `decpp` 零 C++ 约束与 `r2` 增量夹具要求，本单新增纯 Kovar 内核 `research/f05_packed_cas/packed_cas_kernel.keel` 与第六候选 **`F_hybrid_async_gc_zpack`**（热路径零等待松散落盘 + 离线 `gc_unreferenced()` 阶段将 `.bmeta`/`.cgu` 封入帧压缩 `.kpack`，`.o` 维持跨 worktree 只读硬链接），并执行 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
+
+- **`C3-f05-mixed-3wt`（`F_hybrid_async_gc_zpack vs A_loose_cas_hardlink`）**：
+  - `scratch_allocated_bytes` 中位相对变化：**`-45.63%`**（95% CI `[-45.6349%, -45.6349%]`，唯一 inode `132 -> 14`）；
+  - `wall_ms` 中位相对变化：**`15.82%`**（95% CI `[12.8493%, 17.7225%]`，彻底消除在线封包阻塞，满足 `<= +20%` 护栏）。
+- **`C5-f05-smallheavy-3wt`（`F_hybrid_async_gc_zpack vs A_loose_cas_hardlink`）**：
+  - `scratch_allocated_bytes` 中位相对变化：**`-79.79%`**（95% CI `[-79.7927%, -79.7927%]`，唯一 inode `326 -> 8`）；
+  - `wall_ms` 中位相对变化：**`23.64%`**（95% CI `[19.3584%, 26.1680%]`）。
