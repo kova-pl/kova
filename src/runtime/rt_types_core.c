@@ -10,8 +10,18 @@
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int keel_format_snprintf(char* output, size_t capacity, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(output, capacity, format, args);
+    va_end(args);
+    return length;
+}
 #endif
 
 /* Standalone archives also serve C callers of the bootstrap pointer ABI.
