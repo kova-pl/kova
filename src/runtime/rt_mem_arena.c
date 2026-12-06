@@ -4,7 +4,11 @@
 #include "rt_mem_internal.h"
 
 #if defined(KEEL_NATIVE_ARENA_OBS) && !defined(__APPLE__) && !defined(_WIN32)
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#else
 #include <unwind.h>
+#endif
 #endif
 
 #if !defined(KEEL_WASM_MINIMAL)
@@ -1161,7 +1165,7 @@ static inline keel_managed_ref_t arena_bump(arena_lease_t* lease, keel_chunk_hdr
 
 /* Both gate retries pass through the same three internal allocation frames. */
 enum { ARENA_PC_SKIP = 3 };
-#if !defined(__APPLE__) && !defined(_WIN32)
+#if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)
 typedef struct {
     uint64_t pcs[KEEL_MEM_PC_DEPTH];
     unsigned visited;
@@ -1229,6 +1233,13 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
         uint64_t frames[ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH] = {0};
         keel_debug_capture_pcs(frames, ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH);
         const uint64_t* pcs = frames + ARENA_PC_SKIP;
+#elif defined(__GLIBC__)
+        /* Let libc provide unwinding for programs linked directly by LLD. */
+        uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
+        void* frames[ARENA_PC_SKIP + KEEL_MEM_PC_DEPTH];
+        int count = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+        for (int i = ARENA_PC_SKIP; i < count; ++i)
+            pcs[i - ARENA_PC_SKIP] = (uintptr_t)frames[i];
 #else
         arena_pc_capture_t capture = {0};
         _Unwind_Backtrace(arena_capture_pc, &capture);

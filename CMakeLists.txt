@@ -322,9 +322,16 @@ keel_enable_warnings(keel_crypto_rt)
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
 foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
     if(MSVC)
         target_compile_options(${runtime_objects} PRIVATE /Gy)
     else()
@@ -378,7 +385,7 @@ set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
 keel_enable_warnings(keel_rt_obs_stub)
 if(UNIX)
     target_compile_options(keel_rt_obs_stub PRIVATE
-        -Os -ffunction-sections -fdata-sections -fvisibility=hidden)
+        -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
 
 # 1. common: Source, Span, DiagEngine, Arena

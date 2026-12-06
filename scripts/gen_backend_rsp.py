@@ -138,7 +138,8 @@ def host_libraries(cxx):
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
         return ["/debug:dwarf", "msvcprt.lib"]
     libraries = []
-    for library in ("libstdc++.so", "libgcc_s.so.1"):
+    # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
+    for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):
         path = subprocess.check_output([cxx, f"-print-file-name={library}"], text=True).strip()
         if not Path(path).is_file():
             raise ValueError(f"{cxx} could not locate {library}")
