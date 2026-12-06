@@ -31,7 +31,8 @@ fn dispatch_twice(value: dyn Read) -> i64 {
 }
 
 struct Payload { a: i64; b: i64; c: i64 }
-@repr(.packed) struct Packed { pad: u8; wide: i64 }
+@repr(.packed)
+struct Packed { pad: u8; wide: i64 }
 fn sync_increment(n: i32) -> i32 { return n + 1 }
 fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> ref mut Payload {
     dst.a = src.a + packed.wide
@@ -43,7 +44,8 @@ fn empty_slice() -> i64 {
     return slice_accepts_empty(bytes)
 }
 
-@align(16) struct Fresh { a: i64; b: i64; c: i64; d: i64 }
+@align(16)
+struct Fresh { a: i64; b: i64; c: i64; d: i64 }
 fn allocate_unique() -> ref Fresh { return new Fresh { a: 1, b: 2, c: 3, d: 4 } }
 
 fn copy_wire_view(index: i64, other: i64, value: u8) -> u8 {
