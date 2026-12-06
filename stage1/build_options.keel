@@ -48,6 +48,9 @@ pub struct BuildOptionDef {
     current_value: BuildOptionValue, enum_tags: Vec[String], additive: bool,
 }
 pub struct BuildOptions { definitions: Vec[BuildOptionDef], }
+// Explicit dependency requests are separate from schema defaults. A default
+// must never participate in conflict detection or additive unification.
+pub struct BuildOptionRequest { name: String, value: BuildOptionValue, }
 pub struct TargetTriple { arch: String, os: String, abi: String, system_libs: bool, }
 pub struct BuildProfile { opt_level: i64, release_symbols: String, }
 
@@ -177,6 +180,7 @@ fn build_option_check(definition: BuildOptionDef, value: BuildOptionValue) -> Re
 pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -> Result[void, String] {
     if !build_name_valid(definition.name) { return Err("invalid build option name") }
     if build_option_find(options, definition.name) >= 0 { return Err("duplicate build option `" ++ definition.name ++ "`") }
+    if build_option_type(definition.default_value) != 3 && !definition.enum_tags.is_empty() { return Err("enum tags require an enum option") }
     let mut i = 0
     while i < definition.enum_tags.len() {
         let tag = definition.enum_tags.index_get(i)
@@ -185,7 +189,6 @@ pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -
         while j < i { if definition.enum_tags.index_get(j) == tag { return Err("duplicate enum tag") }; j += 1 }
         i += 1
     }
-    if build_option_type(definition.default_value) != 3 && !definition.enum_tags.is_empty() { return Err("enum tags require an enum option") }
     if definition.additive && build_option_type(definition.default_value) != 0 { return Err("additive build options must be bool") }
     try build_option_check(definition, definition.default_value)
     i = 0
@@ -223,6 +226,103 @@ pub fn build_option_flag(options: BuildOptions, name: String, raw: String) -> Re
             return build_option_apply(options, name, BuildOptionValue.Tag(tag)) },
     }
     return Err("expected bool option")
+}
+fn build_option_equal(left: BuildOptionValue, right: BuildOptionValue) -> bool {
+    return match left {
+        BuildOptionValue.Bool(a) => match right { BuildOptionValue.Bool(b) => a == b, _ => false },
+        BuildOptionValue.Integer(a) => match right { BuildOptionValue.Integer(b) => a == b, _ => false },
+        BuildOptionValue.Text(a) => match right { BuildOptionValue.Text(b) => a == b, _ => false },
+        BuildOptionValue.Tag(a) => match right { BuildOptionValue.Tag(b) => a == b, _ => false },
+    }
+}
+// Resolve one complete dependency closure, then publish atomically, as in
+// MinVerResolver + apply_package_options. Unrequested options use their schema
+// defaults. CLI flags can subsequently override the result through
+// build_option_flag; additive does not alter CLI assignment.
+// Requests and their values remain borrowed, including on failure.
+pub fn build_options_merge(options: BuildOptions, requests: Vec[BuildOptionRequest]) -> Result[void, String] {
+    let selected = Vec[BuildOptionRequest].new(); defer selected.destroy(); let mut i = 0
+    while i < requests.len() {
+        let request = requests.index_get(i); let slot = build_option_find(options, request.name)
+        if slot < 0 { return Err("unknown build option `-D" ++ request.name ++ "`") }
+        let definition = options.definitions.index_get(slot); try build_option_check(definition, request.value)
+        let mut found = -1; let mut j = 0
+        while j < selected.len() { if selected.index_get(j).name == request.name { found = j }; j += 1 }
+        if found < 0 { selected.push(request) }
+        else {
+            let previous = selected.index_get(found)
+            if definition.additive {
+                let left = match previous.value { BuildOptionValue.Bool(value) => value, _ => false }
+                let right = match request.value { BuildOptionValue.Bool(value) => value, _ => false }
+                selected.set(found, BuildOptionRequest { name: request.name, value: BuildOptionValue.Bool(left || right) })
+            } else if !build_option_equal(previous.value, request.value) { return Err("option conflict on `" ++ request.name ++ "`") }
+        }
+        i += 1
+    }
+    i = 0
+    while i < options.definitions.len() {
+        let mut definition = options.definitions.index_get(i)
+        definition.current_value = definition.default_value; options.definitions.set(i, definition); i += 1
+    }
+    i = 0
+    while i < selected.len() { let request = selected.index_get(i)
+        try build_option_apply(options, request.name, request.value); i += 1
+    }
+    return Ok(void)
+}
+
+fn build_option_name_less(left: String, right: String) -> bool {
+    let mut i = 0
+    while i < left.len && i < right.len {
+        let a = build_text_at(left, i); let b = build_text_at(right, i)
+        if a != b { return a < b }; i += 1
+    }
+    return left.len < right.len
+}
+fn build_option_quote(text: String) -> String {
+    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    assert_msg(buffer != 0, "out of memory"); unsafe { keel_buf_push_byte(buffer, 34) }; let mut i = 0
+    while i < text.len { let byte = build_text_at(text, i)
+        if byte == 34 || byte == 92 { unsafe { keel_buf_push_byte(buffer, 92); keel_buf_push_byte(buffer, byte) } }
+        else if byte == 10 { unsafe { keel_buf_push_str(buffer, "\\n") } }
+        else if byte == 13 { unsafe { keel_buf_push_str(buffer, "\\r") } }
+        else if byte == 9 { unsafe { keel_buf_push_str(buffer, "\\t") } }
+        else { unsafe { keel_buf_push_byte(buffer, byte) } }
+        i += 1
+    }
+    unsafe { keel_buf_push_byte(buffer, 34) }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+// Byte-for-byte BuildOptions::emit_build_cfg_keel. Declaration order, help
+// text, defaults and additive policy do not affect the selected configuration;
+// enum tag order does, because it defines the generated enum ABI.
+pub fn build_options_emit_build_cfg(options: BuildOptions) -> String {
+    let definitions = options.definitions.clone(); defer definitions.destroy()
+    definitions.sort_by(|a: BuildOptionDef, b: BuildOptionDef| { return build_option_name_less(a.name, b.name) })
+    let mut source = "package build_cfg\n\n"; let mut i = 0
+    while i < definitions.len() {
+        let definition = definitions.index_get(i); let mut type_name = ""; let mut literal = ""
+        match definition.current_value {
+            BuildOptionValue.Bool(value) => { type_name = "bool"; literal = if value { "true" } else { "false" } },
+            BuildOptionValue.Integer(value) => { type_name = "i64"; literal = if value == -9223372036854775808 { "(-9223372036854775807 - 1)" } else { f"{value}" } },
+            BuildOptionValue.Text(value) => { type_name = "String"; literal = build_option_quote(value) },
+            BuildOptionValue.Tag(value) => {
+                type_name = "Option_" ++ definition.name; literal = type_name ++ "." ++ value
+                source = source ++ "pub enum " ++ type_name ++ " {\n"; let mut j = 0
+                while j < definition.enum_tags.len() { source = source ++ "    " ++ definition.enum_tags.index_get(j) ++ ",\n"; j += 1 }
+                source = source ++ "}\n"
+            },
+        }
+        source = source ++ "pub fn " ++ definition.name ++ "() -> " ++ type_name ++ " { return " ++ literal ++ " }\n"; i += 1
+    }
+    return source
+}
+pub fn build_options_hash(options: BuildOptions) -> u64 {
+    let source = build_options_emit_build_cfg(options); let mut hash: u64 = 14695981039346656037; let mut i = 0
+    while i < source.len {
+        hash = (hash ^ builtin.lossy_to[u64](build_text_at(source, i))).wrapping_mul(1099511628211); i += 1
+    }
+    return hash
 }
 // Feature options are additive bool declarations. Applying a selected value is
 // still assignment; dependency-closure unification belongs to the resolver.
