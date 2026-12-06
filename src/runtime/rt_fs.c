@@ -636,6 +636,13 @@ static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, os
     NTSTATUS status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME_EX);
     if (status >= 0) return KEEL_IO_OK;
     DWORD error = root->error(status);
+    // Some filesystem providers only implement the directory-relative form.
+    if (temp_name && (error == ERROR_BAD_PATHNAME || osfs_unsupported_info(error))) {
+        rename_info.parent = parent;
+        status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME_EX);
+        if (status >= 0) return KEEL_IO_OK;
+        error = root->error(status);
+    }
     if (osfs_unsupported_info(error)) {
         rename_info.mode.flags = 0;
         rename_info.mode.replace = TRUE;
