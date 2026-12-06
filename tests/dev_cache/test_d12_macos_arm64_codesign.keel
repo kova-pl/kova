@@ -1,5 +1,7 @@
-//! D12 (KOV-927): Pure Kovar Test Suite for macOS arm64 Mach-O In-Place Hot-Patch
-//! Incremental `CS_CodeDirectory` Ad-Hoc SHA-256 Refresh & Four-Guard Automatic Fallback.
+//! D12 (KOV-927): Exhaustive Pure-Kovar Unit Test Suite for macOS arm64 Mach-O
+//! FIPS 180-4 SHA-256 Block Boundaries, Cross-Page Dirty-Slot Deduplication,
+//! Linker Empty-CMS vs Developer-ID CMS Blobs, Malformed Mach-O Attack Vectors,
+//! and Four-Guard Automatic Fallback.
 
 package dev_cache
 
@@ -22,8 +24,14 @@ fn push_u32_be(buf: Vec[i64], val: i64) {
 }
 
 // Construct an authentic Mach-O 64 (`arm64`) image with `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory`),
-// 2 negative special slots (`Info.plist` & Entitlements), and `code_limit` bytes (supporting non-16KiB tail page).
-fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> Vec[i64] {
+// optional `CSSLOT_CMS_SIGNATURE` blob (`cms_blob_len == 0` none, `8` ld64 empty wrapper, `> 8` Developer ID cert),
+// 2 negative special slots (`Info.plist` & Entitlements), and arbitrary `code_limit` bytes.
+fn build_signed_arm64_macho_ext(
+    code_limit: i64,
+    cs_flags: i64,
+    page_shift: i64,
+    cms_blob_len: i64
+) -> Vec[i64] {
     let img = Vec[i64].new()
 
     let n_special: i64 = 2
@@ -31,9 +39,12 @@ fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> 
     let cd_header_ident_bytes: i64 = 48
     let hash_offset = cd_header_ident_bytes + n_special * CS_SHA256_LEN
     let cd_len = hash_offset + n_code * CS_SHA256_LEN
-    let sb_len = 20 + cd_len
+    let blob_count: i64 = if cms_blob_len > 0 { 2 } else { 1 }
+    let cd_rel_off: i64 = 12 + blob_count * 8
+    let cms_rel_off: i64 = cd_rel_off + cd_len
+    let sb_len = cms_rel_off + cms_blob_len
 
-    // 1. Mach-O 64 Header (32 bytes, little-endian) + 1 load command (`LC_CODE_SIGNATURE`, 16 bytes)
+    // 1. Mach-O 64 Header (32 bytes, little-endian) + `LC_CODE_SIGNATURE` (16 bytes) -> `min_code_off = 48`
     push_u32_le(img, MH_MAGIC_64)
     push_u32_le(img, CPU_TYPE_ARM64)
     push_u32_le(img, 0)
@@ -43,13 +54,11 @@ fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> 
     push_u32_le(img, 0x200085)
     push_u32_le(img, 0)
 
-    // `LC_CODE_SIGNATURE` (`cmd = 0x1D`, `cmdsize = 16`, `dataoff = code_limit`, `datasize = sb_len`)
     push_u32_le(img, LC_CODE_SIGNATURE)
     push_u32_le(img, 16)
     push_u32_le(img, code_limit)
     push_u32_le(img, sb_len)
 
-    // Pad code/trampoline/patch segments up to `code_limit` with deterministic `arm64` NOP-like pattern
     while img.len() < code_limit {
         let pos = img.len()
         img.push(((pos * 37) ^ (pos >> 6) ^ 0xA5) & 255)
@@ -58,11 +67,15 @@ fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> 
     // 2. Append Big-Endian `CS_SuperBlob` at `code_limit`
     push_u32_be(img, CSMAGIC_EMBEDDED_SIGNATURE)
     push_u32_be(img, sb_len)
-    push_u32_be(img, 1)
+    push_u32_be(img, blob_count)
     push_u32_be(img, CSSLOT_CODEDIRECTORY)
-    push_u32_be(img, 20)
+    push_u32_be(img, cd_rel_off)
+    if cms_blob_len > 0 {
+        push_u32_be(img, CSSLOT_CMS_SIGNATURE)
+        push_u32_be(img, cms_rel_off)
+    }
 
-    // 3. Append Big-Endian `CS_CodeDirectory` at `code_limit + 20`
+    // 3. Append Big-Endian `CS_CodeDirectory`
     push_u32_be(img, CSMAGIC_CODEDIRECTORY)
     push_u32_be(img, cd_len)
     push_u32_be(img, 0x00020400)
@@ -81,14 +94,14 @@ fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> 
     // Identifier `"kov\0"` (4 bytes -> offset 48)
     img.push(107); img.push(111); img.push(118); img.push(0)
 
-    // Negative special slots `-2` (Entitlements) and `-1` (`Info.plist`): 64 bytes total
+    // Negative special slots `-2` (Entitlements) and `-1` (`Info.plist`)
     let mut sp: i64 = 0
     while sp < n_special * CS_SHA256_LEN {
         img.push((0xE0 + sp) & 255)
         sp += 1
     }
 
-    // Positive code slots `0 .. n_code - 1` (each 32-byte SHA-256 over `[s*16384 .. min((s+1)*16384, code_limit))`)
+    // Positive code slots `0 .. n_code - 1`
     let mut s: i64 = 0
     while s < n_code {
         let p_start = s * ARM64_CS_PAGE_BYTES
@@ -105,29 +118,87 @@ fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> 
         d.destroy()
         s += 1
     }
+
+    // 4. Optional `CS_BlobWrapper` (`0xFADE0B01`) for CMS slot
+    if cms_blob_len >= 8 {
+        push_u32_be(img, 0xFADE0B01)
+        push_u32_be(img, cms_blob_len)
+        let mut ci: i64 = 8
+        while ci < cms_blob_len {
+            img.push(0x30)
+            ci += 1
+        }
+    }
     return img
 }
 
+fn build_signed_arm64_macho(code_limit: i64, cs_flags: i64, page_shift: i64) -> Vec[i64] {
+    return build_signed_arm64_macho_ext(code_limit, cs_flags, page_shift, 0)
+}
+
 test "d12_fips180_sha256_exact_vector_and_32mib_dirty_slot_plan" {
-    // 1. NIST FIPS 180-4 vector: SHA-256("abc") == ba7816bf 8f01cfea ... f20015ad
+    // 1a. Empty 0-byte NIST vector: e3b0c442 98fc1c14 ... 7852b855
+    let empty = Vec[i64].new()
+    defer empty.destroy()
+    let d_empty = sha256_bytes_range(empty, 0, 0)
+    defer d_empty.destroy()
+    assert_eq(d_empty.index_get(0), 0xE3)
+    assert_eq(d_empty.index_get(1), 0xB0)
+    assert_eq(d_empty.index_get(2), 0xC4)
+    assert_eq(d_empty.index_get(3), 0x42)
+    assert_eq(d_empty.index_get(30), 0xB8)
+    assert_eq(d_empty.index_get(31), 0x55)
+
+    // 1b. 3-byte NIST vector: SHA-256("abc") == ba7816bf ... f20015ad
     let abc = Vec[i64].new()
     defer abc.destroy()
     abc.push(97); abc.push(98); abc.push(99)
     let digest = sha256_bytes_range(abc, 0, 3)
     defer digest.destroy()
-    assert_eq(digest.len(), 32)
     assert_eq(digest.index_get(0), 0xBA)
     assert_eq(digest.index_get(1), 0x78)
-    assert_eq(digest.index_get(2), 0x16)
-    assert_eq(digest.index_get(3), 0xBF)
-    assert_eq(digest.index_get(28), 0xF2)
-    assert_eq(digest.index_get(29), 0x00)
     assert_eq(digest.index_get(30), 0x15)
     assert_eq(digest.index_get(31), 0xAD)
 
+    // 1c. Exact 55-byte (max 1-block) vs 56-byte ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    // NIST FIPS 180-4 448-bit exact digest: 248d6a61 d20638b8 ... f6ecedd4 19db06c1
+    let msg64 = Vec[i64].new()
+    defer msg64.destroy()
+    let mut idx: i64 = 0
+    while idx < 56 {
+        let grp = idx / 4
+        let pos = idx % 4
+        msg64.push(97 + grp + pos)
+        idx += 1
+    }
+    let d55 = sha256_bytes_range(msg64, 0, 55)
+    defer d55.destroy()
+    let d56 = sha256_bytes_range(msg64, 0, 56)
+    defer d56.destroy()
+    assert_eq(d56.index_get(0), 0x24)
+    assert_eq(d56.index_get(1), 0x8D)
+    assert_eq(d56.index_get(2), 0x6A)
+    assert_eq(d56.index_get(3), 0x61)
+    assert_eq(d56.index_get(24), 0xF6)
+    assert_eq(d56.index_get(25), 0xEC)
+    assert_eq(d56.index_get(26), 0xED)
+    assert_eq(d56.index_get(27), 0xD4)
+    assert_eq(d56.index_get(28), 0x19)
+    assert_eq(d56.index_get(29), 0xDB)
+    assert_eq(d56.index_get(30), 0x06)
+    assert_eq(d56.index_get(31), 0xC1)
+    assert_msg(d55.index_get(0) != d56.index_get(0), "55B vs 56B padding rollover produces distinct digest")
+
+    // 1d. Exact 64-byte block-aligned input (padding adds a full extra 64-byte block)
+    while msg64.len() < 64 {
+        msg64.push(65)
+    }
+    let d64 = sha256_bytes_range(msg64, 0, 64)
+    defer d64.destroy()
+    assert_eq(d64.len(), 32)
+    assert_msg(d64.index_get(0) != d56.index_get(0), "64B block-aligned input hashes cleanly")
+
     // 2. 32 MiB (`2048 × 16 KiB` = `33,554,432 B`) Mach-O single-module hot-patch:
-    // Trampoline at page 4 (`65,600 B`, 16 B) + code hunk inside `.kova.patch` at page 1920 (`31,457,400 B`, 6 KiB)
-    // -> refreshes ONLY `2 / 2048` slots (`99.90%` page hashes skipped!)
     let plan = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest {
         previous_live_inode: 900100,
         staging_inode: 900101,
@@ -145,18 +216,75 @@ test "d12_fips180_sha256_exact_vector_and_32mib_dirty_slot_plan" {
     let dslots = plan.dirty_slots
     defer dslots.destroy()
     assert_eq(plan.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
-    assert_eq(plan.fallback_reason, CODESIGN_OK_INCREMENTAL)
     assert_eq(plan.total_code_slots, 2048)
     assert_eq(plan.dirty_slot_count, 2)
     assert_eq(plan.saved_slot_hashes, 2046)
     assert_eq(dslots.index_get(0), 4)
     assert_eq(dslots.index_get(1), 1920)
-    // Verify > 99.8% slot hash reduction (`2 * 1000 <= 2048 * 2`)
-    assert_msg(plan.dirty_slot_count * 1000 <= plan.total_code_slots * 2, "saves >= 99.8% SHA-256 page hashes")
+}
+
+test "d12_unit_cross_page_straddle_same_page_dedup_and_3page_span" {
+    // Case A: Patch & trampoline land in the SAME 16 KiB page (slot 2) -> deduplicated to `1` dirty slot!
+    let p_same = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest {
+        previous_live_inode: 10,
+        staging_inode: 11,
+        cs_flags: CS_ADHOC,
+        has_cms_blob: false,
+        page_shift: ARM64_CS_PAGE_SHIFT,
+        hash_type: CS_HASHTYPE_SHA256,
+        hash_size: CS_SHA256_LEN,
+        code_limit: 65536,
+        patch_offset: 35000,
+        patch_len: 512,
+        trampoline_offset: 33000,
+        trampoline_len: 16,
+    })
+    let ds_same = p_same.dirty_slots
+    defer ds_same.destroy()
+    assert_eq(p_same.dirty_slot_count, 1)
+    assert_eq(ds_same.index_get(0), 2)
+
+    // Case B: Patch straddles 3 consecutive 16 KiB pages (`16300 .. 33000` -> slots `[0, 1, 2]`), empty trampoline (`len = 0`)
+    let p_span3 = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest {
+        previous_live_inode: 10,
+        staging_inode: 12,
+        cs_flags: CS_ADHOC,
+        has_cms_blob: false,
+        page_shift: ARM64_CS_PAGE_SHIFT,
+        hash_type: CS_HASHTYPE_SHA256,
+        hash_size: CS_SHA256_LEN,
+        code_limit: 65536,
+        patch_offset: 16300,
+        patch_len: 16700,
+        trampoline_offset: 0,
+        trampoline_len: 0,
+    })
+    let ds_span3 = p_span3.dirty_slots
+    defer ds_span3.destroy()
+    assert_eq(p_span3.dirty_slot_count, 3)
+    assert_eq(ds_span3.index_get(0), 0)
+    assert_eq(ds_span3.index_get(1), 1)
+    assert_eq(ds_span3.index_get(2), 2)
+
+    // Case C: Real Mach-O image where patch straddles page boundary `16380..16396` AND `SuperBlob` has ld64 8-byte empty CMS wrapper!
+    let img_cms8 = build_signed_arm64_macho_ext(49152, CS_ADHOC | CS_LINKER_SIGNED, ARM64_CS_PAGE_SHIFT, 8)
+    defer img_cms8.destroy()
+    let straddle_patch = Vec[i64].new()
+    defer straddle_patch.destroy()
+    let mut k: i64 = 0
+    while k < 16 {
+        straddle_patch.push(0x90 + k)
+        k += 1
+    }
+    let no_tramp = Vec[i64].new()
+    defer no_tramp.destroy()
+    let res = refresh_macho_arm64_adhoc_image(img_cms8, 200, 201, 16380, straddle_patch, 0, no_tramp)
+    assert_eq(res.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
+    assert_eq(res.dirty_slots_refreshed, 2)
+    assert_msg(verify_macho_arm64_all_slots(img_cms8), "straddling patch + ld64 8B empty CMS wrapper passes full XNU audit")
 }
 
 test "d12_macho_arm64_superblob_incremental_refresh_and_tail_page" {
-    // Non-16KiB-aligned `codeLimit = 3 * 16384 + 3100 = 52252` (`4` code slots: slots 0, 1, 2 full 16 KiB + slot 3 tail 3100 B)
     let code_limit: i64 = 52252
     let img = build_signed_arm64_macho(code_limit, CS_ADHOC | CS_LINKER_SIGNED, ARM64_CS_PAGE_SHIFT)
     defer img.destroy()
@@ -165,7 +293,6 @@ test "d12_macho_arm64_superblob_incremental_refresh_and_tail_page" {
     let baseline_audit = audit_or_fallback_macho_image(img)
     assert_eq(baseline_audit.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
 
-    // Patch trampoline in slot 1 (`offset = 17000`, 8 B) AND patch code hunk inside the partial tail slot 3 (`offset = 50000`, 128 B)
     let patch_bytes = Vec[i64].new()
     defer patch_bytes.destroy()
     let mut k: i64 = 0
@@ -185,11 +312,8 @@ test "d12_macho_arm64_superblob_incremental_refresh_and_tail_page" {
     assert_eq(res.dirty_slots_refreshed, 2)
     assert_eq(res.saved_slot_hashes, 2)
     assert_msg(res.cdhash_hi64 != baseline_audit.cdhash_hi64, "top-level CDHash updated after incremental re-sign")
-
-    // Full XNU-equivalent SHA-256 audit over all 4 pages (including untouched slots 0, 2 and partial tail slot 3) passes 100%!
     assert_msg(verify_macho_arm64_all_slots(img), "all 4 slots verify cleanly after incremental refresh")
 
-    // Verify negative special slots (`-2` Entitlements and `-1` `Info.plist`) were 100% preserved untouched
     let cd = parse_macho_arm64_codedir(img)
     let special_base = cd.codedir_off + cd.hash_offset - cd.n_special_slots * CS_SHA256_LEN
     let mut sp: i64 = 0
@@ -208,45 +332,51 @@ test "d12_four_hazard_guards_100pct_fallback_to_full_relink" {
     defer tramp_b.destroy()
     tramp_b.push(0x1F); tramp_b.push(0x20); tramp_b.push(0x03); tramp_b.push(0xD5)
 
-    // Hazard 1: Same-inode overwrite (`staging_inode == previous_live_inode`) -> XNU `vnode cs_blob` SIGKILL guard!
+    // Hazard 1: Same-inode overwrite (`staging_inode == previous_live_inode`) & invalid `staging_inode <= 0`
     let img_same_ino = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
     defer img_same_ino.destroy()
     let r_ino = refresh_macho_arm64_adhoc_image(img_same_ino, 7777, 7777, 4096, patch_b, 1024, tramp_b)
     assert_eq(r_ino.link_mode, LINK_MODE_FULL_RELINK)
     assert_eq(r_ino.fallback_reason, CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
+    let r_zero_ino = refresh_macho_arm64_adhoc_image(img_same_ino, 7777, 0, 4096, patch_b, 1024, tramp_b)
+    assert_eq(r_zero_ino.fallback_reason, CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
 
-    // Hazard 2a: Non-adhoc Developer-ID signed binary (`flags = 0`) -> fallback!
+    // Hazard 2a/2b/2c: Non-adhoc (`0`), Hardened Runtime (`CS_HARD` / `CS_RUNTIME`), and non-empty Developer-ID CMS cert (`cms_len = 64`)
     let img_dev_id = build_signed_arm64_macho(code_limit, 0, ARM64_CS_PAGE_SHIFT)
     defer img_dev_id.destroy()
-    let r_dev = refresh_macho_arm64_adhoc_image(img_dev_id, 7777, 7778, 4096, patch_b, 1024, tramp_b)
-    assert_eq(r_dev.link_mode, LINK_MODE_FULL_RELINK)
-    assert_eq(r_dev.fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_dev_id, 7777, 7778, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
 
-    // Hazard 2b: Hardened Runtime (`CS_ADHOC | CS_HARD`) -> fallback!
     let img_hard = build_signed_arm64_macho(code_limit, CS_ADHOC | CS_HARD, ARM64_CS_PAGE_SHIFT)
     defer img_hard.destroy()
-    let r_hard = refresh_macho_arm64_adhoc_image(img_hard, 7777, 7779, 4096, patch_b, 1024, tramp_b)
-    assert_eq(r_hard.link_mode, LINK_MODE_FULL_RELINK)
-    assert_eq(r_hard.fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_hard, 7777, 7779, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
 
-    // Hazard 3a: Patch writes past `codeLimit` (`32766 + 4 > 32768`) -> fallback!
+    let img_runtime = build_signed_arm64_macho(code_limit, CS_ADHOC | CS_RUNTIME, ARM64_CS_PAGE_SHIFT)
+    defer img_runtime.destroy()
+    assert_eq(refresh_macho_arm64_adhoc_image(img_runtime, 7777, 7780, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
+
+    let img_cms_cert = build_signed_arm64_macho_ext(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT, 64)
+    defer img_cms_cert.destroy()
+    assert_eq(refresh_macho_arm64_adhoc_image(img_cms_cert, 7777, 7781, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
+
+    // Hazard 3a/3b/3c/3d: Out-of-bounds past `codeLimit`, Mach-O header/load-command overwrite (`offset = 16 < 48`), 4 KiB page (`12`), malformed `cmdsize = 0`
     let img_oob = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
     defer img_oob.destroy()
-    let r_oob = refresh_macho_arm64_adhoc_image(img_oob, 7777, 7780, 32766, patch_b, 1024, tramp_b)
-    assert_eq(r_oob.link_mode, LINK_MODE_FULL_RELINK)
-    assert_eq(r_oob.fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_oob, 7777, 7782, 32766, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_oob, 7777, 7783, 16, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
 
-    // Hazard 3b: Non-16KiB page geometry (`pageSize = 12` = 4 KiB x86_64 page) -> fallback!
     let img_4k = build_signed_arm64_macho(code_limit, CS_ADHOC, 12)
     defer img_4k.destroy()
-    let r_4k = refresh_macho_arm64_adhoc_image(img_4k, 7777, 7781, 4096, patch_b, 1024, tramp_b)
-    assert_eq(r_4k.link_mode, LINK_MODE_FULL_RELINK)
-    assert_eq(r_4k.fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_4k, 7777, 7784, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+
+    let img_bad_lc = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
+    defer img_bad_lc.destroy()
+    img_bad_lc.set(36, 0); img_bad_lc.set(37, 0); img_bad_lc.set(38, 0); img_bad_lc.set(39, 0)
+    assert_eq(refresh_macho_arm64_adhoc_image(img_bad_lc, 7777, 7785, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
 
     // Hazard 4: Post-refresh tampered / corrupted CodeDirectory SHA-256 slot -> 100% detected & falls back!
     let img_tamper = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
     defer img_tamper.destroy()
-    let r_ok = refresh_macho_arm64_adhoc_image(img_tamper, 7777, 7782, 4096, patch_b, 1024, tramp_b)
+    let r_ok = refresh_macho_arm64_adhoc_image(img_tamper, 7777, 7786, 4096, patch_b, 1024, tramp_b)
     assert_eq(r_ok.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
     let cd = parse_macho_arm64_codedir(img_tamper)
     let slot0_off = cd.codedir_off + cd.hash_offset

@@ -17,6 +17,8 @@ pub const LC_CODE_SIGNATURE: i64 = 0x1D
 pub const CSMAGIC_EMBEDDED_SIGNATURE: i64 = 0xFADE0CC0
 pub const CSMAGIC_CODEDIRECTORY: i64 = 0xFADE0C02
 pub const CSSLOT_CODEDIRECTORY: i64 = 0
+pub const CSSLOT_ALTERNATE_CD_START: i64 = 0x1000
+pub const CSSLOT_ALTERNATE_CD_END: i64 = 0x1004
 pub const CSSLOT_CMS_SIGNATURE: i64 = 0x10000
 
 pub const CS_ADHOC: i64 = 0x00000002
@@ -63,6 +65,7 @@ pub struct MachoCodeSignPlan {
 pub struct ParsedMachoCodeDir {
     pub valid: bool
     pub fallback_reason: i64
+    pub min_writable_code_off: i64
     pub superblob_off: i64
     pub superblob_len: i64
     pub codedir_off: i64
@@ -367,6 +370,7 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     let bad_geom = ParsedMachoCodeDir {
         valid: false,
         fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
+        min_writable_code_off: 0,
         superblob_off: 0,
         superblob_len: 0,
         codedir_off: 0,
@@ -385,7 +389,8 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     let cputype = read_u32_le(image, 4)
     let ncmds = read_u32_le(image, 16)
     let sizeofcmds = read_u32_le(image, 20)
-    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || 32 + sizeofcmds > image.len() {
+    let min_code_off = 32 + sizeofcmds
+    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || ncmds <= 0 || min_code_off > image.len() {
         return bad_geom
     }
 
@@ -394,12 +399,12 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     let mut sig_len: i64 = 0
     let mut i: i64 = 0
     while i < ncmds {
-        if lc_off + 8 > image.len() {
+        if lc_off + 8 > min_code_off {
             return bad_geom
         }
         let cmd = read_u32_le(image, lc_off)
         let cmdsize = read_u32_le(image, lc_off + 4)
-        if cmdsize < 8 || lc_off + cmdsize > image.len() {
+        if cmdsize < 8 || lc_off + cmdsize > min_code_off {
             return bad_geom
         }
         if cmd == LC_CODE_SIGNATURE {
@@ -413,30 +418,39 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         i += 1
     }
 
-    if sig_off <= 0 || sig_len < 12 || sig_off + sig_len > image.len() {
+    if sig_off < min_code_off || sig_len < 12 || sig_off + sig_len > image.len() {
         return bad_geom
     }
     let sb_magic = read_u32_be(image, sig_off)
     let sb_len = read_u32_be(image, sig_off + 4)
     let sb_count = read_u32_be(image, sig_off + 8)
-    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE || sb_len < 12 + sb_count * 8 || sig_off + sb_len > image.len() {
+    let sb_hdr_end = 12 + sb_count * 8
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE || sb_count <= 0 || sb_len < sb_hdr_end || sig_off + sb_len > image.len() {
         return bad_geom
     }
 
     let mut cd_off: i64 = -1
     let mut has_non_empty_cms = false
+    let mut has_alternate_cd = false
     i = 0
     while i < sb_count {
         let idx_off = sig_off + 12 + i * 8
         let slot_type = read_u32_be(image, idx_off)
         let rel_off = read_u32_be(image, idx_off + 4)
+        if rel_off < sb_hdr_end {
+            return bad_geom
+        }
         let blob_off = sig_off + rel_off
         if blob_off + 8 > sig_off + sb_len {
             return bad_geom
         }
         if slot_type == CSSLOT_CODEDIRECTORY {
             cd_off = blob_off
+        } else if slot_type >= CSSLOT_ALTERNATE_CD_START && slot_type <= CSSLOT_ALTERNATE_CD_END {
+            has_alternate_cd = true
         } else if slot_type == CSSLOT_CMS_SIGNATURE {
+            // Note: Apple `ld64` / `lld` ad-hoc signatures may include an empty 8-byte CMS wrapper (`0xFADE0B01, len=8`);
+            // any CMS blob > 8 bytes indicates a real cryptographic certificate signature -> never overwrite!
             let cms_len = read_u32_be(image, blob_off + 4)
             if cms_len > 8 {
                 has_non_empty_cms = true
@@ -445,13 +459,15 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         i += 1
     }
 
-    if cd_off < 0 || cd_off + 44 > sig_off + sb_len {
+    if cd_off < 0 || has_alternate_cd || cd_off + 44 > sig_off + sb_len {
         return bad_geom
     }
     let cd_magic = read_u32_be(image, cd_off)
     let cd_len = read_u32_be(image, cd_off + 4)
+    let cd_version = read_u32_be(image, cd_off + 8)
     let cs_flags = read_u32_be(image, cd_off + 12)
     let hash_offset = read_u32_be(image, cd_off + 16)
+    let ident_offset = read_u32_be(image, cd_off + 20)
     let n_special = read_u32_be(image, cd_off + 24)
     let n_code = read_u32_be(image, cd_off + 28)
     let code_limit = read_u32_be(image, cd_off + 32)
@@ -462,10 +478,18 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     if cd_magic != CSMAGIC_CODEDIRECTORY || cd_off + cd_len > sig_off + sb_len {
         return bad_geom
     }
+    // Reject non-linear scatter lists (`version >= 0x20100` with `scatterOffset != 0`)
+    if cd_version >= 0x00020100 && ident_offset >= 48 && cd_off + 48 <= sig_off + sb_len {
+        let scatter_off = read_u32_be(image, cd_off + 44)
+        if scatter_off != 0 {
+            return bad_geom
+        }
+    }
     if has_non_empty_cms || (cs_flags & CS_ADHOC) == 0 || (cs_flags & (CS_HARD | CS_RUNTIME)) != 0 {
         return ParsedMachoCodeDir {
             valid: false,
             fallback_reason: CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED,
+            min_writable_code_off: min_code_off,
             superblob_off: sig_off,
             superblob_len: sb_len,
             codedir_off: cd_off,
@@ -479,16 +503,17 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         }
     }
     let expected_slots = (code_limit + ARM64_CS_PAGE_BYTES - 1) / ARM64_CS_PAGE_BYTES
-    if page_shift != ARM64_CS_PAGE_SHIFT || hash_type != CS_HASHTYPE_SHA256 || hash_size != CS_SHA256_LEN || code_limit <= 0 || code_limit > sig_off || n_code != expected_slots {
+    if page_shift != ARM64_CS_PAGE_SHIFT || hash_type != CS_HASHTYPE_SHA256 || hash_size != CS_SHA256_LEN || code_limit < min_code_off || code_limit > sig_off || n_code != expected_slots {
         return bad_geom
     }
-    if hash_offset < n_special * CS_SHA256_LEN || hash_offset + n_code * CS_SHA256_LEN > cd_len {
+    if hash_offset < 44 + n_special * CS_SHA256_LEN || hash_offset + n_code * CS_SHA256_LEN > cd_len {
         return bad_geom
     }
 
     return ParsedMachoCodeDir {
         valid: true,
         fallback_reason: CODESIGN_OK_INCREMENTAL,
+        min_writable_code_off: min_code_off,
         superblob_off: sig_off,
         superblob_len: sb_len,
         codedir_off: cd_off,
@@ -578,6 +603,19 @@ pub fn refresh_macho_arm64_adhoc_image(
         return MachoCodeSignRefreshResult {
             link_mode: LINK_MODE_FULL_RELINK,
             fallback_reason: cd.fallback_reason,
+            total_code_slots: 0,
+            dirty_slots_refreshed: 0,
+            saved_slot_hashes: 0,
+            cdhash_hi64: 0,
+            cdhash_lo64: 0,
+        }
+    }
+
+    // Protect Mach-O 64 header + load commands (`[0 .. min_writable_code_off)`) from accidental patch overwrite
+    if (patch_bytes.len() > 0 && patch_offset < cd.min_writable_code_off) || (trampoline_bytes.len() > 0 && trampoline_offset < cd.min_writable_code_off) {
+        return MachoCodeSignRefreshResult {
+            link_mode: LINK_MODE_FULL_RELINK,
+            fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
             total_code_slots: 0,
             dirty_slots_refreshed: 0,
             saved_slot_hashes: 0,

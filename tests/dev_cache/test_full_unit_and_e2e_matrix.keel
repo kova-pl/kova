@@ -1,0 +1,541 @@
+//! Comprehensive Unit & 12-Module End-to-End Integration Matrix (`D1`–`D12` · `P-KOV-102`).
+//! Covers boundary/corner unit cases across every module AND chains all 12 subsystems
+//! (`feature_gate` -> `ratchet_enforcer` -> `shm_zero_copy_comptime` -> `wire_canonical` ->
+//!  `pass_fingerprint` -> `cas_singleflight` -> `pipeline_bridge` -> `chunk_kview` ->
+//!  `lean_disk_gc` -> `lazy_dwarf_link` -> `macho_adhoc_codesign` -> `blast_canary`)
+//! in a continuous 5-epoch compiler self-hosting closed loop under `--sanitize=mem`.
+
+package dev_cache
+
+import feature_gate
+import wire_canonical
+import pass_fingerprint
+import chunk_kview
+import lean_disk_gc
+import blast_canary
+import pipeline_bridge
+import ratchet_enforcer
+import lazy_dwarf_link
+import cas_singleflight
+import shm_zero_copy_comptime
+import macho_adhoc_codesign
+import std.collections.{Vec}
+
+fn e2e_push_u32_le(buf: Vec[i64], val: i64) {
+    buf.push(val & 255)
+    buf.push((val >> 8) & 255)
+    buf.push((val >> 16) & 255)
+    buf.push((val >> 24) & 255)
+}
+
+fn e2e_push_u32_be(buf: Vec[i64], val: i64) {
+    buf.push((val >> 24) & 255)
+    buf.push((val >> 16) & 255)
+    buf.push((val >> 8) & 255)
+    buf.push(val & 255)
+}
+
+fn e2e_build_adhoc_arm64_binary(code_limit: i64) -> Vec[i64] {
+    let img = Vec[i64].new()
+    let n_special: i64 = 2
+    let n_code = (code_limit + ARM64_CS_PAGE_BYTES - 1) / ARM64_CS_PAGE_BYTES
+    let hash_offset: i64 = 48 + n_special * CS_SHA256_LEN
+    let cd_len = hash_offset + n_code * CS_SHA256_LEN
+    let sb_len = 20 + cd_len
+
+    e2e_push_u32_le(img, MH_MAGIC_64)
+    e2e_push_u32_le(img, CPU_TYPE_ARM64)
+    e2e_push_u32_le(img, 0)
+    e2e_push_u32_le(img, MH_EXECUTE)
+    e2e_push_u32_le(img, 1)
+    e2e_push_u32_le(img, 16)
+    e2e_push_u32_le(img, 0x200085)
+    e2e_push_u32_le(img, 0)
+    e2e_push_u32_le(img, LC_CODE_SIGNATURE)
+    e2e_push_u32_le(img, 16)
+    e2e_push_u32_le(img, code_limit)
+    e2e_push_u32_le(img, sb_len)
+
+    while img.len() < code_limit {
+        let p = img.len()
+        img.push(((p * 29) ^ (p >> 5) ^ 0x5C) & 255)
+    }
+
+    e2e_push_u32_be(img, CSMAGIC_EMBEDDED_SIGNATURE)
+    e2e_push_u32_be(img, sb_len)
+    e2e_push_u32_be(img, 1)
+    e2e_push_u32_be(img, CSSLOT_CODEDIRECTORY)
+    e2e_push_u32_be(img, 20)
+
+    e2e_push_u32_be(img, CSMAGIC_CODEDIRECTORY)
+    e2e_push_u32_be(img, cd_len)
+    e2e_push_u32_be(img, 0x00020400)
+    e2e_push_u32_be(img, CS_ADHOC | CS_LINKER_SIGNED)
+    e2e_push_u32_be(img, hash_offset)
+    e2e_push_u32_be(img, 44)
+    e2e_push_u32_be(img, n_special)
+    e2e_push_u32_be(img, n_code)
+    e2e_push_u32_be(img, code_limit)
+    img.push(CS_SHA256_LEN); img.push(CS_HASHTYPE_SHA256); img.push(0); img.push(ARM64_CS_PAGE_SHIFT)
+    e2e_push_u32_be(img, 0)
+    img.push(107); img.push(111); img.push(118); img.push(0)
+
+    let mut sp: i64 = 0
+    while sp < n_special * CS_SHA256_LEN {
+        img.push((0xC0 + sp) & 255)
+        sp += 1
+    }
+    let mut s: i64 = 0
+    while s < n_code {
+        let p_start = s * ARM64_CS_PAGE_BYTES
+        let mut p_end = p_start + ARM64_CS_PAGE_BYTES
+        if p_end > code_limit { p_end = code_limit }
+        let d = sha256_bytes_range(img, p_start, p_end)
+        let mut b: i64 = 0
+        while b < CS_SHA256_LEN {
+            img.push(d.index_get(b))
+            b += 1
+        }
+        d.destroy()
+        s += 1
+    }
+    return img
+}
+
+// ============================================================================
+// PART 1: BOUNDARY & CORNER-CASE UNIT TESTS ACROSS D1..D11
+// ============================================================================
+
+test "unit_d1_cli_precedence_invalid_tokens_and_quota_floor_clamp" {
+    match dev_cache_resolve_config(true, false, "off", "canary", 0) {
+        Ok(c) => { assert_eq(c.runtime_mode, DEV_MODE_OFF) },
+        Err(_) => { assert_msg(false, "unexpected Err on off override") },
+    }
+
+    match dev_cache_resolve_config(true, true, "", "", 0) {
+        Ok(c) => {
+            assert_eq(c.runtime_mode, DEV_MODE_LEAN_DISK)
+            assert_eq(c.max_disk_bytes, DEV_DEFAULT_MAX_DISK_BYTES)
+            assert_eq(c.hot_ring_bytes, DEV_HOT_RING_DEFAULT_BYTES)
+        },
+        Err(_) => { assert_msg(false, "unexpected Err on bare switch") },
+    }
+
+    let mut got_tiny_quota_err = false
+    match dev_cache_resolve_config(true, true, "", "", 1048576) {
+        Ok(_) => {},
+        Err(_) => { got_tiny_quota_err = true },
+    }
+    assert_msg(got_tiny_quota_err, "quota below 64 MiB floor fails closed")
+
+    let mut got_invalid_err = false
+    match dev_cache_resolve_config(true, false, "turbo-invalid", "", 0) {
+        Ok(_) => {},
+        Err(_) => { got_invalid_err = true },
+    }
+    assert_msg(got_invalid_err, "invalid mode token fails closed")
+
+    let mut got_disabled_err = false
+    match dev_cache_resolve_config(false, true, "", "", 0) {
+        Ok(_) => {},
+        Err(_) => { got_disabled_err = true },
+    }
+    assert_msg(got_disabled_err, "compiled-out feature rejects CLI flag")
+}
+
+test "unit_d2_d8_empty_module_ratchet_errors_and_3hop_transitive_impurity" {
+    let schema = Vec[WireTagEntry].new()
+    defer schema.destroy()
+    schema.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    schema.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x8001, semantic_id: 2, is_extension: true, is_tombstone: false })
+
+    let empty_insts = Vec[RawMirInst].new()
+    defer empty_insts.destroy()
+    match canonicalize_module_artifact(schema, empty_insts) {
+        Ok(split0) => {
+            assert_eq(split0.core_inst_count, 0)
+            assert_eq(split0.ext_inst_count, 0)
+            canonical_artifact_destroy(split0)
+        },
+        Err(_) => { assert_msg(false, "empty module must canonicalize cleanly") },
+    }
+
+    let locked = Vec[LockedRatchetRecord].new()
+    defer locked.destroy()
+    locked.push(LockedRatchetRecord { lock_line: 1, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+
+    let cands = Vec[CandidateWireDecl].new()
+    defer cands.destroy()
+    cands.push(CandidateWireDecl { decl_line: 10, has_wire_tag_attr: true, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    cands.push(CandidateWireDecl { decl_line: 11, has_wire_tag_attr: true, wire_tag_u16: 0x0102, semantic_id: 2, is_extension: false, is_tombstone: false })
+
+    let diag_deny = verify_declarations_against_ratchet_lock(locked, cands, false)
+    assert_eq(diag_deny.code, RATCHET_LOCK_ERR_UNACKNOWLEDGED_ADDITION)
+    let diag_allow = verify_declarations_against_ratchet_lock(locked, cands, true)
+    assert_eq(diag_allow.code, RATCHET_LOCK_OK)
+    assert_eq(diag_allow.appended_count, 1)
+
+    // Case A: Calling an unchecked non-invariant helper -> `PURITY_ERR_CALLS_UNCHECKED_MUTABLE`
+    let unchk = Vec[PurityFnEffectNode].new()
+    defer unchk.destroy()
+    unchk.push(PurityFnEffectNode { fn_id: 0, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 1, callee_1: -1, callee_2: -1 })
+    unchk.push(PurityFnEffectNode { fn_id: 1, is_cache_invariant: false, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    assert_eq(verify_cache_invariant_transitive_purity(unchk).status, PURITY_ERR_CALLS_UNCHECKED_MUTABLE)
+
+    // Case B: 3-hop `@cache_invariant` chain (`fn 0 -> fn 1 -> fn 2 -> fn 3 (writes_sema_slot)`) -> `PURITY_ERR_TRANSITIVE_STATE_WRITE` at `hop_depth == 3`
+    let pnodes = Vec[PurityFnEffectNode].new()
+    defer pnodes.destroy()
+    pnodes.push(PurityFnEffectNode { fn_id: 0, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 1, callee_1: -1, callee_2: -1 })
+    pnodes.push(PurityFnEffectNode { fn_id: 1, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 2, callee_1: -1, callee_2: -1 })
+    pnodes.push(PurityFnEffectNode { fn_id: 2, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 3, callee_1: -1, callee_2: -1 })
+    pnodes.push(PurityFnEffectNode { fn_id: 3, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: true, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    let pv = verify_cache_invariant_transitive_purity(pnodes)
+    assert_eq(pv.status, PURITY_ERR_TRANSITIVE_STATE_WRITE)
+    assert_eq(pv.root_invariant_fn_id, 0)
+    assert_eq(pv.offending_fn_id, 3)
+    assert_eq(pv.hop_depth, 3)
+}
+
+test "unit_d3_d4_d5_scc_cycles_fastcdc_extremes_and_gc_lease_pinning" {
+    let fn_nodes = Vec[CompilerFnNode].new()
+    defer fn_nodes.destroy()
+    fn_nodes.push(CompilerFnNode { fn_id: 0, body_ast_hash: 101, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 1, callee_1: 2, callee_2: -1 })
+    fn_nodes.push(CompilerFnNode { fn_id: 1, body_ast_hash: 202, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 0, callee_1: -1, callee_2: -1 })
+    fn_nodes.push(CompilerFnNode { fn_id: 2, body_ast_hash: 999, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    let d_a = compute_subsystem_digest(fn_nodes, 0, 0x53454D41)
+    fn_nodes.set(2, CompilerFnNode { fn_id: 2, body_ast_hash: 88888, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    let d_b = compute_subsystem_digest(fn_nodes, 0, 0x53454D41)
+    assert_eq(d_a, d_b)
+
+    let empty_s = Vec[i64].new()
+    defer empty_s.destroy()
+    let c0 = fastcdc_cut_stream(empty_s, FASTCDC_MIN_BYTES, FASTCDC_AVG_MASK_8K, FASTCDC_MAX_BYTES)
+    defer c0.destroy()
+    assert_eq(c0.len(), 0)
+
+    let tiny_s = Vec[i64].new()
+    defer tiny_s.destroy()
+    let mut i: i64 = 0
+    while i < 128 { tiny_s.push(i); i += 1 }
+    let c_tiny = fastcdc_cut_stream(tiny_s, FASTCDC_MIN_BYTES, FASTCDC_AVG_MASK_8K, FASTCDC_MAX_BYTES)
+    defer c_tiny.destroy()
+    assert_eq(c_tiny.len(), 1)
+    assert_eq(c_tiny.index_get(0).length, 128)
+
+    let zero70k = Vec[i64].new()
+    defer zero70k.destroy()
+    i = 0
+    while i < 71680 { zero70k.push(0); i += 1 }
+    let c_70k = fastcdc_cut_stream(zero70k, FASTCDC_MIN_BYTES, FASTCDC_AVG_MASK_8K, FASTCDC_MAX_BYTES)
+    defer c_70k.destroy()
+    assert_msg(c_70k.len() >= 3, "70 KiB uniform stream forced-cut at <= 32 KiB max_size")
+    assert_msg(c_70k.index_get(0).length <= FASTCDC_MAX_BYTES, "chunk respects FASTCDC_MAX_BYTES")
+
+    let pool = Vec[StoredChunkMeta].new()
+    defer pool.destroy()
+    pool.push(StoredChunkMeta { chunk_id: 10, size_bytes: 600, recompute_us: 10, hit_count: 1, gdsf_clock: 0, active_lease_readers: 1, pinned_by_active_kview: false, is_stage1_transient: false, retired: false })
+    pool.push(StoredChunkMeta { chunk_id: 20, size_bytes: 600, recompute_us: 500, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: false, is_stage1_transient: false, retired: false })
+    let gc_out = run_lease_safe_gdsf_gc(pool, 700)
+    assert_eq(gc_out.status, GC_STATUS_OK)
+    assert_msg(!pool.index_get(0).retired, "chunk with active Singleflight lease reader is protected from GC")
+    assert_msg(pool.index_get(1).retired, "unleased chunk is evicted instead")
+}
+
+test "unit_d10_d11_nested_lock_rejection_seqlock_races_and_comptime_order" {
+    let sf_tab = Vec[SingleflightSlot].new()
+    defer sf_tab.destroy()
+    let nested = cas_singleflight_acquire(sf_tab, 11, 22, 1000, 1, 500, SF_DEFAULT_LEASE_MS, false, true)
+    assert_eq(nested.role, SF_ERR_NESTED_LOCK_FORBIDDEN)
+    assert_eq(cas_singleflight_backoff_us(0), 200)
+    assert_eq(cas_singleflight_backoff_us(99), 12800)
+
+    let syms = Vec[i64].new(); defer syms.destroy(); syms.push(0xABC)
+    let mir = Vec[i64].new(); defer mir.destroy(); mir.push(0x101)
+    let init_slot = ShmSeqlockSlot { seq_generation: 0, module_id: 0, flat_words: Vec[i64].new() }
+    let pub_slot = shm_seqlock_publish_flat_view(init_slot, 7, 0x9988, syms, mir)
+
+    let torn = shm_seqlock_try_read_zero_copy(pub_slot, 7, 0x9988, 4)
+    assert_eq(torn.status, SHM_READ_FALLBACK_CONCURRENT_WRITE)
+
+    pub_slot.flat_words.set(0, 0xDEAD)
+    let corrupt = shm_seqlock_try_read_zero_copy(pub_slot, 7, 0x9988, 2)
+    assert_eq(corrupt.status, SHM_READ_FALLBACK_CORRUPT_HEADER)
+    shm_slot_destroy(pub_slot)
+
+    // `ComptimeVM` world-order invariance + unrelated-symbol mutation immunity + target-mutation invalidation!
+    let recs = Vec[ComptimeMemoRecord].new(); defer recs.destroy()
+    let dep_pool = Vec[ComptimeReadDep].new(); defer dep_pool.destroy()
+    let trace = Vec[ComptimeReadDep].new(); defer trace.destroy()
+    trace.push(ComptimeReadDep { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 50, value_digest: 901 })
+    trace.push(ComptimeReadDep { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, value_digest: 16384 })
+
+    let world1 = Vec[ComptimeWorldEntry].new(); defer world1.destroy()
+    world1.push(ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 50, current_value_digest: 901 })
+    world1.push(ComptimeWorldEntry { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, current_value_digest: 16384 })
+    world1.push(ComptimeWorldEntry { dep_kind: DEP_KIND_CONST_CELL, target_id: 999, current_value_digest: 111 })
+
+    let cold = comptime_eval_with_read_set_memo(recs, dep_pool, world1, 300, 400, trace, 7777, 180)
+    assert_msg(!cold.memo_hit, "cold eval populates memo")
+
+    // Reorder `world` entries AND mutate unrelated `target_id: 999` (`111 -> 222`) -> still 100% memo hit in `0` steps!
+    let world2 = Vec[ComptimeWorldEntry].new(); defer world2.destroy()
+    world2.push(ComptimeWorldEntry { dep_kind: DEP_KIND_CONST_CELL, target_id: 999, current_value_digest: 222 })
+    world2.push(ComptimeWorldEntry { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, current_value_digest: 16384 })
+    world2.push(ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 50, current_value_digest: 901 })
+    let hit = comptime_eval_with_read_set_memo(recs, dep_pool, world2, 300, 400, trace, 7777, 180)
+    assert_msg(hit.memo_hit, "reordered world + unrelated mutation hits memo")
+    assert_eq(hit.vm_steps_executed, 0)
+
+    // Mutate read dependency `target_id: 50` (`901 -> 902`) -> targeted invalidation re-runs VM!
+    world2.set(2, ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 50, current_value_digest: 902 })
+    let miss = comptime_eval_with_read_set_memo(recs, dep_pool, world2, 300, 400, trace, 8888, 180)
+    assert_msg(!miss.memo_hit, "mutated struct layout triggers clean recompute")
+    assert_eq(miss.result_digest, 8888)
+}
+
+// ============================================================================
+// PART 2: FULL 12-MODULE (`D1`–`D12`) 5-EPOCH COMPILER SELF-HOSTING E2E LOOP
+// ============================================================================
+
+test "e2e_d1_to_d12_five_epoch_compiler_self_host_closed_loop" {
+    let locked = Vec[LockedRatchetRecord].new()
+    defer locked.destroy()
+    locked.push(LockedRatchetRecord { lock_line: 1, wire_tag_u16: 0x0101, semantic_id: 10, is_extension: false, is_tombstone: false })
+    locked.push(LockedRatchetRecord { lock_line: 2, wire_tag_u16: 0x0102, semantic_id: 20, is_extension: false, is_tombstone: false })
+
+    let cands = Vec[CandidateWireDecl].new()
+    defer cands.destroy()
+    cands.push(CandidateWireDecl { decl_line: 10, has_wire_tag_attr: true, wire_tag_u16: 0x0101, semantic_id: 10, is_extension: false, is_tombstone: false })
+    cands.push(CandidateWireDecl { decl_line: 11, has_wire_tag_attr: true, wire_tag_u16: 0x0102, semantic_id: 20, is_extension: false, is_tombstone: false })
+    assert_eq(verify_declarations_against_ratchet_lock(locked, cands, false).code, RATCHET_LOCK_OK)
+
+    let purity_nodes = Vec[PurityFnEffectNode].new()
+    defer purity_nodes.destroy()
+    purity_nodes.push(PurityFnEffectNode { fn_id: 4, is_cache_invariant: true, is_pure_observational_leaf: true, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    assert_eq(verify_cache_invariant_transitive_purity(purity_nodes).status, PURITY_CHECK_OK)
+
+    let mut cfg = DevCacheConfig { compile_feature_enabled: true, runtime_mode: DEV_MODE_LEAN_DISK, max_disk_bytes: DEV_DEFAULT_MAX_DISK_BYTES, hot_ring_bytes: DEV_HOT_RING_DEFAULT_BYTES, canary_sample_bps: 0, active_view_window: 2 }
+    match pipeline_parse_cli_plan(true, "build", "", false, "lean-disk", "", 0, 0, false) {
+        Ok(p) => { cfg = p.config },
+        Err(_) => { assert_msg(false, "CLI plan failed") },
+    }
+    assert_eq(cfg.runtime_mode, DEV_MODE_LEAN_DISK)
+
+    let cg_v0 = Vec[CompilerFnNode].new()
+    defer cg_v0.destroy()
+    cg_v0.push(CompilerFnNode { fn_id: 0, body_ast_hash: 1001, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 5, callee_1: -1, callee_2: -1 })
+    cg_v0.push(CompilerFnNode { fn_id: 1, body_ast_hash: 2001, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 5, callee_1: -1, callee_2: -1 })
+    cg_v0.push(CompilerFnNode { fn_id: 2, body_ast_hash: 3001, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    cg_v0.push(CompilerFnNode { fn_id: 3, body_ast_hash: 4001, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: -1, callee_1: -1, callee_2: -1 })
+    cg_v0.push(CompilerFnNode { fn_id: 4, body_ast_hash: 5001, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: -1, callee_1: -1, callee_2: -1 })
+    cg_v0.push(CompilerFnNode { fn_id: 5, body_ast_hash: 9001, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+
+    let mut pd_v0 = PassDigest5 { h_parse: 0, h_sema: 0, h_comptime_mir: 0, h_native_dbg: 0, h_llvm23_rel: 0 }
+    match compute_compiler_pass_digests(cg_v0, 0, 1, 2, 3, 4, 77) {
+        Ok(d) => { pd_v0 = d },
+        Err(_) => { assert_msg(false, "pass digests v0 failed") },
+    }
+
+    let schema = Vec[WireTagEntry].new()
+    defer schema.destroy()
+    schema.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 10, is_extension: false, is_tombstone: false })
+    schema.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x0102, semantic_id: 20, is_extension: false, is_tombstone: false })
+
+    let insts_base = Vec[RawMirInst].new()
+    defer insts_base.destroy()
+    insts_base.push(RawMirInst { mem_op_ordinal: 0, global_ty_id: 500, dst_global_ssa: 10, lhs_global_ssa: 1, rhs_global_ssa: 2, has_ext_callee: false, ext_pkg_hash64: 0, ext_sym_hash64: 0, imm_const: 42, src_line: 12, src_col: 4, diag_template_id: 1 })
+
+    let obj_stream = Vec[i64].new()
+    defer obj_stream.destroy()
+    let mut b: i64 = 0
+    while b < 4096 { obj_stream.push((b * 17 + 3) & 255); b += 1 }
+
+    let mods_v0 = Vec[PipelineModuleInput].new()
+    defer mods_v0.destroy()
+    let mut m: i64 = 0
+    while m < 6 {
+        mods_v0.push(PipelineModuleInput {
+            module_id: m,
+            source_digest: 10000 + m,
+            dep_contracts_digest: 20000 + m,
+            opt_flags: 2,
+            strong_plan_digest: 300,
+            is_release_llvm23: true,
+            recompute_us: 15000,
+            insts: insts_base,
+            simulated_obj_bytes: obj_stream,
+        })
+        m += 1
+    }
+
+    let cas_hi = Vec[i64].new(); defer cas_hi.destroy()
+    let cas_lo = Vec[i64].new(); defer cas_lo.destroy()
+    let empty_prev = Vec[ModuleViewRecord].new(); defer empty_prev.destroy()
+
+    let sf_table = Vec[SingleflightSlot].new()
+    defer sf_table.destroy()
+    let sf_lead = cas_singleflight_acquire(sf_table, 0x1111, 0x2222, 4100, 1, 1000, SF_DEFAULT_LEASE_MS, false, false)
+    assert_eq(sf_lead.role, SF_ROLE_LEADER_CLAIMED)
+    let sf_follow = cas_singleflight_acquire(sf_table, 0x1111, 0x2222, 4101, 1, 1200, SF_DEFAULT_LEASE_MS, true, false)
+    assert_eq(sf_follow.role, SF_ROLE_FOLLOWER_WAIT)
+
+    match pipeline_run_build_batch(cfg, 0x9999, schema, pd_v0, mods_v0, empty_prev, false, cas_hi, cas_lo) {
+        Ok(batch_v0) => {
+            assert_eq(batch_v0.sema_executed_count, 6)
+            assert_eq(batch_v0.backend_executed_count, 6)
+            assert_msg(cas_singleflight_publish(sf_table, sf_lead.slot_index, 4100, sf_lead.takeover_generation, 0xAAA, 0xBBB), "leader publishes CAS slot")
+
+            let dwarf_plan = plan_split_dwarf_object(true, false, 0xAAA, 0xBBB, 4096, 120, cas_hi, cas_lo)
+            assert_eq(dwarf_plan.lazy_dwo_bytes_written, 0)
+            assert_msg(!dwarf_plan.dwo_materialized, "lazy .dwo stays unmaterialized until crash/LLDB")
+
+            let gc_pool = Vec[StoredChunkMeta].new()
+            defer gc_pool.destroy()
+            gc_pool.push(StoredChunkMeta { chunk_id: 1, size_bytes: 524288, recompute_us: 8000, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: false, is_stage1_transient: true, retired: false })
+            match evaporate_stage1_transients_on_parity(gc_pool, 0x7777, 0x7777) {
+                Ok(evap_bytes) => { assert_eq(evap_bytes, 524288) },
+                Err(_) => { assert_msg(false, "stage1 evaporation failed") },
+            }
+
+            cg_v0.set(5, CompilerFnNode { fn_id: 5, body_ast_hash: 99999, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+            let mut pd_v1 = pd_v0
+            match compute_compiler_pass_digests(cg_v0, 0, 1, 2, 3, 4, 77) {
+                Ok(d) => { pd_v1 = d },
+                Err(_) => { assert_msg(false, "pd_v1 failed") },
+            }
+            assert_eq(pd_v0.h_sema, pd_v1.h_sema)
+
+            let syms = Vec[i64].new(); defer syms.destroy(); syms.push(0x777)
+            let mir_w = Vec[i64].new(); defer mir_w.destroy(); mir_w.push(0x0101)
+            let shm0 = ShmSeqlockSlot { seq_generation: 0, module_id: 0, flat_words: Vec[i64].new() }
+            let shm_pub = shm_seqlock_publish_flat_view(shm0, 0, 10000, syms, mir_w)
+            let shm_hit = shm_seqlock_try_read_zero_copy(shm_pub, 0, 10000, 2)
+            assert_eq(shm_hit.status, SHM_READ_ZERO_COPY_HIT)
+            assert_eq(shm_hit.heap_allocations, 0)
+            shm_slot_destroy(shm_pub)
+
+            let memo_recs = Vec[ComptimeMemoRecord].new(); defer memo_recs.destroy()
+            let memo_deps = Vec[ComptimeReadDep].new(); defer memo_deps.destroy()
+            let world = Vec[ComptimeWorldEntry].new(); defer world.destroy()
+            world.push(ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 1, current_value_digest: 555 })
+            let trace = Vec[ComptimeReadDep].new(); defer trace.destroy()
+            trace.push(ComptimeReadDep { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 1, value_digest: 555 })
+            let ct_cold = comptime_eval_with_read_set_memo(memo_recs, memo_deps, world, 800, 900, trace, 12345, 250)
+            assert_msg(!ct_cold.memo_hit, "first comptime eval populates memo")
+            let ct_warm = comptime_eval_with_read_set_memo(memo_recs, memo_deps, world, 800, 900, trace, 12345, 250)
+            assert_msg(ct_warm.memo_hit, "second comptime eval hits read-set memo")
+            assert_eq(ct_warm.vm_steps_executed, 0)
+
+            match pipeline_run_build_batch(cfg, 0x9999, schema, pd_v1, mods_v0, batch_v0.view_records, false, cas_hi, cas_lo) {
+                Ok(batch_v1) => {
+                    assert_eq(batch_v1.sema_executed_count, 0)
+                    assert_eq(batch_v1.backend_executed_count, 0)
+
+                    cg_v0.set(1, CompilerFnNode { fn_id: 1, body_ast_hash: 2099, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 5, callee_1: -1, callee_2: -1 })
+                    let mut pd_v2 = pd_v1
+                    match compute_compiler_pass_digests(cg_v0, 0, 1, 2, 3, 4, 77) {
+                        Ok(d) => { pd_v2 = d },
+                        Err(_) => { assert_msg(false, "pd_v2 failed") },
+                    }
+                    assert_msg(pd_v2.h_sema != pd_v1.h_sema, "H_sema reflects Sema bugfix")
+
+                    let insts_changed = Vec[RawMirInst].new()
+                    defer insts_changed.destroy()
+                    insts_changed.push(RawMirInst { mem_op_ordinal: 1, global_ty_id: 500, dst_global_ssa: 10, lhs_global_ssa: 1, rhs_global_ssa: 2, has_ext_callee: false, ext_pkg_hash64: 0, ext_sym_hash64: 0, imm_const: 99, src_line: 12, src_col: 4, diag_template_id: 1 })
+                    mods_v0.set(5, PipelineModuleInput {
+                        module_id: 5,
+                        source_digest: 10005,
+                        dep_contracts_digest: 20005,
+                        opt_flags: 2,
+                        strong_plan_digest: 300,
+                        is_release_llvm23: true,
+                        recompute_us: 15000,
+                        insts: insts_changed,
+                        simulated_obj_bytes: obj_stream,
+                    })
+
+                    match pipeline_run_build_batch(cfg, 0x9999, schema, pd_v2, mods_v0, batch_v1.view_records, false, cas_hi, cas_lo) {
+                        Ok(batch_v2) => {
+                            assert_eq(batch_v2.sema_executed_count, 6)
+                            assert_eq(batch_v2.early_cutoff_saved_count, 5)
+                            assert_eq(batch_v2.backend_executed_count, 1)
+
+                            match compute_kview_blast_diff(pd_v1, pd_v2, batch_v1.view_records, batch_v2.view_records) {
+                                Ok(diff_rep) => {
+                                    assert_eq(diff_rep.changed_pass_mask, PASS_BIT_SEMA)
+                                    assert_eq(diff_rep.sema_recomputed_count, 6)
+                                    assert_eq(diff_rep.mir_early_cutoff_saved_count, 5)
+                                    assert_eq(diff_rep.codegen_changed_count, 1)
+                                    assert_eq(diff_rep.changed_module_ids.index_get(0), 5)
+                                    blast_diff_report_destroy(diff_rep)
+                                },
+                                Err(_) => { assert_msg(false, "blast diff failed") },
+                            }
+
+                            let canary_cands = Vec[CanarySampleCandidate].new()
+                            defer canary_cands.destroy()
+                            let rec0 = batch_v2.view_records.index_get(0)
+                            canary_cands.push(CanarySampleCandidate {
+                                action_id: 0,
+                                cached_logic_digest: rec0.logic_digest,
+                                cached_obj_digest: rec0.obj_digest,
+                                clean_recomputed_logic_digest: rec0.logic_digest,
+                                clean_recomputed_obj_digest: rec0.obj_digest,
+                                suspected_culprit_fn_id: 5,
+                            })
+                            let can_out = run_shadow_canary_batch(canary_cands, 42, 10000, false)
+                            assert_eq(can_out.status, CANARY_OK_VERIFIED)
+                            assert_eq(can_out.verified_clean_count, 1)
+
+                            pipeline_batch_result_destroy(batch_v2)
+                        },
+                        Err(_) => { assert_msg(false, "batch_v2 failed") },
+                    }
+                    pipeline_batch_result_destroy(batch_v1)
+                },
+                Err(_) => { assert_msg(false, "batch_v1 failed") },
+            }
+            pipeline_batch_result_destroy(batch_v0)
+        },
+        Err(_) => { assert_msg(false, "batch_v0 failed") },
+    }
+
+    // Epoch 3 & 4: Debug Hot-Patch (`D9`) + macOS `arm64` Incremental CodeSign (`D12`) + Automatic Fallback
+    let link_out = plan_debug_hot_patch_link(HotPatchLinkRequest {
+        is_debug_self_host: true,
+        abi_layout_changed: false,
+        changed_module_count: 1,
+        max_patchable_modules: 4,
+        changed_code_bytes: 4096,
+        patch_arena_free_bytes: 524288,
+        full_binary_bytes: 33554432,
+    })
+    assert_eq(link_out.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
+
+    let macho_img = e2e_build_adhoc_arm64_binary(50000)
+    defer macho_img.destroy()
+    let patch_hunk = Vec[i64].new(); defer patch_hunk.destroy()
+    patch_hunk.push(0xA0); patch_hunk.push(0x01); patch_hunk.push(0x5F); patch_hunk.push(0xD6)
+    let tramp_hunk = Vec[i64].new(); defer tramp_hunk.destroy()
+    tramp_hunk.push(0x50); tramp_hunk.push(0x00); tramp_hunk.push(0x00); tramp_hunk.push(0x58)
+
+    let cs_res = refresh_macho_arm64_adhoc_image(macho_img, 8001, 8002, 49500, patch_hunk, 1024, tramp_hunk)
+    assert_eq(cs_res.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
+    assert_eq(cs_res.dirty_slots_refreshed, 2)
+    assert_msg(verify_macho_arm64_all_slots(macho_img), "E2E hot-patched Mach-O passes full XNU slot verification")
+
+    let link_fallback = plan_debug_hot_patch_link(HotPatchLinkRequest {
+        is_debug_self_host: true,
+        abi_layout_changed: true,
+        changed_module_count: 1,
+        max_patchable_modules: 4,
+        changed_code_bytes: 4096,
+        patch_arena_free_bytes: 524288,
+        full_binary_bytes: 33554432,
+    })
+    assert_eq(link_fallback.link_mode, LINK_MODE_FULL_RELINK)
+
+    let cs_fallback = refresh_macho_arm64_adhoc_image(macho_img, 8002, 8002, 49500, patch_hunk, 1024, tramp_hunk)
+    assert_eq(cs_fallback.link_mode, LINK_MODE_FULL_RELINK)
+    assert_eq(cs_fallback.fallback_reason, CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
+}
