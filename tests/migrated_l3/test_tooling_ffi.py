@@ -156,8 +156,10 @@ fn main() -> i64 {
 /// A documented C export.
 @export(symbol: "double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
-@repr(.c) pub struct Packet { lanes: [2][3]u64; data: *mut void }
-@export fn read_packet(packet: *Packet) -> *Packet { return packet }
+@repr(.c)
+pub struct Packet { lanes: [2][3]u64; data: *mut void }
+@export
+fn read_packet(packet: *Packet) -> *Packet { return packet }
 pub enum Sample { Box { words: i64 } }
 pub trait Contract { type Item }
 """)
@@ -177,7 +179,8 @@ pub trait Contract { type Item }
             ("analysis.Contract.Item", {"kind": "type"}),
         ):
             self.assertEqual({key: symbols[name][key] for key in expected}, expected, name)
-        warnings = self.write("warning.keel", """@deprecated(since: "0.1") fn legacy() -> i64 { 1 }
+        warnings = self.write("warning.keel", """@deprecated(since: "0.1")
+fn legacy() -> i64 { 1 }
 fn use_legacy() -> i64 { legacy() }
 """)
         warned = self.invoke("check", warnings, "--emit-sema-json")
@@ -251,7 +254,8 @@ fn main() -> i64 { return sum_bytes("abc") }
         for name in exports:
             self.assertFalse(name.startswith(("keel_fn_", "keel_arena_", "keel_chunk_")), name)
 
-        with_main = self.write("shared_with_main.keel", """@export fn shared_value(value: i64) -> i64 { value + 1 }
+        with_main = self.write("shared_with_main.keel", """@export
+fn shared_value(value: i64) -> i64 { value + 1 }
 fn main() -> i64 { return 7 }
 """)
         main_library = self.root / shared_library_name("shared_with_main")
@@ -333,10 +337,10 @@ int main(int argc, char **argv) {
 
     def test_export_diagnostics(self):
         for name, program, code in (
-            ("invalid_export_alias", '@export(name: "a", symbol: "b") fn f() -> i64 { 1 }\n', "E0817"),
-            ("duplicate_export", '@export("dup") fn f() -> i64 { 1 }\n@export("dup") fn g() -> i64 { 2 }\n',
+            ("invalid_export_alias", '@export(name: "a", symbol: "b")\nfn f() -> i64 { 1 }\n', "E0817"),
+            ("duplicate_export", '@export("dup")\nfn f() -> i64 { 1 }\n@export("dup")\nfn g() -> i64 { 2 }\n',
              "E0818"),
-            ("invalid_export_signature", '@export(name: "keel_alias") fn f(value: Option[i64]) -> i64 { 1 }\n',
+            ("invalid_export_signature", '@export(name: "keel_alias")\nfn f(value: Option[i64]) -> i64 { 1 }\n',
              "E0817"),
         ):
             with self.subTest(name=name):
@@ -348,7 +352,8 @@ int main(int argc, char **argv) {
         source = self.write("native-libc.keel", """extern "c" fn strchr(s: String, byte: i32) -> *u8
 extern "c" fn malloc(size: usize) -> *mut i64
 extern "c" fn free(ptr: *mut void)
-@inline(.never) fn increment(memory: *mut i64) -> i64 {
+@inline(.never)
+fn increment(memory: *mut i64) -> i64 {
     unsafe {
         *memory += 2
         return *memory
@@ -643,14 +648,19 @@ fn write(p: *i64) { unsafe { *p = 1; } }
 
     def test_c_header_and_bindgen_round_trip(self):
         source = self.write("abi.keel", """package abi
-@repr(.c) pub struct Outer {
+@repr(.c)
+pub struct Outer {
     inner: Inner
     lanes: [2][3]u64
     title: String
     ptr: *mut void
 }
-@repr(.c) @align(16) pub struct Inner { value: f64; enabled: bool }
-@repr(.c) @align(2) pub struct Natural { value: f64 }
+@repr(.c)
+@align(16)
+pub struct Inner { value: f64; enabled: bool }
+@repr(.c)
+@align(2)
+pub struct Natural { value: f64 }
 @export(abi: .c, symbol: "read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
 @export
@@ -707,9 +717,14 @@ pub struct Item { pub count: i64; hidden: bool }
 /// Task state.
 pub enum Status { Ready, Running(i64) }
 /// An interface.
-pub trait Read { @no_suspend fn read(self) -> i64 }
+pub trait Read {
+    @no_suspend
+    fn read(self) -> i64
+}
 /// Legacy entry point.
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 @must_use("keep the count")
 @deprecated(since: "1.2", note: "Use \"new\" API", replace_with: "fresh")
 pub fn legacy(value: i64) -> i64 { value }
@@ -820,8 +835,8 @@ fn blank_reason() {
 
     def test_c_header_omits_unused_imported_record(self):
         bootstrap = self.require_bootstrap()
-        self.write("c_dependency.keel", "@repr(.c) pub struct DependencyOnly { value: u64 }\n")
-        source = self.write("unqualified.keel", "import c_dependency\n@repr(.c) pub struct Local { n: u64 }\n")
+        self.write("c_dependency.keel", "@repr(.c)\npub struct DependencyOnly { value: u64 }\n")
+        source = self.write("unqualified.keel", "import c_dependency\n@repr(.c)\npub struct Local { n: u64 }\n")
         header = self.root / "unqualified.h"
         self.check("emit-header", source, "-o", header, compiler=bootstrap)
         declarations = header.read_text(encoding="utf-8")
