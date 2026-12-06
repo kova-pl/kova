@@ -132,13 +132,18 @@ def linker_arguments(raw, build_dir):
             yield arg
 
 
-def host_libraries(cxx):
+def host_libraries(cxx, msvc_runtime):
     # Direct LLD calls need the host C++ runtime normally added by the compiler driver.
     if sys.platform == "darwin":
         return ["-lc++"]
     if sys.platform == "win32":
+        crt = {
+            "MultiThreaded": "libcpmt.lib",
+            "MultiThreadedDebug": "libcpmtd.lib",
+            "MultiThreadedDebugDLL": "msvcprtd.lib",
+        }.get(msvc_runtime, "msvcprt.lib")
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
-        return ["/debug:dwarf", "msvcprt.lib"]
+        return ["/debug:dwarf", crt]
     libraries = []
     # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
     for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):
@@ -161,6 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path, nargs="?", default=Path("build"))
     parser.add_argument("cxx", nargs="?", default=os.environ.get("CXX", "c++"))
+    parser.add_argument("--msvc-runtime", default="")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
     target = "keelc-seed-boot"
@@ -172,7 +178,7 @@ def main():
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
         # Link order and repeated archives can be significant for static linking.
-        entries.extend(lib for lib in host_libraries(args.cxx) if lib not in entries)
+        entries.extend(lib for lib in host_libraries(args.cxx, args.msvc_runtime) if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"
         rsp.write_text("".join(quote_argument(arg) + "\n" for arg in entries), encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

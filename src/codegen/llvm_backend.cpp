@@ -5775,6 +5775,21 @@ void append_native_elf_libraries(std::vector<std::string>& args) {
 #endif
     args.insert(args.end(), {"-lm", "-lc"});
 }
+#elif defined(_WIN32)
+void append_windows_link_libraries(std::vector<std::string>& args) {
+#if defined(KEEL_WIN_CRT_STATIC) && KEEL_WIN_CRT_STATIC
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    args.insert(args.end(), {"libcmtd.lib", "libvcruntimed.lib", "libucrtd.lib"});
+#else
+    args.insert(args.end(), {"libcmt.lib", "libvcruntime.lib", "libucrt.lib"});
+#endif
+#elif defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    args.insert(args.end(), {"msvcrtd.lib", "vcruntimed.lib", "ucrtd.lib"});
+#else
+    args.insert(args.end(), {"msvcrt.lib", "vcruntime.lib", "ucrt.lib"});
+#endif
+    args.insert(args.end(), {"legacy_stdio_definitions.lib", "kernel32.lib", "ws2_32.lib"});
+}
 #endif
 
 #if !defined(_WIN32)
@@ -5941,18 +5956,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
-#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
-    arg_storage.push_back("msvcrtd.lib");
-    arg_storage.push_back("vcruntimed.lib");
-    arg_storage.push_back("ucrtd.lib");
-#else
-    arg_storage.push_back("msvcrt.lib");
-    arg_storage.push_back("vcruntime.lib");
-    arg_storage.push_back("ucrt.lib");
-#endif
-    arg_storage.push_back("legacy_stdio_definitions.lib");
-    arg_storage.push_back("kernel32.lib");
-    arg_storage.push_back("ws2_32.lib");
+    append_windows_link_libraries(arg_storage);
 
     std::vector<const char*> args;
     args.reserve(arg_storage.size());
@@ -6112,18 +6116,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
-#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
-    arg_storage.push_back("msvcrtd.lib");
-    arg_storage.push_back("vcruntimed.lib");
-    arg_storage.push_back("ucrtd.lib");
-#else
-    arg_storage.push_back("msvcrt.lib");
-    arg_storage.push_back("vcruntime.lib");
-    arg_storage.push_back("ucrt.lib");
-#endif
-    arg_storage.push_back("legacy_stdio_definitions.lib");
-    arg_storage.push_back("kernel32.lib");
-    arg_storage.push_back("ws2_32.lib");
+    append_windows_link_libraries(arg_storage);
 
     std::vector<const char*> args;
     args.reserve(arg_storage.size());

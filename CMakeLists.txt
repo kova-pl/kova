@@ -121,6 +121,11 @@ endif()
 # Prefer LLD from the selected LLVM SDK before looking at platform defaults.
 find_package(LLD REQUIRED CONFIG HINTS "${LLVM_CMAKE_DIR}/../lld" ${_keel_lld_hints})
 
+# Static zlib config packages can use a different target name from FindZLIB.
+if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
+    add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
+endif()
+
 # Decide static vs shared LLVM/LLD linkage automatically based on installed LLD targets
 # (static on Ubuntu llvm-23-dev / static Windows builds; shared on Homebrew macOS)
 set(_keel_lld_is_shared FALSE)
@@ -613,7 +618,13 @@ target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
 keel_enable_warnings(keel_llvm_bridge)
 
 if(MSVC)
-    target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    set(_keel_msvc_runtime "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    target_compile_definitions(keel_codegen PRIVATE
+        "KEEL_WIN_CRT_STATIC=$<IN_LIST:${_keel_msvc_runtime},MultiThreaded;MultiThreadedDebug>"
+        "KEEL_WIN_CRT_DEBUG=$<IN_LIST:${_keel_msvc_runtime},MultiThreadedDebug;MultiThreadedDebugDLL>")
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -728,6 +739,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
+                "--msvc-runtime=${_keel_msvc_runtime}"
         DEPENDS keelc-seed-boot scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
