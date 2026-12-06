@@ -1,0 +1,312 @@
+//! D2 (KOV-915): Evolution-Resistant Stable Binary Wire Contract.
+//! - Explicit append-only `@wire_tag(u16)` ratchet registry (`wire_schema_verify_ratchet`)
+//! - `O(N)` module-local pre-order ID canonicalizer (`LocalCanonicalizer`)
+//! - Physical separation of `LogicBlob` (`CoreWireEnvelope` + sorted `ExtSideTable`)
+//!   from delta-encoded `SpanSidecar` (zero source-span or diagnostic drift in `LogicBlob`).
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const WIRE_MAGIC_LOGIC_V1: i64 = 0x4B574C31
+pub const WIRE_MAGIC_SPAN_V1: i64 = 0x4B575331
+
+pub const WIRE_RATCHET_OK: i64 = 0
+pub const WIRE_RATCHET_ERR_INVALID_TAG_RANGE: i64 = 1
+pub const WIRE_RATCHET_ERR_DUPLICATE_TAG: i64 = 2
+pub const WIRE_RATCHET_ERR_MISSING_HISTORICAL_TAG: i64 = 3
+pub const WIRE_RATCHET_ERR_SEMANTIC_ID_REASSIGNED: i64 = 4
+pub const WIRE_RATCHET_ERR_TOMBSTONE_REVIVED: i64 = 5
+
+pub struct WireTagEntry {
+    pub mem_ordinal: i64
+    pub wire_tag_u16: i64
+    pub semantic_id: i64
+    pub is_extension: bool
+    pub is_tombstone: bool
+}
+
+pub struct RawMirInst {
+    pub mem_op_ordinal: i64
+    pub global_ty_id: i64
+    pub dst_global_ssa: i64
+    pub lhs_global_ssa: i64
+    pub rhs_global_ssa: i64
+    pub has_ext_callee: bool
+    pub ext_pkg_hash64: i64
+    pub ext_sym_hash64: i64
+    pub imm_const: i64
+    pub src_line: i64
+    pub src_col: i64
+    pub diag_template_id: i64
+}
+
+pub struct CanonicalSplitArtifact {
+    pub logic_words: Vec[i64]
+    pub span_words: Vec[i64]
+    pub logic_digest_hi: i64
+    pub logic_digest_lo: i64
+    pub span_digest_hi: i64
+    pub span_digest_lo: i64
+    pub core_inst_count: i64
+    pub ext_inst_count: i64
+}
+
+pub fn canonical_artifact_destroy(art: CanonicalSplitArtifact) {
+    let lw = art.logic_words
+    let sw = art.span_words
+    lw.destroy()
+    sw.destroy()
+}
+
+// Deterministic 128-bit dual-lane FNV/Murmur-inspired word stream digest.
+@no_suspend pub fn wire_hash128_hi(words: Vec[i64]) -> i64 {
+    let p_hi: i64 = 1099511628211
+    let mut h: i64 = 1469598103934665603
+    let mut i = 0
+    while i < words.len() {
+        let w = words.index_get(i)
+        h = (h ^ w).wrapping_mul(p_hi)
+        h = h ^ ((h >> 31) & 2147483647)
+        i += 1
+    }
+    return h
+}
+
+@no_suspend pub fn wire_hash128_lo(words: Vec[i64]) -> i64 {
+    let p_lo: i64 = 3094850098213450687
+    let mut h: i64 = 7809847782465536322
+    let mut i = 0
+    while i < words.len() {
+        let w = words.index_get(i).wrapping_add(i.wrapping_mul(2654435761))
+        h = (h ^ w).wrapping_mul(p_lo)
+        h = h ^ ((h >> 29) & 536870911)
+        i += 1
+    }
+    return h
+}
+
+// Verify append-only `@wire_tag(u16)` ratchet rules between baseline and evolved compiler schemas.
+// Note: `mem_ordinal` is ALLOWED to shift freely (e.g., inserting new variants in the middle of an enum),
+// while `wire_tag_u16` -> `semantic_id` mapping is strictly immutable!
+pub fn wire_schema_verify_ratchet(
+    baseline: Vec[WireTagEntry],
+    candidate: Vec[WireTagEntry]
+) -> i64 {
+    let mut i = 0
+    while i < candidate.len() {
+        let ci = candidate.index_get(i)
+        if ci.wire_tag_u16 <= 0 || ci.wire_tag_u16 > 65535 {
+            return WIRE_RATCHET_ERR_INVALID_TAG_RANGE
+        }
+        let mut j = i + 1
+        while j < candidate.len() {
+            let cj = candidate.index_get(j)
+            if ci.wire_tag_u16 == cj.wire_tag_u16 {
+                return WIRE_RATCHET_ERR_DUPLICATE_TAG
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let mut b = 0
+    while b < baseline.len() {
+        let old_e = baseline.index_get(b)
+        let mut found = false
+        let mut c = 0
+        while c < candidate.len() {
+            let new_e = candidate.index_get(c)
+            if new_e.wire_tag_u16 == old_e.wire_tag_u16 {
+                found = true
+                if new_e.semantic_id != old_e.semantic_id {
+                    return WIRE_RATCHET_ERR_SEMANTIC_ID_REASSIGNED
+                }
+                if old_e.is_tombstone && !new_e.is_tombstone {
+                    return WIRE_RATCHET_ERR_TOMBSTONE_REVIVED
+                }
+            }
+            c += 1
+        }
+        if !found {
+            return WIRE_RATCHET_ERR_MISSING_HISTORICAL_TAG
+        }
+        b += 1
+    }
+    return WIRE_RATCHET_OK
+}
+
+fn find_wire_entry_by_mem_ordinal(schema: Vec[WireTagEntry], mem_ord: i64) -> Option[WireTagEntry] {
+    let mut i = 0
+    while i < schema.len() {
+        let e = schema.index_get(i)
+        if e.mem_ordinal == mem_ord && !e.is_tombstone {
+            return Some(e)
+        }
+        i += 1
+    }
+    return None
+}
+
+// Map global IDs (`global_ty_id` or `global_ssa_id`) to deterministic module-local `0 .. K-1` pre-order IDs.
+// Negative sentinel values (`< 0`, e.g. `-1` unused operand) remain `-1`.
+fn intern_local_id(seen_globals: Vec[i64], global_id: i64) -> i64 {
+    if global_id < 0 {
+        return -1
+    }
+    let mut idx = 0
+    while idx < seen_globals.len() {
+        if seen_globals.index_get(idx) == global_id {
+            return idx
+        }
+        idx += 1
+    }
+    let assigned = seen_globals.len()
+    seen_globals.push(global_id)
+    return assigned
+}
+
+// Canonicalize a module's raw MIR stream into physically separated `LogicBlob` and `SpanSidecar`.
+// Guarantees zero binary drift under:
+// 1. Middle insertions in compiler AST/MIR enums (`mem_op_ordinal` changes, `wire_tag_u16` invariant);
+// 2. Global `TyId` / `SsaId` / `BuiltinId` shifts (`LocalCanonicalizer` remaps to local pre-order `0..K-1`);
+// 3. Comment/whitespace line shifts or compiler diagnostic message edits (isolated in `SpanSidecar`).
+pub fn canonicalize_module_artifact(
+    schema: Vec[WireTagEntry],
+    insts: Vec[RawMirInst]
+) -> Result[CanonicalSplitArtifact, String] {
+    let seen_types = Vec[i64].new()
+    defer seen_types.destroy()
+    let seen_ssas = Vec[i64].new()
+    defer seen_ssas.destroy()
+
+    let core_stream = Vec[i64].new()
+    defer core_stream.destroy()
+    let ext_tags = Vec[i64].new()
+    defer ext_tags.destroy()
+    let ext_ords = Vec[i64].new()
+    defer ext_ords.destroy()
+    let ext_payloads = Vec[i64].new()
+    defer ext_payloads.destroy()
+
+    let span_words = Vec[i64].new()
+    span_words.push(WIRE_MAGIC_SPAN_V1)
+    span_words.push(insts.len())
+
+    let mut prev_line: i64 = 1
+    let mut prev_col: i64 = 1
+    let mut core_count: i64 = 0
+    let mut ext_count: i64 = 0
+
+    let mut i = 0
+    while i < insts.len() {
+        let inst = insts.index_get(i)
+        let entry_opt = find_wire_entry_by_mem_ordinal(schema, inst.mem_op_ordinal)
+        let entry = match entry_opt {
+            Some(v) => v,
+            None => {
+                span_words.destroy()
+                return Err("unregistered or tombstoned MIR opcode ordinal")
+            },
+        }
+
+        let local_ty = intern_local_id(seen_types, inst.global_ty_id)
+        let local_lhs = intern_local_id(seen_ssas, inst.lhs_global_ssa)
+        let local_rhs = intern_local_id(seen_ssas, inst.rhs_global_ssa)
+        let local_dst = intern_local_id(seen_ssas, inst.dst_global_ssa)
+        let pkg_h = if inst.has_ext_callee { inst.ext_pkg_hash64 } else { 0 }
+        let sym_h = if inst.has_ext_callee { inst.ext_sym_hash64 } else { 0 }
+
+        if !entry.is_extension {
+            core_stream.push(entry.wire_tag_u16)
+            core_stream.push(local_ty)
+            core_stream.push(local_dst)
+            core_stream.push(local_lhs)
+            core_stream.push(local_rhs)
+            core_stream.push(pkg_h)
+            core_stream.push(sym_h)
+            core_stream.push(inst.imm_const)
+            core_count += 1
+        } else {
+            let ext_idx = ext_tags.len()
+            ext_tags.push(entry.wire_tag_u16)
+            ext_ords.push(i)
+            ext_payloads.push(local_ty)
+            ext_payloads.push(local_dst)
+            ext_payloads.push(local_lhs)
+            ext_payloads.push(local_rhs)
+            ext_payloads.push(pkg_h)
+            ext_payloads.push(sym_h)
+            ext_payloads.push(inst.imm_const)
+            let _unused = ext_idx
+            ext_count += 1
+        }
+
+        // Delta-encode source locations and diagnostic template IDs strictly into SpanSidecar
+        let d_line = inst.src_line - prev_line
+        let d_col = inst.src_col - prev_col
+        prev_line = inst.src_line
+        prev_col = inst.src_col
+        span_words.push(d_line)
+        span_words.push(d_col)
+        span_words.push(inst.diag_template_id)
+
+        i += 1
+    }
+
+    // Sort extension side-table indices deterministically by (wire_tag_u16, inst_ordinal)
+    let ext_order = Vec[i64].new()
+    defer ext_order.destroy()
+    let mut e = 0
+    while e < ext_count {
+        ext_order.push(e)
+        e += 1
+    }
+    ext_order.sort_by(|a: i64, b: i64| {
+        let ta = ext_tags.index_get(a)
+        let tb = ext_tags.index_get(b)
+        if ta != tb {
+            return ta < tb
+        }
+        return ext_ords.index_get(a) < ext_ords.index_get(b)
+    })
+
+    let logic_words = Vec[i64].new()
+    logic_words.push(WIRE_MAGIC_LOGIC_V1)
+    logic_words.push(core_count)
+    logic_words.push(ext_count)
+    let mut c = 0
+    while c < core_stream.len() {
+        logic_words.push(core_stream.index_get(c))
+        c += 1
+    }
+    e = 0
+    while e < ext_order.len() {
+        let slot = ext_order.index_get(e)
+        logic_words.push(ext_tags.index_get(slot))
+        logic_words.push(ext_ords.index_get(slot))
+        let base = slot * 7
+        let mut k = 0
+        while k < 7 {
+            logic_words.push(ext_payloads.index_get(base + k))
+            k += 1
+        }
+        e += 1
+    }
+
+    let l_hi = wire_hash128_hi(logic_words)
+    let l_lo = wire_hash128_lo(logic_words)
+    let s_hi = wire_hash128_hi(span_words)
+    let s_lo = wire_hash128_lo(span_words)
+
+    return Ok(CanonicalSplitArtifact {
+        logic_words: logic_words,
+        span_words: span_words,
+        logic_digest_hi: l_hi,
+        logic_digest_lo: l_lo,
+        span_digest_hi: s_hi,
+        span_digest_lo: s_lo,
+        core_inst_count: core_count,
+        ext_inst_count: ext_count,
+    })
+}
