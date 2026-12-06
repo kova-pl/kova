@@ -74,6 +74,9 @@ class ReportTests(BudgetCase):
     def test_report_resolves_root_against_caller_and_ignores_generated_dirs(self) -> None:
         self.write("build/generated.cpp", "generated\n")
         self.write("cmake-build-debug/generated.cpp", "generated\n")
+        self.write("build-unified/CMakeCache.txt", "")
+        self.write("build-unified/CMakeFiles/generated.cpp", "generated\n")
+        self.write("build-source/source.cpp", "source\n")
         self.write("generated/generated.cpp", "generated\n")
         self.write("third_party/library.cpp", "vendor\n")
         result = self.run_cli("--root", ".", "--report", cwd=self.root)
@@ -81,7 +84,11 @@ class ReportTests(BudgetCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["root"], str(self.root.resolve()))
         self.assertNotIn("build", report["directories"])
+        self.assertNotIn("build-unified/CMakeFiles", report["directories"])
+        self.assertIn("build-source", report["directories"])
         self.assertNotIn("third_party", report["directories"])
+        strict = budget.build_report(self.root, strict=True)
+        self.assertEqual([item["path"] for item in strict["violations"]], ["build-source/source.cpp"])
 
     def test_missing_root_fails_with_json_and_nonzero_status(self) -> None:
         result = self.run_cli("--root", str(self.root / "missing"), "--report")

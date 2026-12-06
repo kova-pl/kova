@@ -26,6 +26,8 @@ import stat
 import sys
 from typing import Callable, Iterable, Iterator, Sequence
 
+from check_cpp_loc_guard import is_cmake_build_tree
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE_DIR = Path("native/llvm_bridge")
@@ -186,7 +188,8 @@ def _walk_inventory(root: Path, matches: Callable[[Path], bool]) -> list[Path]:
         if current_path == root:
             directories[:] = [
                 name for name in directories
-                if not any(fnmatchcase(name, pattern) for pattern in EXCLUDED_ROOT_DIRECTORIES)
+                if not is_cmake_build_tree(root / name)
+                and not any(fnmatchcase(name, pattern) for pattern in EXCLUDED_ROOT_DIRECTORIES)
             ]
         for name in directories:
             if (current_path / name).is_symlink():

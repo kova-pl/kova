@@ -157,11 +157,13 @@ class LocReportTests(GuardTests):
         self.write("native/alternate.C", b"int alternate;\rint another;\r")
         self.write("src/runtime/cpp_adapter.cpp", b"int adapter;\n")
         self.write("src/empty.cc", b"")
+        self.write("build-unified/CMakeCache.txt", b"")
 
         for path in (
             "src/main.c", "src/runtime/transport.inc", "include/keel/runtime/rt_core.h",
             "sdk/runtime/include/abi.h", "tests/probe.cpp", "benchmarks/bench.hpp",
             "build/generated.cxx", "cmake-build-debug/generated.hpp", "generated/config.h",
+            "build-unified/CMakeFiles/generated.cpp",
             "third_party/lib.hpp", "vendor/lib.cpp", ".git/metadata.cpp",
         ):
             self.write(path, b"excluded\n" * 3000)

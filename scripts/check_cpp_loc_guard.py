@@ -42,6 +42,16 @@ def raise_walk_error(error):
     raise error
 
 
+def is_cmake_build_tree(path: Path) -> bool:
+    return (
+        path.name.startswith("build-")
+        and not path.is_symlink()
+        and not (path / "CMakeLists.txt").exists()
+        and (path / "CMakeCache.txt").is_file()
+        and (path / "CMakeFiles").is_dir()
+    )
+
+
 def bridge_cache_key(root: Path, *, target: str, toolchain: dict, build_options: dict) -> str:
     """Hash the bridge input paths, exact file contents and build configuration."""
     if not target.strip() or not isinstance(toolchain, dict) or not toolchain:
@@ -100,7 +110,7 @@ def cpp_loc_report(root: Path) -> dict:
     for directory, dirs, names in os.walk(root, onerror=raise_walk_error):
         relative = Path(directory).relative_to(root)
         if relative == Path("."):
-            dirs[:] = [name for name in dirs if not any(
+            dirs[:] = [name for name in dirs if not is_cmake_build_tree(root / name) and not any(
                 fnmatchcase(name, pattern) for pattern in EXCLUDED_ROOT_DIRECTORIES
             )]
         c_headers = any(relative.is_relative_to(path) for path in c_header_dirs)
