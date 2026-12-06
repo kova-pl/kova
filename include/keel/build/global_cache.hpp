@@ -3,8 +3,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,37 +11,12 @@
 
 namespace keel::build {
 
-struct CachedActionResult;
 struct WasmChunk;
 
 // The emitter receives the chunk's own sources and logical imports. Its
 // output must be independent of both upstream uses and dependency binaries.
 using WasmChunkCompiler = std::function<bool(const WasmChunk&, std::string&, std::string&)>;
 
-inline constexpr uint32_t kSpecializationAbiRevision = 1;
-
-struct SpecializationSpec {
-    // Content identity of the defining function, including its signature and
-    // transitive implementation inputs used by the compiled specialization.
-    std::string fn_id;
-    // Canonical type spellings, in generic declaration order.
-    std::vector<std::string> concrete_type_args;
-    std::string target_abi_fingerprint;
-    // Logical package or symbol identity -> public contract digest.
-    std::map<std::string, std::string> bmeta_deps;
-    uint32_t spec_abi_rev = kSpecializationAbiRevision;
-};
-
-[[nodiscard]] std::string specialization_key(const SpecializationSpec& spec);
-
-// Canonical on-disk layout of the shared user cache:
-//   cas/<2>/<digest>          immutable content-addressed blobs
-//   cas/<2>/cgu-<key>.o      CGU objects and their digest/debug sidecars
-//   cas/<2>/kir-<key>.cgu    ordered module CGU keys
-//   ac/<2>/<key>              action cache records
-//   p/<2>/<pkg_hash>/         read-only unpacked third-party packages
-//   rt/<toolchain_target>/    shared runtime/std cache
-//   locks/<2>/<key>.lock      cross-process singleflight locks
 class GlobalCacheLayout {
 public:
     explicit GlobalCacheLayout(std::filesystem::path root);
@@ -53,9 +26,6 @@ public:
     [[nodiscard]] std::filesystem::path cgu_object_path(std::string_view key) const;
     [[nodiscard]] std::filesystem::path kir_manifest_path(std::string_view key) const;
     [[nodiscard]] std::filesystem::path action_path(std::string_view key) const;
-    [[nodiscard]] std::filesystem::path package_shard(std::string_view hash) const;
-    [[nodiscard]] std::filesystem::path package_path(std::string_view hash) const;
-    [[nodiscard]] std::filesystem::path runtime_path(std::string_view target) const;
     [[nodiscard]] std::filesystem::path lock_path(std::string_view key) const;
 
 private:
@@ -67,13 +37,6 @@ private:
 [[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
 void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
 
-struct CacheRoots {
-    std::filesystem::path global;
-    std::filesystem::path local;
-    std::string global_source;  // "explicit" / "KEEL_GLOBAL_CACHE_DIR" / "XDG_CACHE_HOME" / ...
-    bool global_packages_enabled = false;
-};
-
 // Precedence: explicit override > KEEL_GLOBAL_CACHE_DIR > XDG/HOME/LOCALAPPDATA.
 [[nodiscard]] std::filesystem::path resolve_global_cache_root(
     std::optional<std::filesystem::path> override = std::nullopt);
@@ -82,14 +45,6 @@ struct CacheRoots {
 [[nodiscard]] std::filesystem::path resolve_local_cache_root(
     const std::filesystem::path& project,
     std::optional<std::filesystem::path> override = std::nullopt);
-
-[[nodiscard]] CacheRoots resolve_cache_roots(
-    const std::filesystem::path& project,
-    std::optional<std::filesystem::path> global_override = std::nullopt,
-    std::optional<std::filesystem::path> local_override = std::nullopt);
-
-// True when the caller explicitly opted into the shared package cache.
-[[nodiscard]] bool global_package_cache_enabled();
 
 // Normalizes separators and lexical `.`/`..` components without touching the disk.
 [[nodiscard]] std::string normalize_cache_path(std::string_view path);
@@ -108,7 +63,6 @@ public:
 
     void add_mapping(std::string real_prefix, std::string virtual_prefix);
     [[nodiscard]] std::string virtualize(std::string_view path) const;
-    [[nodiscard]] std::string devirtualize(std::string_view path) const;
     [[nodiscard]] bool empty() const noexcept { return mappings_.empty(); }
     [[nodiscard]] const std::vector<PathMapping>& mappings() const noexcept { return mappings_; }
 
@@ -116,57 +70,7 @@ private:
     std::vector<PathMapping> mappings_;  // longest real prefix first
 };
 
-[[nodiscard]] std::string package_virtual_prefix(std::string_view name, std::string_view version,
-                                                 std::string_view hash);
 [[nodiscard]] std::string workspace_virtual_prefix(std::string_view package);
-[[nodiscard]] std::string virtualize_path(std::string_view path, const PathVirtualizer& virtualizer);
-[[nodiscard]] std::string devirtualize_path(std::string_view path, const PathVirtualizer& virtualizer);
-
-struct FileStatKey {
-    uint64_t device = 0;
-    uint64_t inode = 0;
-    uint64_t size = 0;
-    uint64_t mtime_ns = 0;
-
-    auto operator<=>(const FileStatKey&) const = default;
-};
-
-// Persistent `(device, inode, size, mtime_ns) -> blake3` index. A hit avoids the
-// full-file BLAKE3 read while still handing genuine content hashes to ActionKey.
-class WorkspaceHashIndex {
-public:
-    explicit WorkspaceHashIndex(std::filesystem::path index_path);
-
-    [[nodiscard]] static WorkspaceHashIndex for_local_cache(
-        const std::filesystem::path& local_root);
-
-    [[nodiscard]] std::optional<std::string> lookup(const std::filesystem::path& file) const;
-    [[nodiscard]] std::optional<std::string> hash_file(const std::filesystem::path& file,
-                                                       std::string& error);
-    [[nodiscard]] std::optional<std::string> hash_file(const std::filesystem::path& file);
-    [[nodiscard]] std::string hash_file_or_throw(const std::filesystem::path& file);
-    void remember(const std::filesystem::path& file, std::string digest);
-    void clear();
-
-    [[nodiscard]] uint64_t hits() const noexcept;
-    [[nodiscard]] uint64_t full_reads() const noexcept;
-    [[nodiscard]] bool load(std::string& error);
-    [[nodiscard]] bool save(std::string& error) const;
-    [[nodiscard]] const std::filesystem::path& index_path() const noexcept { return index_path_; }
-
-private:
-    struct Entry {
-        FileStatKey key;
-        std::string digest;
-        std::string path;
-    };
-
-    std::filesystem::path index_path_;
-    mutable std::mutex mutex_;
-    std::map<FileStatKey, Entry> entries_;
-    mutable uint64_t hits_ = 0;
-    mutable uint64_t full_reads_ = 0;
-};
 
 // RAII cross-process exclusive lock. POSIX uses flock(LOCK_EX); Windows uses LockFileEx.
 class SingleflightLock {
@@ -192,60 +96,5 @@ private:
     std::filesystem::path path_;
     bool locked_ = false;
 };
-
-struct CacheDirSizes {
-    uint64_t bytes = 0;
-    uint64_t files = 0;
-};
-
-struct CacheInfo {
-    std::filesystem::path global_root;
-    std::filesystem::path local_root;
-    uint64_t total_bytes = 0;
-    uint64_t local_bytes = 0;
-    uint64_t cas_bytes = 0;
-    uint64_t ac_bytes = 0;
-    uint64_t package_bytes = 0;
-    uint64_t runtime_bytes = 0;
-    uint64_t lock_bytes = 0;
-    uint64_t cas_count = 0;
-    uint64_t ac_count = 0;
-    uint64_t package_count = 0;
-};
-
-[[nodiscard]] CacheInfo inspect_global_cache(
-    const std::filesystem::path& global_root,
-    const std::filesystem::path& local_root = {});
-
-// Stat-only hot-path validation of a cached action result. When `full_integrity`
-// is set every blob is read and re-hashed instead of trusting `stat` metadata.
-[[nodiscard]] bool verify_cas(const std::filesystem::path& global_root,
-                              const CachedActionResult& result, bool full_integrity,
-                              std::string& error);
-[[nodiscard]] bool verify_cas(const std::filesystem::path& global_root,
-                              const CachedActionResult& result, std::string& error);
-
-struct CacheIntegrityReport {
-    uint64_t checked = 0;
-    uint64_t corrupted = 0;
-    std::vector<std::string> corrupt_digests;
-};
-
-[[nodiscard]] CacheIntegrityReport verify_integrity(
-    const std::filesystem::path& global_root);
-[[nodiscard]] bool verify_integrity(const std::filesystem::path& global_root,
-                                    const CachedActionResult& result, std::string& error);
-
-// Thin local step_dag snapshot used by the build host to skip graph evaluation.
-[[nodiscard]] bool save_step_dag_snapshot(const std::filesystem::path& local_root,
-                                          std::string_view bytes, std::string& error);
-[[nodiscard]] bool load_step_dag_snapshot(const std::filesystem::path& local_root,
-                                          std::string& bytes, std::string& error);
-
-[[nodiscard]] std::optional<uint64_t> parse_human_size(std::string_view text);
-[[nodiscard]] std::optional<uint64_t> parse_human_duration_seconds(std::string_view text);
-
-// `keelc cache info|gc|verify|clean`. Returns a process exit code.
-[[nodiscard]] int run_cache_cli(int argc, char** argv);
 
 }  // namespace keel::build

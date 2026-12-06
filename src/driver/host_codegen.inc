@@ -85,18 +85,16 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
                       const fs::path& project_root,
                       const build::WasmChunkCompiler& compile, bool app_only,
                       build::WasmStaticManifest* manifest) {
-    build::ActionCache global(build::resolve_global_cache_root());
-    build::ActionCache local(build::resolve_local_cache_root(project_root) / "wasm");
+    const build::GlobalCacheLayout global(build::resolve_global_cache_root());
+    const build::GlobalCacheLayout local(build::resolve_local_cache_root(project_root) / "wasm");
     const bool trace = std::getenv("KEEL_DEBUG_WASM_CACHE") != nullptr;
     for (const auto& package : plan.materialized_order()) {
         const auto& chunk = plan.chunks.at(package);
         auto& cache = chunk.layer == build::WasmLayer::L2 ? local : global;
-        std::string digest, error, bytes;
-        const auto hits = cache.metrics().hits;
-        if (!cache.run_wasm_chunk(chunk, compile, digest, error)) throw std::runtime_error(error);
-        if (trace)
-            std::cerr << "[wasm-cache] " << (cache.metrics().hits > hits ? "hit " : "miss ") << package << '\n';
-        if (!cache.read_blob(digest, bytes) || !write_atomic(destination / chunk.url, bytes))
+        bool hit = false;
+        const auto bytes = build::cached_wasm_chunk(cache, chunk, compile, hit);
+        if (trace) std::cerr << "[wasm-cache] " << (hit ? "hit " : "miss ") << package << '\n';
+        if (!write_atomic(destination / chunk.url, bytes))
             throw std::runtime_error("cannot materialize WASM chunk `" + chunk.url + "`");
         if (manifest) {
             const auto sha256 = common::sha256_hex(bytes);
@@ -406,24 +404,7 @@ void build_wasm_program(build::WasmChunkPlan& plan, const ir::IrModule& program,
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
                         const ProjectImportContext& project, std::string_view kir,
                         const WasmSplitBuild* split, std::string_view snapshot_json) {
-    if (kir.empty()) {
-        const auto compiler = wasm_stage1_compiler();
-        const auto opt = opts.opt_level == build::opt_size ? "s" : opts.opt_level == build::opt_min_size ? "z" :
-            std::to_string(opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
-        std::vector<std::string> args{opts.command == Options::Command::Build ? "build" : "check",
-            opts.input_path, "--target=" + opts.target_triple, "--wasm-chunks=layered", "--opt=" + opt};
-        if (opts.output_specified) args.insert(args.end(), {"-o", opts.output_path});
-        if (!opts.wasm_static_manifest.empty()) args.push_back("--wasm-static-manifest=" + opts.wasm_static_manifest);
-        if (!opts.wasm_base_url.empty()) args.push_back("--wasm-base-url=" + opts.wasm_base_url);
-        if (opts.wasm_debug) args.push_back("--wasm-debug");
-        for (const auto& [key, value] : opts.define_opts) args.push_back("-D" + key + "=" + value);
-        std::vector<const char*> argv;
-        for (const auto& arg : args) argv.push_back(arg.c_str());
-        return static_cast<int>(keel_backend_run(compiler.c_str(), argv.data(), argv.size()));
-    }
-
-    const auto snapshot = snapshot_json.empty() ? analyze_with_stage1(opts.input_path, overlay, false)
-                                                : parse_stage1_snapshot(snapshot_json);
+    const auto snapshot = parse_stage1_wasm_files(snapshot_json);
     if (!snapshot || snapshot->files.empty()) throw std::runtime_error("cannot resolve Stage-1 WASM package graph");
     const auto input = fs::weakly_canonical(fs::absolute(opts.input_path));
     const auto resolve = [&](const fs::path& path) { return fs::weakly_canonical(input.parent_path() / path); };
@@ -573,9 +554,9 @@ int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay,
 }
 
 int finish_observed_build(const Options& opts, const std::string& output, const ProjectImportContext& project,
-                           const SourceOverlay* overlay, std::span<const codegen::CoroFrameEvidence> frames,
+                           std::span<const codegen::CoroFrameEvidence> frames,
                            const codegen::KirSourceLocationTable* locations, std::string_view snapshot_json) {
-    const auto snapshot = snapshot_json.empty() ? observation_snapshot(opts.input_path, overlay) : std::string(snapshot_json);
+    const auto snapshot = snapshot_json;
     const auto sema = sema::JsonReader(snapshot).read();
     for (const auto& diagnostic : sema.at("diagnostics").items())
         if (diagnostic.at("severity").text() == "error") throw std::runtime_error(std::string(diagnostic.source));
@@ -741,7 +722,7 @@ BoundProbeSymbol bind_probe_symbol(const ir::IrFunction& fn, const sema::TypePoo
     return result;
 }
 
-int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
+int link_observed_kir(const Options& options, const ProjectImportContext& project,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
                       bool self_link, bool release_symbols, std::string_view snapshot_json) {
     sema::TypePool types;
@@ -768,7 +749,7 @@ int link_observed_kir(const Options& options, const ProjectImportContext& projec
     if (!backend.compile_object(module, object, error, codegen_options, &locations) ||
         !codegen::LlvmBackend::link_executable(object, output, error, link, codegen_options))
         throw std::runtime_error(error);
-    return finish_observed_build(options, output, project, &overlay, frames, &locations, snapshot_json);
+    return finish_observed_build(options, output, project, frames, &locations, snapshot_json);
 }
 
 void print_probe_status(std::string_view status, std::string_view data) {
@@ -777,7 +758,7 @@ void print_probe_status(std::string_view status, std::string_view data) {
               << data << "}\n";
 }
 
-int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
+int64_t run_probe_kir(const ProjectImportContext& project,
                       std::size_t input_count, const char* input, const char* kir, const char* text,
                       const char* libraries, const std::string& compiler, std::string_view coro_mode,
                       const RunProbeProgram& run, std::string_view snapshot_json) {
@@ -788,7 +769,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
             return 2;
         }
         if (input_count != 1) throw std::runtime_error("specify a single probe fixture source file");
-        const auto snapshot = snapshot_json.empty() ? observation_snapshot(input, &overlay) : std::string(snapshot_json);
+        const auto snapshot = snapshot_json;
         const auto semantic = sema::JsonReader(snapshot).read();
         const auto& declarations = semantic.at("symbols").items();
         const auto declaration = std::ranges::find_if(declarations, [&](const auto& item) {
@@ -833,7 +814,7 @@ int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& 
 
         const ScratchDirectory scratch(fs::temp_directory_path(), "keel-probe-");
         const auto object = (scratch.path / "probe.o").string();
-        const auto executable = (scratch.path / (std::string("program") + keel_host_executable_suffix())).string();
+        const auto executable = (scratch.path / (native_target_os == "windows" ? "program.exe" : "program")).string();
         const auto hits_path = (scratch.path / "hits").string();
         const auto stdout_path = (scratch.path / "stdout").string();
         const codegen::EphemeralProbeOptions probe{shadow->site().symbol, &*spec, std::move(bound.front().arguments)};

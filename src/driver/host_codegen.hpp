@@ -1,8 +1,6 @@
 #pragma once
 
 #include "keel/build/wasm_split.hpp"
-#include "keel/driver/driver.hpp"
-#include "keel/driver/project_import_context.hpp"
 #include "keel/driver/stage1_bridge.hpp"
 
 #include <cstdint>
@@ -15,7 +13,42 @@
 
 extern "C" uint64_t keel_monotonic_now_ns(void);
 
-namespace keel::driver::host_detail {
+namespace keel::driver {
+
+struct ProjectImportContext {
+    std::string root;
+    bool x_dependency = false;
+};
+
+struct Options {
+    enum class Command { Check, Build };
+    Command command = Command::Check;
+    std::string input_path;
+    std::string output_path;
+    bool output_specified = false;
+    bool json_diag = false;
+    bool release_opt = false;
+    int opt_level = -1;
+    bool wasm_debug = false;
+    bool wasm_trace = false;
+    std::string keep_object;
+    std::string obs_anchors;
+    bool verify_perf_lock = false;
+    std::string profile_metric;
+    std::string wasm_static_manifest;
+    std::string wasm_base_url;
+    std::string target_triple;
+    uint64_t bench_iterations = 10;
+    uint64_t bench_warmup = 1;
+    std::string bench_baseline;
+    bool bench_pmu = false;
+    std::string debug_symbols;
+    std::vector<std::string> extra_libs;
+};
+
+int64_t run_probe_program(const char* executable, int64_t args_start, const char* working_directory);
+
+namespace host_detail {
 
 namespace fs = std::filesystem;
 
@@ -62,7 +95,6 @@ std::string read_wasm_input(const fs::path& path);
 std::string read_binary_file(const fs::path& path, uint64_t limit);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 std::string build_opt_name(int level);
-std::string observation_snapshot(const std::string& input, const SourceOverlay* overlay);
 
 fs::path wasm_standard_source(std::string_view name);
 std::string_view wasm_helper_pack(std::string_view name);
@@ -82,16 +114,17 @@ bool link_wasm_base_chunk(const WasmBaseInputs& base, const build::WasmChunkPlan
                           const build::WasmChunk& chunk, const ScratchDirectory& scratch,
                           std::string& bytes, std::string& error);
 int execute_wasm_stage1(const Options& opts, const SourceOverlay* overlay, const ProjectImportContext& project,
-                        std::string_view kir, const WasmSplitBuild* split = nullptr, std::string_view snapshot_json = {});
+                        std::string_view kir, const WasmSplitBuild* split, std::string_view snapshot_json);
 
-int link_observed_kir(const Options& options, const ProjectImportContext& project, const SourceOverlay& overlay,
+int link_observed_kir(const Options& options, const ProjectImportContext& project,
                       const char* kir, const char* output, const char* keep_object, const char* libraries,
-                      bool self_link, bool release_symbols, std::string_view snapshot_json = {});
+                      bool self_link, bool release_symbols, std::string_view snapshot_json);
 
 using RunProbeProgram = std::function<int64_t(const std::string&, const std::string&, const std::string&)>;
-int64_t run_probe_kir(const ProjectImportContext& project, const SourceOverlay& overlay,
+int64_t run_probe_kir(const ProjectImportContext& project,
                       std::size_t input_count, const char* input, const char* kir, const char* text,
                       const char* libraries, const std::string& compiler, std::string_view coro_mode,
-                      const RunProbeProgram& run, std::string_view snapshot_json = {});
+                      const RunProbeProgram& run, std::string_view snapshot_json);
 
-}  // namespace keel::driver::host_detail
+}  // namespace host_detail
+}  // namespace keel::driver

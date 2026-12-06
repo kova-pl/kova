@@ -3,6 +3,7 @@ package keelc_stage1
 import obs_client
 import obs_agent_stream
 import obs_mtls
+import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
@@ -36,9 +37,12 @@ pub enum ObsServerResult { Idle, Rejected, Served, IoError, }
 
 fn obs_server_instance(name: String) -> bool {
     if byte_len(name) == 0 || byte_len(name) > 255 || name == "." || name == ".." { return false }
-    for i in 0..byte_len(name) {
+    let mut i = 0
+    while i < byte_len(name) {
         let ch = byte_at(name, i)
-        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45 || ch == 46 || ch == 95) { return false }
+        let width = obs_utf8_width(name, i)
+        if ch == 0 || ch == 47 || ch == 92 || width == 0 { return false }
+        i += width
     }
     return true
 }
@@ -88,10 +92,21 @@ fn obs_server_reply(request: ObsFrame, status: i64) -> Option[ObsFrame] {
     let payload = Bytes.owned_with_capacity(0) catch { return None }
     return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
 }
-fn obs_server_audit(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: String) -> bool {
+fn obs_server_opcode_name(opcode: i64) -> String {
+    let names = ["Unknown", "GetManifest", "Overview", "OpenLease", "DrillDown", "CausalSlice", "CloseLease", "PollRing"]
+    return if opcode >= 1 && opcode <= 7 { names[opcode] } else { names[0] }
+}
+
+fn obs_server_audit_record(peer: String, instance: String, request: ObsFrame, status: String) -> String {
     // Never record tokens, predicate immediates, or request payloads.
-    return (server.config.audit)("{\"schema_version\":1,\"peer_cn\":" + obs_agent_quote(peer) +
-        ",\"instance_id\":" + obs_agent_quote(instance) + f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(status) + "}\n")
+    let timestamp = unsafe { keel_wall_now_ns() }
+    return "{" + f"\"timestamp_ns\":{timestamp},\"peer_cn\":" + obs_agent_quote(peer) +
+        ",\"instance_id\":" + obs_agent_quote(instance) + ",\"opcode\":" + obs_agent_quote(obs_server_opcode_name(request.opcode)) +
+        f",\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(status) + "}\n"
+}
+
+fn obs_server_audit(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: String) -> bool {
+    return (server.config.audit)(obs_server_audit_record(peer, instance, request, status))
 }
 fn obs_server_finish(server: ObsServer, peer: String, instance: String, request: ObsFrame, status: i64) -> Option[ObsFrame] {
     let _logged = obs_server_audit(server, peer, instance, request, obs_status_name(status))
@@ -274,8 +289,7 @@ fn obs_server_missing(missing: String, reason: String) -> String {
 // complete JSON envelope, with equal byte/tokens counts (byte_bounded).
 pub fn obs_server_catalog(config: ObsServerConfig, discovery: ObsServerDiscovery, peer: String, request: ObsFrame, max_tokens: i64, deadline: u64) -> Option[ObsFrame] {
     let finish: fn(i64, String) -> Option[ObsFrame] = move |status: i64, json: String| -> Option[ObsFrame] {
-        let _logged = (config.audit)("{\"schema_version\":1,\"peer_cn\":" + obs_agent_quote(peer) +
-            f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(obs_status_name(status)) + "}\n")
+        let _logged = (config.audit)(obs_server_audit_record(peer, "", request, obs_status_name(status)))
         let payload = Bytes.owned_from_str(json) catch { return None }
         return Some(ObsFrame { opcode: request.opcode, flags: 0, request_id: request.request_id, status: status, payload: payload })
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/options.hpp"
 
@@ -372,5 +373,10 @@ private:
         values.erase(std::unique(values.begin(), values.end()), values.end());
     }
 };
+
+
+class GlobalCacheLayout;
+[[nodiscard]] std::string cached_wasm_chunk(const GlobalCacheLayout& layout, const WasmChunk& chunk,
+                                            const WasmChunkCompiler& compile, bool& hit);
 
 }  // namespace keel::build
