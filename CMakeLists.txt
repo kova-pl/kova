@@ -838,8 +838,9 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     return()
 endif()
 
-# The native daemon uses POSIX listener and signal primitives.
-if(UNIX)
+# Build the native daemon on all supported compiler hosts. Its trusted UDS
+# deployment mode is available where the POSIX obs transport is present.
+if(UNIX OR WIN32)
     set(_keel_obsd_dir "${CMAKE_CURRENT_BINARY_DIR}/obsd-bin")
     set(_keel_obsd_exe "${_keel_obsd_dir}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
     set(KEEL_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
@@ -1508,7 +1509,10 @@ add_test(NAME keelc_ed25519_tests
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
             "$<TARGET_FILE:keel_l3_ed25519_probe>")
 
-if(KEEL_OBSD_EXECUTABLE)
+if(WIN32 AND KEEL_OBSD_EXECUTABLE)
+    add_test(NAME keelc_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
+endif()
+if(UNIX AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME keelc_obs_client_cursor_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
                 --keelc "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")

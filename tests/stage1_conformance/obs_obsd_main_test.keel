@@ -14,6 +14,17 @@ import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.process.{Cmd}
 import std.json.{json_get_i64}
 
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+
+fn obsd_test_sockaddr(bytes: Bytes) {
+    if unsafe { keel_rt_host_os() } == "macos" {
+        bytes.set(0, builtin.truncate[u8](bytes.len())) catch {}
+        bytes.set(1, builtin.truncate[u8](1)) catch {}
+    } else {
+        let _family = obs_write_le(bytes, 0, 2, 1)
+    }
+}
+
 fn obsd_test_tls_config() {
     let valid = ObsMtlsConfig { cert: "server.pem", key: "server.key", client_ca: "ca.pem" }
     assert_msg(obs_mtls_config_valid(valid), "complete TLS credentials")
@@ -34,7 +45,7 @@ fn obsd_test_fatal_accept(listener: ObsMtlsListener, deadline: u64) {
 fn obsd_test_accept_errors() {
     // Native errno values for ECONNABORTED / ECONNRESET and fatal listener
     // failures EBADF / EINVAL / ENOTSOCK on the selected POSIX target.
-    let macos = obsd_socket_level() == 65535
+    let macos = unsafe { keel_rt_host_os() } == "macos"
     for error in [if macos { 53 } else { 103 }, if macos { 54 } else { 104 }] {
         assert_msg(obs_mtls_accept_retry(builtin.lossy_to[i32](error)), "aborted connection can retry")
     }
@@ -51,9 +62,9 @@ fn obsd_test_accept_errors() {
     // A connected socket is not a listener: exercise native EINVAL/ENOTSOCK,
     // including propagation out of the isolated accept worker before expiry.
     let pair = Bytes.owned_with_capacity(8) catch { assert_msg(false, "socketpair allocation"); return }; defer pair.destroy(); pair.set_len(8)
-    assert_eq(unsafe { socketpair(1, 1, 0, pair.as_mut_ptr()) }, builtin.truncate[i32](0))
+    assert_eq(unsafe { keel_rt_host_socket_pair(pair.as_mut_ptr()) }, builtin.truncate[i32](0))
     let fd = builtin.lossy_to[i32](obs_read_le(pair, 0, 4)); let peer = builtin.lossy_to[i32](obs_read_le(pair, 4, 4))
-    defer { let _closed = unsafe { close(fd) }; let _peer = unsafe { close(peer) } }
+    defer { let _closed = unsafe { keel_rt_host_close(fd) }; let _peer = unsafe { keel_rt_host_close(peer) } }
     let _socket = state.set(0, builtin.to[i64](fd))
     obsd_test_fatal_accept(listener, 0)
     obsd_test_fatal_accept(listener, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000)
@@ -208,7 +219,7 @@ fn obsd_test_cli() {
     let _v = values.pop(); let _k = values.pop(); values.push("--max-tokens"); values.push("65537"); assert_msg(obsd_parse_args(values).is_err(), "hard wire cap")
 }
 fn obsd_test_socket(path: String) -> i32 {
-    let address = Bytes.owned_with_capacity(106) catch { assert_msg(false, "address"); return -1 }; defer address.destroy(); address.set_len(106); obsd_sockaddr(address)
+    let address = Bytes.owned_with_capacity(106) catch { assert_msg(false, "address"); return -1 }; defer address.destroy(); address.set_len(106); obsd_test_sockaddr(address)
     for i in 0..byte_len(path) { address.set(2 + i, builtin.truncate[u8](byte_at(path, i))) catch { assert_msg(false, "path length"); return -1 } }
     let fd = unsafe { socket(1, 1, 0) }; assert_msg(fd >= 0, "socket")
     assert_eq(unsafe { bind(fd, address.as_mut_ptr(), 106) }, builtin.truncate[i32](0)); assert_eq(unsafe { chmod(path, 384) }, builtin.truncate[i32](0)); return fd
@@ -218,12 +229,12 @@ fn obsd_test_posix() {
     template.push_byte(builtin.truncate[u8](0)) catch { return }
     assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "private temporary directory"); template.set_len(template.len() - 1)
     let path = template.to_str() catch { return }; defer { let _removed = unsafe { keel_remove_dir(path) } }
-    let sockets = Vec[i32].new(); defer { for fd in sockets { let _closed = unsafe { close(fd) } }; sockets.destroy() }
+    let sockets = Vec[i32].new(); defer { for fd in sockets { let _closed = unsafe { keel_rt_host_close(fd) } }; sockets.destroy() }
     for name in ["z.sock", "b.sock", "a.sock"] { sockets.push(obsd_test_socket(path + "/" + name)) }
     defer { for name in ["z.sock", "b.sock", "a.sock", "alias.sock", "regular", "audit.jsonl"] { let _removed = unsafe { keel_remove_file(path + "/" + name) } } }
     assert_eq(unsafe { keel_write_file(path + "/regular", "") }, 0)
     assert_eq(unsafe { symlink(path + "/a.sock", path + "/alias.sock") }, builtin.truncate[i32](0))
-    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted private directory"); return }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted private directory"); return }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let found = obsd_discover(directory, 2) catch { assert_msg(false, "discover sockets"); return }; defer found.names.destroy()
     assert_msg(found.limited && !found.unavailable, "real UDS cap"); assert_eq(found.names.len(), 2); assert_eq(found.names.index_get(0), "a.sock"); assert_eq(found.names.index_get(1), "b.sock")
     assert_msg(obsd_socket_identity(directory, "alias.sock").is_none(), "reject symlink socket")
@@ -241,7 +252,7 @@ fn obsd_test_posix() {
 struct ObsdTestTlsJob { fd: i64, config: ObsMtlsConfig, deadline: u64, result: Vec[i64], }
 fn obsd_test_tls_exchange(server: ObsMtlsConfig, config: ObsMtlsConfig, hostname: String, server_cn: String, expected: bool) {
     let pair = Bytes.owned_with_capacity(8) catch { assert_msg(false, "socketpair allocation"); return }; defer pair.destroy(); pair.set_len(8)
-    assert_eq(unsafe { socketpair(1, 1, 0, pair.as_mut_ptr()) }, builtin.truncate[i32](0))
+    assert_eq(unsafe { keel_rt_host_socket_pair(pair.as_mut_ptr()) }, builtin.truncate[i32](0))
     let server_fd = builtin.lossy_to[i64](obs_read_le(pair, 0, 4)); let client_fd = builtin.lossy_to[i64](obs_read_le(pair, 4, 4))
     let manager = unsafe { keel_vthread_isolated_create(1, 1) }; assert_msg(manager != 0, "TLS worker"); defer { unsafe { keel_vthread_destroy(manager) } }
     let until = unsafe { keel_monotonic_now_ns() } + 2000000000
@@ -301,7 +312,7 @@ fn obsd_test_tls_files() {
     assert_msg(!obsd_tls_valid(ObsMtlsConfig { cert: path + "/missing.pem", key: valid.key, client_ca: valid.client_ca }), "missing certificate rejected")
     assert_msg(!obsd_tls_valid(ObsMtlsConfig { cert: valid.cert, key: valid.cert, client_ca: valid.client_ca }), "invalid private key rejected")
     assert_msg(!obsd_tls_valid(ObsMtlsConfig { cert: valid.cert, key: valid.key, client_ca: path + "/bad.pem" }), "malformed CA rejected")
-    let Some(directory) = obsd_directory(path) else { assert_msg(false, "private deployment directory"); return }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let Some(directory) = obsd_directory(path) else { assert_msg(false, "private deployment directory"); return }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let empty = obsd_discover(directory, 2) catch { assert_msg(false, "enumerate regular files"); return }; defer empty.names.destroy()
     assert_msg(empty.names.len() == 0 && !empty.unavailable, "real directory filters non-sockets")
     assert_msg(obsd_audit(path + "/audit.jsonl", "{}\n"), "durable audit append")

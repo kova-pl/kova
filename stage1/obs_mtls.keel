@@ -2,7 +2,6 @@ package keelc_stage1
 
 import obs_client
 import runtime_abi
-import platform_errno
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
@@ -73,26 +72,18 @@ pub fn obs_mtls_listener_close(listener: ObsMtlsListener) {
 pub fn obs_mtls_listener_destroy(listener: ObsMtlsListener) {
     obs_mtls_listener_close(listener); listener.fd.destroy()
 }
-@cfg(target_os: "windows")
-extern "C" fn WSAGetLastError() -> i32
-@cfg(target_os: "macos")
-fn obs_mtls_socket_error() -> i32 { return unsafe { *__error() } }
-@cfg(target_os: "linux")
-fn obs_mtls_socket_error() -> i32 { return unsafe { *__errno_location() } }
-@cfg(target_os: "windows")
-fn obs_mtls_socket_error() -> i32 { return unsafe { WSAGetLastError() } }
-@cfg(target_os: "macos")
-fn obs_mtls_accept_retry(error: i32) -> bool { return error == 53 || error == 54 } // ECONNABORTED, ECONNRESET
-@cfg(target_os: "linux")
-fn obs_mtls_accept_retry(error: i32) -> bool { return error == 103 || error == 104 }
-@cfg(target_os: "windows")
-fn obs_mtls_accept_retry(error: i32) -> bool { return error == 10053 || error == 10054 }
+extern "C" fn keel_rt_host_socket_error() -> i32
+extern "C" fn keel_rt_host_accept_retry(error: i32) -> i32
+
+fn obs_mtls_accept_retry(error: i32) -> bool {
+    return unsafe { keel_rt_host_accept_retry(error) } != 0
+}
 fn obs_mtls_accept_socket(fd: i64) -> i64 {
     let stream = unsafe { keel_tcp_accept(fd) }
     // Capture thread-local errno before scope teardown or any other runtime
     // call. -2 carries a connection abort/reset across the worker boundary;
     // descriptor and listener failures retain the fatal -1 result.
-    if stream < 0 && obs_mtls_accept_retry(obs_mtls_socket_error()) { return -2 }
+    if stream < 0 && obs_mtls_accept_retry(unsafe { keel_rt_host_socket_error() }) { return -2 }
     return stream
 }
 fn obs_mtls_accept_fd(fd: i64, deadline: u64) -> i64 {

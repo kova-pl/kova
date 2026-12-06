@@ -16,13 +16,19 @@
 #include <sys/stat.h>
 
 #if defined(_WIN32)
+#include <winsock2.h>
 #include <windows.h>
 #include <io.h>
 #include <wchar.h>
 #else
 #include <dirent.h>
+#include <poll.h>
+#include <stddef.h>
 #include <spawn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -468,5 +474,235 @@ void keel_rt_host_binary_stdio(void) {
 #if defined(_WIN32)
     _setmode(0, _O_BINARY);
     _setmode(1, _O_BINARY);
+#endif
+}
+
+int keel_rt_host_dir_fd(int64_t directory) {
+#if defined(_WIN32)
+    (void)directory;
+    return -1;
+#else
+    return dirfd((host_dir_t *)(intptr_t)directory);
+#endif
+}
+
+void keel_rt_host_dir_rewind(int64_t directory) {
+#if defined(_WIN32)
+    (void)directory;
+#else
+    rewinddir((host_dir_t *)(intptr_t)directory);
+#endif
+}
+
+int keel_rt_host_file_identity(const char *path, int fd, int follow, uint64_t fields[4]) {
+#if defined(_WIN32)
+    (void)path;
+    (void)fd;
+    (void)follow;
+    (void)fields;
+    return -1;
+#else
+    struct stat info;
+    const int status = fd >= 0 ? fstat(fd, &info)
+                     : follow ? stat(path, &info)
+                     : lstat(path, &info);
+    if (status != 0) return -1;
+    fields[0] = (uint64_t)info.st_dev;
+    fields[1] = (uint64_t)info.st_ino;
+    fields[2] = (uint64_t)info.st_uid;
+    fields[3] = (uint64_t)info.st_mode;
+    return 0;
+#endif
+}
+
+uint32_t keel_rt_host_euid(void) {
+#if defined(_WIN32)
+    return UINT32_MAX;
+#else
+    return (uint32_t)geteuid();
+#endif
+}
+
+int keel_rt_host_socket_error(void) {
+#if defined(_WIN32)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+int keel_rt_host_accept_retry(int error) {
+#if defined(_WIN32)
+    return error == WSAECONNABORTED || error == WSAECONNRESET;
+#else
+    return error == ECONNABORTED || error == ECONNRESET;
+#endif
+}
+
+#if !defined(_WIN32)
+static bool host_socket_wait(int fd, short events, uint64_t deadline) {
+    struct pollfd ready = { .fd = fd, .events = events };
+    for (;;) {
+        struct timespec time;
+        if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return false;
+        const uint64_t now = (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_nsec;
+        if (now >= deadline) return false;
+        const uint64_t remaining = deadline - now;
+        const uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
+        const int status = poll(&ready, 1, ms > INT_MAX ? INT_MAX : (int)ms);
+        if (status > 0) return (ready.revents & (events | POLLHUP)) != 0;
+        if (status == 0 || errno != EINTR) return false;
+    }
+}
+#endif
+
+int keel_rt_host_unix_connect(const char *path, uint64_t deadline) {
+#if defined(_WIN32)
+    (void)path;
+    (void)deadline;
+    return -1;
+#else
+    struct sockaddr_un address = {0};
+    const size_t length = strlen(path);
+    if (!length || length >= sizeof(address.sun_path)) return -1;
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + 1);
+    address.sun_family = AF_UNIX;
+#if defined(__APPLE__)
+    address.sun_len = (uint8_t)size;
+#endif
+    memcpy(address.sun_path, path, length + 1);
+#if defined(__linux__)
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0) return -1;
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto fail;
+#endif
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) goto fail;
+#endif
+    if (connect(fd, (const struct sockaddr *)&address, size) == 0) return fd;
+    if (errno == EINPROGRESS && host_socket_wait(fd, POLLOUT, deadline)) {
+        int error = 0;
+        socklen_t error_size = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_size) == 0 && error == 0)
+            return fd;
+    }
+#if !defined(__linux__) || defined(SO_NOSIGPIPE)
+fail:
+#endif
+    close(fd);
+    return -1;
+#endif
+}
+
+int keel_rt_host_unix_transfer(int fd, void *data, int64_t length, int writing, uint64_t deadline) {
+#if defined(_WIN32)
+    (void)fd;
+    (void)data;
+    (void)length;
+    (void)writing;
+    (void)deadline;
+    return -1;
+#else
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
+    if (length < 0 || length > INT_MAX) return -1;
+    unsigned char *bytes = data;
+    size_t remaining = (size_t)length;
+    while (remaining) {
+        if (!host_socket_wait(fd, writing ? POLLOUT : POLLIN, deadline)) return -1;
+        const ssize_t count = writing ? send(fd, bytes, remaining, send_flags)
+                                      : recv(fd, bytes, remaining, 0);
+        if (count > 0) {
+            bytes += count;
+            remaining -= (size_t)count;
+        } else if (count == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            return -1;
+        }
+    }
+    return 0;
+#endif
+}
+
+int keel_rt_host_socket_pair(int32_t fds[2]) {
+#if defined(_WIN32)
+    (void)fds;
+    return -1;
+#else
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return -1;
+    fds[0] = pair[0];
+    fds[1] = pair[1];
+    return 0;
+#endif
+}
+
+int keel_rt_host_close(int fd) {
+#if defined(_WIN32)
+    return _close(fd);
+#else
+    return close(fd);
+#endif
+}
+
+int keel_rt_host_audit_open(int directory, const char *name) {
+#if defined(_WIN32)
+    (void)directory;
+    (void)name;
+    return -1;
+#else
+    return openat(directory, name, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+#endif
+}
+
+int keel_rt_host_audit_write(const char *path, const char *record, int64_t length) {
+    if (length <= 0 || length > INT_MAX) return -1;
+#if defined(_WIN32)
+    if (length > 65536) return -1;
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const HANDLE file = CreateFileW(wide, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                                    FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD count = 0;
+    const bool written = GetFileType(file) == FILE_TYPE_DISK &&
+                         GetFileInformationByHandle(file, &info) &&
+                         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                         WriteFile(file, record, (DWORD)length, &count, NULL) &&
+                         count == (DWORD)length && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file) != 0;
+#else
+    const int fd = openat(AT_FDCWD, path,
+                          O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    struct stat info;
+    const bool written = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+                         keel_rt_host_write(fd, record, length) == length && fsync(fd) == 0;
+    const bool closed = close(fd) == 0;
+#endif
+    return written && closed ? 0 : -1;
+}
+
+int keel_rt_host_unlink(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _wunlink(wide);
+    const int error = errno;
+    free(wide);
+    errno = error;
+    return status;
+#else
+    return unlink(path);
 #endif
 }

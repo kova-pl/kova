@@ -25,6 +25,9 @@ extern "C" fn getrlimit(resource: i32, limit: *mut u8) -> i32
 extern "C" fn setrlimit(resource: i32, limit: *mut u8) -> i32
 extern "C" fn raise(signal: i32) -> i32
 
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+extern "C" fn send(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
+
 fn e2e_bytes(size: i64) -> Bytes {
     let bytes = Bytes.owned_with_capacity(size) catch { assert_msg(false, "e2e allocation"); return e2e_bytes(0) }
     bytes.set_len(size); return bytes
@@ -71,7 +74,7 @@ fn e2e_peer(path: String) -> i64 {
     let address = e2e_bytes(106); defer address.destroy(); e2e_sockaddr(address)
     let socket_path = path + "/control.sock"
     for i in 0..byte_len(socket_path) { assert_msg(obs_write_le(address, 2 + i, 1, builtin.lossy_to[u64](byte_at(socket_path, i))), "socket path") }
-    let fd = unsafe { socket(1, 1, 0) }; assert_msg(fd >= 0, "UDS socket"); defer { let _closed = unsafe { close(fd) } }
+    let fd = unsafe { socket(1, 1, 0) }; assert_msg(fd >= 0, "UDS socket"); defer { let _closed = unsafe { keel_rt_host_close(fd) } }
     assert_msg(unsafe { bind(fd, address.as_mut_ptr(), 106) } == 0, "bind real UDS listener")
     assert_eq(unsafe { chmod(socket_path, 384) }, builtin.truncate[i32](0))
     assert_eq(unsafe { listen(fd, 4) }, builtin.truncate[i32](0))
@@ -80,7 +83,7 @@ fn e2e_peer(path: String) -> i64 {
     // One direct exchange and the two manifest checks in routed dispatch.
     for _ in 0..3 {
         let peer = unsafe { accept(fd, ptr.from_addr[*mut u8](0), ptr.from_addr[*mut u8](0)) }
-        assert_msg(peer >= 0, "UDS accept"); defer { let _closed = unsafe { close(peer) } }
+        assert_msg(peer >= 0, "UDS accept"); defer { let _closed = unsafe { keel_rt_host_close(peer) } }
         let request = e2e_bytes(32); defer request.destroy(); e2e_transfer(peer, request, 0, 32, false)
         let Some(frame) = obs_decode_frame(request) else { assert_msg(false, "manifest request"); return 1 }; defer frame.payload.destroy()
         assert_eq(frame.opcode, 1); assert_eq(frame.payload.len(), 0)
@@ -94,7 +97,7 @@ fn e2e_peer(path: String) -> i64 {
     return 0
 }
 fn e2e_client(path: String) -> i64 {
-    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted directory"); return 1 }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted directory"); return 1 }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let Some(identity) = obsd_socket_identity(directory, "control.sock") else { assert_msg(false, "C99 identity"); return 1 }; defer identity.destroy()
     assert_eq(identity.len(), 24)
     let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "C99 discovery"); return 1 }; defer discovered.names.destroy()
@@ -147,7 +150,7 @@ fn e2e_audit_limit(path: String) -> i64 {
     return 0
 }
 fn e2e_audit(path: String) {
-    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted private directory"); return }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted private directory"); return }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let log = path + "/audit.jsonl"; let startup = "{\"schema_version\":1,\"event\":\"startup\"}\n"
     assert_msg(!obsd_audit(log, ""), "empty append rejected")
     assert_msg(obsd_audit_start(log), "new log initialization")

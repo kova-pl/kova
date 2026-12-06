@@ -34,6 +34,24 @@ int64_t keel_rt_host_dir_open(const char *path);
 const char *keel_rt_host_dir_next(int64_t directory, int64_t *kind_out);
 void keel_rt_host_dir_close(int64_t directory);
 
+/* Pinned POSIX directory descriptors are used by the obsd UDS transport. */
+int keel_rt_host_dir_fd(int64_t directory);
+void keel_rt_host_dir_rewind(int64_t directory);
+/* Write device, inode, owner and mode to four consecutive 64-bit slots. */
+int keel_rt_host_file_identity(const char *path, int fd, int follow, uint64_t fields[4]);
+uint32_t keel_rt_host_euid(void);
+
+int keel_rt_host_socket_error(void);
+int keel_rt_host_accept_retry(int error);
+int keel_rt_host_unix_connect(const char *path, uint64_t deadline);
+int keel_rt_host_unix_transfer(int fd, void *data, int64_t length, int writing, uint64_t deadline);
+int keel_rt_host_socket_pair(int32_t fds[2]);
+int keel_rt_host_close(int fd);
+
+int keel_rt_host_audit_open(int directory, const char *name);
+int keel_rt_host_audit_write(const char *path, const char *record, int64_t length);
+int keel_rt_host_unlink(const char *path);
+
 int keel_rt_host_setenv(const char *key, const char *value);
 int keel_rt_host_unsetenv(const char *key);
 /* The environment vector is borrowed until the next environment mutation. */

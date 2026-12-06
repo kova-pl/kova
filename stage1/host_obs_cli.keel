@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import runtime_abi
+import platform_errno
 import process
 import driver_stdio
 import build_cas
@@ -16,115 +17,23 @@ import std.text.{ends_with}
 // The obs command owns policy, framing and rendering in Keel. Native calls
 // below are the existing socket/TLS and durable audit primitives only.
 extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
-// Darwin syscall entry points have fixed arguments; variadic libc wrappers
-// would read mode/flags from the stack on arm64.
-extern "C" fn openat(directory: i32, path: String, flags: i32, mode: i32) -> i32
-extern "C" fn close(fd: i32) -> i32
-extern "C" fn fstat(fd: i32, info: *mut u8) -> i32
-extern "C" fn fsync(fd: i32) -> i32
-extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
-extern "C" fn connect(fd: i32, address: *mut u8, length: u32) -> i32
-extern "C" fn fcntl(fd: i32, command: i32, value: i32) -> i32
-extern "C" fn setsockopt(fd: i32, level: i32, option: i32, value: *mut u8, length: u32) -> i32
-extern "C" fn send(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
-extern "C" fn recv(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
-@cfg(target_os: "macos")
-extern "C" fn __openat(directory: i32, path: String, flags: i32, mode: i32) -> i32
-@cfg(target_os: "macos")
-extern "C" fn __fcntl(fd: i32, command: i32, value: i64) -> i32
-@cfg(target_os: "macos")
-extern "C" fn poll(descriptor: *mut u8, count: u32, timeout: i32) -> i32
-@cfg(target_os: "linux")
-extern "C" fn poll(descriptor: *mut u8, count: usize, timeout: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn poll(descriptor: *mut u8, count: usize, timeout: i32) -> i32
-@cfg(target_os: "macos")
-fn hoc_audit_fd(path: String) -> i32 { return unsafe { __openat(-2, path, 0x100030d, 384) } }
-@cfg(target_os: "linux", target_arch: "x86_64")
-fn hoc_audit_fd(path: String) -> i32 { return unsafe { openat(-100, path, 0xa0c41, 384) } }
-@cfg(target_os: "linux", target_arch: "aarch64")
-fn hoc_audit_fd(path: String) -> i32 { return unsafe { openat(-100, path, 0x88c41, 384) } }
-@cfg(target_os: "windows")
-fn hoc_audit_fd(path: String) -> i32 { return -1 }
-@cfg(target_os: "macos", target_arch: "aarch64")
-fn hoc_regular(info: Bytes) -> bool { return (obs_read_le(info, 4, 2) & 0xf000) == 0x8000 }
-@cfg(target_os: "macos", target_arch: "x86_64")
-fn hoc_regular(info: Bytes) -> bool { return (obs_read_le(info, 8, 2) & 0xf000) == 0x8000 }
-@cfg(target_os: "linux", target_arch: "x86_64")
-fn hoc_regular(info: Bytes) -> bool { return (obs_read_le(info, 24, 4) & 0xf000) == 0x8000 }
-@cfg(target_os: "linux", target_arch: "aarch64")
-fn hoc_regular(info: Bytes) -> bool { return (obs_read_le(info, 16, 4) & 0xf000) == 0x8000 }
-@cfg(target_os: "windows")
-fn hoc_regular(info: Bytes) -> bool { return false }
-fn hoc_posix_audit(path: String, record: String) -> bool {
-    if !obs_mtls_c_text(path) || str_len(record) == 0 { return false }
-    let fd = hoc_audit_fd(path); if fd < 0 { return false }
-    let info = Bytes.with_capacity(256) catch { let _closed = unsafe { close(fd) }; return false }; defer info.destroy(); info.set_len(256)
-    let written = unsafe { fstat(fd, info.as_mut_ptr()) } == 0 && hoc_regular(info) &&
-        stage1_write_bytes(fd, record) == str_len(record) && unsafe { fsync(fd) } == 0
-    let closed = unsafe { close(fd) }; return written && closed == 0
-}
-@cfg(target_os: "macos")
-fn hoc_socket_prepare(fd: i32, address: Bytes) -> bool {
-    let _length = obs_write_le(address, 0, 1, builtin.lossy_to[u64](address.len())); let _family = obs_write_le(address, 1, 1, 1)
-    let enabled = Bytes.with_capacity(4) catch { return false }; defer enabled.destroy(); enabled.set_len(4)
-    let _enabled = obs_write_le(enabled, 0, 4, 1)
-    return unsafe { __fcntl(fd, 2, 1) } == 0 && unsafe { __fcntl(fd, 4, 4) } == 0 && unsafe { setsockopt(fd, 65535, 4130, enabled.as_mut_ptr(), 4) } == 0
-}
-@cfg(target_os: "linux")
-fn hoc_socket_prepare(fd: i32, address: Bytes) -> bool {
-    let _family = obs_write_le(address, 0, 2, 1)
-    return unsafe { fcntl(fd, 2, 1) } == 0 && unsafe { fcntl(fd, 4, 2048) } == 0
-}
-@cfg(target_os: "windows")
-fn hoc_socket_prepare(fd: i32, address: Bytes) -> bool { return false }
-@cfg(target_os: "macos")
-fn hoc_send_flags() -> i32 { return 0 }
-@cfg(target_os: "linux")
-fn hoc_send_flags() -> i32 { return 16384 }
-@cfg(target_os: "windows")
-fn hoc_send_flags() -> i32 { return 0 }
-fn hoc_unix_wait(fd: i32, events: u64, deadline: u64) -> bool {
-    let descriptor = Bytes.with_capacity(8) catch { return false }; defer descriptor.destroy(); descriptor.set_len(8)
-    let _fd = obs_write_le(descriptor, 0, 4, builtin.lossy_to[u64](fd)); let _events = obs_write_le(descriptor, 4, 2, events)
-    while true {
-        let now = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); if now >= deadline { return false }
-        let timeout = builtin.lossy_to[i32]((deadline - now + 999999) / 1000000)
-        let ready = unsafe { poll(descriptor.as_mut_ptr(), 1, timeout) }
-        if ready > 0 { return (obs_read_le(descriptor, 6, 2) & (events | 16)) != 0 }
-        if ready == 0 || obs_mtls_socket_error() != 4 { return false }
-    }
-    return false
-}
+extern "C" fn keel_rt_host_unix_connect(path: String, deadline: u64) -> i32
+extern "C" fn keel_rt_host_unix_transfer(fd: i32, data: *mut u8, length: i64, writing: i32, deadline: u64) -> i32
+extern "C" fn keel_rt_host_audit_write(path: String, record: String, length: i64) -> i32
+extern "C" fn keel_rt_host_unlink(path: String) -> i32
+extern "C" fn keel_rt_host_close(fd: i32) -> i32
+
 fn hoc_unix_transfer(fd: i32, bytes: Bytes, start: i64, end: i64, writing: bool, deadline: u64) -> bool {
-    let mut offset = start
-    while offset < end {
-        if !hoc_unix_wait(fd, if writing { 4 } else { 1 }, deadline) { return false }
-        let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
-        let count = if writing { unsafe { send(fd, data, builtin.lossy_to[usize](end - offset), hoc_send_flags()) } } else { unsafe { recv(fd, data, builtin.lossy_to[usize](end - offset), 0) } }
-        if count > 0 { offset += count } else {
-            let error = obs_mtls_socket_error(); if count == 0 || (error != 4 && error != 11 && error != 35) { return false }
-        }
-    }
-    return true
+    let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](start)) }
+    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, if writing { 1 } else { 0 }, deadline) } == 0
 }
-@cfg(target_os: "windows")
-fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] { return None }
-@cfg(target_os: "macos")
-fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] { return hoc_posix_exchange(path, request, 104) }
-@cfg(target_os: "linux")
-fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] { return hoc_posix_exchange(path, request, 108) }
-fn hoc_posix_exchange(path: String, request: Bytes, limit: i64) -> Option[Bytes] {
-    if !obs_mtls_c_text(path) || str_len(path) >= limit { return None }
-    let address = Bytes.with_capacity(str_len(path) + 3) catch { return None }; defer address.destroy(); address.set_len(2)
-    address.append_str(path) catch { return None }; address.push_byte(0) catch { return None }
-    let fd = unsafe { socket(1, 1, 0) }; if fd < 0 { return None }; defer { let _closed = unsafe { close(fd) } }
-    if !hoc_socket_prepare(fd, address) { return None }
+
+fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
+    if !obs_mtls_c_text(path) { return None }
     let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000
-    let connected = unsafe { connect(fd, address.as_mut_ptr(), builtin.lossy_to[u32](address.len())) }
-    if connected != 0 {
-        let error = obs_mtls_socket_error(); if (error != 36 && error != 115) || !hoc_unix_wait(fd, 4, deadline) { return None }
-    }
+    let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
+    if fd < 0 { return None }
+    defer { let _closed = unsafe { keel_rt_host_close(fd) } }
     if !hoc_unix_transfer(fd, request, 0, request.len(), true, deadline) { return None }
     let reply = Bytes.with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
     if !hoc_unix_transfer(fd, reply, 0, 32, false, deadline) { reply.destroy(); return None }
@@ -151,53 +60,8 @@ fn hoc_connect(host: String, port: i64, deadline: u64) -> i64 {
     return unsafe { ptr_load[HocConnectJob](state, 0) }.fd
 }
 
-@cfg(target_os: "macos")
 fn hoc_audit(path: String, record: String) -> bool {
-    return hoc_posix_audit(path, record)
-}
-@cfg(target_os: "linux")
-fn hoc_audit(path: String, record: String) -> bool {
-    return hoc_posix_audit(path, record)
-}
-// The runtime's durable obs append is POSIX-only. Use the same CRT contract
-// as the former Windows client: UTF-16 pathname, regular file, write, commit.
-@cfg(target_os: "windows")
-extern "C" fn MultiByteToWideChar(page: u32, flags: u32, input: String, size: i32, output: *mut u8, capacity: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _wopen(path: *mut u8, flags: i32, mode: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _commit(fd: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _close(fd: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _get_osfhandle(fd: i32) -> i64
-@cfg(target_os: "windows")
-extern "C" fn GetFileType(handle: i64) -> u32
-@cfg(target_os: "windows")
-fn hoc_wide_path(path: String) -> Option[Bytes] {
-    if !obs_mtls_c_text(path) { return None }
-    let count = unsafe { MultiByteToWideChar(65001, 8, path, -1, ptr.from_addr[*mut u8](0), 0) }
-    if count <= 0 { return None }
-    let size = 2 * builtin.to[i64](count)
-    let wide = Bytes.with_capacity(size) catch { return None }
-    wide.set_len(size)
-    if unsafe { MultiByteToWideChar(65001, 8, path, -1, wide.as_mut_ptr(), count) } != count {
-        wide.destroy()
-        return None
-    }
-    return Some(wide)
-}
-
-@cfg(target_os: "windows")
-fn hoc_audit(path: String, record: String) -> bool {
-    if str_len(record) == 0 || str_len(record) > 65536 { return false }
-    let Some(wide) = hoc_wide_path(path) else { return false }
-    defer wide.destroy()
-    let fd = unsafe { _wopen(wide.as_mut_ptr(), 0x8189, 384) }; if fd < 0 { return false }
-    let written = unsafe { GetFileType(_get_osfhandle(fd)) } == 1 &&
-        stage1_write_bytes(fd, record) == str_len(record) &&
-        unsafe { _commit(fd) } == 0
-    let closed = unsafe { _close(fd) }; return written && closed == 0
+    return obs_mtls_c_text(path) && unsafe { keel_rt_host_audit_write(path, record, str_len(record)) } == 0
 }
 
 fn hoc_usage() {
@@ -312,12 +176,9 @@ fn hoc_checkpoint_mac(client: ObsClient, target: String, body: String) -> String
     let digest = hoc_hex(build_blake3_bytes(inner), 32, false) catch { return "" }; defer digest.destroy()
     outer.append_bytes(digest) catch { return "" }; return build_blake3_bytes(outer)
 }
-@cfg(target_os: "macos")
-fn hoc_path_separator(byte: i64) -> bool { return byte == 47 }
-@cfg(target_os: "linux")
-fn hoc_path_separator(byte: i64) -> bool { return byte == 47 }
-@cfg(target_os: "windows")
-fn hoc_path_separator(byte: i64) -> bool { return byte == 47 || byte == 92 }
+fn hoc_path_separator(byte: i64) -> bool {
+    return byte == 47 || (byte == 92 && unsafe { keel_rt_host_os() } == "windows")
+}
 
 fn hoc_checkpoint_name(path: String) -> i64 {
     let mut start = str_len(path)
@@ -350,24 +211,9 @@ fn hoc_checkpoint_read(client: ObsClient, target: String, path: String) -> Strin
     if str_slice(text, 0, 64) != hoc_checkpoint_mac(client, target, body) { return "" }
     return body
 }
-extern "C" fn unlink(path: String) -> i32
-@cfg(target_os: "macos")
 fn hoc_unlink_checkpoint(path: String, allow_missing: bool) -> bool {
-    return unsafe { unlink(path) } == 0 || (allow_missing && obs_mtls_socket_error() == 2)
-}
-@cfg(target_os: "linux")
-fn hoc_unlink_checkpoint(path: String, allow_missing: bool) -> bool {
-    return unsafe { unlink(path) } == 0 || (allow_missing && obs_mtls_socket_error() == 2)
-}
-@cfg(target_os: "windows")
-extern "C" fn _wunlink(path: *mut u8) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _errno() -> *mut i32
-@cfg(target_os: "windows")
-fn hoc_unlink_checkpoint(path: String, allow_missing: bool) -> bool {
-    let Some(wide) = hoc_wide_path(path) else { return false }
-    defer wide.destroy()
-    return unsafe { _wunlink(wide.as_mut_ptr()) } == 0 || (allow_missing && unsafe { *_errno() } == 2)
+    if !obs_mtls_c_text(path) { return false }
+    return unsafe { keel_rt_host_unlink(path) } == 0 || (allow_missing && unsafe { keel_rt_host_errno() } == 2)
 }
 fn hoc_checkpoint_lines(body: String) -> Vec[String] {
     let lines = Vec[String].new(); let mut start = 0
