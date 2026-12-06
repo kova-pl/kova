@@ -1,0 +1,82 @@
+package keelc_stage1
+
+// CPA-C7 (KOV-876): Verified fact consumption qualification, invalidation & conservative fallback.
+// Pure Kovar module (zero C/C++ additions). Ordinary build/check runs zero external solvers.
+
+import fv_semantics
+import cpa_ownership_domain
+
+const CPA_FACT_DOMAIN_OWNERSHIP: i64 = 1
+const CPA_FACT_DOMAIN_NUMERIC_RANGE: i64 = 2
+
+const CPA_CONSUMER_ELIDE_REDUNDANT_DROP: i64 = 1
+const CPA_CONSUMER_ELIDE_BOUNDS_OR_OVERFLOW: i64 = 2
+
+const CPA_CONSUME_AUTHORIZED: i64 = 0
+const CPA_CONSUME_REJECT_DECLARATION_ONLY: i64 = 1
+const CPA_CONSUME_REJECT_MISSING_REQUIRES: i64 = 2
+const CPA_CONSUME_REJECT_STALE_OR_MISMATCH: i64 = 3
+const CPA_CONSUME_REJECT_WEAK_EVIDENCE: i64 = 4
+const CPA_CONSUME_REJECT_DOMAIN_MISMATCH: i64 = 5
+const CPA_CONSUME_REJECT_INVALIDATED_BY_EFFECT: i64 = 6
+const CPA_CONSUME_REJECT_STATE_NOT_SAFE: i64 = 7
+
+struct CpaFactConsumeRequest {
+    consumer_kind: i64
+    fact_domain: i64
+    has_only_unproved_ensures: bool
+    caller_requires_discharged: bool
+    hashes_and_target_match: bool
+    verdict: i64
+    evidence_kind: i64
+    invalidated_by_intervening_effect: bool
+    certified_ownership_mask: i64
+    certified_numeric_in_bounds: bool
+}
+
+fn cpa_authorize_fact_consumption(req: CpaFactConsumeRequest) -> i64 {
+    if req.has_only_unproved_ensures {
+        return CPA_CONSUME_REJECT_DECLARATION_ONLY
+    }
+    if !req.caller_requires_discharged {
+        return CPA_CONSUME_REJECT_MISSING_REQUIRES
+    }
+    if !req.hashes_and_target_match {
+        return CPA_CONSUME_REJECT_STALE_OR_MISMATCH
+    }
+    if req.verdict != FV_VERDICT_PROVED {
+        return CPA_CONSUME_REJECT_WEAK_EVIDENCE
+    }
+    // Bounded trace oracles or unsupported receipts NEVER authorize codegen optimization!
+    if req.evidence_kind != FV_EVIDENCE_KERNEL_CHECKED && req.evidence_kind != FV_EVIDENCE_CHECKABLE_CERT {
+        return CPA_CONSUME_REJECT_WEAK_EVIDENCE
+    }
+    if req.invalidated_by_intervening_effect {
+        return CPA_CONSUME_REJECT_INVALIDATED_BY_EFFECT
+    }
+    if req.consumer_kind == CPA_CONSUMER_ELIDE_REDUNDANT_DROP {
+        if req.fact_domain != CPA_FACT_DOMAIN_OWNERSHIP {
+            return CPA_CONSUME_REJECT_DOMAIN_MISMATCH
+        }
+        if !cpa_own_allow_skip_drop(req.certified_ownership_mask) {
+            return CPA_CONSUME_REJECT_STATE_NOT_SAFE
+        }
+        return CPA_CONSUME_AUTHORIZED
+    }
+    if req.consumer_kind == CPA_CONSUMER_ELIDE_BOUNDS_OR_OVERFLOW {
+        // Ownership certificates MUST NOT be misused to delete numeric bounds/overflow checks!
+        if req.fact_domain != CPA_FACT_DOMAIN_NUMERIC_RANGE {
+            return CPA_CONSUME_REJECT_DOMAIN_MISMATCH
+        }
+        if !req.certified_numeric_in_bounds {
+            return CPA_CONSUME_REJECT_STATE_NOT_SAFE
+        }
+        return CPA_CONSUME_AUTHORIZED
+    }
+    return CPA_CONSUME_REJECT_DOMAIN_MISMATCH
+}
+
+fn cpa_should_retain_runtime_safety_check(req: CpaFactConsumeRequest) -> bool {
+    // Conservative fallback: keep runtime check whenever authorization is not 0
+    return cpa_authorize_fact_consumption(req) != CPA_CONSUME_AUTHORIZED
+}
