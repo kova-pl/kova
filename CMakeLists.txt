@@ -59,6 +59,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STR
     cmake_language(DEFER CALL _keel_restore_llvm_targets_cache)
 endif()
 
+if(KEEL_BOOTSTRAP_SEED STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir")
+    unset(KEEL_BOOTSTRAP_SEED CACHE)
+endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc" CACHE FILEPATH
     "Path to the Stage-1 LLVM bitcode bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
 
@@ -401,37 +404,9 @@ if(UNIX)
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
 
-# 4. ir: Typed Mid-level IR analysis
-add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
-target_include_directories(keel_ir_analysis PUBLIC include)
-keel_enable_warnings(keel_ir_analysis)
-
-# 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
-add_library(keel_codegen STATIC
-    src/codegen/llvm_backend.cpp
-    src/codegen/llvm_stackless.cpp
-)
-# ccache can make __FILE__ relative to the build directory. The compiler
-# needs the checkout root even when invoked from a different working directory.
-set_source_files_properties(src/codegen/llvm_backend.cpp PROPERTIES
-    COMPILE_DEFINITIONS "KEEL_BUILD_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
-target_link_libraries(keel_codegen PUBLIC keel_ir_analysis)
-target_link_libraries(keel_codegen PRIVATE keel_rt)
-target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+# LLVM/LLD are used through the native bridge.
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
-target_compile_definitions(keel_codegen PRIVATE
-    ${LLVM_DEFINITIONS_LIST}
-    KEEL_HAS_LLD_WASM=1
-    KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
-    KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
-    KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
-    KEEL_CRYPTO_RT_LIB_PATH="$<TARGET_FILE:keel_crypto_rt>"
-)
-
 if(APPLE)
-    target_compile_definitions(keel_codegen PRIVATE
-        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}"
-    )
     set(_keel_macos_sdk "${CMAKE_OSX_SYSROOT}")
     if(NOT _keel_macos_sdk)
         execute_process(
@@ -440,9 +415,6 @@ if(APPLE)
             OUTPUT_STRIP_TRAILING_WHITESPACE
             ERROR_QUIET
         )
-    endif()
-    if(_keel_macos_sdk)
-        target_compile_definitions(keel_codegen PRIVATE KEEL_MACOS_SDK_PATH="${_keel_macos_sdk}")
     endif()
 endif()
 
@@ -509,7 +481,7 @@ else()
         # can override -DKEEL_LLVM_TARGETS=X86 (or AArch64).
         if(NOT (KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release"))
             set(KEEL_LLVM_TARGETS "${LLVM_TARGETS_TO_BUILD}" CACHE STRING
-                "LLVM target components linked into static keel_codegen")
+                "LLVM target components linked into the static bridge")
         endif()
         set(_keel_llvm_components
             core ${KEEL_LLVM_TARGETS} support target targetparser mc object bitwriter
@@ -550,7 +522,6 @@ else()
         )
     endif()
 endif()
-target_link_libraries(keel_codegen PRIVATE ${_keel_llvm_toolchain_libs})
 
 set(_keel_bridge_libs ${_keel_llvm_toolchain_libs})
 if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
@@ -614,20 +585,6 @@ target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} 
 target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
 target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
 keel_enable_warnings(keel_llvm_bridge)
-
-if(MSVC)
-    target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
-endif()
-
-if(UNIX AND NOT APPLE)
-    target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
-    if("dl" IN_LIST CMAKE_DL_LIBS)
-        target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
-    endif()
-endif()
-add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
-add_dependencies(keel_codegen keel_rt_wasm)
-keel_enable_warnings(keel_codegen)
 
 function(keel_apply_rpath target)
     if(_keel_rpaths AND UNIX)
@@ -870,9 +827,8 @@ if(_keel_wasm_archives)
 endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir")
-    install(DIRECTORY bootstrap/ DESTINATION bootstrap)
-endif()
+install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
+    DESTINATION bootstrap)
 
 # Tests
 enable_testing()
@@ -1683,10 +1639,6 @@ keel_add_runtime_test(sql)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/codegen/llvm_mvs_alias.hpp")
-    include(cmake/KeelRfc0013.cmake OPTIONAL)
-endif()
 
 add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
