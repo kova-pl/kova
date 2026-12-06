@@ -1,7 +1,7 @@
 # Fair upgradable RwLock
 
 `std.sync.rwlock` provides a FIFO reader/writer lock with one optional
-upgradable-read reservation. It is intended for Kovar services that need
+upgradable-read reservation. It is intended for Keel services that need
 writer progress without giving up concurrent readers.
 
 ```keel
@@ -15,15 +15,17 @@ guard.set(42)
 
 ## Admission and fairness
 
-`read`, `write`, and `upgradable_read` enqueue when the lock is unavailable.
-The queue is FIFO. Once a writer is queued, later readers do not barge ahead of
-it; a writer may only wait for readers that were admitted before it. Releasing
-a writer wakes consecutive queued readers until the next queued writer, so a
-continuous reader stream cannot starve writers.
+Ordinary readers can hold the lock concurrently. An active writer has exclusive
+access and blocks both read modes. `read`, `write`, and `upgradable_read` join
+the FIFO queue when they cannot be admitted immediately. Once a writer queues,
+later readers wait behind it. Releasing a writer admits consecutive compatible
+requests at the head of the queue. A continuous stream of new readers cannot
+starve a queued writer.
 
-`try_read`, `try_write`, and `try_upgradable_read` never park. They fail when
-the requested mode conflicts with an active holder or a queued exclusive
-writer.
+`try_read`, `try_write`, and `try_upgradable_read` never park. They return
+`None` if the lock is poisoned or the requested mode conflicts with an active
+holder or pending upgrade. A queued writer also prevents either read attempt
+from succeeding, and `try_write` requires an empty queue.
 
 ## Upgradable reads
 
