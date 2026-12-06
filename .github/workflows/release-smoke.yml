@@ -1,0 +1,82 @@
+name: Release smoke
+
+'on':
+  pull_request:
+    paths:
+      - scripts/install.sh
+      - scripts/install.ps1
+      - tests/test_install_scripts.py
+      - .github/workflows/release-smoke.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable tag, preview tag, or rolling
+        required: true
+        type: string
+      repository:
+        description: Public distribution repository (owner/repo)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install on ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: windows-x86_64
+            runner: windows-2022
+    env:
+      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || vars.KEEL_DIST_REPO || github.repository }}
+      KOVA_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Test local release fixtures
+        run: python -m unittest -v tests/test_install_scripts.py
+
+      - name: Install and check the published package on Linux or macOS
+        if: github.event_name == 'workflow_dispatch' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/keel-release-smoke.XXXXXXXX")
+          sh scripts/install.sh --prefix "$work/install"
+          compiler="$work/install/bin/keelc"
+          cd "$work"
+          "$compiler" --version
+          "$compiler" init smoke
+          "$compiler" fetch smoke --offline
+          "$compiler" check smoke
+
+      - name: Install and check the published package on Windows
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = Join-Path $env:RUNNER_TEMP ("keel-release-smoke-" + [guid]::NewGuid().ToString('N'))
+          $prefix = Join-Path $work 'install'
+          & ./scripts/install.ps1 -Prefix $prefix
+          $compiler = Join-Path $prefix 'bin/keelc.exe'
+          Set-Location -LiteralPath $work
+          & $compiler --version
+          & $compiler init smoke
+          & $compiler fetch smoke --offline
+          & $compiler check smoke
