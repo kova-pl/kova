@@ -430,11 +430,14 @@ pub fn build_manifest_destroy(m: BuildManifest) -> void {
 fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildManifest, String] {
     let n = try manifest_require(r, id, 0, "package record"); let mut m = manifest_new()
     let mut success = false; defer { if !success { build_manifest_destroy(m) } }; let mut i = 0
+    let mut has_kova_version = false
     while i < n.keys.len() {
         let key = n.keys.index_get(i); let child = n.children.index_get(i)
         if key == "name" { m.name = try manifest_text(r, child) }
         else if key == "version" { m.version = try manifest_version(r, child) }
-        else if key == "keel" { m.min_keel_version = try manifest_version(r, child) }
+        else if key == "kova" { m.min_keel_version = try manifest_version(r, child); has_kova_version = true }
+        else if key == "keel" { let version = try manifest_version(r, child)
+            if !has_kova_version { m.min_keel_version = version } }
         else if key == "fingerprint" { m.fingerprint = try manifest_uint(r, child) }
         else if key == "paths" { let parsed = try manifest_strings(r, child, true, false); manifest_vec_destroy(m.paths); m.paths = parsed }
         else if key == "dependencies" { let parsed = try manifest_strings(r, child, false, false); manifest_vec_destroy(m.dependencies); m.dependencies = parsed }
@@ -470,10 +473,13 @@ pub fn workspace_manifest_destroy(w: WorkspaceManifest) -> void {
 fn manifest_workspace(r: ManifestReader, id: i64, pool: bool) -> Result[WorkspaceManifest, String] {
     let n = try manifest_require(r, id, 0, "workspace record"); let mut w = manifest_workspace_new(); let mut members = false
     let mut success = false; defer { if !success { workspace_manifest_destroy(w) } }; let mut i = 0
+    let mut has_kova_version = false
     while i < n.keys.len() {
         let key = n.keys.index_get(i); let child = n.children.index_get(i)
         if key == "members" { let parsed = try manifest_strings(r, child, true, true); manifest_vec_destroy(w.members); w.members = parsed; members = true }
-        else if key == "keel" { w.min_keel_version = try manifest_version(r, child) }
+        else if key == "kova" { w.min_keel_version = try manifest_version(r, child); has_kova_version = true }
+        else if key == "keel" { let version = try manifest_version(r, child)
+            if !has_kova_version { w.min_keel_version = version } }
         else if key == "deps" && pool { let parsed = try manifest_dependencies(r, child, 2); manifest_deps_destroy(w.deps); w.deps = parsed }
         else if key == "overrides" || key == "registries" {
             let entries = try manifest_require(r, child, 0, "workspace entries"); let mut j = 0
@@ -515,7 +521,17 @@ pub fn parse_keel_mod(source: String) -> Result[BuildManifest, String] {
     let r = manifest_reader(source, "keel.mod"); defer manifest_reader_destroy(r)
     let id = try manifest_value(r, 0); try manifest_end(r); return manifest_package(r, id, 0)
 }
-pub fn parse_manifest(source: String) -> Result[BuildManifest, String] { return parse_keel_mod(source) }
+// Prefer the mod.kova declaration syntax; keep bare legacy records readable.
+pub fn parse_manifest(source: String) -> Result[BuildManifest, String] {
+    let r = manifest_reader(source, "mod.kova"); defer manifest_reader_destroy(r)
+    try manifest_skip(r)
+    if manifest_at(r, 0) == 123 || manifest_at(r, 0) == 46 { return parse_keel_mod(source) }
+    let parsed = try parse_mod_kova(source)
+    // Transfer package ownership to the caller, releasing any workspace pool.
+    defer { match parsed.workspace { Some(w) => { workspace_manifest_destroy(w) }, None => {} } }
+    let Some(package) = parsed.package else { return Err("mod.kova: missing Mod declaration") }
+    return Ok(package)
+}
 pub fn parse_keel_work(source: String) -> Result[WorkspaceManifest, String] {
     let r = manifest_reader(source, "keel.work"); defer manifest_reader_destroy(r)
     let id = try manifest_value(r, 0); try manifest_end(r); return manifest_workspace(r, id, false)
