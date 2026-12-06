@@ -1,6 +1,6 @@
 # DWU 008: RFC 7541 HPACK
 
-This directory validates the Kovar standard-library HPACK package in
+This directory validates the Kova standard-library HPACK package in
 `std/http/hpack/`.
 
 ## Coverage
@@ -30,7 +30,7 @@ for encoding. The dynamic table copies inserted fields into its own storage.
 ## Run
 
 The compilable test sources use the `.keel` suffix because the current bootstrap
-`keelc` consumes `.keel`; documentation for the Kovar project uses `.kova`.
+`keelc` consumes `.keel`; documentation for the Kova project uses `.kova`.
 
 ```sh
 tests/dwu/008/run.sh

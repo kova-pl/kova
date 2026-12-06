@@ -1,4 +1,4 @@
-# DWU w1-009: Kovar network address values
+# DWU w1-009: Kova network address values
 
 This gate covers the pure-value address layer under `std/net/address/`:
 
