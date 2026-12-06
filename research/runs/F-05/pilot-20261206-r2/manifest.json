@@ -1,0 +1,135 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "F-05",
+  "experiment_revision": 2,
+  "issue_id": "KOV-300",
+  "design_doc_ref": "https://linear.app/jihuayu/document/01共享语义缓存身份与编译资源基础设计-9ba587afa8dd",
+  "phase": "pilot",
+  "question": "r2 增量夹具：若将混合压缩封包从构建热路径剥离为离线 GC 压缩（F_hybrid_async_gc_zpack），能否在保持热构建零封包停顿的同时，取得与在线混合压缩封包（C）相同的物理块与 inode 削减收益？",
+  "falsifiable_hypothesis": "F_hybrid_async_gc_zpack（热路径松散落盘 + 离线 GC 阶段将 .bmeta/.cgu 封入帧压缩 .kpack，.o 保持跨 worktree 硬链接）可在三 worktree + GC 周期后将 scratch_allocated_bytes 降低 >= 40%、唯一 inode 削减 >= 85%，且全周期 wall_ms 退化控制在 +20% 护栏以内。",
+  "default_candidate": {
+    "id": "A_loose_cas_hardlink",
+    "summary": "现有全松散只读 CAS 布局（cas/<2>/<digest>）+ 跨 worktree 硬链接物化 .o"
+  },
+  "alternatives": [
+    {
+      "id": "B_hybrid_pack_meta_loose_obj",
+      "summary": "在线混合未压缩封口 .kpack（打包 .bmeta/.cgu）+ 松散硬链接 .o"
+    },
+    {
+      "id": "C_hybrid_zpack_meta_loose_obj",
+      "summary": "在线混合有界压缩封口 .kpack（zlib 帧压缩 .bmeta/.cgu）+ 松散硬链接 .o"
+    },
+    {
+      "id": "D_loose_batch_read",
+      "summary": "单因素消融：维持全松散布局但按分片前缀排序批量读取"
+    },
+    {
+      "id": "E_full_zpack_all_blobs",
+      "summary": "全量压缩 .kpack（连同 .o 一并封包，物化到 worktree 时被迫解压写盘）"
+    },
+    {
+      "id": "F_hybrid_async_gc_zpack",
+      "summary": "r2 增量夹具：热路径零封包松散写 + 离线 GC 阶段压缩封口 .bmeta/.cgu + 松散硬链接 .o"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_loose_cas_hardlink, B_hybrid_pack_meta_loose_obj, C_hybrid_zpack_meta_loose_obj, D_loose_batch_read, E_full_zpack_all_blobs, F_hybrid_async_gc_zpack}",
+    "workload_id in {C3-f05-mixed-3wt, C5-f05-smallheavy-3wt}",
+    "session_event in {ev0_cold_populate_seal_and_wt1, ev1_offline_gc_pack_and_warm_wt2_wt3}"
+  ],
+  "controlled_variables": [
+    "identical artifact payloads and 3-worktree materialization sequence across all 6 candidates",
+    "deduplicated physical block accounting (st_blocks * 512 across CAS + 3 worktrees)"
+  ],
+  "prototype_scope": "Zero-C++ pure-Kovar kernel (packed_cas_kernel.keel) + Python 3.11 CAS storage adapter benchmark under research/f05_packed_cas/.",
+  "explicit_exclusions": [
+    "Does not require a background daemon or online in-place pack mutation on the build hot path"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "filesystem": "local_posix_xfs"
+  },
+  "capability_subset": [
+    "immutable_kpack_v1",
+    "binary_kidx_bisect",
+    "hardlink_readonly_seal",
+    "offline_gc_async_zpack_r2"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 6,
+    "common_supported_cases": 6,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-09",
+    "ET-12"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "python_version": "3.11.2",
+    "scratch_zone": "$HOME/.cache/kovar_e0_scratch/f05_r2"
+  },
+  "cache_state_protocol": [
+    "cold_artifacts",
+    "new_worktree_shared_cas"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 6,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "scratch_allocated_bytes": "deduplicated st_blocks * 512 across CAS + 3 materialized worktrees",
+    "wall_ms": "time.perf_counter_ns across hot build materialization and offline GC compaction",
+    "os_read_write_bytes": "exact logical read + write bytes across CAS and worktree materialization"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261206300,
+  "primary_metric": "scratch_allocated_bytes",
+  "guardrail_metrics": [
+    "wall_ms",
+    "os_read_write_bytes",
+    "simultaneous_tree_peak_rss_kib"
+  ],
+  "correctness_gates": [
+    "truncated .kpack, bit-flipped payload, and corrupted .kidx deterministically detected",
+    "open .kpack file descriptor remains readable during concurrent GC pack compaction",
+    "F_hybrid_async_gc_zpack emits 0 .kpack files on hot ev0 build and seals metadata during offline GC",
+    "100% SHA-256 equivalence of all materialized .bmeta/.cgu/.o across 3 worktrees"
+  ],
+  "preregistered_thresholds": {
+    "scratch_allocated_bytes_reduction_pct_min": 30.0,
+    "wall_ms_regression_pct_max": 20.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_DISK_ENOSPC",
+      "description": "Scratch filesystem exhausted free blocks"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt F_hybrid_async_gc_zpack (hot loose write + offline GC zpack) and reject E_full_zpack_all_blobs"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/F-05/"
+}
