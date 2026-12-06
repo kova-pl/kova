@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <cfenv>
 #include <charconv>
 #include <cmath>
 #include <cctype>
@@ -81,17 +82,28 @@ template<class T> T convert_floating(const char* text, char** end, numeric_local
 template<class T> std::optional<T> parse_floating(std::string_view text) {
     if (!valid_number(text)) return {};
     std::string owned(text);
+    const int rounding = std::fegetround();
+    if (rounding < 0) return {};
     const auto locale = create_numeric_locale();
     if (!locale) return {};
+    if (rounding != FE_TONEAREST && std::fesetround(FE_TONEAREST) != 0) {
+        release_numeric_locale(locale);
+        return {};
+    }
     const auto begin = owned.c_str();
     char* end = nullptr;
     errno = 0;
     const T result = convert_floating<T>(begin, &end, locale);
     const int conversion_error = errno;
+    const bool restored = rounding == FE_TONEAREST || std::fesetround(rounding) == 0;
     release_numeric_locale(locale);
-    if (end == begin || end != begin + owned.size() || conversion_error == ERANGE ||
+    if (!restored || end == begin || end != begin + owned.size() ||
         !std::isfinite(result) || result < std::numeric_limits<T>::lowest() ||
         result > std::numeric_limits<T>::max())
+        return {};
+    // Underflow can round to a subnormal or to the smallest normal value.
+    if (conversion_error == ERANGE &&
+        (result == 0 || std::abs(result) > std::numeric_limits<T>::min()))
         return {};
     return result;
 }
