@@ -1,0 +1,64 @@
+package keelc_stage1
+
+import fv_auto_discharge
+import fv_lang_extensions
+import fv_semantics
+import std.contracts.math
+import std.contracts.bytes
+import std.contracts.collections
+
+test "fv_f10_auto_discharge_and_trait_unsafe_coro_stdlib_contracts" {
+    let clean_discharge = FvAutoDischargeAudit {
+        ast_path_digest: 12345,
+        hir_path_digest: 12345,
+        precondition_satisfiable: true,
+        z3_verdict_unsat: true,
+        z3_proof_dag_nonempty: true,
+        lean_kernel_exit_zero: true,
+        lean_has_forbidden_axiom: false,
+    }
+    let st = fv_audit_auto_discharge(clean_discharge)
+    assert_msg(st == FV_DISCHARGE_OK_KERNEL_CHECKED, "matching dual-path + Z3 proof + clean Lean 4 -> kernel_checked")
+    assert_msg(fv_auto_discharge_evidence_kind(st) == FV_EVIDENCE_KERNEL_CHECKED, "evidence kind is kernel_checked")
+
+    let skew = FvAutoDischargeAudit {
+        ast_path_digest: 12345,
+        hir_path_digest: 99999,
+        precondition_satisfiable: true,
+        z3_verdict_unsat: true,
+        z3_proof_dag_nonempty: true,
+        lean_kernel_exit_zero: true,
+        lean_has_forbidden_axiom: false,
+    }
+    assert_msg(fv_audit_auto_discharge(skew) == FV_DISCHARGE_REJECT_EXTRACTOR_DIVERGENCE, "extractor skew rejected")
+
+    let ok_trait = FvTraitImplRefinement {
+        trait_req_implies_impl_req: true,
+        impl_ens_implies_trait_ens: true,
+        trait_writes_mask: 3,
+        impl_writes_mask: 1,
+    }
+    assert_msg(fv_check_trait_impl_refinement(ok_trait) == FV_EXT_OK, "behavioral subtyping accepted")
+
+    let bad_unsafe = FvUnsafeBoundaryCheck {
+        has_explicit_safety_doc_contract: true,
+        caller_discharged_safety_precond: false,
+        records_trusted_assumption_in_receipt: true,
+    }
+    assert_msg(fv_check_unsafe_boundary(bad_unsafe) == FV_EXT_UNSAFE_MISSING_SAFETY_PRECOND, "undischarged unsafe precond rejected")
+
+    let bad_coro = FvCoroSuspensionCheck {
+        live_raw_or_temp_ref_across_suspend: true,
+        frame_invariant_restored_before_yield: true,
+        cancel_unwind_releases_live_owned: true,
+    }
+    assert_msg(fv_check_coro_suspension(bad_coro) == FV_EXT_CORO_RAW_REF_ACROSS_SUSPEND, "raw ref across suspend rejected")
+
+    // Stdlib contracts smoke check
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    assert_msg(spec_abs_i64_post(i64_min, i64_max), "std.math.abs_i64 saturates i64.MIN")
+    assert_msg(safety_pre_float_bits_memcpy(8, 8, 8, true), "float_bits 8B memcpy safety precond")
+    assert_msg(spec_bytes_slice_requires(24, 4, 16), "std.bytes slice in-bounds")
+    assert_msg(spec_slotmap_reuse_prevents_aba(3, 4, 5, 5), "SlotMap generation bump prevents ABA")
+}

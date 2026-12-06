@@ -1,0 +1,96 @@
+package keelc_stage1
+
+// FV-F0 (KOV-859): Verifiable language subset, operational semantics & guarantee contract.
+// Pure Kovar module (zero C++ additions). Ordinary build/check performs zero external SMT/Lean/LLM calls.
+
+const FV_SCHEMA_VERSION: i64 = 1
+
+// Verdict codes
+const FV_VERDICT_PROVED: i64 = 1
+const FV_VERDICT_REFUTED: i64 = 2
+const FV_VERDICT_UNKNOWN: i64 = 3
+const FV_VERDICT_UNSUPPORTED: i64 = 4
+const FV_VERDICT_TIMEOUT: i64 = 5
+const FV_VERDICT_ERROR: i64 = 6
+const FV_VERDICT_INFEASIBLE: i64 = 7
+
+// Evidence kinds (strictly separated; never conflate SMT/bounded with kernel_checked)
+const FV_EVIDENCE_KERNEL_CHECKED: i64 = 1
+const FV_EVIDENCE_CHECKABLE_CERT: i64 = 2
+const FV_EVIDENCE_SMT_VERDICT: i64 = 3
+const FV_EVIDENCE_BOUNDED_ORACLE: i64 = 4
+const FV_EVIDENCE_UNSUPPORTED: i64 = 5
+
+// Capability profiles
+const FV_PROFILE_S0_SCALAR_ENUM: i64 = 0
+const FV_PROFILE_S1_SEQ_LOOP: i64 = 1
+const FV_PROFILE_S2_LOCAL_STATE_CLEANUP: i64 = 2
+
+// Overflow semantics (explicitly distinct from unbounded MathInt and LLVM UB)
+const FV_OVERFLOW_CHECKED_TRAP: i64 = 1
+const FV_OVERFLOW_CHECKED_ERROR: i64 = 2
+const FV_OVERFLOW_WRAPPING: i64 = 3
+const FV_OVERFLOW_SATURATING: i64 = 4
+
+// Exit kinds
+const FV_EXIT_RETURN: i64 = 0
+const FV_EXIT_ERROR: i64 = 1
+const FV_EXIT_TRAP: i64 = 2
+const FV_EXIT_CANCEL: i64 = 3
+const FV_EXIT_DIVERGE: i64 = 4
+
+// Invariant kinds (struct validate() is NOT silently promoted to static/loop invariant)
+const FV_INV_STRUCT_VALIDATE: i64 = 1
+const FV_INV_OBJECT_STATIC: i64 = 2
+const FV_INV_LOOP_INDUCTIVE: i64 = 3
+
+struct FvEvalOutcome {
+    exit_kind: i64
+    value: i64
+    is_exact: bool
+}
+
+fn fv_i64_add_would_overflow(a: i64, b: i64) -> bool {
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+    if b > 0 && a > i64_max - b {
+        return true
+    }
+    if b < 0 && a < i64_min - b {
+        return true
+    }
+    return false
+}
+
+fn fv_eval_machine_add(a: i64, b: i64, mode: i64) -> FvEvalOutcome {
+    if !fv_i64_add_would_overflow(a, b) {
+        return FvEvalOutcome { exit_kind: FV_EXIT_RETURN, value: a + b, is_exact: true }
+    }
+    if mode == FV_OVERFLOW_CHECKED_TRAP {
+        return FvEvalOutcome { exit_kind: FV_EXIT_TRAP, value: 0, is_exact: false }
+    }
+    if mode == FV_OVERFLOW_CHECKED_ERROR {
+        return FvEvalOutcome { exit_kind: FV_EXIT_ERROR, value: 0, is_exact: false }
+    }
+    let i64_max: i64 = 9223372036854775807
+    let i64_min: i64 = -9223372036854775807 - 1
+    if mode == FV_OVERFLOW_SATURATING {
+        let clamped: i64 = if b > 0 { i64_max } else { i64_min }
+        return FvEvalOutcome { exit_kind: FV_EXIT_RETURN, value: clamped, is_exact: false }
+    }
+    // Measure the overshoot from the signed boundary using in-range operations.
+    let wrapped: i64 = if b > 0 {
+        i64_min + (a - (i64_max - b) - 1)
+    } else {
+        i64_max + (a - (i64_min - b) + 1)
+    }
+    return FvEvalOutcome { exit_kind: FV_EXIT_RETURN, value: wrapped, is_exact: false }
+}
+
+fn fv_evidence_qualifies_small_kernel(evidence_kind: i64, uses_native_eval: bool) -> bool {
+    return evidence_kind == FV_EVIDENCE_KERNEL_CHECKED && !uses_native_eval
+}
+
+fn fv_invariant_grants_loop_induction(inv_kind: i64) -> bool {
+    return inv_kind == FV_INV_LOOP_INDUCTIVE
+}
