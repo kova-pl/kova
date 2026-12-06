@@ -5,7 +5,7 @@ import driver_cli
 import driver_main
 import host_platform_services
 import driver_fmt_lint
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.process.{Cmd}
 import std.text.{starts_with, split_vec, to_lower, find_byte_offset}
 
@@ -186,7 +186,7 @@ fn host_cache_file_size(path: String) -> i64 {
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
 fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCacheEntry]) {
-    let names = split_vec(unsafe { keel_fs_os_read_dir(fs, folder) }, "\n")
+    let names = hps_children(if folder == "." { hps_absolute(root) } else { path_join(root, folder) })
     defer names.destroy()
     for name in names {
         if name == "" { continue }
@@ -235,7 +235,7 @@ fn host_cache_size_format(text: String, duration: bool) -> Result[i64, String] {
 fn host_cache_info(global: String, source: String, local: String,
     entries: Vec[HostCacheEntry], json: bool) {
     let mut cas_count = 0; let mut ac_count = 0; let mut cas_bytes = 0; let mut ac_bytes = 0
-    let mut pkg_count = 0; let mut pkg_bytes = 0; let mut rt_bytes = 0; let mut total = 0
+    let mut pkg_bytes = 0; let mut rt_bytes = 0; let mut total = 0
     let packages = Vec[String].new()
     defer packages.destroy()
     for entry in entries {
@@ -252,7 +252,7 @@ fn host_cache_info(global: String, source: String, local: String,
             parts.destroy()
         }
     }
-    pkg_count = packages.len()
+    let pkg_count = packages.len()
     let local_files = Vec[HostCacheEntry].new()
     defer local_files.destroy()
     let local_fs = unsafe { keel_fs_os_open(local) }
@@ -301,24 +301,95 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
     return if corrupted == 0 { 0 } else { 1 }
 }
 
+fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
+    blobs: HashMap[String, i64], references: Vec[String]) -> bool {
+    let record = cache.read_to_string(entry.path, 1048576) catch { return false }
+    let lines = split_vec(record, "\n")
+    defer lines.destroy()
+    let version = lines.get(0) ?? { return false }
+    let legacy = version == "keel.action.v1"
+    if !legacy && version != "keel.action.v2" && version != "keel.action.v3" { return false }
+    let public = split_vec(lines.get(1) ?? { return false }, "\t")
+    defer public.destroy()
+    let count = if legacy { 1 } else { 2 }
+    if public.len() != count { return false }
+    let metadata = public.index_get(0)
+    if metadata != "-" {
+        let size = blobs.get(metadata) ?? { return false }
+        if !legacy && public.index_get(1) != "-" && i64_text(size) != public.index_get(1) { return false }
+        references.push(metadata)
+    }
+    let mut artifacts = 0
+    for index in 2..lines.len() {
+        let line = lines.index_get(index)
+        if line == "" || (version == "keel.action.v3" && line == "@used-symbols") { break }
+        let fields = split_vec(line, "\t")
+        defer fields.destroy()
+        if fields.len() != count + 1 { return false }
+        let digest = fields.index_get(0)
+        let size = blobs.get(digest) ?? { return false }
+        if !legacy && i64_text(size) != fields.index_get(2) { return false }
+        references.push(digest)
+        artifacts += 1
+    }
+    return artifacts > 0
+}
+
+struct HostCacheAction { entry: HostCacheEntry, blobs: Vec[String], }
+
 fn host_cache_gc(fs: i64, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64]) {
     entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| { return a.stamp < b.stamp })
     let cutoff = if let Some(age) = max_age { (unsafe { keel_wall_now_ns() }) / 1000000000 - age } else { 0 }
     let budget = max_size ?? { 9223372036854775807 }
+    let actions = Vec[HostCacheAction].new()
+    let blobs = HashMap[String, i64].new()
+    let counts = HashMap[String, i64].new()
+    defer {
+        for action in actions { action.blobs.destroy() }
+        actions.destroy()
+        blobs.destroy()
+        counts.destroy()
+    }
     let mut total = 0
-    for entry in entries { total += entry.size }
     for entry in entries {
-        if !host_cache_shard(entry.path, "ac") && !host_cache_shard(entry.path, "cas") &&
-            !starts_with(entry.path, "p/") && !starts_with(entry.path, "rt/") { continue }
-        if total > budget || (cutoff != 0 && entry.stamp / 1000000000 < cutoff) {
-            if unsafe { keel_fs_os_remove(fs, entry.path) } == 0 { total -= entry.size }
+        total += entry.size
+        if host_cache_shard(entry.path, "cas") { blobs.insert(path_basename(entry.path), entry.size) }
+    }
+    for entry in entries {
+        if !host_cache_shard(entry.path, "ac") { continue }
+        let references = Vec[String].new()
+        let valid = host_cache_action_references(BuildCacheFs { handle: fs }, entry, blobs, references)
+        if (!valid || (cutoff != 0 && entry.stamp / 1000000000 < cutoff)) &&
+            unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
+            references.destroy()
+            total -= entry.size
+            continue
+        }
+        for digest in references {
+            counts.insert(digest, (counts.get(digest) ?? { 0 }) + 1)
+        }
+        actions.push(HostCacheAction { entry: entry, blobs: references })
+    }
+    if max_size.is_some() {
+        for action in actions {
+            if total <= budget { break }
+            if unsafe { keel_fs_os_remove(fs, action.entry.path) } != 0 { continue }
+            total -= action.entry.size
+            for digest in action.blobs { counts.insert(digest, (counts.get(digest) ?? { 1 }) - 1) }
         }
     }
     let mut cas = 0; let mut ac = 0
     for entry in entries {
-        if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
-        if host_cache_shard(entry.path, "cas") { cas += 1 }
-        if host_cache_shard(entry.path, "ac") { ac += 1 }
+        if !host_cache_shard(entry.path, "cas") {
+            if host_cache_shard(entry.path, "ac") && unsafe { keel_fs_os_is_file(fs, entry.path) } != 0 { ac += 1 }
+            continue
+        }
+        let digest = path_basename(entry.path)
+        let old = cutoff != 0 && entry.stamp / 1000000000 < cutoff
+        if (total > budget || old) && (counts.get(digest) ?? { 0 }) == 0 &&
+            unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
+            total -= entry.size
+        } else { cas += 1 }
     }
     println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records")
 }
