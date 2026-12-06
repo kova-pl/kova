@@ -1,0 +1,83 @@
+//! KOV-321 (S1) Unit Tests: Bounded Reusable `EmitByteBuf`, Oversized Spike Shrink,
+//! Cancellation / Sink Error Cleanup, and Anti-ABA Shared `SnapshotLease` Retention.
+
+package compile_baseline
+
+import s0_perf_baseline
+import s1_bounded_emit_buf
+import std.collections.{Vec}
+
+@test("s1_bounded_emit_buf_reuse_spike_shrink_and_cancel_safety")
+fn s1_bounded_emit_buf_reuse_spike_shrink_and_cancel_safety() {
+    let b0 = s1_emit_buf_new(32)
+
+    // Emit 20 small KIR lines reusing the same 32-byte bounded buffer without reallocating!
+    let mut b = b0
+    let mut i: i64 = 0
+    while i < 20 {
+        let (nb, st) = s1_emit_write_str(b, "LET %t = 42\n")
+        assert_eq(st, EMIT_OK)
+        b = nb
+        i = i + 1
+    }
+    let (b_done, st_f) = s1_emit_flush(b, false)
+    assert_eq(st_f, EMIT_OK)
+    assert_eq(b_done.total_flushed_bytes, 240)
+    assert_eq(b_done.flushed_sink.len(), 240)
+    assert_eq(b_done.alloc_count, 1)
+    assert_msg(b_done.flush_calls >= 6, "32B buffer must flush incrementally instead of accumulating giant string")
+
+    // Oversized single write (> 32B) expands temporarily, then reset shrinks back!
+    let b_reused = s1_emit_reset_for_reuse(b_done)
+    let (b_huge, st_h) = s1_emit_write_str(
+        b_reused,
+        "FN very_long_symbol_name_exceeding_soft_cap_boundary_1234567890()\n"
+    )
+    assert_eq(st_h, EMIT_OK)
+    let b_trimmed = s1_emit_reset_for_reuse(b_huge)
+    assert_eq(b_trimmed.storage.len(), 0)
+    assert_eq(b_trimmed.reused_reset_count, 2)
+
+    // Sink error & cancellation release transient output cleanly
+    let (b_w, _) = s1_emit_write_str(b_trimmed, "RET 0\n")
+    let (b_err, st_err) = s1_emit_flush(b_w, true)
+    assert_eq(st_err, EMIT_SINK_ERROR)
+    assert_eq(b_err.valid_len, 0)
+
+    let b_canc = s1_emit_cancel(b_err)
+    let (b_after_canc, st_c) = s1_emit_write_str(b_canc, "unreachable")
+    assert_eq(st_c, EMIT_CANCELLED)
+    assert_eq(b_after_canc.flushed_sink.len(), 0)
+    s1_emit_destroy(b_after_canc)
+}
+
+@test("s1_transient_release_preserves_shared_snapshot_facts_and_blocks_aba")
+fn s1_transient_release_preserves_shared_snapshot_facts_and_blocks_aba() {
+    let p0 = s1_pool_new()
+    let (p1, slot0, gen0) = s1_register_shared_fact(p0, 8192)
+    let (p2, st_acq) = s1_acquire_fact_lease(p1, slot0, gen0)
+    assert_eq(st_acq, EMIT_OK)
+
+    // Transient lowering batch runs and is cancelled: shared 8192B fact MUST survive!
+    let p3 = s1_begin_transient_batch(p2, 65536)
+    assert_eq(p3.transient_batch_bytes, 65536)
+    let p4 = s1_finish_transient_batch(p3, true)
+    assert_eq(p4.transient_batch_bytes, 0)
+    assert_eq(p4.cancelled_batches, 1)
+    assert_eq(p4.shared_retained_bytes, 8192)
+
+    // Release first snapshot reader -> still 1 reader left (`shared_retained_bytes == 8192`)
+    let (p5, st_r1) = s1_release_fact_lease(p4, slot0, gen0)
+    assert_eq(st_r1, EMIT_OK)
+    assert_eq(p5.shared_retained_bytes, 8192)
+
+    // Release last snapshot reader -> reclaimed (`shared_retained_bytes == 0`)
+    let (p6, st_r2) = s1_release_fact_lease(p5, slot0, gen0)
+    assert_eq(st_r2, EMIT_OK)
+    assert_eq(p6.shared_retained_bytes, 0)
+
+    // Stale handle reuse (`ABA`) must fail closed with EMIT_STALE_GENERATION
+    let (p7, st_aba) = s1_acquire_fact_lease(p6, slot0, gen0)
+    assert_eq(st_aba, EMIT_STALE_GENERATION)
+    s1_pool_destroy(p7)
+}
