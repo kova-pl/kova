@@ -175,7 +175,7 @@ import sys
 # accepted C library surface explicit, including the approved math functions.
 portable_libc = set("""
     malloc calloc realloc free memcpy memmove memset memcmp strlen strcmp
-    strncmp strchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    strncmp strchr fopen fclose fread fwrite fseek ftell fflush fputs snprintf getenv
     exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
     tan exp log pow fmod fma isnan isinf
 """.split())
@@ -227,11 +227,17 @@ LLVM_OPT="${LLVM_DIR_CFG:+$LLVM_DIR_CFG/../../../bin/opt}"
 if [[ ! -x "$LLVM_OPT" ]]; then
     LLVM_OPT="$(command -v opt)"
 fi
+LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
 (cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" check stage1/keelc_s1.keel --opt=0 \
     --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
 cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 verify_bootstrap_seed_externs "$STAGED_KIR"
-python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/stage1.ll" <<'PYTHON'
+# Use target-independent SSA promotion and CFG simplification to keep seed
+# materialization small. Native instruction selection runs after retargeting.
+sed '/^target datalayout = /d; /^target triple = /d' "$WORK_DIR/stage1.ll" |
+    "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
+"$LLVM_DIS" -o "$WORK_DIR/portable.ll" "$STAGED_BC"
+python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
@@ -242,16 +248,18 @@ for name in sys.argv[2:]:
         sys.exit(f"error: checkout path leaked into {name}")
 # The native C ABI may pass aggregate arguments differently across the seed
 # hosts. The compiler/runtime boundary of this module uses scalars and pointers.
-for line in Path(sys.argv[3]).read_text(encoding="utf-8").splitlines():
-    if line.startswith("declare ") and "@llvm." not in line:
-        signature = line.split(" #", 1)[0]
-        if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[{}\[\]]", signature):
-            sys.exit(f"error: target-dependent seed declaration: {line}")
+with Path(sys.argv[3]).open(encoding="utf-8") as portable:
+    for line in portable:
+        if line.startswith(("target triple ", "target datalayout ")):
+            sys.exit(f"error: seed retains a target directive: {line}")
+        if line.startswith("declare ") and "@llvm." not in line:
+            signature = line.split(" #", 1)[0]
+            # C bool carries one bit on all seed hosts. Other extensions
+            # and by-value aggregates can depend on the original C ABI.
+            signature = re.sub(r"\b(?:zeroext i1|i1 zeroext)\b", "i1", signature)
+            if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
+                sys.exit(f"error: target-dependent seed declaration: {line}")
 PYTHON
-# Use target-independent SSA promotion and CFG simplification to keep seed
-# materialization small. Native instruction selection runs after retargeting.
-sed '/^target datalayout = /d; /^target triple = /d' "$WORK_DIR/stage1.ll" |
-    "$LLVM_OPT" -passes='function(mem2reg,simplifycfg)' -strip-debug -o "$STAGED_BC"
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
 BLIND_BUILD="$WORK_DIR/cmake-seed-build"
