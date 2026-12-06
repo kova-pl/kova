@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.23)
 project(keel_obs_loopback LANGUAGES NONE)
 enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(OPENSSL_EXECUTABLE NAMES openssl REQUIRED)
+find_program(OPENSSL_EXECUTABLE NAMES openssl
+    HINTS /opt/homebrew/opt/openssl@3/bin /usr/local/opt/openssl@3/bin REQUIRED)
 
 set(KEELC_EXECUTABLE "" CACHE FILEPATH "Kova compiler with the host_obs_cli entry point")
 set(KEEL_OBSD_EXECUTABLE "" CACHE FILEPATH "Pure-Kova keel-obsd executable")

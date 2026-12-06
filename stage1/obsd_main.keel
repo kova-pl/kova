@@ -237,14 +237,17 @@ fn obsd_accept_recoverable(error: ObsMtlsErr) -> bool {
     return error == ObsMtlsErr.Idle || error == ObsMtlsErr.AcceptRetry || error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity
 }
 fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions) -> bool {
-    let session = obs_mtls_accept(listener, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 250000000) catch error {
-        return obsd_accept_recoverable(error)
+    let poll_deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 250000000
+    let session = obs_mtls_accept_with_handshake_timeout(listener, poll_deadline, 1000000000) catch error {
+        if obsd_accept_recoverable(error) { return true }
+        obs_mtls_debug("TCP accept failed")
+        return false
     }
     defer obs_mtls_session_destroy(session)
     let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000
-    let request = obs_mtls_receive(session, deadline) catch { return true }; defer request.payload.destroy()
-    let Some(reply) = obsd_dispatch(directory, options, session.peer_cn, request, deadline) else { return true }; defer reply.payload.destroy()
-    obs_mtls_send(session, reply, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000) catch { return true }
+    let request = obs_mtls_receive(session, deadline) catch { obs_mtls_debug("could not receive request frame"); return true }; defer request.payload.destroy()
+    let Some(reply) = obsd_dispatch(directory, options, session.peer_cn, request, deadline) else { obs_mtls_debug("could not dispatch request frame"); return true }; defer reply.payload.destroy()
+    obs_mtls_send(session, reply, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000) catch { obs_mtls_debug("could not send reply frame"); return true }
     return true
 }
 pub fn obsd_run(arguments: Vec[String]) -> i64 {

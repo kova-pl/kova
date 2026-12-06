@@ -34,6 +34,18 @@ pub struct ObsMtlsListener { fd: Vec[i64], port: i64, config: ObsMtlsConfig, }
 pub struct ObsMtlsSession { handle: Vec[i64], pub peer_cn: String, }
 struct ObsMtlsAcceptJob { fd: i64, stream: i64, }
 
+fn obs_mtls_debug(message: String) {
+    if unsafe { keel_env_get("KEEL_OBS_DEBUG") } == "1" {
+        unsafe { keel_eprintln("[obs] " + message) }
+    }
+}
+
+fn obs_mtls_debug_status(step: String, status: i64) {
+    if unsafe { keel_env_get("KEEL_OBS_DEBUG") } == "1" {
+        unsafe { keel_eprintln(f"[obs] {step} failed with status {status}") }
+    }
+}
+
 fn obs_mtls_c_text(text: String) -> bool {
     if byte_len(text) == 0 { return false }
     for i in 0..byte_len(text) { if byte_at(text, i) == 0 { return false } }
@@ -50,7 +62,10 @@ pub fn obs_mtls_connect_fd(fd: i64, hostname: String, config: ObsMtlsConfig, dea
         unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.BadConfig)
     }
     let handle = unsafe { keel_tls_connect_fd_ex(fd, hostname, config.client_ca, config.cert, config.key, OBS_MTLS_TLS13, deadline) }
-    if handle <= 0 { unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.Rejected) }
+    if handle <= 0 {
+        obs_mtls_debug_status("TLS connect", handle)
+        unsafe { keel_tcp_close(fd) }; return Err(ObsMtlsErr.Rejected)
+    }
     return obs_mtls_session(handle, false)
 }
 pub fn obs_mtls_listen(host: String, port: i64, config: ObsMtlsConfig) -> Result[ObsMtlsListener, ObsMtlsErr] {
@@ -114,10 +129,13 @@ fn obs_mtls_accept_fd(fd: i64, deadline: u64) -> i64 {
     return unsafe { ptr_load[ObsMtlsAcceptJob](state, 0) }.stream
 }
 pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMtlsSession, ObsMtlsErr] {
+    return obs_mtls_accept_with_handshake_timeout(listener, deadline, 0)
+}
+
+fn obs_mtls_accept_with_handshake_timeout(listener: ObsMtlsListener, deadline: u64,
+    handshake_timeout: u64) -> Result[ObsMtlsSession, ObsMtlsErr] {
     let fd = listener.fd.index_get(0)
     if fd < 0 { return Err(ObsMtlsErr.Accept) }
-    // An absolute deadline bounds accept and handshake together. Zero follows
-    // the runtime convention of cancellation only, with no time limit.
     let stream = obs_mtls_accept_fd(fd, deadline)
     if stream < 0 {
         if deadline != 0 && builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return Err(ObsMtlsErr.Idle) }
@@ -125,8 +143,15 @@ pub fn obs_mtls_accept(listener: ObsMtlsListener, deadline: u64) -> Result[ObsMt
         return Err(ObsMtlsErr.Accept)
     }
     let config = listener.config
-    let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, deadline) }
-    if handle <= 0 { unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected) }
+    // A caller with a total deadline shares it across accept and TLS. The
+    // daemon uses a short idle poll and starts a separate budget on accept.
+    let tls_deadline = if handshake_timeout == 0 { deadline }
+        else { builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + handshake_timeout }
+    let handle = unsafe { keel_tls_accept_fd_ex(stream, config.cert, config.key, config.client_ca, OBS_MTLS_TLS13, tls_deadline) }
+    if handle <= 0 {
+        obs_mtls_debug_status("TLS accept", handle)
+        unsafe { keel_tcp_close(stream) }; return Err(ObsMtlsErr.Rejected)
+    }
     return obs_mtls_session(handle, true)
 }
 fn obs_mtls_session(handle: i64, require_cn: bool) -> Result[ObsMtlsSession, ObsMtlsErr] {
@@ -167,7 +192,11 @@ fn obs_mtls_transfer(session: ObsMtlsSession, bytes: Bytes, start: i64, end: i64
         let pointer = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
         let count = if writing { unsafe { keel_tls_write(handle, pointer, end - offset, deadline) } }
             else { unsafe { keel_tls_read(handle, pointer, end - offset, deadline) } }
-        if count <= 0 || count > end - offset { obs_mtls_session_close(session); return false }
+        if count <= 0 || count > end - offset {
+            let step = if writing { "TLS write" } else { "TLS read" }
+            obs_mtls_debug_status(step, count)
+            obs_mtls_session_close(session); return false
+        }
         offset += count
     }
     return true

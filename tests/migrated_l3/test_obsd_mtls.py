@@ -176,6 +176,7 @@ def transcript(result):
     return (
         f"{result.args!r} exited {result.returncode}\n"
         f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+        + getattr(result, "daemon_details", "")
     )
 
 
@@ -184,6 +185,16 @@ def require_command(command):
     if path is None:
         raise RuntimeError(f"required executable missing or non-executable: {command}")
     return Path(path).absolute()
+
+
+def openssl_command():
+    if configured := os.environ.get("OPENSSL"):
+        return require_command(configured)
+    if sys.platform == "darwin":
+        for prefix in ("/opt/homebrew", "/usr/local"):
+            if found := shutil.which(f"{prefix}/opt/openssl@3/bin/openssl"):
+                return Path(found)
+    return require_command("openssl")
 
 
 class Certificates:
@@ -252,12 +263,12 @@ class Certificates:
 
 
 class Child:
-    def __init__(self, command, cwd, stderr, *, control=False):
+    def __init__(self, command, cwd, stderr, *, control=False, env=None):
         self.stderr = stderr
         self.pending = bytearray()
         with stderr.open("wb") as log:
             self.process = subprocess.Popen(
-                command, cwd=cwd, stderr=log, stdout=subprocess.PIPE,
+                command, cwd=cwd, env=env, stderr=log, stdout=subprocess.PIPE,
                 stdin=subprocess.PIPE if control else subprocess.DEVNULL,
             )
 
@@ -481,7 +492,7 @@ class ObsdMtlsTests(unittest.TestCase):
 
         # A short, trusted parent also fits Darwin's sockaddr_un path limit.
         shared = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="ko-certs-", dir="/tmp")))
-        cls.certs = Certificates(shared, require_command(os.environ.get("OPENSSL") or "openssl"))
+        cls.certs = Certificates(shared, openssl_command())
         cc = shlex.split(os.environ.get("CC") or "cc")
         if not cc:
             raise RuntimeError("CC must name a C compiler")
@@ -499,6 +510,7 @@ class ObsdMtlsTests(unittest.TestCase):
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ko-", dir="/tmp")))
+        self.daemons = {}
         self.uds = self.work / "uds"
         self.uds.mkdir(mode=0o700)
         self.plan = self.work / "plan.json"
@@ -533,7 +545,10 @@ class ObsdMtlsTests(unittest.TestCase):
         command = self.daemon_command(uds or self.uds, audit, max_tokens, max_instances)
         if file_limit is not None:
             command = [sys.executable, "-c", LIMIT_FILE_SIZE, str(file_limit), *command]
-        process = Child(command, self.work, self.work / f"{audit.name}.stderr")
+        process = Child(command, self.work, self.work / f"{audit.name}.stderr",
+                        env={"KEEL_OBS_DEBUG": "1", **os.environ})
+        if os.environ.get("KEEL_OBS_DEBUG") == "1":
+            self.addCleanup(lambda: print(f"keel-obsd {process.details()}", file=sys.stderr))
         self.addCleanup(process.close)
         line = process.line()
         ready = re.fullmatch(rb"keel-obsd listening on port ([0-9]+)", line)
@@ -541,6 +556,7 @@ class ObsdMtlsTests(unittest.TestCase):
         port = int(ready[1])
         self.assertIn(port, range(1, 65536))
         self.assertIsNone(process.process.poll(), process.details())
+        self.daemons[port] = process
         return port, process
 
     def obs(self, port, operation, *args, target=None, instance=None, build=None, token=None):
@@ -552,11 +568,15 @@ class ObsdMtlsTests(unittest.TestCase):
                 "--token", (target.token if token is None else token).hex(),
                 "--audit", self.work / "client.jsonl",
             )
-        return run(
+        result = run(
             [self.compiler, "obs", *operation.split(), "--target", url, "--json",
              *self.certs.arguments("trusted"), *args],
             self.work,
         )
+        result.daemon_details = f"\nkeel-obsd {self.daemons[port].details()}"
+        if os.environ.get("KEEL_OBS_DEBUG") == "1" and result.stderr:
+            print(transcript(result), file=sys.stderr)
+        return result
 
     def json_response(self, result, status, *, budget=None, reason=None):
         self.assertEqual(result.returncode, 0 if status in ("ok", "partial") else 1, transcript(result))
@@ -573,7 +593,10 @@ class ObsdMtlsTests(unittest.TestCase):
         return body
 
     def empty_denial(self, result):
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"", b""), transcript(result))
+        # Keep scheduler warnings in the transcript. This assertion checks the CLI's output.
+        stderr = re.sub(rb"(?m)^keel: carrier stalled for [0-9]+ ns; consider TaskMgr\.offload_cpu\n",
+                        b"", result.stderr)
+        self.assertEqual((result.returncode, result.stdout, stderr), (1, b"", b""), transcript(result))
 
     def open_probe(self, port, target, key, *, ttl=4000, status="ok"):
         response = self.json_response(

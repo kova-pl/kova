@@ -61,6 +61,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/VersionTuple.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
@@ -234,8 +235,8 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view targ
     const std::string cpu = triple.isAArch64() && triple.isOSDarwin() ? "apple-m1" : "generic";
     llvm::TargetOptions options;
     const bool wasm = triple.isWasm();
-    options.FunctionSections = wasm;
-    options.DataSections = wasm;
+    options.FunctionSections = wasm || triple.isOSBinFormatELF();
+    options.DataSections = options.FunctionSections;
     if (!split_dwarf_file.empty()) {
         options.MCOptions.SplitDwarfFile = std::move(split_dwarf_file);
         options.MCOptions.DwarfVersion = 5;
@@ -5722,6 +5723,60 @@ std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
 }
 
 namespace {
+#if defined(__linux__)
+std::string native_elf_multiarch() {
+    return llvm::Triple(llvm::sys::getProcessTriple()).getArchName().str() + "-linux-gnu";
+}
+
+std::string native_elf_library(const std::string& name) {
+    return find_first_existing({
+        "/usr/lib/" + native_elf_multiarch() + "/" + name,
+        "/usr/lib64/" + name,
+        "/usr/lib/" + name,
+    });
+}
+
+std::string native_elf_gcc_dir() {
+    namespace fs = std::filesystem;
+    const llvm::Triple host(llvm::sys::getProcessTriple());
+    const std::string prefix = host.getArchName().str() + "-";
+    llvm::VersionTuple latest;
+    fs::path selected;
+    for (const auto* root : {"/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"}) {
+        std::error_code root_error;
+        for (fs::directory_iterator triples(root, root_error), end; triples != end;
+             triples.increment(root_error)) {
+            const auto triple = triples->path().filename().string();
+            if (!triple.starts_with(prefix) || !llvm::Triple(llvm::Triple::normalize(triple)).isOSLinux()) continue;
+            std::error_code version_error;
+            for (fs::directory_iterator versions(triples->path(), version_error); versions != end;
+                 versions.increment(version_error)) {
+                const auto& dir = versions->path();
+                llvm::VersionTuple version;
+                std::error_code archive_error;
+                if (version.tryParse(dir.filename().string()) ||
+                    !fs::is_regular_file(dir / "libgcc.a", archive_error)) continue;
+                if (selected.empty() || latest < version || (latest == version && dir < selected)) {
+                    latest = version;
+                    selected = dir;
+                }
+            }
+        }
+    }
+    return selected.string();
+}
+
+void append_native_elf_libraries(std::vector<std::string>& args) {
+    if (auto dir = native_elf_library(""); !dir.empty()) args.push_back("-L" + dir);
+    const auto gcc = native_elf_gcc_dir();
+    if (!gcc.empty()) args.insert(args.end(), {"-L" + gcc, "-lgcc"});
+#if defined(KEEL_LINK_LIBDL)
+    args.push_back("-ldl");
+#endif
+    args.insert(args.end(), {"-lm", "-lc"});
+}
+#endif
+
 #if !defined(_WIN32)
 bool run_symbol_tool(llvm::StringRef name, llvm::StringRef fallback,
                      llvm::ArrayRef<llvm::StringRef> args, std::string& error) {
@@ -5917,34 +5972,17 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     }
     return true;
 #else
-    const std::string scrt1 = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu/Scrt1.o",
-        "/usr/lib/aarch64-linux-gnu/Scrt1.o",
-        "/usr/lib64/Scrt1.o",
-        "/usr/lib/Scrt1.o",
-    });
-    const std::string crti = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu/crti.o",
-        "/usr/lib/aarch64-linux-gnu/crti.o",
-        "/usr/lib64/crti.o",
-        "/usr/lib/crti.o",
-    });
-    const std::string crtn = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu/crtn.o",
-        "/usr/lib/aarch64-linux-gnu/crtn.o",
-        "/usr/lib64/crtn.o",
-        "/usr/lib/crtn.o",
-    });
+    const std::string scrt1 = native_elf_library("Scrt1.o");
+    const std::string crti = native_elf_library("crti.o");
+    const std::string crtn = native_elf_library("crtn.o");
     const std::string dyn_linker = find_first_existing({
-        "/lib64/ld-linux-x86-64.so.2",
+#if defined(__aarch64__)
         "/lib/ld-linux-aarch64.so.1",
+        "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+#else
+        "/lib64/ld-linux-x86-64.so.2",
         "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-    });
-    const std::string lib_dir = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
+#endif
     });
 
     std::vector<std::string> arg_storage;
@@ -5965,11 +6003,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
-    if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
-#if defined(KEEL_LINK_LIBDL)
-    arg_storage.push_back("-ldl");
-#endif
-    arg_storage.push_back("-lc");
+    append_native_elf_libraries(arg_storage);
     if (!crtn.empty()) arg_storage.push_back(crtn);
 
     std::vector<const char*> args;
@@ -6116,24 +6150,8 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     }
     return true;
 #else
-    const std::string crti = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu/crti.o",
-        "/usr/lib/aarch64-linux-gnu/crti.o",
-        "/usr/lib64/crti.o",
-        "/usr/lib/crti.o",
-    });
-    const std::string crtn = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu/crtn.o",
-        "/usr/lib/aarch64-linux-gnu/crtn.o",
-        "/usr/lib64/crtn.o",
-        "/usr/lib/crtn.o",
-    });
-    const std::string lib_dir = find_first_existing({
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/lib64",
-        "/usr/lib",
-    });
+    const std::string crti = native_elf_library("crti.o");
+    const std::string crtn = native_elf_library("crtn.o");
 
     std::vector<std::string> arg_storage;
     arg_storage.push_back("ld.lld");
@@ -6149,13 +6167,8 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
-    if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
-#if defined(KEEL_LINK_LIBDL)
-    arg_storage.push_back("-ldl");
-#endif
-    arg_storage.push_back("-lm");
-    arg_storage.push_back("-lc");
+    append_native_elf_libraries(arg_storage);
     if (!crtn.empty()) arg_storage.push_back(crtn);
 
     std::vector<const char*> args;

@@ -243,7 +243,8 @@ def daemon(executable, root, certs, uds, identity="server"):
     command = [executable, "--listen", "127.0.0.1:0", "--uds-dir", uds,
                *tls_args(certs, identity), "--audit-log", audit]
     with (root / "daemon.stderr").open("w+b") as stderr:
-        with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=stderr) as process:
+        env = {"KEEL_OBS_DEBUG": "1", **os.environ}
+        with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr) as process:
             ready = Queue()
             reader = threading.Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True)
             reader.start()
@@ -260,6 +261,10 @@ def daemon(executable, root, certs, uds, identity="server"):
                 require(0 < port < 65536, f"invalid daemon listen port: {port}")
                 yield port, audit
                 require(process.poll() is None, f"daemon exited unexpectedly: {process.returncode}")
+            except Exception as error:
+                stderr.seek(0)
+                error.add_note(f"keel-obsd exit status: {process.poll()!r}\nkeel-obsd stderr: {stderr.read()!r}")
+                raise
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -270,10 +275,15 @@ def daemon(executable, root, certs, uds, identity="server"):
                         process.wait(timeout=4)
                         raise AssertionError("daemon did not stop after termination")
                 reader.join(timeout=2)
+                if os.environ.get("KEEL_OBS_DEBUG") == "1":
+                    stderr.seek(0)
+                    print(f"keel-obsd exit status: {process.returncode!r}\nkeel-obsd stderr: {stderr.read()!r}",
+                          file=sys.stderr)
 
 
 @contextmanager
-def tls_connection(root, port, identity="trusted", ca="ca", hostname="127.0.0.1", tls12=False):
+def tls_connection(root, port, identity="trusted", ca="ca", hostname="127.0.0.1",
+                   tls12=False, handshake_delay=0):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(str(root / f"{ca}.pem"))
     if identity is not None:
@@ -281,6 +291,8 @@ def tls_connection(root, port, identity="trusted", ca="ca", hostname="127.0.0.1"
     if tls12:
         context.maximum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+        if handshake_delay:
+            time.sleep(handshake_delay)
         with context.wrap_socket(raw, server_hostname=hostname) as stream:
             yield stream
 
@@ -337,6 +349,15 @@ def run(root, compiler, obsd, openssl):
     with Instance(uds).listening() as instance, daemon(obsd, root, certs, uds) as (port, audit):
         target = f"https://127.0.0.1:{port}"
         options = instance_args(root, certs, port)
+        request = Frame(OVERVIEW, struct.pack("<Q", 1200), CATALOG).encode()
+        # A connected client has its own TLS budget beyond the idle accept poll.
+        with tls_connection(certs, port, handshake_delay=0.35) as stream:
+            for offset in range(0, len(request), 7):
+                stream.sendall(request[offset:offset + 7])
+            reply = receive_frame(stream)
+            require((reply.opcode, reply.request_id, reply.flags, reply.status) == (OVERVIEW, 42, 0, OK),
+                    "fragmented catalog request")
+            require(stream.recv(1) == b"", "daemon sends one reply per connection")
         catalog = document(cli(compiler, root, "overview", "--target", target, *tls_args(certs)))
         require([row["instance_id"] for row in catalog["data"]["instances"]] == [INSTANCE], "catalog route")
         overview = document(cli(compiler, root, "overview", *options))
@@ -350,14 +371,6 @@ def run(root, compiler, obsd, openssl):
                 "instance token rejection")
         require(document(cli(compiler, root, "overview", *options, "--build-id", "23" * 32,
                              code=1))["status"] == "denied", "instance build ID rejection")
-        request = Frame(OVERVIEW, struct.pack("<Q", 1200), CATALOG).encode()
-        with tls_connection(certs, port) as stream:
-            for offset in range(0, len(request), 7):
-                stream.sendall(request[offset:offset + 7])
-            reply = receive_frame(stream)
-            require((reply.opcode, reply.request_id, reply.flags, reply.status) == (OVERVIEW, 42, 0, OK),
-                    "fragmented catalog request")
-            require(stream.recv(1) == b"", "daemon sends one reply per connection")
         for identity in (None, "rogue", "expired", "duplicate-name", "wrong-purpose"):
             rejected(request, certs, port, identity=identity)
         rejected(request, certs, port, ca="rogue-ca")
@@ -410,11 +423,21 @@ def executable(name):
     return Path(found).resolve()
 
 
+def default_openssl():
+    if configured := os.environ.get("OPENSSL"):
+        return configured
+    if sys.platform == "darwin":
+        for prefix in ("/opt/homebrew", "/usr/local"):
+            if found := shutil.which(f"{prefix}/opt/openssl@3/bin/openssl"):
+                return found
+    return "openssl"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--keelc", required=True, type=executable)
     parser.add_argument("--obsd", required=True, type=executable)
-    parser.add_argument("--openssl", default="openssl", type=executable)
+    parser.add_argument("--openssl", default=default_openssl(), type=executable)
     parser.add_argument("--require-windows", action="store_true")
     args = parser.parse_args()
     if args.require_windows and sys.platform != "win32":

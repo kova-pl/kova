@@ -546,6 +546,15 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
         if (status != KEEL_TLS_OK) break;
     }
 fail:
+    {
+        const char* debug = getenv("KEEL_OBS_DEBUG");
+        if (debug && strcmp(debug, "1") == 0) {
+            const unsigned long openssl_error = tls.ERR_peek_last_error();
+            const long verification = stream->ssl ? tls.SSL_get_verify_result(stream->ssl) : X509_V_OK;
+            fprintf(stderr, "[obs] TLS %s failed: status=%d verify=%ld openssl=0x%lx\n",
+                    server ? "accept" : "connect", (int)status, verification, openssl_error);
+        }
+    }
     if (stream->ssl) tls.SSL_free(stream->ssl);
     if (ctx) tls.SSL_CTX_free(ctx);
     free(stream);
