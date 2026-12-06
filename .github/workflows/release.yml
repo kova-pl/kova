@@ -3,11 +3,11 @@ name: Release
 'on':
   push:
     branches: ['lane/v0.4']
-    tags: ['v*']
+    tags: ['v*', 'release/v*']
   workflow_dispatch:
     inputs:
       version:
-        description: Exact version to package, or leave blank on lane/v0.4 for the workflow-assigned preview
+        description: Exact version (vX.Y.Z or release/vX.Y.Z), or blank on lane/v0.4 for the workflow-assigned preview
         required: false
         type: string
 
@@ -19,16 +19,19 @@ concurrency:
 
 env:
   BUILD_DIR: build/wave-eco-release
-  KEEL_DIST_DIR: ${{ github.workspace }}/build/wave-eco-release/dist
+  KOVA_DIST_DIR: ${{ github.workspace }}/build/wave-eco-release/dist
 
 jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.release.outputs.version }}
+      canonical-tag: ${{ steps.release.outputs.canonical-tag }}
+      release-tag: ${{ steps.release.outputs.release-tag }}
       channel: ${{ steps.release.outputs.channel }}
       check-mode: ${{ steps.release.outputs.check-mode }}
       source-commit: ${{ steps.release.outputs.source-commit }}
+      source-date-epoch: ${{ steps.release.outputs.source-date-epoch }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -48,27 +51,61 @@ jobs:
           preview_prefix='^v[0-9]+\.[0-9]+\.[0-9]+-preview([.+-]|$)'
           legacy='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
           assigned_preview="${PREVIEW_BASE_VERSION}-preview.${GITHUB_RUN_NUMBER}"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
-            version=$GITHUB_REF_NAME
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            release_tag=$GITHUB_REF_NAME
+            version=${release_tag#release/}
+            if [[ -n "$REQUESTED_VERSION" ]]; then
+              requested=${REQUESTED_VERSION#release/}
+              requested=v${requested#v}
+              if [[ "$requested" != "$version" ]]; then
+                echo '::error::The requested version must match the selected tag.'
+                exit 1
+              fi
+            fi
           elif [[ -n "$REQUESTED_VERSION" ]]; then
-            version=v${REQUESTED_VERSION#v}
+            requested=${REQUESTED_VERSION#release/}
+            version=v${requested#v}
+            if [[ "$REQUESTED_VERSION" == release/* ]]; then
+              release_tag=release/$version
+            else
+              release_tag=$version
+            fi
           elif [[ "$GITHUB_REF" == refs/heads/lane/v0.4 ]]; then
             version=$assigned_preview
+            release_tag=$version
           else
             echo '::error::Supply a release version or select lane/v0.4 for a rolling preview.'
             exit 1
           fi
 
           source_commit=$(git rev-parse --verify HEAD)
+          if [[ ! "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Source checkout did not resolve to a full commit SHA.'
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            trigger_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}" 2>/dev/null) ||
+              trigger_commit=$GITHUB_SHA
+            if [[ "$source_commit" != "$trigger_commit" ]]; then
+              echo '::error::Manual dispatch checkout must match the commit that triggered this workflow run.'
+              exit 1
+            fi
+          fi
+          source_date_epoch=$(git show -s --format=%ct "$source_commit")
+          if [[ ! "$source_date_epoch" =~ ^[0-9]+$ ]]; then
+            echo '::error::Source checkout has no valid commit timestamp.'
+            exit 1
+          fi
           check_mode=--check
           if [[ "$version" =~ ^$stable$ ]]; then
             channel=stable
           elif [[ "$version" =~ ^$preview$ ]]; then
-            if [[ "$GITHUB_REF" != refs/heads/lane/v0.4 || "$version" != "$assigned_preview" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == branch &&
+                  ( "$GITHUB_REF" != refs/heads/lane/v0.4 || "$version" != "$assigned_preview" ) ]]; then
               echo "::error::Preview must use the version assigned to this lane/v0.4 run ($assigned_preview)."
               exit 1
             fi
-            if [[ "$source_commit" != "$GITHUB_SHA" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == branch && "$source_commit" != "$GITHUB_SHA" ]]; then
               echo '::error::Preview checkout must match the commit that triggered this workflow run.'
               exit 1
             fi
@@ -82,15 +119,32 @@ jobs:
           fi
           {
             printf 'version=%s\nchannel=%s\ncheck-mode=%s\n' "$version" "$channel" "$check_mode"
+            printf 'canonical-tag=%s\n' "$version"
+            printf 'release-tag=%s\n' "$release_tag"
             printf 'source-commit=%s\n' "$source_commit"
+            printf 'source-date-epoch=%s\n' "$source_date_epoch"
           } >> "$GITHUB_OUTPUT"
 
-  linux-x64:
+      - name: Test release manifest and publication with offline fixtures
+        run: python3 -B -m unittest -v tests/test_release_manifest.py
+
+  linux:
     needs: plan
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: linux-x64
+            runner: ubuntu-24.04
+            target: linux-x86_64
+          - job: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: linux-aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
       CC: clang-23
       CXX: clang++-23
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -138,26 +192,32 @@ jobs:
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=stage1-core
 
       - name: Package and smoke test the relocated public compiler
-        run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION"
+        run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION" "$RELEASE_TARGET"
 
       - name: Verify the Linux release archive contents
         run: |
-          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-linux-x86_64.tar.gz"
+          archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
+          tar -tzf "$archive" | grep -Ex 'kova'
+          tar -tzf "$archive" | grep -E '/bin/kova$'
           tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
-          tar -tzf "$archive" | grep -E '/std/[^/]+$'
-          scripts/verify_bootstrap_release.sh \
-            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
+          tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
+          tar -tzf "$archive" | grep -E '/std/.+$'
+          tar -tzf "$archive" | grep -E '/include/.+$'
+          tar -tzf "$archive" | grep -E '/LICENSE$'
+          grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}\.tar\.gz$" \
+            "$KOVA_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux-x64
+          name: release-${{ matrix.job }}
           if-no-files-found: error
           path: |
-            ${{ env.KEEL_DIST_DIR }}/keel-v*-linux-x86_64.tar.gz
-            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/keel-v*-${{ matrix.target }}.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   macos-arm64:
     needs: plan
@@ -165,6 +225,7 @@ jobs:
     timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_TARGET: macos-arm64
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
     defaults:
       run:
@@ -206,17 +267,22 @@ jobs:
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=stage1-core
 
       - name: Package and smoke test the relocated public compiler
-        run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION"
+        run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION" "$RELEASE_TARGET"
 
       - name: Verify the macOS release archive contents
         run: |
-          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-macos-arm64.tar.gz"
+          archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
+          tar -tzf "$archive" | grep -Ex 'kova'
+          tar -tzf "$archive" | grep -E '/bin/kova$'
           tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
-          tar -tzf "$archive" | grep -E '/std/[^/]+$'
-          scripts/verify_bootstrap_release.sh \
-            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
+          tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
+          tar -tzf "$archive" | grep -E '/std/.+$'
+          tar -tzf "$archive" | grep -E '/include/.+$'
+          tar -tzf "$archive" | grep -E '/LICENSE$'
+          grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}\.tar\.gz$" \
+            "$KOVA_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -224,8 +290,9 @@ jobs:
           name: release-macos-arm64
           if-no-files-found: error
           path: |
-            ${{ env.KEEL_DIST_DIR }}/keel-v*-macos-arm64.tar.gz
-            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-macos-arm64.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/keel-v*-macos-arm64.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   windows-x64:
     needs: plan
@@ -233,6 +300,7 @@ jobs:
     timeout-minutes: 120
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_TARGET: windows-x86_64
       LLVM_VERSION: '23.1.6'
       LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -337,39 +405,39 @@ jobs:
 
       - name: Package and smoke test the relocated public compiler
         run: |
-          & scripts/package_release.ps1 $env:BUILD_DIR $env:RELEASE_VERSION
+          & scripts/package_release.ps1 $env:BUILD_DIR $env:RELEASE_VERSION $env:RELEASE_TARGET
 
       - name: Verify the Windows release archive contents
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = Get-ChildItem -LiteralPath $env:KEEL_DIST_DIR -Filter 'keel-v*-windows-x86_64.zip' |
+          $archive = Get-ChildItem -LiteralPath $env:KOVA_DIST_DIR -Filter 'kova-v*-windows-x86_64.zip' |
             Select-Object -First 1
           if (-not $archive) { throw 'Windows release archive is missing.' }
           $entries = [System.IO.Compression.ZipFile]::OpenRead($archive.FullName)
           try {
             $names = $entries.Entries | ForEach-Object { $_.FullName }
+            if ($names -notcontains 'kova.exe') { throw 'Archive-root kova.exe is missing.' }
+            if (-not ($names -match '/bin/kova\.exe$')) { throw 'kova.exe is missing.' }
             if (-not ($names -match '/bin/keelc\.exe$')) { throw 'keelc.exe is missing.' }
             if (-not ($names -match '/lib/libkeel_rt\.a$')) { throw 'libkeel_rt.a is missing.' }
-            if (-not ($names -match '/std/[^/]+$')) { throw 'std/ payload is missing.' }
+            if (-not ($names -match '/lib/libkeel_crypto_rt\.a$')) { throw 'libkeel_crypto_rt.a is missing.' }
+            if (-not ($names -match '/std/.+$')) { throw 'std/ payload is missing.' }
+            if (-not ($names -match '/include/.+$')) { throw 'include/ payload is missing.' }
+            if (-not ($names -match '/LICENSE$')) { throw 'LICENSE is missing.' }
           }
           finally {
             $entries.Dispose()
           }
-          $record = Get-Content -LiteralPath (Join-Path $env:KEEL_DIST_DIR 'SHA256SUMS.txt') -Raw
-          if ($record -notmatch '^[a-f0-9]{64}  keel-v[^ ]+-windows-x86_64\.zip\s*$') {
+          $pattern = '^[a-f0-9]{64}  ' + [regex]::Escape($archive.Name) + '$'
+          $records = @(Get-Content -LiteralPath (Join-Path $env:KOVA_DIST_DIR 'SHA256SUMS.txt') |
+            Where-Object { $_ -cmatch $pattern })
+          if ($records.Count -ne 1) {
             throw 'Windows SHA256SUMS.txt is malformed.'
           }
-          $expected = $record.Split(' ')[0]
+          $expected = $records[0].Split(' ')[0]
           $actual = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($expected -ne $actual) { throw 'Windows checksum mismatch.' }
-
-      - name: Verify the Windows release archive layout and compiler alias
-        shell: bash
-        run: |
-          archive="$KEEL_DIST_DIR/keel-v${RELEASE_VERSION#v}-windows-x86_64.zip"
-          scripts/verify_bootstrap_release.sh \
-            --check-package "$archive" "$KEEL_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -377,14 +445,16 @@ jobs:
           name: release-windows-x64
           if-no-files-found: error
           path: |
-            ${{ env.KEEL_DIST_DIR }}/keel-v*-windows-x86_64.zip
-            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-windows-x86_64.zip
+            ${{ env.KOVA_DIST_DIR }}/keel-v*-windows-x86_64.zip
+            ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   verify-bundle:
     runs-on: ubuntu-24.04
-    needs: [plan, linux-x64, macos-arm64, windows-x64]
+    needs: [plan, linux, macos-arm64, windows-x64]
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release-tag }}
       RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
     steps:
       - uses: actions/checkout@v6
@@ -402,42 +472,78 @@ jobs:
         shell: bash
         env:
           SOURCE_COMMIT: ${{ needs.plan.outputs.source-commit }}
+          SOURCE_DATE_EPOCH: ${{ needs.plan.outputs.source-date-epoch }}
           CHECK_MODE: ${{ needs.plan.outputs.check-mode }}
-          DIST_REPO: ${{ vars.KEEL_DIST_REPO || github.repository }}
+          DIST_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
         run: |
           export LC_ALL=C
-          mkdir release
-          for platform in linux-x64 macos-arm64 windows-x64; do
-            case "$platform" in
-              linux-x64) suffix=linux-x86_64.tar.gz ;;
-              macos-arm64) suffix=macos-arm64.tar.gz ;;
-              windows-x64) suffix=windows-x86_64.zip ;;
-            esac
-            archive="keel-$RELEASE_VERSION-$suffix"
-            directory="release-artifacts/release-$platform"
-            read -r hash filename extra < "$directory/SHA256SUMS.txt"
-            if [[ ! "$hash" =~ ^[a-f0-9]{64}$ || "$filename" != "$archive" || -n "$extra" ]]; then
-              echo "::error::Invalid checksum record for $platform"
-              exit 1
-            fi
-            cp -- "$directory/$archive" "release/$archive"
-            printf '%s  %s\n' "$hash" "$archive" >> release/SHA256SUMS.txt
+          mkdir release legacy-release
+          for entry in \
+            linux-x64:linux-x86_64:tar.gz \
+            linux-arm64:linux-aarch64:tar.gz \
+            macos-arm64:macos-arm64:tar.gz \
+            windows-x64:windows-x86_64:zip; do
+            IFS=: read -r job target extension <<< "$entry"
+            directory="release-artifacts/release-$job"
+            for branding in kova keel; do
+              bundle=release
+              [[ "$branding" != keel ]] || bundle=legacy-release
+              archive="$branding-$RELEASE_VERSION-$target.$extension"
+              hash=$(awk -v archive="$archive" '
+                length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
+                  $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
+                $2 == archive { count++; digest = $1 }
+                END { if (count != 1) exit 1; print digest }
+              ' "$directory/SHA256SUMS.txt") || {
+                echo "::error::Invalid checksum record for $archive"
+                exit 1
+              }
+              cp -- "$directory/$archive" "$bundle/$archive"
+              printf '%s  %s\n' "$hash" "$archive" >> "$bundle/SHA256SUMS.txt"
+            done
           done
-          sort -k 2,2 -o release/SHA256SUMS.txt release/SHA256SUMS.txt
-          KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE" scripts/publish_dist.sh "$CHECK_MODE" \
+          for bundle in release legacy-release; do
+            sort -k 2,2 -o "$bundle/SHA256SUMS.txt" "$bundle/SHA256SUMS.txt"
+          done
+          export KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE"
+          scripts/publish_dist.sh "$CHECK_MODE" \
             "$DIST_REPO" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$SOURCE_COMMIT" release
+          scripts/publish_dist.sh "$CHECK_MODE" --legacy-bundle \
+            "$DIST_REPO" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$SOURCE_COMMIT" legacy-release
 
       - name: Smoke test installation from the verified bundle
+        shell: bash
+        run: |
+          archive="release/kova-v${RELEASE_VERSION#v}-linux-x86_64.tar.gz"
+          smoke=$(mktemp -d "$RUNNER_TEMP/kova-install.XXXXXXXX")
+          tar -xzf "$archive" -C "$smoke"
+          root="$smoke/kova-v${RELEASE_VERSION#v}-linux-x86_64"
+          test -x "$smoke/kova"
+          export KEEL_CACHE_DIR="$smoke/cache" KEEL_STD_DIR="$root/std"
+          cd "$smoke"
+          ./kova init smoke
+          cat > smoke/src/main.keel <<'KEEL'
+          package smoke
+          import std.sync
+
+          pub fn main() -> i64 {
+              let channel = Channel.create(1)
+              channel.destroy()
+              return 0
+          }
+          KEEL
+          ./kova build smoke -O0
+
+      - name: Smoke test the legacy installer from the verified bundle
         if: needs.plan.outputs.check-mode == '--check'
         shell: bash
         run: |
           target=$RELEASE_VERSION
-          assets="$PWD/release"
+          assets="$PWD/legacy-release"
           if [[ "$RELEASE_CHANNEL" == preview ]]; then
-            # Exercise rolling resolution from a private index for this build.
             assets=$(mktemp -d "$RUNNER_TEMP/keel-preview.XXXXXXXX")
             mkdir "$assets/preview"
-            ln -s "$PWD/release" "$assets/$RELEASE_VERSION"
+            ln -s "$PWD/legacy-release" "$assets/$RELEASE_VERSION"
             printf '{"schema_version":1,"latest":"%s","versions":["%s"]}\n' \
               "$RELEASE_VERSION" "$RELEASE_VERSION" > "$assets/preview/index.json"
             target=rolling
@@ -462,10 +568,20 @@ jobs:
           if-no-files-found: error
           path: release/
 
+      - name: Upload the verified legacy distribution bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: keel-bundle-${{ env.RELEASE_VERSION }}
+          if-no-files-found: error
+          path: legacy-release/
+
   publish-source-release:
     runs-on: ubuntu-24.04
     needs: [plan, verify-bundle]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.plan.outputs.channel == 'stable'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    concurrency:
+      group: kova-publish-${{ needs.plan.outputs.canonical-tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -475,16 +591,170 @@ jobs:
           name: release-bundle-${{ needs.plan.outputs.version }}
           path: release
 
-      - name: Publish the legacy source-repository release
+      - name: Publish the Kova distribution release
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.KOVA_RELEASE_TOKEN || secrets.KEEL_RELEASE_TOKEN || github.token }}
+          SOURCE_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
+          TAG: ${{ needs.plan.outputs.release-tag }}
+          CANONICAL_TAG: ${{ needs.plan.outputs.canonical-tag }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.source-commit }}
+          RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
-          assets=(release/keel-v*.tar.gz release/keel-v*.zip release/SHA256SUMS.txt release/manifest.json)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+          assets=(release/kova-v*.tar.gz release/kova-v*.zip release/SHA256SUMS.txt release/manifest.json)
+          tags=("$CANONICAL_TAG" "release/$CANONICAL_TAG")
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+
+          # Re-check the artifact downloaded from the build run before any
+          # remote tag or release operation.
+          if ! (cd release && sha256sum --check --strict SHA256SUMS.txt >/dev/null); then
+            fail "Downloaded release bundle failed checksum verification."
+          fi
+          jq -e --arg commit "$SOURCE_COMMIT" '.source_commit == $commit' release/manifest.json >/dev/null ||
+            fail "Downloaded release bundle does not match the source commit."
+          jq -e --arg version "$CANONICAL_TAG" --arg alias "release/$CANONICAL_TAG" '
+            .schema_version == 1
+              and .version == $version
+              and (.release_tag == $version or .release_tag == $alias)
+          ' release/manifest.json >/dev/null ||
+            fail "Downloaded release bundle has an unexpected version or tag."
+
+          # An alias in the source repository may be a lightweight or annotated tag.
+          for tag in "${tags[@]}"; do
+            ref=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -c --arg ref "refs/tags/$tag" 'map(select(.ref == $ref)) | .[0].object')
+            if [[ "$ref" == null ]]; then
+              [[ "$tag" != "$TAG" ]] || fail "Source tag $tag is missing."
+              continue
+            fi
+            while [[ $(jq -r '.type' <<< "$ref") == tag ]]; do
+              sha=$(jq -er '.sha' <<< "$ref")
+              ref=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object')
+            done
+            jq -e --arg sha "$SOURCE_COMMIT" '.type == "commit" and .sha == $sha' <<< "$ref" >/dev/null ||
+              fail "Source tag $tag does not point to $SOURCE_COMMIT."
+          done
+
+          # Only write after both tag spellings pass preflight.
+          releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg version "$CANONICAL_TAG" '[.[][] | select(.tag_name == $version or .tag_name == ("release/" + $version))]')
+          expected=$(cd release && sha256sum kova-v*.tar.gz kova-v*.zip SHA256SUMS.txt manifest.json |
+            jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
+          expected_archives=$(cd release && sha256sum kova-v*.tar.gz kova-v*.zip |
+            jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
+          jq -e --argjson expected "$expected_archives" '
+            [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
+            | sort_by(.name) == ($expected | sort_by(.name))
+          ' release/manifest.json >/dev/null ||
+            fail "Local manifest digests do not match the release bundle."
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+
+          release_for() {
+            jq -ce --arg tag "$1" '
+              map(select(.tag_name == $tag)) | if length <= 1 then . else error("duplicate releases") end
+            ' <<< "$releases"
+          }
+
+          for tag in "${tags[@]}"; do
+            release=$(release_for "$tag")
+            [[ "$release" != '[]' ]] || continue
+
+            target=$(jq -r '.[0].target_commitish // ""' <<< "$release")
+            if [[ "$target" =~ ^[0-9a-f]{40}$ && "$target" != "$SOURCE_COMMIT" ]]; then
+              fail "Existing release $tag has a different source commit."
+            fi
+
+            draft=$(jq -r '.[0].draft' <<< "$release")
+            if [[ "$draft" == true ]]; then
+              # A draft may be completed after an interrupted upload, but any
+              # asset that already exists must match this exact bundle.
+              jq -e --argjson expected "$expected" '
+                .[0] as $release
+                | $release.draft == true and
+                  all($release.assets[];
+                    (.state == "uploaded") and
+                    (. as $asset
+                     | any($expected[]; .name == $asset.name and .digest == $asset.digest)))
+              ' <<< "$release" >/dev/null ||
+                fail "Existing draft $tag has conflicting assets."
+            else
+              jq -e --argjson expected "$expected" '
+                .[0] as $release
+                | $release.draft == false
+                  and ($release.assets | sort_by(.name) | map(.name))
+                      == ($expected | sort_by(.name) | map(.name))
+                  and all($expected[];
+                    . as $file
+                    | any($release.assets[];
+                        .name == $file.name and .digest == $file.digest))
+              ' <<< "$release" >/dev/null ||
+                fail "Existing release $tag has conflicting or incomplete assets."
+            fi
+
+            if jq -e '.[0].assets | any(.[]; .name == "manifest.json")' <<< "$release" >/dev/null; then
+              manifest="$work/$(jq -er '.[0].id' <<< "$release")-manifest.json"
+              gh release download "$tag" --repo "$GH_REPO" --pattern manifest.json --output "$manifest"
+              jq -e --arg commit "$SOURCE_COMMIT" '.source_commit == $commit' "$manifest" >/dev/null ||
+                fail "Existing release $tag has a different source commit."
+              # A matching distribution can have either tag spelling in its URLs
+              # and a publication timestamp from an earlier run.
+              jq -e --arg version "$CANONICAL_TAG" --slurpfile local release/manifest.json '
+                def identity:
+                  . as $manifest
+                  | if (.release_tag == $version or .release_tag == ("release/" + $version))
+                       and all(.artifacts[]; .url == ("https://github.com/" + $manifest.repository
+                         + "/releases/download/" + $manifest.release_tag + "/" + .filename))
+                    then del(.release_tag, .published_at) | .artifacts |= map_values(del(.url))
+                    else error("invalid manifest release tag or asset URL") end;
+                identity == ($local[0] | identity)
+              ' "$manifest" >/dev/null || fail "Existing release $tag has a conflicting manifest."
+            fi
+          done
+
+          publish_release() {
+            local tag=$1
+            local release missing=() name
+            release=$(release_for "$tag")
+            if [[ "$release" != '[]' ]]; then
+              if [[ "$(jq -r '.[0].draft' <<< "$release")" == false ]]; then
+                echo "Release $tag already contains the verified distribution."
+                return
+              fi
+              while IFS= read -r name; do
+                if ! jq -e --arg name "$name" \
+                    '.[0].assets | any(.[]; .name == $name)' <<< "$release" >/dev/null; then
+                  missing+=("release/$name")
+                fi
+              done < <(jq -r '.[].name' <<< "$expected")
+              if (( ${#missing[@]} )); then
+                gh release upload "$tag" "${missing[@]}" --repo "$GH_REPO"
+              fi
+              if [[ "$RELEASE_CHANNEL" == preview ]]; then
+                gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease
+              else
+                gh release edit "$tag" --repo "$GH_REPO" --draft=false
+              fi
+              return
+            fi
+            local prerelease=()
+            local target=()
+            [[ "$RELEASE_CHANNEL" != preview ]] || prerelease=(--prerelease)
+            # SOURCE_COMMIT belongs to the source repository.
+            if [[ "$GH_REPO" == "$GITHUB_REPOSITORY" ]]; then
+              target=(--target "$SOURCE_COMMIT")
+            fi
+            gh release create "$tag" "${assets[@]}" --repo "$GH_REPO" \
+              --generate-notes "${target[@]}" "${prerelease[@]}"
+          }
+          publish_release "$TAG"
+          # setup-kova resolves exact versions through releases/tags/vX.Y.Z.
+          # Keep the requested tag's release and, when it is an alias, publish
+          # the same verified assets under the canonical semantic tag.
+          if [[ "$TAG" != "$CANONICAL_TAG" ]]; then
+            publish_release "$CANONICAL_TAG"
           fi
