@@ -1,6 +1,6 @@
 # DWU w1-007: sequential tar
 
-This suite covers the Kovar `std.archive.tar` reader and writer:
+This suite covers the Kova `std.archive.tar` reader and writer:
 
 - 512-byte USTAR headers with octal and base-256 numeric fields.
 - Header checksum generation and verification.

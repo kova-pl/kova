@@ -3,11 +3,11 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-compiler="${KOVAR_BIN:-$root/build/keelc}"
-if [[ ! -x "$compiler" && -z "${KOVAR_BIN:-}" ]]; then
+compiler="${KOVA_BIN:-${KEELC:-$root/build/keelc}}"
+if [[ ! -x "$compiler" && -z "${KOVA_BIN:-}" && -z "${KEELC:-}" ]]; then
     compiler="$(command -v keelc || true)"
 fi
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/kovar-dwu-003.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/kova-dwu-003.XXXXXX")"
 
 cleanup() {
     rm -rf "$scratch"

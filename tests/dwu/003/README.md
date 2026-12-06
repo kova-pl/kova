@@ -1,8 +1,8 @@
 # DWU-003 Path Component Gate
 
-This suite exercises the Kovar `std.path.components` lexical contract with no
+This suite exercises the Kova `std.path.components` lexical contract with no
 filesystem access. The checked-in test source remains `.keel` only while the
-current bridge compiler is used; the intended Kovar extension is `.kova`.
+current bridge compiler is used; the intended Kova extension is `.kova`.
 
 ## Run
 
@@ -19,7 +19,7 @@ dwu-003 path components PASS
 ```
 
 The compiler defaults to the repository-relative `build/keelc`, falls back to
-`keelc` on `PATH`, and can be overridden with `KOVAR_BIN`.
+`keelc` on `PATH`, and can be overridden with `KOVA_BIN` or `KEELC`.
 
 ## Vector Coverage
 
