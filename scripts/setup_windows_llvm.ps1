@@ -43,5 +43,6 @@ $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
 $llvmRoot = $sdkDir -replace '\\', '/'
 Write-Host "Using LLVM and LLD SDK at $llvmRoot"
 "LLVM_ROOT=$llvmRoot" >> $env:GITHUB_ENV
+"$llvmRoot/bin" >> $env:GITHUB_PATH
 "VCPKG_INSTALLED_DIR=$vcpkgInstalled" >> $env:GITHUB_ENV
 "KEEL_VCPKG_TOOLCHAIN=$vcpkgToolchain" >> $env:GITHUB_ENV

@@ -402,7 +402,7 @@ def checked(*args, timeout=120, combined=False):
     result = run(*args, timeout=timeout, combined=combined)
     diagnostics = result.stdout + (result.stderr or b"")
     assert result.returncode == 0, (args, result.returncode, diagnostics.decode(errors="replace"))
-    return result.stdout
+    return result.stdout.replace(b"\r\n", b"\n")
 
 
 def write(work, name, contents):
@@ -455,6 +455,9 @@ def text_bytes(binary):
     if sys.platform == "darwin":
         output = checked("size", "-m", binary)
         match = re.search(rb"Section __text:\s*(\d+)\b", output)
+    elif sys.platform == "win32":
+        output = checked("llvm-size", binary)
+        match = re.search(rb"^[ \t]*(\d+)\s", output, re.MULTILINE)
     else:
         output = checked("size", binary)
         match = re.search(rb"^[ \t]*(\d+)\s", output, re.MULTILINE)

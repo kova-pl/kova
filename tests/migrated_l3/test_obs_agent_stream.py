@@ -207,12 +207,14 @@ class AgentStreamTests(unittest.TestCase):
         if result.returncode:
             raise AssertionError(transcript(result))
 
-    def run_probe(self, mode):
+    def run_probe(self, mode, *, status=0):
         result = subprocess.run(
             [self.binary, mode],
             cwd=self.work, env=self.env, capture_output=True, timeout=30,
         )
-        self.assertEqual(result.returncode, 0, transcript(result))
+        self.assertEqual(result.returncode, status, transcript(result))
+        if os.name == "nt":
+            result.stdout = result.stdout.replace(b"\r\n", b"\n")
         return result
 
     def test_callback_stream(self):
@@ -250,11 +252,7 @@ class AgentStreamTests(unittest.TestCase):
         self.assertEqual(descriptor.stderr, b"", transcript(descriptor))
 
     def test_unknown_command_is_rejected(self):
-        result = subprocess.run(
-            [self.binary, "unknown"],
-            cwd=self.work, env=self.env, capture_output=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 2, transcript(result))
+        result = self.run_probe("unknown", status=2)
         self.assertEqual(result.stdout, b"UNKNOWN-MODE\n", transcript(result))
         self.assertEqual(result.stderr, b"", transcript(result))
 
